@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 
+type StopHook = RefCell<Option<Box<dyn Fn()>>>;
+type ProbeHook = RefCell<Option<Box<dyn Fn(&Path)>>>;
+
 fn run(dir: &Path, args: &[&str]) -> String {
     let output = phoenix_core::git::test_command(&[
         ("user.name", "Phoenix Test"),
@@ -76,7 +79,7 @@ struct FakeProcesses {
     running: Vec<RunningOwnedProcess>,
     stopped: Cell<bool>,
     fail_stop: bool,
-    on_stop: RefCell<Option<Box<dyn Fn()>>>,
+    on_stop: StopHook,
 }
 
 impl OwnedProcesses for FakeProcesses {
@@ -102,7 +105,7 @@ impl OwnedProcesses for FakeProcesses {
 #[derive(Default)]
 struct FakeProbe {
     writers: Vec<WriterEvidence>,
-    on_probe: RefCell<Option<Box<dyn Fn(&Path)>>>,
+    on_probe: ProbeHook,
 }
 
 impl WriterProbe for FakeProbe {
@@ -132,7 +135,11 @@ fn kinds(outcome: &CloseOutcome) -> Vec<(BlockerKind, String)> {
 fn clean_detached_worktree_closes_and_removes_registration() {
     let f = Fixture::new();
     let processes = FakeProcesses::default();
-    let outcome = close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default());
+    let outcome = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &processes,
+        &FakeProbe::default(),
+    );
     assert_eq!(outcome, CloseOutcome::Closed);
     assert!(!f.wt().exists());
     assert!(!f.target.retirement.exists());
@@ -157,7 +164,11 @@ fn blocked_close_has_no_effects_and_lists_every_blocker_and_running_process() {
         }],
         ..FakeProcesses::default()
     };
-    let outcome = close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default());
+    let outcome = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &processes,
+        &FakeProbe::default(),
+    );
     let found = kinds(&outcome);
     assert!(
         found.contains(&(BlockerKind::UnstagedChange, "lib.rs".into())),
@@ -197,13 +208,21 @@ fn removing_build_output_then_closing_again_succeeds() {
     std::fs::create_dir_all(f.wt().join("target/debug")).unwrap();
     std::fs::write(f.wt().join("target/debug/x"), "x").unwrap();
     let processes = FakeProcesses::default();
-    let first = close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default());
+    let first = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &processes,
+        &FakeProbe::default(),
+    );
     assert_eq!(
         kinds(&first),
         vec![(BlockerKind::Ignored, "target/".into())]
     );
     std::fs::remove_dir_all(f.wt().join("target")).unwrap();
-    let second = close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default());
+    let second = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &processes,
+        &FakeProbe::default(),
+    );
     assert_eq!(second, CloseOutcome::Closed);
 }
 
@@ -213,7 +232,7 @@ fn staged_change_blocks() {
     std::fs::write(f.wt().join("new.rs"), "x").unwrap();
     run(f.wt(), &["add", "new.rs"]);
     let outcome = close_worktrees(
-        &[f.target.clone()],
+        std::slice::from_ref(&f.target),
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
@@ -230,14 +249,22 @@ fn unreachable_detached_commit_blocks_until_a_branch_holds_it() {
     run(f.wt(), &["commit", "-q", "-am", "detached work"]);
     let head = run(f.wt(), &["rev-parse", "HEAD"]);
     let processes = FakeProcesses::default();
-    let outcome = close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default());
+    let outcome = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &processes,
+        &FakeProbe::default(),
+    );
     assert_eq!(
         kinds(&outcome),
         vec![(BlockerKind::UnreachableCommit, head.clone())]
     );
     run(f.wt(), &["branch", "keep", &head]);
     assert_eq!(
-        close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default()),
+        close_worktrees(
+            std::slice::from_ref(&f.target),
+            &processes,
+            &FakeProbe::default()
+        ),
         CloseOutcome::Closed
     );
 }
@@ -248,7 +275,7 @@ fn hidden_index_flag_blocks() {
     run(f.wt(), &["update-index", "--assume-unchanged", "lib.rs"]);
     std::fs::write(f.wt().join("lib.rs"), "hidden edit\n").unwrap();
     let outcome = close_worktrees(
-        &[f.target.clone()],
+        std::slice::from_ref(&f.target),
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
@@ -267,7 +294,7 @@ fn external_writer_after_move_moves_worktree_back() {
         ..FakeProbe::default()
     };
     let processes = FakeProcesses::default();
-    let outcome = close_worktrees(&[f.target.clone()], &processes, &probe);
+    let outcome = close_worktrees(std::slice::from_ref(&f.target), &processes, &probe);
     assert_eq!(
         kinds(&outcome),
         vec![(BlockerKind::ExternalWriter, "4242".into())]
@@ -285,7 +312,11 @@ fn write_between_inspection_and_move_is_caught_by_recheck() {
     *processes.on_stop.borrow_mut() = Some(Box::new(move || {
         std::fs::write(wt.join("late.txt"), "written by a stopping process").unwrap();
     }));
-    let outcome = close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default());
+    let outcome = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &processes,
+        &FakeProbe::default(),
+    );
     assert_eq!(
         kinds(&outcome),
         vec![(BlockerKind::Untracked, "late.txt".into())]
@@ -302,7 +333,11 @@ fn occupied_original_path_leaves_copy_at_retirement_path() {
         std::fs::write(moved.join("late.txt"), "x").unwrap();
         std::fs::create_dir(&original).unwrap();
     }));
-    let outcome = close_worktrees(&[f.target.clone()], &FakeProcesses::default(), &probe);
+    let outcome = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &FakeProcesses::default(),
+        &probe,
+    );
     let found = kinds(&outcome);
     assert!(found.contains(&(
         BlockerKind::RetirementPathOccupied,
@@ -319,7 +354,7 @@ fn leftover_retirement_copy_is_picked_up_by_next_close() {
     let f = Fixture::new();
     std::fs::rename(f.wt(), &f.target.retirement).unwrap();
     let outcome = close_worktrees(
-        &[f.target.clone()],
+        std::slice::from_ref(&f.target),
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
@@ -333,7 +368,7 @@ fn missing_worktree_with_reachable_head_removes_registration() {
     let f = Fixture::new();
     std::fs::remove_dir_all(f.wt()).unwrap();
     let outcome = close_worktrees(
-        &[f.target.clone()],
+        std::slice::from_ref(&f.target),
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
@@ -349,7 +384,7 @@ fn missing_worktree_with_unreachable_head_blocks() {
     let head = run(f.wt(), &["rev-parse", "HEAD"]);
     std::fs::remove_dir_all(f.wt()).unwrap();
     let outcome = close_worktrees(
-        &[f.target.clone()],
+        std::slice::from_ref(&f.target),
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
@@ -367,7 +402,11 @@ fn process_stop_failure_blocks_without_moving() {
         fail_stop: true,
         ..FakeProcesses::default()
     };
-    let outcome = close_worktrees(&[f.target.clone()], &processes, &FakeProbe::default());
+    let outcome = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &processes,
+        &FakeProbe::default(),
+    );
     assert_eq!(kinds(&outcome)[0].0, BlockerKind::OwnedProcessStopFailed);
     assert!(f.wt().exists());
 }
@@ -378,7 +417,7 @@ fn uninspectable_worktree_is_a_blocker() {
     std::fs::remove_file(f.wt().join(".git")).unwrap();
     std::fs::write(f.wt().join(".git"), "gitdir: /nonexistent\n").unwrap();
     let outcome = close_worktrees(
-        &[f.target.clone()],
+        std::slice::from_ref(&f.target),
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
