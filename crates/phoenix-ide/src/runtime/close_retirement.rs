@@ -1346,17 +1346,23 @@ impl RuntimeManager {
         }) = self.persist_close_retirement_inspection(attempt_id).await?
         {
             self.require_local_authority_admission()?;
-            self.db()
+            match self
+                .db()
                 .resume_close_retirement_after_dispatched_absence(
                     attempt_id,
                     &snapshot,
                     &generation,
                 )
                 .await
-                .map_err(|error| {
+            {
+                phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(result) => {
+                    result.map_err(|error| error.to_string())?;
+                }
+                phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified => {
                     self.signal_fatal_local_authority("legacy Retry dispatched absence release");
-                    error.to_string()
-                })?;
+                    return Err("legacy Retry dispatched absence release is unclassified".into());
+                }
+            }
         }
         let current = self
             .db()
