@@ -2003,7 +2003,8 @@ impl RuntimeManager {
             } else {
                 manager.signal_fatal_local_authority("generic Close settlement panic");
                 Err(E::from(
-                    "Close settlement worker panicked; recovery must use retained facts".to_string(),
+                    "Close settlement worker panicked; recovery must use retained facts"
+                        .to_string(),
                 ))
             }
         }))
