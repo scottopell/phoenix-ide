@@ -3200,14 +3200,13 @@ async fn failed_receipt_insert_rolls_back_capture_run_allowance_marker_and_topol
 #[tokio::test]
 async fn idle_preparation_rolls_back_phase_when_late_capture_write_fails() {
     let f = Fixture::new().await;
-    let turn_id = source_turn(&f.db, f.target.as_str(), "rollback-active-turn").await;
     let command = f.command(f.source.clone(), &f.target);
     let NativeCloseInitialResult::NewlyAdmitted(receipt) = f.apply(&command).await.unwrap() else {
         panic!("expected a new operation");
     };
     let live_source = f.db.get_conversation(&f.coordinator).await.unwrap().state;
     sqlx::query(
-        "CREATE TRIGGER fail_initial_settlement_capture BEFORE INSERT ON close_attempt_direct_turn_settlements
+        "CREATE TRIGGER fail_initial_settlement_capture BEFORE INSERT ON close_attempt_direct_turn_settlement_captures
          BEGIN SELECT RAISE(ABORT, 'injected capture failure'); END",
     ).execute(f.db.pool()).await.unwrap();
     assert!(matches!(
@@ -3223,7 +3222,6 @@ async fn idle_preparation_rolls_back_phase_when_late_capture_write_fails() {
             .unwrap();
     assert_eq!(phase, "awaiting_blocker_resolution");
     assert_no_settlement_effects(&f.db, &receipt).await;
-    assert_turn_unsettled(&f.db, turn_id).await;
 }
 
 #[tokio::test]
