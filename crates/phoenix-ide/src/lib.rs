@@ -2265,7 +2265,8 @@ mod reconcile_worktrees_tests {
         reconcile_worktrees(&db).await;
 
         assert_eq!(
-            std::fs::read_to_string(std::path::Path::new(&wt_path).join("target/artifact")).unwrap(),
+            std::fs::read_to_string(std::path::Path::new(&wt_path).join("target/artifact"))
+                .unwrap(),
             "disposable"
         );
     }

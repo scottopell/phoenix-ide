@@ -1,6 +1,7 @@
 # ADR-298: Preserve worktrees during reconciliation
 
 - **Status:** Accepted
+- **Date:** 2026-11-28
 - **Affects:** REQ-PROJ-015
 
 ## Context
