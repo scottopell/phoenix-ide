@@ -2121,6 +2121,23 @@ pub(crate) async fn ensure_close_retirement_loss_free_tx(
     Ok(())
 }
 
+async fn release_generic_close_transaction<T>(
+    tx: Transaction<'_, Sqlite>,
+    result: DbResult<T>,
+) -> crate::workflow::LocalAuthorityResult<DbResult<T>> {
+    use crate::workflow::LocalAuthorityResult::{DurableFactEstablished, DurableFactUnclassified};
+
+    let released = if result.is_ok() {
+        tx.commit().await
+    } else {
+        tx.rollback().await
+    };
+    match released {
+        Ok(()) => DurableFactEstablished(result),
+        Err(_) => DurableFactUnclassified,
+    }
+}
+
 pub(crate) async fn set_close_phase_tx(
     tx: &mut Transaction<'_, Sqlite>,
     attempt_id: &str,
@@ -4395,11 +4412,27 @@ impl Database {
         request: ReplaceCloseInspectionRequest,
         empty_generation: Option<&str>,
     ) -> DbResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        self.replace_close_inspection_tx(&mut tx, &request, empty_generation)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        self.replace_close_inspection_classified(request, empty_generation)
+            .await
+            .established()
+            .ok_or_else(|| close_precondition("Close inspection transaction release is unclassified"))?
+    }
+
+    pub async fn replace_close_inspection_classified(
+        &self,
+        request: ReplaceCloseInspectionRequest,
+        empty_generation: Option<&str>,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<()>> {
+        use crate::workflow::LocalAuthorityResult::DurableFactEstablished;
+
+        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => return DurableFactEstablished(Err(error.into())),
+        };
+        let result = self
+            .replace_close_inspection_tx(&mut tx, &request, empty_generation)
+            .await;
+        release_generic_close_transaction(tx, result).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8012,6 +8045,44 @@ impl Database {
         };
         tx.commit().await?;
         Ok(result)
+    }
+
+    /// Stops the admitted legacy run after a live Retry failure. An already-stopped
+    /// run retains its original failure; this does not grant another Retry.
+    ///
+    /// # Errors
+    /// Rejects unexpected retained phase, native adoption, or persistence failure.
+    pub async fn fail_admitted_generic_legacy_close_retry(
+        &self,
+        admission: &AdmittedGenericLegacyCloseRetry,
+        detail: &str,
+    ) -> DbResult<()> {
+        let run = CloseRunRef::initial(admission.attempt_id().clone());
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (status, obligation) = Self::interrupted_close_run_for_update(&mut tx, &run).await?;
+        if status == CloseRunStatus::Running {
+            Self::require_generic_close_settlement_tx(
+                &mut tx,
+                run.attempt_id.as_str(),
+                obligation.product_conversation_id().as_str(),
+            )
+            .await?;
+            if !matches!(
+                obligation.phase(),
+                ClosePhase::AwaitingRetirementInspection | ClosePhase::RetirementRequested
+            ) {
+                return Err(close_precondition("legacy Retry failure has unexpected phase"));
+            }
+            Self::classify_running_close_run_tx(
+                &mut tx,
+                &run,
+                &obligation,
+                format!("Legacy Close Retry failed: {detail}"),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Classify failure before the generic settlement owner can hand off to inspection.

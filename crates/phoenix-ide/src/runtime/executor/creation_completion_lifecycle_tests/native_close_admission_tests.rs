@@ -1599,6 +1599,82 @@ async fn aborted_owning_initial_execution_task_latches_authority_before_releasin
     assert_eq!(count(&fixture.db, "native_close_initial_receipts").await, 0);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn aborting_real_native_initial_actor_during_admission_pool_wait_is_fatal() {
+    let fixture = CloseFixture::new().await;
+    let backend = CloseFixture::backend(fixture.db.clone());
+    let mut harness = fixture.runtime(true);
+    harness.runtime = harness
+        .runtime
+        .with_fatal_local_authority_fence(Arc::clone(&backend.fatal_local_authority_fence));
+    let fence = Arc::clone(&backend.fatal_local_authority_fence);
+    let admitted = harness.runtime.admit_authoritative_effect().unwrap();
+    let target_gate = backend.mutation_admission(TARGET_ID).await.unwrap();
+    let gate_guard = Arc::clone(&target_gate).lock_owned().await;
+    let (response, result) = oneshot::channel();
+    let sender = setup_actor_queue(&mut harness);
+    sender
+        .send(initial_request_with_backend(
+            admitted,
+            &fixture,
+            gate_guard,
+            response,
+            Arc::clone(&backend),
+        ))
+        .await
+        .unwrap();
+
+    // The single connection is unavailable before the actor can begin admission.
+    let held_connection = fixture.db.pool().acquire().await.unwrap();
+    let actor = spawn_actor(&mut harness);
+    let attempt_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let reserved = {
+                let gates = backend.close_retirement_execution.gates.lock().await;
+                gates.iter().find_map(|(id, gate)| {
+                    let gate = gate.upgrade()?;
+                    gate.try_lock().is_err().then(|| id.clone())
+                })
+            };
+            if let Some(reserved) = reserved {
+                return reserved;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("actor must reserve the attempt while the admission pool is exhausted");
+    assert_eq!(fence.owner_count(), 1);
+    assert!(!fence.fatal_authority_loss_is_latched());
+
+    actor.abort();
+    assert!(actor.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), result)
+            .await
+            .expect("aborted actor must classify its owned admission")
+            .unwrap(),
+        Err(NativeCloseApplicationError::FatalAuthority)
+    );
+
+    assert!(fence.fatal_authority_loss_is_latched());
+    assert_eq!(fence.owners_at_first_close(), Some(1));
+    assert_eq!(fence.owner_count(), 1);
+    assert!(fence.try_acquire().is_err());
+    assert!(Arc::clone(&target_gate).try_lock_owned().is_err());
+    assert!(
+        backend
+            .close_retirement_execution
+            .try_lock(&attempt_id)
+            .await
+            .is_none()
+    );
+
+    drop(held_connection);
+    assert_eq!(count(&fixture.db, "native_close_initial_receipts").await, 0);
+    assert_eq!(count(&fixture.db, "close_runs").await, 0);
+}
+
 #[tokio::test]
 async fn established_initial_rollback_releases_owner_without_closing_authority() {
     let fixture = CloseFixture::new().await;

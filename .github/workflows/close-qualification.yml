@@ -174,6 +174,8 @@ jobs:
             actor_stop_confirmation_of_parked_native_initial_releases_target_gate \
             actor_refuses_stale_native_initial_target_control_route \
             direct_dropped_pending_initial_fences_and_retains_custody \
+            aborting_real_native_initial_actor_during_admission_pool_wait_is_fatal \
+            generic_legacy_retry_classifies_inspection_failure_before_releasing_attempt \
             exact_stopped_initial_run_releases_owner_and_returns_original_receipt \
             native_direct_turn_cancellation_reservation_does_not_enqueue \
             queued_native_close_settlement_stop_refuses_after_source_revocation \

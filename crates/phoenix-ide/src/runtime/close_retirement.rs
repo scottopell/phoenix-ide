@@ -137,10 +137,10 @@ impl From<String> for GenericCloseRetryError {
     }
 }
 
-enum GenericRetirementAuthority {
+enum GenericRetirementAuthority<'a> {
     Fresh(crate::db::FreshGenericCloseRetirement),
     Retry {
-        admission: crate::db::AdmittedGenericLegacyCloseRetry,
+        admission: &'a crate::db::AdmittedGenericLegacyCloseRetry,
         snapshot: CloseRetirementSnapshot,
     },
     #[cfg(test)]
@@ -1325,7 +1325,7 @@ impl RuntimeManager {
     async fn run_admitted_generic_retry_inspection(
         &self,
         execution: &super::close_authority::CloseAttemptOwner,
-        admission: crate::db::AdmittedGenericLegacyCloseRetry,
+        admission: &crate::db::AdmittedGenericLegacyCloseRetry,
     ) -> Result<(), String> {
         self.require_local_authority_admission()?;
         let attempt_id = admission.attempt_id();
@@ -1353,7 +1353,10 @@ impl RuntimeManager {
                     &generation,
                 )
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| {
+                    self.signal_fatal_local_authority("legacy Retry dispatched absence release");
+                    error.to_string()
+                })?;
         }
         let current = self
             .db()
@@ -1397,19 +1400,27 @@ impl RuntimeManager {
         &self,
         attempt_id: &CloseAttemptId,
     ) -> Result<Option<DispatchedWorktreeAbsence>, String> {
+        use phoenix_db::workflow::LocalAuthorityResult;
+
         match self.collect_close_retirement_inspection(attempt_id).await? {
             CollectedCloseInspection::Present {
                 request,
                 replacement_generation,
             } => {
-                self.db()
-                    .replace_close_inspection_with_empty_generation(
-                        request,
-                        replacement_generation.as_deref(),
-                    )
+                match self
+                    .db()
+                    .replace_close_inspection_classified(request, replacement_generation.as_deref())
                     .await
-                    .map_err(|error| error.to_string())?;
-                Ok(None)
+                {
+                    LocalAuthorityResult::DurableFactEstablished(result) => {
+                        result.map_err(|error| error.to_string())?;
+                        Ok(None)
+                    }
+                    LocalAuthorityResult::DurableFactUnclassified => {
+                        self.signal_fatal_local_authority("generic Close inspection release");
+                        Err("Close inspection transaction release is unclassified".into())
+                    }
+                }
             }
             CollectedCloseInspection::DispatchedAbsence(absence) => Ok(Some(absence)),
         }
@@ -1851,48 +1862,32 @@ impl RuntimeManager {
             }
             LocalAuthorityResult::DurableFactUnclassified => {
                 self.signal_fatal_local_authority("generic legacy Close Retry admission release");
+                std::mem::forget(execution.retain_lease());
                 return Err(GenericCloseRetryError::Internal(
                     "legacy Close Retry admission release is unclassified".into(),
                 ));
             }
         };
         let Err(error) = self
-            .run_admitted_generic_retry_inspection(execution, admission)
+            .run_admitted_generic_retry_inspection(execution, &admission)
             .await
         else {
             return Ok(());
         };
         if self.fatal_local_authority_is_latched() {
+            std::mem::forget(execution.retain_lease());
             return Err(GenericCloseRetryError::Internal(error));
         }
-        let current = self
-            .db()
-            .get_close_obligation(attempt_id.as_str())
+        self.db()
+            .fail_admitted_generic_legacy_close_retry(&admission, &error)
             .await
-            .map_err(|error| GenericCloseRetryError::Internal(error.to_string()))?;
-        if current.phase() == ClosePhase::RetirementRequested {
-            let scope = self
-                .db()
-                .list_close_attempt_scopes(attempt_id.as_str())
-                .await
-                .map_err(|error| GenericCloseRetryError::Internal(error.to_string()))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    GenericCloseRetryError::Internal(
-                        "Close retry has no captured scope".to_string(),
-                    )
-                })?
-                .scope;
-            let _ = self
-                .route_close_attempt_to_repair::<()>(
-                    attempt_id,
-                    &scope,
-                    RetirementFailureReason::ManualRepairRequired,
-                    error.clone(),
-                )
-                .await;
-        }
+            .map_err(|failure| {
+                self.signal_fatal_local_authority("generic legacy Close Retry failure settlement");
+                std::mem::forget(execution.retain_lease());
+                GenericCloseRetryError::Internal(format!("{error}; {failure}"))
+            })?;
+        self.discard_close_resource_leases(attempt_id).await;
+        self.kick_direct_turn_worker();
         Err(GenericCloseRetryError::Continuation(error))
     }
 
@@ -2073,7 +2068,7 @@ impl RuntimeManager {
     async fn run_close_runtime_retirement(
         &self,
         execution: &super::close_authority::CloseAttemptOwner,
-        authority: GenericRetirementAuthority,
+        authority: GenericRetirementAuthority<'_>,
     ) -> Result<(), String> {
         let (attempt_id, expected_snapshot, policy, retry) = match authority {
             GenericRetirementAuthority::Fresh(fresh) => {
@@ -2499,7 +2494,7 @@ impl RuntimeManager {
             &snapshot,
             None,
             policy,
-            retry.as_ref(),
+            retry,
         )
         .await?;
         self.complete_close_retirement_and_publish(&attempt_id)
@@ -12457,6 +12452,135 @@ mod tests {
                 .ensure_live(&key, Path::new("/tmp"), None, None)
                 .await,
             Err(phoenix_tools::tmux::registry::TmuxError::RetirementFenced { .. })
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn generic_legacy_retry_classifies_inspection_failure_before_releasing_attempt() {
+        use phoenix_core::domain::close::{
+            CloseAttemptId, CloseCompletionOutcome, ClosePhase, CloseRunRef, CloseRunStatus,
+            TranscriptConversationId,
+        };
+        use std::sync::Arc;
+
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let conversation = db
+            .create_conversation("close-source", "close-source", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let scope = conversation.attached_work_scope_id.unwrap();
+        let attempt = CloseAttemptId::parse("legacy-retry-inspection-failure").unwrap();
+        db.begin_close_foundation(
+            &conversation.product_conversation_id,
+            &TranscriptConversationId::parse(&conversation.id).unwrap(),
+            attempt.as_str(),
+        )
+        .await
+        .unwrap();
+        db.confirm_close_stop_work(attempt.as_str()).await.unwrap();
+        db.begin_close_active_work_settlement(attempt.as_str())
+            .await
+            .unwrap();
+        db.advance_close_settlement_when_quiescent(attempt.as_str())
+            .await
+            .unwrap();
+        db.replace_close_inspection(crate::db::ReplaceCloseInspectionRequest {
+            attempt_id: attempt.clone(),
+            scopes: vec![],
+        })
+        .await
+        .unwrap();
+        let initial = db.get_close_obligation(attempt.as_str()).await.unwrap();
+        let snapshot = initial.snapshot().unwrap().clone();
+        let inventory = db
+            .capture_close_retirement_inventory(crate::db::CaptureCloseRetirementInventoryRequest {
+                attempt_id: attempt.clone(),
+                snapshot: snapshot.clone(),
+                scopes: vec![crate::db::CaptureCloseRetirementInventoryScopeRequest {
+                    scope: scope.clone(),
+                    inventory: super::CloseOwnedResourceInventory {
+                        worktree: None,
+                        work_scopes: Default::default(),
+                        bash_process_groups: Default::default(),
+                        tmux_servers: Default::default(),
+                        pty_sessions: Default::default(),
+                        browser_sessions: Default::default(),
+                        equivalent_live_resources: Default::default(),
+                    },
+                }],
+            })
+            .await
+            .unwrap();
+        let [target] = inventory.as_slice() else {
+            panic!("expected exactly one WorkScope target");
+        };
+        db.record_close_retirement_evidence(crate::db::RecordCloseRetirementEvidenceRequest {
+            attempt_id: attempt.clone(),
+            scope: scope.clone(),
+            snapshot: snapshot.clone(),
+            resource: target.resource.clone(),
+            outcome: super::RetirementOutcome::Residual {
+                residual_reason: super::RetirementFailureReason::RemovalFailed,
+            },
+            detail: Some("retained legacy repair".into()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_close_obligation(attempt.as_str()).await.unwrap().phase(),
+            ClosePhase::NeedsRepair
+        );
+        sqlx::query(
+            "CREATE TRIGGER reject_retry_inspection BEFORE UPDATE OF inspection_generation
+             ON close_obligations WHEN NEW.phase = 'retirement_requested'
+             BEGIN SELECT RAISE(ABORT, 'test rejected Retry inspection'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let manager = Arc::new(super::RuntimeManager::new(
+            db.clone(),
+            Arc::new(phoenix_llm::ModelRegistry::new_empty()),
+            crate::platform::PlatformCapability::None {
+                details: "test".to_string(),
+            },
+            Arc::new(crate::tools::mcp::McpClientManager::new()),
+            None,
+        ));
+
+        assert!(matches!(
+            manager.retry_generic_close_retirement(attempt.clone()).await,
+            Err(super::GenericCloseRetryError::Continuation(error))
+                if error.contains("test rejected Retry inspection")
+        ));
+        let obligation = db.get_close_obligation(attempt.as_str()).await.unwrap();
+        assert_eq!(obligation.phase(), ClosePhase::Completed);
+        assert_eq!(obligation.snapshot(), Some(&snapshot));
+        assert_eq!(
+            obligation.close_outcome(),
+            Some(CloseCompletionOutcome::CloseIncomplete)
+        );
+        let run = CloseRunRef::initial(attempt.clone());
+        assert_eq!(
+            db.get_close_run(&run).await.unwrap().status,
+            CloseRunStatus::Stopped
+        );
+        let failures = db.list_close_cleanup_failures(attempt.as_str()).await.unwrap();
+        assert_eq!(failures.len(), 1);
+        assert!(!manager.fatal_local_authority_is_latched());
+        assert_close_admission_fenced(&manager, &scope).await;
+        let dispatches: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM close_retirement_resource_dispatches WHERE attempt_id = ?1",
+        )
+        .bind(attempt.as_str())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(dispatches, 0);
+        assert!(matches!(
+            manager.retry_generic_close_retirement(attempt.clone()).await,
+            Err(super::GenericCloseRetryError::Admission(_))
         ));
     }
 
