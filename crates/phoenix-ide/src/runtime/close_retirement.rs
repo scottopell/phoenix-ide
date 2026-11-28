@@ -7825,13 +7825,10 @@ where
             "recorded final tombstone path has no name".into(),
         );
     };
-    let root_name = match CString::new(root_file_name.as_bytes()) {
-        Ok(name) => name,
-        Err(_) => {
-            return FinalTombstoneRecovery::Residual(
-                "recorded final tombstone name contains NUL".into(),
-            );
-        }
+    let Ok(root_name) = CString::new(root_file_name.as_bytes()) else {
+        return FinalTombstoneRecovery::Residual(
+            "recorded final tombstone name contains NUL".into(),
+        );
     };
     let root_witness = match OwnedDeletionSlot::capture(&root_parent, &root_name, root_identity) {
         Ok(witness) => witness,

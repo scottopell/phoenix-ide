@@ -223,8 +223,10 @@ impl RetryCustody {
                     Err(_) => return,
                 }
             }
-            if let Some(physical) = self.physical.as_ref()
-                && !physical.has_fatal_custody()
+            if let Some(physical) = self
+                .physical
+                .as_ref()
+                .filter(|physical| !physical.has_fatal_custody())
             {
                 if physical.is_ready() {
                     let _ = physical.observe().await;
