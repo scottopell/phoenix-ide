@@ -22,7 +22,7 @@ the machine is it using right now?"
   caches, and a stable row for the attachment store
 - The structured-log sinks and bounded fatal destination — paths only, never
   contents
-- Typed managed-worktree drilldown and backend-revalidated cleanup for leftover
+- Read-only managed-worktree drilldown, with an owning conversation link for live
   Phoenix-managed worktrees
 
 **Owned by other specs:**
@@ -105,7 +105,7 @@ only validation performed for this integration.
 
 | Requirement | Status | Notes |
 |---|---|---|
-| **REQ-DEPLOY-001:** Reach "About this deployment" from settings | Implemented | `ui/src/components/SettingsDropdown.tsx` links to the route rendered by `ui/src/pages/AboutDeploymentPage.tsx`. The page is read-only apart from typed leftover-worktree cleanup actions. |
+| **REQ-DEPLOY-001:** Reach "About this deployment" from settings | Implemented | `ui/src/components/SettingsDropdown.tsx` links to the route rendered by `ui/src/pages/AboutDeploymentPage.tsx`. |
 | **REQ-DEPLOY-002:** Report build identity and uptime | Implemented | `crates/phoenix-ide/build.rs` embeds a full 40-character commit SHA for known modern builds; `crates/phoenix-ide/src/api/deployment.rs` exposes that complete value in `BuildInfo` with version and uptime facts. Compact UI surfaces render a 12-character prefix while retaining the complete identifier in title and accessibility text. |
 | **REQ-DEPLOY-002A:** Report authoritative runtime ownership | Implemented | `api::installation_ownership` classifies live launchd/systemd socket activation and authenticated bare-supervisor direct-child evidence into one typed snapshot. `/api/deployment` exposes it, and release-update backend eligibility derives from the same value; absent, conflicting, unreadable, development, and unsupported evidence remains explicit. |
 | **REQ-DEPLOY-002AA:** Expose optional launch-instance identity | Implemented | `crates/phoenix-ide/src/api/deployment.rs` threads the launcher-provided `PHOENIX_INSTANCE_ID` through `DeploymentInfo.instance_id` without synthesis, and `macos/Phoenix/Phoenix/Configuration.swift` decodes it as an optional typed field used by bundled-sidecar identity verification. Coverage: `ConfigurationTests.testDeploymentInfoDecodesOptionalInstanceID` verifies decoding and `ServerManagerHelpersTests.testBundledDeploymentMustMatchExactLaunchInstance` verifies acceptance/rejection against the exact launch UUID. |
@@ -123,7 +123,7 @@ only validation performed for this integration.
 | **REQ-DEPLOY-006A:** Observe persistence-boundary and diagnostic-sink failures | Implemented with exporter capability limit | Fixed process-local atomic count/time observations cover the existing fatal authority boundary, underlying structured-file/stdout Write and flush errors, fatal diagnostic failures, and OTLP export results. Nonblocking queue drops remain separate. The fence supplies its existing exact static boundary without a second authority representation. Datadog's SDK exposes no exporter injection/callback, so its failure-observation capability is explicitly unavailable; its existing pipeline is preserved. Counters reset on process replacement and do not prove health or own runtime correctness. |
 | **REQ-DEPLOY-007:** Freshness of sampled values | Implemented | `DeploymentInfo`, `DeploymentDiskInfo`, and `AboutResourcesSnapshot` all carry `sampled_at`; the UI distinguishes deployment-facts refresh, disk refresh, and continuous resource sampling rather than serving one cached omnibus snapshot. |
 | **REQ-DEPLOY-007b–007d:** Bounded autonomous private resource evidence | Implemented; native validation pending | Nonfatal pre-DB initialization, shared monitor projection, fixed-role disks, nonblocking live handle count, fixed failure/drop deltas with post-sync baselines, and compact typed frames. Native tests are authored but unrun under the resource gate. |
-| **REQ-DEPLOY-008:** Safely clean up leftover managed worktrees | Implemented | `POST /api/deployment/disk/managed-worktrees/cleanup` revalidates DB ownership, Phoenix path shape, live-conversation ownership, and mode semantics before removal; the UI offers cleanup only for typed leftover rows whose disposition allows it. |
+| **REQ-DEPLOY-008:** Keep managed worktree disk inventory read-only | Implemented | The disk drilldown exposes no leftover cleanup action. `retired_disk_cleanup_endpoint_leaves_worktree_and_registration_intact` checks that POST to the retired endpoint returns 404 without removing the checkout or changing its registration. |
 
 ## Behavioural Specification
 
@@ -138,7 +138,7 @@ runtime admission unchanged. `OperationalObservations.test.tsx` and
 exporter capability distinctions, and availability when facts and inventory fail.
 
 No Allium spec accompanies this feature. The page composes read-only endpoint
-fetches plus a narrowly scoped cleanup action, but it does not introduce a new
+fetches, but it does not introduce a new
 state machine or lifecycle whose invariants would benefit from an Allium layer.
 The normative artifacts here are `requirements.md` plus the Rust/TS wire types
 exported from `crates/phoenix-ide/src/api/deployment.rs` into `ui/src/generated/`.
@@ -146,8 +146,7 @@ exported from `crates/phoenix-ide/src/api/deployment.rs` into `ui/src/generated/
 ## Cross-Spec Cross-References
 
 - `specs/api/`: the deployment endpoints are registered in the shared router:
-  `GET /api/deployment`, `GET /api/about/resources`, `GET /api/deployment/disk`,
-  and `POST /api/deployment/disk/managed-worktrees/cleanup`.
+  `GET /api/deployment`, `GET /api/about/resources`, and `GET /api/deployment/disk`.
 - `specs/auth/`: the deployment data endpoints are behind the password
   middleware; the SPA route can load the shell, but data fetches remain gated.
 - `specs/conversation-ui/`: the "About this deployment" entry lives in the

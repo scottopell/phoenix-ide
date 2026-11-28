@@ -14,7 +14,6 @@ import { ContinuationOpeningSchema } from './conversation/opening';
 import type { AboutResourcesSnapshot } from './generated/AboutResourcesSnapshot';
 import type { SqliteWorkloadReportResponse } from './generated/SqliteWorkloadReportResponse';
 import type { SqliteReportWindow } from './generated/SqliteReportWindow';
-import type { ManagedWorktreeCleanupResponse } from './generated/ManagedWorktreeCleanupResponse';
 import type { ReleaseUpdateSnapshot } from './generated/ReleaseUpdateSnapshot';
 import type { ReleaseTransactionStatus } from './generated/ReleaseTransactionStatus';
 import type { ApproveReleaseUpdateResponse } from './generated/ApproveReleaseUpdateResponse';
@@ -1517,25 +1516,6 @@ export const api = {
   async deploymentSqliteWorkload(window: SqliteReportWindow): Promise<SqliteWorkloadReportResponse> {
     const resp = await fetch(`/api/deployment/sqlite-workload?window=${encodeURIComponent(window)}`);
     if (!resp.ok) throw new Error('Failed to load sqlite workload report');
-    return resp.json();
-  },
-
-  async cleanupManagedWorktree(path: string): Promise<ManagedWorktreeCleanupResponse> {
-    const resp = await fetch('/api/deployment/disk/managed-worktrees/cleanup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path }),
-    });
-    if (!resp.ok) {
-      let detail = 'Failed to clean up worktree';
-      try {
-        const body = (await resp.json()) as { error?: string };
-        if (body.error) detail = body.error;
-      } catch {
-        // keep fallback
-      }
-      throw new Error(detail);
-    }
     return resp.json();
   },
 
