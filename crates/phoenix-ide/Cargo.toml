@@ -1,6 +1,6 @@
 [package]
 name = "phoenix_ide"
-version = "0.13.2-rc.23"
+version = "0.13.2-rc.24"
 edition = "2021"
 rust-version = "1.95"
 
