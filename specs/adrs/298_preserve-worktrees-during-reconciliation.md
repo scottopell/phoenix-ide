@@ -12,6 +12,15 @@ and find and remove checkouts without a live owner. A clean status or an absent
 live owner does not make deletion part of recovery, and a broad prune can remove
 registrations unrelated to the conversation being reconciled.
 
+## Options considered
+
+- Keep the sweep and add more checks for safe deletion. This still makes recovery
+  responsible for deciding when the user's checkout has no value.
+- Remove reconciliation entirely. This would lose the existing missing-checkout
+  state and terminal recovery projection.
+- Preserve the state projection and remove the Git mutations. This leaves
+  explicit teardown responsible for deletion.
+
 ## Decision
 
 Keep reconciliation of known missing checkout paths and the existing terminal
