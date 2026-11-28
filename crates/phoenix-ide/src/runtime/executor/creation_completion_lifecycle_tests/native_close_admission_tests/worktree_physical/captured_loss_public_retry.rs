@@ -608,7 +608,9 @@ pub(super) async fn retry_after_public_capture(
         }
 
         if matches!(journey, RetryJourney::ActorAbortAt(_)) {
-            let target_gate = backend.conversation_admission(fixture.target.as_str()).await;
+            let target_gate = backend
+                .conversation_admission(fixture.target.as_str())
+                .await;
             assert!(Arc::clone(&target_gate).try_lock_owned().is_err());
             let admitted_rows = public_retry_rows(&fixture, initial_run.attempt_id.as_str()).await;
             running.abort();
