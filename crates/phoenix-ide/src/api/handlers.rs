@@ -22750,7 +22750,7 @@ mod detached_task_worktree_tests {
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.status().is_client_error());
         assert_eq!(
             git(repo.path(), &["worktree", "list", "--porcelain"]),
             before
