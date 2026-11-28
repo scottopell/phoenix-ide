@@ -2939,11 +2939,7 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
   const isShortOutput = resultLength < OUTPUT_AUTO_EXPAND_THRESHOLD;
   const isSubAgentResult = !!(result?.display_data && isSubAgentSummaryData(result.display_data));
 
-  // Decoupled task fork proposal (REQ-PROJ-034): a writing-mode `propose_task`
-  // records its proposal id on the synthetic success tool-result's
-  // `display_data.fork_proposal_id`. That id anchors the inline Review
-  // affordance (which cross-references the proposal's status from the
-  // ForkProposals store and withdraws once resolved).
+  // Legacy tool results carry the proposal ID used to look up inline status.
   const forkProposalId: string | undefined = (() => {
     const dd = result?.display_data as Record<string, unknown> | undefined;
     const v = dd?.['fork_proposal_id'];

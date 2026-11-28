@@ -39,8 +39,7 @@ export function ForkProposalAffordance({ proposalId }: ForkProposalAffordancePro
 
   // A proposal created after the initial list fetch (live conversation) isn't
   // in the store yet. Once the list has loaded and the id is still missing,
-  // refetch once to pull in the just-streamed proposal so its Review affordance
-  // appears without a page reload.
+  // refetch once so the proposal status appears without a page reload.
   useEffect(() => {
     if (!refetch || proposal || !loaded) return;
     if (requestedRef.current.has(proposalId)) return;
