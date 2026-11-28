@@ -2493,8 +2493,15 @@ impl RuntimeManager {
                 }
             };
         }
-        self.retire_close_worktrees_and_scopes(execution, &run, &snapshot, None, policy, retry.as_ref())
-            .await?;
+        self.retire_close_worktrees_and_scopes(
+            execution,
+            &run,
+            &snapshot,
+            None,
+            policy,
+            retry.as_ref(),
+        )
+        .await?;
         self.complete_close_retirement_and_publish(&attempt_id)
             .await?;
         self.discard_close_resource_leases(&attempt_id).await;
@@ -12083,9 +12090,7 @@ mod tests {
         ));
         assert_eq!(manager.fatal_authority_owners_at_first_close(), Some(1));
         assert!(manager
-            .spawn_generic_close_owner(attempt, None, |_, _, _| async {
-                panic_after_admission()
-            })
+            .spawn_generic_close_owner(attempt, None, |_, _, _| async { panic_after_admission() })
             .is_err());
     }
 
