@@ -155,6 +155,40 @@ entity CloseRequest {
 }
 
 ------------------------------------------------------------
+-- Actors and Surfaces
+------------------------------------------------------------
+
+actor CloseCallerActor {}
+actor CloseRuntime {}
+
+surface CloseRequests {
+    facing caller: CloseCallerActor
+
+    provides:
+        CloseRequested(product_conversation, caller)
+        CloseStopRequested(request)
+        PrStatusQueried(product_conversation)
+}
+
+surface CloseExecution {
+    facing runtime: CloseRuntime
+    context request: CloseRequest
+
+    exposes:
+        request.status
+        request.result
+
+    provides:
+        CloseInspectionCompleted(request)
+            when request.status = inspecting
+        OwnedProcessesStopped(request)
+            when request.status = stopping
+        CloseRecheckCompleted(request)
+            when request.status = rechecking
+        PhoenixStarted()
+}
+
+------------------------------------------------------------
 -- Rules
 ------------------------------------------------------------
 
