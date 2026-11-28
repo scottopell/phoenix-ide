@@ -1,0 +1,1 @@
+ADR-300 PR D. Point the UI/HTTP Close route at the new core, show the blocked inventory and running owned processes, update the tooltip per REQ-WAB-007, and remove the confirm-loss, cancel-before-retirement and Retry endpoints and their UI. Done: UI journey test for blocked and successful Close.

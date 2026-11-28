@@ -1,0 +1,1 @@
+ADR-300 PR E. Cut an RC with PR B-D, deploy to ESS then DEV, and run installed acceptance: Phoenix-created clean worktree closed by the live model; tracked edit and reflog-only commit blocked with exact inventory; target/ blocked, removed, Close again succeeds; agent self-close.

@@ -1,0 +1,1 @@
+ADR-300 PR F. After PR E is installed, delete the old Close machinery (close_foundation, native_retry, lease_custody, source_fence, native_close receipts/retry admission, old HTTP routes and tests) and drop its tables in the same PR's migration. Reconcile the bedrock Allium if PR A2 has not already. Downgrade past this release needs a DB restore.

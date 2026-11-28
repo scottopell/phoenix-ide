@@ -1,0 +1,1 @@
+Take over #1198 (Simplify Git and conversation lifecycle) as the secondary workstream behind ADR-300 Close. Drop its Close-specific changes (superseded by ADR-300), rebase the rest onto main, split it into landable PRs (retire fork proposals, HardDelete, branch-backed creation, destructive cleanup), qualify and land them.
