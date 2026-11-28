@@ -22302,14 +22302,16 @@ mod tests {
         })
         .await
         .unwrap();
-        db.bind_close_worktree_final_tombstone_object(BindCloseWorktreeFinalTombstoneObjectRequest {
-            attempt_id: attempt.clone(),
-            snapshot: snapshot.clone(),
-            scope: scope.clone(),
-            resource: worktree.resource.clone(),
-            object_device: tombstone.object_device.unwrap(),
-            object_inode: tombstone.object_inode.unwrap(),
-        })
+        db.bind_close_worktree_final_tombstone_object(
+            BindCloseWorktreeFinalTombstoneObjectRequest {
+                attempt_id: attempt.clone(),
+                snapshot: snapshot.clone(),
+                scope: scope.clone(),
+                resource: worktree.resource.clone(),
+                object_device: tombstone.object_device.unwrap(),
+                object_inode: tombstone.object_inode.unwrap(),
+            },
+        )
         .await
         .unwrap();
         db.record_close_retirement_evidence(RecordCloseRetirementEvidenceRequest {
