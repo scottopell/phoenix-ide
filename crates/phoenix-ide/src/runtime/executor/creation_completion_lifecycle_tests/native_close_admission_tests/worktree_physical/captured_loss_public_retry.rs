@@ -104,6 +104,7 @@ pub(super) enum RetryJourney<'a> {
     Uninterrupted,
     FinalWriterGap,
     StopAt(Point),
+    ActorAbortAt(Point),
     ResumeAt(Point),
     PreserveOriginPin(&'a phoenix_core::domain::close::GitOidIdentity),
 }
@@ -120,6 +121,7 @@ pub(super) async fn retry_after_public_capture(
     let (preserve_origin_pin, stop_at, resume_at) = match journey {
         RetryJourney::Uninterrupted | RetryJourney::FinalWriterGap => (None, None, None),
         RetryJourney::StopAt(point) => (None, Some(point), None),
+        RetryJourney::ActorAbortAt(point) => (None, Some(point), None),
         RetryJourney::ResumeAt(point) => (None, None, Some(point)),
         RetryJourney::PreserveOriginPin(pin) => (Some(pin), None, None),
     };
@@ -598,6 +600,98 @@ pub(super) async fn retry_after_public_capture(
         if point == Point::WorktreeDispatchBeforeWriter {
             assert_no_retry_dispatch_or_cleanup_plan(&fixture, initial_run.attempt_id.as_str())
                 .await;
+        }
+
+        if matches!(journey, RetryJourney::ActorAbortAt(_)) {
+            let admitted_rows = public_retry_rows(&fixture, initial_run.attempt_id.as_str()).await;
+            running.abort();
+            let aborted = tokio::time::timeout(Duration::from_secs(10), running)
+                .await
+                .expect("source actor abort must be observed")
+                .expect_err("source actor must be canceled, not stop-acknowledged");
+            assert!(aborted.is_cancelled(), "expected source actor cancellation");
+            assert!(
+                backend
+                    .fatal_local_authority_fence
+                    .fatal_authority_loss_is_latched(),
+                "actor abort must synchronously close the fatal authority fence"
+            );
+            assert!(
+                backend
+                    .close_retirement_execution
+                    .try_lock(initial_run.attempt_id.as_str())
+                    .await
+                    .is_none(),
+                "actor abort must retain the attempt while the writer is pending"
+            );
+            assert_eq!(
+                public_retry_rows(&fixture, initial_run.attempt_id.as_str()).await,
+                admitted_rows,
+                "actor abort must not publish worker effects"
+            );
+            assert_eq!(captured_history(&fixture, initial_run).await, historical);
+            assert_eq!(
+                fixture
+                    .db
+                    .get_conversation_work_scope_context(TARGET_ID)
+                    .await
+                    .unwrap()
+                    .1,
+                WorkScopeLifecycle::Active
+            );
+            assert_eq!(physical_snapshot(&git.worktree), worktree_before);
+            assert_eq!(physical_snapshot(&git.admin), admin_before);
+
+            let refused = tokio::time::timeout(Duration::from_secs(10), retry)
+                .await
+                .expect("public Retry must report fatal before worker release")
+                .unwrap();
+            assert!(!refused.is_success(), "{}", refused.output());
+            let refused: Value = serde_json::from_str(refused.output()).unwrap();
+            assert_eq!(refused["code"], "fatal_authority");
+
+            let mut released = hooks.arm(Point::WorktreeDispatchAfterClassifiedRelease);
+            pause.release();
+            released.reached().await.unwrap();
+            released.release();
+            assert_eq!(
+                retained_public_retry_receipt(&fixture).await,
+                Some((
+                    receipt.attempt_id.as_str().to_owned(),
+                    receipt.run_ordinal.get()
+                )),
+                "actor abort must retain the admitted target/attempt receipt"
+            );
+            if point == Point::WorktreeDispatchBeforeWriter {
+                assert_no_retry_dispatch_or_cleanup_plan(&fixture, initial_run.attempt_id.as_str())
+                    .await;
+            }
+            assert_eq!(
+                public_retry_rows(&fixture, initial_run.attempt_id.as_str()).await,
+                admitted_rows,
+                "the classified writer release must not publish a dispatch"
+            );
+            assert_eq!(captured_history(&fixture, initial_run).await, historical);
+            assert_eq!(
+                fixture
+                    .db
+                    .get_conversation_work_scope_context(TARGET_ID)
+                    .await
+                    .unwrap()
+                    .1,
+                WorkScopeLifecycle::Active
+            );
+            assert_eq!(physical_snapshot(&git.worktree), worktree_before);
+            assert_eq!(physical_snapshot(&git.admin), admin_before);
+            assert_eq!(physical_snapshot(&git.sibling), sibling_before);
+            assert_eq!(physical_snapshot(&git.sibling_admin), sibling_admin_before);
+            assert!(
+                backend
+                    .fatal_local_authority_fence
+                    .fatal_authority_loss_is_latched(),
+                "held worker completion must not reopen fatal authority"
+            );
+            return;
         }
 
         // The worker cannot publish its result until after this ACK is observed.
@@ -1225,7 +1319,7 @@ async fn assert_no_retry_dispatch_or_cleanup_plan(fixture: &CloseFixture, attemp
     assert_eq!(
         counts,
         (0, 0),
-        "pre-writer Stop must not authorize dispatch or cleanup metadata"
+        "pre-writer interruption must not authorize dispatch or cleanup metadata"
     );
 }
 

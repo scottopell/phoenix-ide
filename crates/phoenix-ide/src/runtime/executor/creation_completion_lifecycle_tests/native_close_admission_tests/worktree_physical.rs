@@ -83,6 +83,14 @@ async fn registered_native_close_captured_loss_retry_stop_before_writer_refuses_
 }
 
 #[tokio::test]
+async fn registered_native_close_captured_loss_public_retry_actor_abort_before_writer_preserves_custody() {
+    run_public_worktree_close(
+        WorktreeJourney::CapturedLossPublicRetryActorAbortBeforeWorktreeDispatch,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn registered_native_close_physically_retires_worktree_only_and_replays_without_effects() {
     run_public_worktree_close(WorktreeJourney::Retire).await;
 }
@@ -195,6 +203,7 @@ enum WorktreeJourney {
     CapturedLossPublicRetryStoppedDuringAssessment,
     CapturedLossPublicRetryStoppedDuringPreparation,
     CapturedLossPublicRetryStoppedBeforeWorktreeDispatch,
+    CapturedLossPublicRetryActorAbortBeforeWorktreeDispatch,
     CapturedLossPublicRetryStoppedBeforePhysicalObservation,
     CapturedLossPublicRetryStoppedDuringPhysicalMutation,
     CapturedLossPublicRetryResumedDuringPhysicalMutation,
@@ -1017,6 +1026,7 @@ async fn run_public_worktree_close_inner(journey: WorktreeJourney) {
             | WorktreeJourney::CapturedLossPublicRetryStoppedDuringAssessment
             | WorktreeJourney::CapturedLossPublicRetryStoppedDuringPreparation
             | WorktreeJourney::CapturedLossPublicRetryStoppedBeforeWorktreeDispatch
+            | WorktreeJourney::CapturedLossPublicRetryActorAbortBeforeWorktreeDispatch
             | WorktreeJourney::CapturedLossPublicRetryStoppedBeforePhysicalObservation
             | WorktreeJourney::CapturedLossPublicRetryStoppedDuringPhysicalMutation
             | WorktreeJourney::CapturedLossPublicRetryResumedDuringPhysicalMutation
@@ -1035,6 +1045,7 @@ async fn run_public_worktree_close_inner(journey: WorktreeJourney) {
             | WorktreeJourney::CapturedLossPublicRetryStoppedDuringAssessment
             | WorktreeJourney::CapturedLossPublicRetryStoppedDuringPreparation
             | WorktreeJourney::CapturedLossPublicRetryStoppedBeforeWorktreeDispatch
+            | WorktreeJourney::CapturedLossPublicRetryActorAbortBeforeWorktreeDispatch
             | WorktreeJourney::CapturedLossPublicRetryStoppedBeforePhysicalObservation
             | WorktreeJourney::CapturedLossPublicRetryStoppedDuringPhysicalMutation
             | WorktreeJourney::CapturedLossPublicRetryResumedDuringPhysicalMutation
@@ -2064,6 +2075,9 @@ async fn run_public_worktree_close_inner(journey: WorktreeJourney) {
             }
             WorktreeJourney::CapturedLossPublicRetryStoppedDuringAssessment => {
                 RetryJourney::StopAt(Point::CapturedLossAssessmentReady)
+            }
+            WorktreeJourney::CapturedLossPublicRetryActorAbortBeforeWorktreeDispatch => {
+                RetryJourney::ActorAbortAt(Point::WorktreeDispatchBeforeWriter)
             }
             WorktreeJourney::CapturedLossPublicRetryStoppedBeforeWorktreeDispatch => {
                 RetryJourney::StopAt(Point::WorktreeDispatchBeforeWriter)

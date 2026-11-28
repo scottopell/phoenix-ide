@@ -44,7 +44,9 @@ enum Stage {
     Fatal,
 }
 
-pub(in crate::runtime::executor) struct AdmittedRetryCursor {
+pub(in crate::runtime::executor) struct AdmittedRetryCursor(Option<Box<RetryCustody>>);
+
+struct RetryCustody {
     command: NativeCloseCommand,
     receipt: NativeCloseReceipt,
     backend: Arc<RuntimeManager>,
@@ -84,7 +86,7 @@ impl AdmittedRetryCursor {
         source_entry: SourceEntryWorker,
         deadline: std::time::Instant,
     ) -> Self {
-        Self {
+        Self(Some(Box::new(RetryCustody {
             command,
             receipt,
             backend,
@@ -112,11 +114,64 @@ impl AdmittedRetryCursor {
                 owner: Some(admitted),
                 abandoned_reason: "admitted native retry cursor lost settlement custody",
             },
-        }
+        })))
     }
 
     pub(in crate::runtime::executor) fn next_service_at(&self) -> tokio::time::Instant {
-        self.next_service
+        self.0
+            .as_deref()
+            .expect("retained retry custody")
+            .next_service
+    }
+
+    pub(in crate::runtime::executor) async fn step(
+        &mut self,
+        live: &ConvState,
+        controller: &mut Option<SourceEntryController>,
+    ) -> Result<bool, NativeCloseApplicationError> {
+        self.0
+            .as_deref_mut()
+            .expect("retained retry custody")
+            .step(live, controller)
+            .await
+    }
+
+    pub(in crate::runtime::executor) async fn join_before_exit(mut self) {
+        let custody = self.0.as_deref_mut().expect("retained retry custody");
+        custody.source_entry.close_admission_for_fatal_exit();
+        let fatal_exit = matches!(custody.stage, Stage::Fatal)
+            || custody
+                .backend
+                .fatal_local_authority_fence
+                .fatal_authority_loss_is_latched();
+        if !fatal_exit && !custody.join_workers().await {
+            custody.abandon();
+            custody.authority.owner.take();
+        }
+    }
+}
+
+impl Drop for AdmittedRetryCursor {
+    fn drop(&mut self) {
+        if let Some(mut custody) = self.0.take() {
+            if custody.authority.owner.is_some() {
+                custody.abandon();
+                // Any worker not explicitly joined can still hold physical or writer custody.
+                std::mem::forget(custody);
+            }
+        }
+    }
+}
+
+impl RetryCustody {
+    fn abandon(&mut self) {
+        self.source_entry.close_admission_for_fatal_exit();
+        if let Some(owner) = &self.authority.owner {
+            owner.close(self.authority.abandoned_reason);
+        }
+        if let Some(response) = self.response.take() {
+            let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
+        }
     }
 
     fn effect(&self) -> &CloseSafeRetryEffect {
@@ -126,27 +181,6 @@ impl AdmittedRetryCursor {
             .expect("retained retry context")
             .progress
             .pending[self.order[self.index]]
-    }
-
-    pub(in crate::runtime::executor) async fn join_before_exit(mut self) {
-        let fatal_exit = matches!(self.stage, Stage::Fatal)
-            || self
-                .backend
-                .fatal_local_authority_fence
-                .fatal_authority_loss_is_latched();
-        let retain_custody = fatal_exit || self.join_workers().await;
-        // An exit is not terminal evidence. Dropping armed authority fences it.
-        if let Some(response) = self.response.take() {
-            let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
-        }
-        if retain_custody {
-            // Keep target/attempt locks and the physical observer alive while an
-            // unknown or deadline-expired worker still owns the native effect.
-            self.backend
-                .fatal_local_authority_fence
-                .close("native_close_retry_exit_retained_custody");
-            std::mem::forget(self);
-        }
     }
 
     async fn join_workers(&mut self) -> bool {
@@ -245,7 +279,7 @@ impl AdmittedRetryCursor {
     }
 
     // Returns true only when terminal custody has been released. Fatal preserves it.
-    pub(in crate::runtime::executor) async fn step(
+    async fn step(
         &mut self,
         live: &ConvState,
         controller: &mut Option<SourceEntryController>,
@@ -397,7 +431,8 @@ impl AdmittedRetryCursor {
                     self.stage = Stage::TmuxRunning;
                     return Ok(false);
                 }
-                let result = self.tmux_worker.take().expect("retained tmux worker").await;
+                let result = self.tmux_worker.as_mut().expect("retained tmux worker").await;
+                self.tmux_worker = None;
                 if matches!(
                     &result,
                     Err(_) | Ok(Err(NativeRetryExecutionError::Unclassified))
@@ -436,9 +471,10 @@ impl AdmittedRetryCursor {
                 }
                 let result = self
                     .scope_worker
-                    .take()
+                    .as_mut()
                     .expect("retained WorkScope worker")
                     .await;
+                self.scope_worker = None;
                 if matches!(
                     &result,
                     Err(_) | Ok(Err(NativeRetryExecutionError::Unclassified))
@@ -498,9 +534,10 @@ impl AdmittedRetryCursor {
                 }
                 let result = self
                     .drain_worker
-                    .take()
+                    .as_mut()
                     .expect("retained runtime drain")
                     .await;
+                self.drain_worker = None;
                 self.stage = if current {
                     match result {
                         Ok(Ok(())) => Stage::WorktreeRecordDispatch,
@@ -554,6 +591,12 @@ impl AdmittedRetryCursor {
                             return Err(NativeRetryExecutionError::Unclassified);
                         }
                         drop(lease);
+                        #[cfg(test)]
+                        super::test_hooks::checkpoint(
+                            hooks.as_ref(),
+                            super::test_hooks::Point::WorktreeDispatchAfterClassifiedRelease,
+                        )
+                        .await;
                         match dispatch {
                             LocalAuthorityResult::DurableFactEstablished(Ok(())) => Ok(()),
                             LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
@@ -576,9 +619,10 @@ impl AdmittedRetryCursor {
                 }
                 let result = self
                     .dispatch_worker
-                    .take()
+                    .as_mut()
                     .expect("retained Worktree dispatch worker")
                     .await;
+                self.dispatch_worker = None;
                 if matches!(
                     &result,
                     Err(_) | Ok(Err(NativeRetryExecutionError::Unclassified))

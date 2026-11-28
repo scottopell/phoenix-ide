@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 pub(crate) enum Point {
     CapturedLossAssessmentReady,
     WorktreeDispatchBeforeWriter,
+    WorktreeDispatchAfterClassifiedRelease,
     WorktreePreparationReady,
     PhysicalBeforeMutation,
     PhysicalBeforeCheckoutRemoval,

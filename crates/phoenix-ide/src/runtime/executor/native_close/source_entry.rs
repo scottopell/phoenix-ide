@@ -213,6 +213,12 @@ impl Drop for SourceEntryController {
 }
 
 impl SourceEntryWorker {
+    pub(in crate::runtime::executor) fn close_admission_for_fatal_exit(&self) {
+        self.shared
+            .revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     #[cfg(test)]
     pub(crate) fn is_revoked_for_test(&self) -> bool {
         self.shared
