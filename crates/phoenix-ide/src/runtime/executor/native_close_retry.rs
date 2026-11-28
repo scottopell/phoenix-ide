@@ -4,6 +4,7 @@ use super::native_close::{ArmedNativeAdmission, NativeAdmissionCustody};
 #[cfg(test)]
 use super::RuntimeSettlementAuthority;
 use super::{CancellationToken, ConversationRuntime, LlmClient, Storage, ToolExecutor};
+use crate::runtime::close_authority::NativeAdmission;
 use crate::runtime::native_close_application::{
     retry_command_from_executing_source, NativeCloseApplicationError,
 };
@@ -228,15 +229,13 @@ where
         );
         let admission = match &assessment {
             NativeCloseRetryOriginAssessment::Anchored(assessment) => {
-                backend
-                    .db()
-                    .apply_native_close_explicit_retry(assessment.as_ref())
+                custody.attempt_owner()
+                    .admit_native_retry(backend.db(), assessment.as_ref())
                     .await
             }
             NativeCloseRetryOriginAssessment::CapturedLoss(assessment) => {
-                backend
-                    .db()
-                    .apply_native_close_captured_loss_retry(assessment.as_ref())
+                custody.attempt_owner()
+                    .admit_native_captured_loss_retry(backend.db(), assessment.as_ref())
                     .await
             }
         };
@@ -250,17 +249,15 @@ where
                 }
                 (false, None)
             }
-            LocalAuthorityResult::DurableFactEstablished(Ok(NativeCloseRetryResult::Replay(
-                receipt,
-            ))) => {
+            LocalAuthorityResult::DurableFactEstablished(Ok(NativeAdmission::Observed(result))) => {
                 let response = custody.classify().response;
                 if let Some(response) = response {
-                    let _ = response.send(Ok(NativeCloseRetryResult::Replay(receipt)));
+                    let _ = response.send(Ok(result));
                 }
                 (false, None)
             }
             LocalAuthorityResult::DurableFactEstablished(Ok(
-                NativeCloseRetryResult::NewlyAdmitted(receipt),
+                NativeAdmission::Admitted { receipt, worker: exact_run },
             )) => {
                 #[cfg(test)]
                 if let Some(hooks) = test_hooks::Hooks::current() {
@@ -268,16 +265,12 @@ where
                         .checkpoint(test_hooks::Point::RetryAdmissionCommittedBeforeTransfer)
                         .await;
                 }
-                if custody
-                    .attempt_owner()
-                    .require_exact(&receipt.admitted.attempt_id)
-                    .is_err()
-                {
-                    backend.signal_fatal_local_authority(
-                        "native_close_retry_admission_owner_mismatch",
-                    );
-                    return (true, None);
-                }
+                let NativeAdmissionCustody {
+                    admitted,
+                    target_gate,
+                    response,
+                    ..
+                } = custody.classify();
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
                 let mut controller = super::native_close::source_entry::SourceEntryController::new(
                     command.clone(),
@@ -286,12 +279,7 @@ where
                 let _ = controller.revalidate(&self.state, &command);
                 let worker = controller.worker();
                 self.native_close_source_entry = Some(controller);
-                let NativeAdmissionCustody {
-                    admitted,
-                    attempt_owner,
-                    target_gate,
-                    response,
-                } = custody.classify();
+
                 (
                     false,
                     Some(AdmittedRetryCursor::new(
@@ -300,7 +288,7 @@ where
                         backend,
                         admitted,
                         target_gate,
-                        attempt_owner,
+                        exact_run,
                         response.expect("armed Retry admission owns its reply"),
                         worker,
                         deadline.into_std(),

@@ -279,6 +279,7 @@ impl PostRetirement {
         live_source: &ConvState,
         source_entry: Option<&SourceEntryWorker>,
         original_deadline: Option<std::time::Instant>,
+        exact_run: &crate::runtime::close_authority::ExactCloseRunWorker,
     ) -> DbResult<PostRetirementStep> {
         if matches!(&self.stage, Stage::ObserveExistingDispatch) {
             return Ok(PostRetirementStep::ObserveExistingDispatch);
@@ -329,6 +330,7 @@ impl PostRetirement {
                     live_source,
                     source_entry,
                     original_deadline,
+                    exact_run,
                     resource,
                 )
                 .await;
@@ -464,8 +466,13 @@ impl PostRetirement {
         live_source: &ConvState,
         source_entry: Option<&SourceEntryWorker>,
         original_deadline: Option<std::time::Instant>,
+        exact_run: &crate::runtime::close_authority::ExactCloseRunWorker,
         resource: CloseExpectedRetirementResource,
     ) -> DbResult<PostRetirementStep> {
+        if !exact_run.owns(receipt) {
+            self.stage = Stage::FatalAuthority;
+            return Ok(PostRetirementStep::FatalAuthority);
+        }
         if matches!(self.stage, Stage::WorktreeDispatch) {
             return match run_authoritative_command(&mut self.stage, || {
                 db.record_native_close_initial_retirement_dispatch(
@@ -542,9 +549,18 @@ impl PostRetirement {
                     let identity = self.worktree_targets[self.worktree_index].identity.clone();
                     // Preparation binds the captured pointer and acquires the
                     // repository lock without spawning any pre-admission Git.
-                    self.worktree_preparation = Some(tokio::task::spawn_blocking(move || {
-                        prepare_original_worktree_git_until(&identity, deadline)
-                    }));
+                    self.worktree_preparation = Some(
+                        exact_run
+                            .start_retained_native_effect(receipt, |attempt_lease| {
+                                tokio::task::spawn_blocking(move || {
+                                    let _attempt_lease = attempt_lease;
+                                    prepare_original_worktree_git_until(&identity, deadline)
+                                })
+                            })
+                            .map_err(|_| DbError::CloseFoundationPrecondition(
+                                "native initial Worktree launch lacks exact-run authority".into(),
+                            ))?,
+                    );
                     return Ok(PostRetirementStep::Retiring);
                 }
                 let preparation = self
@@ -605,8 +621,13 @@ impl PostRetirement {
                 );
                 // Install and retain observation synchronously before the next
                 // actor await. Cancellation cannot discard or restart the worker.
-                self.physical =
-                    Some(continuation.spawn_physical(tokio::runtime::Handle::current(), probe));
+                match continuation.spawn_physical(exact_run, tokio::runtime::Handle::current(), probe) {
+                    Ok(observation) => self.physical = Some(observation),
+                    Err(_) => {
+                        self.stage = Stage::FatalAuthority;
+                        return Ok(PostRetirementStep::FatalAuthority);
+                    }
+                }
                 self.stage = Stage::WorktreePhysical;
                 return Ok(PostRetirementStep::Retiring);
             }
@@ -632,7 +653,7 @@ impl PostRetirement {
         }
         #[cfg(not(unix))]
         {
-            let _ = (backend, source_entry, original_deadline);
+            let _ = (backend, source_entry, original_deadline, exact_run);
             if let Stage::WorktreePreparing(dispatch) =
                 std::mem::replace(&mut self.stage, Stage::FatalAuthority)
             {

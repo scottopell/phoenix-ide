@@ -10,6 +10,7 @@ use super::{
     Storage, ToolExecutor,
 };
 use crate::db::CaptureCloseRetirementInventoryRequest;
+use crate::runtime::close_authority::NativeAdmission;
 use crate::runtime::close_retirement::{
     collect_native_initial_inspection, CloseRetirementInventoryPreparationError,
     NativeInitialInspection, NativeInitialInspectionFailure,
@@ -101,7 +102,7 @@ pub(super) struct NativeCloseInitialContinuation {
         std::collections::HashMap<u64, crate::runtime::CloseSettlementDelivery>,
     pub(super) terminal_observation_retry: bool,
     pub(super) authority: RuntimeSettlementAuthority,
-    _attempt_owner: crate::runtime::close_authority::CloseAttemptOwner,
+    exact_run: crate::runtime::close_authority::ExactCloseRunWorker,
     pub(super) target_gate: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
     pub(super) response: Option<
         tokio::sync::oneshot::Sender<Result<NativeCloseInitialResult, NativeCloseApplicationError>>,
@@ -760,6 +761,7 @@ impl NativeCloseInitialContinuation {
                 live_source,
                 self.source_entry.as_ref(),
                 self.original_entry_deadline,
+                &self.exact_run,
             )
             .await
         {
@@ -882,17 +884,20 @@ impl NativeCloseInitialContinuation {
                     self.begin_exit_interruption();
                     return Ok(self.phase);
                 }
-                match self
-                    .backend
-                    .dispatch_native_close_settlement_work(
-                        &self.command,
-                        &self.receipt,
-                        live_source,
-                        source_entry,
-                        &mut self.confirmed_settlement_deliveries,
-                    )
-                    .await
-                {
+                let deliveries = &mut self.confirmed_settlement_deliveries;
+                let dispatch = self
+                    .exact_run
+                    .start_native_effect(&self.receipt, || {
+                        self.backend.dispatch_native_close_settlement_work(
+                            &self.command,
+                            &self.receipt,
+                            live_source,
+                            source_entry,
+                            deliveries,
+                        )
+                    })
+                    .map_err(|_| NativeCloseApplicationError::FatalAuthority)?;
+                match dispatch.await {
                     LocalAuthorityResult::DurableFactEstablished(Ok(true)) => {
                         self.phase = Phase::Settle;
                     }
@@ -971,28 +976,35 @@ impl NativeCloseInitialContinuation {
                     .expect("inventory preparation requires retained source authority")
                     .reborrow();
                 let worker_gate = std::sync::Arc::clone(&self.target_gate);
-                self.inventory = InventoryCapture::Preparing(tokio::spawn(async move {
-                    let _custody = (worker_owner, worker_gate);
-                    #[cfg(test)]
-                    let _worker_exit = if let Some(barrier) = test_barrier {
-                        let InventoryPreparationTestBarrier {
-                            entered,
-                            release,
-                            exited,
-                        } = barrier;
-                        let worker_exit = InventoryPreparationWorkerExit(Some(exited));
-                        let _ = entered.send(());
-                        release
-                            .await
-                            .expect("inventory preparation test barrier must be released");
-                        Some(worker_exit)
-                    } else {
-                        None
-                    };
-                    backend
-                        .prepare_native_close_initial_retirement_inventory(attempt, snapshot)
-                        .await
-                }));
+                self.inventory = InventoryCapture::Preparing(
+                    self.exact_run
+                        .start_retained_native_effect(&self.receipt, |attempt_lease| {
+                            tokio::spawn(async move {
+                                let _attempt_lease = attempt_lease;
+                                let _custody = (worker_owner, worker_gate);
+                                #[cfg(test)]
+                                let _worker_exit = if let Some(barrier) = test_barrier {
+                                    let InventoryPreparationTestBarrier {
+                                        entered,
+                                        release,
+                                        exited,
+                                    } = barrier;
+                                    let worker_exit = InventoryPreparationWorkerExit(Some(exited));
+                                    let _ = entered.send(());
+                                    release
+                                        .await
+                                        .expect("inventory preparation test barrier must be released");
+                                    Some(worker_exit)
+                                } else {
+                                    None
+                                };
+                                backend
+                                    .prepare_native_close_initial_retirement_inventory(attempt, snapshot)
+                                    .await
+                            })
+                        })
+                        .map_err(|_| NativeCloseApplicationError::FatalAuthority)?,
+                );
                 self.phase = Phase::PreparingInventory;
                 Ok(self.phase)
             }
@@ -1360,29 +1372,19 @@ where
             "native_close_initial_admission_unclassified",
         );
         let attempt_owner = custody.attempt_owner();
-        match db
-            .apply_native_close_initial_for_attempt(&command, attempt_owner.attempt())
-            .await
+        match attempt_owner.admit_native_initial(db, &command).await
         {
             LocalAuthorityResult::DurableFactEstablished(Ok(
-                NativeCloseInitialResult::NewlyAdmitted(receipt),
+                NativeAdmission::Admitted { receipt, worker: exact_run },
             )) => {
-                if attempt_owner
-                    .require_exact(&receipt.admitted.attempt_id)
-                    .is_err()
-                {
-                    backend.signal_fatal_local_authority(
-                        "native_close_initial_admission_owner_mismatch",
-                    );
-                    return Err(NativeCloseApplicationError::FatalAuthority);
-                }
                 let result = NativeCloseInitialResult::NewlyAdmitted(receipt.clone());
+                let custody = custody.classify();
                 let NativeAdmissionCustody {
                     admitted,
-                    attempt_owner,
                     target_gate,
                     response,
-                } = custody.classify();
+                    ..
+                } = custody;
                 let continuation = NativeCloseInitialContinuation {
                     #[cfg(test)]
                     settlement_entry_observer: None,
@@ -1412,7 +1414,7 @@ where
                         owner: Some(admitted),
                         abandoned_reason: "native Close initial continuation owner disappeared",
                     },
-                    _attempt_owner: attempt_owner,
+                    exact_run,
                     target_gate: std::sync::Arc::new(target_gate),
                     response,
                 };
@@ -1421,7 +1423,7 @@ where
                     continuation: AdmittedInitialContinuation::new(Box::new(continuation)),
                 })
             }
-            LocalAuthorityResult::DurableFactEstablished(Ok(result)) => {
+            LocalAuthorityResult::DurableFactEstablished(Ok(NativeAdmission::Observed(result))) => {
                 let response = custody.classify().response;
                 if let Some(response) = response {
                     let _ = response.send(Ok(result.clone()));

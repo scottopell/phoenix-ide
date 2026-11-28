@@ -69,6 +69,7 @@ struct PhysicalState {
 }
 
 struct PhysicalCustody {
+    _attempt: Arc<tokio::sync::OwnedMutexGuard<()>>,
     authority: WorkerAuthority,
     git: WorkerCustody,
     writer_probe: CloseWriterProbe,
@@ -82,9 +83,13 @@ impl NativeWorktreeGitContinuation {
     /// repository lock, scope or receipt is minted or reacquired for this handoff.
     pub(crate) fn spawn_physical(
         self,
+        exact_run: &crate::runtime::close_authority::ExactCloseRunWorker,
         runtime: tokio::runtime::Handle,
         mut writer_probe: CloseWriterProbe,
-    ) -> WorktreePhysicalObservation {
+    ) -> Result<WorktreePhysicalObservation, String> {
+        if !exact_run.owns(&self.original_effect.receipt) {
+            return Err("physical Worktree retirement is not owned by this Close run".into());
+        }
         writer_probe
             .persistence_uncertain
             .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -96,6 +101,7 @@ impl NativeWorktreeGitContinuation {
         let state = Arc::new(PhysicalState {
             result: Mutex::new(None),
             custody: Mutex::new(Some(PhysicalCustody {
+                _attempt: exact_run.retain_lease(),
                 authority: WorkerAuthority { fatal, armed: true },
                 git: WorkerCustody {
                     prepared: Some(self.owner),
@@ -137,12 +143,12 @@ impl NativeWorktreeGitContinuation {
                 None
             }
         };
-        WorktreePhysicalObservation {
+        Ok(WorktreePhysicalObservation {
             state,
             ready,
             fatal: observation_fatal,
             _worker: worker,
-        }
+        })
     }
 }
 

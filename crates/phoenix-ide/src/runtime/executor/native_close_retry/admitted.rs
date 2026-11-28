@@ -70,7 +70,7 @@ struct RetryCustody {
     response: Option<oneshot::Sender<Result<NativeCloseRetryResult, NativeCloseApplicationError>>>,
     authority: RuntimeSettlementAuthority,
     _target_gate: OwnedMutexGuard<()>,
-    attempt_owner: crate::runtime::close_authority::CloseAttemptOwner,
+    exact_run: crate::runtime::close_authority::ExactCloseRunWorker,
 }
 
 impl AdmittedRetryCursor {
@@ -81,7 +81,7 @@ impl AdmittedRetryCursor {
         backend: Arc<RuntimeManager>,
         admitted: AdmittedOperation,
         target_gate: OwnedMutexGuard<()>,
-        attempt_gate: crate::runtime::close_authority::CloseAttemptOwner,
+        exact_run: crate::runtime::close_authority::ExactCloseRunWorker,
         response: oneshot::Sender<Result<NativeCloseRetryResult, NativeCloseApplicationError>>,
         source_entry: SourceEntryWorker,
         deadline: std::time::Instant,
@@ -109,7 +109,7 @@ impl AdmittedRetryCursor {
             stopped_physical_outcome: None,
             response: Some(response),
             _target_gate: target_gate,
-            attempt_owner: attempt_gate,
+            exact_run,
             authority: RuntimeSettlementAuthority {
                 owner: Some(admitted),
                 abandoned_reason: "admitted native retry cursor lost settlement custody",
@@ -283,11 +283,7 @@ impl RetryCustody {
         live: &ConvState,
         controller: &mut Option<SourceEntryController>,
     ) -> Result<bool, NativeCloseApplicationError> {
-        if matches!(self.stage, Stage::Fatal)
-            || self
-                .attempt_owner
-                .require_exact(&self.receipt.admitted.attempt_id)
-                .is_err()
+        if matches!(self.stage, Stage::Fatal) || !self.exact_run.owns(&self.receipt)
         {
             return Err(NativeCloseApplicationError::FatalAuthority);
         }
@@ -383,27 +379,32 @@ impl RetryCustody {
                     match effect.resource.kind() {
                         RetiredResourceKind::Worktree => self.stage = Stage::WorktreeDispatch,
                         RetiredResourceKind::TmuxServer => {
-                            self.tmux_worker =
-                                Some(self.backend.spawn_native_retry_tmux_with_source_entry(
-                                    self.command.clone(),
-                                    self.receipt.admitted.clone(),
-                                    self.context.as_ref().expect("context").clone(),
-                                    effect,
-                                    live.clone(),
-                                    self.source_entry.clone(),
-                                    self.deadline,
-                                ));
+                            let command = self.command.clone();
+                            let context = self.context.as_ref().expect("context").clone();
+                            let source_entry = self.source_entry.clone();
+                            let deadline = self.deadline;
+                            self.tmux_worker = Some(self.backend.spawn_native_retry_tmux_with_source_entry(
+                                command,
+                                &self.exact_run,
+                                context,
+                                effect,
+                                live.clone(),
+                                source_entry,
+                                deadline,
+                            ));
                             self.stage = Stage::TmuxRunning;
                         }
                         RetiredResourceKind::WorkScope => {
-                            self.scope_worker =
-                                Some(self.backend.spawn_native_retry_scope_with_source_entry(
-                                    self.command.clone(),
-                                    self.receipt.admitted.clone(),
-                                    effect,
-                                    self.source_entry.clone(),
-                                    self.deadline,
-                                ));
+                            let command = self.command.clone();
+                            let source_entry = self.source_entry.clone();
+                            let deadline = self.deadline;
+                            self.scope_worker = Some(self.backend.spawn_native_retry_scope_with_source_entry(
+                                command,
+                                &self.exact_run,
+                                effect,
+                                source_entry,
+                                deadline,
+                            ));
                             self.stage = Stage::ScopeRunning;
                         }
                         _ => {
@@ -554,50 +555,57 @@ impl RetryCustody {
                 let runtime = tokio::runtime::Handle::current();
                 #[cfg(test)]
                 let hooks = super::test_hooks::Hooks::current();
-                self.dispatch_worker = Some(tokio::task::spawn_blocking(move || {
-                    runtime.block_on(async move {
-                        #[cfg(test)]
-                        super::test_hooks::checkpoint(
-                            hooks.as_ref(),
-                            super::test_hooks::Point::WorktreeDispatchBeforeWriter,
-                        )
-                        .await;
-                        let (dispatch, lease) = backend.db()
-                            .record_native_close_retry_retirement_dispatch_with_entry(
-                                &command, &admitted, &effect,
-                                || match source_entry.try_acquire_first_effect(&command) {
-                                    WorkerEntryResult::Ran(lease) if std::time::Instant::now() < deadline => Ok(lease),
-                                    _ => Err(crate::db::DbError::CloseFoundationPrecondition(
-                                        "original native retry source unavailable at Worktree dispatch".into(),
-                                    )),
-                                },
-                            ).await;
-                        if matches!(dispatch, LocalAuthorityResult::DurableFactUnclassified) {
-                            backend.fatal_local_authority_fence.close(
-                                "native_retry_worktree_dispatch_release_unclassified",
-                            );
-                            // Consume the entire option so its destructor cannot retain
-                            // a borrow while custody of the source owner is forgotten.
-                            std::mem::forget(lease);
-                            std::mem::forget(source_entry);
-                            return Err(NativeRetryExecutionError::Unclassified);
-                        }
-                        drop(lease);
-                        #[cfg(test)]
-                        super::test_hooks::checkpoint(
-                            hooks.as_ref(),
-                            super::test_hooks::Point::WorktreeDispatchAfterClassifiedRelease,
-                        )
-                        .await;
-                        match dispatch {
-                            LocalAuthorityResult::DurableFactEstablished(Ok(())) => Ok(()),
-                            LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
-                                Err(NativeRetryExecutionError::ResourceFailure(error.to_string()))
-                            }
-                            LocalAuthorityResult::DurableFactUnclassified => unreachable!(),
-                        }
-                    })
-                }));
+                self.dispatch_worker = Some(
+                    self.exact_run
+                        .start_retained_native_effect(&self.receipt, |attempt_lease| {
+                            tokio::task::spawn_blocking(move || {
+                                let _attempt_lease = attempt_lease;
+                                runtime.block_on(async move {
+                                    #[cfg(test)]
+                                    super::test_hooks::checkpoint(
+                                        hooks.as_ref(),
+                                        super::test_hooks::Point::WorktreeDispatchBeforeWriter,
+                                    )
+                                    .await;
+                                    let (dispatch, lease) = backend.db()
+                                        .record_native_close_retry_retirement_dispatch_with_entry(
+                                            &command, &admitted, &effect,
+                                            || match source_entry.try_acquire_first_effect(&command) {
+                                                WorkerEntryResult::Ran(lease) if std::time::Instant::now() < deadline => Ok(lease),
+                                                _ => Err(crate::db::DbError::CloseFoundationPrecondition(
+                                                    "original native retry source unavailable at Worktree dispatch".into(),
+                                                )),
+                                            },
+                                        ).await;
+                                    if matches!(dispatch, LocalAuthorityResult::DurableFactUnclassified) {
+                                        backend.fatal_local_authority_fence.close(
+                                            "native_retry_worktree_dispatch_release_unclassified",
+                                        );
+                                        // Consume the entire option so its destructor cannot retain
+                                        // a borrow while custody of the source owner is forgotten.
+                                        std::mem::forget(lease);
+                                        std::mem::forget(source_entry);
+                                        return Err(NativeRetryExecutionError::Unclassified);
+                                    }
+                                    drop(lease);
+                                    #[cfg(test)]
+                                    super::test_hooks::checkpoint(
+                                        hooks.as_ref(),
+                                        super::test_hooks::Point::WorktreeDispatchAfterClassifiedRelease,
+                                    )
+                                    .await;
+                                    match dispatch {
+                                        LocalAuthorityResult::DurableFactEstablished(Ok(())) => Ok(()),
+                                        LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
+                                            Err(NativeRetryExecutionError::ResourceFailure(error.to_string()))
+                                        }
+                                        LocalAuthorityResult::DurableFactUnclassified => unreachable!(),
+                                    }
+                                })
+                            })
+                        })
+                        .map_err(|_| NativeCloseApplicationError::FatalAuthority)?,
+                );
                 self.stage = Stage::WorktreeRecordDispatchRunning;
             }
             Stage::WorktreeRecordDispatchRunning => {
@@ -679,10 +687,15 @@ impl RetryCustody {
                                             &effect,
                                             &self.context.as_ref().expect("context").snapshot,
                                         );
-                                        self.physical = Some(continuation.spawn_physical(
-                                            tokio::runtime::Handle::current(),
-                                            probe,
-                                        ));
+                                        self.physical = Some(
+                                            continuation
+                                                .spawn_physical(
+                                                    &self.exact_run,
+                                                    tokio::runtime::Handle::current(),
+                                                    probe,
+                                                )
+                                                .map_err(|_| NativeCloseApplicationError::FatalAuthority)?,
+                                        );
                                         self.stage = Stage::WorktreePhysical;
                                     }
                                     Err(detail) => self.stage = Stage::Failure(detail),
@@ -719,18 +732,25 @@ impl RetryCustody {
                             let hooks = super::test_hooks::Hooks::current();
                             #[cfg(test)]
                             let runtime = tokio::runtime::Handle::current();
-                            self.preparation = Some(tokio::task::spawn_blocking(move || {
-                                let prepared =
-                                    prepare_original_worktree_git_until(&identity, deadline);
-                                #[cfg(test)]
-                                if matches!(&prepared, Ok(Some(_))) {
-                                    runtime.block_on(super::test_hooks::checkpoint(
-                                        hooks.as_ref(),
-                                        super::test_hooks::Point::WorktreePreparationReady,
-                                    ));
-                                }
-                                prepared
-                            }));
+                            self.preparation = Some(
+                                self.exact_run
+                                    .start_retained_native_effect(&self.receipt, |attempt_lease| {
+                                        tokio::task::spawn_blocking(move || {
+                                            let _attempt_lease = attempt_lease;
+                                            let prepared =
+                                                prepare_original_worktree_git_until(&identity, deadline);
+                                            #[cfg(test)]
+                                            if matches!(&prepared, Ok(Some(_))) {
+                                                runtime.block_on(super::test_hooks::checkpoint(
+                                                    hooks.as_ref(),
+                                                    super::test_hooks::Point::WorktreePreparationReady,
+                                                ));
+                                            }
+                                            prepared
+                                        })
+                                    })
+                                    .map_err(|_| NativeCloseApplicationError::FatalAuthority)?,
+                            );
                             self.stage = Stage::WorktreePreparing;
                         } else {
                             self.stage =

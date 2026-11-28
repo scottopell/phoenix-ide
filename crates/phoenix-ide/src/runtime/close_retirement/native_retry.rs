@@ -392,7 +392,7 @@ impl super::RuntimeManager {
     pub(crate) fn spawn_native_retry_tmux_with_source_entry(
         self: &Arc<Self>,
         command: NativeCloseCommand,
-        admitted: NativeCloseRunRef,
+        exact_run: &crate::runtime::close_authority::ExactCloseRunWorker,
         context: NativeCloseRetryExecutionContext,
         effect: CloseSafeRetryEffect,
         live_source: phoenix_core::domain::sm_state::ConvState,
@@ -405,7 +405,10 @@ impl super::RuntimeManager {
         };
         let backend = Arc::clone(self);
         let runtime = Handle::current();
+        let admitted = exact_run.admitted().clone();
+        let custody = exact_run.retain_lease();
         task::spawn_blocking(move || {
+            let _custody = custody;
             runtime.block_on(async {
                 let LossItemIdentity::Opaque(value) = effect.resource.identity() else {
                     return Err(NativeRetryExecutionError::ResourceFailure("tmux identity is not opaque".into()));
@@ -588,14 +591,17 @@ impl super::RuntimeManager {
     pub(crate) fn spawn_native_retry_scope_with_source_entry(
         self: &Arc<Self>,
         command: NativeCloseCommand,
-        admitted: NativeCloseRunRef,
+        exact_run: &crate::runtime::close_authority::ExactCloseRunWorker,
         effect: CloseSafeRetryEffect,
         source_entry: crate::runtime::executor::SourceEntryWorker,
         deadline: std::time::Instant,
     ) -> tokio::task::JoinHandle<Result<(), NativeRetryExecutionError>> {
         let backend = Arc::clone(self);
         let runtime = Handle::current();
+        let admitted = exact_run.admitted().clone();
+        let custody = exact_run.retain_lease();
         task::spawn_blocking(move || {
+            let _custody = custody;
             runtime.block_on(async {
             // Only read-only pre-entry work is cancellable at the original deadline.
             // The mutation below is outside this timeout and retains its source lease

@@ -1752,21 +1752,23 @@ async fn settled_initial_fixture() -> (CloseFixture, phoenix_db::native_close::N
     (fixture, receipt)
 }
 
-async fn admit_initial_continuation(
+async fn admit_initial_continuation_with_attempt_gate(
     fixture: &CloseFixture,
     gate: Arc<Mutex<()>>,
     response: oneshot::Sender<Result<NativeCloseInitialResult, NativeCloseApplicationError>>,
 ) -> (
     native_close::NativeCloseInitialContinuation,
     Arc<crate::runtime::FatalLocalAuthorityFence>,
+    Arc<tokio::sync::Mutex<()>>,
 ) {
     let mut harness = fixture.runtime(true);
     let fence = Arc::clone(&harness.runtime.fatal_local_authority_fence);
     let admitted = harness.runtime.admit_authoritative_effect().unwrap();
+    let backend = CloseFixture::backend(fixture.db.clone());
     let admission = harness
         .runtime
         .admit_native_close_initial(
-            &CloseFixture::backend(fixture.db.clone()),
+            &backend,
             fixture.source.clone(),
             fixture.target.clone(),
             admitted,
@@ -1781,10 +1783,27 @@ async fn admit_initial_continuation(
             continuation,
         } => {
             assert_eq!(continuation.receipt, receipt);
-            (*continuation.into_inner_for_test(), fence)
+            let attempt_gate = backend
+                .close_retirement_execution
+                .gate_for(receipt.admitted.attempt_id.as_str())
+                .await;
+            (*continuation.into_inner_for_test(), fence, attempt_gate)
         }
         _ => panic!("new initial Close must retain its source owner"),
     }
+}
+
+async fn admit_initial_continuation(
+    fixture: &CloseFixture,
+    gate: Arc<Mutex<()>>,
+    response: oneshot::Sender<Result<NativeCloseInitialResult, NativeCloseApplicationError>>,
+) -> (
+    native_close::NativeCloseInitialContinuation,
+    Arc<crate::runtime::FatalLocalAuthorityFence>,
+) {
+    let (continuation, fence, _) =
+        admit_initial_continuation_with_attempt_gate(fixture, gate, response).await;
+    (continuation, fence)
 }
 
 // All captured identity fields are present: classify an absent resolved path,
@@ -3146,8 +3165,8 @@ async fn dropping_continuation_during_inventory_preparation_retains_worker_custo
     let fixture = CloseFixture::new().await;
     let gate = Arc::new(Mutex::new(()));
     let (response, mut reply) = oneshot::channel();
-    let (mut continuation, fence) =
-        admit_initial_continuation(&fixture, Arc::clone(&gate), response).await;
+    let (mut continuation, fence, attempt_gate) =
+        admit_initial_continuation_with_attempt_gate(&fixture, Arc::clone(&gate), response).await;
     let attempt = continuation.receipt.admitted.attempt_id.as_str().to_owned();
 
     assert_eq!(
@@ -3181,6 +3200,7 @@ async fn dropping_continuation_during_inventory_preparation_retains_worker_custo
         .expect("inventory worker must reach its pre-manager barrier")
         .expect("inventory worker must report entry");
     assert_eq!(fence.owner_count(), 2);
+    assert!(Arc::clone(&attempt_gate).try_lock_owned().is_err());
     assert!(Arc::clone(&gate).try_lock_owned().is_err());
     assert!(matches!(
         reply.try_recv(),
@@ -3191,6 +3211,7 @@ async fn dropping_continuation_during_inventory_preparation_retains_worker_custo
     // This current-thread runtime cannot poll the aborted worker until we yield.
     // The reborrow and exact target gate must outlive the dropped continuation.
     assert_eq!(fence.owner_count(), 1);
+    assert!(Arc::clone(&attempt_gate).try_lock_owned().is_err());
     assert!(Arc::clone(&gate).try_lock_owned().is_err());
     tokio::time::timeout(std::time::Duration::from_secs(20), exited)
         .await
@@ -3201,6 +3222,7 @@ async fn dropping_continuation_during_inventory_preparation_retains_worker_custo
         "aborted worker must drop its barrier receiver"
     );
     assert_eq!(fence.owner_count(), 0);
+    assert!(Arc::clone(&attempt_gate).try_lock_owned().is_ok());
     assert!(Arc::clone(&gate).try_lock_owned().is_ok());
     assert!(reply.await.is_err());
     assert_eq!(

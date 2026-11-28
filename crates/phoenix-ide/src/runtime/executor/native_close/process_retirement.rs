@@ -28,11 +28,13 @@ use std::sync::Arc;
 /// away. Only preparation tasks are abortable; entry replies are observations.
 fn spawn_retained_entry(
     backend: Arc<crate::runtime::RuntimeManager>,
+    attempt_lease: Arc<tokio::sync::OwnedMutexGuard<()>>,
     entry: impl std::future::Future<Output = Result<ResourceObserver, NativeInitialStepError>>
         + Send
         + 'static,
 ) -> tokio::task::JoinHandle<Result<ResourceObserver, NativeInitialStepError>> {
     tokio::spawn(async move {
+        let _attempt_lease = attempt_lease;
         let result = match std::panic::AssertUnwindSafe(entry).catch_unwind().await {
             Ok(result) => result,
             Err(_) => Err(NativeInitialStepError::FatalAuthority),
@@ -354,11 +356,18 @@ impl NativeCloseInitialContinuation {
                 let custody = phoenix_tools::browser::session::BrowserRetirementCustody::new(
                     std::sync::Arc::new((source_custody, target_custody)),
                 );
-                progress.worker = Some(tokio::spawn(async move {
-                    backend
-                        .prepare_native_initial_resource(resource, custody)
-                        .await
-                }));
+                progress.worker = Some(
+                    self.exact_run
+                        .start_retained_native_effect(&self.receipt, |attempt_lease| {
+                            tokio::spawn(async move {
+                                let _attempt_lease = attempt_lease;
+                                backend
+                                    .prepare_native_initial_resource(resource, custody)
+                                    .await
+                            })
+                        })
+                        .map_err(|_| NativeCloseApplicationError::FatalAuthority)?,
+                );
                 return Ok(self.phase);
             }
             if !progress
@@ -410,17 +419,23 @@ impl NativeCloseInitialContinuation {
                 .pending_dispatches
                 .pop_front()
                 .expect("prepared process resource retains its first dispatch");
-            progress.entry = Some(spawn_retained_entry(backend, async move {
-                Box::pin(prepared.enter(
-                    &db,
-                    &command,
-                    &receipt,
-                    &durable_source,
-                    &source_entry,
-                    dispatch,
-                ))
-                .await
-            }));
+            progress.entry = Some(
+                self.exact_run
+                    .start_retained_native_effect(&self.receipt, |attempt_lease| {
+                        spawn_retained_entry(backend, attempt_lease, async move {
+                            Box::pin(prepared.enter(
+                                &db,
+                                &command,
+                                &receipt,
+                                &durable_source,
+                                &source_entry,
+                                dispatch,
+                            ))
+                            .await
+                        })
+                    })
+                    .map_err(|_| NativeCloseApplicationError::FatalAuthority)?,
+            );
             return Ok(self.phase);
         }
         if progress.pending.is_none() {
@@ -677,7 +692,9 @@ mod tests {
         ));
         let mut fatal = backend.fatal_local_authority_fence.tx.subscribe();
         let (release, released) = tokio::sync::oneshot::channel();
-        let task = spawn_retained_entry(Arc::clone(&backend), async move {
+        let attempt_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let attempt_lease = Arc::new(Arc::clone(&attempt_gate).lock_owned().await);
+        let task = spawn_retained_entry(Arc::clone(&backend), attempt_lease, async move {
             released.await.unwrap();
             Err(NativeInitialStepError::FatalAuthority)
         });
@@ -685,6 +702,7 @@ mod tests {
         // first-effect writer classification is still pending. No native work.
         drop(task);
         assert!(!backend.fatal_local_authority_fence.is_closed());
+        assert!(Arc::clone(&attempt_gate).try_lock_owned().is_err());
         release.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), fatal.changed())
             .await
