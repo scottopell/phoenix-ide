@@ -22663,10 +22663,13 @@ mod detached_task_worktree_tests {
     #[tokio::test]
     async fn retired_disk_cleanup_endpoint_leaves_worktree_and_registration_intact() {
         use axum::body::{to_bytes, Body};
-        use axum::http::Request;
+        use axum::http::{Request, header::AUTHORIZATION};
+        use phoenix_core::domain::instance_identity::OwnerPassword;
         use tower::ServiceExt;
 
-        let state = super::hard_delete_cascade_tests::make_test_state().await;
+        let mut state = super::hard_delete_cascade_tests::make_test_state().await;
+        state.password = Some(OwnerPassword::parse("disk-test-password".to_string()).unwrap());
+        let owner_bearer = "Bearer disk-test-password";
         let repo = tempfile::tempdir().unwrap();
         git(repo.path(), &["init", "-b", "main"]);
         git(repo.path(), &["config", "user.email", "test@example.com"]);
@@ -22723,6 +22726,7 @@ mod detached_task_worktree_tests {
             .clone()
             .oneshot(
                 Request::get("/api/deployment/disk")
+                    .header(AUTHORIZATION, owner_bearer)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -22743,6 +22747,7 @@ mod detached_task_worktree_tests {
         let response = router
             .oneshot(
                 Request::post("/api/deployment/disk/managed-worktrees/cleanup")
+                    .header(AUTHORIZATION, owner_bearer)
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::json!({ "path": path }).to_string()))
                     .unwrap(),
