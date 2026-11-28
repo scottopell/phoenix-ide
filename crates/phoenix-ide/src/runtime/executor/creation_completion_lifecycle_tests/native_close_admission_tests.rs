@@ -1633,7 +1633,7 @@ async fn aborting_real_native_initial_actor_during_admission_pool_wait_is_fatal(
                 let gates = backend.close_retirement_execution.gates.lock().await;
                 gates.iter().find_map(|(id, gate)| {
                     let gate = gate.upgrade()?;
-                    gate.try_lock().is_err().then(|| id.clone())
+                    gate.try_lock_owned().is_err().then(|| id.clone())
                 })
             };
             if let Some(reserved) = reserved {
