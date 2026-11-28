@@ -1225,9 +1225,6 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 /// `worktree_path`, and cwd untouched. The user keeps the history, sees the
 /// original mode/branch metadata, and can hard-delete when ready.
 ///
-/// Also runs `git worktree prune` once per affected project root to clean
-/// stale worktree bookkeeping.
-///
 /// REQ-BED-031 / REQ-PROJ-015 gate: skip `ContextExhausted` rows and rows whose
 /// `continued_in_conv_id` is set. Their worktree is intentionally preserved
 /// pending a user action (Continue / Abandon / `MarkAsMerged`) or already
@@ -1265,7 +1262,6 @@ where
         }
     };
 
-    let mut pruned_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut terminated = 0usize;
 
     for conv in &work_convs {
@@ -1317,28 +1313,6 @@ where
         let mut terminal = conv.clone();
         terminal.state = db::ConvState::Terminal;
         terminalized.push(terminal);
-
-        // wt_path is always {root}/.phoenix/worktrees/{id} for a real Phoenix
-        // worktree. If the strict predicate fails the row is malformed; skip
-        // pruning for this entry but the Terminal mark is already applied.
-        let project_root =
-            crate::git_ops::repo_root_from_phoenix_worktree(std::path::Path::new(wt_path))
-                .map(|p| p.to_string_lossy().to_string());
-
-        if let Some(ref root) = project_root {
-            // Prune stale worktrees in this project root (once per root).
-            // Hygiene only — does not depend on or affect the conv row.
-            if pruned_roots.insert(root.clone()) {
-                let root_path = std::path::PathBuf::from(root);
-                if let Err(e) = phoenix_core::git::command()
-                    .args(["worktree", "prune"])
-                    .current_dir(&root_path)
-                    .output()
-                {
-                    tracing::debug!(root = %root, error = %e, "git worktree prune failed");
-                }
-            }
-        }
     }
 
     if terminated > 0 {
@@ -1349,315 +1323,7 @@ where
         );
     }
 
-    reclaim_unowned_worktrees(db, admit).await;
     terminalized
-}
-
-fn submodules_have_ignored_evidence(worktree_path: &std::path::Path) -> Result<bool, String> {
-    let submodules = phoenix_core::git::command()
-        .args(["submodule", "status", "--recursive"])
-        .current_dir(worktree_path)
-        .output()
-        .map_err(|error| format!("submodule inventory failed to start: {error}"))?;
-    if !submodules.status.success() {
-        return Err(format!(
-            "submodule inventory failed: {}",
-            String::from_utf8_lossy(&submodules.stderr).trim()
-        ));
-    }
-    let submodules = String::from_utf8(submodules.stdout)
-        .map_err(|error| format!("submodule inventory is not UTF-8: {error}"))?;
-    for line in submodules.lines() {
-        let Some(relative) = line.split_ascii_whitespace().nth(1) else {
-            continue;
-        };
-        let submodule_path = worktree_path.join(relative);
-        if line.starts_with('-') {
-            match std::fs::read_dir(&submodule_path) {
-                Ok(mut entries) => {
-                    if entries.next().is_some() {
-                        return Ok(true);
-                    }
-                    continue;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(format!(
-                        "cannot inspect uninitialized submodule {relative}: {error}"
-                    ));
-                }
-            }
-        }
-        let ignored = phoenix_core::git::command()
-            .args([
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "-z",
-            ])
-            .current_dir(submodule_path)
-            .output()
-            .map_err(|error| format!("submodule ignored-file inventory failed: {error}"))?;
-        if !ignored.status.success() {
-            return Err(format!(
-                "submodule ignored-file inventory failed for {relative}: {}",
-                String::from_utf8_lossy(&ignored.stderr).trim()
-            ));
-        }
-        if ignored.stdout.iter().any(|byte| *byte != 0) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn verify_registered_phoenix_worktree(
-    repo_root: &std::path::Path,
-    worktree_path: &std::path::Path,
-) -> Result<(), String> {
-    for path in [
-        repo_root.join(".phoenix"),
-        repo_root.join(".phoenix/worktrees"),
-        worktree_path.to_path_buf(),
-    ] {
-        let metadata = std::fs::symlink_metadata(&path)
-            .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-        if metadata.file_type().is_symlink() {
-            return Err(format!(
-                "refusing symlinked Phoenix worktree path: {}",
-                path.display()
-            ));
-        }
-    }
-
-    let listed = phoenix_core::git::command()
-        .args(["worktree", "list", "--porcelain"])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|error| format!("git worktree inventory failed to start: {error}"))?;
-    if !listed.status.success() {
-        return Err(format!(
-            "git worktree inventory failed: {}",
-            String::from_utf8_lossy(&listed.stderr).trim()
-        ));
-    }
-    let expected = std::fs::canonicalize(worktree_path)
-        .map_err(|error| format!("cannot canonicalize worktree path: {error}"))?;
-    let registered = String::from_utf8(listed.stdout)
-        .map_err(|error| format!("git worktree inventory is not UTF-8: {error}"))?
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree "))
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .any(|path| path == expected);
-    if !registered {
-        return Err("path is not registered as a Git worktree".to_string());
-    }
-    Ok(())
-}
-
-/// Reclaim a clean Phoenix worktree whose persisted scope has no owner.
-/// Dirty or unreadable worktrees are retained so startup recovery cannot erase
-/// uncommitted evidence.
-fn reclaim_unowned_worktree(worktree_path: &std::path::Path) -> Result<bool, String> {
-    let Some(repo_root) = crate::git_ops::repo_root_from_phoenix_worktree(worktree_path) else {
-        return Err("path is not a canonical Phoenix worktree".to_string());
-    };
-    verify_registered_phoenix_worktree(&repo_root, worktree_path)?;
-
-    let status = phoenix_core::git::command()
-        .args([
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ])
-        .current_dir(worktree_path)
-        .output()
-        .map_err(|error| format!("git status failed to start: {error}"))?;
-    if !status.status.success() {
-        return Err(format!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&status.stderr).trim()
-        ));
-    }
-    if !status.stdout.is_empty() {
-        return Ok(false);
-    }
-
-    let ignored = phoenix_core::git::command()
-        .args([
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "-z",
-        ])
-        .current_dir(worktree_path)
-        .output()
-        .map_err(|error| format!("ignored-file inventory failed to start: {error}"))?;
-    if !ignored.status.success() {
-        return Err(format!(
-            "ignored-file inventory failed: {}",
-            String::from_utf8_lossy(&ignored.stderr).trim()
-        ));
-    }
-
-    if submodules_have_ignored_evidence(worktree_path)? {
-        return Ok(false);
-    }
-    let ignored_paths = ignored
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|p| !p.is_empty());
-    if ignored_paths
-        .clone()
-        .any(|path| !path.starts_with(b"target/"))
-    {
-        return Ok(false);
-    }
-
-    // The repository root's target/ is the sole disposable ignored subtree.
-    // Every other ignored path is treated as user evidence and retained.
-    if ignored_paths.count() > 0 {
-        crate::git_ops::run_git(worktree_path, &["clean", "-fdX", "--", "target"])
-            .map_err(|error| format!("ignored build-output cleanup failed: {error}"))?;
-    }
-    let path = worktree_path.to_string_lossy().into_owned();
-    // Git requires --force to remove an otherwise-clean worktree containing an
-    // initialized submodule. The status and ignored-file gates above establish
-    // that neither the root checkout nor any submodule contains user evidence.
-    crate::git_ops::run_git(&repo_root, &["worktree", "remove", &path, "--force"])
-        .map_err(|error| format!("git worktree remove refused: {error}"))?;
-
-    Ok(true)
-}
-
-fn add_physical_project_worktrees(
-    projects: &[db::Project],
-    by_path: &mut std::collections::BTreeMap<String, Vec<db::Conversation>>,
-) {
-    for project in projects {
-        let worktrees_dir = std::path::Path::new(&project.canonical_path)
-            .join(".phoenix")
-            .join("worktrees");
-        let entries = match std::fs::read_dir(&worktrees_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                tracing::warn!(path = %worktrees_dir.display(), %error, "failed to inventory Phoenix worktree directory");
-                continue;
-            }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                by_path
-                    .entry(path.to_string_lossy().into_owned())
-                    .or_default();
-            }
-        }
-    }
-}
-
-async fn reclaim_unowned_worktrees<Admission, Guard>(db: &Database, admit: &mut Admission)
-where
-    Admission: FnMut() -> Result<Guard, ()>,
-{
-    let conversations = match db.managed_worktree_conversations().await {
-        Ok(conversations) => conversations,
-        Err(error) => {
-            tracing::warn!(%error, "failed to inventory managed worktrees for startup reclamation");
-            return;
-        }
-    };
-
-    let mut by_path: std::collections::BTreeMap<String, Vec<db::Conversation>> =
-        std::collections::BTreeMap::new();
-    for conv in conversations {
-        if let Some(path) = conv.conv_mode.worktree_path() {
-            by_path.entry(path.to_string()).or_default().push(conv);
-        }
-    }
-
-    let projects = match db.list_projects().await {
-        Ok(projects) => projects,
-        Err(error) => {
-            tracing::warn!(%error, "failed to inventory project roots for startup reclamation");
-            return;
-        }
-    };
-    add_physical_project_worktrees(&projects, &mut by_path);
-
-    let mut reclaimed = 0usize;
-    let mut quarantined = 0usize;
-    for (path, owners) in by_path {
-        let Ok(_owner) = admit() else {
-            return;
-        };
-        let mut retained = false;
-        for owner in &owners {
-            match crate::runtime::conversation_retains_work_scope_for_reclamation(db, owner).await {
-                Ok(true) => {
-                    retained = true;
-                    break;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(%error, conversation_id = %owner.id, "failed to classify startup work-scope owner");
-                    retained = true;
-                    break;
-                }
-            }
-        }
-        if retained {
-            continue;
-        }
-        let worktree = std::path::PathBuf::from(&path);
-        if !worktree.exists() {
-            continue;
-        }
-        let worktree_for_cleanup = worktree.clone();
-        match tokio::task::spawn_blocking(move || reclaim_unowned_worktree(&worktree_for_cleanup))
-            .await
-        {
-            Ok(Ok(true)) => {
-                reclaimed += 1;
-                tracing::info!(worktree = %worktree.display(), "reclaimed unowned Phoenix worktree");
-            }
-            Ok(Ok(false)) => {
-                quarantined += 1;
-                tracing::warn!(
-                    worktree = %worktree.display(),
-                    "retaining dirty unowned Phoenix worktree for manual recovery"
-                );
-            }
-            Ok(Err(error)) => {
-                quarantined += 1;
-                tracing::warn!(
-                    worktree = %worktree.display(),
-                    %error,
-                    "retaining unowned Phoenix worktree because safe reclamation failed"
-                );
-            }
-            Err(error) => {
-                quarantined += 1;
-                tracing::warn!(
-                    worktree = %worktree.display(),
-                    %error,
-                    "retaining unowned Phoenix worktree because reclamation task failed"
-                );
-            }
-        }
-    }
-
-    if reclaimed > 0 || quarantined > 0 {
-        tracing::info!(
-            reclaimed,
-            quarantined,
-            "startup worktree reclamation complete"
-        );
-    }
 }
 
 /// REQ-PROJ-034a: backfill projects whose `main_ref` is the legacy literal
@@ -2174,11 +1840,29 @@ mod reconcile_worktrees_tests {
         let (wt_path, mode) = work_mode_at(&repo_root, conv_id, "task-24696-c");
         seed_work_conv(&db, conv_id, conv_id, &wt_path, &mode, &project.id).await;
 
-        // Default state after create is Idle; no continued_in_conv_id set.
-        // wt_path dir missing on disk.
-        assert!(!std::path::Path::new(&wt_path).exists());
+        add_worktree(&repo_root, &wt_path, "task-24696-c");
+        std::fs::remove_dir_all(&wt_path).unwrap();
+        let configured = phoenix_core::git::command()
+            .args(["config", "gc.worktreePruneExpire", "now"])
+            .current_dir(&repo_root)
+            .status()
+            .unwrap();
+        assert!(configured.success());
+        let registrations = || {
+            let output = phoenix_core::git::command()
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(&repo_root)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let before = registrations();
+        assert!(before.lines().any(|line| line.starts_with("prunable")));
 
         reconcile_worktrees(&db).await;
+
+        assert_eq!(registrations(), before);
 
         let after = db.get_conversation(conv_id).await.unwrap();
         assert!(
@@ -2321,7 +2005,7 @@ mod reconcile_worktrees_tests {
     }
 
     #[tokio::test]
-    async fn reclaims_clean_history_scope_after_handoff_chain_terminates() {
+    async fn retains_clean_history_scope_after_handoff_chain_terminates() {
         let (_git_tmp, repo_root) = init_repo();
         let db = fresh_db().await;
         let project = db
@@ -2347,15 +2031,15 @@ mod reconcile_worktrees_tests {
 
         reconcile_worktrees(&db).await;
 
-        assert!(!std::path::Path::new(&wt_path).exists());
+        assert!(std::path::Path::new(&wt_path).exists());
         assert!(branch_exists(&repo_root, "task-clean-reclaim"));
 
         reconcile_worktrees(&db).await;
-        assert!(!std::path::Path::new(&wt_path).exists());
+        assert!(std::path::Path::new(&wt_path).exists());
     }
 
     #[tokio::test]
-    async fn explore_history_continuation_reclaims_worktree_but_preserves_branch() {
+    async fn retains_worktree_and_branch_for_explore_history_continuation() {
         let (_git_tmp, repo_root) = init_repo();
         let db = fresh_db().await;
         let project = db
@@ -2391,7 +2075,7 @@ mod reconcile_worktrees_tests {
 
         reconcile_worktrees(&db).await;
 
-        assert!(!std::path::Path::new(&wt_path).exists());
+        assert!(std::path::Path::new(&wt_path).exists());
         let branch_exists = phoenix_core::git::command()
             .args([
                 "show-ref",
@@ -2405,7 +2089,7 @@ mod reconcile_worktrees_tests {
             .success();
         assert!(
             branch_exists,
-            "startup reclamation must preserve the original owner's branch"
+            "reconciliation must preserve the original owner's branch"
         );
     }
 
@@ -2459,9 +2143,12 @@ mod reconcile_worktrees_tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(external_root, &link).unwrap();
 
-        let result = reclaim_unowned_worktree(&link);
+        reconcile_worktrees(&db).await;
 
-        assert!(result.is_err());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(
             std::fs::read_to_string(external_root.join("target/evidence")).unwrap(),
             "keep"
@@ -2469,7 +2156,7 @@ mod reconcile_worktrees_tests {
     }
 
     #[tokio::test]
-    async fn reclaims_rowless_physical_worktree() {
+    async fn retains_rowless_physical_worktree() {
         let (_git_tmp, repo_root) = init_repo();
         let db = fresh_db().await;
         db.find_or_create_project(repo_root.to_str().unwrap())
@@ -2512,7 +2199,7 @@ mod reconcile_worktrees_tests {
 
         reconcile_worktrees(&db).await;
 
-        assert!(!std::path::Path::new(&wt_path).exists());
+        assert!(std::path::Path::new(&wt_path).exists());
         let branch_exists = phoenix_core::git::command()
             .args([
                 "show-ref",
@@ -2531,7 +2218,7 @@ mod reconcile_worktrees_tests {
     }
 
     #[tokio::test]
-    async fn reclaims_history_scope_with_ignored_build_artifacts() {
+    async fn retains_history_scope_with_ignored_build_artifacts() {
         let (_git_tmp, repo_root) = init_repo();
         let db = fresh_db().await;
         let project = db
@@ -2577,7 +2264,11 @@ mod reconcile_worktrees_tests {
 
         reconcile_worktrees(&db).await;
 
-        assert!(!std::path::Path::new(&wt_path).exists());
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&wt_path).join("target/artifact"))
+                .unwrap(),
+            "disposable"
+        );
     }
 
     #[tokio::test]
@@ -2638,7 +2329,7 @@ mod reconcile_worktrees_tests {
     }
 
     #[tokio::test]
-    async fn reclaims_history_scope_with_clean_initialized_submodule() {
+    async fn retains_history_scope_with_clean_initialized_submodule() {
         let (_git_tmp, repo_root) = init_repo();
         let submodule_tmp = tempfile::tempdir().unwrap();
         let submodule_root = submodule_tmp.path();
@@ -2721,7 +2412,7 @@ mod reconcile_worktrees_tests {
 
         reconcile_worktrees(&db).await;
 
-        assert!(!std::path::Path::new(&wt_path).exists());
+        assert!(std::path::Path::new(&wt_path).exists());
     }
 
     #[tokio::test]
