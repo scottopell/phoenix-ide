@@ -7005,11 +7005,25 @@ fn bind_deletion_entry_to_private_slot_with_executor<E: WorktreeMutationExecutor
 }
 
 #[cfg(unix)]
-fn remove_directory_contents_at(directory: &std::os::fd::OwnedFd) -> Result<(), String> {
-    remove_directory_contents_at_with_hook(directory, &mut |_, _| {})
+struct RetainedTombstoneMutationExecutor<'a> {
+    root: &'a OwnedDeletionSlot,
+    object: &'a OwnedDeletionSlot,
 }
 
 #[cfg(unix)]
+impl WorktreeMutationExecutor for RetainedTombstoneMutationExecutor<'_> {
+    fn execute<T, F>(&mut self, effect: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        self.root.validate()?;
+        self.object.validate()?;
+        effect()
+    }
+}
+
+#[cfg(all(test, unix))]
 fn remove_directory_contents_at_with_hook<H>(
     directory: &std::os::fd::OwnedFd,
     after_inspection: &mut H,
@@ -7029,7 +7043,7 @@ fn check_directory_deletion_deadline(deadline: Option<std::time::Instant>) -> Re
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_lines)]
 fn remove_directory_contents_at_with_hook_and_deadline<H>(
     directory: &std::os::fd::OwnedFd,
@@ -7676,14 +7690,6 @@ fn resume_final_worktree_tombstone(
 }
 
 #[cfg(unix)]
-#[allow(
-    clippy::useless_conversion,
-    reason = "libc stat device width differs across supported Unix targets"
-)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "exhaustive recovery keeps every persisted tombstone state and authority check visible"
-)]
 fn resume_final_worktree_tombstone_with_writer_probe<F>(
     tombstone: &CloseWorktreeFinalTombstone,
     identity: &WorktreeIdentity,
@@ -7692,6 +7698,35 @@ fn resume_final_worktree_tombstone_with_writer_probe<F>(
 ) -> FinalTombstoneRecovery
 where
     F: FnOnce(&Path) -> Result<bool, String>,
+{
+    resume_final_worktree_tombstone_with_custody_hook(
+        tombstone,
+        identity,
+        confirmed,
+        writer_probe,
+        || {},
+    )
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::useless_conversion,
+    reason = "libc stat device width differs across supported Unix targets"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exhaustive recovery keeps every persisted tombstone state and authority check visible"
+)]
+fn resume_final_worktree_tombstone_with_custody_hook<F, H>(
+    tombstone: &CloseWorktreeFinalTombstone,
+    identity: &WorktreeIdentity,
+    confirmed: &CloseRetirementSnapshot,
+    writer_probe: F,
+    before_delete: H,
+) -> FinalTombstoneRecovery
+where
+    F: FnOnce(&Path) -> Result<bool, String>,
+    H: FnOnce(),
 {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
@@ -7777,6 +7812,31 @@ where
     ) {
         return FinalTombstoneRecovery::Residual(detail);
     }
+    let root_identity = DeletionEntryIdentity::from_stat(&root_stat);
+    let Some(parent) = tombstone.root.parent() else {
+        return FinalTombstoneRecovery::Residual("recorded final tombstone has no parent".into());
+    };
+    let root_parent = match open_deletion_parent(parent) {
+        Ok(parent) => parent,
+        Err(detail) => return FinalTombstoneRecovery::Residual(detail),
+    };
+    let Some(root_file_name) = tombstone.root.file_name() else {
+        return FinalTombstoneRecovery::Residual(
+            "recorded final tombstone path has no name".into(),
+        );
+    };
+    let root_name = match CString::new(root_file_name.as_bytes()) {
+        Ok(name) => name,
+        Err(_) => {
+            return FinalTombstoneRecovery::Residual(
+                "recorded final tombstone name contains NUL".into(),
+            );
+        }
+    };
+    let root_witness = match OwnedDeletionSlot::capture(&root_parent, &root_name, root_identity) {
+        Ok(witness) => witness,
+        Err(detail) => return FinalTombstoneRecovery::Residual(detail),
+    };
     let name = CString::new("object").expect("static name contains no NUL");
     let (expected_object_device, expected_object_inode) = match (
         tombstone.object_device,
@@ -7892,6 +7952,12 @@ where
             "recorded final tombstone object was replaced; preserved for manual repair".to_string(),
         );
     }
+    let object_identity = DeletionEntryIdentity::from_stat(&object_stat);
+    let object_witness =
+        match OwnedDeletionSlot::capture(&root_witness.retained, &name, object_identity) {
+            Ok(witness) => witness,
+            Err(detail) => return FinalTombstoneRecovery::Residual(detail),
+        };
     let object = tombstone.root.join("object");
     if observe_worktree_fingerprint(&object).as_deref() != Some(expected_identity) {
         return FinalTombstoneRecovery::Residual("recorded final tombstone object does not match captured worktree identity; preserved for manual repair".to_string());
@@ -7899,17 +7965,36 @@ where
     if let Err(detail) = inspect_retained_before_deletion(identity, &object, confirmed) {
         return FinalTombstoneRecovery::Residual(detail);
     }
-    if let Err(detail) = remove_directory_contents_at(&object_fd) {
+    before_delete();
+    if let Err(detail) = root_witness
+        .validate()
+        .and_then(|()| object_witness.validate())
+    {
         return FinalTombstoneRecovery::Residual(detail);
     }
-    // SAFETY: unlinkat is rooted at verified root and targets its fixed object name.
-    if unsafe { libc::unlinkat(root_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
+    if let Err(detail) = remove_directory_contents_at_with_hook_and_deadline_with_executor(
+        &object_witness.retained,
+        &mut |_, _| {},
+        None,
+        &mut RetainedTombstoneMutationExecutor {
+            root: &root_witness,
+            object: &object_witness,
+        },
+    ) {
+        return FinalTombstoneRecovery::Residual(detail);
+    }
+    if let Err(detail) = root_witness
+        .validate()
+        .and_then(|()| object_witness.validate())
+    {
+        return FinalTombstoneRecovery::Residual(detail);
+    }
+    if let Err(detail) = object_witness.unlink(None) {
         return FinalTombstoneRecovery::Residual(format!(
-            "cannot remove recorded final tombstone object: {}",
-            std::io::Error::last_os_error()
+            "cannot remove recorded final tombstone object: {detail}"
         ));
     }
-    match std::fs::remove_dir(&tombstone.root) {
+    match root_witness.unlink(None) {
         Ok(()) => FinalTombstoneRecovery::Completed,
         Err(error) => FinalTombstoneRecovery::Residual(format!(
             "cannot remove empty recorded final tombstone: {error}"
@@ -12494,12 +12579,12 @@ mod tests {
                     scope: scope.clone(),
                     inventory: super::CloseOwnedResourceInventory {
                         worktree: None,
-                        work_scopes: Default::default(),
-                        bash_process_groups: Default::default(),
-                        tmux_servers: Default::default(),
-                        pty_sessions: Default::default(),
-                        browser_sessions: Default::default(),
-                        equivalent_live_resources: Default::default(),
+                        work_scopes: std::collections::BTreeSet::new(),
+                        bash_process_groups: std::collections::BTreeSet::new(),
+                        tmux_servers: std::collections::BTreeSet::new(),
+                        pty_sessions: std::collections::BTreeSet::new(),
+                        browser_sessions: std::collections::BTreeSet::new(),
+                        equivalent_live_resources: std::collections::BTreeSet::new(),
                     },
                 }],
             })
@@ -19331,6 +19416,78 @@ mod tests {
             "{recovery:?}"
         );
         assert!(!recorded.root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_tombstone_object_moved_after_verification_is_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        initialize_repository(&target);
+        std::fs::write(target.join("original"), "original\n").unwrap();
+        run_git(&target, &["add", "original"]);
+        run_git(&target, &["commit", "--quiet", "-m", "original"]);
+        let identity = inspection_identity(&target);
+        let confirmed = test_worktree_snapshot(&identity, &target);
+        let recorded = std::sync::Mutex::new(None::<CloseWorktreeFinalTombstone>);
+
+        let error = remove_identity_bound_directory(
+            &target,
+            None,
+            identity.fingerprint().as_str(),
+            |path| {
+                observe_worktree_fingerprint(path)
+                    .ok_or_else(|| "missing worktree identity".to_string())
+            },
+            |_| {},
+            |root, (device, inode), object| {
+                let mut recorded = recorded.lock().unwrap();
+                if let Some((object_device, object_inode)) = object {
+                    let binding = recorded.as_mut().expect("root bound before object");
+                    binding.object_device = Some(object_device);
+                    binding.object_inode = Some(object_inode);
+                    Err("injected failure after final rename".to_string())
+                } else {
+                    *recorded = Some(CloseWorktreeFinalTombstone {
+                        root: root.to_path_buf(),
+                        device,
+                        inode,
+                        object_device: None,
+                        object_inode: None,
+                    });
+                    Ok(())
+                }
+            },
+            |_, _| Ok(()),
+            "test directory",
+        )
+        .unwrap_err();
+        assert!(error.contains("injected failure"));
+        let recorded = recorded.into_inner().unwrap().unwrap();
+        let displaced = temp.path().join("displaced-object");
+        let replacement_marker = recorded.root.join("object").join("replacement-marker");
+
+        let recovery = super::resume_final_worktree_tombstone_with_custody_hook(
+            &recorded,
+            &identity,
+            &confirmed,
+            |_| Ok(false),
+            || {
+                std::fs::rename(recorded.root.join("object"), &displaced).unwrap();
+                std::fs::create_dir(recorded.root.join("object")).unwrap();
+                std::fs::write(&replacement_marker, "preserve\n").unwrap();
+            },
+        );
+
+        assert!(matches!(recovery, FinalTombstoneRecovery::Residual(_)));
+        assert_eq!(
+            std::fs::read_to_string(displaced.join("original")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(replacement_marker).unwrap(),
+            "preserve\n"
+        );
     }
 
     #[cfg(unix)]
