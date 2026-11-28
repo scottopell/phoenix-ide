@@ -106,13 +106,10 @@ pub(crate) fn inspect_worktree(scope: &str, path: &Path) -> Vec<Blocker> {
         Err(error) => blockers.extend(incomplete(scope, path, error)),
     }
 
-    match git(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
-        Ok(head) => {
-            let head = String::from_utf8_lossy(&head).trim().to_string();
-            blockers.extend(unreachable(scope, path, &head));
-        }
-        // Unborn HEAD: no commit can be lost.
-        Err(_) => {}
+    // An unborn HEAD fails rev-parse and has no commit to lose.
+    if let Ok(head) = git(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+        let head = String::from_utf8_lossy(&head).trim().to_string();
+        blockers.extend(unreachable(scope, path, &head));
     }
     blockers
 }

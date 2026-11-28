@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use inspect::inspect_worktree;
 
-/// One Git worktree registered to an attached WorkScope.
+/// One Git worktree registered to an attached `WorkScope`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorktreeTarget {
     pub scope: String,
@@ -120,6 +120,45 @@ pub(crate) fn close_worktrees(
         running_owned_processes: processes.running(),
     };
 
+    let blockers = inspect_targets(targets);
+    if !blockers.is_empty() {
+        return blocked(blockers);
+    }
+
+    if let Err(error) = processes.stop_all() {
+        return blocked(vec![Blocker {
+            scope: String::new(),
+            kind: BlockerKind::OwnedProcessStopFailed,
+            item: "owned processes".into(),
+            detail: Some(error),
+        }]);
+    }
+
+    let (moved, mut blockers) = move_aside(targets);
+    if blockers.is_empty() {
+        blockers = recheck_moved(&moved, probe);
+    }
+    if !blockers.is_empty() {
+        for target in &moved {
+            if target.original.symlink_metadata().is_err()
+                && std::fs::rename(&target.retirement, &target.original).is_ok()
+            {
+                continue;
+            }
+            blockers.push(occupied(target));
+        }
+        return blocked(blockers);
+    }
+
+    let residual = delete_moved(targets, &moved);
+    if residual.is_empty() {
+        CloseOutcome::Closed
+    } else {
+        blocked(residual)
+    }
+}
+
+fn inspect_targets(targets: &[WorktreeTarget]) -> Vec<Blocker> {
     let mut blockers = Vec::new();
     for target in targets {
         match locate(target) {
@@ -135,71 +174,56 @@ pub(crate) fn close_worktrees(
             Location::Missing => blockers.extend(inspect::missing_worktree(target)),
         }
     }
-    if !blockers.is_empty() {
-        return blocked(blockers);
-    }
+    blockers
+}
 
-    if let Err(error) = processes.stop_all() {
-        return blocked(vec![Blocker {
-            scope: String::new(),
-            kind: BlockerKind::OwnedProcessStopFailed,
-            item: "owned processes".into(),
-            detail: Some(error),
-        }]);
-    }
-
+/// Returns the targets now at their retirement path, and a blocker if a move failed.
+fn move_aside(targets: &[WorktreeTarget]) -> (Vec<&WorktreeTarget>, Vec<Blocker>) {
     let mut moved = Vec::new();
     for target in targets {
         match locate(target) {
-            Location::Original => match std::fs::rename(&target.original, &target.retirement) {
-                Ok(()) => moved.push(target),
-                Err(error) => {
-                    blockers.push(Blocker {
+            Location::Original => {
+                if let Err(error) = std::fs::rename(&target.original, &target.retirement) {
+                    let blocker = Blocker {
                         scope: target.scope.clone(),
                         kind: BlockerKind::InspectionIncomplete,
                         item: target.original.display().to_string(),
                         detail: Some(format!("move aside failed: {error}")),
-                    });
-                    break;
+                    };
+                    return (moved, vec![blocker]);
                 }
-            },
+                moved.push(target);
+            }
             Location::Retirement => moved.push(target),
             Location::Missing => {}
         }
     }
+    (moved, Vec::new())
+}
 
-    if blockers.is_empty() {
-        for target in &moved {
-            for writer in probe.positive_writers(&target.retirement) {
-                blockers.push(Blocker {
-                    scope: target.scope.clone(),
-                    kind: BlockerKind::ExternalWriter,
-                    item: writer.pid.to_string(),
-                    detail: Some(format!(
-                        "{} holds {}",
-                        writer.executable.as_deref().unwrap_or("unknown executable"),
-                        writer.matched_path.display()
-                    )),
-                });
-            }
-            blockers.extend(inspect_worktree(&target.scope, &target.retirement));
+fn recheck_moved(moved: &[&WorktreeTarget], probe: &dyn WriterProbe) -> Vec<Blocker> {
+    let mut blockers = Vec::new();
+    for target in moved {
+        for writer in probe.positive_writers(&target.retirement) {
+            blockers.push(Blocker {
+                scope: target.scope.clone(),
+                kind: BlockerKind::ExternalWriter,
+                item: writer.pid.to_string(),
+                detail: Some(format!(
+                    "{} holds {}",
+                    writer.executable.as_deref().unwrap_or("unknown executable"),
+                    writer.matched_path.display()
+                )),
+            });
         }
+        blockers.extend(inspect_worktree(&target.scope, &target.retirement));
     }
+    blockers
+}
 
-    if !blockers.is_empty() {
-        for target in &moved {
-            if target.original.symlink_metadata().is_err()
-                && std::fs::rename(&target.retirement, &target.original).is_ok()
-            {
-                continue;
-            }
-            blockers.push(occupied(target));
-        }
-        return blocked(blockers);
-    }
-
+fn delete_moved(targets: &[WorktreeTarget], moved: &[&WorktreeTarget]) -> Vec<Blocker> {
     let mut residual = Vec::new();
-    for target in &moved {
+    for target in moved {
         if let Err(error) = std::fs::remove_dir_all(&target.retirement) {
             residual.push(Blocker {
                 scope: target.scope.clone(),
@@ -219,11 +243,7 @@ pub(crate) fn close_worktrees(
             });
         }
     }
-    if residual.is_empty() {
-        CloseOutcome::Closed
-    } else {
-        blocked(residual)
-    }
+    residual
 }
 
 fn occupied(target: &WorktreeTarget) -> Blocker {
