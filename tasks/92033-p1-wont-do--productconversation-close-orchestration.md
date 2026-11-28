@@ -22,3 +22,7 @@ Next implementation must be runtime-owned and structural:
 4. Retire one sealed inventory resource at a time and record proof/residual immediately. Leave final History/outcome/FTS publication to task 92032.
 
 The specific rejected interleavings are documented by the immutable review in this conversation: idle projection with a live direct-turn owner; direct-turn acceptance after settlement begins; and replay of a stale displayed generation/fingerprint after workspace mutation.
+
+## Superseded
+
+Superseded by ADR-300: Close no longer has durable settlement, admission fences, or crash recovery of pending obligations. See tasks 32006-32010.
