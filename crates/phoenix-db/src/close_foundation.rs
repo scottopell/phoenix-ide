@@ -5522,12 +5522,18 @@ impl Database {
                  attempt_id, scope, inspection_generation, inspection_fingerprint,
                  resource_kind, identity_kind, identity_codec, identity_value,
                  administrative_dir_codec, administrative_dir_value,
-                 administrative_dir_incarnation, planned_at_us
+                 administrative_dir_incarnation, planned_at_us,
+                 final_tombstone_root_codec, final_tombstone_root_value,
+                 final_tombstone_root_device, final_tombstone_root_inode,
+                 final_tombstone_object_device, final_tombstone_object_inode
              )
              SELECT plan.attempt_id, plan.scope, ?3, ?4, plan.resource_kind,
                     plan.identity_kind, plan.identity_codec, plan.identity_value,
                     plan.administrative_dir_codec, plan.administrative_dir_value,
-                    plan.administrative_dir_incarnation, plan.planned_at_us
+                    plan.administrative_dir_incarnation, plan.planned_at_us,
+                    plan.final_tombstone_root_codec, plan.final_tombstone_root_value,
+                    plan.final_tombstone_root_device, plan.final_tombstone_root_inode,
+                    plan.final_tombstone_object_device, plan.final_tombstone_object_inode
              FROM close_worktree_cleanup_plans plan
              WHERE plan.attempt_id = ?1
                AND plan.inspection_generation = ?2
@@ -22265,6 +22271,13 @@ mod tests {
         })
         .await
         .unwrap();
+        let tombstone = CloseWorktreeFinalTombstone {
+            root: std::path::PathBuf::from("/tmp/dispatched-absence-tombstone"),
+            device: 1,
+            inode: 2,
+            object_device: Some(1),
+            object_inode: Some(3),
+        };
         let cleanup_dir = std::path::PathBuf::from("/tmp/dispatched-absence-admin");
         db.record_close_worktree_cleanup_plan(RecordCloseWorktreeCleanupPlanRequest {
             attempt_id: attempt.clone(),
@@ -22273,6 +22286,29 @@ mod tests {
             resource: worktree.resource.clone(),
             administrative_dir: cleanup_dir.clone(),
             administrative_dir_incarnation: "admin-cleanup-v1".to_string(),
+        })
+        .await
+        .unwrap();
+        db.bind_close_worktree_final_tombstone(BindCloseWorktreeFinalTombstoneRequest {
+            attempt_id: attempt.clone(),
+            snapshot: snapshot.clone(),
+            scope: scope.clone(),
+            resource: worktree.resource.clone(),
+            tombstone: CloseWorktreeFinalTombstone {
+                object_device: None,
+                object_inode: None,
+                ..tombstone.clone()
+            },
+        })
+        .await
+        .unwrap();
+        db.bind_close_worktree_final_tombstone_object(BindCloseWorktreeFinalTombstoneObjectRequest {
+            attempt_id: attempt.clone(),
+            snapshot: snapshot.clone(),
+            scope: scope.clone(),
+            resource: worktree.resource.clone(),
+            object_device: tombstone.object_device.unwrap(),
+            object_inode: tombstone.object_inode.unwrap(),
         })
         .await
         .unwrap();
@@ -22379,7 +22415,7 @@ mod tests {
             Some(CloseWorktreeCleanupPlan {
                 administrative_dir: cleanup_dir,
                 administrative_dir_incarnation: "admin-cleanup-v1".to_string(),
-                final_tombstone: None,
+                final_tombstone: Some(tombstone),
             }),
         );
         assert!(db
