@@ -21,6 +21,7 @@ use phoenix_core::domain::db_schema::SourceToolCall;
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use phoenix_db::native_close::NativeCloseInitialResult;
 use phoenix_db::workflow::LocalAuthorityResult;
+use tokio::sync::oneshot;
 
 fn terminal_run_outcome_is_compatible(
     status: phoenix_core::domain::close::CloseRunStatus,
@@ -158,37 +159,43 @@ impl Drop for AdmittedInitialContinuation {
     }
 }
 
-struct InitialAdmissionCustody {
-    admitted: crate::runtime::AdmittedOperation,
-    attempt_owner: crate::runtime::close_authority::CloseAttemptOwner,
-    target_gate: tokio::sync::OwnedMutexGuard<()>,
-    response: Option<
-        tokio::sync::oneshot::Sender<Result<NativeCloseInitialResult, NativeCloseApplicationError>>,
-    >,
+pub(super) struct NativeAdmissionCustody<R> {
+    pub(super) admitted: crate::runtime::AdmittedOperation,
+    pub(super) attempt_owner: crate::runtime::close_authority::CloseAttemptOwner,
+    pub(super) target_gate: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) response: Option<oneshot::Sender<Result<R, NativeCloseApplicationError>>>,
 }
 
-struct ArmedInitialAdmission(Option<Box<InitialAdmissionCustody>>);
+pub(super) struct ArmedNativeAdmission<R> {
+    custody: Option<Box<NativeAdmissionCustody<R>>>,
+    failure: &'static str,
+}
 
-impl ArmedInitialAdmission {
-    fn attempt_owner(&self) -> &crate::runtime::close_authority::CloseAttemptOwner {
+impl<R> ArmedNativeAdmission<R> {
+    pub(super) fn new(custody: NativeAdmissionCustody<R>, failure: &'static str) -> Self {
+        Self {
+            custody: Some(Box::new(custody)),
+            failure,
+        }
+    }
+
+    pub(super) fn attempt_owner(&self) -> &crate::runtime::close_authority::CloseAttemptOwner {
         &self
-            .0
+            .custody
             .as_ref()
-            .expect("armed initial admission")
+            .expect("armed native admission")
             .attempt_owner
     }
 
-    fn classify(mut self) -> InitialAdmissionCustody {
-        *self.0.take().expect("armed initial admission")
+    pub(super) fn classify(mut self) -> NativeAdmissionCustody<R> {
+        *self.custody.take().expect("armed native admission")
     }
 }
 
-impl Drop for ArmedInitialAdmission {
+impl<R> Drop for ArmedNativeAdmission<R> {
     fn drop(&mut self) {
-        if let Some(mut custody) = self.0.take() {
-            custody
-                .admitted
-                .close("native_close_initial_admission_unclassified");
+        if let Some(mut custody) = self.custody.take() {
+            custody.admitted.close(self.failure);
             if let Some(response) = custody.response.take() {
                 let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
             }
@@ -1343,12 +1350,15 @@ where
             let _ = response.send(Err(error.clone()));
             return Err(error);
         };
-        let custody = ArmedInitialAdmission(Some(Box::new(InitialAdmissionCustody {
-            admitted,
-            attempt_owner,
-            target_gate,
-            response: Some(response),
-        })));
+        let custody = ArmedNativeAdmission::new(
+            NativeAdmissionCustody {
+                admitted,
+                attempt_owner,
+                target_gate,
+                response: Some(response),
+            },
+            "native_close_initial_admission_unclassified",
+        );
         let attempt_owner = custody.attempt_owner();
         match db
             .apply_native_close_initial_for_attempt(&command, attempt_owner.attempt())
@@ -1367,7 +1377,7 @@ where
                     return Err(NativeCloseApplicationError::FatalAuthority);
                 }
                 let result = NativeCloseInitialResult::NewlyAdmitted(receipt.clone());
-                let InitialAdmissionCustody {
+                let NativeAdmissionCustody {
                     admitted,
                     attempt_owner,
                     target_gate,

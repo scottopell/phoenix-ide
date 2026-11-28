@@ -1,9 +1,9 @@
 //! Source-owned explicit retry admission followed by execution of only a new successor.
 
-use super::{
-    CancellationToken, ConversationRuntime, LlmClient, RuntimeSettlementAuthority, Storage,
-    ToolExecutor,
-};
+use super::native_close::{ArmedNativeAdmission, NativeAdmissionCustody};
+#[cfg(test)]
+use super::RuntimeSettlementAuthority;
+use super::{CancellationToken, ConversationRuntime, LlmClient, Storage, ToolExecutor};
 use crate::runtime::native_close_application::{
     retry_command_from_executing_source, NativeCloseApplicationError,
 };
@@ -217,10 +217,15 @@ where
             ..
         } = request;
         // Admission is still source-actor owned and follows queued Stop events.
-        let mut authority = RuntimeSettlementAuthority {
-            owner: Some(admitted),
-            abandoned_reason: "native retry admission lost settlement authority",
-        };
+        let custody = ArmedNativeAdmission::new(
+            NativeAdmissionCustody {
+                admitted,
+                attempt_owner: attempt_gate,
+                target_gate,
+                response: Some(response),
+            },
+            "native_close_retry_admission_unclassified",
+        );
         let admission = match &assessment {
             NativeCloseRetryOriginAssessment::Anchored(assessment) => {
                 backend
@@ -236,34 +241,41 @@ where
             }
         };
         match admission {
-            LocalAuthorityResult::DurableFactUnclassified => {
-                let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
-                (true, None)
-            }
+            LocalAuthorityResult::DurableFactUnclassified => (true, None),
             LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
                 tracing::warn!(%error, "native retry admission refused");
-                authority.owner = None;
-                let _ = response.send(Err(NativeCloseApplicationError::Storage));
+                let response = custody.classify().response;
+                if let Some(response) = response {
+                    let _ = response.send(Err(NativeCloseApplicationError::Storage));
+                }
                 (false, None)
             }
             LocalAuthorityResult::DurableFactEstablished(Ok(NativeCloseRetryResult::Replay(
                 receipt,
             ))) => {
-                authority.owner = None;
-                let _ = response.send(Ok(NativeCloseRetryResult::Replay(receipt)));
+                let response = custody.classify().response;
+                if let Some(response) = response {
+                    let _ = response.send(Ok(NativeCloseRetryResult::Replay(receipt)));
+                }
                 (false, None)
             }
             LocalAuthorityResult::DurableFactEstablished(Ok(
                 NativeCloseRetryResult::NewlyAdmitted(receipt),
             )) => {
-                if attempt_gate
+                #[cfg(test)]
+                if let Some(hooks) = test_hooks::Hooks::current() {
+                    hooks
+                        .checkpoint(test_hooks::Point::RetryAdmissionCommittedBeforeTransfer)
+                        .await;
+                }
+                if custody
+                    .attempt_owner()
                     .require_exact(&receipt.admitted.attempt_id)
                     .is_err()
                 {
                     backend.signal_fatal_local_authority(
                         "native_close_retry_admission_owner_mismatch",
                     );
-                    let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
                     return (true, None);
                 }
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -274,20 +286,22 @@ where
                 let _ = controller.revalidate(&self.state, &command);
                 let worker = controller.worker();
                 self.native_close_source_entry = Some(controller);
-                let owner = authority
-                    .owner
-                    .take()
-                    .expect("admission retained authority");
+                let NativeAdmissionCustody {
+                    admitted,
+                    attempt_owner,
+                    target_gate,
+                    response,
+                } = custody.classify();
                 (
                     false,
                     Some(AdmittedRetryCursor::new(
                         command,
                         receipt,
                         backend,
-                        owner,
+                        admitted,
                         target_gate,
-                        attempt_gate,
-                        response,
+                        attempt_owner,
+                        response.expect("armed Retry admission owns its reply"),
                         worker,
                         deadline.into_std(),
                     )),

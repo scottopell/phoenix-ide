@@ -578,12 +578,16 @@ pub(super) async fn retry_after_public_capture(
             .successful
             .is_empty());
         assert!(!retry.is_finished());
-        if matches!(
+        let before_dispatch = matches!(
             point,
-            Point::WorktreeDispatchBeforeWriter
-                | Point::WorktreePreparationReady
-                | Point::PhysicalBeforeMutation
-        ) {
+            Point::RetryAdmissionCommittedBeforeTransfer | Point::WorktreeDispatchBeforeWriter
+        );
+        if before_dispatch
+            || matches!(
+                point,
+                Point::WorktreePreparationReady | Point::PhysicalBeforeMutation
+            )
+        {
             assert_eq!(physical_snapshot(&git.worktree), worktree_before);
             assert_eq!(physical_snapshot(&git.admin), admin_before);
         } else {
@@ -598,12 +602,14 @@ pub(super) async fn retry_after_public_capture(
             );
         }
 
-        if point == Point::WorktreeDispatchBeforeWriter {
+        if before_dispatch {
             assert_no_retry_dispatch_or_cleanup_plan(&fixture, initial_run.attempt_id.as_str())
                 .await;
         }
 
         if matches!(journey, RetryJourney::ActorAbortAt(_)) {
+            let target_gate = backend.conversation_admission(fixture.target.as_str()).await;
+            assert!(Arc::clone(&target_gate).try_lock_owned().is_err());
             let admitted_rows = public_retry_rows(&fixture, initial_run.attempt_id.as_str()).await;
             running.abort();
             let aborted = tokio::time::timeout(Duration::from_secs(10), running)
@@ -623,8 +629,9 @@ pub(super) async fn retry_after_public_capture(
                     .try_lock(initial_run.attempt_id.as_str())
                     .await
                     .is_none(),
-                "actor abort must retain the attempt while the writer is pending"
+                "actor abort must retain the attempt without a classified continuation"
             );
+            assert!(target_gate.try_lock_owned().is_err());
             assert_eq!(
                 public_retry_rows(&fixture, initial_run.attempt_id.as_str()).await,
                 admitted_rows,
@@ -651,10 +658,14 @@ pub(super) async fn retry_after_public_capture(
             let refused: Value = serde_json::from_str(refused.output()).unwrap();
             assert_eq!(refused["code"], "fatal_authority");
 
-            let mut released = hooks.arm(Point::WorktreeDispatchAfterClassifiedRelease);
-            pause.release();
-            released.reached().await.unwrap();
-            released.release();
+            if point == Point::WorktreeDispatchBeforeWriter {
+                let mut released = hooks.arm(Point::WorktreeDispatchAfterClassifiedRelease);
+                pause.release();
+                released.reached().await.unwrap();
+                released.release();
+            } else {
+                drop(pause);
+            }
             assert_eq!(
                 retained_public_retry_receipt(&fixture).await,
                 Some((
@@ -663,7 +674,7 @@ pub(super) async fn retry_after_public_capture(
                 )),
                 "actor abort must retain the admitted target/attempt receipt"
             );
-            if point == Point::WorktreeDispatchBeforeWriter {
+            if before_dispatch {
                 assert_no_retry_dispatch_or_cleanup_plan(&fixture, initial_run.attempt_id.as_str())
                     .await;
             }
