@@ -174,9 +174,8 @@ WHEN a Phoenix-owned disposable worktree exists for a ProductConversation
 THE SYSTEM SHALL register enough data to report that stable ProductConversation identity, its topology-derived latest parent transcript row, worktree path, attached `WorkScope`, and singular attached `GitRepository`
 
 WHEN the server starts
-THE SYSTEM SHALL reconcile the registry against worktrees on disk
-AND clean up orphaned registry entries
-AND report worktrees that exist on disk but have no registry entry
+THE SYSTEM SHALL reconcile known conversation worktree availability without changing Git registrations, refs, or checkout contents
+AND SHALL NOT scan for and reclaim worktrees without a live owner
 
 WHEN a parent transcript row is in context-exhausted state and has no continuation successor through `continued_in_conv_id`
 THE SYSTEM SHALL NOT treat its worktree as orphaned during reconciliation
@@ -185,21 +184,17 @@ WHEN a transcript row has transferred execution through `continued_in_conv_id`
 THE SYSTEM SHALL treat that row as a historical transcript segment rather than as an independent `WorkScope` authority
 AND SHALL derive the latest execution row from continuation topology rather than storing a second ownership authority
 AND SHALL keep the same stable ProductConversation-scoped `WorkScope` identity, the same singular `GitRepository` association, and the same filesystem worktree path across that continuation
-AND SHALL preserve the worktree only while an ordinary Open ProductConversation still has that same `WorkScope` attached
+AND SHALL preserve the worktree while an ordinary Open ProductConversation still has that same `WorkScope` attached
 
-WHEN teardown or startup reconciliation evaluates a Phoenix-owned worktree
+WHEN authorized teardown evaluates a Phoenix-owned worktree
 AND a distinct ordinary Open ProductConversation still resolves to the same `WorkScope`, or persisted transcript membership and attachment records cannot prove whether such a distinct Open aggregate exists
 THE SYSTEM SHALL preserve the worktree
 
-WHEN teardown or startup reconciliation evaluates a Phoenix-owned worktree
+WHEN authorized teardown evaluates a Phoenix-owned worktree
 AND no distinct ordinary Open ProductConversation resolves to its `WorkScope`
 AND every persisted transcript row and attachment record for that `WorkScope` resolves to a known ProductConversation
 THE SYSTEM SHALL remove the worktree when safe to do so
 AND SHALL NOT create, delete, or rewrite a branch as part of that reclamation
-
-WHEN startup reconciliation finds tracked or untracked changes or cannot determine worktree safety
-THE SYSTEM SHALL retain the worktree for manual recovery
-AND SHALL report why safe reclamation was skipped
 
 **Rationale:** Worktree ownership belongs to the live `WorkScope`, not to stale mode data or branch ownership. The hidden `GitRepository` record helps Phoenix reason about repository-backed resources, but preserving or reclaiming the disposable workspace must never imply that Phoenix also owns a branch lifecycle or a user-facing repository object.
 

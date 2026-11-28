@@ -43,7 +43,7 @@ Current normative authority is `requirements.md` and `git-repository.allium`. AD
 | REQ-GITREP-004 | Foundation attachment implemented; activation deferred | Singular nullable `WorkScope.repository` is backfilled dormantly; ProductConversation and pre-scope hidden-authority consumers are not live |
 | REQ-GITREP-005 | Partially implemented | Continuation already preserves one work context, and follow-up is specified as fresh work, but repository attachment is still carried through legacy surfaces |
 | REQ-GITREP-006 | Not implemented | Immutable restart repair evidence bound to ProductConversation, WorkScope, hidden GitRepository, and fingerprint is not yet the shipped persistence contract |
-| REQ-PROJ-015 | Partially implemented | Worktree reconciliation exists, but the explicit hidden-repository authority and typed repair evidence are still incomplete |
+| REQ-PROJ-015 | Partially implemented | Startup reconciles known missing paths without removing worktrees or Git registrations; explicit hidden-repository authority and typed repair evidence are still incomplete |
 | REQ-GITREP-007 | Not implemented | Repository survival beyond one deleted conversation remains normative future work |
 | REQ-GITREP-008 | Partially implemented | Phoenix does not ship a first-class repository management product surface, but many legacy `project` names still appear in code and docs |
 | REQ-GITREP-009 | Not implemented; consumer-blocked | Project remains sole authority; no owning ProductConversation or destructive Close requirement explicitly mandates generation `2` |
