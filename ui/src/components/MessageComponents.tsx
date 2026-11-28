@@ -3178,7 +3178,7 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
         />
       )}
 
-      {/* Fork proposal Review affordance (REQ-PROJ-034 / 037) */}
+      {/* Historical fork proposal status */}
       {forkProposalId && <ForkProposalAffordance proposalId={forkProposalId} />}
     </div>
     </>

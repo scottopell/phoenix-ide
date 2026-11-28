@@ -1,25 +1,4 @@
-/**
- * ForkProposalAffordance
- *
- * Inline review affordance for a decoupled task fork proposal (REQ-PROJ-034 /
- * 037). Rendered on the tool output whose `display_data.fork_proposal_id`
- * anchors it. The proposal's current status is cross-referenced from the
- * per-conversation ForkProposals store:
- *
- *  - `pending`   → a "Review" button that opens the full-screen review modal.
- *  - `spawned`   → terminal "✓ Forked" status, linking the fork conversation.
- *  - `dismissed` → terminal "✗ Dismissed" status.
- *  - `promoted`  → terminal "→ Promoted to refinement" status, linking it.
- *
- * Review is offered only while `pending` AND the origin conversation is not
- * terminal: a terminal origin can never spawn/promote (the backend will 409 and
- * retire the proposal), so a still-`pending` proposal whose origin is terminal
- * is withdrawn to a "No longer available" status rather than offering an action
- * that would fail. An already-resolved proposal keeps its real terminal status.
- *
- * Inline symbols + color follow the AGENTS.md feedback patterns (green ✓ /
- * yellow + / red ✗); no heavy panel.
- */
+/** Inline status and navigation for a historical fork proposal result. */
 
 import { useCallback, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -89,9 +68,8 @@ export function ForkProposalAffordance({ proposalId }: ForkProposalAffordancePro
 
   if (proposal.status === 'pending') {
     // A terminal origin can never spawn/promote — the backend retires this
-    // proposal to `dismissed`, and approve/request-changes would 409. Withdraw
-    // the Review action regardless of the (possibly stale) `pending` status and
-    // show a muted withdrawn state, consistent with the terminal-status styling.
+    // proposal to `dismissed`. Show it as withdrawn even if the list still
+    // reports it as pending.
     if (fork.originTerminal) {
       return (
         <div className="fork-proposal-affordance fork-proposal-affordance--withdrawn">
@@ -104,18 +82,10 @@ export function ForkProposalAffordance({ proposalId }: ForkProposalAffordancePro
       <div className="fork-proposal-affordance fork-proposal-affordance--pending">
         <ClipboardCheck size={13} />
         <span className="fork-proposal-affordance__label">Task fork proposed</span>
-        <button
-          type="button"
-          className="fork-proposal-affordance__review-btn"
-          onClick={() => fork.openReview(proposalId)}
-        >
-          Review
-        </button>
       </div>
     );
   }
 
-  // Resolved: withdraw the Review action, show a terminal inline status.
   if (proposal.status === 'spawned') {
     return (
       <div className="fork-proposal-affordance fork-proposal-affordance--spawned">
