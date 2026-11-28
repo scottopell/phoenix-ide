@@ -120,8 +120,9 @@ pub(super) async fn retry_after_public_capture(
 ) {
     let (preserve_origin_pin, stop_at, resume_at) = match journey {
         RetryJourney::Uninterrupted | RetryJourney::FinalWriterGap => (None, None, None),
-        RetryJourney::StopAt(point) => (None, Some(point), None),
-        RetryJourney::ActorAbortAt(point) => (None, Some(point), None),
+        RetryJourney::StopAt(point) | RetryJourney::ActorAbortAt(point) => {
+            (None, Some(point), None)
+        }
         RetryJourney::ResumeAt(point) => (None, None, Some(point)),
         RetryJourney::PreserveOriginPin(pin) => (Some(pin), None, None),
     };

@@ -1055,7 +1055,7 @@ async fn migration_198_preserves_preexisting_native_tmux_dispatch_without_backfi
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         ).bind(attempt.as_str()).bind(scope).bind(generation).bind(fingerprint)
             .bind(kind).bind(identity_kind).bind(codec).bind(identity)
-            .bind(i64::from(receipt.admitted.run_ordinal.get()))
+            .bind(receipt.admitted.run_ordinal.get())
             .execute(db.pool()).await;
         assert!(outcome.is_err(), "{dimension} mismatch must not confirm the dispatch");
         assert_eq!(retry_tmux_confirmation(&db, attempt.as_str()).await, confirmation);
