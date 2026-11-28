@@ -131,7 +131,9 @@ impl std::ops::Deref for AdmittedInitialContinuation {
 
 impl std::ops::DerefMut for AdmittedInitialContinuation {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_deref_mut().expect("retained initial Close custody")
+        self.0
+            .as_deref_mut()
+            .expect("retained initial Close custody")
     }
 }
 
@@ -169,7 +171,11 @@ struct ArmedInitialAdmission(Option<Box<InitialAdmissionCustody>>);
 
 impl ArmedInitialAdmission {
     fn attempt_owner(&self) -> &crate::runtime::close_authority::CloseAttemptOwner {
-        &self.0.as_ref().expect("armed initial admission").attempt_owner
+        &self
+            .0
+            .as_ref()
+            .expect("armed initial admission")
+            .attempt_owner
     }
 
     fn classify(mut self) -> InitialAdmissionCustody {
@@ -180,7 +186,9 @@ impl ArmedInitialAdmission {
 impl Drop for ArmedInitialAdmission {
     fn drop(&mut self) {
         if let Some(mut custody) = self.0.take() {
-            custody.admitted.close("native_close_initial_admission_unclassified");
+            custody
+                .admitted
+                .close("native_close_initial_admission_unclassified");
             if let Some(response) = custody.response.take() {
                 let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
             }
@@ -1404,13 +1412,15 @@ where
                 })
             }
             LocalAuthorityResult::DurableFactEstablished(Ok(result)) => {
-                if let Some(response) = custody.classify().response {
+                let response = custody.classify().response;
+                if let Some(response) = response {
                     let _ = response.send(Ok(result.clone()));
                 }
                 Ok(NativeCloseInitialAdmission::Finished { _result: result })
             }
             LocalAuthorityResult::DurableFactEstablished(Err(_)) => {
-                if let Some(response) = custody.classify().response {
+                let response = custody.classify().response;
+                if let Some(response) = response {
                     let _ = response.send(Err(NativeCloseApplicationError::Storage));
                 }
                 Err(NativeCloseApplicationError::Storage)
