@@ -3625,7 +3625,7 @@ describe('sub-agent persistent summary', () => {
   });
 });
 
-describe('fork proposal Review affordance (REQ-PROJ-034 / 037)', () => {
+describe('historical fork proposal results and review behavior', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -3678,16 +3678,17 @@ describe('fork proposal Review affordance (REQ-PROJ-034 / 037)', () => {
     );
   }
 
-  it('shows a Review button while the proposal is pending', async () => {
+  it('keeps legacy pending fork result text without offering Review', async () => {
     renderTranscript([proposal({ status: 'pending' })]);
-    expect(await screen.findByRole('button', { name: 'Review' })).toBeInTheDocument();
+    expect(await screen.findByText('Task fork proposed')).toBeInTheDocument();
+    expect(screen.getByText('Fork proposal recorded; pending review.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review' })).not.toBeInTheDocument();
   });
 
-  it('withdraws the Review button and shows a terminal status once spawned', async () => {
+  it('keeps the resolved fork navigation', async () => {
     renderTranscript([
       proposal({ status: 'spawned', fork_conversation_id: 'fork-conv-9' }),
     ]);
-    // Terminal status replaces the Review affordance.
     expect(await screen.findByRole('button', { name: 'Forked' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Review' })).not.toBeInTheDocument();
   });
@@ -3752,8 +3753,8 @@ describe('fork proposal Review affordance (REQ-PROJ-034 / 037)', () => {
   });
 
   // Bug 2: a proposal id that arrives after the initial list fetch (live
-  // conversation) must trigger a refetch so its Review affordance appears.
-  it('refetches for an id missing from the initial list, then renders Review', async () => {
+  // conversation) must trigger a refetch so its status appears.
+  it('refetches for an id missing from the initial list, then renders its status', async () => {
     const listMock = api.listForkProposals as ReturnType<typeof vi.fn>;
     // First fetch returns no proposals; the streamed id isn't known yet.
     listMock.mockResolvedValueOnce([]);
@@ -3775,8 +3776,8 @@ describe('fork proposal Review affordance (REQ-PROJ-034 / 037)', () => {
       </MemoryRouter>,
     );
 
-    // After the second (refetch) fetch lands, the Review affordance shows.
-    expect(await screen.findByRole('button', { name: 'Review' })).toBeInTheDocument();
+    expect(await screen.findByText('Task fork proposed')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review' })).not.toBeInTheDocument();
     expect(listMock).toHaveBeenCalledTimes(2);
   });
 
@@ -3904,10 +3905,10 @@ describe('fork proposal Review affordance (REQ-PROJ-034 / 037)', () => {
 
   // Bug N4: when the origin conversation reaches a terminal state the backend
   // retires its pending proposals to `dismissed`. The provider must refetch once
-  // on that transition so the Review affordance withdraws without a reload.
-  it('refetches and withdraws the Review affordance when the origin goes terminal', async () => {
+  // on that transition so the displayed status updates without a reload.
+  it('refetches and renders the dismissed status when the origin goes terminal', async () => {
     const listMock = api.listForkProposals as ReturnType<typeof vi.fn>;
-    // Initial list: pending (Review visible). Post-terminal refetch: retired.
+    // Initial list: pending. Post-terminal refetch: retired.
     listMock.mockResolvedValueOnce([proposal({ status: 'pending' })]);
     listMock.mockResolvedValueOnce([proposal({ status: 'dismissed' })]);
 
@@ -3931,8 +3932,7 @@ describe('fork proposal Review affordance (REQ-PROJ-034 / 037)', () => {
 
     const { rerender } = render(<Harness terminal={false} />);
 
-    // Pending: Review button shows.
-    expect(await screen.findByRole('button', { name: 'Review' })).toBeInTheDocument();
+    expect(await screen.findByText('Task fork proposed')).toBeInTheDocument();
     expect(listMock).toHaveBeenCalledTimes(1);
 
     // Origin transitions to terminal → the false→true edge triggers a refetch.
@@ -3941,11 +3941,8 @@ describe('fork proposal Review affordance (REQ-PROJ-034 / 037)', () => {
     });
 
     await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2));
-    // The affordance withdraws: terminal status, no Review action.
-    await waitFor(() => {
-      expect(screen.queryByRole('button', { name: 'Review' })).not.toBeInTheDocument();
-    });
-    expect(screen.getByText('Dismissed')).toBeInTheDocument();
+    expect(await screen.findByText('Dismissed')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review' })).not.toBeInTheDocument();
   });
 
   // Bug P2 (race-proof withdrawal): the terminal `state_change` can arrive before
