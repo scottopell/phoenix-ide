@@ -388,7 +388,7 @@ impl super::RuntimeManager {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn spawn_native_retry_tmux_with_source_entry(
         self: &Arc<Self>,
         command: NativeCloseCommand,

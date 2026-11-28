@@ -105,6 +105,7 @@ impl NativeCloseSettlementStopOffer {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CloseSettlementStopOffer {
     Native(Box<NativeCloseSettlementStopOffer>),
     Generic(phoenix_db::Database, phoenix_db::GenericCloseTurnOffer),
@@ -152,6 +153,7 @@ pub(crate) struct ScopedDirectTurnCancellation {
     pub(crate) applied: oneshot::Sender<ScopedStopHandling>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CancellationInput {
     Addressed(UserCancellation),
     DirectTurn(ScopedDirectTurnCancellation),

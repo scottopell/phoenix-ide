@@ -797,7 +797,7 @@ impl NativeCloseInitialContinuation {
                     .await
                 {
                     LocalAuthorityResult::DurableFactEstablished(Ok(true)) => {
-                        self.phase = Phase::Settle
+                        self.phase = Phase::Settle;
                     }
                     LocalAuthorityResult::DurableFactEstablished(Ok(false)) => {}
                     LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
@@ -1204,6 +1204,7 @@ where
 {
     /// Production admission transfers authority only for a newly admitted receipt.
     /// Replays and classified errors complete as before and have no continuation.
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn admit_native_close_initial(
         &mut self,
         backend: &std::sync::Arc<crate::runtime::RuntimeManager>,
@@ -1300,7 +1301,7 @@ where
                     inspection_collection_test_barrier: None,
                     inspection_failure: None,
                     loss_terminalization: None,
-                    confirmed_settlement_deliveries: Default::default(),
+                    confirmed_settlement_deliveries: std::collections::HashMap::default(),
                     terminal_observation_retry: false,
                     authority,
                     _attempt_owner: attempt_owner,

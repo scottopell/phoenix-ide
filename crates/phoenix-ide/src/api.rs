@@ -283,8 +283,7 @@ impl AppState {
         tokio::spawn(crate::runtime::pr_status_poll::run(runtime.clone()));
         runtime.start_creation_worker().await?;
         runtime.require_startup_local_authority()?;
-        runtime
-            .settle_persisted_llm_requests()
+        Box::pin(runtime.settle_persisted_llm_requests())
             .await
             .map_err(std::io::Error::other)?;
         runtime.require_startup_local_authority()?;

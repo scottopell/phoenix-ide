@@ -3736,7 +3736,7 @@ impl RuntimeManager {
             let creations = self.runtime_creations.lock().await;
             let runtimes = self.runtimes.read().await;
             match self.close_settlement_actor(&target.conversation_id, &creations, &runtimes) {
-                CloseSettlementActor::Pending => continue,
+                CloseSettlementActor::Pending => {}
                 CloseSettlementActor::Live(actor) => {
                     if let Some(delivery) = deliveries.get_mut(&target.turn_id) {
                         if Arc::ptr_eq(&delivery.actor, &actor.identity) && delivery.poll_handling()
@@ -3814,6 +3814,7 @@ impl RuntimeManager {
         Ok(CloseTurnDispatchPass::Dispatched)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_native_close_settlement_work(
         &self,
         command: &phoenix_db::native_close::NativeCloseCommand,

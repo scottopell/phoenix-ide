@@ -5767,9 +5767,7 @@ async fn cancel_conversation_boxed_body(
     Path(id): Path<String>,
 ) -> Result<Json<CancelResponse>, AppError> {
     let span = crate::logging::conversation_cancel_span(&id);
-    let result = cancel_conversation_inner(state, id)
-        .instrument(span.clone())
-        .await;
+    let result = Box::pin(cancel_conversation_inner(state, id).instrument(span.clone())).await;
     if let Err(error) = &result {
         let (outcome, is_server_error) = match error {
             AppError::Conflict(_) => ("rejected_state", false),

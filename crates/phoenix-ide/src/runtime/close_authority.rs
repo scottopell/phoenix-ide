@@ -156,7 +156,7 @@ impl RuntimeManager {
                 Ok(GenericCloseAuthorityAdmission::Settle(
                     GenericCloseSettlementOwner {
                         settlement,
-                        deliveries: Default::default(),
+                        deliveries: HashMap::default(),
                     },
                 ))
             }

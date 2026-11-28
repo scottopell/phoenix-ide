@@ -39,6 +39,7 @@ enum CutoffPhase {
     Serviced,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Default)]
 pub(super) enum CancellationCustody {
     #[default]
@@ -234,6 +235,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         claim.await
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn settle_cancellation_input(&mut self) -> Option<RuntimeExitDisposition> {
         let ObservedCancellation { input, cutoff } = self
             .cancellation_custody

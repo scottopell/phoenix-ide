@@ -185,6 +185,7 @@ where
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn finish_native_close_retry(
         &mut self,
         continuation: NativeCloseRetryContinuation,

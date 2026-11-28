@@ -1875,7 +1875,7 @@ impl RuntimeManager {
                 .scope;
             let _ = self
                 .route_close_attempt_to_repair::<()>(
-                    &attempt_id,
+                    attempt_id,
                     &scope,
                     RetirementFailureReason::ManualRepairRequired,
                     error.clone(),
@@ -1976,6 +1976,8 @@ impl RuntimeManager {
         T: Send + 'static,
         E: From<String> + Send + 'static,
     {
+        use futures::FutureExt as _;
+
         let owner = self
             .acquire_local_authority_pass()
             .map_err(|()| "local authority closed before Close settlement".to_string())?;
@@ -1988,24 +1990,21 @@ impl RuntimeManager {
             };
             let execution = manager.acquire_close_attempt(attempt_id).await;
             let _panic_classification_lease = execution.retain_lease();
-            use futures::FutureExt as _;
             manager
                 .require_local_authority_admission()
                 .map_err(E::from)?;
-            match std::panic::AssertUnwindSafe(async {
+            if let Ok(result) = std::panic::AssertUnwindSafe(async {
                 operation(Arc::clone(&manager), execution, stop_guard).await
             })
             .catch_unwind()
             .await
             {
-                Ok(result) => result,
-                Err(_) => {
-                    manager.signal_fatal_local_authority("generic Close settlement panic");
-                    Err(E::from(
-                        "Close settlement worker panicked; recovery must use retained facts"
-                            .to_string(),
-                    ))
-                }
+                result
+            } else {
+                manager.signal_fatal_local_authority("generic Close settlement panic");
+                Err(E::from(
+                    "Close settlement worker panicked; recovery must use retained facts".to_string(),
+                ))
             }
         }))
     }
@@ -3713,19 +3712,10 @@ impl RuntimeManager {
                                             )
                                             .await;
                                     }
-                                    Ok(ExactWorktreeRemoval::ReinspectionRequired { detail }) => {
-                                        return self
-                                            .record_close_cleanup_failure(
-                                                run,
-                                                snapshot,
-                                                &scope,
-                                                target.resource.clone(),
-                                                RetirementFailureReason::IdentityNotProven,
-                                                &detail,
-                                            )
-                                            .await;
-                                    }
-                                    Ok(ExactWorktreeRemoval::Residual { detail }) => {
+                                    Ok(
+                                        ExactWorktreeRemoval::ReinspectionRequired { detail }
+                                        | ExactWorktreeRemoval::Residual { detail },
+                                    ) => {
                                         return self
                                             .record_close_cleanup_failure(
                                                 run,
@@ -9325,6 +9315,7 @@ fn linux_writer_scan(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
 fn linux_writer_scan_until(
     path: &Path,
     proc_root: &Path,
@@ -10579,6 +10570,7 @@ enum WorktreeRemovalWriterChecks {
     },
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn require_retained_worktree_claim(
     claim: crate::db::FirstLegacyRetryWorktreeClaim,
     probe: &CloseWriterProbe,

@@ -326,6 +326,7 @@ async fn require_close_target_latest(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn confirm_close_stop_work(
     State(state): State<AppState>,
     Path(id): Path<String>,
