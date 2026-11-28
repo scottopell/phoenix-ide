@@ -1946,9 +1946,26 @@ mod tests {
         )
         .await;
         let rt = make_runtime(db.clone()).await;
-        let fork_id = rt.approve_fork_proposal(&proposal).await.unwrap();
+        let startup = Arc::new(tokio::sync::Barrier::new(2));
+        *rt.fork_runtime_start_barrier.lock().await = Some(Arc::clone(&startup));
+        let mut approval = {
+            let rt = Arc::clone(&rt);
+            let proposal = proposal.clone();
+            tokio::spawn(async move { rt.approve_fork_proposal(&proposal).await })
+        };
+        tokio::select! {
+            () = async { startup.wait().await; } => {},
+            result = &mut approval => panic!("approval returned before child startup: {result:?}"),
+        }
+        let committed = db.get_fork_proposal(&proposal).await.unwrap().unwrap();
+        assert_eq!(committed.status, ForkProposalStatus::Spawned);
+        let fork_id = committed.fork_conversation_id.unwrap();
         let fork = db.get_conversation(&fork_id).await.unwrap();
-        assert!(matches!(fork.state, ConvState::SeededLlmRequesting { .. }));
+        assert!(
+            matches!(fork.state, ConvState::SeededLlmRequesting { .. }),
+            "expected seeded state before child startup, got {:?}",
+            fork.state,
+        );
         db.watch_product_conversation(&fork.product_conversation_id)
             .await
             .unwrap();
@@ -1966,6 +1983,8 @@ mod tests {
             db.pending_coordinator_watch_events(16).await.unwrap().len(),
             1
         );
+        startup.wait().await;
+        assert_eq!(approval.await.unwrap().unwrap(), fork_id);
     }
 
     #[tokio::test]
