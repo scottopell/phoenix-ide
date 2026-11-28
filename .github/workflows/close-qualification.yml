@@ -173,6 +173,8 @@ jobs:
             actor_cancel_of_parked_native_initial_releases_target_gate_without_source_write \
             actor_stop_confirmation_of_parked_native_initial_releases_target_gate \
             actor_refuses_stale_native_initial_target_control_route \
+            direct_dropped_pending_initial_fences_and_retains_custody \
+            exact_stopped_initial_run_releases_owner_and_returns_original_receipt \
             native_direct_turn_cancellation_reservation_does_not_enqueue \
             queued_native_close_settlement_stop_refuses_after_source_revocation \
             generic_cancel_rejects_native_initial_before_reopening_resource_fences \
@@ -202,7 +204,7 @@ jobs:
             detached_reachability_evidence_until_rejects_expired_deadline_before_repository_access; do
             test_name="$(grep -E "::${selector}: test$" "$evidence/runtime-inventory.log" | sed 's/: test$//')"
             log="$evidence/$selector.log"
-            (cd crates/phoenix-ide && timeout --kill-after=10s 2m "$PHOENIX_RUNTIME_TEST_BINARY" "$test_name" --exact --nocapture --test-threads=1) 2>&1 | tee "$log"
+            (cd crates/phoenix-ide && timeout --kill-after=10s 2m "$PHOENIX_RUNTIME_TEST_BINARY" "$test_name" --exact --test-threads=1) 2>&1 | tee "$log"
             grep -F "$test_name ... ok" "$log"
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
           done

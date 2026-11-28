@@ -3456,7 +3456,7 @@ where
         startup_authority.owner = None;
         drop(startup_authority);
 
-        let mut pending_native_close_initial: Option<native_close::NativeCloseInitialContinuation> =
+        let mut pending_native_close_initial: Option<native_close::AdmittedInitialContinuation> =
             None;
         let mut pending_native_close_retry: Option<
             native_close_retry::NativeCloseRetryContinuation,
@@ -3751,9 +3751,6 @@ where
                             pending_native_close_initial = None;
                         }
                         Err(super::native_close_application::NativeCloseApplicationError::FatalAuthority) => {
-                            if let Some(controller) = self.native_close_source_entry.as_mut() {
-                                controller.close_admission_for_fatal_exit();
-                            }
                             pending_native_close_initial = Some(continuation);
                             join_pending_native_close_before_fatal!();
                             return self.fatal_local_authority_exit();
@@ -3883,7 +3880,7 @@ where
                             let result = Box::pin(self.admit_native_close_initial(&backend, source, target, admitted, target_gate, response)).await;
                             let (fatal, continuation) = match result {
                                 Ok(native_close::NativeCloseInitialAdmission::Finished { .. }) => (false, None),
-                                Ok(native_close::NativeCloseInitialAdmission::Continued { continuation, .. }) => (false, Some(*continuation)),
+                                Ok(native_close::NativeCloseInitialAdmission::Continued { continuation, .. }) => (false, Some(continuation)),
                                 Err(error) => (matches!(error, super::native_close_application::NativeCloseApplicationError::FatalAuthority), None),
                             };
                             if let Some(continuation) = continuation {
@@ -7912,7 +7909,7 @@ where
 
     async fn join_pending_native_close_before_fatal(
         &mut self,
-        pending_native_close_initial: &mut Option<native_close::NativeCloseInitialContinuation>,
+        pending_native_close_initial: &mut Option<native_close::AdmittedInitialContinuation>,
         pending_native_close_retry: &mut Option<native_close_retry::NativeCloseRetryContinuation>,
         admitted_native_close_retry: &mut Option<native_close_retry::AdmittedRetryCursor>,
     ) {
@@ -7929,16 +7926,13 @@ where
             Box::pin(cursor.join_before_exit()).await;
         }
         if let Some(continuation) = pending_native_close_initial.take() {
-            // Fatal retention is not completion evidence: preserve the
-            // entire owner and its gates until process fail-stop, even
-            // when uncertainty is durable rather than a pending worker.
-            std::mem::forget(continuation);
+            drop(continuation);
         }
     }
 
     async fn prepare_native_close_exit(
         &mut self,
-        pending_native_close_initial: &mut Option<native_close::NativeCloseInitialContinuation>,
+        pending_native_close_initial: &mut Option<native_close::AdmittedInitialContinuation>,
         pending_native_close_retry: &mut Option<native_close_retry::NativeCloseRetryContinuation>,
         admitted_native_close_retry: &mut Option<native_close_retry::AdmittedRetryCursor>,
         disposition: RuntimeExitDisposition,

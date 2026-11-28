@@ -989,8 +989,8 @@ async fn direct_new_initial_returns_continuation_owning_reply_gate_and_owner() {
 
     drop(continuation);
     assert!(fence.fatal_authority_loss_is_latched());
-    assert_eq!(fence.owner_count(), 0);
-    assert!(Arc::clone(&gate).try_lock_owned().is_ok());
+    assert_eq!(fence.owner_count(), 1);
+    assert!(Arc::clone(&gate).try_lock_owned().is_err());
 }
 
 #[tokio::test]
@@ -1182,7 +1182,7 @@ async fn direct_initial_replay_sends_exact_receipt_without_pending_work() {
 }
 
 #[tokio::test]
-async fn direct_dropped_pending_initial_fences_before_releasing_owner() {
+async fn direct_dropped_pending_initial_fences_and_retains_custody() {
     let fixture = CloseFixture::new().await;
     let backend = CloseFixture::backend(fixture.db.clone());
     let mut harness = fixture.runtime(true);
@@ -1217,16 +1217,22 @@ async fn direct_dropped_pending_initial_fences_before_releasing_owner() {
     ));
     assert!(Arc::clone(&gate).try_lock_owned().is_err());
 
+    let attempt = pending.receipt.admitted.attempt_id.clone();
     drop(pending);
     assert!(fence.fatal_authority_loss_is_latched());
     assert_eq!(fence.owners_at_first_close(), Some(1));
-    assert_eq!(fence.owner_count(), 0);
+    assert_eq!(fence.owner_count(), 1);
     assert!(fence.try_acquire().is_err());
-    assert!(Arc::clone(&gate).try_lock_owned().is_ok());
-    assert!(matches!(
-        reply.try_recv(),
-        Err(oneshot::error::TryRecvError::Closed)
-    ));
+    assert!(Arc::clone(&gate).try_lock_owned().is_err());
+    let competing_owner = backend
+        .close_retirement_execution
+        .try_lock(attempt.as_str())
+        .await;
+    assert!(competing_owner.is_none());
+    assert_eq!(
+        reply.try_recv().unwrap(),
+        Err(NativeCloseApplicationError::FatalAuthority)
+    );
 }
 
 #[tokio::test]
@@ -1701,7 +1707,7 @@ async fn admit_initial_continuation(
             continuation,
         } => {
             assert_eq!(continuation.receipt, receipt);
-            (*continuation, fence)
+            (*continuation.into_inner_for_test(), fence)
         }
         _ => panic!("new initial Close must retain its source owner"),
     }
@@ -1757,7 +1763,9 @@ async fn initial_inspection_continuation(
         .await
         .unwrap()
     {
-        native_close::NativeCloseInitialAdmission::Continued { continuation, .. } => *continuation,
+        native_close::NativeCloseInitialAdmission::Continued { continuation, .. } => {
+            *continuation.into_inner_for_test()
+        }
         native_close::NativeCloseInitialAdmission::Finished { .. } => {
             panic!("new initial Close must retain its source owner");
         }

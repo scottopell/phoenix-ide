@@ -107,6 +107,88 @@ pub(super) struct NativeCloseInitialContinuation {
     >,
 }
 
+/// Retains admitted native Close custody if its actor continuation is abandoned.
+pub(super) struct AdmittedInitialContinuation(Option<Box<NativeCloseInitialContinuation>>);
+
+impl AdmittedInitialContinuation {
+    fn new(continuation: Box<NativeCloseInitialContinuation>) -> Self {
+        Self(Some(continuation))
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_inner_for_test(mut self) -> Box<NativeCloseInitialContinuation> {
+        self.0.take().expect("retained initial Close custody")
+    }
+}
+
+impl std::ops::Deref for AdmittedInitialContinuation {
+    type Target = NativeCloseInitialContinuation;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("retained initial Close custody")
+    }
+}
+
+impl std::ops::DerefMut for AdmittedInitialContinuation {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_deref_mut().expect("retained initial Close custody")
+    }
+}
+
+impl Drop for AdmittedInitialContinuation {
+    fn drop(&mut self) {
+        let Some(mut continuation) = self.0.take() else {
+            return;
+        };
+        if let Some(owner) = continuation.authority.owner.as_ref() {
+            if let Some(worker) = &continuation.source_entry {
+                worker.close_admission_for_fatal_exit();
+            }
+            if let Some((_, worker)) = &continuation.settlement_source_entry {
+                worker.close_admission_for_fatal_exit();
+            }
+            owner.close("admitted_native_close_initial_continuation_abandoned");
+            if let Some(response) = continuation.response.take() {
+                let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
+            }
+            std::mem::forget(continuation);
+        }
+    }
+}
+
+struct InitialAdmissionCustody {
+    admitted: crate::runtime::AdmittedOperation,
+    attempt_owner: crate::runtime::close_authority::CloseAttemptOwner,
+    target_gate: tokio::sync::OwnedMutexGuard<()>,
+    response: Option<
+        tokio::sync::oneshot::Sender<Result<NativeCloseInitialResult, NativeCloseApplicationError>>,
+    >,
+}
+
+struct ArmedInitialAdmission(Option<Box<InitialAdmissionCustody>>);
+
+impl ArmedInitialAdmission {
+    fn attempt_owner(&self) -> &crate::runtime::close_authority::CloseAttemptOwner {
+        &self.0.as_ref().expect("armed initial admission").attempt_owner
+    }
+
+    fn classify(mut self) -> InitialAdmissionCustody {
+        *self.0.take().expect("armed initial admission")
+    }
+}
+
+impl Drop for ArmedInitialAdmission {
+    fn drop(&mut self) {
+        if let Some(mut custody) = self.0.take() {
+            custody.admitted.close("native_close_initial_admission_unclassified");
+            if let Some(response) = custody.response.take() {
+                let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
+            }
+            std::mem::forget(custody);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NativeCloseInitialContinuationPhase {
     Prepare,
@@ -196,7 +278,7 @@ pub(super) enum NativeCloseInitialAdmission {
     },
     Continued {
         _result: NativeCloseInitialResult,
-        continuation: Box<NativeCloseInitialContinuation>,
+        continuation: AdmittedInitialContinuation,
     },
 }
 
@@ -1216,10 +1298,6 @@ where
             Result<NativeCloseInitialResult, NativeCloseApplicationError>,
         >,
     ) -> Result<NativeCloseInitialAdmission, NativeCloseApplicationError> {
-        let mut authority = RuntimeSettlementAuthority {
-            owner: Some(admitted),
-            abandoned_reason: "native Close initial continuation owner disappeared",
-        };
         let preflight = (|| -> Result<_, NativeCloseApplicationError> {
             self.check_native_close_backend(backend.db())?;
             if !self.context.is_coordinator
@@ -1247,18 +1325,23 @@ where
         let (command, db) = match preflight {
             Ok(ready) => ready,
             Err(error) => {
-                authority.owner = None;
                 drop(target_gate);
                 let _ = response.send(Err(error.clone()));
                 return Err(error);
             }
         };
         let Some(attempt_owner) = backend.reserve_native_initial_attempt().await else {
-            authority.owner = None;
             let error = NativeCloseApplicationError::Unavailable;
             let _ = response.send(Err(error.clone()));
             return Err(error);
         };
+        let custody = ArmedInitialAdmission(Some(Box::new(InitialAdmissionCustody {
+            admitted,
+            attempt_owner,
+            target_gate,
+            response: Some(response),
+        })));
+        let attempt_owner = custody.attempt_owner();
         match db
             .apply_native_close_initial_for_attempt(&command, attempt_owner.attempt())
             .await
@@ -1273,11 +1356,15 @@ where
                     backend.signal_fatal_local_authority(
                         "native_close_initial_admission_owner_mismatch",
                     );
-                    let error = NativeCloseApplicationError::FatalAuthority;
-                    let _ = response.send(Err(error.clone()));
-                    return Err(error);
+                    return Err(NativeCloseApplicationError::FatalAuthority);
                 }
                 let result = NativeCloseInitialResult::NewlyAdmitted(receipt.clone());
+                let InitialAdmissionCustody {
+                    admitted,
+                    attempt_owner,
+                    target_gate,
+                    response,
+                } = custody.classify();
                 let continuation = NativeCloseInitialContinuation {
                     #[cfg(test)]
                     settlement_entry_observer: None,
@@ -1303,31 +1390,32 @@ where
                     loss_terminalization: None,
                     confirmed_settlement_deliveries: std::collections::HashMap::default(),
                     terminal_observation_retry: false,
-                    authority,
+                    authority: RuntimeSettlementAuthority {
+                        owner: Some(admitted),
+                        abandoned_reason: "native Close initial continuation owner disappeared",
+                    },
                     _attempt_owner: attempt_owner,
                     target_gate: std::sync::Arc::new(target_gate),
-                    response: Some(response),
+                    response,
                 };
                 Ok(NativeCloseInitialAdmission::Continued {
                     _result: result,
-                    continuation: Box::new(continuation),
+                    continuation: AdmittedInitialContinuation::new(Box::new(continuation)),
                 })
             }
             LocalAuthorityResult::DurableFactEstablished(Ok(result)) => {
-                authority.owner = None;
-                drop(target_gate);
-                let _ = response.send(Ok(result.clone()));
+                if let Some(response) = custody.classify().response {
+                    let _ = response.send(Ok(result.clone()));
+                }
                 Ok(NativeCloseInitialAdmission::Finished { _result: result })
             }
             LocalAuthorityResult::DurableFactEstablished(Err(_)) => {
-                authority.owner = None;
-                drop(target_gate);
-                let _ = response.send(Err(NativeCloseApplicationError::Storage));
+                if let Some(response) = custody.classify().response {
+                    let _ = response.send(Err(NativeCloseApplicationError::Storage));
+                }
                 Err(NativeCloseApplicationError::Storage)
             }
             LocalAuthorityResult::DurableFactUnclassified => {
-                drop(target_gate);
-                let _ = response.send(Err(NativeCloseApplicationError::FatalAuthority));
                 Err(NativeCloseApplicationError::FatalAuthority)
             }
         }
