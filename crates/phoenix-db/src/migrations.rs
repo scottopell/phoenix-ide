@@ -17478,6 +17478,7 @@ mod tests {
     #[tokio::test]
     async fn migration_199_installs_immutable_legacy_retry_claims_with_exact_plan_fk() {
         let pool = test_pool().await;
+        setup_real_179_for_test(&pool).await;
         run_through_for_test(&pool, 198).await.unwrap();
         assert_eq!(run_through_for_test(&pool, 199).await.unwrap(), 1);
         assert_eq!(run_through_for_test(&pool, 199).await.unwrap(), 0);
