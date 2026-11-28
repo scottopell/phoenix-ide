@@ -2587,7 +2587,7 @@ rule CloseObligationRequiresExplicitStopWorkConfirmation {
     when: CloseEvaluationRequested(product_conversation, attempt_id, run_ordinal)
     requires: CloseRun{obligation: CloseObligation{product_conversation: product_conversation, attempt_id: attempt_id}, ordinal: run_ordinal}.status = running
     requires: CloseObligation{product_conversation: product_conversation, attempt_id: attempt_id}.phase = awaiting_blocker_resolution
-    requires: exists Parent{product_conversation: product_conversation, is_latest_row: true, is_busy: true}
+    requires: close_stop_confirmation_required(product_conversation, attempt_id)
     ensures: CloseObligation{product_conversation: product_conversation, attempt_id: attempt_id}.phase = awaiting_stop_work_confirmation
     ensures: StopWorkAndContinueClosingConfirmationRequired(product_conversation)
 }
@@ -2606,6 +2606,10 @@ rule CloseSettlementCapturesExactDirectTurnTargets {
     requires: CloseObligation{product_conversation: product_conversation, attempt_id: attempt_id}.phase = settling_active_work
     ensures: CloseDirectTurnSettlementTargetsCaptured(product_conversation, attempt_id, run_ordinal)
     ensures: not AdditionalCloseDirectTurnSettlementTargetMayBeCaptured(product_conversation, attempt_id, run_ordinal)
+
+    @guidance
+        -- Capture Stop targets only at explicit confirmation. The settlement path
+        -- without Stop confirmation seals an empty capture and cannot cancel a turn.
 }
 
 rule CloseSettlementRetiresOverloadAuthority {
@@ -2745,7 +2749,7 @@ rule CloseObligationBeginsSettlementWithoutBusyWork {
     when: CloseEvaluationRequested(product_conversation, attempt_id, run_ordinal)
     requires: CloseRun{obligation: CloseObligation{product_conversation: product_conversation, attempt_id: attempt_id}, ordinal: run_ordinal}.status = running
     requires: CloseObligation{product_conversation: product_conversation, attempt_id: attempt_id}.phase = awaiting_blocker_resolution
-    requires: not exists Parent{product_conversation: product_conversation, is_latest_row: true, is_busy: true}
+    requires: not close_stop_confirmation_required(product_conversation, attempt_id)
     ensures: CloseObligation{product_conversation: product_conversation, attempt_id: attempt_id}.phase = settling_active_work
     ensures: CloseSettlementRequested(product_conversation, attempt_id, run_ordinal)
     ensures: CloseSettlementProgressed(product_conversation, attempt_id, run_ordinal)
@@ -3769,6 +3773,11 @@ rule ModeChangeNotification {
 --       or other later transcript row makes the predicate false. Acceptance
 --       identity alone is insufficient: the qualifying transcript tail and
 --       exact queue-row absence are both required.
+--
+--   close_stop_confirmation_required(product_conversation: ProductConversation, attempt_id: String) -> Boolean
+--       The captured latest transcript is busy, or an accepted nonterminal
+--       direct turn owns a captured participant. Turn ownership does not depend
+--       on actor materialization or on the participant's projected state.
 --
 --   active_materialized_turn_owns_conversation(conversation: Conversation) -> Boolean
 --       True exactly when the latest accepted runtime direct turn is materialized,

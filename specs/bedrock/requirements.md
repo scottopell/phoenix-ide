@@ -1210,6 +1210,7 @@ Approval accepts the exact reviewed file as the objective without mutating Git s
 ### REQ-BED-029: Close Conversation Finalizes Open Work into History
 
 WHEN the latest transcript row of an ordinary Open ProductConversation is running work
+OR a captured participant owns an accepted nonterminal direct turn, even if the latest transcript projects Idle
 THE SYSTEM SHALL expose the initial Close conversation action
 AND SHALL create the durable Close attempt without stopping work immediately
 AND SHALL require explicit stop-work confirmation before settlement begins

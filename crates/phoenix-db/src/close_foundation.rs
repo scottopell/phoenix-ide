@@ -3044,7 +3044,7 @@ impl Database {
         Ok(CloseFoundationAdmission::Inserted(obligation))
     }
 
-    pub(crate) async fn capture_close_direct_turn_settlement_targets_tx(
+    async fn seal_close_direct_turn_settlement_capture_tx(
         tx: &mut Transaction<'_, Sqlite>,
         attempt_id: &str,
     ) -> DbResult<()> {
@@ -3056,6 +3056,14 @@ impl Database {
         .bind(Utc::now().to_rfc3339())
         .execute(&mut **tx)
         .await?;
+        Ok(())
+    }
+
+    async fn capture_confirmed_close_direct_turn_settlement_targets_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        attempt_id: &str,
+    ) -> DbResult<()> {
+        Self::seal_close_direct_turn_settlement_capture_tx(tx, attempt_id).await?;
         sqlx::query(
             "INSERT INTO close_attempt_direct_turn_settlements (
                  attempt_id, turn_id, expected_generation
@@ -3120,14 +3128,26 @@ impl Database {
         .await?;
         let captured_state = CapturedConversationStateKind::from_db_str(&captured_state)
             .ok_or_else(|| DbError::Serialization("unknown captured state kind".to_string()))?;
-        let next = if captured_state.is_busy() {
+        let has_live_turn: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM durable_turns turn
+                 JOIN close_attempt_participants participant
+                   ON participant.conversation_id = turn.conversation_id
+                 WHERE participant.attempt_id = ?1
+                   AND turn.owns_conversation = 1 AND turn.terminal_kind IS NULL
+             )",
+        )
+        .bind(attempt_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        let next = if captured_state.is_busy() || has_live_turn {
             ClosePhase::AwaitingStopWorkConfirmation
         } else {
             ClosePhase::SettlingActiveWork
         };
         set_close_phase_tx(tx, attempt_id, next).await?;
         if next == ClosePhase::SettlingActiveWork {
-            Self::capture_close_direct_turn_settlement_targets_tx(tx, attempt_id).await?;
+            Self::seal_close_direct_turn_settlement_capture_tx(tx, attempt_id).await?;
         }
         Ok(next)
     }
@@ -3168,8 +3188,7 @@ impl Database {
         let obligation = Self::generic_close_settlement_for_update(&mut tx, attempt_id).await?;
         match obligation.phase() {
             ClosePhase::AwaitingBlockerResolution => {
-                set_close_phase_tx(&mut tx, attempt_id, ClosePhase::SettlingActiveWork).await?;
-                Self::capture_close_direct_turn_settlement_targets_tx(&mut tx, attempt_id).await?;
+                Self::prepare_close_initial_settlement_tx(&mut tx, attempt_id).await?;
             }
             ClosePhase::SettlingActiveWork => {}
             phase @ (ClosePhase::AwaitingStopWorkConfirmation
@@ -3292,7 +3311,8 @@ impl Database {
         match obligation.phase() {
             ClosePhase::AwaitingStopWorkConfirmation => {
                 set_close_phase_tx(tx, attempt_id, ClosePhase::SettlingActiveWork).await?;
-                Self::capture_close_direct_turn_settlement_targets_tx(tx, attempt_id).await?;
+                Self::capture_confirmed_close_direct_turn_settlement_targets_tx(tx, attempt_id)
+                    .await?;
             }
             ClosePhase::SettlingActiveWork => {}
             phase @ (ClosePhase::AwaitingBlockerResolution
@@ -11754,7 +11774,17 @@ mod tests {
         )
         .await
         .unwrap();
-        db.begin_close_idle_settlement("attempt-subordinate-turn")
+        let awaiting = db
+            .prepare_close_initial_settlement("attempt-subordinate-turn")
+            .await
+            .unwrap();
+        assert_eq!(awaiting.phase(), ClosePhase::AwaitingStopWorkConfirmation);
+        assert!(db
+            .list_unsettled_close_direct_turn_settlement_targets("attempt-subordinate-turn")
+            .await
+            .unwrap()
+            .is_empty());
+        db.begin_close_active_work_settlement("attempt-subordinate-turn")
             .await
             .unwrap();
         let targets = db
@@ -13251,24 +13281,35 @@ mod tests {
             db.begin_generic_close_settlement(&product, &latest, &attempt),
             db.begin_generic_close_settlement(&product, &latest, &competing_attempt),
         );
-        let (inserted, existing) = match (first.unwrap(), second.unwrap()) {
+        let (awaiting, existing) = match (first.unwrap(), second.unwrap()) {
             (
-                GenericCloseAdmission::InsertedSettling(inserted),
+                GenericCloseAdmission::InsertedAwaitingStopWork(awaiting),
                 GenericCloseAdmission::Existing(existing),
             )
             | (
                 GenericCloseAdmission::Existing(existing),
-                GenericCloseAdmission::InsertedSettling(inserted),
-            ) => (inserted, existing),
+                GenericCloseAdmission::InsertedAwaitingStopWork(awaiting),
+            ) => (awaiting, existing),
             outcomes => {
-                panic!("expected one inserted admission and one existing, got {outcomes:?}")
+                panic!("expected one admission awaiting Stop and one existing, got {outcomes:?}")
             }
         };
-        assert_eq!(inserted.obligation(), &existing);
-        assert_eq!(
-            inserted.obligation().phase(),
-            ClosePhase::SettlingActiveWork
-        );
+        assert_eq!(awaiting, existing);
+        assert_eq!(awaiting.phase(), ClosePhase::AwaitingStopWorkConfirmation);
+        assert!(db
+            .list_pending_generic_close_settlements(Some(awaiting.attempt_id()))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .list_unsettled_close_direct_turn_settlement_targets(awaiting.attempt_id().as_str())
+            .await
+            .unwrap()
+            .is_empty());
+        let inserted = db
+            .confirm_generic_close_stop_work(&product, &latest, awaiting.attempt_id())
+            .await
+            .unwrap();
         assert!(db
             .validate_generic_close_settlement(&inserted)
             .await

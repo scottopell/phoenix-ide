@@ -9796,9 +9796,20 @@ mod scope_liveness_tests {
             .established()
             .expect("classified fixture transaction")
             .unwrap();
-        let crate::db::GenericCloseAdmission::InsertedSettling(settlement) = admission else {
-            panic!("expected Initial to capture the active durable turn");
+        let crate::db::GenericCloseAdmission::InsertedAwaitingStopWork(awaiting) = admission else {
+            panic!("expected Initial to require Stop confirmation for the accepted turn");
         };
+        let settlement = manager
+            .db()
+            .confirm_generic_close_stop_work_classified(
+                &conversation.product_conversation_id,
+                &TranscriptConversationId::parse(conversation_id).unwrap(),
+                awaiting.attempt_id(),
+            )
+            .await
+            .established()
+            .expect("classified Stop confirmation")
+            .unwrap();
         manager
             .inject_handle_for_test(conversation_id, ConvState::LlmRequesting { attempt: 1 })
             .await;

@@ -147,8 +147,13 @@ async fn run_child(mode: &str) {
                     .established()
                     .expect("classified fixture transaction")
                     .unwrap(),
-                GenericCloseAdmission::InsertedSettling(_)
+                GenericCloseAdmission::InsertedAwaitingStopWork(_)
             ));
+            db.confirm_generic_close_stop_work_classified(&product_id, &transcript_id, &attempt)
+                .await
+                .established()
+                .expect("classified Stop confirmation")
+                .unwrap();
             let running: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM close_runs WHERE attempt_id = ?1 AND run_ordinal = 1 AND status = 'running'",
             )
