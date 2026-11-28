@@ -606,6 +606,7 @@ async fn actor_cancel_of_parked_native_initial_releases_target_gate_without_sour
     parked.finish().await;
 }
 
+#[allow(clippy::too_many_lines)]
 async fn live_close_settlement_target(
     backend: &Arc<crate::runtime::RuntimeManager>,
     db: &Database,

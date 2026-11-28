@@ -455,6 +455,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn concurrent_initial_observes_winner_but_later_http_close_sees_history() {
         use phoenix_core::domain::close::CloseCompletionOutcome;
 
@@ -483,7 +484,7 @@ mod tests {
             open.product_conversation.ordinary_lifecycle(),
             Some(OrdinaryProductConversationLifecycle::Open)
         );
-        crate::api::product_conversations::close_product_conversation(
+        let _ = crate::api::product_conversations::close_product_conversation(
             axum::extract::State(state.clone()),
             axum::extract::Path(id.to_string()),
         )
@@ -528,7 +529,7 @@ mod tests {
         .unwrap();
         assert_eq!(attempts, 1);
 
-        let stale = state
+        let stale_result = state
             .db
             .begin_generic_close_settlement_classified(
                 &product,
@@ -539,7 +540,7 @@ mod tests {
             .established()
             .expect("classified fixture transaction");
         assert!(matches!(
-            stale,
+            stale_result,
             Err(crate::db::DbError::CloseFoundationStaleLatest { .. })
         ));
         let other = "different-close-target";

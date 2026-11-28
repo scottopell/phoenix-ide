@@ -4444,8 +4444,14 @@ impl RuntimeManager {
         )
     }
 
+    pub fn settle_persisted_llm_requests(
+        self: &Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(self.settle_persisted_llm_requests_inner())
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub async fn settle_persisted_llm_requests(self: &Arc<Self>) -> Result<(), String> {
+    async fn settle_persisted_llm_requests_inner(self: &Arc<Self>) -> Result<(), String> {
         let conversation_ids = self.startup_llm_recovery_conversation_ids().await?;
         for conversation_id in conversation_ids {
             let conversation = self
@@ -9747,7 +9753,10 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn close_settlement_sends_live_runtime_cancel_without_terminalizing_its_turn() {
+        use phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished;
+
         let manager = Arc::new(test_manager().await);
         let conversation_id = "live-close-settlement";
         let conversation = manager
@@ -9844,7 +9853,6 @@ mod scope_liveness_tests {
                 .claim(Arc::clone(&manager.fatal_local_authority_fence))
                 .await
         );
-        use phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished;
         assert!(matches!(
             manager.db().claim_generic_close_turn_offer(duplicate).await,
             DurableFactEstablished(Ok(false)),
@@ -10326,6 +10334,8 @@ mod scope_liveness_tests {
     /// without restarting the runtime manager.
     #[tokio::test]
     async fn restarted_tmux_rehydration_persists_absence_proof_and_leaves_replacement_untouched() {
+        use phoenix_core::domain::close::{AbsenceBasis, RetiredResourceKind, RetirementOutcome};
+
         let socket_dir = tempfile::tempdir().unwrap();
         let fake = phoenix_tools::tmux::fake_backend::FakeTmuxBackend::new();
         let mut manager = test_manager().await;
@@ -10350,8 +10360,6 @@ mod scope_liveness_tests {
             .retire_close_runtime_resources(attempt_id.clone())
             .await
             .unwrap();
-
-        use phoenix_core::domain::close::{AbsenceBasis, RetiredResourceKind, RetirementOutcome};
 
         let evidence = manager
             .db()
@@ -10387,6 +10395,7 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn restarted_missing_tmux_requires_exact_prior_dispatch() {
         use phoenix_core::domain::close::{
             AbsenceBasis, LossItemIdentity, OpaqueIdentity, RetiredResourceIdentity,
@@ -10753,6 +10762,7 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn generic_settlement_failure_is_classified_or_fences_authority() {
         use crate::db::{CloseCleanupFailureAuthority, CloseCleanupResourceDisposition};
         use phoenix_core::domain::close::{

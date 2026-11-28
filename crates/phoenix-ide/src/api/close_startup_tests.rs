@@ -339,7 +339,7 @@ async fn captured_work_scope(db: &Database) -> ResourceScopeKey {
     let scope = target.attached_work_scope_id.expect("target WorkScope");
     assert_eq!(
         db.list_close_execution_fence_scopes().await.unwrap(),
-        [scope.clone()]
+        std::slice::from_ref(&scope)
     );
     ResourceScopeKey::Work(scope)
 }

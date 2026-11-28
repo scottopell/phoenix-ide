@@ -10587,7 +10587,7 @@ enum WorktreeRemovalWriterChecks {
         external: ExternalWriterEffect,
     },
     MovedObject {
-        probe: CloseWriterProbe,
+        probe: Box<CloseWriterProbe>,
         policy: GenericRemovalPolicy,
     },
 }
@@ -10661,7 +10661,10 @@ impl CloseWorktreeEffects {
         }
         Ok(Self::with_writer_checks(
             removal_entry,
-            WorktreeRemovalWriterChecks::MovedObject { probe, policy },
+            WorktreeRemovalWriterChecks::MovedObject {
+                probe: Box::new(probe),
+                policy,
+            },
         ))
     }
 
@@ -21216,8 +21219,8 @@ mod tests {
             |process, _| {
                 let stat = process.join("stat");
                 let original = std::fs::read_to_string(&stat).unwrap();
-                let (prefix, start) = original.trim_end().rsplit_once(' ').unwrap();
-                assert_eq!(start, "42");
+                let (prefix, start_index) = original.trim_end().rsplit_once(' ').unwrap();
+                assert_eq!(start_index, "42");
                 std::fs::write(stat, format!("{prefix} 43\n")).unwrap();
                 Err(super::initial_linux_descriptor_link_gap(
                     &std::io::Error::from_raw_os_error(libc::EACCES),
