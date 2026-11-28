@@ -144,9 +144,8 @@ impl AdmittedRetryCursor {
                 .backend
                 .fatal_local_authority_fence
                 .fatal_authority_loss_is_latched();
-        if !fatal_exit && !custody.join_workers().await {
-            custody.abandon();
-            custody.authority.owner.take();
+        if !fatal_exit {
+            custody.join_workers().await;
         }
     }
 }
@@ -156,7 +155,7 @@ impl Drop for AdmittedRetryCursor {
         if let Some(mut custody) = self.0.take() {
             if custody.authority.owner.is_some() {
                 custody.abandon();
-                // Any worker not explicitly joined can still hold physical or writer custody.
+                // Joining workers does not establish the exact run's durable disposition.
                 std::mem::forget(custody);
             }
         }
@@ -183,7 +182,7 @@ impl RetryCustody {
             .pending[self.order[self.index]]
     }
 
-    async fn join_workers(&mut self) -> bool {
+    async fn join_workers(&mut self) {
         let deadline = tokio::time::Instant::from_std(self.deadline);
         // Every worker shares the admitted absolute budget. A timeout must not
         // take/drop a handle whose mutation or writer custody remains unknown.
@@ -192,16 +191,12 @@ impl RetryCustody {
                 if let Some(worker) = self.$field.as_mut() {
                     match tokio::time::timeout_at(deadline, &mut *worker).await {
                         Ok(Ok(result)) => {
-                            // Even a completed worker error can mean that its durable
-                            // authority is unknown. Keep custody rather than releasing
-                            // the gates on actor exit.
-                            let unclassified = result.is_err();
                             self.$field.take();
-                            if unclassified {
-                                return true;
+                            if result.is_err() {
+                                return;
                             }
                         }
-                        Ok(Err(_)) | Err(_) => return true,
+                        Ok(Err(_)) | Err(_) => return,
                     }
                 }
             };
@@ -216,7 +211,6 @@ impl RetryCustody {
             // the admitted attempt's original deadline, retaining the cursor if
             // the worker still owns preparation when that budget expires.
             if let Some(preparation) = self.preparation.as_mut() {
-                let deadline = tokio::time::Instant::from_std(self.deadline);
                 match tokio::time::timeout_at(deadline, &mut *preparation).await {
                     Ok(Ok(_result)) => {
                         // timeout_at already consumed the completed JoinHandle result.
@@ -224,29 +218,21 @@ impl RetryCustody {
                     }
                     Ok(Err(_)) => {
                         self.preparation.take();
-                        return true;
+                        return;
                     }
-                    Err(_) => return true,
+                    Err(_) => return,
                 }
             }
-            if let Some(physical) = self.physical.as_ref() {
-                if physical.has_fatal_custody() {
-                    return true;
-                }
-                if !physical.is_ready() {
-                    let deadline = tokio::time::Instant::from_std(self.deadline);
-                    if !matches!(
-                        tokio::time::timeout_at(deadline, physical.observe()).await,
-                        Ok(Ok(_))
-                    ) {
-                        return true;
-                    }
-                } else if physical.observe().await.is_err() {
-                    return true;
+            if let Some(physical) = self.physical.as_ref()
+                && !physical.has_fatal_custody()
+            {
+                if physical.is_ready() {
+                    let _ = physical.observe().await;
+                } else {
+                    let _ = tokio::time::timeout_at(deadline, physical.observe()).await;
                 }
             }
         }
-        false
     }
 
     fn finish(&mut self, result: Result<NativeCloseRetryResult, NativeCloseApplicationError>) {
