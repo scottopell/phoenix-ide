@@ -83,7 +83,8 @@ async fn registered_native_close_captured_loss_retry_stop_before_writer_refuses_
 }
 
 #[tokio::test]
-async fn registered_native_close_captured_loss_public_retry_actor_abort_before_writer_preserves_custody() {
+async fn registered_native_close_captured_loss_public_retry_actor_abort_before_writer_preserves_custody(
+) {
     run_public_worktree_close(
         WorktreeJourney::CapturedLossPublicRetryActorAbortBeforeWorktreeDispatch,
     )

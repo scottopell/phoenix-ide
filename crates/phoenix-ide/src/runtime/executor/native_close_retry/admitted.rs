@@ -431,7 +431,11 @@ impl RetryCustody {
                     self.stage = Stage::TmuxRunning;
                     return Ok(false);
                 }
-                let result = self.tmux_worker.as_mut().expect("retained tmux worker").await;
+                let result = self
+                    .tmux_worker
+                    .as_mut()
+                    .expect("retained tmux worker")
+                    .await;
                 self.tmux_worker = None;
                 if matches!(
                     &result,
