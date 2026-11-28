@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-11-28
-- **Affects:** REQ-WL-002, REQ-WL-002a, REQ-WL-002b, REQ-WL-002c, REQ-WL-002e, REQ-WL-002f, REQ-WL-004; REQ-BED-029; native `close_conversation`
+- **Affects:** REQ-WL-001–004 (including 002a–002f), REQ-PROJ-028a; REQ-BED-029; native `close_conversation`
 
 ## Context
 
@@ -48,7 +48,11 @@ Every `close_conversation` call runs the same sequence against current state. Th
 4. **Check the moved copy**: an external process with positive evidence of holding a descriptor or working directory inside it is a blocker (ADR-293's positive-evidence rule). Re-inspect the moved copy for content blockers.
 5. **Delete** the moved copy and its Git worktree registration, then move the conversation to History.
 
-If step 4 finds a blocker, rename the copy back to its original path and return the inventory. If the original path has been recreated in the meantime, leave the copy at the retirement path and name both locations in the inventory; never delete either.
+If step 4 finds a blocker, rename the copy back to its original path and return the inventory. If the original path has been recreated in the meantime, leave the copy at the retirement path and name both locations in the inventory; never delete either. Owned processes stopped in step 2 stay stopped in that case: an owned process that wrote between step 1 and step 3 has made Close fail after its processes were stopped. Nothing is deleted, and the next Close starts again from step 1. This is rare and accepted.
+
+### A blocked result lists everything at once
+
+Inspection does not stop at the first blocker. A blocked result names every blocker across every targeted WorkScope in one inventory, so one round of cleanup is enough. The same result also lists the conversation's owned processes that are still running (for example a `cargo build` still writing into `target/`). These are not blockers; they are marked as processes Close will stop once the blockers are cleared. The agent can then stop a process that would otherwise recreate the content it is about to delete.
 
 ### Blockers are unchanged in kind
 
