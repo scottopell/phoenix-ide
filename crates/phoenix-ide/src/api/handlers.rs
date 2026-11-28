@@ -22663,7 +22663,7 @@ mod detached_task_worktree_tests {
     #[tokio::test]
     async fn retired_disk_cleanup_endpoint_leaves_worktree_and_registration_intact() {
         use axum::body::{to_bytes, Body};
-        use axum::http::{Request, header::AUTHORIZATION};
+        use axum::http::{header::AUTHORIZATION, Request};
         use phoenix_core::domain::instance_identity::OwnerPassword;
         use tower::ServiceExt;
 
