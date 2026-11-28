@@ -961,6 +961,130 @@ async fn native_retry_tmux_dispatch_records_exact_pending_identity_and_refuses_m
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn migration_198_preserves_preexisting_native_tmux_dispatch_without_backfill() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("migration-198-native-dispatch.sqlite");
+    let path = path.to_str().unwrap();
+    let db = Database::open_prefix_for_test(path, 197).await.unwrap();
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _migrations")
+        .fetch_one(db.pool()).await.unwrap();
+    assert_eq!(version, 197);
+    let (db, assessment, receipt, effect) = native_tmux_retry_fixture_with_db(db).await;
+    let attempt = &receipt.admitted.attempt_id;
+
+    // The row is authored by the real DB API against the actual v197 schema.
+    success_recorded(db.record_native_close_retry_retirement_dispatch(
+        &assessment.command, &receipt.admitted, &effect,
+    ).await);
+    let before = retry_dispatch_rows(db.pool(), attempt.as_str()).await;
+    assert_eq!(before.len(), 1);
+    success_recorded(db.record_native_close_retry_retirement_dispatch(
+        &assessment.command, &receipt.admitted, &effect,
+    ).await);
+    assert_eq!(retry_dispatch_rows(db.pool(), attempt.as_str()).await, before);
+    db.pool().close().await;
+
+    // Upgrade the persisted database after closing the v197 writer, then reopen
+    // the upgraded file to prove the migration ledger makes the operation one-shot.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+        .connect(&format!("sqlite:{path}?mode=rwc")).await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON").execute(&pool).await.unwrap();
+    assert_eq!(crate::migrations::run_through_for_test(&pool, 198).await.unwrap(), 1);
+    assert_eq!(retry_dispatch_rows(&pool, attempt.as_str()).await, before);
+    let confirmations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM close_retry_tmux_dispatch_confirmations",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(confirmations, 0, "migration must not synthesize a confirmation");
+    pool.close().await;
+
+    let reopened = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+        .connect(&format!("sqlite:{path}?mode=rwc")).await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON").execute(&reopened).await.unwrap();
+    assert_eq!(crate::migrations::run_through_for_test(&reopened, 198).await.unwrap(), 0);
+    assert_eq!(retry_dispatch_rows(&reopened, attempt.as_str()).await, before);
+    reopened.close().await;
+
+    // The positive confirmation is made only after migration and is bound to
+    // the exact native Retry effect whose dispatch was persisted above.
+    let db = Database::open(path).await.unwrap();
+    assert_eq!(retry_dispatch_rows(db.pool(), attempt.as_str()).await, before);
+    let (result, lease) = db.confirm_native_retry_tmux_dispatch_with_entry(
+        &assessment.command, &receipt.admitted, &effect, || Ok(()),
+    ).await;
+    success_recorded(result);
+    assert_eq!(lease, Some(()));
+    let confirmed_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM close_retry_tmux_dispatch_confirmations WHERE attempt_id = ?1",
+    ).bind(attempt.as_str()).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(confirmed_count, 1);
+    let confirmation = retry_tmux_confirmation(&db, attempt.as_str()).await;
+    let dispatched = retry_dispatch_state(&db, attempt).await;
+    let (replay, _) = db.confirm_native_retry_tmux_dispatch_with_entry(
+        &assessment.command, &receipt.admitted, &effect, || Ok(()),
+    ).await;
+    success_refused(replay);
+    assert_eq!(retry_dispatch_state(&db, attempt).await, dispatched);
+    assert_eq!(retry_tmux_confirmation(&db, attempt.as_str()).await, confirmation);
+
+    // The trigger rejects altered parent/effect tuples; the codec also has a
+    // table CHECK, and identity/generation/fingerprint are covered by the FK.
+    let key = &confirmation;
+    for (dimension, scope, generation, fingerprint, kind, identity_kind, codec, identity) in [
+        (
+            "identity", key.1.clone(), key.2.clone(), key.3.clone(), key.4.clone(),
+            key.5.clone(), key.6.clone(), "forged-tmux".to_owned(),
+        ),
+        (
+            "generation", key.1.clone(), "forged-generation".to_owned(), key.3.clone(),
+            key.4.clone(), key.5.clone(), key.6.clone(), key.7.clone(),
+        ),
+        (
+            "fingerprint", key.1.clone(), key.2.clone(), "forged-fingerprint".to_owned(),
+            key.4.clone(), key.5.clone(), key.6.clone(), key.7.clone(),
+        ),
+        (
+            "codec", key.1.clone(), key.2.clone(), key.3.clone(), key.4.clone(),
+            key.5.clone(), "forged_codec".to_owned(), key.7.clone(),
+        ),
+    ] {
+        let outcome = sqlx::query(
+            "INSERT INTO close_retry_tmux_dispatch_confirmations
+             (attempt_id, scope, inspection_generation, inspection_fingerprint,
+              resource_kind, identity_kind, identity_codec, identity_value, run_ordinal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        ).bind(attempt.as_str()).bind(scope).bind(generation).bind(fingerprint)
+            .bind(kind).bind(identity_kind).bind(codec).bind(identity)
+            .bind(i64::from(receipt.admitted.run_ordinal.get()))
+            .execute(db.pool()).await;
+        assert!(outcome.is_err(), "{dimension} mismatch must not confirm the dispatch");
+        assert_eq!(retry_tmux_confirmation(&db, attempt.as_str()).await, confirmation);
+    }
+}
+
+async fn retry_dispatch_rows(
+    pool: &sqlx::SqlitePool,
+    attempt: &str,
+) -> Vec<(String, String, String, String, String, String, String, i64)> {
+    sqlx::query_as(
+        "SELECT scope, inspection_generation, inspection_fingerprint, resource_kind,
+                identity_kind, identity_codec, identity_value, dispatched_at_us
+         FROM close_retirement_resource_dispatches WHERE attempt_id = ?1 ORDER BY scope",
+    ).bind(attempt).fetch_all(pool).await.unwrap()
+}
+
+async fn retry_tmux_confirmation(
+    db: &Database,
+    attempt: &str,
+) -> (String, String, String, String, String, String, String, String) {
+    sqlx::query_as(
+        "SELECT attempt_id, scope, inspection_generation, inspection_fingerprint,
+                resource_kind, identity_kind, identity_codec, identity_value
+         FROM close_retry_tmux_dispatch_confirmations WHERE attempt_id = ?1",
+    ).bind(attempt).fetch_one(db.pool()).await.unwrap()
+}
+
+#[tokio::test]
 async fn native_retry_tmux_first_effect_requires_exact_source_dispatch_identity_and_snapshot() {
     use std::cell::Cell;
     use crate::native_close::{NativeCloseInitialEntryRelease, NativeCloseInitialFirstEffectError};

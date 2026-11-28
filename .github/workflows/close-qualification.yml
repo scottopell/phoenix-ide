@@ -569,6 +569,7 @@ jobs:
           for test in \
             native_retry_execution_context_reads_original_typed_plan_without_mutation \
             native_retry_tmux_dispatch_records_exact_pending_identity_and_refuses_mismatches \
+            migration_198_preserves_preexisting_native_tmux_dispatch_without_backfill \
             native_retry_tmux_first_effect_requires_exact_source_dispatch_identity_and_snapshot \
             native_retry_execution_context_checks_live_source_before_retained_receipt \
             native_retry_execution_context_refuses_forged_receipt_wrong_failed_run_and_stopped_latest; do
