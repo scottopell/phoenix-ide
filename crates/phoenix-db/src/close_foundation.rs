@@ -4415,7 +4415,9 @@ impl Database {
         self.replace_close_inspection_classified(request, empty_generation)
             .await
             .established()
-            .ok_or_else(|| close_precondition("Close inspection transaction release is unclassified"))?
+            .ok_or_else(|| {
+                close_precondition("Close inspection transaction release is unclassified")
+            })?
     }
 
     pub async fn replace_close_inspection_classified(
@@ -8071,7 +8073,9 @@ impl Database {
                 obligation.phase(),
                 ClosePhase::AwaitingRetirementInspection | ClosePhase::RetirementRequested
             ) {
-                return Err(close_precondition("legacy Retry failure has unexpected phase"));
+                return Err(close_precondition(
+                    "legacy Retry failure has unexpected phase",
+                ));
             }
             Self::classify_running_close_run_tx(
                 &mut tx,

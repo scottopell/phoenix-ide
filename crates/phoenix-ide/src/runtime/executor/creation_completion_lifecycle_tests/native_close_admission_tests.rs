@@ -1662,13 +1662,11 @@ async fn aborting_real_native_initial_actor_during_admission_pool_wait_is_fatal(
     assert_eq!(fence.owner_count(), 1);
     assert!(fence.try_acquire().is_err());
     assert!(Arc::clone(&target_gate).try_lock_owned().is_err());
-    assert!(
-        backend
-            .close_retirement_execution
-            .try_lock(&attempt_id)
-            .await
-            .is_none()
-    );
+    assert!(backend
+        .close_retirement_execution
+        .try_lock(&attempt_id)
+        .await
+        .is_none());
 
     drop(held_connection);
     assert_eq!(count(&fixture.db, "native_close_initial_receipts").await, 0);

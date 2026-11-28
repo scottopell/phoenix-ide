@@ -2488,15 +2488,8 @@ impl RuntimeManager {
                 }
             };
         }
-        self.retire_close_worktrees_and_scopes(
-            execution,
-            &run,
-            &snapshot,
-            None,
-            policy,
-            retry,
-        )
-        .await?;
+        self.retire_close_worktrees_and_scopes(execution, &run, &snapshot, None, policy, retry)
+            .await?;
         self.complete_close_retirement_and_publish(&attempt_id)
             .await?;
         self.discard_close_resource_leases(&attempt_id).await;
@@ -12528,7 +12521,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            db.get_close_obligation(attempt.as_str()).await.unwrap().phase(),
+            db.get_close_obligation(attempt.as_str())
+                .await
+                .unwrap()
+                .phase(),
             ClosePhase::NeedsRepair
         );
         sqlx::query(
@@ -12566,7 +12562,10 @@ mod tests {
             db.get_close_run(&run).await.unwrap().status,
             CloseRunStatus::Stopped
         );
-        let failures = db.list_close_cleanup_failures(attempt.as_str()).await.unwrap();
+        let failures = db
+            .list_close_cleanup_failures(attempt.as_str())
+            .await
+            .unwrap();
         assert_eq!(failures.len(), 1);
         assert!(!manager.fatal_local_authority_is_latched());
         assert_close_admission_fenced(&manager, &scope).await;
@@ -12579,7 +12578,9 @@ mod tests {
         .unwrap();
         assert_eq!(dispatches, 0);
         assert!(matches!(
-            manager.retry_generic_close_retirement(attempt.clone()).await,
+            manager
+                .retry_generic_close_retirement(attempt.clone())
+                .await,
             Err(super::GenericCloseRetryError::Admission(_))
         ));
     }
