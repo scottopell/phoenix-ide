@@ -19,6 +19,7 @@ pub use native_spawn::{
     SubAgentAdmissionReceipt,
 };
 pub(crate) mod close_retirement;
+pub(crate) mod close_simple;
 pub(crate) mod creation_worker;
 pub mod deny_gate;
 pub(crate) mod direct_turn_worker;
