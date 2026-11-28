@@ -131,6 +131,12 @@ pub(crate) enum GenericCloseRetryError {
     Internal(String),
 }
 
+impl From<String> for GenericCloseRetryError {
+    fn from(error: String) -> Self {
+        Self::Internal(error)
+    }
+}
+
 enum GenericRetirementAuthority {
     Fresh(crate::db::FreshGenericCloseRetirement),
     Retry {
@@ -1247,8 +1253,11 @@ impl RuntimeManager {
         let run = CloseRunRef::initial(inspection.attempt_id().clone());
         let result = match self.commit_settled_generic_inspection(inspection).await {
             Ok(Some(retirement)) => {
-                self.run_close_runtime_retirement(GenericRetirementAuthority::Fresh(retirement))
-                    .await
+                self.run_close_runtime_retirement(
+                    execution,
+                    GenericRetirementAuthority::Fresh(retirement),
+                )
+                .await
             }
             Ok(None) => Ok(()),
             Err(super::GenericCloseApplyError::Unclassified) => {
@@ -1356,10 +1365,13 @@ impl RuntimeManager {
                 .snapshot()
                 .cloned()
                 .ok_or_else(|| "Close Retry has no committed inspection snapshot".to_string())?;
-            self.run_close_runtime_retirement(GenericRetirementAuthority::Retry {
-                admission,
-                snapshot,
-            })
+            self.run_close_runtime_retirement(
+                execution,
+                GenericRetirementAuthority::Retry {
+                    admission,
+                    snapshot,
+                },
+            )
             .await?;
         }
         Ok(())
@@ -1796,14 +1808,14 @@ impl RuntimeManager {
         self: &Arc<Self>,
         attempt_id: CloseAttemptId,
     ) -> Result<(), String> {
-        self.start_generic_close_worker(attempt_id, |manager, execution| async move {
+        self.spawn_generic_close_owner(attempt_id, None, |manager, execution, _| async move {
             manager
-                .run_close_runtime_retirement(GenericRetirementAuthority::Fixture(
-                    execution.attempt().clone(),
-                ))
+                .run_close_runtime_retirement(
+                    &execution,
+                    GenericRetirementAuthority::Fixture(execution.attempt().clone()),
+                )
                 .await
-        })
-        .await?
+        })?
         .await
         .map_err(|error| format!("Close retirement worker failed: {error}"))?
     }
@@ -1812,10 +1824,9 @@ impl RuntimeManager {
         self: &Arc<Self>,
         attempt_id: CloseAttemptId,
     ) -> Result<(), GenericCloseRetryError> {
-        self.start_generic_close_worker(attempt_id, |manager, execution| async move {
+        self.spawn_generic_close_owner(attempt_id, None, |manager, execution, _| async move {
             manager.run_generic_close_retry(&execution).await
         })
-        .await
         .map_err(GenericCloseRetryError::Admission)?
         .await
         .map_err(|error| {
@@ -1886,20 +1897,24 @@ impl RuntimeManager {
     }
 
     #[cfg(test)]
-    pub(super) async fn start_paused_generic_close_retirement(
+    pub(super) fn start_paused_generic_close_retirement(
         self: &Arc<Self>,
         attempt_id: CloseAttemptId,
+        entered: tokio::sync::oneshot::Sender<()>,
         resume: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<tokio::task::JoinHandle<Result<(), String>>, String> {
-        self.start_generic_close_worker(attempt_id, |manager, execution| async move {
+        self.spawn_generic_close_owner(attempt_id, None, |manager, execution, _| async move {
+            entered
+                .send(())
+                .map_err(|()| "test waiter dropped".to_string())?;
             resume.await.map_err(|error| error.to_string())?;
             manager
-                .run_close_runtime_retirement(GenericRetirementAuthority::Fixture(
-                    execution.attempt().clone(),
-                ))
+                .run_close_runtime_retirement(
+                    &execution,
+                    GenericRetirementAuthority::Fixture(execution.attempt().clone()),
+                )
                 .await
         })
-        .await
     }
 
     pub(crate) fn start_generic_close_ingress(
@@ -2010,27 +2025,6 @@ impl RuntimeManager {
         }))
     }
 
-    async fn start_generic_close_worker<F, Fut, T>(
-        self: &Arc<Self>,
-        attempt_id: CloseAttemptId,
-        operation: F,
-    ) -> Result<tokio::task::JoinHandle<T>, String>
-    where
-        F: FnOnce(Arc<Self>, super::close_authority::CloseAttemptOwner) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = T> + Send,
-        T: Send + 'static,
-    {
-        let execution = self.acquire_close_attempt(attempt_id).await;
-        let owner = self
-            .acquire_local_authority_pass()
-            .map_err(|()| "local authority closed before Close retirement".to_string())?;
-        let manager = Arc::clone(self);
-        Ok(tokio::spawn(async move {
-            let _owner = owner;
-            operation(manager, execution).await
-        }))
-    }
-
     async fn claim_generic_close_processes(
         &self,
         run: &CloseRunRef,
@@ -2078,6 +2072,7 @@ impl RuntimeManager {
     #[allow(clippy::too_many_lines)]
     async fn run_close_runtime_retirement(
         &self,
+        execution: &super::close_authority::CloseAttemptOwner,
         authority: GenericRetirementAuthority,
     ) -> Result<(), String> {
         let (attempt_id, expected_snapshot, policy, retry) = match authority {
@@ -2104,6 +2099,8 @@ impl RuntimeManager {
                 (attempt_id, None, GenericRemovalPolicy::Initial, None)
             }
         };
+        execution.require_exact(&attempt_id)?;
+        self.require_local_authority_admission()?;
         let run = CloseRunRef::initial(attempt_id.clone());
         let obligation = self
             .db()
@@ -2496,7 +2493,7 @@ impl RuntimeManager {
                 }
             };
         }
-        self.retire_close_worktrees_and_scopes(&run, &snapshot, None, policy, retry.as_ref())
+        self.retire_close_worktrees_and_scopes(execution, &run, &snapshot, None, policy, retry.as_ref())
             .await?;
         self.complete_close_retirement_and_publish(&attempt_id)
             .await?;
@@ -3047,12 +3044,14 @@ impl RuntimeManager {
     #[allow(clippy::too_many_lines)]
     async fn retire_close_worktrees_and_scopes(
         &self,
+        execution: &super::close_authority::CloseAttemptOwner,
         run: &CloseRunRef,
         snapshot: &CloseRetirementSnapshot,
         plan: Option<&[CloseSafeRetryEffect]>,
         policy: GenericRemovalPolicy,
         retry: Option<&crate::db::AdmittedGenericLegacyCloseRetry>,
     ) -> Result<(), String> {
+        execution.require_exact(&run.attempt_id)?;
         let attempt_id = &run.attempt_id;
         let targets = self
             .db()
@@ -3222,7 +3221,9 @@ impl RuntimeManager {
                                     &cleanup_plan,
                                 )
                                 .await?;
+                            let attempt_lease = execution.retain_lease();
                             let recovery = tokio::task::spawn_blocking(move || {
+                                let _attempt_lease = attempt_lease;
                                 complete_retained_absence_cleanup(
                                     claim,
                                     &identity,
@@ -3236,6 +3237,9 @@ impl RuntimeManager {
                                 .await;
                             let recovery = match recovery {
                                 Ok(recovery) => recovery,
+                                Err(error) if error.is_panic() => {
+                                    std::panic::resume_unwind(error.into_panic());
+                                }
                                 Err(error) => {
                                     return self
                                         .record_close_cleanup_failure(
@@ -3367,7 +3371,9 @@ impl RuntimeManager {
                                     &cleanup_plan,
                                 )
                                 .await?;
+                            let attempt_lease = execution.retain_lease();
                             let recovery = tokio::task::spawn_blocking(move || {
+                                let _attempt_lease = attempt_lease;
                                 complete_retained_absence_cleanup(
                                     claim,
                                     &identity,
@@ -3381,6 +3387,9 @@ impl RuntimeManager {
                                 .await;
                             let recovery = match recovery {
                                 Ok(recovery) => recovery,
+                                Err(error) if error.is_panic() => {
+                                    std::panic::resume_unwind(error.into_panic());
+                                }
                                 Err(error) => {
                                     return self
                                         .record_close_cleanup_failure(
@@ -3620,7 +3629,9 @@ impl RuntimeManager {
                                 snapshot: snapshot.clone(),
                                 resource: target.resource.clone(),
                             };
+                            let attempt_lease = execution.retain_lease();
                             let final_removal = tokio::task::spawn_blocking(move || {
+                                let _attempt_lease = attempt_lease;
                                 inspect_and_remove_prepared_worktree_with_hook_and_plan_until(
                                     &runtime,
                                     prepared,
@@ -3675,6 +3686,9 @@ impl RuntimeManager {
                                 .await;
                             let final_removal = match final_removal {
                                 Ok(final_removal) => final_removal,
+                                Err(error) if error.is_panic() => {
+                                    std::panic::resume_unwind(error.into_panic());
+                                }
                                 Err(error) => {
                                     return self
                                         .record_close_cleanup_failure(
@@ -12039,6 +12053,42 @@ fn require_browser_absent(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn generic_close_worker_panic_closes_authority_before_releasing_custody() {
+        use phoenix_core::domain::close::CloseAttemptId;
+        use std::sync::Arc;
+
+        fn panic_after_admission() -> Result<(), super::GenericCloseRetryError> {
+            panic!("injected Close Retry worker panic");
+        }
+
+        let manager = Arc::new(super::RuntimeManager::new(
+            crate::db::Database::open_in_memory().await.unwrap(),
+            Arc::new(phoenix_llm::ModelRegistry::new_empty()),
+            crate::platform::PlatformCapability::None {
+                details: "test".to_string(),
+            },
+            Arc::new(crate::tools::mcp::McpClientManager::new()),
+            None,
+        ));
+        let attempt = CloseAttemptId::parse("generic-close-worker-panic").unwrap();
+        let worker = manager
+            .spawn_generic_close_owner(attempt.clone(), None, |_, _, _| async {
+                panic_after_admission()
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.await.unwrap(),
+            Err(super::GenericCloseRetryError::Internal(detail)) if detail.contains("panicked")
+        ));
+        assert_eq!(manager.fatal_authority_owners_at_first_close(), Some(1));
+        assert!(manager
+            .spawn_generic_close_owner(attempt, None, |_, _, _| async {
+                panic_after_admission()
+            })
+            .is_err());
+    }
+
     fn opaque_identity(value: &str) -> OpaqueIdentity {
         OpaqueIdentity::parse(value).expect("test stable identity is non-empty")
     }

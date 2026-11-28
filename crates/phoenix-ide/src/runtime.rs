@@ -10945,10 +10945,11 @@ mod scope_liveness_tests {
         let (manager, repository, attempt_id, _, _) =
             prepare_generic_close_with_worktree("generic-close-worker-ownership").await;
         let (resume, paused) = tokio::sync::oneshot::channel();
+        let (entered, wait_for_entry) = tokio::sync::oneshot::channel();
         let worker = manager
-            .start_paused_generic_close_retirement(attempt_id.clone(), paused)
-            .await
+            .start_paused_generic_close_retirement(attempt_id.clone(), entered, paused)
             .unwrap();
+        wait_for_entry.await.unwrap();
         drop(worker);
         assert!(manager
             .close_retirement_execution

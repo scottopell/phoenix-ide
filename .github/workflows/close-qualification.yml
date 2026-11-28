@@ -182,6 +182,7 @@ jobs:
             stranded_generic_dispatch_cannot_reenter_original_worktree \
             recorded_final_tombstone_root_only_refuses_original_checkout \
             generic_close_worker_survives_waiter_drop_and_serializes_reinspection \
+            generic_close_worker_panic_closes_authority_before_releasing_custody \
             public_close_observes_unprepared_attempt_without_advancing_it \
             concurrent_initial_observes_winner_but_later_http_close_sees_history \
             public_close_routes_keep_the_open_observation_across_winner_archival \
