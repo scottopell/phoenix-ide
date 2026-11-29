@@ -85,6 +85,12 @@ impl RuntimeManager {
         let mut blockers = self
             .working_participants(&participants, caller_transcript_id)
             .await?;
+        blockers.extend(target.creating_ids.iter().map(|id| Blocker {
+            scope: String::new(),
+            kind: BlockerKind::ConversationWorking,
+            item: id.clone(),
+            detail: Some("the conversation is still being created".into()),
+        }));
         let scopes = self.scope_executions(&target, &participants).await?;
         let mut worktrees = Vec::new();
         for scope in &target.scopes {

@@ -301,3 +301,41 @@ async fn own_agent_closes_its_conversation_through_the_self_close_tool() {
             .archived
     );
 }
+
+#[tokio::test]
+async fn conversation_still_being_created_blocks_close() {
+    let h = harness("host-creating").await;
+    sqlx::query(
+        "INSERT INTO conversation_creation_jobs (
+             id, conversation_id, message_id, status, stage, attempt, generation,
+             intent_json, error, accepted_at, provisioning_started_at, completed_at,
+             failed_at, cancelled_at, deletion_requested_at, created_at, updated_at
+         ) VALUES (
+             'host-creating-job', 'host-creating', NULL, 'accepted', 'validate_intent', 0, 0,
+             '{}', NULL, '2025-01-01T00:00:00Z', NULL, NULL, NULL, NULL, NULL,
+             '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'
+         )",
+    )
+    .execute(h.manager.db().pool())
+    .await
+    .unwrap();
+    let result = h
+        .manager
+        .close_product_conversation("coordinator", &h.product)
+        .await
+        .unwrap();
+    let CloseResult::Blocked { blockers, .. } = result else {
+        panic!("expected blocked, got {result:?}");
+    };
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].kind, BlockerKind::ConversationWorking);
+    assert!(h.worktree.exists());
+    assert!(
+        !h.manager
+            .db()
+            .get_conversation("host-creating")
+            .await
+            .unwrap()
+            .archived
+    );
+}
