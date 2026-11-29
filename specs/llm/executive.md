@@ -198,7 +198,8 @@ existing Responses rows and canonical receipt hashes/timestamps. Provider unit
 fixtures cover late streaming signatures, immutable metadata, rewritten-owner
 rejection, and accounting for separately reported Gemini reasoning tokens.
 The built-in Gemini Chat route preserves images returned by screenshot and
-read-image tools in the owning tool-role message. Route-selection and wire
+read-image tools: in the owning tool-role message on gateway endpoints, and in a
+following user message on Google's own endpoint. Route-selection and wire
 regressions cover image ordering, error text, remapped model names, and unchanged
 text-only behavior for unqualified Chat routes; the opt-in gateway image test
 exercises the real adapter with synthetic image content and restored private replay.
