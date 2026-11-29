@@ -602,7 +602,8 @@ AND persist the chosen value across sessions and conversations
 AND apply the active density to the rendering of every conversation
 
 WHEN density is `full`
-THE SYSTEM SHALL render every message at full fidelity, identical to a conversation viewed with no density preference set
+THE SYSTEM SHALL render every message other than a system-generated input at full fidelity, identical to a conversation viewed with no density preference set
+AND SHALL render each system-generated input as the collapsed row of REQ-CONV-023a, expandable in place to full fidelity ([ADR-302](../adrs/302_machine-generated-inputs-are-not-navigation-stops.md))
 
 WHEN density is `compact`
 THE SYSTEM SHALL collapse each agent turn's tool calls into a single inline pill strip, one pill per tool call in invocation order, reusing the conversation's pill styling and tool-type colors
@@ -611,7 +612,7 @@ AND SHALL reduce the grid column count as available width narrows without horizo
 AND for bash tool calls, span the available grid width and preserve command or handle-operation identity, lifecycle status, and elapsed or final duration within the collapsed card rather than reducing the card to a generic completion summary
 AND for bash tool calls, render a bounded inline output tail from the best available live or final structured bash output, including a visible truncation indication when older output has fallen out of the bounded tail
 AND render every assistant text block in full without truncation or folding
-AND render user messages at full fidelity
+AND render user messages at full fidelity, except that each system-generated input renders as the collapsed row of REQ-CONV-023a, as at `full` density
 AND treat density as a presentation choice only, not as permission to omit assistant prose or live tool facts available to the other density
 
 WHEN a collapsed tool-call pill is clicked
@@ -649,7 +650,7 @@ AND assign the strip a single fixed role that does not change between cold load 
 
 THE SYSTEM SHALL treat as a chapter every prompt except machine-generated inputs, and every assistant text block at or above the significance threshold (REQ-CONV-022)
 AND SHALL treat as machine-generated exactly the inputs whose stored provenance is system-generated (including sub-agent results and saved tracking observations), a scheduled-reminder delivery, or a subscription event
-AND SHALL keep every other provenance navigable, including inputs sent by another local or remote conversation or Coordinator (such as a created conversation's opening objective) and inputs with no recorded provenance
+AND SHALL keep every other provenance navigable, including inputs sent by another local or remote conversation or Coordinator (such as a created conversation's opening objective), a sub-agent's opening task assigned by its parent, and inputs with no recorded provenance
 AND SHALL determine this classification solely from typed provenance, not from message text, so a user prompt quoting a system-input label remains navigable
 AND SHALL require every provenance kind to be explicitly classified, so a new kind cannot become a navigation stop or be excluded by default
 AND SHALL exclude machine-generated inputs from navigation stops without removing them from the chronological transcript or changing message anchors
@@ -678,7 +679,7 @@ THE SYSTEM SHALL highlight the chapter currently in view (scroll-spy)
 WHILE an agent turn is streaming
 THE SYSTEM SHALL surface that turn as the newest chapter as its significant prose accumulates, without changing the strip's role
 
-**REQ-CONV-023a:** THE SYSTEM SHALL render a system-generated input in the chronological transcript as one muted line by default, naming its origin and a short summary, and SHALL let the user expand it in place to its full content and collapse it again. The collapsed line SHALL keep the input's message anchor, SHALL be a touch target of at least 44px on touch input and in the compact layout, and SHALL expand when find-in-conversation highlights text inside it.
+**REQ-CONV-023a:** THE SYSTEM SHALL render a system-generated input in the chronological transcript as one muted line by default, naming its origin and a short summary, and SHALL let the user expand it in place to its full content and collapse it again. The collapsed line SHALL keep the input's message anchor, SHALL be a touch target of at least 44px on touch input and in the compact layout, and SHALL expand when find-in-conversation highlights its text or one of its attachments. Only system-generated inputs collapse: scheduled-reminder deliveries and subscription events are excluded from navigation (REQ-CONV-023) but keep their own transcript presentations, and a sub-agent's opening task renders as an ordinary prompt.
 
 **Rationale:** The whole-conversation chapter strip is the navigation aid for a
 long scrollback — it answers "what happened, and how do I get back to it"
@@ -694,8 +695,8 @@ means different things at different moments; live activity is the StateBar's
 job (REQ-CONV-007). Users navigate by their own prompts and assigned objectives; machine-generated
 inputs (tracking snapshots, sub-agent results, reminders, subscription events)
 would crowd those prompts out of the strip and interrupt reading in the
-transcript, so they stay chronological and anchored but leave the strip and
-render collapsed. Classifying by typed provenance rather than text keeps a user
+transcript, so they stay chronological and anchored but leave the strip;
+system-generated inputs additionally render collapsed. Classifying by typed provenance rather than text keeps a user
 prompt that quotes such an input navigable, and an exhaustive classification
 forces each new provenance kind to be decided rather than defaulted ([ADR-302](../adrs/302_machine-generated-inputs-are-not-navigation-stops.md)).
 

@@ -20,7 +20,7 @@ Pagination captures the original `ViewJourneyLifecycle` attempt at admission. Ev
 | Requirement | Evidence | Remaining |
 |---|---|---|
 | REQ-CVT-001 | Router tests exercise StrictMode, navigation, Back, reload, standalone foreground, BFCache event ordering; failed alias admission covered | Actual PWA/BFCache candidate qualification |
-| REQ-CVT-002 | Injected network/UI delay; reordered/missing marks; hidden Global inventory, skeleton/empty virtual slot, off-viewport and missing/unrendered target controls; saturation tests | Actual candidate presentation/anchor qualification |
+| REQ-CVT-002 | Injected network/UI delay; reordered/missing marks; hidden Global inventory, skeleton/empty virtual slot, off-viewport and missing/unrendered target controls; zero-chapter empty-navigation readiness; saturation tests | Actual candidate presentation/anchor qualification |
 | REQ-CVT-003 | Privacy projection, ownership and correlation-cap tests; finite response metadata allowlist/invalid-header controls; strict collector source | Final candidate retrievable correlated traces (exact2d819 hosted Rust/source checks pass) |
 | REQ-CVT-004 | Fake-timer abort/offline/drop tests; one coalesced RAF for repeated inspections; no queue | Actual browser overhead, background/suspension and export qualification |
 | REQ-CVT-005 | 329 UI tests across twelve files (lifecycle/probe, alias, page and owning MessageList suites), deterministic sampled reporter transport mocks, full application TypeScript, changed-source lint and spec-shape/dev.py tests | Exact-head hosted CI and final cumulative review; Global and ordinary candidate correlated traces |
