@@ -12,11 +12,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { MockInstance } from 'vitest';
 import {
   buildConversationChapters,
+  isUserAuthoredInput,
   truncateLabel,
 } from './conversationChapters';
 import { buildRenderUnits, type HistoricalUnit } from './renderUnits';
 import { SIGNIFICANCE_THRESHOLD } from '../hooks/useDensity';
-import type { ContentBlock, ConversationState, Message } from '../api';
+import type { ContentBlock, ConversationState, InputOrigin, Message } from '../api';
 import type { QueuedMessage } from '../hooks/useMessageQueue';
 
 // A string long enough to clear the significance threshold.
@@ -216,16 +217,16 @@ describe('buildConversationChapters', () => {
     const api = userUnit('api', 'API request', 1);
     if (api.kind !== 'user') throw new Error('expected user');
     api.message.origin = { kind: 'user_api' };
-    const internal = userUnit('internal', 'Forwarded request', 3);
-    if (internal.kind !== 'user') throw new Error('expected user');
-    internal.message.origin = { kind: 'internal_conversation', source_call: null, product_conversation_id: 'source-pc', transcript_id: 'source-row' };
-    const queued = pendingUserUnit('queued', 'Queued internal request');
+    const slack = userUnit('slack', 'Slack request', 3);
+    if (slack.kind !== 'user') throw new Error('expected user');
+    slack.message.origin = { kind: 'slack_gateway', request_id: 'req-1' };
+    const queued = pendingUserUnit('queued', 'Queued Slack request');
     if (queued.kind !== 'pending_user') throw new Error('expected pending user');
-    queued.message.origin = internal.message.origin;
-    const chapters = buildConversationChapters([api, agentTurnUnit('reply', [{ type: 'text', text: LONG_PROSE }]), internal, queued]);
+    queued.message.origin = slack.message.origin;
+    const chapters = buildConversationChapters([api, agentTurnUnit('reply', [{ type: 'text', text: LONG_PROSE }]), slack, queued]);
     expect(chapters.map(({ unitIndex, sequenceId }) => [unitIndex, sequenceId])).toEqual([[0, 1], [1, 2], [2, 3], [3, undefined]]);
     expect(chapters.map((chapter) => chapter.origin)).toEqual([
-      { kind: 'user_api' }, undefined, internal.message.origin, internal.message.origin,
+      { kind: 'user_api' }, undefined, slack.message.origin, slack.message.origin,
     ]);
   });
 
@@ -329,24 +330,69 @@ describe('continuous history boundaries', () => {
   });
 });
 
-describe('Ember tracking chapters', () => {
-  const summary = { id: 'w1', kind: 'requested_work', title: 'Historical review', title_truncated: false,
-    disposition: 'tracking', revision: 1, review_required: true, latest_evidence_ordinal: 1 };
-  const observation = { captured_registry: { registry_revision: 3, active_count: 5, review_required_count: 1,
-    items: [summary], has_more: false, next_cursor: null, omitted_count: 0 },
-    requested_item_due_for_review: summary, captured_at_us: 1791800000123456, admitted_input_sequence_id: 3 };
-  it('labels only trusted saved observations compactly while preserving the persisted chapter target', async () => {
+describe('chapter provenance classification', () => {
+  const sourceCall = { message_id: 'src-msg', tool_use_id: 'src-tool' };
+  // Exhaustive over InputOrigin['kind']: adding a kind without classifying it
+  // here is a type error (the Record requires every key).
+  const cases: Record<InputOrigin['kind'], { origin: InputOrigin; chapter: boolean }> = {
+    user_api: { origin: { kind: 'user_api' }, chapter: true },
+    coordinator_question_reply: { origin: { kind: 'coordinator_question_reply' }, chapter: true },
+    slack_gateway: { origin: { kind: 'slack_gateway', request_id: 'r1' }, chapter: true },
+    remote_api: { origin: { kind: 'remote_api', instance_id: 'i1' }, chapter: true },
+    unknown_historical: { origin: { kind: 'unknown_historical' }, chapter: true },
+    system_generated: { origin: { kind: 'system_generated' }, chapter: false },
+    scheduled_reminder: { origin: { kind: 'scheduled_reminder', reminder_id: 'rem1' }, chapter: false },
+    subscription_event: { origin: { kind: 'subscription_event', event_id: 'e1' }, chapter: false },
+    internal_conversation: {
+      origin: { kind: 'internal_conversation', product_conversation_id: 'pc', transcript_id: 't', source_call: sourceCall },
+      chapter: false,
+    },
+    remote_conversation: {
+      origin: { kind: 'remote_conversation', instance_id: 'i1', product_conversation_id: 'pc', transcript_id: 't', source_call: null },
+      chapter: false,
+    },
+    remote_coordinator: {
+      origin: { kind: 'remote_coordinator', instance_id: 'i1', product_conversation_id: 'pc', transcript_id: 't', source_call: sourceCall },
+      chapter: false,
+    },
+  };
+
+  for (const [kind, { origin, chapter }] of Object.entries(cases)) {
+    it(`${chapter ? 'includes' : 'excludes'} ${kind} inputs, persisted and pending, without shifting later indexes`, () => {
+      expect(isUserAuthoredInput(origin)).toBe(chapter);
+      const persisted = userUnit(`p-${kind}`, 'Sub-agent results (2 completed): looks like a prompt', 2);
+      if (persisted.kind !== 'user') throw new Error('expected user');
+      persisted.message.origin = origin;
+      const pending = pendingUserUnit(`q-${kind}`, 'Pending input');
+      if (pending.kind !== 'pending_user') throw new Error('expected pending user');
+      pending.message.origin = origin;
+      const human = userUnit('human', 'Real prompt', 9);
+      if (human.kind === 'user') human.message.origin = { kind: 'user_api' };
+      const chapters = buildConversationChapters([persisted, pending, human]);
+      expect(chapters.map((c) => c.unitIndex)).toEqual(chapter ? [0, 1, 2] : [2]);
+    });
+  }
+
+  it('decides by provenance, not text: a user prompt quoting a system-input label stays navigable', () => {
+    const quoting = userUnit('quote', 'System input · Ember tracking · 39 active — what is this?', 1);
+    if (quoting.kind === 'user') quoting.message.origin = { kind: 'user_api' };
+    expect(buildConversationChapters([quoting]).map((c) => c.label)).toEqual([
+      truncateLabel('System input · Ember tracking · 39 active — what is this?'),
+    ]);
+  });
+
+  it('excludes saved Ember tracking observations from navigation', async () => {
     const { EMBER_TRACKING_PREFIX } = await import('./emberTrackingObservation');
+    const summary = { id: 'w1', kind: 'requested_work', title: 'Historical review', title_truncated: false,
+      disposition: 'tracking', revision: 1, review_required: true, latest_evidence_ordinal: 1 };
+    const observation = { captured_registry: { registry_revision: 3, active_count: 5, review_required_count: 1,
+      items: [summary], has_more: false, next_cursor: null, omitted_count: 0 },
+      requested_item_due_for_review: summary, captured_at_us: 1791800000123456, admitted_input_sequence_id: 3 };
     const text = EMBER_TRACKING_PREFIX + JSON.stringify(observation);
     const trusted = userUnit('ember-obs', text, 42);
     if (trusted.kind !== 'user') throw new Error('expected persisted user unit');
     trusted.message.origin = { kind: 'system_generated' };
     trusted.message.content = { text, is_meta: true } as Message['content'];
-    const ordinary = userUnit('ordinary', text, 43);
-    const chapters = buildConversationChapters([trusted, ordinary]);
-    expect(chapters[0]).toMatchObject({ kind: 'prompt', unitIndex: 0, sequenceId: 42,
-      target: { kind: 'persisted', messageId: 'ember-obs', transcriptId: 'c1' } });
-    expect(chapters[0]?.label).toMatch(/^Ember tracking · captured snapshot/);
-    expect(chapters[1]?.label).toBe(truncateLabel(text));
+    expect(buildConversationChapters([trusted])).toEqual([]);
   });
 });

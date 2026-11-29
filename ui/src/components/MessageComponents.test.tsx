@@ -396,6 +396,41 @@ describe('user message provenance rendering', () => {
     expect(screen.getByText('Generated seed')).toBeInTheDocument();
   });
 
+  it('collapses system input to one line by default and expands it in place', () => {
+    const text = 'Sub-agent results (2 completed):\n\nTask: "investigate"\nResult: full sub-agent answer body';
+    const { container } = render(<MemoryRouter><UserMessage message={userMessage('sys-collapse', text, {
+      isMeta: true, sequenceId: 17, origin: { kind: 'system_generated' },
+    })} /></MemoryRouter>);
+    const outer = container.querySelector('#message-sys-collapse');
+    expect(outer).toHaveAttribute('data-sequence-id', '17');
+    expect(outer).toHaveClass('meta', 'system-input-message', 'collapsed');
+    const toggle = screen.getByRole('button', { name: /System input/ });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveTextContent('Sub-agent results (2 completed): Task: "investigate"');
+    expect(container.querySelector('[data-fragment-id="message-text"]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Copy system observation' })).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(container.querySelector('#message-sys-collapse')).toBe(outer);
+    expect(outer).toHaveClass('expanded');
+    expect(container.querySelector('[data-fragment-id="message-text"]')).toHaveTextContent('full sub-agent answer body');
+    expect(screen.getByRole('button', { name: 'Copy system observation' })).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(container.querySelector('[data-fragment-id="message-text"]')).toBeNull();
+  });
+
+  it('expands a collapsed system input when find highlights its text', () => {
+    const message = userMessage('sys-find', 'needle in system input', { isMeta: true, origin: { kind: 'system_generated' } });
+    const { container, rerender } = render(<MemoryRouter><UserMessage message={message} /></MemoryRouter>);
+    expect(container.querySelector('mark')).toBeNull();
+    rerender(<MemoryRouter><UserMessage message={message} activeHighlight={{ owner: 'message-text', fragmentId: 'message-text', start: 0, end: 6 }} /></MemoryRouter>);
+    expect(screen.getByRole('button', { name: /System input/ })).toHaveAttribute('aria-expanded', 'true');
+    expect(container.querySelector('mark')).toHaveTextContent('needle');
+  });
+
   it('labels user-facing API input by channel', () => {
     render(
       <MemoryRouter>

@@ -1,7 +1,8 @@
 import { ownsToolActivity, projectToolRound, progressForToolRound, toolStartedAt, type ToolActivity } from '../conversation/toolActivity';
 import { ConversationEventCard } from './ConversationEventCard';
 import { EmberTrackingCard } from './EmberTrackingCard';
-import { emberTrackingObservation } from '../conversation/emberTrackingObservation';
+import { emberTrackingLabel, emberTrackingObservation } from '../conversation/emberTrackingObservation';
+import { truncateLabel } from '../conversation/conversationChapters';
 import { SvgArtifactAccessContext } from '../contexts/SvgArtifactAccessContext';
 import { SvgArtifactCard } from './SvgArtifactCard';
 import { svgArtifactFromResult } from './svgArtifact';
@@ -433,6 +434,18 @@ function UserMessageImpl({ message, activeHighlight = null }: { message: Message
     );
   }
 
+  if (message.origin?.kind === 'system_generated') {
+    return (
+      <SystemInputMessage
+        message={message}
+        summary={trackingObservation ? emberTrackingLabel(trackingObservation) : truncateLabel(text, 80)}
+        activeHighlight={activeHighlight}
+      >
+        {trackingObservation ? <EmberTrackingCard observation={trackingObservation} originalText={text} activeHighlight={activeHighlight} /> : body}
+      </SystemInputMessage>
+    );
+  }
+
   return (
     <div id={`message-${message.message_id}`} className={`message ${isMeta ? 'meta' : 'user'}${trackingObservation ? ' ember-tracking-message' : ''}`} data-sequence-id={message.sequence_id}>
       <div className="message-header">
@@ -450,6 +463,56 @@ function UserMessageImpl({ message, activeHighlight = null }: { message: Message
         </span>
       </div>
       {trackingObservation ? <EmberTrackingCard observation={trackingObservation} originalText={text} activeHighlight={activeHighlight} /> : body}
+    </div>
+  );
+}
+
+/** Machine-made system input: one muted line by default, expandable in place.
+ *  Keeps the message anchor (`id`, `data-sequence-id`) on the outer element in
+ *  both states. A find-in-conversation highlight on its text expands it. */
+function SystemInputMessage({ message, summary, activeHighlight, children }: {
+  message: Message;
+  summary: string;
+  activeHighlight: ConversationHighlight | null;
+  children: React.ReactNode;
+}) {
+  const highlighted = activeHighlight?.owner === 'message-text' && activeHighlight.fragmentId === 'message-text';
+  const [expanded, setExpanded] = useState(highlighted);
+  useLayoutEffect(() => {
+    if (highlighted) setExpanded(true);
+  }, [highlighted]);
+  const bodyId = `system-input-body-${message.message_id}`;
+  const timestamp = message.created_at;
+  return (
+    <div
+      id={`message-${message.message_id}`}
+      className={`message meta system-input-message${expanded ? ' expanded' : ' collapsed'}`}
+      data-sequence-id={message.sequence_id}
+    >
+      <div className="system-input-row">
+        <button
+          type="button"
+          className="system-input-toggle"
+          aria-expanded={expanded}
+          aria-controls={expanded ? bodyId : undefined}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <span className="system-input-chevron" aria-hidden="true">{expanded ? '\u25BE' : '\u25B8'}</span>
+          <span className="message-sender">{inputOriginPresentation(message.origin).label}</span>
+          <span className="system-input-summary">{summary}</span>
+          {timestamp && (
+            <span className="message-time" title={new Date(timestamp).toLocaleString()}>
+              {formatMessageTime(timestamp)}
+            </span>
+          )}
+        </button>
+        {expanded && (
+          <span className="message-header-actions">
+            <MessageCopyButton message={message} title="Copy system observation" />
+          </span>
+        )}
+      </div>
+      {expanded && <div id={bodyId} className="system-input-body">{children}</div>}
     </div>
   );
 }

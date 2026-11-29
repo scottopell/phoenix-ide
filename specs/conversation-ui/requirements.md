@@ -647,9 +647,12 @@ AND populate it with chapters from the available conversation history in convers
 AND extend the strip as older history becomes available
 AND assign the strip a single fixed role that does not change between cold load and streaming
 
-THE SYSTEM SHALL treat as a chapter every user prompt except inputs whose stored provenance is a subscription event, and every assistant text block at or above the significance threshold (REQ-CONV-022)
-AND SHALL exclude subscription-event inputs from navigation stops without removing them from the chronological transcript or changing message anchors
-AND SHALL determine this exclusion from typed provenance, not from message text, so a user prompt quoting an event label remains navigable
+THE SYSTEM SHALL treat as a chapter every user-authored prompt and every assistant text block at or above the significance threshold (REQ-CONV-022)
+AND SHALL classify an input as user-authored or machine-made solely from its typed provenance, never from message text, so a user prompt quoting a system-input label remains navigable
+AND SHALL treat as user-authored the inputs admitted through the user API, a Slack gateway request, a remote API call, a reply to a Coordinator question, and inputs with no recorded provenance
+AND SHALL treat as machine-made the system-generated inputs (including sub-agent results and saved tracking observations), scheduled-reminder deliveries, subscription events, and inputs sent by another local or remote conversation or Coordinator
+AND SHALL require every provenance kind to be explicitly classified, so a new kind cannot become a navigation stop or be excluded by default
+AND SHALL exclude machine-made inputs from navigation stops without removing them from the chronological transcript or changing message anchors
 AND render each chapter as a type-styled pill distinguishing a user prompt, assistant prose, and a continuation boundary
 AND label prompt and prose pills with human-meaningful conversation text — the truncated prompt or the first line of the prose
 AND label continuation pills as context boundaries in aggregate chronological order
@@ -675,6 +678,8 @@ THE SYSTEM SHALL highlight the chapter currently in view (scroll-spy)
 WHILE an agent turn is streaming
 THE SYSTEM SHALL surface that turn as the newest chapter as its significant prose accumulates, without changing the strip's role
 
+**REQ-CONV-023a:** THE SYSTEM SHALL render a system-generated input in the chronological transcript as one muted line by default, naming its origin and a short summary, and SHALL let the user expand it in place to its full content and collapse it again. The collapsed line SHALL keep the input's message anchor, SHALL be a touch target of at least 44px on touch and compact layouts (REQ-CONV-010), and SHALL expand when find-in-conversation highlights text inside it.
+
 **Rationale:** The whole-conversation chapter strip is the navigation aid for a
 long scrollback — it answers "what happened, and how do I get back to it"
 (transparency questions 4, 8, 11-12). Sharing the significance threshold with
@@ -686,7 +691,13 @@ an opaque internal identifier would force the user to decode implementation
 state instead of recognizing the moment they want. A fixed role — navigation
 always, on cold load and while streaming — avoids the ambiguity of a slot that
 means different things at different moments; live activity is the StateBar's
-job (REQ-CONV-007).
+job (REQ-CONV-007). Users navigate by their own prompts; machine-made inputs
+(tracking snapshots, sub-agent results, reminders, inter-conversation sends)
+would crowd those prompts out of the strip and interrupt reading in the
+transcript, so they stay chronological and anchored but leave the strip and
+render collapsed. Classifying by typed provenance rather than text keeps a user
+prompt that quotes such an input navigable, and an exhaustive classification
+forces each new provenance kind to be decided rather than defaulted.
 
 ---
 
