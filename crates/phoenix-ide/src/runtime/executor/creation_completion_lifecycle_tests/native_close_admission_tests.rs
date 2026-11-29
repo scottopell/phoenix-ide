@@ -3257,9 +3257,8 @@ async fn registered_close_waiting_for_target_gate_is_refused_after_source_stop()
         fixture.db.clone(),
         Arc::clone(&backend),
     ));
-    let tool: Arc<dyn crate::tools::Tool> = Arc::new(
-        coordinator_tools::close_conversation::legacy::LegacyNativeClose(send_chat),
-    );
+    let tool: Arc<dyn crate::tools::Tool> =
+        Arc::new(coordinator_tools::close_conversation::legacy::LegacyNativeClose(send_chat));
 
     let (event_tx, event_rx) = mpsc::channel(32);
     let mut actor = ConversationRuntime::new(

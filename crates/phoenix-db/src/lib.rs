@@ -92,8 +92,8 @@ pub use product_conversation_read_state::{
     ProductConversationReadAdvance, ProductConversationReadState,
     ProductConversationReadStateEntry, ProductConversationUnreadReason,
 };
-pub mod retrieval;
 mod rerunnable_close;
+pub mod retrieval;
 pub use rerunnable_close::{
     RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseScope, RerunnableCloseTarget,
 };
