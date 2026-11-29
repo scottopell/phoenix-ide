@@ -4358,10 +4358,9 @@ impl ChatStreamAccumulator {
             for tool_delta in choice.delta.tool_calls.unwrap_or_default() {
                 self.telemetry
                     .record_generation_event_at(now, GenerationKind::Tool);
-                let Some(index) = tool_delta.index else {
-                    return Err(LlmError::invalid_response(
-                        "Chat completions tool delta omitted its index",
-                    ));
+                let index = match tool_delta.index {
+                    Some(index) => index,
+                    None => self.unindexed_tool_call_index(tool_delta.id.as_deref())?,
                 };
                 if index > self.tool_calls.len() {
                     return Err(LlmError::invalid_response(
@@ -4416,6 +4415,25 @@ impl ChatStreamAccumulator {
             }
         }
         Ok(())
+    }
+
+    /// Gemini's Chat Completions stream sends each tool call whole, without an
+    /// `index`; the call `id` identifies it instead.
+    fn unindexed_tool_call_index(&self, id: Option<&str>) -> Result<usize, LlmError> {
+        match id {
+            Some(id) => {
+                tracing::debug!("chat tool delta has no index; matching the call by id");
+                Ok(self
+                    .tool_calls
+                    .iter()
+                    .position(|call| call.id == id)
+                    .unwrap_or(self.tool_calls.len()))
+            }
+            None if !self.tool_calls.is_empty() => Ok(self.tool_calls.len() - 1),
+            None => Err(LlmError::invalid_response(
+                "Chat completions tool delta omitted both its index and its id",
+            )),
+        }
     }
 
     #[cfg(test)]
@@ -5077,6 +5095,81 @@ mod tests {
         acc.process_event(&last.to_string(), &tx).await.unwrap();
         let rewrite = serde_json::json!({"id":"chat-1","choices":[{"delta":{"tool_calls":[{"index":0,"extra_content":{"google":{"thought_signature":"rewritten"}}}]}}]});
         assert!(acc.process_event(&rewrite.to_string(), &tx).await.is_err());
+    }
+
+    /// Captured from Gemini's OpenAI-compatible endpoint: whole calls, no
+    /// `index`, the signature only on the first call, and `finish_reason: stop`.
+    #[tokio::test]
+    async fn gemini_unindexed_parallel_tool_calls_stream_as_separate_calls() {
+        let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let chunk = |call: serde_json::Value| {
+            serde_json::json!({"id":"g-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[call]}}],"usage":{"completion_tokens":16,"prompt_tokens":163,"total_tokens":243}}).to_string()
+        };
+        for event in [
+            chunk(serde_json::json!({"extra_content":{"google":{"thought_signature":"sig-1"}},"function":{"arguments":"{\"city\":\"Paris\"}","name":"get_weather"},"id":"call_1","type":"function"})),
+            chunk(serde_json::json!({"function":{"arguments":"{\"city\":\"Tokyo\"}","name":"get_time"},"id":"call_2","type":"function"})),
+            chunk(serde_json::json!({"function":{"arguments":"{\"city\":\"Lima\"}","name":"get_weather"},"id":"call_3","type":"function"})),
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}]}).to_string(),
+            "[DONE]".to_string(),
+        ] {
+            acc.process_event(&event, &tx).await.unwrap();
+        }
+        let response = acc.into_response_for_model("google/gemini-4-neon").unwrap();
+        let calls: Vec<_> = response
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, name, input } => {
+                    Some((id.clone(), name.clone(), input.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "call_1".into(),
+                    "get_weather".into(),
+                    serde_json::json!({"city":"Paris"})
+                ),
+                (
+                    "call_2".into(),
+                    "get_time".into(),
+                    serde_json::json!({"city":"Tokyo"})
+                ),
+                (
+                    "call_3".into(),
+                    "get_weather".into(),
+                    serde_json::json!({"city":"Lima"})
+                ),
+            ]
+        );
+        let Some(ProviderReplayUpdate::ChatCompletions(set)) = response.provider_replay else {
+            panic!("first call's signature retained")
+        };
+        assert_eq!(set.tool_signatures.len(), 1);
+        assert_eq!(set.tool_signatures[0].signature, "sig-1");
+    }
+
+    #[tokio::test]
+    async fn unindexed_tool_delta_without_id_continues_the_last_call_or_fails() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let orphan = serde_json::json!({"id":"g-2","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]});
+        let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
+        assert!(acc.process_event(&orphan.to_string(), &tx).await.is_err());
+
+        let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
+        let start = serde_json::json!({"id":"g-2","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{\"city\":"}}]}}]});
+        let rest = serde_json::json!({"id":"g-2","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"\"Oslo\"}"}}]},"finish_reason":"stop"}]});
+        acc.process_event(&start.to_string(), &tx).await.unwrap();
+        acc.process_event(&rest.to_string(), &tx).await.unwrap();
+        let response = acc.into_response_for_model("google/gemini-4-neon").unwrap();
+        assert!(response.content.iter().any(|block| matches!(
+            block,
+            ContentBlock::ToolUse { input, .. } if input == &serde_json::json!({"city":"Oslo"})
+        )));
     }
 
     #[test]
@@ -9436,7 +9529,7 @@ mod tests {
         for event in [
             r#"{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":1000000,"id":"call","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"call","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"bash","arguments":"{}"}}]}}]}"#,
         ] {
             let mut acc = ChatStreamAccumulator::new(Instant::now(), &request);
             assert_eq!(
