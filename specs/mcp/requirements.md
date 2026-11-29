@@ -670,3 +670,19 @@ completes without a second token store or a proxy process. Loopback binding
 keeps it same-machine only, matching where a browser-on-the-same-host operator
 already is.
 </content>
+
+---
+
+### REQ-MCP-021: Explicit Environment for Stdio Servers
+
+WHEN a stdio server is spawned
+THE SYSTEM SHALL construct its environment from the shared child passthrough
+set defined by REQ-BASH-019, including operator passthrough names,
+AND the `env` entries of that server's configuration, which take precedence
+AND SHALL NOT inherit the Phoenix server process environment
+
+**Rationale:** Stdio servers are third-party code whose output reaches
+transcripts and the LLM provider. An inherited server environment hands every
+server secret to each configured server. A server that needs a credential gets
+it by name in its own configuration.
+

@@ -1127,14 +1127,15 @@ WHEN a Work-authority bash command is spawned
 THE SYSTEM SHALL construct the child environment explicitly
 AND SHALL NOT inherit the Phoenix server process environment
 
-THE constructed environment SHALL contain only these variables, each copied
+THE constructed environment SHALL contain only the shared child passthrough
+set (also used by stdio MCP servers, REQ-MCP-021): these variables, each copied
 from the server process when present: `HOME`, `USER`, `LOGNAME`, `SHELL`,
 `PATH`, `TMPDIR`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `SSH_AUTH_SOCK`,
 `SSH_CONNECTION`, `XDG_RUNTIME_DIR`, `CARGO_HOME`, `RUSTUP_HOME`, `HTTP_PROXY`,
 `HTTPS_PROXY`, `NO_PROXY` and their lowercase proxy forms, `SSL_CERT_FILE`,
 `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`
 AND the variables named in the operator-set, comma-separated
-`PHOENIX_BASH_ENV_PASSTHROUGH` server variable
+`PHOENIX_CHILD_ENV_PASSTHROUGH` server variable
 AND the bash launch identity variable
 
 WHEN the command runs through Global Coordinator bash with an explicit WorkScope target
