@@ -8,7 +8,7 @@ const sizes = [
   { name: 'desktop-wide-1600x1000', width: 1600, height: 1000 },
 ];
 const base = process.env.LADLE_URL ?? `http://127.0.0.1:${process.env.LADLE_PORT ?? 61123}`;
-const COUNTERLESS = new Set(['idle-details', 'coordinator-details']);
+const COUNTERLESS = new Set(['idle-details', 'idle-details-tall-composer', 'coordinator-details']);
 
 runSurfaceCapture({
   surface: 'status-line',
@@ -46,6 +46,8 @@ runSurfaceCapture({
         details: fullyVisible(first('.statebar-conversation-extension-toggle')),
         chevron: fullyVisible(first('.statebar-chevron')),
         files: fullyVisible(first('.statebar-files-btn')),
+        popoverBottom: first('.statebar-conversation-extension-details:not([hidden])')?.getBoundingClientRect().bottom ?? null,
+        composerTop: first('#input-area')?.getBoundingClientRect().top ?? null,
         overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       };
     });
@@ -65,6 +67,7 @@ runSurfaceCapture({
       assert.equal(geometry.files, true, message);
     } else {
       assert.equal(geometry.details, true, message);
+      if (COUNTERLESS.has(id)) assert.ok(geometry.popoverBottom !== null && geometry.popoverBottom <= geometry.composerTop, message);
       if (!id.startsWith('coordinator')) {
         assert.equal(geometry.badge, true, message);
         assert.equal(geometry.selector, true, message);

@@ -33,7 +33,7 @@ const PR_HANDLE: ConversationPrStatusHandle = {
 };
 
 function convStateFor(id: StatusLineScenarioId): ConversationState {
-  if (id === 'idle-details' || id === 'coordinator-details') return { type: 'idle' };
+  if (id.startsWith('idle-details') || id === 'coordinator-details') return { type: 'idle' };
   if (id === 'sub-agents') return {
     type: 'awaiting_sub_agents',
     pending: [{ agent_id: 'a2', task: 'Check mobile' }],
@@ -71,7 +71,7 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
   useEffect(() => {
     if (!ready) return;
     if (scenario === 'reconnecting') setConnectionState('reconnecting');
-    if (scenario === 'idle-details') document.querySelector<HTMLButtonElement>('.statebar-conversation-extension-toggle, .statebar-chevron')?.click();
+    if (scenario.startsWith('idle-details')) document.querySelector<HTMLButtonElement>('.statebar-conversation-extension-toggle, .statebar-chevron')?.click();
     const settle = () => {
       if (!document.querySelector('.statebar-reminder, .statebar-mobile-section--reminders')) return;
       // The frozen snapshot reaches the DOM on the render after the connection drops.
@@ -95,7 +95,7 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
         <aside className="status-line-fixture__sidebar" aria-hidden="true" />
         <main id="app" className="status-line-fixture__pane">
           <section className="status-line-fixture__transcript">Conversation transcript</section>
-          <section id="input-area" className="status-line-fixture__input">Message Phoenix…</section>
+          <section id="input-area" className="status-line-fixture__input" style={scenario === 'idle-details-tall-composer' ? { minHeight: 240 } : undefined}>Message Phoenix…</section>
           <StateBar
             conversation={isCoordinator
               ? { ...mobileMultiPrConversation, conv_mode_label: 'Coordinator', branch_name: null, base_branch: null, task_title: null, slug: 'ember', cwd: '/coordinator' }

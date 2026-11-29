@@ -25,3 +25,6 @@ CoordinatorWorking.storyName = 'coordinator-working';
 
 export const CoordinatorDetails = storyFor('coordinator-details');
 CoordinatorDetails.storyName = 'coordinator-details';
+
+export const IdleDetailsTallComposer = storyFor('idle-details-tall-composer');
+IdleDetailsTallComposer.storyName = 'idle-details-tall-composer';

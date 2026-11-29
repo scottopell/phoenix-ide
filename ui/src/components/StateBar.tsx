@@ -342,6 +342,7 @@ export function StateBar({
   } : null;
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const hasDetailsControl = Boolean(conversation || conversationExtension);
   const [composerClearance, setComposerClearance] = useState(64);
   // Collapse the mobile-expanded section when the viewport widens past
   // mobile — otherwise a user who expanded on phone, rotated to landscape,
@@ -360,7 +361,9 @@ export function StateBar({
   }, [conversationExtension?.requiresAttention, usesCompactLayout]);
 
   useLayoutEffect(() => {
-    if (!detailsExpanded || usesCompactLayout) return;
+    if (!hasDetailsControl || usesCompactLayout) return;
+    // `detailsExpanded` is a dependency so a composer that mounted or was
+    // replaced since the last measurement is picked up before the popover paints.
     const inputArea = document.getElementById("input-area");
     if (!inputArea) return;
     const update = () => setComposerClearance(inputArea.getBoundingClientRect().height + 16);
@@ -368,7 +371,7 @@ export function StateBar({
     const observer = new ResizeObserver(update);
     observer.observe(inputArea);
     return () => observer.disconnect();
-  }, [detailsExpanded, usesCompactLayout]);
+  }, [detailsExpanded, hasDetailsControl, usesCompactLayout]);
   const pickerTriggerRef = useRef<HTMLButtonElement>(null);
   const detailsRef = useRef<HTMLDivElement>(null);
   /** The control that reveals the model control: details toggle or mobile chevron. */
@@ -1519,7 +1522,7 @@ export function StateBar({
             </button>
           )}
         </div>
-        {(conversation || conversationExtension) && (
+        {hasDetailsControl && (
           <div
             ref={detailsRef}
             className="statebar-conversation-extension"

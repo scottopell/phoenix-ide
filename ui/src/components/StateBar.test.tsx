@@ -1354,6 +1354,20 @@ describe('StateBar status line priorities', () => {
     expect(toggle()).toHaveAccessibleName(/needs attention/);
   });
 
+  it('keeps the ordinary details popover above a tall composer', () => {
+    const composer = document.createElement('div');
+    composer.id = 'input-area';
+    composer.getBoundingClientRect = () => new DOMRect(0, 0, 800, 240);
+    document.body.appendChild(composer);
+    try {
+      renderStateBar(working);
+      fireEvent.click(toggle());
+      expect(document.querySelector('#statebar-conversation-extension-details')).toHaveStyle({ bottom: 'calc(100% + 256px)' });
+    } finally {
+      composer.remove();
+    }
+  });
+
   it('closes ordinary details on an outside press and on Escape, returning focus to the toggle', () => {
     renderStateBar({ ...working, convState: { type: 'idle' } });
     fireEvent.click(toggle());

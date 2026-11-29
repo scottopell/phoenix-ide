@@ -4,6 +4,7 @@ export const statusLineScenarios = [
   { id: 'sub-agents', title: 'Sub-agent progress' },
   { id: 'reconnecting', title: 'Reconnecting with frozen last-known activity' },
   { id: 'idle-details', title: 'Ordinary details open' },
+  { id: 'idle-details-tall-composer', title: 'Ordinary details above a tall composer' },
   { id: 'coordinator-working', title: 'Coordinator working, details closed' },
   { id: 'coordinator-details', title: 'Coordinator details opened by attention' },
 ] as const;
