@@ -6,7 +6,8 @@
 // units are skimmable "chapters" the nav strip can jump to.
 //
 // Chapters are the conversation's signposts:
-//   - every user prompt (kind: 'prompt')
+//   - every prompt (kind: 'prompt') except machine-generated inputs, decided
+//     by typed provenance (`isNavigableInput`)
 //   - every assistant text block at/over the significance threshold
 //     (kind: 'prose'), reusing `isSignificantText` so the nav strip and
 //     the compact-density feature agree on what counts as "significant".
@@ -19,7 +20,6 @@
 import type { InputOrigin } from '../api';
 import type { HistoricalUnit } from './renderUnits';
 import { isSignificantText } from '../hooks/useDensity';
-import { emberTrackingLabel, emberTrackingObservation } from './emberTrackingObservation';
 import { safePrefix } from '../utils/textBounds';
 
 export type ChapterKind = 'prompt' | 'prose' | 'boundary';
@@ -62,6 +62,29 @@ export function truncateLabel(text: string, max = LABEL_MAX_CHARS): string {
   return `${safePrefix(oneLine, max - 1).trimEnd()}…`;
 }
 
+/** Whether an input's typed provenance makes it a navigation chapter
+ *  rather than a machine-generated input. Decided only by
+ *  `origin.kind`, never by message text. No default branch: a new origin kind
+ *  fails to compile until it is classified here. */
+export function isNavigableInput(origin: InputOrigin): boolean {
+  switch (origin.kind) {
+    case 'user_api':
+    case 'coordinator_question_reply':
+    case 'slack_gateway':
+    case 'remote_api':
+    case 'unknown_historical':
+    case 'internal_conversation':
+    case 'remote_conversation':
+    case 'remote_coordinator':
+    case 'sub_agent_task':
+      return true;
+    case 'system_generated':
+    case 'scheduled_reminder':
+    case 'subscription_event':
+      return false;
+  }
+}
+
 function userText(unit: Extract<HistoricalUnit, { kind: 'user' | 'pending_user' }>): string {
   // `pending_user` carries a PendingUserMessage (text on the object); `user`
   // carries a persisted Message (text under content). Both surface the same
@@ -101,22 +124,23 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
     switch (unit.kind) {
       case 'user':
       case 'pending_user': {
-        if (unit.message.origin?.kind === 'subscription_event') break;
+        // Pending units are local optimistic admissions; server-authored
+        // messages carry their own authoritative origin and never use this
+        // fallback. Steering status does not change the local API channel.
+        const origin: InputOrigin = unit.message.origin
+          ?? (unit.kind === 'pending_user' ? { kind: 'user_api' } : { kind: 'unknown_historical' });
+        if (!isNavigableInput(origin)) break;
         const text = userText(unit);
         if (text.trim().length === 0) break;
-        const tracking = unit.kind === 'user' ? emberTrackingObservation(unit.message) : null;
         chapters.push({
           unitIndex,
           kind: 'prompt',
-          label: truncateLabel(tracking ? emberTrackingLabel(tracking) : text),
+          label: truncateLabel(text),
           sequenceId: unit.kind === 'user' ? unit.message.sequence_id : undefined,
           target: unit.kind === 'user'
             ? { kind: 'persisted', messageId: unit.message.message_id, transcriptId: unit.message.conversation_id }
             : { kind: 'pending' },
-          // Pending units are local optimistic admissions; server-authored
-          // messages carry their own authoritative origin and never use this
-          // fallback. Steering status does not change the local API channel.
-          origin: unit.message.origin ?? (unit.kind === 'pending_user' ? { kind: 'user_api' } : { kind: 'unknown_historical' }),
+          origin,
         });
         break;
       }

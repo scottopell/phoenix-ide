@@ -67,6 +67,40 @@ describe('ViewJourneyLifecycle', () => {
     expect(send.mock.calls[0]![1]!.body).not.toMatch(/Private|private-key/);
   });
 
+  it('completes readiness with zero chapters once chapter data is ready and no strip is mounted', async () => {
+    const { root, controller } = view();
+    root.querySelector('#conversation-nav-trail')!.remove();
+    root.querySelector('#messages')!.innerHTML = '<div data-render-unit-key="private-key"><article>Private system input</article></div>';
+    controller.snapshotReceived(productId, segmentId);
+    controller.hydrationReady(productId, segmentId, 3);
+    controller.tailAnchorSettled();
+    now = 10;
+    controller.inspect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).not.toHaveBeenCalled();
+    now = 20;
+    controller.chaptersReady(0);
+    controller.inspect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(payload()).toMatchObject({
+      outcome: 'ready', chapter_count_bucket: '0', anchor_result: 'tail_pinned',
+      marks: { meaningful_transcript: 10, chapter_data_ready: 20, breadcrumb_presented: 20, breadcrumb_enabled: 20 },
+      breadcrumb_ready_minus_meaningful_ms: 10,
+    });
+  });
+
+  it('does not treat an empty inventory as ready while a strip with only disabled items is still mounted', async () => {
+    const { root, controller } = view();
+    root.querySelector('#messages')!.innerHTML = '<div data-render-unit-key="private-key"><article>Private transcript</article></div>';
+    controller.snapshotReceived(productId, segmentId);
+    controller.hydrationReady(productId, segmentId, 3);
+    controller.chaptersReady(0);
+    controller.tailAnchorSettled();
+    controller.inspect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('does not count retained Global content or command inventory while validation hides the ancestor', async () => {
     const { root, controller } = view('global');
     root.querySelector('section')!.setAttribute('hidden', '');

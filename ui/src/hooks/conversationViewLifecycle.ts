@@ -49,6 +49,7 @@ export class ViewJourneyLifecycle {
   private transcriptSeen = false;
   private breadcrumbSeen = false;
   private breadcrumbEnabled = false;
+  private chapterCount: number | null = null;
   private anchorSeen = false;
   private readonly reporter: ViewJourneyReporter;
   private readonly clock: () => number;
@@ -158,6 +159,7 @@ export class ViewJourneyLifecycle {
   }
 
   chaptersReady = (count: number): void => {
+    this.chapterCount = count;
     this.identity.chapter_count_bucket = countBucket(count);
     const attempt = this.ensure();
     if (!attempt || this.finished) return;
@@ -241,10 +243,11 @@ export class ViewJourneyLifecycle {
       this.transcriptSeen = true;
     }
     const nav = root.querySelector('#conversation-nav-trail');
-    const breadcrumbVisible = isCommitVisible(nav) && nav !== null
-      && anyVisible(nav, '.conversation-nav-item', nav, attempt.measurement);
-    const breadcrumbEnabled = breadcrumbVisible && nav !== null
-      && anyVisible(nav, '.conversation-nav-item[role="button"]:not([aria-disabled="true"]):not([disabled])', nav, attempt.measurement);
+    const navigationEmpty = this.chapterCount === 0 && nav === null;
+    const breadcrumbVisible = navigationEmpty || (isCommitVisible(nav) && nav !== null
+      && anyVisible(nav, '.conversation-nav-item', nav, attempt.measurement));
+    const breadcrumbEnabled = navigationEmpty || (breadcrumbVisible && nav !== null
+      && anyVisible(nav, '.conversation-nav-item[role="button"]:not([aria-disabled="true"]):not([disabled])', nav, attempt.measurement));
     if (breadcrumbVisible && !this.breadcrumbSeen) {
       attempt.measurement.mark('breadcrumb_presented');
       this.breadcrumbSeen = true;

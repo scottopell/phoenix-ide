@@ -1,5 +1,6 @@
 import { makeMobileContinuationScenario, makeVirtualizedReactionScenario } from '../fixtures/productConversation/scenarios';
 import { duePayload, makeEmberTrackingScenario } from '../fixtures/productConversation/emberTracking';
+import { makeSubAgentOpeningScenario } from '../fixtures/productConversation/subAgentOpening';
 import type { Story } from '@ladle/react';
 import {
   getProductConversationScenario,
@@ -85,6 +86,10 @@ export const EmberTrackingObservations: Story = () => <ProductConversationFixtur
 EmberTrackingObservations.storyName = 'ember-tracking-observations';
 export const EmberTrackingFallback: Story = () => <ProductConversationFixture scenario={trackingFallback} />;
 EmberTrackingFallback.storyName = 'ember-tracking-fallback';
+
+const subAgentOpening = makeSubAgentOpeningScenario();
+export const SubAgentOpening: Story = () => <ProductConversationFixture scenario={subAgentOpening} />;
+SubAgentOpening.storyName = 'sub-agent-opening';
 
 const reminderBase = getProductConversationScenario('mobile-open');
 const reminderOwner = reminderBase.snapshot?.product_conversation_id;

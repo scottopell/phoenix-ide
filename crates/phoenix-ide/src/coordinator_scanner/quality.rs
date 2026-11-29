@@ -562,7 +562,8 @@ async fn fixture(
             | InputOrigin::RemoteConversation { .. }
             | InputOrigin::RemoteCoordinator { .. }
             | InputOrigin::ScheduledReminder { .. }
-            | InputOrigin::CoordinatorQuestionReply) => original.clone(),
+            | InputOrigin::CoordinatorQuestionReply
+            | InputOrigin::SubAgentTask) => original.clone(),
         };
         db.add_message_with_seq_and_origin(
             &actual_message_id,
@@ -742,7 +743,8 @@ fn validate_prepared(
             | InputOrigin::RemoteConversation { .. }
             | InputOrigin::RemoteCoordinator { .. }
             | InputOrigin::ScheduledReminder { .. }
-            | InputOrigin::CoordinatorQuestionReply) => original.clone(),
+            | InputOrigin::CoordinatorQuestionReply
+            | InputOrigin::SubAgentTask) => original.clone(),
         };
         assert_eq!(
             actual.origin, expected_origin,

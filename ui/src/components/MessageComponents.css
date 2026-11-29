@@ -96,3 +96,71 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.message.meta.system-input-message.collapsed {
+  padding-block: 0;
+}
+
+.system-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.system-input-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.system-input-toggle:focus-visible {
+  outline: 2px solid currentcolor;
+  outline-offset: 2px;
+}
+
+.system-input-toggle .message-sender {
+  flex: none;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.system-input-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.system-input-toggle .message-time {
+  flex: none;
+}
+
+.system-input-chevron {
+  flex: none;
+  width: 1em;
+}
+
+.system-input-body {
+  margin-top: 4px;
+}
+
+/* REQ-CONV-010: touch/compact layouts need a 44px tap target. */
+@media (any-pointer: coarse), (width <= 768px) {
+  .system-input-toggle {
+    min-height: 44px;
+  }
+}

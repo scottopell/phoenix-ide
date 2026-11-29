@@ -542,6 +542,7 @@ enum InputOrigin: Codable, Equatable, Sendable {
     case subscriptionEvent(eventId: String)
     case scheduledReminder(reminderId: String)
     case coordinatorQuestionReply
+    case subAgentTask
 
     private enum CodingKeys: String, CodingKey {
         case kind, product_conversation_id, transcript_id, event_id, source_call, request_id, reminder_id
@@ -565,9 +566,10 @@ enum InputOrigin: Codable, Equatable, Sendable {
         case "scheduled_reminder":
             self = .scheduledReminder(reminderId: try container.decode(String.self, forKey: .reminder_id))
         case "coordinator_question_reply": self = .coordinatorQuestionReply
+        case "sub_agent_task": self = .subAgentTask
         default:
-            throw DecodingError.dataCorruptedError(
-                forKey: .kind, in: container, debugDescription: "Unrecognized input origin")
+            // A kind this client predates must not fail the whole response.
+            self = .unknownHistorical
         }
     }
 
@@ -592,6 +594,7 @@ enum InputOrigin: Codable, Equatable, Sendable {
             try container.encode("scheduled_reminder", forKey: .kind)
             try container.encode(reminderId, forKey: .reminder_id)
         case .coordinatorQuestionReply: try container.encode("coordinator_question_reply", forKey: .kind)
+        case .subAgentTask: try container.encode("sub_agent_task", forKey: .kind)
         }
     }
 
@@ -639,6 +642,7 @@ enum InputOrigin: Codable, Equatable, Sendable {
         case .subscriptionEvent: "Conversation event"
         case .scheduledReminder: "Scheduled reminder"
         case .coordinatorQuestionReply: "Question reply"
+        case .subAgentTask: "Sub-agent task"
         }
     }
 }

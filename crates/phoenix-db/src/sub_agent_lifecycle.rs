@@ -876,7 +876,7 @@ impl Database {
             sqlx::query(
                 "INSERT INTO messages (
                      message_id, conversation_id, sequence_id, message_type, content, created_at, origin_kind
-                 ) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'system_generated')",
+                 ) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'sub_agent_task')",
             )
             .bind(&child.initial_message_id)
             .bind(&child.run.child_conversation_id)
@@ -886,7 +886,7 @@ impl Database {
             .execute(&mut *tx)
             .await?;
             let admitted_message = Message {
-                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                origin: phoenix_core::domain::db_schema::InputOrigin::SubAgentTask,
                 message_id: child.initial_message_id.clone(),
                 conversation_id: child.run.child_conversation_id.clone(),
                 sequence_id: 1,
@@ -2804,16 +2804,68 @@ mod tests {
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
-        assert_eq!(
-            persisted,
-            phoenix_core::domain::db_schema::InputOrigin::SystemGenerated
-                .db_parts()
-                .0
-        );
+        assert_eq!(persisted, "sub_agent_task");
         let loaded = db.get_messages("child").await.unwrap();
         assert_eq!(
             loaded[0].origin,
-            phoenix_core::domain::db_schema::InputOrigin::SystemGenerated
+            phoenix_core::domain::db_schema::InputOrigin::SubAgentTask
+        );
+    }
+
+    #[tokio::test]
+    async fn sub_agent_task_backfill_relabels_only_registered_child_openings() {
+        let db = Database::open_in_memory().await.unwrap();
+        let parent_scope = atomic_parent(&db).await;
+        db.admit_sub_agent_batch_atomically(&atomic_batch("backfill-batch", parent_scope))
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let (content, created_at): (String, String) =
+            sqlx::query_as("SELECT content, created_at FROM messages WHERE message_id = 'initial'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        sqlx::query(
+            "UPDATE messages SET origin_kind = 'system_generated' WHERE message_id = 'initial'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        for (id, conversation, sequence) in
+            [("child-later", "child", 2), ("parent-opening", "parent", 1)]
+        {
+            sqlx::query(
+                "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at, origin_kind)
+                 VALUES (?1, ?2, ?3, 'user', ?4, ?5, 'system_generated')",
+            )
+            .bind(id)
+            .bind(conversation)
+            .bind(sequence)
+            .bind(&content)
+            .bind(&created_at)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(crate::migrations::MIGRATION_193_BACKFILL)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let origins: Vec<(String, String)> = sqlx::query_as(
+            "SELECT message_id, origin_kind FROM messages
+             WHERE message_id IN ('initial', 'child-later', 'parent-opening') ORDER BY message_id",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            origins,
+            [
+                ("child-later".to_string(), "system_generated".to_string()),
+                ("initial".to_string(), "sub_agent_task".to_string()),
+                ("parent-opening".to_string(), "system_generated".to_string()),
+            ]
         );
     }
 

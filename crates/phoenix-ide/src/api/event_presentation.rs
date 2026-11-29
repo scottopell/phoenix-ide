@@ -440,6 +440,7 @@ impl EventPresentations {
                 | InputOrigin::RemoteCoordinator { .. }
                 | InputOrigin::ScheduledReminder { .. }
                 | InputOrigin::CoordinatorQuestionReply
+                | InputOrigin::SubAgentTask
                 | InputOrigin::SystemGenerated => None,
             })
             .collect();
@@ -523,6 +524,7 @@ impl EventPresentations {
             | InputOrigin::RemoteCoordinator { .. }
             | InputOrigin::ScheduledReminder { .. }
             | InputOrigin::CoordinatorQuestionReply
+            | InputOrigin::SubAgentTask
             | InputOrigin::SystemGenerated => None,
         }
     }

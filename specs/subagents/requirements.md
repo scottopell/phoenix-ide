@@ -23,6 +23,7 @@ context window.
 WHEN LLM requests sub-agent spawn with one or more tasks
 THE SYSTEM SHALL validate and admit the complete batch atomically before any child starts
 AND SHALL create an independent conversation for each admitted task
+AND SHALL persist each child's opening task in that admission with the sub-agent-task input origin, distinct from system-generated input
 AND execute admitted Explore children in parallel
 AND execute admitted Work children according to the parent-model qualification policy in REQ-PROJ-008
 

@@ -1008,6 +1008,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "native_close_captured_retry_writer_observations",
         sql: include_str!("migrations/native_close_captured_retry_writer_observations.sql"),
     },
+    Migration {
+        version: 193,
+        name: "sub_agent_task_origin",
+        sql: "",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -1149,6 +1154,78 @@ BEGIN
     SELECT RAISE(ABORT, 'native Close management cannot be cleared');
 END;
 ";
+
+/// Lost provenance, not true absence: sub-agent openings were stored as
+/// `system_generated`. The opening is the sequence-1 user message of a
+/// conversation registered as a sub-agent run, inserted in the same
+/// transaction as that run.
+pub(crate) const MIGRATION_193_BACKFILL: &str = "UPDATE messages SET origin_kind = 'sub_agent_task'
+WHERE origin_kind = 'system_generated' AND message_type = 'user' AND sequence_id = 1
+  AND conversation_id IN (SELECT child_conversation_id FROM sub_agent_runs)";
+
+async fn run_migration_193(pool: &SqlitePool, migration: &Migration) -> DbResult<()> {
+    const SPACED_OLD: &str = "'scheduled_reminder', 'coordinator_question_reply'))";
+    const SPACED_NEW: &str =
+        "'scheduled_reminder', 'coordinator_question_reply', 'sub_agent_task'))";
+    const COMPACT_OLD: &str =
+        "origin_kind IN ('unknown_historical','user_api','system_generated','coordinator_question_reply'))";
+    const COMPACT_NEW: &str = "origin_kind IN ('unknown_historical','user_api','system_generated','coordinator_question_reply','sub_agent_task'))";
+    let mut guard = WritableSchemaGuard::enable(pool).await?;
+    let result = async {
+        let mut tx = guard.connection().begin().await?;
+        for (table, old, new) in [
+            ("messages", SPACED_OLD, SPACED_NEW),
+            ("steering_messages", SPACED_OLD, SPACED_NEW),
+            ("durable_turns", SPACED_OLD, SPACED_NEW),
+            (
+                "coordinator_watch_ending_evidence",
+                COMPACT_OLD,
+                COMPACT_NEW,
+            ),
+        ] {
+            let sql: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            )
+            .bind(table)
+            .fetch_one(&mut *tx)
+            .await?;
+            if sql.matches(old).count() != 1 {
+                return Err(DbError::Serialization(format!(
+                    "migration 193 found unexpected {table} origin CHECK"
+                )));
+            }
+            sqlx::query("UPDATE sqlite_schema SET sql = ?2 WHERE type = 'table' AND name = ?1")
+                .bind(table)
+                .bind(sql.replacen(old, new, 1))
+                .execute(&mut *tx)
+                .await?;
+        }
+        // Open pool connections reparse the schema only when schema_version moves.
+        let version: i64 = sqlx::query_scalar("PRAGMA schema_version")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA schema_version = {}",
+            version + 1
+        )))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(MIGRATION_193_BACKFILL)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO _migrations (version, name) VALUES (?1, ?2)")
+            .bind(migration.version)
+            .bind(migration.name)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    let restore = guard.disable().await;
+    result?;
+    restore
+}
 
 async fn run_migration_171(pool: &SqlitePool, migration: &Migration) -> DbResult<()> {
     let mut guard = WritableSchemaGuard::enable(pool).await?;
@@ -12929,6 +13006,12 @@ async fn run_migration_list(pool: &SqlitePool, migrations: &[Migration]) -> DbRe
             continue;
         }
 
+        if migration.version == 193 {
+            run_migration_193(pool, migration).await?;
+            applied += 1;
+            continue;
+        }
+
         if migration.version == 127 {
             coordinator_home::run(pool, migration).await?;
             applied += 1;
@@ -13792,6 +13875,42 @@ mod tests {
                 .count(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn migration_193_is_visible_to_pool_connections_opened_before_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sub-agent-origin.db");
+        let db = crate::Database::open_prefix_for_test(path.to_str().unwrap(), 192)
+            .await
+            .unwrap();
+        let conversation = db
+            .create_conversation("stale", "stale", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let stale = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let mut stale = stale.acquire().await.unwrap();
+        let insert = "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at, origin_kind)
+             VALUES (?1, ?2, ?3, 'user', '{\"text\":\"task\"}', '2026-01-01T00:00:00Z', 'sub_agent_task')";
+        assert!(sqlx::query(insert)
+            .bind("before")
+            .bind(&conversation.id)
+            .bind(1_i64)
+            .execute(&mut *stale)
+            .await
+            .is_err());
+        assert_eq!(run_through_for_test(db.pool(), 193).await.unwrap(), 1);
+        sqlx::query(insert)
+            .bind("after")
+            .bind(&conversation.id)
+            .bind(2_i64)
+            .execute(&mut *stale)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -17330,6 +17449,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (193, "sub_agent_task_origin"),
             (192, "native_close_captured_retry_writer_observations"),
             (191, "native_close_origin_owner_cleanup"),
             (190, "native_close_retry_origin_gate"),
@@ -24976,7 +25096,7 @@ mod close_completion_allowance_tests {
             2
         );
 
-        assert_eq!(run_pending_migrations(&pool).await.unwrap(), 17);
+        assert_eq!(run_pending_migrations(&pool).await.unwrap(), 18);
         let migrated: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM close_original_retirement_anchors WHERE attempt_id = ?1),
                     (SELECT COUNT(*) FROM close_retirement_anchor_exclusions WHERE attempt_id = ?1)"
