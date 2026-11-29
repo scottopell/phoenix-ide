@@ -74,6 +74,8 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
     if (scenario === 'idle-details') document.querySelector<HTMLButtonElement>('.statebar-conversation-extension-toggle, .statebar-chevron')?.click();
     const settle = () => {
       if (!document.querySelector('.statebar-reminder, .statebar-mobile-section--reminders')) return;
+      // The frozen snapshot reaches the DOM on the render after the connection drops.
+      if (scenario === 'reconnecting' && !document.querySelector('.state-text__elapsed')) return;
       observer.disconnect();
       document.documentElement.dataset['statusLineFixtureReady'] = scenario;
     };

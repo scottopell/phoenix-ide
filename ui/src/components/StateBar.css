@@ -520,16 +520,16 @@
   flex-shrink: 10000;
 }
 
-.git-branch-block .git-label {
-  min-width: 0;
-  flex-shrink: 10000;
-  overflow: hidden;
-}
-
 .git-label {
   color: var(--text-muted);
   font-size: 10px;
   white-space: nowrap;
+}
+
+.git-branch-block .git-label {
+  min-width: 0;
+  flex-shrink: 10000;
+  overflow: hidden;
 }
 
 .git-base,
@@ -772,13 +772,13 @@
   font-size: 11px;
 }
 
-.statebar-conversation-extension-details > .statebar-conversation-extension-summary {
-  margin: 8px 0;
-}
-
 .statebar-conversation-extension-summary {
   min-width: 0;
   color: var(--text-muted);
+}
+
+.statebar-conversation-extension-details > .statebar-conversation-extension-summary {
+  margin: 8px 0;
 }
 
 .statebar-conversation-extension-summary > * {
