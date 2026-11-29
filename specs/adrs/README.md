@@ -60,6 +60,8 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [301](301_deliver-direct-google-tool-images-in-a-user-message.md) | Deliver direct Google tool-result images in a user message | Accepted; amends ADR-277 | REQ-LLM-004, REQ-BT-003, REQ-BT-006 |
 | [302](302_machine-generated-inputs-are-not-navigation-stops.md) | Machine-generated inputs are not navigation stops | Accepted | REQ-CONV-022, REQ-CONV-023, REQ-CONV-023a, REQ-TRACK-005, REQ-GR-014, REQ-BED-020, REQ-SA-001 |
 | [303](303_compact-system-input-summary-may-wrap.md) | A collapsed system input's summary may wrap to two lines on narrow screens | Accepted; amends ADR-302 | REQ-CONV-023a |
+||||||| parent of b13b87708 (feat(annotations): compact layouts show a note chip and sheet instead of the strip stack (WS6a, task 78019))
+| [305](305_compact-annotations-use-a-chip-and-sheet.md) | Compact annotations use a chip and sheet | Accepted; partially supersedes 255 | REQ-PF-019 |
 | [290](290_compact-model-visible-tool-output.md) | Compact model-visible tool output, separate from typed displays | Accepted | REQ-BASH-002, REQ-BASH-004, REQ-BASH-017, REQ-RQD-010 |
 | [291](291_clearable-previews-in-state-changing-results.md) | Clearable previews inside state-changing tool results | Accepted | REQ-STR-002, REQ-STR-004, REQ-STR-013, REQ-PATCH-007 |
 | [292](292_caller-relative-cleared-result-locator.md) | Cleared-result markers name their source relative to the caller | Accepted | REQ-STR-004, REQ-STR-012 |

@@ -11,7 +11,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const base = process.env.LADLE_URL ?? 'http://127.0.0.1:61123/';
 const out = path.resolve(root, process.env.ANNOTATION_QA_OUT ?? 'qa-artifacts/annotations');
 const session = `annotation-design-${process.pid}`;
-const layouts = [{ name: 'desktop', width: 1440, height: 900 }, { name: 'mobile', width: 390, height: 844 }];
+const layouts = [{ name: 'desktop', width: 1440, height: 900 }, { name: 'tablet', width: 1024, height: 768, compact: true }, { name: 'mobile', width: 390, height: 844, compact: true }];
 const themes = selectCaptureEntries([{ name: 'light' }, { name: 'dark' }], process.env.ANNOTATION_THEMES, 'name', 'ANNOTATION_THEMES');
 
 async function browser(...args) {
@@ -69,7 +69,7 @@ async function writeGallery(stories, captures) {
   await writeFile(path.join(out, 'index.html'), `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotation design states</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f0f2f5;color:#17212b;font:15px system-ui,sans-serif}header{position:sticky;top:0;z-index:2;background:#fffffff2;backdrop-filter:blur(12px);padding:16px 24px;border-bottom:1px solid #d4dbe3}h1{font-size:22px;margin:0 0 6px}header p{margin:0 0 12px;color:#526171}label{margin-right:18px}select{font:inherit;padding:5px}main{max-width:1560px;margin:auto;padding:16px 24px}section{position:relative;margin-bottom:24px;padding:18px;background:white;border:1px solid #d4dbe3;border-radius:12px}h2{margin:0 0 14px;text-transform:capitalize;font-size:18px}.live{position:absolute;right:18px;top:18px;color:#245fba}.pair{display:grid;grid-template-columns:minmax(0,2fr) minmax(220px,1fr);gap:20px;align-items:start}figure{margin:0;min-width:0}figcaption{font-size:12px;color:#526171;margin-bottom:8px}img{display:block;width:100%;height:auto;border:1px solid #d4dbe3;border-radius:6px}section[hidden]{display:none}@media(max-width:720px){.pair{grid-template-columns:1fr}main{padding:12px}.live{position:static;display:block;margin-bottom:12px}}
+*{box-sizing:border-box}body{margin:0;background:#f0f2f5;color:#17212b;font:15px system-ui,sans-serif}header{position:sticky;top:0;z-index:2;background:#fffffff2;backdrop-filter:blur(12px);padding:16px 24px;border-bottom:1px solid #d4dbe3}h1{font-size:22px;margin:0 0 6px}header p{margin:0 0 12px;color:#526171}label{margin-right:18px}select{font:inherit;padding:5px}main{max-width:1560px;margin:auto;padding:16px 24px}section{position:relative;margin-bottom:24px;padding:18px;background:white;border:1px solid #d4dbe3;border-radius:12px}h2{margin:0 0 14px;text-transform:capitalize;font-size:18px}.live{position:absolute;right:18px;top:18px;color:#245fba}.pair{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr) minmax(200px,1fr);gap:20px;align-items:start}figure{margin:0;min-width:0}figcaption{font-size:12px;color:#526171;margin-bottom:8px}img{display:block;width:100%;height:auto;border:1px solid #d4dbe3;border-radius:6px}section[hidden]{display:none}@media(max-width:720px){.pair{grid-template-columns:1fr}main{padding:12px}.live{position:static;display:block;margin-bottom:12px}}
 </style><header><h1>Annotation design states</h1><p>Production conversation components · generated ${new Date().toLocaleString('en-US', { timeZone: 'America/New_York' })} ET · click any screenshot for full resolution.</p>
 <label>Theme <select id="theme">${themes.map(theme => `<option>${theme.name}</option>`).join('')}</select></label>
 <label>State <select id="state"><option value="all">All states</option>${stories.map(story => `<option value="${story.id}">${escape(story.id.replace(/^\d+-/, '').replaceAll('-', ' '))}</option>`).join('')}</select></label></header><main>${rows.join('\n')}</main>
@@ -93,47 +93,63 @@ try {
   const stories = selectCaptureEntries(Object.keys(manifest.stories).filter(key => key.startsWith('annotations--')).sort().map(storyKey => ({ storyKey, id: storyKey.slice('annotations--'.length) })), process.env.CAPTURE_STORIES, 'id', 'CAPTURE_STORIES');
   if (!stories.length) throw new Error('No annotation stories in the Ladle manifest');
   const captures = [];
-  await browser('open', base);
   for (const theme of themes) for (const layout of layouts) {
+    // A fresh browser per group: story loads stop becoming ready after about 75 in one session.
+    await browser('close').catch(() => {});
+    await browser('open', base);
     await browser('resize', String(layout.width), String(layout.height));
     for (const story of stories) {
       if (!/^[a-z0-9-]+$/.test(story.id)) throw new Error(`Invalid story id ${story.id}`);
       await browser('console-clear');
       await browser('open', buildLadleStoryUrl(base, story.storyKey, { fixtureTheme: theme.name }));
       await browser('wait', `html[data-annotation-design-ready="${story.id}"]`);
-      const measurement = await browser('eval', `(()=>{const composer=document.querySelector('#input-area').getBoundingClientRect();return {composerHeight:composer.height,cards:document.querySelectorAll('.draft-annotation').length,highlights:CSS.highlights?.get('phoenix-pending-annotations')?.size??0,overflow:document.documentElement.scrollWidth>innerWidth}})()`);
+      const measurement = await browser('eval', `(()=>{const composer=document.querySelector('#input-area').getBoundingClientRect();return {composerHeight:composer.height,cards:document.querySelectorAll('.draft-annotation').length,chip:(()=>{const chip=document.querySelector('.draft-annotation-chip');return chip && {text:chip.textContent,height:chip.getBoundingClientRect().height}})(),highlights:CSS.highlights?.get('phoenix-pending-annotations')?.size??0,overflow:document.documentElement.scrollWidth>innerWidth}})()`);
       if (measurement.data?.kind !== 'json') throw new Error('Missing screenshot geometry');
       const metrics = measurement.data.value;
       if (metrics.overflow || metrics.composerHeight <= 0) throw new Error(`Invalid geometry for ${story.id}: ${JSON.stringify(metrics)}`);
+      const expectedNotes = { '05-one-annotation': 1, '06-several-annotations': 3, '07-long-comment': 1, '08-sending': 1, '09-failed-send': 1, '11-two-annotations': 2, '12-editing': 3, '13-after-delete': 2, '14-many-annotations': 8, '15-focused-annotation': 3 }[story.id] ?? 0;
+      const expectedChip = layout.compact && expectedNotes ? `${expectedNotes} note${expectedNotes === 1 ? '' : 's'} attached` : null;
+      if ((metrics.chip?.text ?? null) !== expectedChip || (metrics.chip && metrics.chip.height < 44) || metrics.cards !== (layout.compact ? 0 : expectedNotes)) throw new Error(`Wrong annotation tier for ${story.id} ${layout.name}: ${JSON.stringify(metrics)}`);
       if (story.id === '15-focused-annotation') {
         const result = await browser('eval', `(()=>{
           const ranges=[...(CSS.highlights.get('phoenix-focused-annotation')??[])];
           const expected=document.querySelectorAll('.draft-annotation-source')[1].textContent;
           const marker=document.querySelector('.annotation-source-marker.is-emphasized');
+          const numbers=[...marker?.querySelectorAll('.annotation-source-number')??[]].map(number=>number.textContent);
           const card=document.querySelector('.draft-annotation.is-emphasized');
           const row=document.querySelector('.virtual-transcript-row').getBoundingClientRect();
           const start=ranges[0]?.startContainer;
           const block=(start?.nodeType===Node.ELEMENT_NODE?start:start?.parentElement)?.closest('.agent-text-block');
-          return {exact:ranges.length===1 && expected==='“'+ranges[0].toString()+'”',number:marker?.textContent,gutter:!!marker && !!block && marker.getBoundingClientRect().right<block.getBoundingClientRect().left,aligned:Math.abs(card.getBoundingClientRect().left-row.left-8)<1};
+          return {exact:ranges.length===1 && expected==='“'+ranges[0].toString()+'”',number:numbers.length ? marker.querySelector('.annotation-source-number.is-emphasized')?.textContent : marker?.textContent,numbers,gutter:!!marker && !!block && marker.getBoundingClientRect().right<block.getBoundingClientRect().left,aligned:!!card && Math.abs(card.getBoundingClientRect().left-row.left-8)<1};
         })()`);
         const focus = result.data?.value;
-        if (!focus?.exact || focus.number !== '2+' || !focus.gutter || (layout.name === 'desktop' && !focus.aligned)) throw new Error(`Source/card correspondence failed: ${JSON.stringify(focus)}`);
+        if (!focus?.exact || focus.number !== (layout.compact ? '2' : '2+') || (layout.compact && focus.numbers.join() !== '1,2') || !focus.gutter || (layout.name === 'desktop' && !focus.aligned)) throw new Error(`Source/card correspondence failed: ${JSON.stringify(focus)}`);
         metrics.focus = focus;
+      }
+      if (story.id === '14-many-annotations' && layout.compact) {
+        await browser('click', '.draft-annotation-chip');
+        await browser('wait', '.annotation-sheet[open]');
       }
       if (story.id === '14-many-annotations') {
         const result = await browser('eval', `(async()=>{
-          const heading=document.querySelector('.draft-annotation-heading');
-          const scroller=document.querySelector('.draft-annotation-scroller');
+          const heading=document.querySelector('${layout.compact ? '.annotation-sheet-count' : '.draft-annotation-heading'}');
+          const scroller=document.querySelector('${layout.compact ? '.annotation-sheet-scroller' : '.draft-annotation-scroller'}');
+          await Promise.all(document.getAnimations().filter(animation=>animation.effect?.getTiming().iterations!==Infinity).map(animation=>animation.finished));
+          const small=[...document.querySelectorAll('.annotation-sheet-edit, .annotation-sheet-action')].filter(target=>{const r=target.getBoundingClientRect();return r.width<44||r.height<44}).length;
+          const fits=scroller.scrollHeight<=scroller.clientHeight+1;
           const before=heading.textContent;
+          const updated=async(changed)=>{const deadline=Date.now()+5000;while(!changed() && Date.now()<deadline)await new Promise(requestAnimationFrame);};
           scroller.scrollTop=scroller.scrollHeight;
-          await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);
+          if(!fits)await updated(()=>heading.textContent!==before);
           const after=heading.textContent;
           scroller.scrollTop=0;
-          await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);
-          return {before,after};
+          await updated(()=>heading.textContent===before);
+          return {before,after,small,fits};
         })()`);
         const overflow = result.data?.value;
-        if (!overflow?.before.includes('8 annotations') || !overflow.before.includes('more below') || !overflow.after.includes('above') || overflow.after.includes('more below')) throw new Error(`Missing annotation overflow cues: ${JSON.stringify(overflow)}`);
+        if (!overflow?.before.includes(layout.compact ? '8 notes attached' : '8 annotations') || overflow.small || (layout.compact && overflow.fits
+          ? /above|more below/.test(overflow.before + overflow.after)
+          : !overflow.before.includes('more below') || !overflow.after.includes('above') || overflow.after.includes('more below'))) throw new Error(`Missing annotation overflow cues: ${JSON.stringify(overflow)}`);
         metrics.stackOverflow = overflow;
       }
       if (story.id === '02-selected' && layout.name === 'desktop') {
@@ -168,6 +184,28 @@ try {
       if (errors.length) throw new Error(`Unexpected console errors for ${story.id}: ${JSON.stringify(errors)}`);
       const file = `${story.id}--${layout.name}--${theme.name}.png`;
       await browser('screenshot', '--output', path.join(out, file));
+      if (story.id === '12-editing' && layout.compact) {
+        const result = await browser('eval', `(async()=>{
+          const settle=async(label)=>{const deadline=Date.now()+5000;while(document.activeElement?.getAttribute('aria-label')!==label && document.activeElement?.className!==label && Date.now()<deadline)await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);return document.activeElement?.getAttribute('aria-label')??document.activeElement?.className;};
+          document.querySelector('.annotation-editor .selection-dialog__apply').click();
+          const row=await settle('Edit annotation 2');
+          const dialogs=document.querySelectorAll('dialog[open]').length;
+          document.querySelector('[aria-label="Remove annotation 2"]').click();
+          const next=await settle('Edit annotation 3');
+          document.querySelector('.annotation-sheet .selection-dialog__close').click();
+          const chip=await settle('draft-annotation-chip');
+          document.querySelector('.draft-annotation-chip').click();
+          await settle('Edit annotation 1');
+          document.querySelector('[aria-label="Remove annotation 1"]').click();
+          await settle('Edit annotation 3');
+          document.querySelector('[aria-label="Remove annotation 3"]').click();
+          const deadline=Date.now()+5000;while(document.activeElement?.id!=='message-input' && Date.now()<deadline)await new Promise(requestAnimationFrame);
+          return {row,dialogs,next,chip,composer:document.activeElement?.id};
+        })()`);
+        const focus = result.data?.value;
+        if (focus?.row !== 'Edit annotation 2' || focus.dialogs !== 1 || focus.next !== 'Edit annotation 3' || focus.chip !== 'draft-annotation-chip' || focus.composer !== 'message-input') throw new Error(`Compact focus return failed: ${JSON.stringify(focus)}`);
+        metrics.focusReturn = focus;
+      }
       captures.push({ id: story.id, theme: theme.name, layout: layout.name, file, ...metrics });
       console.log(`✓ ${story.id} · ${layout.name} · ${theme.name} · composer ${Math.round(metrics.composerHeight)}px`);
     }

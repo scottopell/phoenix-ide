@@ -74,3 +74,35 @@ it('removes stale markers on source unmount and restores them after transcript r
   view.unmount();
   expect(registry.has('phoenix-focused-annotation')).toBe(false);
 });
+
+it('lists every grouped number and emphasizes only the chosen one', () => {
+  const annotations = draft().getSnapshot();
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={annotations[1]!.id} showAllNumbers /></>);
+  const numbers = [...document.querySelectorAll('.annotation-source-number')];
+  expect(numbers.map(number => number.textContent)).toEqual(['1', '2']);
+  expect(numbers.map(number => number.classList.contains('is-emphasized'))).toEqual([false, true]);
+});
+
+it('separates listed groups and keeps their numbers inside the transcript', () => {
+  const store = new AnnotationDraftStore().forScope('a');
+  for (let index = 0; index < 5; index++) store.add({ source: { messageId: 'answer', sequenceId: 2, quote: `passage ${index}` }, body: '' });
+  const annotations = store.getSnapshot();
+  vi.mocked(restoreReactionRange).mockImplementation(source => {
+    const clone = range.cloneRange();
+    const top = ['passage 0', 'passage 1', 'passage 2'].includes(source.quote) ? 100 : source.quote === 'passage 3' ? 122 : 178;
+    Object.defineProperty(clone, 'getClientRects', { value: () => [new DOMRect(20, top, 100, 20)] });
+    return clone;
+  });
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={null} showAllNumbers /></>);
+  const markers = [...document.querySelectorAll<HTMLElement>('.annotation-source-marker')];
+  expect(markers.map(marker => [marker.textContent, Number.parseFloat(marker.style.top)])).toEqual([['123', 101], ['4', 157], ['5', 179]]);
+});
+
+it('shifts a listed group up when it would extend below the transcript', () => {
+  const low = range.cloneRange();
+  Object.defineProperty(low, 'getClientRects', { value: () => [new DOMRect(20, 180, 100, 20)] });
+  vi.mocked(restoreReactionRange).mockReturnValue(low);
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={draft().getSnapshot()} emphasizedId={null} showAllNumbers /></>);
+  const marker = document.querySelector<HTMLElement>('.annotation-source-marker')!;
+  expect([marker.textContent, Number.parseFloat(marker.style.top)]).toEqual(['12', 164]);
+});
