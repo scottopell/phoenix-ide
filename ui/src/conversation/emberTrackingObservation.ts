@@ -85,8 +85,10 @@ export function emberTrackingTopic(observation: TrackingObservation): string | n
 
 export const EMBER_TRACKING_PREFIX = PREFIX;
 
-/** One-line summary for the collapsed transcript row. */
+/** One-line summary for the collapsed transcript row: captured counts and
+ *  the captured review topic when present. */
 export function emberTrackingSummary(observation: TrackingObservation): string {
   const { active_count, review_required_count } = observation.captured_registry;
-  return `Ember tracking · ${active_count} active${review_required_count ? ` · ${review_required_count} review flagged` : ''}`;
+  const topic = emberTrackingTopic(observation);
+  return `Ember tracking · ${active_count} active${review_required_count ? ` · ${review_required_count} review flagged` : ''}${topic ? ` · review: ${topic}` : ''}`;
 }

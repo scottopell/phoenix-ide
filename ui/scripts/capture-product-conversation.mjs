@@ -543,7 +543,7 @@ async function assertEmberTracking(page, id, viewport, outDir) {
   }
   if (await nav.getByRole('button', { name: /Summarize the captured observations/ }).count() !== 1) throw new Error('User request beside observations must remain a navigation stop');
   for (const target of ['tracking-history-due', 'tracking-current-due']) {
-    await assertCollapsedSystemInput(page, target, viewport, 'Ember tracking · 5 active · 2 review flagged');
+    await assertCollapsedSystemInput(page, target, viewport, 'Ember tracking · 5 active · 2 review flagged · review: Review deployment evidence before release');
   }
   await assertCollapsedSystemInput(page, 'tracking-current-null', viewport, 'Ember tracking · 4 active');
   const composer = page.locator('.product-conversation-page__composer #message-input');

@@ -697,7 +697,7 @@ would crowd those prompts out of the strip and interrupt reading in the
 transcript, so they stay chronological and anchored but leave the strip and
 render collapsed. Classifying by typed provenance rather than text keeps a user
 prompt that quotes such an input navigable, and an exhaustive classification
-forces each new provenance kind to be decided rather than defaulted.
+forces each new provenance kind to be decided rather than defaulted ([ADR-302](../adrs/302_machine-generated-inputs-are-not-navigation-stops.md)).
 
 ---
 

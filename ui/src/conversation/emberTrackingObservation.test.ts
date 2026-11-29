@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../api';
-import { EMBER_TRACKING_PREFIX, emberTrackingObservation } from './emberTrackingObservation';
+import { EMBER_TRACKING_PREFIX, emberTrackingObservation, emberTrackingSummary } from './emberTrackingObservation';
 
 const summary = { id: 'work-1', kind: 'requested_work', title: 'Review routing', title_truncated: false,
   disposition: 'tracking', revision: 2, review_required: true, latest_evidence_ordinal: 3 };
@@ -50,5 +50,17 @@ describe('saved Ember tracking observation recognizer', () => {
     for (const value of invalid) expect(emberTrackingObservation(message(value))).toBeNull();
     expect(emberTrackingObservation({ ...message(), content: { text: EMBER_TRACKING_PREFIX + '{bad', is_meta: true } as Message['content'] })).toBeNull();
     expect(emberTrackingObservation({ ...message(), content: { text: EMBER_TRACKING_PREFIX + JSON.stringify(observation) + '\nextra', is_meta: true } as Message['content'] })).toBeNull();
+  });
+});
+
+describe('emberTrackingSummary', () => {
+  const page = { registry_revision: 1, active_count: 39, review_required_count: 0, items: [], has_more: false, next_cursor: null, omitted_count: 0 };
+  const item = { id: 'w', kind: 'requested_work' as const, title: 'Ship the release', title_truncated: false,
+    disposition: 'tracking' as const, revision: 1, review_required: true, latest_evidence_ordinal: 1 };
+  it('shows captured counts and the captured review topic when present', () => {
+    expect(emberTrackingSummary({ captured_registry: page, requested_item_due_for_review: null, captured_at_us: 1, admitted_input_sequence_id: null }))
+      .toBe('Ember tracking · 39 active');
+    expect(emberTrackingSummary({ captured_registry: { ...page, review_required_count: 2 }, requested_item_due_for_review: item, captured_at_us: 1, admitted_input_sequence_id: null }))
+      .toBe('Ember tracking · 39 active · 2 review flagged · review: Ship the release');
   });
 });
