@@ -72,8 +72,19 @@ impl RuntimeManager {
             }
             Err(error) => return Err(CloseError::Storage(error.to_string())),
         };
+        // Held for the whole Close: no message, steer, or automation can start a
+        // turn in a participant between the busy check and History.
+        let _product_messages = self.lock_product_message_admission(product.as_str()).await;
+        let mut acceptance_order = target.participant_ids.clone();
+        acceptance_order.sort();
+        let mut _acceptance = Vec::with_capacity(acceptance_order.len());
+        for id in &acceptance_order {
+            _acceptance.push(self.lock_message_acceptance(id).await);
+        }
         let participants = self.close_participants(&target).await?;
-        let mut blockers = working_participants(&participants, caller_transcript_id);
+        let mut blockers = self
+            .working_participants(&participants, caller_transcript_id)
+            .await?;
         let scopes = self.scope_executions(&target, &participants).await?;
         let mut worktrees = Vec::new();
         for scope in &target.scopes {
@@ -104,11 +115,17 @@ impl RuntimeManager {
             });
         }
         let core_processes = Arc::clone(&processes);
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = match tokio::task::spawn_blocking(move || {
             super::close_worktrees(&worktrees, core_processes.as_ref(), &HostWriterProbe)
         })
         .await
-        .map_err(|error| CloseError::Storage(error.to_string()))?;
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                processes.reopen_after_blocked().await;
+                return Err(CloseError::Storage(error.to_string()));
+            }
+        };
         match outcome {
             CloseOutcome::Blocked {
                 blockers,
@@ -125,6 +142,38 @@ impl RuntimeManager {
                 Ok(CloseResult::Closed)
             }
         }
+    }
+
+    /// A participant other than the caller with a running or accepted durable turn.
+    async fn working_participants(
+        &self,
+        participants: &[Conversation],
+        caller: &str,
+    ) -> Result<Vec<Blocker>, CloseError> {
+        let repository = self.db().workflow_repository();
+        let mut blockers = Vec::new();
+        for participant in participants.iter().filter(|p| p.id != caller) {
+            let active_turn = repository
+                .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                    participant.id.clone(),
+                ))
+                .await
+                .map_err(|error| CloseError::Storage(error.to_string()))?
+                .is_some();
+            if participant.state.is_busy() || active_turn {
+                blockers.push(Blocker {
+                    scope: participant
+                        .attached_work_scope_id
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                    kind: BlockerKind::ConversationWorking,
+                    item: participant.id.clone(),
+                    detail: Some("a turn is running; stop it, then request Close again".into()),
+                });
+            }
+        }
+        Ok(blockers)
     }
 
     async fn close_participants(
@@ -213,23 +262,6 @@ impl RuntimeManager {
     }
 }
 
-fn working_participants(participants: &[Conversation], caller: &str) -> Vec<Blocker> {
-    participants
-        .iter()
-        .filter(|participant| participant.id != caller && participant.state.is_busy())
-        .map(|participant| Blocker {
-            scope: participant
-                .attached_work_scope_id
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            kind: BlockerKind::ConversationWorking,
-            item: participant.id.clone(),
-            detail: Some("a turn is running; stop it, then request Close again".into()),
-        })
-        .collect()
-}
-
 /// Phoenix allocates linked worktrees; a main checkout is never deletable by Close.
 fn worktree_target(scope: &str, original: &Path) -> Result<WorktreeTarget, Blocker> {
     let unresolved = |detail: String| Blocker {
@@ -278,26 +310,37 @@ fn admin_dir(original: &Path, retirement: &Path) -> Result<PathBuf, String> {
             location.join(dir)
         });
     }
-    Ok(registration_naming(original).unwrap_or_else(|| {
-        tracing::debug!(worktree = %original.display(), "no Git registration found for a missing worktree");
-        original.with_extension("closing-unregistered")
-    }))
+    match registration_naming(original)? {
+        Some(admin) => Ok(admin),
+        None => {
+            tracing::debug!(worktree = %original.display(), "missing worktree has no Git registration");
+            // No registration exists: nothing at this path can name a commit.
+            Ok(original.with_extension("closing-unregistered"))
+        }
+    }
 }
 
 /// A missing worktree allocated at `<repo>/.phoenix/worktrees/<name>`: find the
-/// registration in `<repo>/.git/worktrees` whose gitdir names it.
-fn registration_naming(original: &Path) -> Option<PathBuf> {
-    let worktrees = original.parent()?;
-    let repository = worktrees.parent()?.parent()?;
-    let expected = original.join(".git");
-    std::fs::read_dir(repository.join(".git").join("worktrees"))
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|admin| {
-            std::fs::read_to_string(admin.join("gitdir"))
-                .is_ok_and(|gitdir| Path::new(gitdir.trim()) == expected)
+/// registration in the repository's common Git directory whose gitdir names it.
+/// An unresolvable repository is an error, never an assumed absence.
+fn registration_naming(original: &Path) -> Result<Option<PathBuf>, String> {
+    let repository = original
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| format!("{} has no owning repository", original.display()))?;
+    let common = super::inspect::common_dir(repository)?;
+    let expected = super::inspect::canonical_location(&original.join(".git"));
+    let entries = match std::fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("read {}: {error}", common.display())),
+    };
+    Ok(entries.flatten().map(|entry| entry.path()).find(|admin| {
+        std::fs::read_to_string(admin.join("gitdir")).is_ok_and(|gitdir| {
+            super::inspect::canonical_location(Path::new(gitdir.trim())) == expected
         })
+    }))
 }
 
 struct HostProcesses {

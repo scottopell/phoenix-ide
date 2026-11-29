@@ -105,6 +105,12 @@ pub async fn close_product_conversation(
             .await
             .map_err(db_to_app)?
             .aggregate;
+        let admission = state
+            .runtime
+            .mutation_admission(&product_conversation.latest_transcript_row_id)
+            .await
+            .map_err(super::handlers::map_admission_db_error)?;
+        let _admission = admission.lock().await;
         match crate::api::lifecycle_handlers::close_product_conversation_with_active_work(
             &state,
             &product_conversation.latest_transcript_row_id,

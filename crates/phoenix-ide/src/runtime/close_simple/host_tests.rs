@@ -32,6 +32,12 @@ struct Harness {
 /// An Open conversation whose WorkScope owns a detached linked worktree at
 /// `<repo>/.phoenix/worktrees/wt`, the layout Phoenix allocates.
 async fn harness(id: &str) -> Harness {
+    harness_at(id, false).await
+}
+
+/// `symlinked`: the conversation records its worktree through a symlink to the
+/// repository, so the stored path differs from the realpath Git registers.
+async fn harness_at(id: &str, symlinked: bool) -> Harness {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonical tempdir");
     let repo = root.join("repo");
@@ -195,4 +201,47 @@ fn missing_worktree_registration_is_found_in_the_repository() {
     std::fs::remove_dir_all(&worktree).unwrap();
     let target = worktree_target("scope", &worktree).unwrap();
     assert_eq!(target.admin_dir, repo.join(".git/worktrees/gone"));
+}
+
+#[tokio::test]
+async fn worktree_recorded_through_a_symlink_closes_and_drops_its_registration() {
+    let h = harness_at("host-symlink", true).await;
+    assert_eq!(
+        h.manager
+            .close_product_conversation("coordinator", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::Closed
+    );
+    assert!(!h.repo.join(".phoenix/worktrees/wt").exists());
+    assert!(!h.repo.join(".git/worktrees/wt").exists());
+}
+
+#[tokio::test]
+async fn close_waits_for_a_participant_accepting_a_message() {
+    let h = harness("host-accepting").await;
+    let accepting = h.manager.lock_message_acceptance("host-accepting").await;
+    let manager = Arc::clone(&h.manager);
+    let product = h.product.clone();
+    let close = tokio::spawn(async move {
+        manager
+            .close_product_conversation("coordinator", &product)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !close.is_finished(),
+        "Close must not run while a message is being accepted"
+    );
+    assert!(h.worktree.exists());
+    drop(accepting);
+    assert_eq!(close.await.unwrap().unwrap(), CloseResult::Closed);
+}
+
+#[test]
+fn missing_worktree_in_an_unresolvable_repository_is_a_blocker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worktree = tmp.path().join("gone/.phoenix/worktrees/wt");
+    let blocker = worktree_target("scope", &worktree).unwrap_err();
+    assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
 }
