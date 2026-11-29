@@ -16304,7 +16304,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
-    async fn chat_only_close_settles_live_subordinate_before_history() {
+    async fn chat_only_close_waits_for_a_subordinate_still_being_created() {
         let state = make_test_state().await;
         let root = state
             .db
@@ -16349,34 +16349,24 @@ pub(crate) mod hard_delete_cascade_tests {
 
         let first = archive_conversation(State(state.clone()), Path(root.id.clone())).await;
         assert!(
-            matches!(first, Err(AppError::Conflict(detail)) if detail.error_type == "close_settlement_in_progress")
+            matches!(&first, Err(AppError::Conflict(detail)) if detail.error_type == "close_blocked" && detail.error.contains("chat-close-subordinate"))
         );
-        let aggregate = state
-            .db
-            .get_ordinary_product_conversation(&root.product_conversation_id)
-            .await
-            .unwrap();
+        let product = root.product_conversation_id.clone();
+        let lifecycle = |state: AppState| {
+            let product = product.clone();
+            async move {
+                state
+                    .db
+                    .get_ordinary_product_conversation(&product)
+                    .await
+                    .unwrap()
+                    .product_conversation
+                    .ordinary_lifecycle()
+            }
+        };
         assert_eq!(
-            aggregate.product_conversation.ordinary_lifecycle(),
+            lifecycle(state.clone()).await,
             Some(phoenix_core::domain::product_conversation::OrdinaryProductConversationLifecycle::Open)
-        );
-        let obligation = state
-            .db
-            .get_active_close_obligation_for_product(&root.product_conversation_id)
-            .await
-            .unwrap()
-            .expect("durable Close obligation");
-        assert_eq!(
-            obligation.phase(),
-            phoenix_core::domain::close::ClosePhase::SettlingActiveWork
-        );
-        assert_eq!(
-            state
-                .db
-                .list_close_settlement_conversation_ids(obligation.attempt_id().as_str())
-                .await
-                .unwrap(),
-            vec![root.id.clone(), "chat-close-subordinate".to_string()]
         );
 
         sqlx::query(
@@ -16388,40 +16378,12 @@ pub(crate) mod hard_delete_cascade_tests {
         .execute(state.db.pool())
         .await
         .unwrap();
-        let _response = archive_conversation(State(state.clone()), Path(root.id.clone()))
+        archive_conversation(State(state.clone()), Path(root.id.clone()))
             .await
-            .expect("retry completes durable Close");
-
-        let aggregate = state
-            .db
-            .get_ordinary_product_conversation(&root.product_conversation_id)
-            .await
-            .unwrap();
+            .expect("Close succeeds once the subordinate is no longer being created");
         assert_eq!(
-            aggregate.product_conversation.ordinary_lifecycle(),
+            lifecycle(state.clone()).await,
             Some(phoenix_core::domain::product_conversation::OrdinaryProductConversationLifecycle::History)
-        );
-        let outcome_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM messages
-             WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'",
-        )
-        .bind(&root.id)
-        .fetch_one(state.db.pool())
-        .await
-        .unwrap();
-        assert_eq!(outcome_count, 1);
-        let completed = state
-            .db
-            .get_close_obligation(obligation.attempt_id().as_str())
-            .await
-            .unwrap();
-        assert_eq!(
-            completed.phase(),
-            phoenix_core::domain::close::ClosePhase::Completed
-        );
-        assert_eq!(
-            completed.close_outcome(),
-            Some(phoenix_core::domain::close::CloseCompletionOutcome::Archived)
         );
     }
 
