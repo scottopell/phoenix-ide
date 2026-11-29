@@ -19,12 +19,16 @@ function message(text = rawText): Message {
 }
 
 describe('Ember tracking message presentation', () => {
-  it('keeps message anchors, timestamp, sender and original copy while initially collapsed', () => {
+  it('keeps message anchors, timestamp and sender on the collapsed line, then expands to details and original copy', () => {
     const { container } = render(<UserMessage message={message()} />);
     expect(container.querySelector('#message-obs-1')).toHaveAttribute('data-sequence-id', '12');
     expect(container.querySelector('.message-time')).toHaveAttribute('title', new Date(message().created_at).toLocaleString());
     expect(container.querySelector('.message-sender')).toBeTruthy();
-    expect(screen.getByText(/Ember tracking · captured snapshot · 4 active/)).toBeVisible();
+    const toggle = screen.getByRole('button', { name: /System input.*Ember tracking · captured snapshot · 4 active/ });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(container.querySelector('.ember-tracking-card')).toBeNull();
+    fireEvent.click(toggle);
+    expect(container.querySelector('#message-obs-1')).toHaveAttribute('data-sequence-id', '12');
     expect(container.querySelectorAll('details')).toHaveLength(2);
     expect(container.querySelector('details')).not.toHaveAttribute('open');
     expect(container.querySelector('details details')).not.toHaveAttribute('open');
@@ -43,8 +47,10 @@ describe('Ember tracking message presentation', () => {
     expect(container.querySelectorAll('details[open]')).toHaveLength(2);
     expect(container.querySelector('[data-fragment-id="message-text"] mark')).toHaveTextContent(rawText.slice(1, 6));
   });
-  it('renders malformed content as the ordinary unaltered meta message', () => {
+  it('renders malformed content collapsed, expanding to the ordinary unaltered meta message', () => {
     const { container } = render(<UserMessage message={message(EMBER_TRACKING_PREFIX + '{bad')} />);
+    expect(container.querySelector('.message-content')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /System input/ }));
     expect(container.querySelector('.ember-tracking-card')).toBeNull();
     expect(container.querySelector('.message-content')).toHaveTextContent('{bad');
   });

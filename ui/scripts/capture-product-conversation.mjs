@@ -452,9 +452,34 @@ async function assertRecallAndWork(page, viewport, outDir) {
   journeys.push(`Work and Recall ${viewport.name}: typed content visible; Recall in bounds and closes`);
 }
 
-async function expandSystemInput(page, messageId) {
+async function revealRow(page, messageId) {
   const row = page.locator(`#message-${messageId}`);
-  await row.scrollIntoViewIfNeeded();
+  const scroller = page.locator('.virtual-transcript');
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await settle();
+  if (await row.count()) return row;
+  // Virtualized rows exist only near the viewport: sweep the scroller from the
+  // top until the row mounts and stays mounted across a settled frame.
+  await scroller.evaluate(element => { element.scrollTop = 0; });
+  await settle();
+  for (let step = 0; step < 80; step += 1) {
+    if (await row.count()) {
+      await settle();
+      if (await row.count()) return row;
+    }
+    const moved = await scroller.evaluate(element => {
+      const before = element.scrollTop;
+      element.scrollTop = before + element.clientHeight * 0.4;
+      return element.scrollTop !== before;
+    });
+    await settle();
+    if (!moved && await row.count() === 0) break;
+  }
+  throw new Error(`Row ${messageId} never mounted in the virtual transcript`);
+}
+
+async function expandSystemInput(page, messageId) {
+  const row = await revealRow(page, messageId);
   const toggle = row.locator('.system-input-toggle');
   await toggle.waitFor({ state: 'visible' });
   if (await toggle.getAttribute('aria-expanded') !== 'true') {
@@ -466,8 +491,7 @@ async function expandSystemInput(page, messageId) {
 }
 
 async function assertCollapsedSystemInput(page, messageId, viewport, expectedSummary) {
-  const row = page.locator(`#message-${messageId}`);
-  await row.scrollIntoViewIfNeeded();
+  const row = await revealRow(page, messageId);
   const toggle = row.locator('.system-input-toggle');
   await toggle.waitFor({ state: 'visible' });
   if (await toggle.getAttribute('aria-expanded') !== 'false') throw new Error(`${messageId} system input was not collapsed by default`);
@@ -487,7 +511,7 @@ async function assertEmberTracking(page, id, viewport, outDir) {
   await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 1);
   // Machine-made inputs are excluded from navigation by typed provenance; a
   // user-origin payload that merely looks like an observation stays navigable.
-  if (await nav.getByRole('button', { name: /Ember tracking|System input/ }).count()) throw new Error('System-generated input appeared as a navigation stop');
+  if (await nav.getByRole('button', { name: /^System input:|Ember tracking · captured snapshot/ }).count()) throw new Error('System-generated input appeared as a navigation stop');
   if (id === 'ember-tracking-fallback') {
     const spoofPill = nav.getByRole('button', { name: /Saved Ember tracking observation:/ });
     if (await spoofPill.count() !== 1) throw new Error('User-origin lookalike must remain exactly one navigation stop');
@@ -528,7 +552,7 @@ async function assertEmberTracking(page, id, viewport, outDir) {
   await composer.focus();
   if (!await composer.evaluate(element => document.activeElement === element)) throw new Error('Composer focus was lost');
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Tracking presentation caused horizontal overflow');
-  await page.locator('#message-tracking-current-due').scrollIntoViewIfNeeded();
+  await revealRow(page, 'tracking-current-due');
   await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--collapsed.png`, fullPage: true });
 
   const due = await expandSystemInput(page, 'tracking-current-due');
