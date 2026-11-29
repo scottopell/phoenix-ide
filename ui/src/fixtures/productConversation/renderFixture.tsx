@@ -61,8 +61,9 @@ function pageHasSettled(root: HTMLElement, scenario: ProductConversationScenario
   if (scenario.reminderFixture) {
     const settled = document.documentElement.dataset['productConversationFixtureReminderState'];
     if (settled !== 'loaded' && settled !== 'failed') return false;
-    if (settled === 'failed' && !root.querySelector('.reminders-fetch-status, .reminders-panel')) return false;
-    if (settled === 'loaded' && scenario.reminderFixture.reminders.length > 0 && !root.querySelector('.reminders-panel')) return false;
+    if (settled === 'failed' && !root.querySelector('.statebar-reminder')) return false;
+    const wakes = scenario.reminderFixture.reminders.some((row) => row.state.kind !== 'cancelled');
+    if (settled === 'loaded' && wakes && !root.querySelector('.statebar-reminder')) return false;
   }
   if (scenario.aliasFallbackNotFound) {
     return root.querySelector('.conversation-alias-fallback #app .conversation-column #chat-view') !== null

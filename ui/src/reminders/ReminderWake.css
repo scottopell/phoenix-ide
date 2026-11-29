@@ -1,0 +1,265 @@
+.reminders-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.reminders-fetch-status {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.5rem;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  min-width: 0;
+}
+
+.reminders-fetch-status details {
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.reminders-fetch-status details[open] span {
+  display: block;
+  max-width: min(16rem, calc(100vw - 2rem));
+  max-height: 4rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.reminders-fetch-status summary {
+  cursor: pointer;
+}
+
+.reminder-list {
+  display: grid;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.reminder-list > p[role="alert"],
+.reminder-list__empty {
+  margin: 0;
+}
+
+.reminder-list__empty {
+  color: var(--text-secondary);
+}
+
+.reminder-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.reminder-card {
+  padding: 0.5rem;
+  border-left: 3px solid var(--border-color);
+  overflow-wrap: anywhere;
+}
+
+.reminder-card--due {
+  border-left-color: var(--accent-color, #c88a31);
+  background: rgb(200 138 49 / 8%);
+}
+
+.reminder-card--cancelled {
+  opacity: 0.7;
+}
+
+.reminder-card p {
+  margin: 0.25rem 0;
+  white-space: pre-wrap;
+}
+
+.reminder-card__text--clamped {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.reminder-card__text-toggle {
+  min-height: var(--reminder-control-min-height, auto);
+  padding: 0;
+  color: var(--accent-blue);
+  font: inherit;
+  font-size: 0.8rem;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.reminder-card__text-toggle:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.reminder-card time {
+  display: block;
+  color: var(--text-secondary);
+}
+
+.reminder-card__state {
+  font-weight: 600;
+}
+
+.reminder-card__actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.5rem;
+}
+
+.reminder-edit {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.reminder-edit label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.reminder-edit input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+
+.reminder-card__actions button,
+.reminders-fetch-status button,
+.reminder-edit input {
+  min-height: var(--reminder-control-min-height, auto);
+  padding: var(--reminder-control-padding, 0.35rem 0.5rem);
+  color: var(--text-primary);
+  font: inherit;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+}
+
+.reminder-card__actions button,
+.reminders-fetch-status button {
+  cursor: pointer;
+}
+
+.reminder-card__actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.reminder-card__actions button:focus-visible,
+.reminders-fetch-status button:focus-visible,
+.reminders-fetch-status summary:focus-visible,
+.reminder-edit input:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.reminder-card__actions button:hover:not(:disabled),
+.reminders-fetch-status button:hover:not(:disabled) {
+  background: var(--bg-tertiary);
+}
+
+.statebar-reminder-anchor {
+  display: inline-flex;
+}
+
+.statebar-reminder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+button.statebar-reminder {
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+}
+
+button.statebar-reminder:hover,
+button.statebar-reminder[aria-expanded="true"] {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+}
+
+button.statebar-reminder:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+
+.statebar-reminder--due {
+  color: var(--accent-yellow);
+}
+
+.statebar-reminder--unknown,
+.statebar-reminder--stale {
+  color: var(--text-muted);
+}
+
+.statebar-reminder--stale > span:last-child::after {
+  content: ' ?';
+}
+
+.statebar-reminder-popover {
+  position: absolute;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  width: min(380px, calc(100vw - 24px));
+  max-height: min(60vh, 480px, calc(100dvh - 120px));
+  overflow-y: auto;
+  padding: 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
+}
+
+.statebar-reminder--glyph {
+  flex-shrink: 0;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.statebar-mobile-section.statebar-mobile-section--reminders {
+  --reminder-control-min-height: 44px;
+  --reminder-control-padding: 0 12px;
+
+  flex-direction: column;
+  align-items: stretch;
+  max-height: min(50dvh, 440px);
+  overflow-y: auto;
+}
+
+.statebar-reminder-drawer-heading {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.statebar-mobile-section--reminders .reminders-fetch-status summary {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+}

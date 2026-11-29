@@ -1,9 +1,13 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, fireEvent, within, act } from '@testing-library/react';
 import type { ComponentProps } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { ConversationPrStatusHandle } from '../hooks/useConversationPrStatus';
 import { StateBar } from './StateBar';
+import type { Reminder } from '../generated/Reminder';
+import { formatReminderWakeTime } from '../reminders/reminderTime';
+import { useGlobalKeyboardShortcuts } from '../hooks/useKeyboardNav';
+import { FocusScopeProvider } from '../hooks/useFocusScope';
 import { api, type AssociatedPrStatusEnvelope, type Conversation, type ConversationState, type ModelInfo, type PrStatusResponse } from '../api';
 
 vi.mock('../api', async (importOriginal) => {
@@ -15,6 +19,8 @@ vi.mock('../api', async (importOriginal) => {
       getPrStatus: vi.fn(),
       createPrAutoFixContext: vi.fn(),
       getConversationUsage: vi.fn(),
+      listReminders: vi.fn(),
+      manageReminder: vi.fn(),
     },
   };
 });
@@ -50,6 +56,8 @@ beforeAll(() => {
     own: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
     total: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
   });
+  (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+  (api.manageReminder as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 });
 
 function makeConversation(overrides: Partial<Conversation> = {}): Conversation {
@@ -94,6 +102,7 @@ function renderStateBar({
   onUpgradeModel,
   conversationExtension,
   displayName,
+  reminders,
 }: {
   conversation?: Conversation;
   convState?: ComponentProps<typeof StateBar>['convState'];
@@ -114,6 +123,7 @@ function renderStateBar({
   onUpgradeModel?: ComponentProps<typeof StateBar>['onUpgradeModel'];
   conversationExtension?: ComponentProps<typeof StateBar>['conversationExtension'];
   displayName?: string;
+  reminders?: ComponentProps<typeof StateBar>['reminders'];
 } = {}) {
   const props: ComponentProps<typeof StateBar> = {
     conversation,
@@ -144,6 +154,9 @@ function renderStateBar({
   }
   if (continuation) {
     props.continuation = continuation;
+  }
+  if (reminders !== undefined) {
+    props.reminders = reminders;
   }
   if (prStatus) {
     props.prStatusHandle = makePrStatusHandle(prStatus, prStatus.selection ?? null);
@@ -303,6 +316,200 @@ describe('mobile terminal launcher', () => {
     fireEvent.click(launcher);
     expect(onOpen).toHaveBeenCalledOnce();
   });
+});
+
+describe('StateBar next-wake reminder item', () => {
+  const NOW = Date.parse('2030-01-01T12:00:00Z');
+  function reminder(overrides: Partial<Reminder> = {}): Reminder {
+    return { id: 'rem-1', product_conversation_id: 'product-1', text: 'Check the deploy',
+      due_at_us: Date.parse('2030-01-01T19:30:00Z') * 1000, timezone: 'UTC',
+      revision: 1, created_at_us: 1, state: { kind: 'scheduled' }, ...overrides };
+  }
+  const listReminders = () => api.listReminders as ReturnType<typeof vi.fn>;
+  const glyph = () => document.querySelector('.statebar-reminder--glyph');
+  const at = (iso: string) => formatReminderWakeTime(reminder({ due_at_us: Date.parse(iso) * 1000 }), NOW);
+  const WAKE = () => at('2030-01-01T19:30:00Z');
+  beforeEach(() => { vi.spyOn(Date, 'now').mockReturnValue(NOW); });
+  afterEach(() => { vi.mocked(Date.now).mockRestore(); });
+
+  describe.each([
+    { layout: 'desktop', mobile: false },
+    { layout: 'mobile', mobile: true },
+  ])('$layout', ({ mobile }) => {
+    beforeEach(() => { setMobileViewport(mobile); });
+
+    it('shows the next wake time when a reminder is scheduled', async () => {
+      listReminders().mockResolvedValue([
+        reminder({ id: 'later', due_at_us: Date.parse('2030-01-01T21:00:00Z') * 1000 }),
+        reminder(),
+        reminder({ id: 'gone', due_at_us: Date.parse('2030-01-01T13:00:00Z') * 1000, state: { kind: 'cancelled', cancelled_at_us: 2 } }),
+      ]);
+      renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
+      if (mobile) {
+        await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
+        expect(screen.queryByText('Check the deploy')).not.toBeInTheDocument();
+        fireEvent.click(document.querySelector('.statebar-chevron')!);
+        const drawer = screen.getByRole('region', { name: 'Reminders' });
+        expect(within(drawer).getAllByText('Check the deploy')).toHaveLength(2);
+        expect(within(drawer).getAllByRole('button', { name: 'Cancel reminder' })).toHaveLength(2);
+      } else {
+        const item = await screen.findByRole('button', { name: `next wake ${WAKE()}` });
+        expect(item).toHaveAttribute('aria-expanded', 'false');
+        expect(screen.queryByText('Check the deploy')).not.toBeInTheDocument();
+        fireEvent.click(item);
+        const popover = screen.getByRole('dialog', { name: 'Reminders' });
+        expect(within(popover).getAllByText('Check the deploy')).toHaveLength(2);
+        expect(within(popover).getAllByRole('button', { name: 'Cancel reminder' })).toHaveLength(2);
+      }
+    });
+
+    it('renders nothing when no reminder is scheduled or due', async () => {
+      listReminders().mockResolvedValue([reminder({ state: { kind: 'cancelled', cancelled_at_us: 2 } })]);
+      renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
+      await waitFor(() => expect(api.listReminders).toHaveBeenCalledWith('conv-1', expect.anything()));
+      await act(async () => {});
+      expect(document.querySelector('.statebar-reminder')).not.toBeInTheDocument();
+      if (mobile) {
+        fireEvent.click(document.querySelector('.statebar-chevron')!);
+        expect(screen.queryByRole('region', { name: 'Reminders' })).not.toBeInTheDocument();
+      }
+    });
+
+    it('combines due reminders and the next wake into one item', async () => {
+      listReminders().mockResolvedValue([
+        reminder({ id: 'd1', state: { kind: 'due', occurred_at_us: 2 } }),
+        reminder({ id: 'd2', text: 'Second', state: { kind: 'due', occurred_at_us: 3 } }),
+        reminder({ id: 's1' }),
+      ]);
+      renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
+      if (mobile) {
+        await waitFor(() => expect(glyph()).toHaveTextContent(`2 due · ${WAKE()}`));
+      } else {
+        expect(await screen.findByRole('button', { name: `2 due · next wake ${WAKE()}` })).toHaveClass('statebar-reminder--due');
+      }
+      expect(document.querySelectorAll('.statebar-reminder')).toHaveLength(1);
+    });
+
+    it('keeps already-fired due reminders visible when nothing is scheduled', async () => {
+      listReminders().mockResolvedValue([reminder({ state: { kind: 'due', occurred_at_us: 2 } })]);
+      renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
+      if (mobile) {
+        await waitFor(() => expect(glyph()).toHaveTextContent('1 due'));
+      } else {
+        expect(await screen.findByRole('button', { name: '1 due' })).toBeInTheDocument();
+      }
+    });
+
+    it('lists reminders read-only with cancel disabled', async () => {
+      listReminders().mockResolvedValue([reminder()]);
+      renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: true } });
+      if (mobile) {
+        await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
+        fireEvent.click(document.querySelector('.statebar-chevron')!);
+      } else {
+        fireEvent.click(await screen.findByRole('button', { name: `next wake ${WAKE()}` }));
+      }
+      expect(screen.getAllByText('Check the deploy').length).toBeGreaterThan(0);
+      const cancel = screen.getByRole('button', { name: 'Cancel reminder' });
+      expect(cancel).toBeDisabled();
+      fireEvent.click(cancel);
+      expect(api.manageReminder).not.toHaveBeenCalled();
+    });
+
+    it('does not read reminders for a conversation without a reminder owner', async () => {
+      renderStateBar();
+      await act(async () => {});
+      expect(api.listReminders).not.toHaveBeenCalled();
+      expect(document.querySelector('.statebar-reminder')).not.toBeInTheDocument();
+    });
+  });
+
+  it('places the mobile reminder list beside the terminal launcher', async () => {
+    setMobileViewport(true);
+    listReminders().mockResolvedValue([reminder()]);
+    renderStateBar({
+      reminders: { conversationId: 'conv-1', readOnly: false },
+      terminalLauncher: { status: { activity: 'idle', unreadLines: 0, cwd: '/repo' }, onOpen: vi.fn(), buttonRef: { current: null } },
+    });
+    await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
+    fireEvent.click(document.querySelector('.statebar-chevron')!);
+    const drawer = screen.getByRole('region', { name: 'Reminders' });
+    expect(drawer.nextElementSibling).toHaveAttribute('aria-label', 'Terminal');
+  });
+
+  it('moves focus into the popover, closes on Escape from inside it, and cancels through it', async () => {
+    const later = reminder({ id: 'rem-2', text: 'Later one', due_at_us: reminder().due_at_us + 3_600_000_000 });
+    listReminders().mockResolvedValueOnce([reminder(), later]).mockResolvedValue([later]);
+    renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
+    const item = await screen.findByRole('button', { name: `next wake ${WAKE()}` });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    fireEvent.click(item);
+    const dialog = screen.getByRole('dialog', { name: 'Reminders' });
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(item).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(item).toHaveFocus();
+    fireEvent.click(item);
+    const cancel = screen.getAllByRole('button', { name: 'Cancel reminder' })[0]!;
+    act(() => { cancel.focus(); });
+    fireEvent.click(cancel);
+    await waitFor(() => expect(api.manageReminder).toHaveBeenCalledWith('conv-1', 'rem-1', 'cancel', 1, undefined));
+    await waitFor(() => expect(screen.queryByText('Check the deploy')).not.toBeInTheDocument());
+    expect(cancel).not.toBeInTheDocument();
+    const after = screen.getByRole('dialog', { name: 'Reminders' });
+    await waitFor(() => expect(after.contains(document.activeElement)).toBe(true));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(document.querySelector('.statebar-reminder')).toHaveFocus();
+  });
+
+  it('ignores Escape outside the popover and closes when focus moves elsewhere', async () => {
+    listReminders().mockResolvedValue([reminder()]);
+    render(<MemoryRouter><input aria-label="elsewhere" />
+      <StateBar conversation={makeConversation()} convState={{ type: 'idle' }} connectionState="connected" connectionAttempt={0}
+        nextRetryIn={null} contextWindowUsed={0} modelContextWindow={200_000} reminders={{ conversationId: 'conv-1', readOnly: false }} />
+    </MemoryRouter>);
+    const item = await screen.findByRole('button', { name: `next wake ${WAKE()}` });
+    fireEvent.click(item);
+    const outside = screen.getByLabelText('elsewhere');
+    fireEvent.keyDown(outside, { key: 'Escape' });
+    expect(screen.getByRole('dialog', { name: 'Reminders' })).toBeInTheDocument();
+    act(() => { outside.focus(); });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(item).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('leaves the global Escape-to-list shortcut working while the popover is closed', async () => {
+    listReminders().mockResolvedValue([reminder()]);
+    function Location() { return <output data-testid="path">{useLocation().pathname}</output>; }
+    function Shortcuts() { useGlobalKeyboardShortcuts(); return null; }
+    render(<FocusScopeProvider><MemoryRouter initialEntries={['/c/track-pr-status']}>
+      <Shortcuts /><Location />
+      <StateBar conversation={makeConversation()} convState={{ type: 'idle' }} connectionState="connected" connectionAttempt={0}
+        nextRetryIn={null} contextWindowUsed={0} modelContextWindow={200_000} reminders={{ conversationId: 'conv-1', readOnly: false }} />
+    </MemoryRouter></FocusScopeProvider>);
+    const item = await screen.findByRole('button', { name: `next wake ${WAKE()}` });
+    fireEvent.click(item);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(screen.getByTestId('path')).toHaveTextContent('/c/track-pr-status');
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(screen.getByTestId('path')).toHaveTextContent('/');
+    expect(screen.getByTestId('path').textContent).toBe('/');
+  });
+
+  it('keeps the mobile glyph visible while only an action outcome is pending', async () => {
+    setMobileViewport(true);
+    listReminders().mockResolvedValueOnce([reminder()]).mockRejectedValue(new Error('Load failed'));
+    renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
+    await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
+    fireEvent.click(document.querySelector('.statebar-chevron')!);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel reminder' }));
+    await screen.findByText('Cancellation saved — list not refreshed');
+    fireEvent.click(document.querySelector('.statebar-chevron')!);
+    await waitFor(() => expect(glyph()).toHaveTextContent('?'));
+  });
+
 });
 
 function setMobileViewport(matches = true) {

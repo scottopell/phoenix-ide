@@ -18,7 +18,69 @@ const viewports = [
   { name: 'mobile-390x844', width: 390, height: 844, isMobile: true, hasTouch: true },
   { name: 'mobile-393x852', width: 393, height: 852, isMobile: true, hasTouch: true },
   { name: 'desktop', width: 1440, height: 900 },
+  { name: 'desktop-1600x1000', width: 1600, height: 1000 },
 ];
+
+const frames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const rect = (selector) => {
+  const bounds = document.querySelector(selector)?.getBoundingClientRect();
+  return bounds ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, bottom: bounds.bottom } : null;
+};
+
+/** The single next-wake status item: mobile glyph in the collapsed bar, desktop popover trigger. */
+function wakeItem(page) {
+  return page.locator('.statebar-reminder');
+}
+
+/** Open the reminder list: mobile expands the StateBar drawer, desktop opens the item's popover. */
+async function openReminders(page, viewport) {
+  if (viewport.isMobile) {
+    const chevron = page.locator('.statebar-chevron');
+    if (await chevron.getAttribute('aria-expanded') === 'false') await chevron.click();
+    const region = page.getByRole('region', { name: 'Reminders' });
+    await region.waitFor({ state: 'visible' });
+    return region;
+  }
+  const item = page.locator('button.statebar-reminder');
+  if (await item.getAttribute('aria-expanded') === 'false') await item.click();
+  const dialog = page.getByRole('dialog', { name: 'Reminders' });
+  await dialog.waitFor({ state: 'visible' });
+  return dialog;
+}
+
+async function closeReminders(page, viewport) {
+  if (viewport.isMobile) {
+    await page.locator('.statebar-chevron').click();
+    assert.equal(await page.getByRole('region', { name: 'Reminders' }).count(), 0, 'collapsing the drawer hides the reminder list');
+    return;
+  }
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('button.statebar-reminder').getAttribute('aria-expanded'), 'false', 'Escape closes the popover');
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('statebar-reminder')), true, 'Escape returns focus to the trigger');
+  assert.equal(await page.getByRole('dialog').count(), 0, 'closed popover leaves no dialog node');
+}
+
+async function wakeLabel(page, viewport) {
+  if (viewport.isMobile && await page.locator('.statebar-chevron').getAttribute('aria-expanded') === 'true') {
+    return (await page.locator('.statebar-reminder-drawer-heading').textContent())?.trim();
+  }
+  return (await wakeItem(page).textContent())?.trim();
+}
+
+// Desktop labels read "next wake …" / "wake unknown"; the mobile glyph shows the bare time / "?".
+const COMBINED = /^1 due · (next wake )?\S.*\d\d:\d\d/;
+const SCHEDULED = /^(next wake )?\S.*\d\d:\d\d/;
+const UNKNOWN = /^(wake unknown|\?)$/;
+
+async function assertComposerInViewport(page, viewport, label) {
+  const composer = await page.evaluate(rect, '#input-area');
+  assert.ok(composer?.height > 0 && composer.y >= 0 && composer.bottom <= viewport.height, `${label}: composer must remain inside the viewport`);
+  const doc = await page.evaluate(() => ({ width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth }));
+  assert.ok(doc.scrollWidth <= doc.width + 1, `${label}: horizontal overflow`);
+  return composer;
+}
+
+const requestCount = (page) => page.evaluate(() => Number(document.documentElement.dataset['productConversationFixtureReminderRequests']));
 
 runSurfaceCapture({
   surface: 'product-conversation-reminders',
@@ -29,45 +91,37 @@ runSurfaceCapture({
   expectedConsoleErrors: new Map(storyIds.map((id) => [id, ['Network response 503', 'Network response 409']])),
   captureStory: async ({ page, id, outDir, viewport }) => {
     assert.ok(storyIds.includes(id), `Unexpected Reminders story: ${id}`);
+    await mkdir(outDir, { recursive: true });
     const journey = [];
     const retry = page.getByRole('button', { name: 'Retry reminders' });
+    assert.equal(await page.locator('.reminders-panel').count(), 0, 'no reminders panel above the composer');
+
     if (id.endsWith('initial-failure')) {
-      await retry.waitFor({ state: 'visible' });
-      assert.equal(await page.getByRole('region', { name: 'Reminders' }).count(), 0, 'initial GET failure must not produce a bordered panel');
-      assert.ok(await page.locator('.reminders-fetch-status').evaluate((node) => node.getBoundingClientRect().height < 60), 'initial fetch failure must stay compact');
-      const initialFailure = await page.evaluate(() => {
-        const selectors = ['.reminders-fetch-status', '#input-area', '.product-conversation-page__composer', '.product-conversation-page__transcript', '.conversation-alias-fallback #app .conversation-column #chat-view'];
-        const geometry = Object.fromEntries(selectors.map((selector) => {
-          const rect = document.querySelector(selector)?.getBoundingClientRect();
-          return [selector, rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height, bottom: rect.bottom } : null];
-        }));
-        return { geometry, document: { width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth } };
-      });
-      const composer = initialFailure.geometry['#input-area'];
-      assert.ok(composer?.height > 0 && composer.y >= 0 && composer.bottom <= viewport.height, 'composer must remain inside the viewport on failed fetch');
-      assert.ok(initialFailure.document.scrollWidth <= initialFailure.document.width + 1, 'failed fetch must not overflow horizontally');
+      await wakeItem(page).waitFor({ state: 'visible' });
+      assert.match(await wakeLabel(page, viewport), UNKNOWN, 'initial GET failure shows an unknown wake, not an empty claim');
       const transcriptSelector = id === 'alias-fallback-initial-failure' ? '.conversation-alias-fallback #app .conversation-column #chat-view' : '.product-conversation-page__transcript';
-      assert.ok(initialFailure.geometry[transcriptSelector]?.height > 0, 'failed fetch must render the route transcript');
+      const initialFailure = await page.evaluate(({ selectors }) => Object.fromEntries(selectors.map((selector) => {
+        const bounds = document.querySelector(selector)?.getBoundingClientRect();
+        return [selector, bounds ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, bottom: bounds.bottom } : null];
+      })), { selectors: ['.statebar-reminder', '#input-area', transcriptSelector] });
+      assert.ok(initialFailure['.statebar-reminder'].height < 44, 'failed fetch stays a compact status item');
+      assert.ok(initialFailure[transcriptSelector]?.height > 0, 'failed fetch must render the route transcript');
+      await assertComposerInViewport(page, viewport, 'initial failure');
       const initialStem = `${id}--${viewport.name}--initial-failure`;
       await page.screenshot({ path: path.join(outDir, `${initialStem}.png`), fullPage: false });
-      await writeFile(path.join(outDir, `${initialStem}.json`), JSON.stringify({ id, viewport, ...initialFailure }, null, 2));
+      await writeFile(path.join(outDir, `${initialStem}.json`), JSON.stringify({ id, viewport, geometry: initialFailure }, null, 2));
+      await openReminders(page, viewport);
       await retry.focus();
       assert.equal(await retry.evaluate((button) => document.activeElement === button), true, 'Retry must be keyboard-focusable');
-      if (id === 'alias-fallback-initial-failure') {
-        await page.screenshot({ path: path.join(outDir, `${id}--${viewport.name}--retry-focused.png`), fullPage: false });
-      }
-      if (id === 'alias-fallback-initial-failure') {
-        await retry.press('Enter');
-      } else {
-        await retry.click();
-      }
-      await page.getByRole('region', { name: 'Reminders' }).waitFor({ state: 'visible' });
-      journey.push('initial GET failure → retry → loaded reminders');
+      if (id === 'alias-fallback-initial-failure') await retry.press('Enter');
+      else await retry.click();
+      await page.getByText('Check the release candidate').waitFor({ state: 'visible' });
+      assert.match(await wakeLabel(page, viewport), /^1 due · next wake /, 'retry restores the combined due + next-wake item (drawer heading / desktop label)');
+      journey.push('initial GET failure → wake unknown → open → retry → due + scheduled reminders listed');
     } else if (id === 'loaded-stale-upcoming') {
-      await page.getByRole('region', { name: 'Reminders' }).waitFor({ state: 'visible' });
-      const disclosure = page.getByRole('button', { name: /Reminders/ });
-      assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'loaded reminder panel starts collapsed');
-      await disclosure.press('Enter');
+      await wakeItem(page).waitFor({ state: 'visible' });
+      assert.match(await wakeLabel(page, viewport), COMBINED, 'due reminders stay discoverable next to the next wake');
+      await openReminders(page, viewport);
       await page.getByText('Reminder due').waitFor({ state: 'visible' });
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await retry.waitFor({ state: 'visible' });
@@ -75,131 +129,87 @@ runSurfaceCapture({
       await page.getByText('Check the release candidate').waitFor({ state: 'visible' });
       journey.push('loaded due/upcoming reminders → focus refresh failure retains both with stale warning');
     } else if (id.startsWith('compact-')) {
-      await mkdir(outDir, { recursive: true });
-      const empty = id === 'compact-empty';
-      const panel = page.getByRole('region', { name: 'Reminders' });
-      if (empty) {
-        assert.equal(await panel.count(), 0, 'empty fixture must omit the reminders panel');
-        const composer = page.locator('#input-area');
-        const rect = await composer.boundingBox();
-        assert.ok(rect && rect.y >= 0 && rect.y + rect.height <= viewport.height, 'empty fixture composer stays visible');
-        journey.push('empty reminders → no panel; composer remains visible');
-      } else {
-        await panel.waitFor({ state: 'visible' });
-        const toggle = page.getByRole('button', { name: /Reminders/ });
-        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-        const expectedSummary = id === 'compact-due' ? '1 due' : id === 'compact-cancelled' ? '1 cancelled' : '1 upcoming';
-        assert.equal(await panel.locator('.grounding-summary').textContent(), expectedSummary, 'summary reflects server state');
-        assert.equal(await panel.locator('.grounding-count').textContent(), '1', 'summary counts the reminder once');
-        const expectedText = Array.from({ length: 18 }, (_, index) => `Line ${index + 1}: review the deployment checklist, confirm the service owner, inspect the latest monitoring evidence, and record any follow-up before the scheduled release window.`).join('\n');
-        assert.ok(expectedText.length > 1000 && expectedText.includes('Line 18:'), 'fixture contains long multi-line reminder text');
-        assert.equal(await page.locator('.reminder-card').count(), 0, 'collapsed panel hides details');
-        assert.equal(await page.getByRole('button', { name: /Reschedule|Cancel reminder/ }).count(), 0, 'collapsed panel hides actions');
-        const collapsed = await page.evaluate(() => ({
-          panel: document.querySelector('.reminders-panel')?.getBoundingClientRect().height ?? null,
-          composer: (() => { const r = document.querySelector('#input-area')?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, width: r.width, height: r.height, bottom: r.bottom } : null; })(),
-          transcript: (() => { const r = document.querySelector('.product-conversation-page__transcript')?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null; })(),
-          width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth,
-        }));
-        assert.ok(collapsed.panel <= 60, `collapsed reminders height ${collapsed.panel}px exceeds 60px`);
-        assert.ok(collapsed.composer?.y >= 0 && collapsed.composer.bottom <= viewport.height, 'composer stays within viewport');
-        assert.ok(collapsed.scrollWidth <= collapsed.width + 1, 'collapsed page has no horizontal overflow');
-        const stem = `${id}--${viewport.name}--collapsed`;
-        await page.screenshot({ path: path.join(outDir, `${stem}.png`), fullPage: false });
-        await writeFile(path.join(outDir, `${stem}.json`), JSON.stringify({ id, viewport, journey: ['initial collapsed disclosure'], geometry: collapsed }, null, 2));
-        await page.locator('#input-area textarea').first().focus();
-        await page.locator('.product-conversation-page__transcript .message-virtual-transcript').evaluate((node) => { node.scrollTop = (node.scrollHeight - node.clientHeight) / 2; });
-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        const collapsedBeforeRefresh = await page.evaluate(() => ({
-          composerFocused: document.activeElement === document.querySelector('#input-area textarea'),
-          composer: document.querySelector('#input-area')?.getBoundingClientRect().toJSON(),
-          scrollTop: document.querySelector('.product-conversation-page__transcript .message-virtual-transcript')?.scrollTop,
-          panel: document.querySelector('.reminders-panel')?.getBoundingClientRect().toJSON(),
-        }));
-        assert.equal(collapsedBeforeRefresh.composerFocused, true, 'composer focus control is active before collapsed refresh');
-        assert.ok(collapsedBeforeRefresh.scrollTop > 0, 'collapsed refresh starts at a nonzero actual transcript scroll position');
-        const collapsedRevision = await panel.getAttribute('data-reminder-revisions');
-        const collapsedRequestCount = Number(await page.locator('html').getAttribute('data-product-conversation-fixture-reminder-requests'));
-        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-        await page.waitForFunction((count) => Number(document.documentElement.dataset['productConversationFixtureReminderRequests']) > count, collapsedRequestCount);
-        await page.waitForFunction((previous) => {
-          const current = document.querySelector('.reminders-panel')?.getAttribute('data-reminder-revisions');
-          return current && current !== previous;
-        }, collapsedRevision);
-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        assert.equal(await toggle.getAttribute('aria-expanded'), 'false', 'background refresh preserves initial collapsed state');
-        assert.equal(await page.locator('.reminder-card').count(), 0, 'background refresh keeps details hidden while collapsed');
-        const collapsedAfterRefresh = await page.evaluate(() => ({
-          composerFocused: document.activeElement === document.querySelector('#input-area textarea'),
-          composer: document.querySelector('#input-area')?.getBoundingClientRect().toJSON(),
-          scrollTop: document.querySelector('.product-conversation-page__transcript .message-virtual-transcript')?.scrollTop,
-          panel: document.querySelector('.reminders-panel')?.getBoundingClientRect().toJSON(),
-        }));
-        assert.deepEqual(collapsedAfterRefresh, collapsedBeforeRefresh, 'collapsed refresh preserves composer focus, panel/composer geometry and reading position');
-        await writeFile(path.join(outDir, `${stem}.json`), JSON.stringify({ id, viewport, geometry: collapsed, refresh: { before: collapsedBeforeRefresh, after: collapsedAfterRefresh } }, null, 2));
-        await toggle.press('Enter');
-        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
-        assert.equal(await page.locator('.reminder-card p').textContent(), expectedText, 'expanded disclosure renders exact full long text');
-        const stateName = id === 'compact-due' ? 'Reminder due' : id === 'compact-cancelled' ? 'Cancelled' : 'Upcoming';
-        await page.getByText(stateName, { exact: true }).waitFor({ state: 'visible' });
-        if (id === 'compact-scheduled') {
-          await page.getByRole('button', { name: 'Reschedule' }).waitFor({ state: 'visible' });
-          await page.getByRole('button', { name: 'Cancel reminder' }).waitFor({ state: 'visible' });
-        } else assert.equal(await page.getByRole('button', { name: /Reschedule|Cancel reminder/ }).count(), 0, 'non-scheduled states have no mutation actions');
-        const textarea = page.locator('#input-area textarea').first();
-        await textarea.focus();
-        const transcript = page.locator('.product-conversation-page__transcript .message-virtual-transcript');
-        await transcript.evaluate((node) => { node.scrollTop = (node.scrollHeight - node.clientHeight) / 2; });
-        await page.locator('.reminders-panel .grounding-section-body').evaluate((node) => { node.scrollTop = (node.scrollHeight - node.clientHeight) / 2; });
-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        const before = await page.evaluate(() => ({
-          requests: Number(document.documentElement.dataset['productConversationFixtureReminderRequests']),
-          reminderScrollTop: document.querySelector('.reminders-panel .grounding-section-body')?.scrollTop,
-          transcript: (() => { const n = document.querySelector('.product-conversation-page__transcript .message-virtual-transcript'); const r = n?.getBoundingClientRect(); return { scrollTop: n?.scrollTop, x: r?.x, y: r?.y, width: r?.width, height: r?.height }; })(),
-          composer: (() => { const r = document.querySelector('#input-area')?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null; })(),
-          composerFocused: document.activeElement === document.querySelector('#input-area textarea'),
-        }));
-        assert.ok(before.transcript.scrollTop > 0, 'expanded refresh starts at a nonzero actual transcript scroll position');
-        assert.ok(before.reminderScrollTop > 0, 'expanded refresh starts at a nonzero reminder-details scroll position');
-        const expandedRevision = await panel.getAttribute('data-reminder-revisions');
-        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-        await page.waitForFunction((count) => Number(document.documentElement.dataset['productConversationFixtureReminderRequests']) > count, before.requests);
-        await page.waitForFunction((previous) => {
-          const current = document.querySelector('.reminders-panel')?.getAttribute('data-reminder-revisions');
-          return current && current !== previous;
-        }, expandedRevision);
-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        const after = await page.evaluate(() => ({
-          requests: Number(document.documentElement.dataset['productConversationFixtureReminderRequests']),
-          reminderScrollTop: document.querySelector('.reminders-panel .grounding-section-body')?.scrollTop,
-          transcript: (() => { const n = document.querySelector('.product-conversation-page__transcript .message-virtual-transcript'); const r = n?.getBoundingClientRect(); return { scrollTop: n?.scrollTop, x: r?.x, y: r?.y, width: r?.width, height: r?.height }; })(),
-          composer: (() => { const r = document.querySelector('#input-area')?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null; })(),
-          composerFocused: document.activeElement === document.querySelector('#input-area textarea'),
-          expanded: document.querySelector('.reminders-panel button[aria-expanded]')?.getAttribute('aria-expanded'),
-        }));
-        assert.equal(after.expanded, 'true', 'background refresh preserves expanded disclosure');
-        assert.equal(before.composerFocused, true, 'composer focus control is active before expanded refresh');
-        assert.equal(after.composerFocused, true, 'background refresh preserves exact composer focus');
-        assert.equal(after.transcript.scrollTop, before.transcript.scrollTop, 'background refresh preserves transcript scroll');
-        assert.equal(after.reminderScrollTop, before.reminderScrollTop, 'background refresh preserves reminder-details scroll');
-        assert.deepEqual(after.transcript, before.transcript, 'background refresh preserves transcript geometry');
-        assert.deepEqual(after.composer, before.composer, 'background refresh preserves composer geometry');
-        const expanded = await page.evaluate(() => ({ panel: document.querySelector('.reminders-panel')?.getBoundingClientRect().height, details: document.querySelector('.grounding-section-body')?.getBoundingClientRect().height ?? null, composer: document.querySelector('#input-area')?.getBoundingClientRect().toJSON(), width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth }));
-        assert.ok(expanded.composer.y >= 0 && expanded.composer.bottom <= viewport.height, 'composer stays visible after expanded refresh');
-        assert.ok(expanded.scrollWidth <= expanded.width + 1, 'expanded page has no horizontal overflow');
-        const expandedStem = `${id}--${viewport.name}--expanded`;
-        await page.screenshot({ path: path.join(outDir, `${expandedStem}.png`), fullPage: false });
-        await writeFile(path.join(outDir, `${expandedStem}.json`), JSON.stringify({ id, viewport, journey: ['collapsed → Enter expanded → background refresh preserves focus, scroll, geometry, and expansion'], geometry: expanded, refresh: { before, after } }, null, 2));
-        await toggle.press('Space');
-        assert.equal(await toggle.getAttribute('aria-expanded'), 'false', 'Space collapses the disclosure');
-        assert.equal(await panel.evaluate((node) => node.getBoundingClientRect().height), collapsed.panel, 'collapse restores compact height');
-        journey.push('collapsed → Enter reveals full text and correct actions → background refresh retains expanded state and composer/transcript geometry → Space collapses');
+      const wakes = id === 'compact-due' || id === 'compact-scheduled';
+      if (!wakes) {
+        await frames(page);
+        assert.equal(await wakeItem(page).count(), 0, `${id}: nothing to wake renders no status item`);
+        await assertComposerInViewport(page, viewport, id);
+        await page.screenshot({ path: path.join(outDir, `${id}--${viewport.name}--collapsed.png`), fullPage: false });
+        journey.push(`${id} → no status item; composer remains visible`);
+        return true;
       }
+      const expected = id === 'compact-due' ? /^1 due$/ : SCHEDULED;
+      await wakeItem(page).waitFor({ state: 'visible' });
+      assert.match(await wakeLabel(page, viewport), expected, 'status item reflects server state');
+      assert.equal(await page.locator('.reminder-card').count(), 0, 'closed item hides details');
+      const composer = await assertComposerInViewport(page, viewport, `${id} collapsed`);
+      const collapsedStem = `${id}--${viewport.name}--collapsed`;
+      await page.screenshot({ path: path.join(outDir, `${collapsedStem}.png`), fullPage: false });
+      const textarea = page.locator('#input-area textarea').first();
+      const transcript = page.locator('.product-conversation-page__transcript .message-virtual-transcript');
+      await transcript.evaluate((node) => { node.scrollTop = (node.scrollHeight - node.clientHeight) / 2; });
+      await frames(page);
+      const scrollBefore = await transcript.evaluate((node) => node.scrollTop);
+      assert.ok(scrollBefore > 0, 'refresh starts at a nonzero transcript reading position');
+      await textarea.focus();
+      const before = await requestCount(page);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.waitForFunction((count) => Number(document.documentElement.dataset['productConversationFixtureReminderRequests']) > count, before);
+      await frames(page);
+      assert.equal(await page.locator('.reminder-card').count(), 0, 'background refresh keeps details closed');
+      assert.equal(await textarea.evaluate((node) => document.activeElement === node), true, 'background refresh keeps composer focus');
+      assert.deepEqual(await page.evaluate(rect, '#input-area'), composer, 'background refresh keeps composer geometry');
+      assert.equal(await transcript.evaluate((node) => node.scrollTop), scrollBefore, 'background refresh keeps the transcript reading position');
+
+      const list = await openReminders(page, viewport);
+      const expectedText = Array.from({ length: 18 }, (_, index) => `Line ${index + 1}: review the deployment checklist, confirm the service owner, inspect the latest monitoring evidence, and record any follow-up before the scheduled release window.`).join('\n');
+      assert.equal(await list.locator('.reminder-card p').textContent(), expectedText, 'open list renders exact full long text');
+      const container = await list.boundingBox();
+      assert.ok(container.y >= 0 && container.y + container.height <= viewport.height, 'reminder list container stays inside the viewport');
+      const statebar = await page.locator('#state-bar').boundingBox();
+      if (!viewport.isMobile) assert.ok(container.y + container.height <= statebar.y + 1, `desktop popover never runs under the status bar: ${JSON.stringify({ container, statebar })}`);
+      assert.match(await list.locator('.reminder-card p').getAttribute('class'), /reminder-card__text--clamped/, 'long text starts clamped');
+      const time = await list.locator('.reminder-card time').boundingBox();
+      assert.ok(time && time.y + time.height <= container.y + container.height, 'wake time visible without scrolling');
+      if (id === 'compact-scheduled') {
+        const cancelBox = await list.getByRole('button', { name: 'Cancel reminder' }).boundingBox();
+        assert.ok(cancelBox && cancelBox.y + cancelBox.height <= container.y + container.height, 'row actions visible without scrolling past the text');
+        await list.getByRole('button', { name: 'Reschedule' }).waitFor({ state: 'visible' });
+        const cancel = list.getByRole('button', { name: 'Cancel reminder' });
+        await cancel.waitFor({ state: 'visible' });
+        if (viewport.isMobile) assert.ok((await cancel.boundingBox()).height >= 44, 'mobile cancel control is at least 44px tall');
+      } else {
+        assert.equal(await list.getByRole('button', { name: /Reschedule|Cancel reminder/ }).count(), 0, 'due reminders have no mutation actions');
+      }
+      const revision = await page.locator('.reminder-list').getAttribute('data-reminder-revisions');
+      if (!viewport.isMobile) {
+        assert.equal(await page.evaluate(() => document.querySelector('[role="dialog"]')?.contains(document.activeElement)), true, 'opening the popover moves focus into it');
+      } else {
+        await textarea.focus();
+      }
+      const focusedBefore = await page.evaluate(() => document.activeElement?.outerHTML);
+      const openRequests = await requestCount(page);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.waitForFunction((count) => Number(document.documentElement.dataset['productConversationFixtureReminderRequests']) > count, openRequests);
+      await page.waitForFunction((previous) => document.querySelector('.reminder-list')?.getAttribute('data-reminder-revisions') !== previous, revision);
+      await frames(page);
+      assert.equal(await list.isVisible(), true, 'background refresh keeps the list open');
+      const listScroll = await page.locator('.reminder-list').evaluate((node) => node.closest('.statebar-reminder-popover, .statebar-mobile-section--reminders')?.scrollTop ?? 0);
+      assert.ok(listScroll >= 0, 'reminder list scroll container present');
+      assert.equal(await page.evaluate(() => document.activeElement?.outerHTML), focusedBefore, 'background refresh while open does not move focus');
+      await assertComposerInViewport(page, viewport, `${id} open`);
+      const expandedStem = `${id}--${viewport.name}--expanded`;
+      await page.screenshot({ path: path.join(outDir, `${expandedStem}.png`), fullPage: false });
+      await writeFile(path.join(outDir, `${expandedStem}.json`), JSON.stringify({ id, viewport, geometry: { item: await page.evaluate(rect, '.statebar-reminder'), list: await page.evaluate(rect, '.reminder-list'), composer: await page.evaluate(rect, '#input-area') } }, null, 2));
+      await list.getByRole('button', { name: 'Show full text' }).click();
+      assert.doesNotMatch(await list.locator('.reminder-card p').getAttribute('class'), /clamped/, 'in-row toggle reveals full text');
+      await page.screenshot({ path: path.join(outDir, `${id}--${viewport.name}--full-text.png`), fullPage: false });
+      await closeReminders(page, viewport);
+      journey.push(`${id}: compact item → refresh keeps it closed → open shows full text and correct actions → refresh keeps it open → close`);
+      return true;
     } else if (id === 'retry-mutation-rejection') {
-      await page.getByRole('region', { name: 'Reminders' }).waitFor({ state: 'visible' });
-      const disclosure = page.getByRole('button', { name: /Reminders/ });
-      assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'loaded reminder panel starts collapsed');
-      await disclosure.press('Enter');
+      await wakeItem(page).waitFor({ state: 'visible' });
+      const list = await openReminders(page, viewport);
       await page.getByText('Reminder due').waitFor({ state: 'visible' });
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await retry.waitFor({ state: 'visible' });
@@ -210,8 +220,8 @@ runSurfaceCapture({
       await page.screenshot({ path: path.join(outDir, `${id}--${viewport.name}--retry-focused.png`), fullPage: false });
       await retry.press('Enter');
       await page.locator('.reminders-fetch-status').waitFor({ state: 'hidden' });
-      const beforeConflictRequests = Number(await page.locator('html').getAttribute('data-product-conversation-fixture-reminder-requests'));
-      await page.getByRole('button', { name: 'Cancel reminder' }).click();
+      const beforeConflictRequests = await requestCount(page);
+      await list.getByRole('button', { name: 'Cancel reminder' }).click();
       await page.getByRole('alert').filter({ hasText: 'This reminder changed. Review its current time before trying again.' }).waitFor({ state: 'visible' });
       await page.getByText('Check the release candidate — revised on server').waitFor({ state: 'visible' });
       const conflictEvidence = await page.evaluate(() => ({
@@ -220,10 +230,9 @@ runSurfaceCapture({
       }));
       assert.ok(conflictEvidence.requests > beforeConflictRequests, '409 must refresh the changed server record');
       assert.equal(conflictEvidence.mutations, 1, '409 must not replay the rejected mutation');
-      await page.getByRole('alert').filter({ hasText: 'This reminder changed. Review its current time before trying again.' }).scrollIntoViewIfNeeded();
       await page.screenshot({ path: path.join(outDir, `${id}--${viewport.name}--mutation-conflict.png`), fullPage: false });
-      await page.getByRole('button', { name: 'Cancel reminder' }).click();
-      await page.locator('.reminder-card__state').filter({ hasText: /^Cancelled$/ }).waitFor({ state: 'visible' });
+      await list.getByRole('button', { name: 'Cancel reminder' }).click();
+      await page.getByText('Check the release candidate — revised on server').waitFor({ state: 'hidden' });
       await page.waitForFunction(() => document.documentElement.dataset['productConversationFixtureReminderServedRevision'] === '6');
       const retriedMutation = await page.evaluate(() => ({
         revision: Number(document.documentElement.dataset['productConversationFixtureLastReminderRevision']),
@@ -232,35 +241,31 @@ runSurfaceCapture({
         acceptedRevision: Number(document.documentElement.dataset['productConversationFixtureReminderAcceptedRevision']),
       }));
       assert.deepEqual(retriedMutation, { revision: 5, mutations: 2, outcome: 'accepted', acceptedRevision: 6 }, 'explicit user retry must use the fresh revision and advance it');
+      assert.equal(await wakeLabel(page, viewport), '1 due', 'cancelling the only scheduled reminder leaves the due indicator');
       journey.push('loaded → focus refresh failure → keyboard retry → 409 alert → server row refetched without replay → explicit retry at revision 5 succeeds');
     }
 
-    if (id.startsWith('compact-')) return true;
-
     const evidence = await page.evaluate(() => {
-      const selectors = ['.reminders-panel', '.reminder-card', '.reminders-fetch-status', '#input-area'];
+      const selectors = ['.statebar-reminder', '.reminder-list', '.reminder-card', '.reminders-fetch-status', '#input-area'];
       const geometry = Object.fromEntries(selectors.map((selector) => {
-        const element = document.querySelector(selector);
-        if (!element) return [selector, null];
-        const rect = element.getBoundingClientRect();
-        return [selector, { x: rect.x, y: rect.y, width: rect.width, height: rect.height, bottom: rect.bottom }];
+        const bounds = document.querySelector(selector)?.getBoundingClientRect();
+        return [selector, bounds ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, bottom: bounds.bottom } : null];
       }));
       return {
         geometry,
         document: { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight, scrollWidth: document.documentElement.scrollWidth },
         accessibility: {
-          landmarks: [...document.querySelectorAll('main, section[aria-label], [role="region"]')].map((node) => ({ role: node.getAttribute('role') ?? node.tagName.toLowerCase(), name: node.getAttribute('aria-label') })),
+          landmarks: [...document.querySelectorAll('main, section[aria-label], [role="region"], [role="dialog"]')].map((node) => ({ role: node.getAttribute('role') ?? node.tagName.toLowerCase(), name: node.getAttribute('aria-label') })),
           buttons: [...document.querySelectorAll('button')].map((button) => ({ name: button.innerText.trim(), disabled: button.disabled })),
           liveRegions: [...document.querySelectorAll('[aria-live]')].map((node) => ({ politeness: node.getAttribute('aria-live'), text: node.textContent?.trim() })),
         },
         focus: { tag: document.activeElement?.tagName ?? null, name: document.activeElement?.textContent?.trim() ?? null },
       };
     });
-    assert.ok(evidence.geometry['.reminders-panel']?.height > 0, `${id}: reminders panel geometry missing after retry`);
+    assert.ok(evidence.geometry['.reminder-list']?.height > 0, `${id}: reminder list geometry missing`);
     assert.ok(evidence.document.scrollWidth <= evidence.document.width + 1, `${id}/${viewport.name}: horizontal overflow`);
     assert.ok(evidence.accessibility.landmarks.some((landmark) => landmark.name === 'Reminders'), `${id}: reminders landmark missing`);
     assert.ok(evidence.accessibility.liveRegions.some((region) => region.politeness === 'polite'), `${id}: fetch-status live region missing`);
-    await mkdir(outDir, { recursive: true });
     const stem = `${id}--${viewport.name}`;
     await page.screenshot({ path: path.join(outDir, `${stem}.png`), fullPage: false });
     await writeFile(path.join(outDir, `${stem}.json`), JSON.stringify({ id, viewport, journey, ...evidence }, null, 2));

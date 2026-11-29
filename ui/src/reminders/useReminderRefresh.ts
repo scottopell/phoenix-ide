@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef } from 'react';
 
-/** DB-backed refresh shared by the reminder panel and connected-page alerts. */
+/** DB-backed refresh shared by the conversation reminder status and connected-page alerts. */
 export function useReminderRefresh<T>(
   load: (signal: AbortSignal) => Promise<T>,
   receive: (value: T) => void,
   fail: (error: unknown) => void,
+  enabled = true,
 ): () => void {
   const refreshRef = useRef<() => void>(() => {});
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     let running = false;
     let requested = false;
@@ -41,6 +43,6 @@ export function useReminderRefresh<T>(
       document.removeEventListener('visibilitychange', visible);
       refreshRef.current = () => {};
     };
-  }, [load, receive, fail]);
+  }, [load, receive, fail, enabled]);
   return useCallback(() => refreshRef.current(), []);
 }

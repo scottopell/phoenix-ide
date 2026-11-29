@@ -29,6 +29,13 @@ import {
   getConversationIdentity,
 } from '../utils/conversationIdentity';
 import { ContextIndicator } from "./ContextIndicator";
+import { useConversationReminders } from "../reminders/useConversationReminders";
+import {
+  ReminderAnnouncement,
+  ReminderDrawerSection,
+  ReminderWakeGlyph,
+  ReminderWakeStatus,
+} from "../reminders/ReminderWake";
 import { SelectionDialog } from "./SelectionDialog";
 import "./StateBar.css";
 import { derivePrRailAvailability } from './prRailAvailability';
@@ -163,6 +170,9 @@ interface StateBarProps {
   conversationExtension?: StateBarConversationExtension | undefined;
   workActionsAvailable?: boolean;
   prStatusHandle?: ConversationPrStatusHandle;
+  /** Top-level conversation whose reminders drive the next-wake item.
+   *  Omitted for sub-conversations, which own no reminders. */
+  reminders?: { conversationId: string; readOnly: boolean } | undefined;
 }
 
 /** Format a context window size in tokens for compact display (e.g. 200k, 1M). */
@@ -290,6 +300,7 @@ export function StateBar({
   prStatusHandle,
   conversationExtension,
   workActionsAvailable = true,
+  reminders,
 }: StateBarProps) {
   // `toolExecutingStartedAt` is kept on the prop type for the
   // tool-widget header (which still reads it from the atom). The
@@ -307,6 +318,14 @@ export function StateBar({
   const modelMutationPending = pendingModelSelection !== null;
   const [modelMutationError, setModelMutationError] = useState<string | null>(null);
   const usesCompactLayout = useIsCompactLayout();
+  const reminderHandle = useConversationReminders(reminders?.conversationId ?? null);
+  const remindersReadOnly = reminders?.readOnly ?? true;
+  const reminderItems = reminders ? {
+    announcement: <ReminderAnnouncement handle={reminderHandle} />,
+    status: <ReminderWakeStatus key={reminders.conversationId} handle={reminderHandle} readOnly={remindersReadOnly} />,
+    glyph: <ReminderWakeGlyph handle={reminderHandle} />,
+    drawer: <ReminderDrawerSection handle={reminderHandle} readOnly={remindersReadOnly} />,
+  } : null;
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [conversationExtensionExpanded, setConversationExtensionExpanded] = useState(false);
   const [composerClearance, setComposerClearance] = useState(64);
@@ -1201,6 +1220,7 @@ export function StateBar({
                 <span className="state-text">{stateText}</span>
               )}
             </div>
+            {!mobileExpanded && reminderItems?.glyph}
             <div className="statebar-mobile-actions">
               {renderFilesButton()}
               <button
@@ -1304,6 +1324,8 @@ export function StateBar({
                 </section>
               )}
 
+              {reminderItems?.drawer}
+
               {terminalLauncher && (
                 <section
                   className="statebar-mobile-section statebar-mobile-section--terminal"
@@ -1364,6 +1386,7 @@ export function StateBar({
             </div>
           )}
         </header>
+        {reminderItems?.announcement}
         {modelDialog}
         {offlineBanner}
       </>
@@ -1449,6 +1472,7 @@ export function StateBar({
               onTriggerContinuation={indicatorTrigger}
             />
           )}
+          {reminderItems?.status}
           {onOpenFiles && (
             <button
               type="button"
@@ -1495,6 +1519,7 @@ export function StateBar({
           </div>
         )}
       </header>
+      {reminderItems?.announcement}
       {modelDialog}
       {offlineBanner}
     </>

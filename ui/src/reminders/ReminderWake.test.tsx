@@ -1,9 +1,18 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { startTransition, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiResponseError } from '../api';
 import type { Reminder } from '../generated/Reminder';
-import { RemindersPanel } from './RemindersPanel';
-import { formatReminderTime, normalizeReminderLocalInput, reminderLocalInput } from './reminderTime';
+import { ReminderAnnouncement, ReminderWakeStatus } from './ReminderWake';
+import { useConversationReminders } from './useConversationReminders';
+import { formatReminderTime, formatReminderWakeTime, normalizeReminderLocalInput, reminderLocalInput } from './reminderTime';
+
+function ReminderStatusHarness({ conversationId, readOnly = false }: { conversationId: string | null; readOnly?: boolean }) {
+  const handle = useConversationReminders(conversationId);
+  return <><ReminderAnnouncement handle={handle} /><ReminderWakeStatus key={conversationId} handle={handle} readOnly={readOnly} /></>;
+}
+
+const WAKE = /wake|due/;
 
 function reminder(overrides: Partial<Reminder> = {}): Reminder {
   return { id: 'rem-1', product_conversation_id: 'product-1', text: 'Inspect Safari',
@@ -18,19 +27,20 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); });
 
 async function expandReminders() {
-  const toggle = await screen.findByRole('button', { name: /Reminders/ });
+  const toggle = await screen.findByRole('button', { name: WAKE });
   if (toggle.getAttribute('aria-expanded') === 'false') fireEvent.click(toggle);
 }
 
 describe('reminder visibility and management', () => {
-  it('uses a compact, accessible status for an unloaded list, not the card panel or an empty claim', async () => {
+  it('uses a compact, accessible status for an unloaded list, not an empty claim', async () => {
     vi.mocked(api.listReminders).mockRejectedValueOnce(new Error('Load failed')).mockResolvedValue([]);
-    render(<RemindersPanel conversationId="owner" />);
-    await screen.findByText('Reminders not loaded');
+    render(<ReminderStatusHarness conversationId="owner" />);
+    const item = await screen.findByRole('button', { name: 'wake unknown' });
     const status = document.querySelector('.reminders-announcement');
     expect(status).toHaveTextContent('Reminder list: Reminders not loaded');
     expect(status).toHaveAttribute('aria-live', 'polite');
-    expect(screen.queryByRole('region', { name: 'Reminders' })).not.toBeInTheDocument();
+    fireEvent.click(item);
+    expect(screen.getByText('Reminders not loaded')).toBeInTheDocument();
     const details = screen.getByText('Details').closest('details');
     expect(details).not.toHaveAttribute('open');
     fireEvent.click(screen.getByText('Details'));
@@ -38,103 +48,186 @@ describe('reminder visibility and management', () => {
     expect(details).toHaveTextContent('Load failed');
     fireEvent.click(screen.getByRole('button', { name: 'Retry reminders' }));
     await waitFor(() => expect(screen.queryByText('Reminders not loaded')).not.toBeInTheDocument());
-    expect(screen.queryByRole('region', { name: 'Reminders' })).not.toBeInTheDocument();
+    expect(screen.getByText('No upcoming reminders.')).toBeInTheDocument();
     expect(api.listReminders).toHaveBeenCalledTimes(2);
   });
 
-  it('starts collapsed with a compact mixed-state summary and no reminder details or actions', async () => {
+  it('starts closed with one compact due + next-wake item and no reminder details or actions', async () => {
     vi.mocked(api.listReminders).mockResolvedValue([
       reminder({ text: 'Private due detail', state: { kind: 'due', occurred_at_us: 2 } }),
       reminder({ id: 'scheduled', text: 'Private scheduled detail' }),
       reminder({ id: 'cancelled', text: 'Private cancelled detail', state: { kind: 'cancelled', cancelled_at_us: 3 } }),
     ]);
-    render(<RemindersPanel conversationId="owner" />);
-    const toggle = await screen.findByRole('button', { name: /Reminders/ });
+    render(<ReminderStatusHarness conversationId="owner" />);
+    const toggle = await screen.findByRole('button', { name: WAKE });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(toggle).toHaveTextContent('1 due · 1 upcoming · 1 cancelled');
-    expect(toggle.closest('.grounding-section')).toHaveClass('has-attention');
+    expect(toggle).toHaveTextContent(`1 due · next wake ${formatReminderWakeTime(reminder())}`);
+    expect(toggle).toHaveClass('statebar-reminder--due');
     expect(screen.queryByText('Private due detail')).not.toBeInTheDocument();
-    expect(screen.queryByText('Private scheduled detail')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Cancel reminder' })).not.toBeInTheDocument();
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('Private due detail')).toBeInTheDocument();
+    expect(screen.getByText('Private scheduled detail')).toBeInTheDocument();
+    expect(screen.queryByText('Private cancelled detail')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel reminder' })).toBeInTheDocument();
   });
 
   it.each([
     { label: 'due', rows: [reminder({ state: { kind: 'due', occurred_at_us: 2 } })], summary: '1 due' },
-    { label: 'scheduled', rows: [reminder()], summary: '1 upcoming' },
-    { label: 'cancelled', rows: [reminder({ state: { kind: 'cancelled', cancelled_at_us: 3 } })], summary: '1 cancelled' },
+    { label: 'scheduled', rows: [reminder()], summary: `next wake ${formatReminderWakeTime(reminder())}` },
   ])('summarizes the server state for $label reminders', async ({ rows, summary }) => {
     vi.mocked(api.listReminders).mockResolvedValue(rows);
-    render(<RemindersPanel conversationId="owner" />);
-    expect(await screen.findByRole('button', { name: /Reminders/ })).toHaveTextContent(summary);
+    render(<ReminderStatusHarness conversationId="owner" />);
+    expect(await screen.findByRole('button', { name: WAKE })).toHaveTextContent(summary);
   });
 
-  it('keeps a loaded empty list absent without implying a due reminder', async () => {
-    vi.mocked(api.listReminders).mockResolvedValue([]);
-    render(<RemindersPanel conversationId="owner" />);
+  it.each([
+    { label: 'empty', rows: [] as Reminder[] },
+    { label: 'cancelled-only', rows: [reminder({ state: { kind: 'cancelled', cancelled_at_us: 3 } })] },
+  ])('renders no item for a loaded $label list', async ({ rows }) => {
+    vi.mocked(api.listReminders).mockResolvedValue(rows);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await waitFor(() => expect(api.listReminders).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole('region', { name: 'Reminders' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Reminders/ })).not.toBeInTheDocument();
-    expect(screen.queryByText('None')).not.toBeInTheDocument();
+    await act(async () => {});
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
     expect(screen.queryByText('Reminder due')).not.toBeInTheDocument();
   });
 
-  it('keeps error and unconfirmed status discoverable in the collapsed summary without double-counting', async () => {
+  it('keeps error and unconfirmed outcomes reachable after closing the popover', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder(), reminder({ id: 'rem-2', text: 'Second reminder' })])
       .mockRejectedValue(new Error('Load failed'));
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new ApiResponseError('Already due', 409))
       .mockRejectedValueOnce(new Error('Network response lost'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click((await screen.findAllByRole('button', { name: 'Cancel reminder' }))[0]!);
     await screen.findByText('Could not cancel reminder: Already due');
     fireEvent.click(screen.getAllByRole('button', { name: 'Cancel reminder' })[1]!);
     await screen.findByText('Could not confirm cancel reminder: Network response lost');
-    fireEvent.click(screen.getByRole('button', { name: /Reminders/ }));
-    const summary = screen.getByRole('button', { name: /Reminders/ });
-    expect(summary).toHaveAttribute('aria-expanded', 'false');
-    expect(summary).toHaveTextContent('2 upcoming · 1 unconfirmed · 1 action error');
-    expect(summary.querySelector('.grounding-count')).toHaveTextContent('2');
-    expect(summary).not.toHaveTextContent('2 unconfirmed');
+    const item = screen.getByRole('button', { name: WAKE });
+    fireEvent.click(item);
+    expect(item).toHaveAttribute('aria-expanded', 'false');
+    expect(item).toHaveTextContent('next wake');
+    fireEvent.click(item);
+    expect(screen.getAllByRole('alert')).toHaveLength(2);
   });
 
-  it('stays collapsed after refresh and resets expansion when conversation ownership changes', async () => {
+  it('stays closed after refresh and resets when conversation ownership changes', async () => {
     vi.mocked(api.listReminders).mockResolvedValue([reminder()]);
-    const { rerender } = render(<RemindersPanel conversationId="owner" />);
-    const toggle = await screen.findByRole('button', { name: /Reminders/ });
+    const { rerender } = render(<ReminderStatusHarness conversationId="owner" />);
+    const toggle = await screen.findByRole('button', { name: WAKE });
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     fireEvent.click(toggle);
     window.dispatchEvent(new Event('online'));
     await waitFor(() => expect(api.listReminders).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole('button', { name: /Reminders/ })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('button', { name: WAKE })).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText('Inspect Safari')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Reminders/ }));
+    fireEvent.click(screen.getByRole('button', { name: WAKE }));
     expect(screen.getByText('Inspect Safari')).toBeInTheDocument();
-    rerender(<RemindersPanel conversationId="other" />);
-    const otherToggle = await screen.findByRole('button', { name: /Reminders/ });
+    rerender(<ReminderStatusHarness conversationId="other" />);
+    const otherToggle = await screen.findByRole('button', { name: WAKE });
     expect(otherToggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText('Inspect Safari')).not.toBeInTheDocument();
   });
 
-  it('keeps a read-only panel collapsed by default and omits management actions when expanded', async () => {
+  it('lists read-only reminders with management actions disabled', async () => {
     vi.mocked(api.listReminders).mockResolvedValue([reminder()]);
-    render(<RemindersPanel conversationId="owner" readOnly />);
-    const toggle = await screen.findByRole('button', { name: /Reminders/ });
+    render(<ReminderStatusHarness conversationId="owner" readOnly />);
+    const toggle = await screen.findByRole('button', { name: WAKE });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(toggle);
     expect(screen.getByText('Inspect Safari')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Reschedule' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Cancel reminder' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reschedule' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel reminder' })).toBeDisabled();
+  });
+
+  it('clamps long reminder text with an in-row toggle that reveals the full text', async () => {
+    const long = Array.from({ length: 6 }, (_, index) => `Line ${index + 1}: long reminder body`).join('\n');
+    vi.mocked(api.listReminders).mockResolvedValue([reminder({ text: long }), reminder({ id: 'short', text: 'Short one' })]);
+    render(<ReminderStatusHarness conversationId="owner" />);
+    await expandReminders();
+    const text = (await screen.findByText(/Line 1: long reminder body/)).closest('p')!;
+    expect(text).toHaveClass('reminder-card__text--clamped');
+    expect(text).toHaveTextContent('Line 6: long reminder body');
+    const toggles = screen.getAllByRole('button', { name: 'Show full text' });
+    expect(toggles).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: 'Cancel reminder' })).toHaveLength(2);
+    fireEvent.click(toggles[0]!);
+    expect(text).not.toHaveClass('reminder-card__text--clamped');
+    expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('loads the new owner after a transition switch that an urgent update interrupts', async () => {
+    vi.mocked(api.listReminders).mockImplementation(async (id) => [reminder({ id: `r-${id}`, text: `${id} reminder` })]);
+    function Host() {
+      const [owner, setOwner] = useState('a');
+      const [, setTick] = useState(0);
+      return <>
+        <button type="button" onClick={() => {
+          startTransition(() => setOwner('b'));
+          setTick((tick) => tick + 1);
+        }}>switch</button>
+        <ReminderStatusHarness conversationId={owner} />
+      </>;
+    }
+    render(<Host />);
+    await expandReminders();
+    expect(await screen.findByText('a reminder')).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'switch' })); });
+    await expandReminders();
+    expect(await screen.findByText('b reminder')).toBeInTheDocument();
+    expect(screen.queryByText('a reminder')).not.toBeInTheDocument();
+  });
+
+  it('scopes the in-flight save to its owner across a conversation switch', async () => {
+    vi.mocked(api.listReminders).mockImplementation(async (id) => [reminder({ id: `r-${id}`, text: `${id} reminder` })]);
+    let settleA!: () => void;
+    vi.mocked(api.manageReminder)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleA = resolve; }))
+      .mockImplementationOnce(() => new Promise<void>(() => {}));
+    const { rerender } = render(<ReminderStatusHarness conversationId="a" />);
+    await expandReminders();
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel reminder' }));
+    expect(screen.getByRole('button', { name: 'Cancel reminder' })).toBeDisabled();
+    rerender(<ReminderStatusHarness conversationId="b" />);
+    await expandReminders();
+    expect(await screen.findByText('b reminder')).toBeInTheDocument();
+    const bCancel = screen.getByRole('button', { name: 'Cancel reminder' });
+    expect(bCancel).toBeEnabled();
+    fireEvent.click(bCancel);
+    expect(bCancel).toBeDisabled();
+    await act(async () => { settleA(); });
+    expect(screen.getByRole('button', { name: 'Cancel reminder' })).toBeDisabled();
+    expect(screen.queryByText(/saved — list not refreshed/)).not.toBeInTheDocument();
+  });
+
+  it('ignores a list failure that belongs to the previous owner', async () => {
+    let rejectA!: (error: Error) => void;
+    vi.mocked(api.listReminders).mockImplementation((id) => (id === 'a'
+      ? new Promise<Reminder[]>((_resolve, fail) => { rejectA = fail; })
+      : Promise.resolve([reminder({ id: 'r-b', text: 'b reminder' })])));
+    const { rerender } = render(<ReminderStatusHarness conversationId="a" />);
+    rerender(<ReminderStatusHarness conversationId="b" />);
+    await expandReminders();
+    expect(await screen.findByText('b reminder')).toBeInTheDocument();
+    await act(async () => { rejectA(new Error('Load failed')); });
+    expect(document.querySelector('.reminders-announcement')).toBeEmptyDOMElement();
+    expect(screen.queryByText('Reminders may be out of date')).not.toBeInTheDocument();
+  });
+
+  it('makes no request without a reminder owner', async () => {
+    render(<ReminderStatusHarness conversationId={null} />);
+    await act(async () => {});
+    expect(api.listReminders).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
   });
 
   it('keeps the live region mounted while the first request is pending and announces its failure', async () => {
     let reject!: (error: Error) => void;
     vi.mocked(api.listReminders).mockImplementationOnce(() => new Promise<Reminder[]>((_resolve, fail) => { reject = fail; }));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     const status = document.querySelector('.reminders-announcement');
     expect(status).toBeEmptyDOMElement();
     await act(async () => { reject(new Error('Load failed')); });
@@ -145,7 +238,7 @@ describe('reminder visibility and management', () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder({ state: { kind: 'due', occurred_at_us: 2 } })])
       .mockRejectedValueOnce(new Error('Load failed')).mockRejectedValueOnce(new Error('Load failed'))
       .mockResolvedValue([reminder({ state: { kind: 'due', occurred_at_us: 2 } })]);
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     expect(await screen.findByText('Reminder due')).toBeInTheDocument();
     fireEvent.focus(window);
@@ -165,20 +258,21 @@ describe('reminder visibility and management', () => {
 
   it('distinguishes a previously loaded empty list from an unknown initial failure', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('Load failed'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await waitFor(() => expect(api.listReminders).toHaveBeenCalledTimes(1));
     fireEvent.focus(window);
-    await screen.findByText('Reminders may be out of date');
+    const item = await screen.findByRole('button', { name: 'wake unknown' });
     expect(document.querySelector('.reminders-announcement')).toHaveTextContent('Reminders may be out of date');
-    expect(screen.queryByRole('region', { name: 'Reminders' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Reminders/ })).not.toBeInTheDocument();
+    fireEvent.click(item);
+    expect(screen.getByText('Reminders may be out of date')).toBeInTheDocument();
+    expect(screen.getByText('No upcoming reminders.')).toBeInTheDocument();
     expect(screen.queryByText('Reminder due')).not.toBeInTheDocument();
   });
 
   it('keeps an uncertain cancellation actionable without silently replaying the mutation', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()]).mockRejectedValueOnce(new Error('Load failed'));
     vi.mocked(api.manageReminder).mockRejectedValue(new Error('Network error'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Cancel reminder' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm cancel reminder: Network error');
@@ -195,7 +289,7 @@ describe('reminder visibility and management', () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()])
       .mockResolvedValueOnce([reminder()]).mockResolvedValue([saved]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new Error('Network response lost'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     if (operation === 'reschedule') {
       fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
@@ -209,7 +303,8 @@ describe('reminder visibility and management', () => {
     fireEvent.focus(window);
     await waitFor(() => expect(api.listReminders).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
-    expect(screen.getByText(operation === 'cancel' ? 'Cancelled' : 'Upcoming')).toBeInTheDocument();
+    if (operation === 'cancel') expect(screen.getByText('No upcoming reminders.')).toBeInTheDocument();
+    else expect(screen.getByText('Upcoming')).toBeInTheDocument();
     if (operation === 'reschedule') expect(screen.getByText(/Feb 1, 2030/)).toBeInTheDocument();
     expect(screen.queryByText(/Could not (confirm )?(cancel|reschedule) reminder/)).not.toBeInTheDocument();
     expect(api.manageReminder).toHaveBeenCalledTimes(1);
@@ -218,7 +313,7 @@ describe('reminder visibility and management', () => {
   it('retains uncertainty when a bounded successful read omits the affected reminder', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()]).mockResolvedValue([]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new Error('Network response lost'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Cancel reminder' }));
     await waitFor(() => expect(api.listReminders).toHaveBeenCalledTimes(2));
@@ -231,7 +326,7 @@ describe('reminder visibility and management', () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder(), other]).mockRejectedValueOnce(new Error('Load failed'));
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new Error('Network response lost'))
       .mockRejectedValueOnce(new ApiResponseError('Already due', 409));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click((await screen.findAllByRole('button', { name: 'Cancel reminder' }))[0]!);
     await waitFor(() => expect(api.listReminders).toHaveBeenCalledTimes(2));
@@ -248,7 +343,7 @@ describe('reminder visibility and management', () => {
     const other = reminder({ id: 'rem-2', text: 'Other reminder' });
     vi.mocked(api.listReminders).mockResolvedValue([reminder(), other]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new ApiResponseError('Already due', 409));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click((await screen.findAllByRole('button', { name: 'Cancel reminder' }))[0]!);
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not cancel reminder: Already due');
@@ -261,10 +356,10 @@ describe('reminder visibility and management', () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()])
       .mockResolvedValue([reminder({ state: { kind: 'cancelled', cancelled_at_us: 2 } })]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new ApiResponseError('Internal error', 500));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Cancel reminder' }));
-    await waitFor(() => expect(screen.getByText('Cancelled')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('No upcoming reminders.')).toBeInTheDocument());
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(api.manageReminder).toHaveBeenCalledTimes(1);
   });
@@ -275,7 +370,7 @@ describe('reminder visibility and management', () => {
       .mockResolvedValue([reminder({ revision: 2, due_at_us: dueAt,
         state: { kind: 'due', occurred_at_us: dueAt } })]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new Error('Network response lost'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.change(screen.getByLabelText('Local date and time'), { target: { value: '2030-02-01T10:30' } });
@@ -289,7 +384,7 @@ describe('reminder visibility and management', () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()])
       .mockResolvedValue([reminder({ revision: 2, due_at_us: Date.parse('2030-11-03T06:30:00Z') * 1000 })]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new Error('Network response lost'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.change(screen.getByLabelText('Local date and time'), { target: { value: '2030-11-03T01:30' } });
@@ -305,7 +400,7 @@ describe('reminder visibility and management', () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()])
       .mockResolvedValue([reminder({ revision: 2, due_at_us: Date.parse('2030-02-01T15:30:00Z') * 1000 + 123456 })]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new Error('Network response lost'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.change(screen.getByLabelText('Local date and time'), { target: { value: '2030-02-01T10:30' } });
@@ -319,7 +414,7 @@ describe('reminder visibility and management', () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()])
       .mockResolvedValue([reminder({ revision: 2, due_at_us: Date.parse('2030-02-01T15:30:00Z') * 1000 })]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new Error('Network response lost'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.change(screen.getByLabelText('Local date and time'), { target: { value: '2030-02-01T10:30' } });
@@ -335,7 +430,7 @@ describe('reminder visibility and management', () => {
   it('retains a definite HTTP rejection after a successful follow-up read', async () => {
     vi.mocked(api.listReminders).mockResolvedValue([reminder()]);
     vi.mocked(api.manageReminder).mockRejectedValueOnce(new ApiResponseError('Invalid local date', 400));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save reminder time' }));
@@ -348,7 +443,7 @@ describe('reminder visibility and management', () => {
   it('retains a failed reschedule form and marks the list stale if its follow-up refresh fails', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()]).mockRejectedValueOnce(new Error('Load failed'));
     vi.mocked(api.manageReminder).mockRejectedValue(new ApiResponseError('Invalid local date', 400));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save reminder time' }));
@@ -361,17 +456,15 @@ describe('reminder visibility and management', () => {
 
   it('does not present a confirmed cancellation as a refreshed list when the GET fails', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()]).mockRejectedValueOnce(new Error('Load failed'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Cancel reminder' }));
     await screen.findByText('Reminders may be out of date');
     expect(document.querySelector('.reminders-announcement')).toHaveTextContent('Reminders may be out of date');
     expect(screen.getByText('Cancellation saved — list not refreshed')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Reminders/ }));
-    const summary = screen.getByRole('button', { name: /Reminders/ });
-    expect(summary).toHaveTextContent('1 saved — awaiting refresh');
-    expect(summary).not.toHaveTextContent('1 upcoming');
-    expect(summary).toHaveTextContent('1');
+    const summary = screen.getByRole('button', { name: WAKE });
+    expect(summary).toHaveTextContent('wake unknown');
+    expect(summary).not.toHaveTextContent('next wake');
     expect(screen.queryByText('Upcoming')).not.toBeInTheDocument();
     expect(screen.queryByText('Cancelled')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Cancel reminder' })).not.toBeInTheDocument();
@@ -381,7 +474,7 @@ describe('reminder visibility and management', () => {
   it('keeps unrelated reminders manageable and both confirmed changes honest during failed refreshes', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder(), reminder({ id: 'rem-2', text: 'Second task' })])
       .mockRejectedValue(new Error('Load failed'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     expect(await screen.findByText('Second task')).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('button', { name: 'Cancel reminder' })[0]!);
@@ -402,7 +495,7 @@ describe('reminder visibility and management', () => {
         return new Promise<Reminder[]>(() => {});
       })
       .mockRejectedValueOnce(new Error('Load failed'));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     await screen.findByRole('button', { name: 'Cancel reminder' });
     fireEvent.focus(window);
@@ -417,7 +510,7 @@ describe('reminder visibility and management', () => {
 
   it('shows upcoming and durable due cards independently of a model response', async () => {
     vi.mocked(api.listReminders).mockResolvedValue([reminder(), reminder({ id: 'due', text: 'Capture storage', state: { kind: 'due', occurred_at_us: 2 } })]);
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     expect(await screen.findByText('Reminder due')).toBeInTheDocument();
     expect(screen.getByText('Upcoming')).toBeInTheDocument();
@@ -434,16 +527,17 @@ describe('reminder visibility and management', () => {
 
   it('cancels the observed revision then refreshes the durable record', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()]).mockResolvedValue([reminder({ state: { kind: 'cancelled', cancelled_at_us: 2 } })]);
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Cancel reminder' }));
     await waitFor(() => expect(api.manageReminder).toHaveBeenCalledWith('owner', 'rem-1', 'cancel', 1, undefined));
-    expect(await screen.findByText('Cancelled')).toBeInTheDocument();
+    expect(await screen.findByText('No upcoming reminders.')).toBeInTheDocument();
+    expect(screen.queryByText('Inspect Safari')).not.toBeInTheDocument();
   });
 
   it('keeps the edit revision when a background refresh changes the saved reminder', async () => {
     vi.mocked(api.listReminders).mockResolvedValueOnce([reminder()]).mockResolvedValue([reminder({ revision: 2 })]);
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.focus(window);
@@ -459,7 +553,7 @@ describe('reminder visibility and management', () => {
   it('reloads on revision conflict and requires a fresh edit', async () => {
     vi.mocked(api.listReminders).mockResolvedValue([reminder()]);
     vi.mocked(api.manageReminder).mockRejectedValue(new ApiResponseError('This reminder changed.', 409));
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     await expandReminders();
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save reminder time' }));
@@ -472,9 +566,9 @@ describe('reminder visibility and management', () => {
   it('ignores a previous route response and aborts its request', async () => {
     let resolveOld!: (rows: Reminder[]) => void;
     vi.mocked(api.listReminders).mockImplementation((id) => id === 'old' ? new Promise((resolve) => { resolveOld = resolve; }) : Promise.resolve([reminder({ text: 'New owner reminder' })]));
-    const { rerender } = render(<RemindersPanel conversationId="old" />);
+    const { rerender } = render(<ReminderStatusHarness conversationId="old" />);
     const oldSignal = vi.mocked(api.listReminders).mock.calls[0]?.[1];
-    rerender(<RemindersPanel conversationId="new" />);
+    rerender(<ReminderStatusHarness conversationId="new" />);
     await expandReminders();
     expect(await screen.findByText('New owner reminder')).toBeInTheDocument();
     await act(async () => { resolveOld([reminder({ text: 'Stale owner reminder' })]); });
@@ -485,7 +579,7 @@ describe('reminder visibility and management', () => {
   it('coalesces refresh requests while a fetch is outstanding', async () => {
     let resolve!: (rows: Reminder[]) => void;
     vi.mocked(api.listReminders).mockImplementationOnce(() => new Promise((done) => { resolve = done; })).mockResolvedValue([]);
-    render(<RemindersPanel conversationId="owner" />);
+    render(<ReminderStatusHarness conversationId="owner" />);
     fireEvent.focus(window);
     fireEvent.focus(window);
     expect(api.listReminders).toHaveBeenCalledTimes(1);

@@ -36,3 +36,45 @@ export function reminderLocalTimeHasUniqueInstant(reminder: Reminder): boolean {
   }
   return true;
 }
+
+function zonedDay(instantMs: number, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(new Date(instantMs));
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? '';
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+function zoneOffsetLabel(instantMs: number, timeZone: string): string {
+  return new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' })
+    .formatToParts(new Date(instantMs)).find((part) => part.type === 'timeZoneName')?.value ?? timeZone;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Compact wake time in the saved zone: `HH:MM` today, `Tue HH:MM` within the
+ * next seven days, `Jan 8 HH:MM` beyond (or for an earlier day). When the
+ * saved zone's offset at that instant differs from the viewer's, a short zone
+ * name is appended (`22:00 EST`).
+ */
+export function formatReminderWakeTime(
+  reminder: Reminder,
+  nowMs: number = Date.now(),
+  viewerTimeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone,
+): string {
+  const instant = reminder.due_at_us / 1000;
+  const timeZone = reminder.timezone;
+  const time = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .format(new Date(instant));
+  const day = zonedDay(instant, timeZone);
+  const today = zonedDay(nowMs, timeZone);
+  const daysAhead = Math.round((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / DAY_MS);
+  const prefix = daysAhead === 0 ? ''
+    : daysAhead > 0 && daysAhead < 7
+      ? `${new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' }).format(new Date(instant))} `
+      : `${new Intl.DateTimeFormat('en-US', { timeZone, month: 'short', day: 'numeric' }).format(new Date(instant))} `;
+  const zone = zoneOffsetLabel(instant, timeZone) === zoneOffsetLabel(instant, viewerTimeZone) ? ''
+    : ` ${new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'short' }).formatToParts(new Date(instant))
+      .find((part) => part.type === 'timeZoneName')?.value ?? timeZone}`;
+  return `${prefix}${time}${zone}`;
+}
