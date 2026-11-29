@@ -1008,6 +1008,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "native_close_captured_retry_writer_observations",
         sql: include_str!("migrations/native_close_captured_retry_writer_observations.sql"),
     },
+    Migration {
+        version: 193,
+        name: "sub_agent_task_origin",
+        sql: include_str!("migrations/sub_agent_task_origin.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17330,6 +17335,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (193, "sub_agent_task_origin"),
             (192, "native_close_captured_retry_writer_observations"),
             (191, "native_close_origin_owner_cleanup"),
             (190, "native_close_retry_origin_gate"),

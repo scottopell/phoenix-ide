@@ -8882,6 +8882,7 @@ mod tests {
                 | InputOrigin::SlackGateway { .. }
                 | InputOrigin::ScheduledReminder { .. }
                 | InputOrigin::CoordinatorQuestionReply
+                | InputOrigin::SubAgentTask
                 | InputOrigin::SubscriptionEvent { .. } => {}
             }
             if retry.origin != payload.submitted.origin {
@@ -8911,6 +8912,7 @@ mod tests {
                 | InputOrigin::SlackGateway { .. }
                 | InputOrigin::ScheduledReminder { .. }
                 | InputOrigin::CoordinatorQuestionReply
+                | InputOrigin::SubAgentTask
                 | InputOrigin::SubscriptionEvent { .. } => unreachable!(),
             }
             assert!(matches!(

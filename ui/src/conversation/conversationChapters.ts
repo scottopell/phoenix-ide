@@ -76,6 +76,7 @@ export function isNavigableInput(origin: InputOrigin): boolean {
     case 'internal_conversation':
     case 'remote_conversation':
     case 'remote_coordinator':
+    case 'sub_agent_task':
       return true;
     case 'system_generated':
     case 'scheduled_reminder':

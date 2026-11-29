@@ -116,7 +116,8 @@ fn primary(fragment: &ScanFragment) -> bool {
             | InputOrigin::RemoteConversation { .. }
             | InputOrigin::RemoteCoordinator { .. }
             | InputOrigin::SubscriptionEvent { .. }
-            | InputOrigin::ScheduledReminder { .. } => false,
+            | InputOrigin::ScheduledReminder { .. }
+            | InputOrigin::SubAgentTask => false,
         }
 }
 #[allow(clippy::too_many_lines)]

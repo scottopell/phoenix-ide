@@ -1986,6 +1986,9 @@ pub enum InputOrigin {
     /// The message id is [`coordinator_question_reply_message_id`] of the
     /// question's request id.
     CoordinatorQuestionReply,
+    /// The opening task a parent conversation assigned when it spawned this
+    /// sub-agent conversation.
+    SubAgentTask,
 }
 
 macro_rules! input_origin_kinds {
@@ -2031,6 +2034,7 @@ input_origin_kinds! {
     SubscriptionEvent { .. } => "subscription_event",
     ScheduledReminder { .. } => "scheduled_reminder",
     CoordinatorQuestionReply => "coordinator_question_reply",
+    SubAgentTask => "sub_agent_task",
 }
 
 const COORDINATOR_QUESTION_REPLY_PREFIX: &str = "coordinator-question-reply:";
@@ -2090,7 +2094,8 @@ impl InputOrigin {
             | Self::SlackGateway { .. }
             | Self::SubscriptionEvent { .. }
             | Self::ScheduledReminder { .. }
-            | Self::CoordinatorQuestionReply => None,
+            | Self::CoordinatorQuestionReply
+            | Self::SubAgentTask => None,
         }
     }
 
@@ -2137,7 +2142,8 @@ impl InputOrigin {
             | Self::SystemGenerated
             | Self::SlackGateway { .. }
             | Self::ScheduledReminder { .. }
-            | Self::CoordinatorQuestionReply => (None, None, None, None),
+            | Self::CoordinatorQuestionReply
+            | Self::SubAgentTask => (None, None, None, None),
             Self::InternalConversation {
                 product_conversation_id,
                 transcript_id,
@@ -2184,7 +2190,8 @@ impl InputOrigin {
             | Self::RemoteConversation { .. }
             | Self::RemoteCoordinator { .. }
             | Self::ScheduledReminder { .. }
-            | Self::CoordinatorQuestionReply => None,
+            | Self::CoordinatorQuestionReply
+            | Self::SubAgentTask => None,
         }
     }
 
@@ -2201,7 +2208,8 @@ impl InputOrigin {
             | Self::RemoteApi { .. }
             | Self::RemoteConversation { .. }
             | Self::RemoteCoordinator { .. }
-            | Self::CoordinatorQuestionReply => None,
+            | Self::CoordinatorQuestionReply
+            | Self::SubAgentTask => None,
         }
     }
 
@@ -2293,6 +2301,7 @@ impl InputOrigin {
             ("coordinator_question_reply", None, None, None, None) => {
                 Ok(Self::CoordinatorQuestionReply)
             }
+            ("sub_agent_task", None, None, None, None) => Ok(Self::SubAgentTask),
             ("subscription_event", None, None, Some(event_id), None)
                 if !event_id.trim().is_empty() =>
             {
@@ -2432,6 +2441,7 @@ mod input_origin_tests {
             r#"{"kind":"slack_gateway","request_id":"slack-request"}"#,
             r#"{"kind":"scheduled_reminder","reminder_id":"reminder-1"}"#,
             r#"{"kind":"coordinator_question_reply"}"#,
+            r#"{"kind":"sub_agent_task"}"#,
         ]);
         let mut covered = Vec::new();
         for fixture in fixtures {

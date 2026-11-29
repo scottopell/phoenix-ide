@@ -25136,6 +25136,7 @@ mod tests {
                 | InputOrigin::SlackGateway { .. }
                 | InputOrigin::ScheduledReminder { .. }
                 | InputOrigin::CoordinatorQuestionReply
+                | InputOrigin::SubAgentTask
                 | InputOrigin::SubscriptionEvent { .. } => unreachable!(),
             }
             assert!(matches!(

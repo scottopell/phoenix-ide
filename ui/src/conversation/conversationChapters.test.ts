@@ -343,6 +343,7 @@ describe('chapter provenance classification', () => {
     system_generated: { origin: { kind: 'system_generated' }, chapter: false },
     scheduled_reminder: { origin: { kind: 'scheduled_reminder', reminder_id: 'rem1' }, chapter: false },
     subscription_event: { origin: { kind: 'subscription_event', event_id: 'e1' }, chapter: false },
+    sub_agent_task: { origin: { kind: 'sub_agent_task' }, chapter: true },
     internal_conversation: {
       origin: { kind: 'internal_conversation', product_conversation_id: 'pc', transcript_id: 't', source_call: sourceCall },
       chapter: true,
@@ -379,6 +380,16 @@ describe('chapter provenance classification', () => {
       opening.message.origin = { kind: 'internal_conversation', product_conversation_id: 'coord', transcript_id: 'coord-row', source_call: sourceCall };
     }
     expect(buildConversationChapters([opening]).map((c) => [c.unitIndex, c.label])).toEqual([[0, 'Investigate the flaky deploy step']]);
+  });
+
+  it('keeps a sub-agent opening task as the first chapter while later system inputs stay off the strip', () => {
+    const opening = userUnit('opening', 'Audit the migration CHECK rewrites', 1);
+    if (opening.kind === 'user') opening.message.origin = { kind: 'sub_agent_task' };
+    const later = userUnit('later', 'Sub-agent results (1 completed)', 4);
+    if (later.kind === 'user') later.message.origin = { kind: 'system_generated' };
+    expect(buildConversationChapters([opening, later]).map((c) => [c.unitIndex, c.label])).toEqual([
+      [0, 'Audit the migration CHECK rewrites'],
+    ]);
   });
 
   it('decides by provenance, not text: a user prompt quoting a system-input label stays navigable', () => {
