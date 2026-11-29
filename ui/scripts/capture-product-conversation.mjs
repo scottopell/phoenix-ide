@@ -505,6 +505,22 @@ async function assertCollapsedSystemInput(page, messageId, viewport, expectedSum
   trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
 }
 
+async function assertSubAgentOpening(page, viewport, outDir, theme) {
+  const nav = page.locator('#conversation-nav');
+  await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 1);
+  const opening = nav.getByRole('button', { name: /^Sub-agent task · assigned by the parent conversation: Audit migration 193/ });
+  if (await opening.count() !== 1) throw new Error('Sub-agent opening task is not exactly one navigation stop');
+  if (await nav.getByRole('button', { name: /^System input:/ }).count()) throw new Error('Sub-agent system input appeared as a navigation stop');
+  const openingRow = await revealRow(page, 'sub-agent-opening');
+  if (!await openingRow.evaluate(element => element.classList.contains('user') && !element.classList.contains('system-input-message'))) {
+    throw new Error('Sub-agent opening did not render as an ordinary prompt');
+  }
+  if (!(await openingRow.locator('.message-content').textContent())?.startsWith('Audit migration 193')) throw new Error('Sub-agent opening text is not visible');
+  await assertCollapsedSystemInput(page, 'sub-agent-system-input', viewport, 'Sub-agent results (1 completed)');
+  await page.screenshot({ path: `${outDir}/sub-agent-opening--${viewport.name}--${theme}--nav-and-opening.png` });
+  journeys.push(`sub-agent opening (${viewport.name}): opening task is a navigable ordinary prompt; later system input collapsed and off the strip`);
+}
+
 async function assertEmberTracking(page, id, viewport, outDir) {
   const scroller = page.locator('.virtual-transcript');
   const nav = page.locator('#conversation-nav');
@@ -666,6 +682,7 @@ runSurfaceCapture({
       return false;
     }
     if (id === 'source-call-global' || id === 'source-call-ordinary') { await assertSourceCall(page, id, viewport, outDir); return false; }
+    if (id === 'sub-agent-opening') { await assertTranscriptGeometry(page, id, viewport, theme); await assertSubAgentOpening(page, viewport, outDir, theme); return false; }
     if (!['loading', 'error'].includes(id)) await assertTranscriptGeometry(page, id, viewport, theme);
     await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--${theme}--initial.png`, fullPage: true });
     if (id === 'mobile-open' && viewport.name === 'mobile-dark') {

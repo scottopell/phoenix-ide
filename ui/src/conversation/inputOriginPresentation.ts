@@ -23,7 +23,7 @@ export function inputOriginPresentation(origin: InputOrigin | undefined): {
     case 'coordinator_question_reply':
       return { label: 'Question reply', title: 'Your reply to a question Ember asked', className: 'user' };
     case 'sub_agent_task':
-      return { label: 'Sub-agent task', title: 'Task assigned by the parent conversation', className: 'user' };
+      return { label: 'Sub-agent task', title: 'Sub-agent task · assigned by the parent conversation', className: 'user' };
     case 'internal_conversation':
       return {
         label: 'From conversation',
