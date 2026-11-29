@@ -164,3 +164,29 @@
     min-height: 44px;
   }
 }
+
+@media (width <= 768px) {
+  /* Narrow rows move the summary under the sender/time line and allow two
+     lines, so trailing detail (the review topic) stays visible. */
+  .system-input-toggle {
+    flex-wrap: wrap;
+    row-gap: 0;
+    padding-block: 6px;
+  }
+
+  .system-input-toggle .message-time {
+    margin-left: auto;
+  }
+
+  .system-input-summary {
+    flex-basis: 100%;
+    order: 1;
+    padding-left: calc(1em + 8px);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
