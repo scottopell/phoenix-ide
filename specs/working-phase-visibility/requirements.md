@@ -101,6 +101,10 @@ selected by the precedence:
 2. NOT layered with any other timer (the inline-artifact timer in REQ-WPV-002
    covers per-artifact granularity)
 
+WHEN the StateBar's working-phase text does not fit its slot
+THE SYSTEM SHALL truncate the reason and the retry modifier
+AND SHALL NOT truncate the elapsed-time counter
+
 **Rationale:** A reliable indicator is a *specific* indicator. Layering
 multiple counters compounds into noise; the user reads "one number,
 explained" faster than three numbers in different units. Retry is a modifier

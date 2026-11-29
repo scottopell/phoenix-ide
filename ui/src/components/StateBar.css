@@ -152,8 +152,80 @@
   background: color-mix(in srgb, var(--accent-blue) 12%, transparent);
 }
 
+#state-bar:not(.statebar-mobile) {
+  column-gap: 12px;
+}
+
+.state-text {
+  display: inline-grid;
+  grid-template-columns: minmax(0, max-content) auto minmax(0, max-content);
+  justify-content: start;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.state-text__reason,
+.state-text__modifier {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.state-text__elapsed {
+  grid-column: 2;
+  margin-left: 0.35em;
+  font-variant-numeric: tabular-nums;
+}
+
+.state-text__modifier {
+  grid-column: 3;
+  margin-left: 0.35em;
+}
+
+.context-readout {
+  display: inline-flex;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 26px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  text-align: center;
+}
+
+.context-readout__bar {
+  display: block;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--bg-tertiary);
+}
+
+.context-readout__fill {
+  display: block;
+  height: 100%;
+  background: var(--accent-green);
+}
+
+.context-readout.warning,
+.context-readout.critical {
+  color: var(--accent-yellow);
+}
+
+.context-readout.critical {
+  color: var(--accent-red);
+}
+
+.context-readout.warning .context-readout__fill,
+.context-readout.critical .context-readout__fill {
+  background: currentcolor;
+}
+
 #state-bar-left {
   display: flex;
+  flex: 1 1 0;
   flex-direction: column;
   align-items: flex-start;
   justify-content: center;
@@ -222,6 +294,10 @@
   font-size: 10px;
   text-transform: lowercase;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 3;
 }
 
 .conv-model {
@@ -238,7 +314,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .conv-model--button {
@@ -421,6 +497,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 280px;
+  flex-shrink: 100;
 }
 
 .git-branch-block,
@@ -430,6 +507,23 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
+}
+
+/* When the second line is short, give up base, then task title, then label
+   before the branch name, so what remains is readable. */
+.git-branch-block,
+.git-base-block {
+  overflow: hidden;
+}
+
+.git-base-block {
+  flex-shrink: 10000;
+}
+
+.git-branch-block .git-label {
+  min-width: 0;
+  flex-shrink: 10000;
+  overflow: hidden;
 }
 
 .git-label {
@@ -446,7 +540,9 @@
 }
 
 .git-base {
+  overflow: hidden;
   color: var(--text-secondary);
+  text-overflow: ellipsis;
 }
 
 .git-branch {
@@ -456,8 +552,10 @@
   max-width: 220px;
 }
 
+/* PR identity outranks the task title and branch for the second line's width. */
 .statebar-pr-slot {
-  min-width: 0;
+  flex: none;
+  max-width: 100%;
   overflow: visible;
 }
 
@@ -524,6 +622,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 160px;
+  flex-shrink: 3;
   opacity: 1;
 }
 
@@ -647,6 +746,36 @@
   box-shadow: 0 -8px 24px rgb(0 0 0 / 18%);
 }
 
+.statebar-details-attention {
+  color: var(--accent-yellow);
+  font-weight: 700;
+}
+
+.statebar-details-model {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.statebar-conversation-extension-details--model-only {
+  width: max-content;
+  max-width: calc(100vw - 24px);
+}
+
+.statebar-details-model .conv-model {
+  font-size: 12px;
+}
+
+.statebar-details-label {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.statebar-conversation-extension-details > .statebar-conversation-extension-summary {
+  margin: 8px 0;
+}
+
 .statebar-conversation-extension-summary {
   min-width: 0;
   color: var(--text-muted);
@@ -687,7 +816,8 @@
   }
 
   .statebar-mobile-slug {
-    flex: 1 1 auto;
+    flex: 1 4 auto;
+    min-width: 44px;
     max-width: none;
     font-size: 13px;
     color: var(--text-primary);
@@ -701,14 +831,17 @@
     min-width: 0;
   }
 
+  /* A grid with zero-minimum text tracks makes min-content the dot plus the
+     elapsed counter, so flex shrinking stops before it clips the counter. */
   .statebar-mobile-status {
+    display: inline-grid;
+    grid-template-columns: auto minmax(min-content, max-content);
     flex: 0 1 auto;
+    min-width: min-content;
     max-width: 34vw;
   }
 
   .statebar-mobile-status--conversation {
-    flex: 0 1 auto;
-    min-width: 0;
     max-width: 48vw;
   }
 
@@ -716,9 +849,16 @@
   .statebar-mobile-runtime .state-text {
     font-size: 12px;
     color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+
+  @media (width <= 600px) {
+    .statebar-mobile-primary {
+      gap: 6px;
+    }
+
+    .statebar-mobile-status .state-text__modifier {
+      display: none;
+    }
   }
 
   .statebar-mobile-actions {
@@ -945,13 +1085,13 @@
     line-height: 1;
   }
 
-  .conv-model-wrapper--mobile {
+  .conv-model-wrapper {
     min-width: 0;
     width: 100%;
     max-width: 100%;
   }
 
-  .conv-model-wrapper--mobile .conv-model--button {
+  .conv-model-wrapper .conv-model--button {
     width: 100%;
     min-height: 44px;
     justify-content: space-between;
@@ -961,8 +1101,8 @@
     text-align: left;
   }
 
-  .conv-model-wrapper--mobile .conv-model-readonly,
-  .conv-model-wrapper--mobile .conv-model {
+  .conv-model-wrapper .conv-model-readonly,
+  .conv-model-wrapper .conv-model {
     max-width: calc(100vw - 92px);
   }
 
