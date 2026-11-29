@@ -1,0 +1,20 @@
+# Conversation pane WS4: desktop three-slot layout and left navigation rail
+
+On desktop the conversation is stacked vertically (chip strip, transcript, composer zone, status bar) while wide-monitor side space sits empty. Navigation by the user's own messages is a frequent journey and the top chips truncate to ~25 chars.
+
+## Behavior
+- Desktop (>1024px): grid with left rail, center column, right margin slot (margin used by WS6). Top strip removed on desktop.
+- Rail renders the same chapters, scroll-spy index and virtualizer jump command as today's strip. User prompts primary; key replies (prose chapters) and agent asks (WS5) indented and muted. Current chapter highlighted and kept in view; rail scrolls independently.
+- Desktop-narrow (1025-1279px): one-line labels. Desktop-wide: two-line labels.
+- Prose keeps ~800px reading width (REQ-CONV-014); code/tables may use the full column.
+- Mobile: unchanged. Rail and strip share `ConversationNav`'s item model so labels and filters cannot drift.
+
+## Where
+- `ui/src/components/ConversationNavStack.tsx` (rail vs strip by tier), new `ConversationRail.tsx` + colocated CSS, `ConversationPage.tsx` layout, `truncateLabel` limit per surface.
+- Spec: REQ-CONV-023 "top horizontal slot" becomes tier-dependent. New ADR for the three-slot desktop layout.
+
+## Done when
+Existing nav positioning tests pass against the rail; captures at 1100 and 1600px.
+
+Plan: https://claude.ai/artifact/YQKAGZzRCgeWgFRUpTaKZD (private). Audit: https://claude.ai/artifact/15ZfvdhqPTrJ9ko3KshkTB. Tiers: compact <=1024px, desktop-narrow 1025-1279px, desktop-wide >=1280px.
+Verify: vitest for touched components; Ladle fixture + QA captures at 390x844, 1024x768, 1100x800, 1600x1000, light and dark; compare 390px before/after (mobile is the reference layout and must not regress).
