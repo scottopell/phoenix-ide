@@ -474,6 +474,13 @@ struct SpawnContext {
 }
 
 impl BashSpawnMode {
+    fn credential_grant(&self) -> super::child_env::BashCredentialGrant {
+        match self {
+            Self::ExplicitTarget(_) => super::child_env::BashCredentialGrant::LocalPhoenixApi,
+            Self::Direct | Self::ExploreReadOnly => super::child_env::BashCredentialGrant::None,
+        }
+    }
+
     fn authority(&self) -> phoenix_core::work_scope::ResourceAuthority {
         match self {
             Self::Direct | Self::ExplicitTarget(_) => {
@@ -1293,7 +1300,7 @@ fn spawn_child_with_identity_probe_protocol(
                 BashSpawnMode::Direct | BashSpawnMode::ExplicitTarget(_) => (
                     super::launch_protocol::BashLaunchMode::Direct,
                     spawn_context.working_dir.clone(),
-                    std::env::vars_os().collect(),
+                    super::child_env::bash_child_env(spawn_mode.credential_grant()),
                 ),
             };
             environment.retain(|(key, _)| key != BASH_LAUNCH_UUID_ENV_VAR);
@@ -1330,7 +1337,11 @@ fn spawn_child_with_identity_probe_protocol(
             command
                 .arg("-c")
                 .arg(cmd)
-                .current_dir(&spawn_context.working_dir);
+                .current_dir(&spawn_context.working_dir)
+                .env_clear()
+                .envs(super::child_env::bash_child_env(
+                    spawn_mode.credential_grant(),
+                ));
             command
         }
         (BashSpawnMode::ExploreReadOnly, _) => {
@@ -5231,6 +5242,72 @@ mod tests {
         assert!(output.is_success(), "{}", output.output());
         let value: serde_json::Value = serde_json::from_str(output.output()).expect("json");
         assert_eq!(value["status"], "exited");
+    }
+
+    #[tokio::test]
+    async fn work_bash_children_never_inherit_the_server_environment() {
+        // The test process carries many CARGO_* variables; none may reach bash.
+        assert!(std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("CARGO_")));
+        let ctx = test_context(&scope("conv-env"));
+        let target = ValidatedBashSpawnTarget {
+            working_dir: ctx.working_dir().to_path_buf(),
+            lifecycle_scope: phoenix_core::work_scope::WorkScopeId::parse("work-scope")
+                .expect("work scope"),
+        };
+        for mode in [BashSpawnMode::Direct, BashSpawnMode::ExplicitTarget(target)] {
+            let grant = mode.credential_grant();
+            let output = run_run(
+                "env -0 | tr '\\0' '\\n' | cut -d= -f1",
+                None,
+                5,
+                ReadArgs::default(),
+                &ctx,
+                &spawn_context_for(&ctx),
+                mode,
+            )
+            .await;
+            assert!(output.is_success(), "{}", output.output());
+            let value: serde_json::Value = serde_json::from_str(output.output()).expect("json");
+            assert_eq!(value["status"], "exited");
+            let expected: std::collections::BTreeSet<String> =
+                super::super::child_env::bash_child_env(grant)
+                    .into_iter()
+                    .map(|(k, _)| k.to_string_lossy().into_owned())
+                    .chain(
+                        [BASH_LAUNCH_UUID_ENV_VAR, "PWD", "SHLVL", "_", "OLDPWD"]
+                            .map(str::to_owned),
+                    )
+                    .collect();
+            for line in value["lines"].as_array().expect("output lines") {
+                let key = line.as_str().expect("env key");
+                assert!(
+                    key.is_empty() || expected.contains(key),
+                    "{grant:?} bash inherited unexpected variable {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_bash_alone_holds_the_local_api_credential_grant() {
+        use super::super::child_env::BashCredentialGrant;
+        let target = ValidatedBashSpawnTarget {
+            working_dir: std::path::PathBuf::from("/tmp"),
+            lifecycle_scope: phoenix_core::work_scope::WorkScopeId::parse("work-scope")
+                .expect("work scope"),
+        };
+        assert_eq!(
+            BashSpawnMode::ExplicitTarget(target).credential_grant(),
+            BashCredentialGrant::LocalPhoenixApi
+        );
+        assert_eq!(
+            BashSpawnMode::Direct.credential_grant(),
+            BashCredentialGrant::None
+        );
+        assert_eq!(
+            BashSpawnMode::ExploreReadOnly.credential_grant(),
+            BashCredentialGrant::None
+        );
     }
 
     #[test]

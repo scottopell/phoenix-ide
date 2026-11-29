@@ -1121,6 +1121,39 @@ already available.
 
 ---
 
+### REQ-BASH-019: Explicit Environment for Work Bash
+
+WHEN a Work-authority bash command is spawned
+THE SYSTEM SHALL construct the child environment explicitly
+AND SHALL NOT inherit the Phoenix server process environment
+
+THE constructed environment SHALL contain only these variables, each copied
+from the server process when present: `HOME`, `USER`, `LOGNAME`, `SHELL`,
+`PATH`, `TMPDIR`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `SSH_AUTH_SOCK`,
+`SSH_CONNECTION`, `XDG_RUNTIME_DIR`, `CARGO_HOME`, `RUSTUP_HOME`, `HTTP_PROXY`,
+`HTTPS_PROXY`, `NO_PROXY` and their lowercase proxy forms, `SSL_CERT_FILE`,
+`SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`
+AND the variables named in the operator-set, comma-separated
+`PHOENIX_BASH_ENV_PASSTHROUGH` server variable
+AND the bash launch identity variable
+
+WHEN the command runs through Global Coordinator bash with an explicit WorkScope target
+THE SYSTEM SHALL additionally supply the server's local Phoenix API credential
+`PHOENIX_PASSWORD` when the server has one configured
+
+THE SYSTEM SHALL NOT supply LLM-provider credentials, credential helpers,
+gateway or telemetry configuration, or other Phoenix server configuration to
+any bash child except through operator passthrough
+
+**Rationale:** Agent bash output, and anything a command prints, becomes
+transcript content that is persisted and sent to the LLM provider. An inherited
+server environment puts every server secret one `env` away from that path.
+The Coordinator credential is a named grant for its documented local API
+recipes, not ambient inheritance. Explore mode keeps its own reduced
+environment (REQ-BASH-012).
+
+---
+
 ## Configuration Constants
 
 | Name | Default | Description |
