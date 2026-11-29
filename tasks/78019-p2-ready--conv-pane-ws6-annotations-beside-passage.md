@@ -2,6 +2,9 @@
 
 Annotations are a core feedback journey. Pending annotation cards currently stack above the composer, eating vertical space and detaching the note from its source passage. Note creation (select, annotate) is unchanged.
 
+## Spec conflict (must resolve in this task)
+`specs/prose-feedback/requirements.md` REQ-PF-019 requires pending annotations as a compact overlapping stack above the composer (even for one annotation), 44px selectable strips, focus return to a strip, a hidden-above/below indicator, and desktop alignment with the reading column. This task replaces that model; rewrite REQ-PF-019 and record the decision in a new ADR. Keep the accessibility properties (44px targets, focus return, hidden-above/below indicator) in the new design.
+
 ## Behavior
 - Desktop-wide (>=1280px): margin cards aligned to the quoted passage, stacked to avoid overlap.
 - Desktop-narrow (1025-1279px): icon markers in a gutter; click opens the card as a popover.
@@ -17,5 +20,5 @@ Transcript is virtualized: unrendered passages have no position. Margin aligns o
 ## Depends on
 WS4 margin slot for desktop. Mobile chip + sheet can ship first.
 
-Plan: https://claude.ai/artifact/YQKAGZzRCgeWgFRUpTaKZD (private). Audit: https://claude.ai/artifact/15ZfvdhqPTrJ9ko3KshkTB. Tiers: compact <=1024px, desktop-narrow 1025-1279px, desktop-wide >=1280px.
+Tiers: compact <=1024px, desktop-narrow 1025-1279px, desktop-wide >=1280px.
 Verify: vitest for touched components; Ladle fixture + QA captures at 390x844, 1024x768, 1100x800, 1600x1000, light and dark; compare 390px before/after (mobile is the reference layout and must not regress).

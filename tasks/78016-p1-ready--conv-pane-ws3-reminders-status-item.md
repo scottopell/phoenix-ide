@@ -4,19 +4,20 @@ The RemindersPanel ("50 due · 3 cancelled") sits above the composer at top-leve
 
 ## Behavior
 - Remove the RemindersPanel mount from the conversation composer zone.
-- Desktop: status line shows "next wake HH:MM" when a reminder is scheduled, nothing otherwise. Click opens a popover with due/scheduled reminders and cancel.
-- Mobile: collapsed StateBar shows a clock glyph + time when scheduled; expanded drawer holds the list (next to the terminal launcher).
+- Desktop: one status item. Shows the next scheduled wake when one exists and a due count when due reminders exist (both when both apply); renders nothing only when neither exists. `due` is a terminal already-fired state in reminders.allium, so it is not covered by "scheduled". Click opens a popover with due and scheduled reminders and cancel.
+- Time format: time of day for today, weekday + time within 7 days, short date beyond. `reminderTime.ts` only has full date/time formatting; add a compact formatter with tests.
+- Mobile: collapsed StateBar shows a clock glyph + next wake and/or due count; expanded drawer holds the list (next to the terminal launcher).
 
 ## Where
 - `ui/src/pages/ConversationPage.tsx` (RemindersPanel mount for root conversations).
 - `ui/src/components/StateBar.tsx` / `StateBar.css`; reuse `ui/src/reminders/reminderTime.ts`.
-- `specs/reminders` UI requirements.
+- Spec `specs/reminders/requirements.md` REQ-REM-008: due reminders must stay discoverable in the compact summary, and the requirement mandates the shared collapsible-panel interaction that this task replaces; rewrite it explicitly.
 
 ## Check first
-`useReminderDueNotifications` and `useReminderRefresh` must not depend on the panel being mounted; lift to page level if they do.
+`useReminderDueNotifications` is already mounted in DesktopLayout. `useReminderRefresh` is called by RemindersPanel and coordinatorQuestions; keep refresh working for the new status item once the panel is gone.
 
 ## Done when
 Panel absent from composer zone; status item tests for scheduled / none / due; reminders spec updated.
 
-Plan: https://claude.ai/artifact/YQKAGZzRCgeWgFRUpTaKZD (private). Audit: https://claude.ai/artifact/15ZfvdhqPTrJ9ko3KshkTB. Tiers: compact <=1024px, desktop-narrow 1025-1279px, desktop-wide >=1280px.
+Tiers: compact <=1024px, desktop-narrow 1025-1279px, desktop-wide >=1280px.
 Verify: vitest for touched components; Ladle fixture + QA captures at 390x844, 1024x768, 1100x800, 1600x1000, light and dark; compare 390px before/after (mobile is the reference layout and must not regress).

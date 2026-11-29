@@ -3,16 +3,17 @@
 Sending while the agent works is a steering message applied at the agent's next step; Stop flushes it immediately. A "queue after the whole turn" mode does not exist. The composer still says "Queue follow-up".
 
 ## Behavior
-- Desktop: placeholder "Steer the agent…"; Send tooltip/aria "Steer (applied at next step) · Enter" while working.
+- Desktop: while working, placeholder "Steer the agent…"; Send title "Steer (applied at next step) (Enter)", aria-label "Steer" (no key hint in the accessible name).
 - Mobile: same, shortened to "Steer…" at <=480px.
-- Both: the composer quick action (lightning, `composerQuickAction`) is hidden while the agent is working; shown only when idle.
+- Both: the composer quick action (lightning; pages pass `composerQuickAction`, InputArea receives it as `quickAction`) is hidden while the agent is working; shown only when idle.
 
 ## Where
 - `ui/src/components/InputArea.tsx` (placeholder, Send title/aria-label, quick-action render condition).
-- `specs/conversation-ui/requirements.md` REQ-CONV-003 if it names "queue".
+- Spec `specs/conversation-ui/requirements.md`: REQ-CONV-003 names queueing twice ("queues the composed message as a follow-up", "send, queue, and cancellation actions") and REQ-CONV-008 names "the follow-up Queue action" twice. Rewrite all four to steering semantics (drain on entering LlmRequesting after a tool round and on entering Idle, including after cancellation; see steering-messages.allium / executor `is_steering_drain_hook`).
+- Spec `specs/global-recall/requirements.md` REQ-GR-010: the compact composer action has no idle condition today; add it (only producer is `COORDINATOR_QUICK_ACTION`).
 
 ## Done when
 InputArea tests assert the new copy and that the quick action is absent whenever `agentWorking` is true.
 
-Plan: https://claude.ai/artifact/YQKAGZzRCgeWgFRUpTaKZD (private). Audit: https://claude.ai/artifact/15ZfvdhqPTrJ9ko3KshkTB. Tiers: compact <=1024px, desktop-narrow 1025-1279px, desktop-wide >=1280px.
+Tiers: compact <=1024px, desktop-narrow 1025-1279px, desktop-wide >=1280px.
 Verify: vitest for touched components; Ladle fixture + QA captures at 390x844, 1024x768, 1100x800, 1600x1000, light and dark; compare 390px before/after (mobile is the reference layout and must not regress).
