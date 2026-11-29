@@ -11,7 +11,7 @@ On desktop the conversation is stacked vertically (chip strip, transcript, compo
 
 ## Where
 - `ui/src/components/ConversationNavStack.tsx` (rail vs strip by tier), new `ConversationRail.tsx` + colocated CSS, `ConversationPage.tsx` layout, `truncateLabel` limit per surface.
-- Telemetry: `specs/conversation-view-telemetry/requirements.md` REQ-CVT-002 requires a visible actionable breadcrumb for `ready`, probed in `ui/src/hooks/conversationViewLifecycle.ts` `inspect()` via `#conversation-nav-trail`, `.conversation-nav-item` and `.conversation-nav-item[role="button"]` (id set in `ConversationNav.tsx`). The rail must satisfy that probe contract (or REQ-CVT-002 and the probe are rewritten together), including when the pane is too narrow to show the rail.
+- Telemetry: `specs/conversation-view-telemetry/requirements.md` REQ-CVT-002 requires a visible actionable breadcrumb for `ready`, probed in `ui/src/hooks/conversationViewLifecycle.ts` `inspect()` via `#conversation-nav-trail`, `.conversation-nav-item` and `.conversation-nav-item[role="button"]` (id set in `ConversationNav.tsx`). The rail must satisfy that probe contract (or REQ-CVT-002 and the probe are rewritten together), including when the pane is too narrow to show the rail. Fallback when viewport > 1024px but the pane is too narrow for the rail: render the existing top strip (REQ-CONV-023 persistent navigation).
 - Rail styling covers all chapter kinds, including context boundaries (REQ-CONV-023/026).
 - Spec: REQ-CONV-023 "top horizontal slot" becomes tier-dependent; REQ-CONV-007 text and rationale also hard-code "whole-conversation navigation in the top strip" and need the same change. New ADR for the three-slot desktop layout. Update `specs/conversation-ui/executive.md`.
 

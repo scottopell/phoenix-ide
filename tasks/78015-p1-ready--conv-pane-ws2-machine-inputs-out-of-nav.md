@@ -8,7 +8,7 @@
 - Exhaustive match, no default branch. Presentation classes in `inputOriginPresentation.ts` (which styles remote kinds as `meta`) are separate from navigability; leave them.
 - Transcript: system-input cards render as one muted line (e.g. "system input · Ember tracking · 39 active"), expandable in place. Mobile tap target >= 44px (REQ-CONV-010).
 - Mobile top strip gets the same filter automatically.
-- The collapsed one-line form is the baseline at both densities (REQ-CONV-022), including "Sub-agent results" observations.
+- The collapsed one-line form applies at both densities, including "Sub-agent results" observations. REQ-CONV-022 requires full fidelity at full density, so rewrite its full-density clause to carve out machine-generated system inputs (expandable to full fidelity). `scheduled_reminder` inputs are not collapsed. Update `specs/conversation-ui/executive.md`.
 
 ## Where
 - `ui/src/conversation/conversationChapters.ts` (`buildConversationChapters`).

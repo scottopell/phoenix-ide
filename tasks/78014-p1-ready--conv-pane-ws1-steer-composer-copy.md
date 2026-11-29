@@ -5,7 +5,7 @@ Sending while the agent works is a steering message applied at the agent's next 
 ## Behavior
 - Desktop: while working, placeholder "Steer the agent…"; Send title "Steer (applied at next step) (Enter)", aria-label "Steer" (no key hint in the accessible name).
 - Mobile: same, shortened to "Steer…" at <=480px.
-- Both: the composer quick action (lightning; pages pass `composerQuickAction`, InputArea receives it as `quickAction`) is hidden while the agent is working; shown only when idle.
+- Both: the composer quick action (lightning; pages pass `composerQuickAction`, InputArea receives it as `quickAction`) is hidden whenever `isAgentWorking` is true; states that are neither idle nor working (e.g. error) keep today's behavior.
 
 ## Placeholder precedence
 Existing `awaiting_llm` ("Preparing request...") and cancelling ("Stopping...") placeholders keep precedence; Steer copy applies only where the composer accepts a steering message.
