@@ -71,6 +71,7 @@ enum BlockerCategory {
     | inspection_incomplete
     | unproven_resource_identity
     | retirement_path_occupied
+    | participant_turn_running
 }
 
 enum OwnedResourceKind {
@@ -410,7 +411,9 @@ invariant CloseNeverCreatesRecoveryArtifacts {
 --       refs/tags or refs/stash; incomplete inspection; any registered
 --       resource whose identity cannot be proven (including tmux, REQ-WL-002d).
 --       A worktree missing from both paths contributes unreachable_commit only
---       when its registered HEAD is unreachable. No repository metadata grants
+--       when its registered HEAD is unreachable. Also participant_turn_running
+--       for each participant, other than the transcript whose tool call
+--       requested Close, that has a running turn. No repository metadata grants
 --       discard permission. Returns the complete set, never the first found.
 --
 --   moved_worktree_blockers(product_conversation) -> Set<Blocker>

@@ -253,6 +253,37 @@ fn measure(path: &Path) -> (u64, u64) {
     totals
 }
 
+/// `path` with its deepest existing ancestor resolved, so a moved or deleted
+/// worktree compares equal to the realpath Git recorded for it.
+pub(super) fn canonical_location(path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(resolved) = current.canonicalize() {
+            return suffix
+                .iter()
+                .rev()
+                .fold(resolved, |acc, part| acc.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// The common Git directory of the repository containing `repository`.
+pub(super) fn common_dir(repository: &Path) -> Result<PathBuf, String> {
+    let output = git(
+        repository,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(PathBuf::from(String::from_utf8_lossy(&output).trim()))
+}
+
 fn registered_worktree_path(admin_dir: &Path) -> Option<PathBuf> {
     let (_, bytes) =
         phoenix_core::git::read_worktree_registration_file(&admin_dir.join("gitdir")).ok()?;
@@ -299,7 +330,7 @@ pub(super) fn remove_registration(target: &WorktreeTarget) -> Result<(), String>
     }
     let registered = registered_worktree_path(&target.admin_dir)
         .ok_or_else(|| "worktree registration has no readable gitdir".to_string())?;
-    if registered != target.original {
+    if canonical_location(&registered) != canonical_location(&target.original) {
         return Err(format!(
             "registration names {}, not {}; left in place",
             registered.display(),

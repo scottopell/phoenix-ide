@@ -29,6 +29,8 @@ pub(crate) enum NativeCloseApplicationError {
 }
 
 /// Keeps admission receipts distinct from fresh retained observations.
+// Read only by the test-only legacy tool; deleted with its machinery (task 32010).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) enum NativeCloseApplicationResult {
     Initial(phoenix_db::native_close::NativeCloseInitialResult),

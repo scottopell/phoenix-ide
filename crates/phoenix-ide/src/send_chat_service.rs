@@ -230,7 +230,33 @@ impl SendChatApplicationService {
         &self.db
     }
 
+    /// Re-runnable Close (ADR-300) requested by the transcript running a tool call.
+    pub(crate) async fn close_product_conversation(
+        &self,
+        caller_transcript_id: &str,
+        reference: &str,
+    ) -> Result<crate::runtime::close_simple::CloseResult, crate::runtime::close_simple::CloseError>
+    {
+        use crate::runtime::close_simple::CloseError;
+        let resolved = self
+            .db
+            .resolve_ordinary_product_conversation(reference)
+            .await
+            .map_err(|error| {
+                if matches!(error, crate::db::DbError::ConversationNotFound(_)) {
+                    CloseError::NotFound(reference.to_string())
+                } else {
+                    CloseError::Storage(error.to_string())
+                }
+            })?;
+        self.runtime
+            .close_product_conversation(caller_transcript_id, &resolved.product_conversation_id)
+            .await
+    }
+
     /// Detached tool ingress; the source actor owns live authority and settlement.
+    // Retained-operation Close has no production caller; deleted with its machinery (task 32010).
+    #[allow(dead_code)]
     pub(crate) async fn close_conversation(
         &self,
         source_transcript_id: &str,

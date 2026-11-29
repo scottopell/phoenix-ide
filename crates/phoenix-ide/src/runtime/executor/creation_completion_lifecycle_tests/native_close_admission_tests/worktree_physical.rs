@@ -885,27 +885,12 @@ async fn run_public_worktree_close_inner(journey: WorktreeJourney) {
             .expect("fresh Worktree journey manager must be uniquely owned")
             .clean_close_writer_fixture = true;
     }
-    let retriever = Arc::new(fixture.db.fts_retriever());
-    let read_service =
-        crate::api::global_read::GlobalReadService::new(fixture.db.clone(), retriever);
     let send_chat = Arc::new(SendChatApplicationService::new(
         fixture.db.clone(),
         Arc::clone(&backend),
     ));
-    let registered_tools = coordinator_tools::tools(
-        read_service,
-        send_chat,
-        crate::api::work_scope_load::WorkScopeLoadService::new(
-            backend.bash_handles(),
-            crate::api::resource_monitor::ResourceMonitor::new(),
-            backend.terminals.clone(),
-        ),
-        &fixture.db,
-    );
-    let tool = registered_tools
-        .into_iter()
-        .find(|tool| tool.name() == "close_conversation")
-        .expect("the coordinator registration must include close_conversation");
+    let tool: Arc<dyn crate::tools::Tool> =
+        Arc::new(coordinator_tools::close_conversation::legacy::LegacyNativeClose(send_chat));
     let (event_tx, event_rx) = mpsc::channel(32);
     let mut actor = ConversationRuntime::new(
         ConvContext::coordinator(&fixture.source_transcript_id, "test-model", 200_000, 16_384),

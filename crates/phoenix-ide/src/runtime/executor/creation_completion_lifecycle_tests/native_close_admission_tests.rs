@@ -3253,28 +3253,12 @@ async fn registered_close_waiting_for_target_gate_is_refused_after_source_stop()
 
     let fixture = CloseFixture::new().await;
     let backend = CloseFixture::backend(fixture.db.clone());
-    let retriever = Arc::new(fixture.db.fts_retriever());
-    let read_service =
-        crate::api::global_read::GlobalReadService::new(fixture.db.clone(), retriever);
     let send_chat = Arc::new(SendChatApplicationService::new(
         fixture.db.clone(),
         Arc::clone(&backend),
     ));
-    let handles = Arc::new(crate::tools::BashHandleRegistry::new());
-    let registered_tools = coordinator_tools::tools(
-        read_service,
-        send_chat,
-        crate::api::work_scope_load::WorkScopeLoadService::new(
-            &handles,
-            crate::api::resource_monitor::ResourceMonitor::new(),
-            phoenix_terminal::ActiveTerminals::new(),
-        ),
-        &fixture.db,
-    );
-    let tool = registered_tools
-        .into_iter()
-        .find(|tool| tool.name() == "close_conversation")
-        .expect("the coordinator registration must include close_conversation");
+    let tool: Arc<dyn crate::tools::Tool> =
+        Arc::new(coordinator_tools::close_conversation::legacy::LegacyNativeClose(send_chat));
 
     let (event_tx, event_rx) = mpsc::channel(32);
     let mut actor = ConversationRuntime::new(
@@ -3338,7 +3322,7 @@ async fn registered_close_waiting_for_target_gate_is_refused_after_source_stop()
         fixture.source_transcript_id.clone(),
         PathBuf::from("/tmp"),
         Arc::new(crate::tools::BrowserSessionManager::default()),
-        handles,
+        Arc::new(crate::tools::BashHandleRegistry::new()),
         Arc::new(phoenix_llm::ModelRegistry::new_empty()),
         phoenix_terminal::ActiveTerminals::new(),
         Arc::new(crate::tools::TmuxRegistry::new()),

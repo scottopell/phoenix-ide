@@ -18,18 +18,21 @@ The governing decision is [ADR-300](../adrs/300_close-is-a-rerunnable-inspect-th
 
 ## Implementation and Qualification Status
 
-**The implementation follows the superseded ADR-286 contract, not this one.**
+The Coordinator's `close_conversation` tool runs the ADR-300 core (`runtime/close_simple`). The UI Close route and Abandon/Mark-merged still run the superseded ADR-286 machinery, which remains in the tree until it is deleted.
 
 | Area | Contract | Status |
 |---|---|---|
-| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Not implemented: only the Coordinator can call native Close |
-| Repeated request | Runs again from current state; "already closed" from History | Not implemented: duplicate calls replay the retained operation result |
-| Blocked Close has no effects | Inspect before stopping processes | Not implemented: owned processes are stopped before inspection |
-| Complete grouped inventory plus running owned processes | One result, grouped by top-level directory | Not implemented: per-item rows, no running-process list |
-| Move aside, recheck, delete | Rename, positive-evidence writer check, re-inspect, delete | Implemented (`PhysicalDeletionDriver::after_move`) |
-| Move back on late blocker | Rename back to original path | Not implemented: the copy stays at the quarantine path |
-| Retry | Call Close again | Not implemented: separate explicit Retry with run ordinals and typed plans |
-| Missing worktree | Reachable registered HEAD lets Close remove the stale registration | Not verified against this contract |
-| Installed acceptance | Clean Phoenix-created worktree closed through the live model on an installed build | Failed on rc.22 (writer-scan EPERM); fix in rc.23, not yet installed |
+| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator only. Self-close needs a turn-ending tool result; the user route is still ADR-286 |
+| Repeated request | Runs again from current state; "already closed" from History | Implemented for the Coordinator tool |
+| Blocked Close has no effects | Inspect before stopping processes | Implemented for the Coordinator tool |
+| Complete grouped inventory plus running owned processes | One result, grouped by top-level directory | Implemented for the Coordinator tool |
+| Running turn of another participant | Blocker naming the participant | Implemented for the Coordinator tool |
+| Move aside, recheck, delete | Rename, positive-evidence writer check, re-inspect, delete | Implemented (`close_simple::close_worktrees`) |
+| Move back on late blocker | Rename back to original path | Implemented; stopped processes stay stopped and Bash/tmux admission reopens |
+| Retry | Call Close again | Implemented for the Coordinator tool |
+| Missing worktree | Reachable registered HEAD lets Close remove the stale registration | Implemented; registration found from the worktree's `.git` file or `<repo>/.git/worktrees` |
+| Close outcome in transcript and to watchers | Success, blocked and already-closed outcomes recorded | Partial: success writes an outcome message and publishes `archived`; blocked and already-closed reach only the caller |
+| Startup | No Close effects | Implemented: the core runs only on request |
+| Installed acceptance | Clean Phoenix-created worktree closed through the live model on an installed build | Not run for the ADR-300 core |
 
 The bedrock Allium Close model (`CloseObligation`, `CloseRun`, retry admission, and related invariants) has not yet been reconciled with this contract.

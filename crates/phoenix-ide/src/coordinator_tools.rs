@@ -5,7 +5,7 @@ use crate::api::global_read::{
 
 mod answer_question;
 mod authority;
-mod close_conversation;
+pub(crate) mod close_conversation;
 mod goals;
 pub(crate) mod instance;
 mod tracking;
@@ -3354,8 +3354,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_close_tool_requires_trusted_source_before_target_lookup() {
+    async fn close_tool_is_registered_once_and_reports_unknown_targets() {
         let (_, coordinator) = application_tools().await;
+        assert!(coordinator
+            .iter()
+            .all(|tool| tool.name() != "retry_close_safely"));
         assert_eq!(
             coordinator
                 .iter()
@@ -3371,66 +3374,25 @@ mod tests {
             tool.foreground_execution(),
             phoenix_tools::ForegroundExecution::Serial
         );
+        assert_eq!(
+            tool.input_schema()["required"],
+            json!(["product_conversation_id"])
+        );
         let output = tool
+            .run(
+                json!({"product_conversation_id":"missing-target"}),
+                context("missing-source"),
+            )
+            .await;
+        assert!(!output.is_success());
+        assert!(output.output().contains("not_found"));
+        let legacy = tool
             .run(
                 json!({"request":{"action":"initial", "product_conversation_id":"missing-target"}}),
                 context("missing-source"),
             )
             .await;
-        assert!(!output.is_success());
-        assert!(output.output().contains("source_refused"));
-        let schema = tool.input_schema();
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["required"], json!(["request"]));
-        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
-        let request = &schema["properties"]["request"];
-        assert!(request.get("oneOf").is_none());
-        let variants = request["anyOf"].as_array().unwrap();
-        assert_eq!(variants.len(), 3);
-        for (variant, action) in variants
-            .iter()
-            .zip(["initial", "observe", "explicit_retry"])
-        {
-            assert_eq!(variant["type"], "object");
-            assert_eq!(variant["additionalProperties"], false);
-            assert_eq!(variant["properties"]["action"]["enum"], json!([action]));
-            let properties = variant["properties"].as_object().unwrap();
-            let required = variant["required"].as_array().unwrap();
-            assert_eq!(properties.len(), required.len());
-            assert!(properties.keys().all(|key| required.contains(&json!(key))));
-        }
-        for rejected in ["oneOf", "allOf", "anyOf"] {
-            assert!(
-                schema.get(rejected).is_none(),
-                "provider rejects {rejected}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn native_close_explicit_retry_rejects_untrusted_source_without_legacy_surface() {
-        let (_, coordinator) = application_tools().await;
-        assert!(coordinator
-            .iter()
-            .all(|tool| tool.name() != "retry_close_safely"));
-        let tool = coordinator
-            .into_iter()
-            .find(|tool| tool.name() == "close_conversation")
-            .unwrap();
-        let output = tool
-            .run(
-                json!({"request":{
-                    "action": "explicit_retry",
-                    "product_conversation_id": "missing-target",
-                    "attempt_id": "missing-attempt",
-                    "failed_run_ordinal": 1
-                }}),
-                context("not-current-global"),
-            )
-            .await;
-        assert!(!output.is_success());
-        assert!(output.output().contains("source_refused"));
+        assert!(legacy.output().contains("invalid_input"));
     }
 
     #[tokio::test]
