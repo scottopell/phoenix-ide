@@ -1,7 +1,7 @@
 import { ownsToolActivity, projectToolRound, progressForToolRound, toolStartedAt, type ToolActivity } from '../conversation/toolActivity';
 import { ConversationEventCard } from './ConversationEventCard';
 import { EmberTrackingCard } from './EmberTrackingCard';
-import { emberTrackingLabel, emberTrackingObservation } from '../conversation/emberTrackingObservation';
+import { emberTrackingObservation, emberTrackingSummary } from '../conversation/emberTrackingObservation';
 import { truncateLabel } from '../conversation/conversationChapters';
 import { SvgArtifactAccessContext } from '../contexts/SvgArtifactAccessContext';
 import { SvgArtifactCard } from './SvgArtifactCard';
@@ -438,7 +438,7 @@ function UserMessageImpl({ message, activeHighlight = null }: { message: Message
     return (
       <SystemInputMessage
         message={message}
-        summary={trackingObservation ? emberTrackingLabel(trackingObservation) : truncateLabel(text, 80)}
+        summary={trackingObservation ? emberTrackingSummary(trackingObservation) : truncateLabel(text, 80)}
         activeHighlight={activeHighlight}
       >
         {trackingObservation ? <EmberTrackingCard observation={trackingObservation} originalText={text} activeHighlight={activeHighlight} /> : body}

@@ -24,7 +24,7 @@ describe('Ember tracking message presentation', () => {
     expect(container.querySelector('#message-obs-1')).toHaveAttribute('data-sequence-id', '12');
     expect(container.querySelector('.message-time')).toHaveAttribute('title', new Date(message().created_at).toLocaleString());
     expect(container.querySelector('.message-sender')).toBeTruthy();
-    const toggle = screen.getByRole('button', { name: /System input.*Ember tracking · captured snapshot · 4 active/ });
+    const toggle = screen.getByRole('button', { name: /System input.*Ember tracking · 4 active · 1 review flagged/ });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(container.querySelector('.ember-tracking-card')).toBeNull();
     fireEvent.click(toggle);

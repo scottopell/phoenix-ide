@@ -533,7 +533,7 @@ async function assertEmberTracking(page, id, viewport, outDir) {
       }
       await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--${target}.png`, fullPage: true });
     }
-    await assertCollapsedSystemInput(page, 'tracking-history-due', viewport, 'Ember tracking · captured snapshot · 5 active');
+    await assertCollapsedSystemInput(page, 'tracking-history-due', viewport, 'Ember tracking · 5 active · 2 review flagged');
     const history = await expandSystemInput(page, 'tracking-history-due');
     await history.locator('.ember-tracking-card').waitFor({ state: 'visible' });
     if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Tracking lookalike caused horizontal overflow');
@@ -543,9 +543,9 @@ async function assertEmberTracking(page, id, viewport, outDir) {
   }
   if (await nav.getByRole('button', { name: /Summarize the captured observations/ }).count() !== 1) throw new Error('User request beside observations must remain a navigation stop');
   for (const target of ['tracking-history-due', 'tracking-current-due']) {
-    await assertCollapsedSystemInput(page, target, viewport, 'Ember tracking · captured snapshot · 5 active');
+    await assertCollapsedSystemInput(page, target, viewport, 'Ember tracking · 5 active · 2 review flagged');
   }
-  await assertCollapsedSystemInput(page, 'tracking-current-null', viewport, 'Ember tracking · captured snapshot · 4 active');
+  await assertCollapsedSystemInput(page, 'tracking-current-null', viewport, 'Ember tracking · 4 active');
   const composer = page.locator('.product-conversation-page__composer #message-input');
   await composer.waitFor({ state: 'visible' });
   await composer.fill('Unsent tracking QA draft');
