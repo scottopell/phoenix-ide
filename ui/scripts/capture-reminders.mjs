@@ -56,15 +56,21 @@ async function closeReminders(page, viewport) {
   }
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('button.statebar-reminder').getAttribute('aria-expanded'), 'false', 'Escape closes the popover');
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('statebar-reminder')), true, 'Escape returns focus to the trigger');
+  assert.equal(await page.getByRole('dialog').count(), 0, 'closed popover leaves no dialog node');
 }
 
 async function wakeLabel(page, viewport) {
   if (viewport.isMobile && await page.locator('.statebar-chevron').getAttribute('aria-expanded') === 'true') {
     return (await page.locator('.statebar-reminder-drawer-heading').textContent())?.trim();
   }
-  const item = wakeItem(page);
-  return viewport.isMobile ? item.getAttribute('aria-label') : (await item.textContent())?.trim();
+  return (await wakeItem(page).textContent())?.trim();
 }
+
+// Desktop labels read "next wake …" / "wake unknown"; the mobile glyph shows the bare time / "?".
+const COMBINED = /^1 due · (next wake )?\S.*\d\d:\d\d/;
+const SCHEDULED = /^(next wake )?\S.*\d\d:\d\d/;
+const UNKNOWN = /^(wake unknown|\?)$/;
 
 async function assertComposerInViewport(page, viewport, label) {
   const composer = await page.evaluate(rect, '#input-area');
@@ -92,7 +98,7 @@ runSurfaceCapture({
 
     if (id.endsWith('initial-failure')) {
       await wakeItem(page).waitFor({ state: 'visible' });
-      assert.equal(await wakeLabel(page, viewport), 'wake unknown', 'initial GET failure shows an unknown wake, not an empty claim');
+      assert.match(await wakeLabel(page, viewport), UNKNOWN, 'initial GET failure shows an unknown wake, not an empty claim');
       const transcriptSelector = id === 'alias-fallback-initial-failure' ? '.conversation-alias-fallback #app .conversation-column #chat-view' : '.product-conversation-page__transcript';
       const initialFailure = await page.evaluate(({ selectors }) => Object.fromEntries(selectors.map((selector) => {
         const bounds = document.querySelector(selector)?.getBoundingClientRect();
@@ -110,11 +116,11 @@ runSurfaceCapture({
       if (id === 'alias-fallback-initial-failure') await retry.press('Enter');
       else await retry.click();
       await page.getByText('Check the release candidate').waitFor({ state: 'visible' });
-      assert.match(await wakeLabel(page, viewport), /^1 due · next wake /, 'retry restores the combined due + next-wake item');
+      assert.match(await wakeLabel(page, viewport), /^1 due · next wake /, 'retry restores the combined due + next-wake item (drawer heading / desktop label)');
       journey.push('initial GET failure → wake unknown → open → retry → due + scheduled reminders listed');
     } else if (id === 'loaded-stale-upcoming') {
       await wakeItem(page).waitFor({ state: 'visible' });
-      assert.match(await wakeLabel(page, viewport), /^1 due · next wake /, 'due reminders stay discoverable next to the next wake');
+      assert.match(await wakeLabel(page, viewport), COMBINED, 'due reminders stay discoverable next to the next wake');
       await openReminders(page, viewport);
       await page.getByText('Reminder due').waitFor({ state: 'visible' });
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
@@ -132,7 +138,7 @@ runSurfaceCapture({
         journey.push(`${id} → no status item; composer remains visible`);
         return true;
       }
-      const expected = id === 'compact-due' ? /^1 due$/ : /^next wake /;
+      const expected = id === 'compact-due' ? /^1 due$/ : SCHEDULED;
       await wakeItem(page).waitFor({ state: 'visible' });
       assert.match(await wakeLabel(page, viewport), expected, 'status item reflects server state');
       assert.equal(await page.locator('.reminder-card').count(), 0, 'closed item hides details');
@@ -176,7 +182,12 @@ runSurfaceCapture({
         assert.equal(await list.getByRole('button', { name: /Reschedule|Cancel reminder/ }).count(), 0, 'due reminders have no mutation actions');
       }
       const revision = await page.locator('.reminder-list').getAttribute('data-reminder-revisions');
-      await textarea.focus();
+      if (!viewport.isMobile) {
+        assert.equal(await page.evaluate(() => document.querySelector('[role="dialog"]')?.contains(document.activeElement)), true, 'opening the popover moves focus into it');
+      } else {
+        await textarea.focus();
+      }
+      const focusedBefore = await page.evaluate(() => document.activeElement?.outerHTML);
       const openRequests = await requestCount(page);
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await page.waitForFunction((count) => Number(document.documentElement.dataset['productConversationFixtureReminderRequests']) > count, openRequests);
@@ -185,7 +196,7 @@ runSurfaceCapture({
       assert.equal(await list.isVisible(), true, 'background refresh keeps the list open');
       const listScroll = await page.locator('.reminder-list').evaluate((node) => node.closest('.statebar-reminder-popover, .statebar-mobile-section--reminders')?.scrollTop ?? 0);
       assert.ok(listScroll >= 0, 'reminder list scroll container present');
-      assert.equal(await textarea.evaluate((node) => document.activeElement === node), true, 'background refresh while open keeps composer focus');
+      assert.equal(await page.evaluate(() => document.activeElement?.outerHTML), focusedBefore, 'background refresh while open does not move focus');
       await assertComposerInViewport(page, viewport, `${id} open`);
       const expandedStem = `${id}--${viewport.name}--expanded`;
       await page.screenshot({ path: path.join(outDir, `${expandedStem}.png`), fullPage: false });

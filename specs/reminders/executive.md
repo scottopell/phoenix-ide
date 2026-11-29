@@ -70,10 +70,10 @@ uses 100-row due-time/ID pages within the last day of actual observation, with a
 ten-page refresh cap, current continuation/Coordinator targets and History
 exclusion.
 
-The web client shows reminders as one status-bar item: due count and next wake time (saved zone; time today, weekday within a week, short date beyond), combined when both apply, nothing when neither exists, and "wake unknown" when the list fails to load. Desktop opens a popover; the compact layout shows a clock glyph in the collapsed bar and the list in the expanded drawer beside the terminal launcher. The list holds due and scheduled reminders; read-only conversations disable management; sub-conversations show no item. Component tests (StateBar, ReminderWake, reminderTime) and hosted mobile/desktop fixture captures cover the item, popover, drawer and controls. Editing retains the opening revision; conflicts attempt to reload
-saved truth. A failed list fetch uses a compact retry/details status rather than
-an empty claim or a full card; previously loaded reminders remain available with a
-stale indication, respecting the disclosure state. Confirmed mutations hide obsolete state and actions until a
+The web client shows reminders as one status-bar item: due count and next wake time (saved zone; time today, weekday within a week, short date beyond), combined when both apply, a saved-zone marker when it differs from the viewer's, nothing when neither exists, and "wake unknown" when the list fails to load. Long reminder text is clamped with an in-row full-text toggle. Desktop opens a popover that takes focus, closes on Escape from inside or on focus leaving, and leaves page-level Escape working while closed; the compact layout shows a clock glyph in the collapsed bar and the list in the expanded drawer beside the terminal launcher. The list holds due and scheduled reminders; read-only conversations disable management; sub-conversations show no item. Component tests (StateBar, ReminderWake, reminderTime) and hosted mobile/desktop fixture captures cover the item, popover, drawer and controls. Editing retains the opening revision; conflicts attempt to reload
+saved truth. A failed list fetch shows "wake unknown" on the item, with retry/details
+inside the opened list rather than an empty claim; previously loaded reminders remain available with a
+stale indication, without changing whether the list is open. Confirmed mutations hide obsolete state and actions until a
 fresh list arrives. Definite HTTP refusals retain actionable errors. An
 uncertain transport or server response is reported as unconfirmed, never
 replayed; a fresh owner-scoped read clears uncertainty only when it reflects

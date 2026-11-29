@@ -128,49 +128,65 @@ export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationR
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const popoverId = useId();
   useEffect(() => {
     if (!open) return;
     const onPointer = (event: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
     };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { setOpen(false); triggerRef.current?.focus(); }
-    };
     document.addEventListener('pointerdown', onPointer);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onPointer);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('pointerdown', onPointer);
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const dialog = dialogRef.current;
+    const first = dialog?.querySelector<HTMLElement>('button:not([disabled]), summary, input, [href]');
+    (first ?? dialog)?.focus();
   }, [open]);
   if (!open && !reminderWakeVisible(handle)) return null;
   const label = reminderWakeLabel(handle.wake) ?? 'reminders';
-  return <div className="statebar-reminder-anchor" ref={rootRef}>
+  const close = (returnFocus: boolean) => {
+    setOpen(false);
+    if (returnFocus) triggerRef.current?.focus();
+  };
+  return <div className="statebar-reminder-anchor" ref={rootRef}
+    onKeyDown={(event) => {
+      if (!open || event.defaultPrevented || event.key !== 'Escape') return;
+      // The global Escape shortcut listens on window; this Escape belongs to the popover.
+      event.preventDefault();
+      event.stopPropagation();
+      close(true);
+    }}
+    onBlur={(event) => {
+      // A null relatedTarget is focus lost to removal (e.g. a cancelled row's button), not a move away.
+      const next = event.relatedTarget as Node | null;
+      if (open && next && !event.currentTarget.contains(next)) setOpen(false);
+    }}>
     <button ref={triggerRef} type="button" className={wakeClass(handle)} aria-expanded={open}
-      aria-controls={popoverId} aria-haspopup="dialog" title={reminderWakeTitle(handle)}
-      onClick={() => setOpen((value) => !value)}>
+      aria-controls={open ? popoverId : undefined} aria-haspopup="dialog" title={reminderWakeTitle(handle)}
+      onClick={() => (open ? close(false) : setOpen(true))}>
       <AlarmClock size={14} aria-hidden="true" />
       <span>{label}</span>
     </button>
-    <div id={popoverId} role="dialog" aria-label="Reminders" className="statebar-reminder-popover" hidden={!open}>
-      {open && <ReminderList handle={handle} readOnly={readOnly} />}
-    </div>
+    {open && <div ref={dialogRef} id={popoverId} role="dialog" aria-label="Reminders" tabIndex={-1}
+      className="statebar-reminder-popover">
+      <ReminderList handle={handle} readOnly={readOnly} />
+    </div>}
   </div>;
 }
 
-/** Mobile collapsed bar: clock glyph plus the next wake time (or due marker). */
+/** Mobile collapsed bar: clock glyph plus due count / next wake time, or a fallback while an outcome is pending. */
 export function ReminderWakeGlyph({ handle }: { handle: ConversationReminders }) {
   const { wake } = handle;
-  if (wake.kind === 'none') return null;
+  if (!reminderWakeVisible(handle)) return null;
   const text = wake.kind === 'active' ? [
     wake.dueCount > 0 && `${wake.dueCount} due`,
     wake.next && formatReminderWakeTime(wake.next),
-  ].filter(Boolean).join(' · ') : '?';
-  return <span className={`${wakeClass(handle)} statebar-reminder--glyph`} title={reminderWakeTitle(handle)}
-    aria-label={reminderWakeLabel(wake) ?? undefined}>
+  ].filter(Boolean).join(' · ') : wake.kind === 'unknown' ? '?' : 'reminders';
+  return <span className={`${wakeClass(handle)} statebar-reminder--glyph`} title={reminderWakeTitle(handle)}>
     <AlarmClock size={14} aria-hidden="true" />
-    <span aria-hidden="true">{text}</span>
+    <span>{text}</span>
   </span>;
 }
 

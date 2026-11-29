@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiResponseError } from '../api';
 import type { Reminder } from '../generated/Reminder';
 import { useReminderRefresh } from './useReminderRefresh';
@@ -54,6 +54,8 @@ export function useConversationReminders(conversationId: string | null): Convers
   const [saving, setSaving] = useState(false);
   const [confirmedChanges, setConfirmedChanges] = useState<Record<string, ConfirmedReminderChange>>(EMPTY);
   const changeEpoch = useRef(0);
+  const ownerRef = useRef(conversationId);
+  useLayoutEffect(() => { ownerRef.current = conversationId; }, [conversationId]);
   const [refreshVersion, setRefreshVersion] = useState(0);
   if (ownerId !== conversationId) {
     setOwnerId(conversationId);
@@ -63,17 +65,16 @@ export function useConversationReminders(conversationId: string | null): Convers
     setUnconfirmed(EMPTY);
     setEdit(null);
     setConfirmedChanges(EMPTY);
-    changeEpoch.current += 1;
-    setRefreshVersion((version) => version + 1);
   }
 
   const load = useCallback(async (signal: AbortSignal) => {
     const epoch = refreshVersion;
-    const rows = await api.listReminders(conversationId!, signal);
-    return { rows, epoch };
+    const owner = conversationId!;
+    const rows = await api.listReminders(owner, signal);
+    return { rows, epoch, owner };
   }, [conversationId, refreshVersion]);
-  const receive = useCallback(({ rows, epoch }: { rows: Reminder[]; epoch: number }) => {
-    if (epoch !== changeEpoch.current) return;
+  const receive = useCallback(({ rows, epoch, owner }: { rows: Reminder[]; epoch: number; owner: string }) => {
+    if (owner !== ownerRef.current || epoch !== changeEpoch.current) return;
     // Functional no-op updates let React bail out of the 5s poll when nothing changed.
     setReminders((previous) => (sameRows(previous, rows) ? previous : rows));
     setLoadError(null);
@@ -100,22 +101,26 @@ export function useConversationReminders(conversationId: string | null): Convers
 
   const manage = async (reminder: Reminder, operation: 'cancel' | 'reschedule') => {
     if (conversationId === null) return;
+    const owner = conversationId;
+    const stillOwner = () => ownerRef.current === owner;
     setSaving(true);
     clearError(reminder.id);
     setUnconfirmed((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => id !== reminder.id)));
     let freshReadRequired = false;
     try {
-      await api.manageReminder(conversationId, reminder.id, operation, reminder.revision,
+      await api.manageReminder(owner, reminder.id, operation, reminder.revision,
         operation === 'reschedule' && edit ? {
           kind: 'at', local_datetime: normalizeReminderLocalInput(edit.local), timezone: edit.timezone,
           utc_offset: edit.offset.trim() || null,
         } : undefined);
+      if (!stillOwner()) return;
       setEdit(null);
       changeEpoch.current += 1;
       freshReadRequired = true;
       setConfirmedChanges((changes) => ({ ...changes, [reminder.id]: operation }));
       setRefreshVersion((version) => version + 1);
     } catch (failure) {
+      if (!stillOwner()) return;
       const message = failure instanceof Error ? failure.message : 'request failed';
       if (failure instanceof ApiResponseError && failure.status < 500 && failure.status !== 408) {
         setErrors((previous) => ({ ...previous, [reminder.id]: `Could not ${operation} reminder: ${message}` }));
@@ -132,7 +137,7 @@ export function useConversationReminders(conversationId: string | null): Convers
       }
     } finally {
       setSaving(false);
-      if (!freshReadRequired) refresh();
+      if (!freshReadRequired && stillOwner()) refresh();
     }
   };
 

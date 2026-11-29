@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { startTransition, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiResponseError } from '../api';
 import type { Reminder } from '../generated/Reminder';
@@ -156,6 +157,28 @@ describe('reminder visibility and management', () => {
     fireEvent.click(toggles[0]!);
     expect(text).not.toHaveClass('reminder-card__text--clamped');
     expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('loads the new owner after a transition switch that an urgent update interrupts', async () => {
+    vi.mocked(api.listReminders).mockImplementation(async (id) => [reminder({ id: `r-${id}`, text: `${id} reminder` })]);
+    function Host() {
+      const [owner, setOwner] = useState('a');
+      const [, setTick] = useState(0);
+      return <>
+        <button type="button" onClick={() => {
+          startTransition(() => setOwner('b'));
+          setTick((tick) => tick + 1);
+        }}>switch</button>
+        <RemindersPanel conversationId={owner} />
+      </>;
+    }
+    render(<Host />);
+    await expandReminders();
+    expect(await screen.findByText('a reminder')).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'switch' })); });
+    await expandReminders();
+    expect(await screen.findByText('b reminder')).toBeInTheDocument();
+    expect(screen.queryByText('a reminder')).not.toBeInTheDocument();
   });
 
   it('makes no request without a reminder owner', async () => {
