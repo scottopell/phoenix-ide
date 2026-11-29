@@ -1,0 +1,180 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import { AlarmClock } from 'lucide-react';
+import type { Reminder } from '../generated/Reminder';
+import type { ConversationReminders, ReminderWake } from './useConversationReminders';
+import { formatReminderTime, formatReminderWakeTime, reminderLocalInput } from './reminderTime';
+import './ReminderWake.css';
+
+const STATE_ORDER = { due: 0, scheduled: 1, cancelled: 2 };
+
+function reminderWakeLabel(wake: ReminderWake): string | null {
+  switch (wake.kind) {
+    case 'none': return null;
+    case 'unknown': return 'wake unknown';
+    case 'active': return [
+      wake.dueCount > 0 && `${wake.dueCount} due`,
+      wake.next && `next wake ${formatReminderWakeTime(wake.next)}`,
+    ].filter(Boolean).join(' · ');
+  }
+}
+
+function reminderWakeTitle(handle: ConversationReminders): string {
+  const { wake } = handle;
+  const base = wake.kind === 'active' ? [
+    wake.dueCount > 0 && `${wake.dueCount} reminder${wake.dueCount === 1 ? ' is' : 's are'} due`,
+    wake.next && `next reminder wakes this conversation at ${formatReminderTime(wake.next)}`,
+  ].filter(Boolean).join('; ')
+    : wake.kind === 'unknown' ? 'Reminder state could not be loaded'
+      : 'No reminder is scheduled';
+  return handle.loadError && handle.reminders !== null ? `${base} — reminders may be out of date` : base;
+}
+
+/** Whether the status item has anything to say (or must stay reachable for an action's outcome). */
+function reminderWakeVisible(handle: ConversationReminders): boolean {
+  return handle.wake.kind !== 'none' || handle.hasPendingOutcome;
+}
+
+/** Polite live region announcing list-load failures; mounted for the conversation's lifetime. */
+export function ReminderAnnouncement({ handle }: { handle: ConversationReminders }) {
+  const message = handle.reminders !== null ? 'Reminders may be out of date' : 'Reminders not loaded';
+  return <span className="reminders-announcement" aria-live="polite" aria-atomic="true">
+    {handle.loadError && `Reminder list: ${message}`}
+  </span>;
+}
+
+function ReminderFetchStatus({ handle }: { handle: ConversationReminders }) {
+  if (!handle.loadError) return null;
+  const message = handle.reminders !== null ? 'Reminders may be out of date' : 'Reminders not loaded';
+  return <div className="reminders-fetch-status">
+    <span>{message}</span>
+    <button type="button" onClick={handle.refresh}>Retry reminders</button>
+    <details><summary>Details</summary><span>{handle.loadError}</span></details>
+  </div>;
+}
+
+/** Due and scheduled reminders with the owner's management actions. */
+export function ReminderList({ handle, readOnly }: { handle: ConversationReminders; readOnly: boolean }) {
+  const { reminders, errors, unconfirmed, confirmedChanges, edit, setEdit, saving, manage, clearError } = handle;
+  const rows = (reminders ?? [])
+    .filter((reminder) => reminder.state.kind !== 'cancelled' || confirmedChanges[reminder.id])
+    .toSorted((a, b) => STATE_ORDER[a.state.kind] - STATE_ORDER[b.state.kind] || a.due_at_us - b.due_at_us);
+  return <div className="reminder-list"
+    data-reminder-revisions={JSON.stringify(rows.map(({ id, revision }) => ({ id, revision })))}>
+    <ReminderFetchStatus handle={handle} />
+    {Object.entries(errors).map(([id, message]) => <p role="alert" key={id}>{message}</p>)}
+    {Object.entries(unconfirmed).map(([id, pending]) => <p role="alert" key={`u-${id}`}>{pending.message}</p>)}
+    {reminders !== null && rows.length === 0 && <p className="reminder-list__empty">No upcoming reminders.</p>}
+    {rows.length > 0 && <ul>{rows.map((reminder) => <ReminderCard key={reminder.id} reminder={reminder}
+      confirmed={confirmedChanges[reminder.id]} readOnly={readOnly} saving={saving}
+      editing={edit !== null && edit.reminder.id === reminder.id ? edit : null}
+      onReschedule={() => { clearError(reminder.id); setEdit({ reminder, local: reminderLocalInput(reminder), timezone: reminder.timezone, offset: '' }); }}
+      onCancel={() => { void manage(reminder, 'cancel'); }}
+      onEditChange={setEdit}
+      onSave={() => { if (edit) void manage(edit.reminder, 'reschedule'); }} />)}</ul>}
+  </div>;
+}
+
+function ReminderCard({ reminder, confirmed, readOnly, saving, editing, onReschedule, onCancel, onEditChange, onSave }: {
+  reminder: Reminder;
+  confirmed: 'cancel' | 'reschedule' | undefined;
+  readOnly: boolean;
+  saving: boolean;
+  editing: ConversationReminders['edit'];
+  onReschedule: () => void;
+  onCancel: () => void;
+  onEditChange: (edit: ConversationReminders['edit']) => void;
+  onSave: () => void;
+}) {
+  const manageable = !confirmed && reminder.state.kind === 'scheduled';
+  const readOnlyTitle = readOnly ? 'This conversation is read-only' : undefined;
+  return <li className={`reminder-card reminder-card--${reminder.state.kind}`}>
+    <span className="reminder-card__state">{confirmed
+      ? `${confirmed === 'cancel' ? 'Cancellation' : 'Reschedule'} saved — list not refreshed`
+      : reminder.state.kind === 'due' ? 'Reminder due' : reminder.state.kind === 'cancelled' ? 'Cancelled' : 'Upcoming'}</span>
+    <p>{reminder.text}</p>
+    {!confirmed && <time dateTime={new Date(reminder.due_at_us / 1000).toISOString()}>{formatReminderTime(reminder)}</time>}
+    {manageable && <div className="reminder-card__actions">
+      <button type="button" disabled={saving || readOnly} title={readOnlyTitle} onClick={onReschedule}>Reschedule</button>
+      <button type="button" disabled={saving || readOnly} title={readOnlyTitle} onClick={onCancel}>Cancel reminder</button>
+    </div>}
+    {manageable && editing && !readOnly && <form className="reminder-edit" onSubmit={(event) => { event.preventDefault(); onSave(); }}>
+      <label>Local date and time<input required type="datetime-local" step="1" value={editing.local} onChange={(event) => onEditChange({ ...editing, local: event.target.value })} /></label>
+      <label>IANA timezone<input required value={editing.timezone} onChange={(event) => onEditChange({ ...editing, timezone: event.target.value })} /></label>
+      <label>UTC offset (optional)<input placeholder="e.g. -04:00" value={editing.offset} onChange={(event) => onEditChange({ ...editing, offset: event.target.value })} /></label>
+      <span>For a time that occurs twice, choose the UTC offset shown in the validation message.</span>
+      <div className="reminder-card__actions"><button type="submit" disabled={saving}>Save reminder time</button><button type="button" disabled={saving} onClick={() => onEditChange(null)}>Dismiss</button></div>
+    </form>}
+  </li>;
+}
+
+function wakeClass(handle: ConversationReminders): string {
+  return [
+    'statebar-reminder',
+    `statebar-reminder--${handle.wake.kind}`,
+    handle.wake.kind === 'active' && handle.wake.dueCount > 0 ? 'statebar-reminder--due' : '',
+    handle.loadError ? 'statebar-reminder--stale' : '',
+  ].filter(Boolean).join(' ');
+}
+
+/** Desktop status item: one compact wake summary that opens the reminder list in a popover. */
+export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationReminders; readOnly: boolean }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverId = useId();
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { setOpen(false); triggerRef.current?.focus(); }
+    };
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  if (!open && !reminderWakeVisible(handle)) return null;
+  const label = reminderWakeLabel(handle.wake) ?? 'reminders';
+  return <div className="statebar-reminder-anchor" ref={rootRef}>
+    <button ref={triggerRef} type="button" className={wakeClass(handle)} aria-expanded={open}
+      aria-controls={popoverId} aria-haspopup="dialog" title={reminderWakeTitle(handle)}
+      onClick={() => setOpen((value) => !value)}>
+      <AlarmClock size={14} aria-hidden="true" />
+      <span>{label}</span>
+    </button>
+    <div id={popoverId} role="dialog" aria-label="Reminders" className="statebar-reminder-popover" hidden={!open}>
+      {open && <ReminderList handle={handle} readOnly={readOnly} />}
+    </div>
+  </div>;
+}
+
+/** Mobile collapsed bar: clock glyph plus the next wake time (or due marker). */
+export function ReminderWakeGlyph({ handle }: { handle: ConversationReminders }) {
+  const { wake } = handle;
+  if (wake.kind === 'none') return null;
+  const text = wake.kind === 'active' ? [
+    wake.dueCount > 0 && `${wake.dueCount} due`,
+    wake.next && formatReminderWakeTime(wake.next),
+  ].filter(Boolean).join(' · ') : '?';
+  return <span className={`${wakeClass(handle)} statebar-reminder--glyph`} title={reminderWakeTitle(handle)}
+    aria-label={reminderWakeLabel(wake) ?? undefined}>
+    <AlarmClock size={14} aria-hidden="true" />
+    <span aria-hidden="true">{text}</span>
+  </span>;
+}
+
+/** Mobile expanded drawer section holding the reminder list. */
+export function ReminderDrawerSection({ handle, readOnly }: { handle: ConversationReminders; readOnly: boolean }) {
+  if (!reminderWakeVisible(handle)) return null;
+  return <section className="statebar-mobile-section statebar-mobile-section--reminders" aria-label="Reminders">
+    <div className="statebar-reminder-drawer-heading">
+      <AlarmClock size={16} aria-hidden="true" />
+      <span>{reminderWakeLabel(handle.wake) ?? 'Reminders'}</span>
+    </div>
+    <ReminderList handle={handle} readOnly={readOnly} />
+  </section>;
+}

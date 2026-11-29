@@ -36,3 +36,28 @@ export function reminderLocalTimeHasUniqueInstant(reminder: Reminder): boolean {
   }
   return true;
 }
+
+function zonedDay(instantMs: number, timeZone: string): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .format(new Date(instantMs));
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Compact wake time in the saved zone: `HH:MM` today, `Tue HH:MM` within the
+ * next seven days, `Jan 8 HH:MM` beyond (or for an earlier day).
+ */
+export function formatReminderWakeTime(reminder: Reminder, nowMs: number = Date.now()): string {
+  const instant = reminder.due_at_us / 1000;
+  const timeZone = reminder.timezone;
+  const time = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .format(new Date(instant));
+  const day = zonedDay(instant, timeZone);
+  if (day === zonedDay(nowMs, timeZone)) return time;
+  const daysAhead = Math.round((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${zonedDay(nowMs, timeZone)}T00:00:00Z`)) / DAY_MS);
+  const prefix = daysAhead > 0 && daysAhead < 7
+    ? new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' }).format(new Date(instant))
+    : new Intl.DateTimeFormat('en-US', { timeZone, month: 'short', day: 'numeric' }).format(new Date(instant));
+  return `${prefix} ${time}`;
+}
