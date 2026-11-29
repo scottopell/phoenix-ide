@@ -1,0 +1,198 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::*;
+use crate::state_machine::ConvState;
+
+fn run(dir: &Path, args: &[&str]) {
+    let output = phoenix_core::git::test_command(&[
+        ("user.name", "Phoenix Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ])
+    .args(args)
+    .current_dir(dir)
+    .output()
+    .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    manager: Arc<RuntimeManager>,
+    product: ProductConversationId,
+    repo: PathBuf,
+    worktree: PathBuf,
+}
+
+/// An Open conversation whose WorkScope owns a detached linked worktree at
+/// `<repo>/.phoenix/worktrees/wt`, the layout Phoenix allocates.
+async fn harness(id: &str) -> Harness {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical tempdir");
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-q", "-m", "init"]);
+    let worktree = repo.join(".phoenix/worktrees/wt");
+    run(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let manager = Arc::new(crate::runtime::scope_liveness_tests::test_manager().await);
+    let conversation = manager
+        .db()
+        .create_conversation(id, id, "/tmp", true, None, None)
+        .await
+        .unwrap();
+    let scope = conversation
+        .attached_work_scope_id
+        .clone()
+        .expect("conversation has a WorkScope");
+    sqlx::query(
+        "UPDATE work_scopes SET environment_kind = 'allocated_worktree', cwd = ?2, worktree_path = ?2
+         WHERE id = ?1",
+    )
+    .bind(scope.as_str())
+    .bind(worktree.to_str().unwrap())
+    .execute(manager.db().pool())
+    .await
+    .unwrap();
+    Harness {
+        _tmp: tmp,
+        manager,
+        product: conversation.product_conversation_id,
+        repo,
+        worktree,
+    }
+}
+
+#[tokio::test]
+async fn blocked_close_changes_nothing_then_close_again_succeeds() {
+    let h = harness("host-close").await;
+    std::fs::create_dir_all(h.worktree.join("target/debug")).unwrap();
+    std::fs::write(h.worktree.join("target/debug/out"), "bin").unwrap();
+
+    let result = h
+        .manager
+        .close_product_conversation("coordinator", &h.product)
+        .await
+        .unwrap();
+    let CloseResult::Blocked { blockers, .. } = result else {
+        panic!("expected blocked, got {result:?}");
+    };
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].kind, BlockerKind::Ignored);
+    assert_eq!(blockers[0].item, "target/");
+    assert!(h.worktree.exists());
+    assert!(
+        !h.manager
+            .db()
+            .get_conversation("host-close")
+            .await
+            .unwrap()
+            .archived
+    );
+
+    std::fs::remove_dir_all(h.worktree.join("target")).unwrap();
+    assert_eq!(
+        h.manager
+            .close_product_conversation("coordinator", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::Closed
+    );
+    assert!(!h.worktree.exists());
+    assert!(!h.repo.join(".git/worktrees/wt").exists());
+    assert!(
+        h.manager
+            .db()
+            .get_conversation("host-close")
+            .await
+            .unwrap()
+            .archived
+    );
+    assert_eq!(
+        h.manager
+            .close_product_conversation("coordinator", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::AlreadyClosed
+    );
+}
+
+#[tokio::test]
+async fn working_participant_blocks_but_the_caller_does_not() {
+    let h = harness("host-busy").await;
+    h.manager
+        .db()
+        .update_conversation_state("host-busy", &ConvState::LlmRequesting { attempt: 1 })
+        .await
+        .unwrap();
+    let result = h
+        .manager
+        .close_product_conversation("coordinator", &h.product)
+        .await
+        .unwrap();
+    let CloseResult::Blocked { blockers, .. } = result else {
+        panic!("expected blocked, got {result:?}");
+    };
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].kind, BlockerKind::ConversationWorking);
+    assert!(h.worktree.exists());
+
+    assert_eq!(
+        h.manager
+            .close_product_conversation("host-busy", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::Closed
+    );
+}
+
+#[tokio::test]
+async fn repository_checkout_is_never_a_close_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let checkout = tmp.path().join("checkout");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let blocker = worktree_target("scope", &checkout).unwrap_err();
+    assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+    assert!(blocker.detail.unwrap().contains("not a linked worktree"));
+}
+
+#[test]
+fn missing_worktree_registration_is_found_in_the_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let worktree = repo.join(".phoenix/worktrees/gone");
+    run(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_dir_all(&worktree).unwrap();
+    let target = worktree_target("scope", &worktree).unwrap();
+    assert_eq!(target.admin_dir, repo.join(".git/worktrees/gone"));
+}

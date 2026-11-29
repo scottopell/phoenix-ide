@@ -1101,7 +1101,7 @@ impl RuntimeManager {
         Ok(broadcasters)
     }
 
-    fn publish_close_retirement_updates(
+    pub(super) fn publish_close_retirement_updates(
         broadcasters: Vec<crate::runtime::SseBroadcaster>,
         archived: bool,
     ) {
@@ -7546,7 +7546,7 @@ fn stop_bound_fsmonitor_with_leaf_until(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum ExternalWriterEvidence {
+pub(crate) enum ExternalWriterEvidence {
     Observed(CloseWriterObservation),
     NoPositiveEvidence,
 }
@@ -7844,7 +7844,7 @@ async fn verify_retained_worktree(
     Ok(())
 }
 
-fn quarantine_has_external_writer_until(
+pub(crate) fn quarantine_has_external_writer_until(
     path: &Path,
     deadline: std::time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {

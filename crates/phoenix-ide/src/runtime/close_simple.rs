@@ -5,15 +5,14 @@
 //! external-writer probe; this module owns inspection, the move-aside, the
 //! recheck, deletion, and move-back.
 
-// Rollout shim: no production caller until the tool surface lands (task 32007).
-#![cfg_attr(not(test), allow(dead_code))]
-
+mod host;
 mod inspect;
 #[cfg(test)]
 mod tests;
 
 use std::path::{Path, PathBuf};
 
+pub(crate) use host::{CloseError, CloseResult};
 pub(crate) use inspect::inspect_worktree;
 
 /// One Git worktree registered to an attached `WorkScope`.
@@ -45,6 +44,8 @@ pub(crate) enum BlockerKind {
     InspectionIncomplete,
     OwnedProcessStopFailed,
     RetirementPathOccupied,
+    /// Another participant of the aggregate has a running turn.
+    ConversationWorking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

@@ -93,6 +93,10 @@ pub use product_conversation_read_state::{
     ProductConversationReadStateEntry, ProductConversationUnreadReason,
 };
 pub mod retrieval;
+mod rerunnable_close;
+pub use rerunnable_close::{
+    RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseScope, RerunnableCloseTarget,
+};
 mod sqlite_native_statement;
 mod sqlite_telemetry;
 mod sqlite_workload;

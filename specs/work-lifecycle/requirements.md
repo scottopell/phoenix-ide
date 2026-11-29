@@ -197,8 +197,13 @@ WHEN a conversation's own agent requests Close and Close is blocked
 THE SYSTEM SHALL deliver the blocked result as the tool result
 AND SHALL let the conversation continue normally
 
+WHEN Close is requested while a participant of the aggregate other than the requesting transcript has a running turn
+THE SYSTEM SHALL treat that running turn as a blocker naming the participant
+AND SHALL NOT stop or cancel it as part of Close
+
 WHEN the user requests Close for a conversation whose latest turn is running
-THE SYSTEM SHALL tell the user that Close will stop that work if inspection finds no blockers before running Close
+THE SYSTEM SHALL tell the user that the running work will be stopped
+AND SHALL stop that turn before running Close
 
 WHEN Close is requested for a ProductConversation already in History
 THE SYSTEM SHALL return an "already closed" result without effect

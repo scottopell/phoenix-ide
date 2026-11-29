@@ -1,0 +1,479 @@
+//! Production Close entry point: resolves the aggregate, adapts the runtime's
+//! process registries and the host writer detectors, runs the core, and moves
+//! a closed aggregate to History (REQ-WL-002b, REQ-WL-002f, REQ-BED-029).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use phoenix_core::domain::close::ProductConversationId;
+use phoenix_core::domain::work_scope_inventory::{BrowserSessionLiveness, TmuxServerStatus};
+use phoenix_core::work_scope::{
+    EffectiveResourceAccess, ResourceScopeKey, WorkScopeRetirementOutcome,
+    WorkScopeRetirementPrecondition,
+};
+use phoenix_db::{RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseTarget};
+use phoenix_tools::bash::registry::BashTeardownGeneration;
+
+use super::{
+    Blocker, BlockerKind, CloseOutcome, OwnedProcesses, RunningOwnedProcess, WorktreeTarget,
+    WriterEvidence, WriterProbe,
+};
+use crate::db::Conversation;
+use crate::runtime::RuntimeManager;
+
+const CLOSED_OUTCOME: &str = "Closed: owned processes were stopped and the worktree was deleted. This conversation is now in History.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CloseResult {
+    Closed,
+    AlreadyClosed,
+    Blocked {
+        blockers: Vec<Blocker>,
+        running_owned_processes: Vec<RunningOwnedProcess>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum CloseError {
+    #[error("ProductConversation {0} was not found")]
+    NotFound(String),
+    #[error("Close attempt {0} from the earlier Close model still fences this conversation; finish or cancel it from the conversation's Close panel")]
+    LegacyAttemptActive(String),
+    #[error("Close storage failed: {0}")]
+    Storage(String),
+}
+
+/// One attached `WorkScope` with the participant whose authority stops its processes.
+struct ScopeExecution {
+    key: ResourceScopeKey,
+    actor: EffectiveResourceAccess,
+    conversation: Conversation,
+}
+
+impl RuntimeManager {
+    /// Run one complete Close for `product`. `caller_transcript_id` is the
+    /// transcript whose running tool call requested Close; its own turn is not
+    /// treated as work that blocks Close.
+    pub(crate) async fn close_product_conversation(
+        self: &Arc<Self>,
+        caller_transcript_id: &str,
+        product: &ProductConversationId,
+    ) -> Result<CloseResult, CloseError> {
+        let gate = self.conversation_admission(product.as_str()).await;
+        let _serialized = gate.lock().await;
+        let target = match self.db().rerunnable_close_target(product).await {
+            Ok(RerunnableCloseLookup::Open(target)) => target,
+            Ok(RerunnableCloseLookup::History) => return Ok(CloseResult::AlreadyClosed),
+            Ok(RerunnableCloseLookup::LegacyAttemptActive { attempt_id }) => {
+                return Err(CloseError::LegacyAttemptActive(attempt_id))
+            }
+            Err(crate::db::DbError::CloseFoundationNotFound(_)) => {
+                return Err(CloseError::NotFound(product.to_string()))
+            }
+            Err(error) => return Err(CloseError::Storage(error.to_string())),
+        };
+        let participants = self.close_participants(&target).await?;
+        let mut blockers = working_participants(&participants, caller_transcript_id);
+        let scopes = self.scope_executions(&target, &participants).await?;
+        let mut worktrees = Vec::new();
+        for scope in &target.scopes {
+            let Some(original) = &scope.worktree_path else {
+                continue;
+            };
+            match worktree_target(scope.scope.as_str(), original) {
+                Ok(worktree) => worktrees.push(worktree),
+                Err(blocker) => blockers.push(blocker),
+            }
+        }
+        let processes = Arc::new(HostProcesses {
+            runtime: Arc::clone(self),
+            handle: tokio::runtime::Handle::current(),
+            scopes,
+            stopped: Mutex::new(Vec::new()),
+        });
+        if !blockers.is_empty() {
+            let inspected = worktrees.clone();
+            let mut inspected =
+                tokio::task::spawn_blocking(move || super::inspect_targets(&inspected))
+                    .await
+                    .map_err(|error| CloseError::Storage(error.to_string()))?;
+            blockers.append(&mut inspected);
+            return Ok(CloseResult::Blocked {
+                blockers,
+                running_owned_processes: processes.running_async().await,
+            });
+        }
+        let core_processes = Arc::clone(&processes);
+        let outcome = tokio::task::spawn_blocking(move || {
+            super::close_worktrees(&worktrees, core_processes.as_ref(), &HostWriterProbe)
+        })
+        .await
+        .map_err(|error| CloseError::Storage(error.to_string()))?;
+        match outcome {
+            CloseOutcome::Blocked {
+                blockers,
+                running_owned_processes,
+            } => {
+                processes.reopen_after_blocked().await;
+                Ok(CloseResult::Blocked {
+                    blockers,
+                    running_owned_processes,
+                })
+            }
+            CloseOutcome::Closed => {
+                self.finish_close(product, &target).await?;
+                Ok(CloseResult::Closed)
+            }
+        }
+    }
+
+    async fn close_participants(
+        &self,
+        target: &RerunnableCloseTarget,
+    ) -> Result<Vec<Conversation>, CloseError> {
+        let mut participants = Vec::with_capacity(target.participant_ids.len());
+        for id in &target.participant_ids {
+            participants.push(
+                self.db()
+                    .get_conversation(id)
+                    .await
+                    .map_err(|error| CloseError::Storage(error.to_string()))?,
+            );
+        }
+        Ok(participants)
+    }
+
+    async fn scope_executions(
+        &self,
+        target: &RerunnableCloseTarget,
+        participants: &[Conversation],
+    ) -> Result<Vec<ScopeExecution>, CloseError> {
+        let mut executions = Vec::new();
+        for scope in &target.scopes {
+            let Some(conversation) = participants.iter().find(|participant| {
+                participant.attached_work_scope_id.as_ref() == Some(&scope.scope)
+            }) else {
+                continue;
+            };
+            let resolved =
+                crate::resource_authority::resolve_resource_authority(self.db(), conversation)
+                    .await
+                    .map_err(|error| CloseError::Storage(error.to_string()))?;
+            executions.push(ScopeExecution {
+                key: resolved.scope,
+                actor: resolved.actor,
+                conversation: conversation.clone(),
+            });
+        }
+        Ok(executions)
+    }
+
+    async fn finish_close(
+        &self,
+        product: &ProductConversationId,
+        target: &RerunnableCloseTarget,
+    ) -> Result<(), CloseError> {
+        let finish = self
+            .db()
+            .finish_rerunnable_close(product, &target.latest_transcript_id, CLOSED_OUTCOME)
+            .await
+            .map_err(|error| CloseError::Storage(error.to_string()))?;
+        let RerunnableCloseFinish::Closed {
+            archived_conversation_ids,
+        } = finish
+        else {
+            return Ok(());
+        };
+        for scope in &target.scopes {
+            let proof =
+                WorkScopeRetirementPrecondition::after_runtime_inventory_found_no_live_resource(
+                    scope.scope.clone(),
+                );
+            match self.db().retire_work_scope(proof, "closed").await {
+                Ok(
+                    WorkScopeRetirementOutcome::Retired
+                    | WorkScopeRetirementOutcome::AlreadyRetired,
+                ) => {}
+                Ok(WorkScopeRetirementOutcome::Blocked(blocker)) => {
+                    tracing::warn!(scope = %scope.scope, ?blocker, "closed conversation's WorkScope was not retired");
+                }
+                Err(error) => {
+                    tracing::warn!(scope = %scope.scope, %error, "closed conversation's WorkScope retirement failed");
+                }
+            }
+        }
+        let mut broadcasters = Vec::new();
+        for id in archived_conversation_ids {
+            if let Some(broadcaster) = self.existing_conversation_broadcaster(&id).await {
+                broadcasters.push(broadcaster);
+            }
+        }
+        Self::publish_close_retirement_updates(broadcasters, true);
+        Ok(())
+    }
+}
+
+fn working_participants(participants: &[Conversation], caller: &str) -> Vec<Blocker> {
+    participants
+        .iter()
+        .filter(|participant| participant.id != caller && participant.state.is_busy())
+        .map(|participant| Blocker {
+            scope: participant
+                .attached_work_scope_id
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            kind: BlockerKind::ConversationWorking,
+            item: participant.id.clone(),
+            detail: Some("a turn is running; stop it, then request Close again".into()),
+        })
+        .collect()
+}
+
+/// Phoenix allocates linked worktrees; a main checkout is never deletable by Close.
+fn worktree_target(scope: &str, original: &Path) -> Result<WorktreeTarget, Blocker> {
+    let unresolved = |detail: String| Blocker {
+        scope: scope.to_string(),
+        kind: BlockerKind::InspectionIncomplete,
+        item: original.display().to_string(),
+        detail: Some(detail),
+    };
+    let (Some(parent), Some(name)) = (original.parent(), original.file_name()) else {
+        return Err(unresolved("worktree path has no parent directory".into()));
+    };
+    let mut retirement_name = std::ffi::OsString::from(".");
+    retirement_name.push(name);
+    retirement_name.push(".closing");
+    let retirement = parent.join(retirement_name);
+    let admin_dir = admin_dir(original, &retirement).map_err(unresolved)?;
+    Ok(WorktreeTarget {
+        scope: scope.to_string(),
+        original: original.to_path_buf(),
+        retirement,
+        admin_dir,
+    })
+}
+
+fn admin_dir(original: &Path, retirement: &Path) -> Result<PathBuf, String> {
+    for location in [original, retirement] {
+        let dot_git = location.join(".git");
+        let Ok(metadata) = dot_git.symlink_metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            return Err(format!(
+                "{} is not a linked worktree; Close never deletes a repository checkout",
+                location.display()
+            ));
+        }
+        let text = std::fs::read_to_string(&dot_git)
+            .map_err(|error| format!("read {}: {error}", dot_git.display()))?;
+        let Some(dir) = text.trim().strip_prefix("gitdir: ") else {
+            return Err(format!("{} does not name a gitdir", dot_git.display()));
+        };
+        let dir = PathBuf::from(dir);
+        return Ok(if dir.is_absolute() {
+            dir
+        } else {
+            location.join(dir)
+        });
+    }
+    Ok(registration_naming(original).unwrap_or_else(|| {
+        tracing::debug!(worktree = %original.display(), "no Git registration found for a missing worktree");
+        original.with_extension("closing-unregistered")
+    }))
+}
+
+/// A missing worktree allocated at `<repo>/.phoenix/worktrees/<name>`: find the
+/// registration in `<repo>/.git/worktrees` whose gitdir names it.
+fn registration_naming(original: &Path) -> Option<PathBuf> {
+    let worktrees = original.parent()?;
+    let repository = worktrees.parent()?.parent()?;
+    let expected = original.join(".git");
+    std::fs::read_dir(repository.join(".git").join("worktrees"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|admin| {
+            std::fs::read_to_string(admin.join("gitdir"))
+                .is_ok_and(|gitdir| Path::new(gitdir.trim()) == expected)
+        })
+}
+
+struct HostProcesses {
+    runtime: Arc<RuntimeManager>,
+    handle: tokio::runtime::Handle,
+    scopes: Vec<ScopeExecution>,
+    stopped: Mutex<Vec<(ResourceScopeKey, Option<BashTeardownGeneration>)>>,
+}
+
+impl HostProcesses {
+    async fn running_async(&self) -> Vec<RunningOwnedProcess> {
+        let runtime = &self.runtime;
+        let mut running = Vec::new();
+        for scope in &self.scopes {
+            let inventory = phoenix_tools::work_scope_inventory::assemble_inventory(
+                &scope.key,
+                None,
+                true,
+                runtime.bash_handles(),
+                runtime.tmux_registry(),
+                runtime.browser_sessions(),
+            )
+            .await;
+            let name = scope.key.to_string();
+            let entry = |kind: &str, identity: String| RunningOwnedProcess {
+                scope: name.clone(),
+                kind: kind.into(),
+                identity,
+            };
+            for handle in inventory
+                .bash
+                .iter()
+                .filter(|handle| handle.state.is_live())
+            {
+                running.push(entry(
+                    "bash",
+                    format!("{}: {}", handle.handle_id, handle.cmd),
+                ));
+            }
+            if inventory
+                .tmux
+                .is_some_and(|tmux| tmux.status != TmuxServerStatus::Gone)
+            {
+                running.push(entry("tmux", "tmux server".into()));
+            }
+            if runtime.terminals.get(&scope.key).is_some() {
+                running.push(entry("terminal", "terminal session".into()));
+            }
+            if inventory
+                .browser
+                .is_some_and(|browser| browser.state != BrowserSessionLiveness::TornDown)
+            {
+                running.push(entry("browser", "browser session".into()));
+            }
+        }
+        running
+    }
+
+    async fn stop_async(&self) -> Result<(), String> {
+        let runtime = &self.runtime;
+        let mut failures = Vec::new();
+        for scope in &self.scopes {
+            let bash = crate::tools::bash::registry::cascade_bash_on_delete(
+                runtime.bash_handles(),
+                &scope.key,
+                &scope.actor,
+                None,
+            )
+            .await;
+            self.stopped
+                .lock()
+                .expect("Close stop record poisoned")
+                .push((scope.key.clone(), bash.teardown_generation));
+            if bash.has_failures() {
+                failures.push(format!(
+                    "bash in {}: {:?} {:?}",
+                    scope.key, bash.kill_failures, bash.scope_uncertainty
+                ));
+            }
+            let legacy_worktree_path = scope.conversation.conv_mode.worktree_path().map(Path::new);
+            let legacy_conversation_id = legacy_worktree_path
+                .is_none()
+                .then_some(scope.conversation.id.as_str());
+            let tmux = crate::tools::tmux::registry::cascade_tmux_on_delete(
+                runtime.tmux_registry(),
+                &scope.key,
+                None,
+                legacy_worktree_path,
+                legacy_conversation_id,
+            )
+            .await;
+            if let Some(error) = tmux.kill_server_error {
+                failures.push(format!("tmux in {}: {error}", scope.key));
+            }
+            crate::terminal::cascade_terminal_on_delete(&runtime.terminals, &scope.key, None).await;
+            if let Err(error) = crate::tools::browser::session::cascade_browser_on_delete(
+                runtime.browser_sessions(),
+                &scope.key,
+                &scope.actor,
+                None,
+            )
+            .await
+            {
+                failures.push(format!("browser in {}: {error}", scope.key));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
+    }
+
+    /// A blocked Close leaves the conversation Open: let it start processes again.
+    async fn reopen_after_blocked(&self) {
+        let stopped =
+            std::mem::take(&mut *self.stopped.lock().expect("Close stop record poisoned"));
+        for (key, generation) in stopped {
+            if let Some(generation) = generation {
+                self.runtime
+                    .bash_handles()
+                    .reopen_spawn_admission(&key, generation)
+                    .await;
+            }
+            self.runtime.tmux_registry().reopen_after_repair(&key).await;
+        }
+    }
+}
+
+impl OwnedProcesses for HostProcesses {
+    fn running(&self) -> Vec<RunningOwnedProcess> {
+        self.handle.block_on(self.running_async())
+    }
+
+    fn stop_all(&self) -> Result<(), String> {
+        self.handle.block_on(self.stop_async())
+    }
+}
+
+/// Positive evidence only: inspection gaps are logged and never block (REQ-WL-002e).
+struct HostWriterProbe;
+
+impl WriterProbe for HostWriterProbe {
+    fn positive_writers(&self, path: &Path) -> Vec<WriterEvidence> {
+        use crate::db::CloseWriterObservation;
+        use crate::runtime::close_retirement::ExternalWriterEvidence;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        match crate::runtime::close_retirement::quarantine_has_external_writer_until(path, deadline)
+        {
+            Ok(ExternalWriterEvidence::Observed(CloseWriterObservation::Authority {
+                process,
+                matched_path,
+                ..
+            })) => vec![WriterEvidence {
+                pid: process.pid,
+                executable: Some(process.executable.display().to_string()),
+                matched_path,
+            }],
+            Ok(ExternalWriterEvidence::Observed(CloseWriterObservation::InspectionGap {
+                detector,
+                pid,
+                reason,
+            })) => {
+                tracing::debug!(path = %path.display(), ?detector, ?pid, ?reason, "Close writer inspection gap; not a blocker");
+                Vec::new()
+            }
+            Ok(ExternalWriterEvidence::NoPositiveEvidence) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "Close writer inspection failed; not a blocker");
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;
