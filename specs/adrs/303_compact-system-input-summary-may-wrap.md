@@ -1,6 +1,6 @@
-# ADR-303: A collapsed system input's summary may wrap to two lines in the compact layout
+# ADR-303: A collapsed system input's summary may wrap to two lines on narrow screens
 
-- **Status:** Accepted
+- **Status:** Accepted; amends ADR-302
 - **Date:** 2026-11-29
 - **Affects:** REQ-CONV-023a
 
@@ -18,7 +18,7 @@ On a phone-width screen (390px) the origin label and timestamp leave roughly 190
 
 ## Decision
 
-Option 3. In the compact transcript at widths of 768px and below, the collapsed system-input row places its summary on its own line beneath the origin label and timestamp, clamped to two lines. Above that width the row remains a single line.
+Option 3. At widths of 768px and below, at either density, the collapsed system-input row places its summary on its own line beneath the origin label and timestamp, clamped to two lines. Above that width the row remains a single line.
 
 ## Consequences
 
