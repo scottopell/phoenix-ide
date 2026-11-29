@@ -12,7 +12,9 @@
 ## Where
 - `ui/src/conversation/conversationChapters.ts` (`buildConversationChapters`).
 - System-input card rendering in `ui/src/components/MessageComponents.tsx` / `EmberTrackingCard.tsx`.
-- Spec: REQ-CONV-023 chapter rule excludes machine-generated inputs (system-generated and scheduled-reminder provenance, plus subscription events) by typed provenance. Say "compact layout" rather than restating a pixel width: REQ-CONV-010 says mobile < 768px while the code's compact tier is <= 1024px, and this task should not widen that drift.
+- Spec: REQ-CONV-023 chapter rule excludes machine-generated inputs (system-generated and scheduled-reminder provenance, plus subscription events) by typed provenance. Say "compact layout" rather than restating a pixel width.
+- Spec: Ember tracking observations are `system_generated` (`crates/phoenix-db/src/coordinator_tracking.rs`), and `specs/coordinator-tracking/requirements.md` REQ-TRACK-005 keeps them as navigation stops with compact labels (`emberTrackingLabel`, `conversationChapters.test.ts` "Ember tracking chapters"). Product decision: machine-generated inputs, tracking included, are not navigation stops. Rewrite that REQ-TRACK-005 clause and `specs/coordinator-tracking/executive.md`, and record the decision in a new ADR. Message anchors stay exact.
+- The collapsed one-line card must keep captured counts and the optional captured review topic (REQ-TRACK-005).
 
 ## Done when
 Chapter tests cover each origin kind, including an `internal_conversation` opening prompt that must remain a chapter; card collapse test; captures show the strip without system chips.

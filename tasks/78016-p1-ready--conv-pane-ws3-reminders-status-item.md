@@ -4,17 +4,17 @@ The RemindersPanel ("50 due · 3 cancelled") sits above the composer at top-leve
 
 ## Behavior
 - Remove the RemindersPanel mount from the conversation composer zone.
-- Desktop: one status item. Shows the next scheduled wake when one exists and a due count when due reminders exist (both when both apply); renders nothing only when neither exists. `due` is a terminal already-fired state in reminders.allium, so it is not covered by "scheduled". Click opens a popover with due and scheduled reminders and cancel.
+- Desktop: one status item. Shows the next scheduled wake when one exists and a due count when due reminders exist (both when both apply); renders nothing only when neither exists. `due` is a terminal already-fired state in reminders.allium, so it is not covered by "scheduled". Click opens a popover with due and scheduled reminders and both actions the panel offers today, cancel and reschedule (REQ-REM-006, revision-checked). Read-only/archived (`readOnly={isArchived || readOnly}`) shows the list with actions disabled.
 - Time format: time of day for today, weekday + time within 7 days, short date beyond. `reminderTime.ts` only has full date/time formatting; add a compact formatter with tests.
 - Mobile: collapsed StateBar shows a clock glyph + next wake and/or due count; expanded drawer holds the list (next to the terminal launcher).
 
 ## Where
 - `ui/src/pages/ConversationPage.tsx` (RemindersPanel mount for root conversations).
 - `ui/src/components/StateBar.tsx` / `StateBar.css`; reuse `ui/src/reminders/reminderTime.ts`.
-- Spec `specs/reminders/requirements.md` REQ-REM-008: due reminders must stay discoverable in the compact summary, and the requirement mandates the shared collapsible-panel interaction that this task replaces; rewrite it explicitly.
+- Spec `specs/reminders/requirements.md` REQ-REM-008: due reminders must stay discoverable in the compact summary, and the requirement mandates the shared collapsible-panel interaction that this task replaces; rewrite it explicitly. Keep its other clauses: no client-clock promotion of scheduled reminders to due, background refresh takes no focus and keeps reading position, empty list reserves no row.
 
 ## Check first
-`useReminderDueNotifications` is already mounted in DesktopLayout. `useReminderRefresh` is called by RemindersPanel and coordinatorQuestions; keep refresh working for the new status item once the panel is gone.
+`useReminderDueNotifications` is already mounted in DesktopLayout. `useReminderRefresh` is called by RemindersPanel, coordinatorQuestions and `useReminderDueNotifications`; keep refresh working for the new status item once the panel is gone.
 
 ## Done when
 Panel absent from composer zone; status item tests for scheduled / none / due; reminders spec updated.

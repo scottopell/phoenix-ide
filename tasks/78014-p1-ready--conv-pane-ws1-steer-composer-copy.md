@@ -1,6 +1,6 @@
 # Conversation pane WS1: composer copy matches steering semantics
 
-Sending while the agent works is a steering message applied at the agent's next step; Stop flushes it immediately. A "queue after the whole turn" mode does not exist. The composer still says "Queue follow-up".
+Sending while the agent works is a steering message applied at the agent's next step; Stop flushes it immediately. A "queue after the whole turn" mode does not exist. Stop exists only where `canCancelConversationState` is true (not in `awaiting_llm` / `awaiting_continuation`), and `isAgentWorking` also covers `awaiting_continuation`, `awaiting_recovery` and `provisioning`; check the steering copy is truthful in each of those states against the steering drain hooks. The composer still says "Queue follow-up".
 
 ## Behavior
 - Desktop: while working, placeholder "Steer the agent…"; Send title "Steer (applied at next step) (Enter)", aria-label "Steer" (no key hint in the accessible name).

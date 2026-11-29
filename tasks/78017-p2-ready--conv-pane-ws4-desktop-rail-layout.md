@@ -6,7 +6,7 @@ On desktop the conversation is stacked vertically (chip strip, transcript, compo
 - Desktop (>1024px): grid with left rail, center column, right margin slot (margin used by WS6). Top strip removed on desktop.
 - Rail renders the same chapters, scroll-spy index and virtualizer jump command as today's strip. User prompts primary; key replies (prose chapters) and agent asks (WS5) indented and muted. Current chapter highlighted and kept in view; rail scrolls independently.
 - Desktop-narrow (1025-1279px): one-line labels. Desktop-wide: two-line labels.
-- Prose keeps ~800px reading width (REQ-CONV-014); code/tables may use the full column.
+- Prose keeps the REQ-CONV-014 reading maximum (~800px is a cap, not a guarantee); code/tables may use the full column. Tiers are viewport widths, but the conversation sidebar (REQ-CONV-016) and file explorer also take space: choose rail/margin visibility from the conversation pane's own width (container query or measured width), not the viewport alone.
 - Mobile: unchanged. Rail and strip share `ConversationNav`'s item model so labels and filters cannot drift.
 
 ## Where
