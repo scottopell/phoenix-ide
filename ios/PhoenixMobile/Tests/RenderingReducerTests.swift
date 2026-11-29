@@ -54,6 +54,8 @@ final class RenderingReducerTests: XCTestCase {
              .scheduledReminder(reminderId: "reminder-1"), "Scheduled reminder"),
             (#"{"kind":"coordinator_question_reply"}"#, .coordinatorQuestionReply, "Question reply"),
             (#"{"kind":"unknown_historical"}"#, .unknownHistorical, "Unknown input"),
+            (#"{"kind":"sub_agent_task"}"#, .subAgentTask, "Sub-agent task"),
+            (#"{"kind":"remote_api","instance_id":"aabbccdd-1234-4abc-8def-0123456789ab"}"#, .unknownHistorical, "Unknown input"),
         ]
         let base = #"{"message_id":"m1","sequence_id":1,"message_type":"user","content":{"text":"hello"}"#
         let historical = try JSONDecoder().decode(Message.self, from: Data((base + "}").utf8))
@@ -87,6 +89,7 @@ final class RenderingReducerTests: XCTestCase {
             (.subscriptionEvent(eventId: "event-1"), false),
             (.scheduledReminder(reminderId: "reminder-1"), false),
             (.coordinatorQuestionReply, false),
+            (.subAgentTask, false),
         ]
         for (origin, isHuman) in origins {
             XCTAssertEqual(origin.isUserApiInput, isHuman)
