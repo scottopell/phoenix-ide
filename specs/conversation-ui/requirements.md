@@ -138,7 +138,7 @@ WHEN user presses Shift+Enter
 THE SYSTEM SHALL insert a newline
 
 WHEN the agent is busy and accepts steering messages
-THE SYSTEM SHALL present the message action as Steer, which submits the composed message as a steering message delivered at the agent's next step (the next model request after a tool round, or turn end), not deferred until the whole turn completes
+THE SYSTEM SHALL present the message action as Steer, which submits the composed message as a steering message delivered at the next steering drain point: the next model request after a tool round, or when the agent returns to idle
 AND SHALL describe that delivery timing in the action's tooltip while keeping its accessible name "Steer"
 AND keep cancellation independently accessible when cancellation is also available
 

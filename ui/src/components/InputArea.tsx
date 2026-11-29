@@ -670,7 +670,9 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
       : convState.type === 'awaiting_llm'
         ? 'Preparing request...'
         : agentWorking
-          ? (isPhoneWidth ? 'Steer…' : 'Steer the agent…')
+          ? acceptsChatMessage
+            ? (isPhoneWidth ? 'Steer…' : 'Steer the agent…')
+            : 'Agent is busy…'
           : hint ? `${baseText} (${hint})` : baseText;
 
   // =========================================================================

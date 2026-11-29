@@ -610,6 +610,30 @@ describe('InputArea compact composer layout', () => {
     }
   });
 
+  it.each<ConversationState>([
+    { type: 'awaiting_recovery', message: 'm', recovery_kind: 'credential', resume: { type: 'conversation_turn' } },
+    { type: 'provisioning', prompt: 'hello' },
+  ])('uses a neutral busy placeholder when the working state cannot accept a steering message ($type)', (convState) => {
+    renderInput({ cwd: `conv-busy-${convState.type}`, convState, draft: '' });
+
+    expect(screen.getByRole('textbox')).toHaveAttribute('placeholder', 'Agent is busy…');
+    expect(screen.queryByRole('button', { name: 'Steer' })).not.toBeInTheDocument();
+  });
+
+  it('shows the quick action again once the agent returns to idle', () => {
+    const quickAction = { label: 'Brief me on current work', compactLabel: 'Brief me', send: () => {} };
+    const props = {
+      cwd: 'conv-quick-return', scopeKey: 'conv-quick-return', uploadConversationId: 'conv-quick-return',
+      images: [], setImages: () => {}, isOffline: false, failedMessages: [], draft: '',
+      onDraftChange: () => {}, onSend: () => {}, onCancel: () => {}, onRetry: () => {}, quickAction,
+    };
+    const { rerender } = render(<InputArea {...props} convState={{ type: 'llm_requesting', attempt: 1 }} />);
+    expect(screen.queryByRole('button', { name: 'Brief me on current work' })).not.toBeInTheDocument();
+
+    rerender(<InputArea {...props} convState={idleState} />);
+    expect(screen.getByRole('button', { name: 'Brief me on current work' })).toBeInTheDocument();
+  });
+
   it('keeps idle send copy unchanged', () => {
     renderInput({ cwd: 'conv-idle-copy', draft: '' });
 
