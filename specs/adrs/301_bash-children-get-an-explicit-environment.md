@@ -16,9 +16,8 @@ Explore bash has its own reduced environment (REQ-BASH-012), so the Work bash
 path was the outlier.
 
 Bash output is transcript content: it is persisted in SQLite and sent to the
-LLM provider. A read-only scan of the production database found the server
-password verbatim in 41 messages across ordinary conversations and
-sub-agents, including assistant messages. The OpenAI key did not appear.
+LLM provider, so any agent that prints its environment copies server secrets
+into persisted, provider-visible transcripts.
 
 The Coordinator's built-in `phoenix-api` skill deliberately relies on
 `PHOENIX_PASSWORD` being present in its bash for local API recipes, so removing
