@@ -176,6 +176,10 @@ THE SYSTEM SHALL preserve those images in the owning tool-role message
 AND SHALL preserve the original call identity, error text, and image order
 AND SHALL NOT infer multimodal tool-result support for other compatible routes
 
+WHEN a built-in Google model targets Google's own Chat Completions endpoint and tool results contain images
+THE SYSTEM SHALL send text-only tool-role messages that preserve call identity and error text
+AND SHALL deliver the images, in order and labelled with their call identity, in one user message after the uninterrupted run of tool results
+
 **Rationale:** Consistent request format enables the state machine to work with any provider.
 
 ---

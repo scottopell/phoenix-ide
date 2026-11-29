@@ -33,7 +33,7 @@ enum ChatStreamStatus { accumulating | done | failed }
 enum ChatFinishReason { stop | tool_calls | length | content_filter | other }
 enum ChatMessageRole { system | user | assistant | tool }
 enum ChatContentKind { text | image_url }
-enum ChatToolResultImageSupport { supported | unsupported }
+enum ChatToolResultImageSupport { tool_message | following_user_message | unsupported }
 
 ------------------------------------------------------------
 -- Value Types
@@ -148,8 +148,9 @@ contract ChatToolContinuation {
         -- Anthropic is_error field. Keep the original error evidence.
 
     @invariant ToolResultImagesFollowQualifiedModelRoute
-        -- Built-in Google gateway models on a configured compatible endpoint
-        -- support multimodal tool-role content. Preserve the tool-result text
+        -- Built-in Google models on a configured endpoint other than Google's
+        -- own (image_support = tool_message) accept multimodal tool-role
+        -- content. Preserve the tool-result text
         -- (including any error prefix), followed by every image in source order
         -- as image_url data URLs, within the original tool_call_id message.
         -- Omit empty text parts from multimodal results; an image-only result
@@ -159,6 +160,13 @@ contract ChatToolContinuation {
         -- or display family. External models and the public OpenAI route do
         -- not inherit this capability from Chat compatibility. Retry/restart
         -- projection preserves the same images and private signed-call replay.
+        -- Built-in Google models on host generativelanguage.googleapis.com
+        -- (image_support = following_user_message) accept only text in tool
+        -- messages. Send each tool message as plain text, possibly empty. After
+        -- the last tool message of an uninterrupted run, and before any other
+        -- message, send one user message holding, per result with images, a
+        -- text part "Images returned by tool call <id>:" and then that
+        -- result's image_url parts in order.
 
     @invariant SelectionDoesNotRewriteMessages
         -- tools describes functions the model may call on the current request;

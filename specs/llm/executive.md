@@ -73,6 +73,17 @@ specifications, dev.py tests, and API end-to-end tests. Six checks were skipped:
 four unchanged UI lanes and optional ast-grep/cargo-deny, which were unavailable.
 No production deployment is claimed.
 
+## Direct Google tool-result images (2026-11-29)
+
+On Google's own Chat Completions endpoint, tool-result images follow the tool
+messages in a user message
+([ADR-301](../adrs/301_deliver-direct-google-tool-images-in-a-user-message.md)).
+The ignored `gemini_gateway_tool_result_images` probe, pointed at that endpoint,
+passed all four Gemini 4 models in streaming and non-streaming modes. Switching
+to Gemini while the current turn holds another provider's unsigned tool calls is
+rejected by Google for a missing thought signature; Phoenix does not handle it.
+No production deployment is claimed.
+
 ## Gemini / Anthropic model-switch qualification (2026-11-23)
 
 The running development server reporting build
