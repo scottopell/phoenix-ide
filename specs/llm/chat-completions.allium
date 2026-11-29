@@ -234,7 +234,8 @@ contract ChatToolContinuation {
 --       Translates the request in source order. System segments become a
 --       system message; user and assistant text/image blocks retain order;
 --       ToolUse becomes assistant tool_calls; ToolResult becomes a tool-role
---       message whose tool_call_id is the exact model-issued ID. Unsupported
+--       message whose tool_call_id is the exact model-issued ID. Tool-result
+--       images follow ToolResultImagesFollowQualifiedModelRoute. Unsupported
 --       content is consumed only through a declared logged-drop rule.
 --       An explicit effective effort is encoded in reasoning_effort using its
 --       provider-native wire name; model-native default effort omits the field.
