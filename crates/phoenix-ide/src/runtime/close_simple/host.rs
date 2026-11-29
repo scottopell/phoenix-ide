@@ -77,9 +77,9 @@ impl RuntimeManager {
         let _product_messages = self.lock_product_message_admission(product.as_str()).await;
         let mut acceptance_order = target.participant_ids.clone();
         acceptance_order.sort();
-        let mut _acceptance = Vec::with_capacity(acceptance_order.len());
+        let mut acceptance = Vec::with_capacity(acceptance_order.len());
         for id in &acceptance_order {
-            _acceptance.push(self.lock_message_acceptance(id).await);
+            acceptance.push(self.lock_message_acceptance(id).await);
         }
         let participants = self.close_participants(&target).await?;
         let mut blockers = self
@@ -139,6 +139,7 @@ impl RuntimeManager {
             }
             CloseOutcome::Closed => {
                 self.finish_close(product, &target).await?;
+                drop(acceptance);
                 Ok(CloseResult::Closed)
             }
         }
@@ -310,14 +311,12 @@ fn admin_dir(original: &Path, retirement: &Path) -> Result<PathBuf, String> {
             location.join(dir)
         });
     }
-    match registration_naming(original)? {
-        Some(admin) => Ok(admin),
-        None => {
-            tracing::debug!(worktree = %original.display(), "missing worktree has no Git registration");
-            // No registration exists: nothing at this path can name a commit.
-            Ok(original.with_extension("closing-unregistered"))
-        }
+    if let Some(admin) = registration_naming(original)? {
+        return Ok(admin);
     }
+    tracing::debug!(worktree = %original.display(), "missing worktree has no Git registration");
+    // No registration exists: nothing at this path can name a commit.
+    Ok(original.with_extension("closing-unregistered"))
 }
 
 /// A missing worktree allocated at `<repo>/.phoenix/worktrees/<name>`: find the

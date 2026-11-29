@@ -29,7 +29,7 @@ struct Harness {
     worktree: PathBuf,
 }
 
-/// An Open conversation whose WorkScope owns a detached linked worktree at
+/// An Open conversation whose `WorkScope` owns a detached linked worktree at
 /// `<repo>/.phoenix/worktrees/wt`, the layout Phoenix allocates.
 async fn harness(id: &str) -> Harness {
     harness_at(id, false).await
@@ -57,6 +57,12 @@ async fn harness_at(id: &str, symlinked: bool) -> Harness {
             worktree.to_str().unwrap(),
         ],
     );
+    let worktree = if symlinked {
+        std::os::unix::fs::symlink(&repo, root.join("repo-link")).unwrap();
+        root.join("repo-link/.phoenix/worktrees/wt")
+    } else {
+        worktree
+    };
 
     let manager = Arc::new(crate::runtime::scope_liveness_tests::test_manager().await);
     let conversation = manager
@@ -228,7 +234,16 @@ async fn close_waits_for_a_participant_accepting_a_message() {
             .close_product_conversation("coordinator", &product)
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Close takes product admission before participant acceptance, so holding
+    // product admission proves it is now waiting on the held acceptance lock.
+    while h
+        .manager
+        .try_lock_product_message_admission(h.product.as_str())
+        .await
+        .is_some()
+    {
+        tokio::task::yield_now().await;
+    }
     assert!(
         !close.is_finished(),
         "Close must not run while a message is being accepted"

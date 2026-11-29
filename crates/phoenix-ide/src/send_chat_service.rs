@@ -242,11 +242,12 @@ impl SendChatApplicationService {
             .db
             .resolve_ordinary_product_conversation(reference)
             .await
-            .map_err(|error| match error {
-                crate::db::DbError::ConversationNotFound(_) => {
+            .map_err(|error| {
+                if matches!(error, crate::db::DbError::ConversationNotFound(_)) {
                     CloseError::NotFound(reference.to_string())
+                } else {
+                    CloseError::Storage(error.to_string())
                 }
-                error => CloseError::Storage(error.to_string()),
             })?;
         self.runtime
             .close_product_conversation(caller_transcript_id, &resolved.product_conversation_id)
