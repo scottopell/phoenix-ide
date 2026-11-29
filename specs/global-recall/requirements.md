@@ -458,7 +458,7 @@ AND SHALL NOT infer a coordination role for ordinary conversations
 
 ### REQ-GR-014: Preserve Trusted Input Attribution
 
-THE SYSTEM SHALL assign input origin at trusted server boundaries and SHALL distinguish user-facing API input, internal conversation messages, system-generated input, subscription events, and scheduled reminders.
+THE SYSTEM SHALL assign input origin at trusted server boundaries and SHALL distinguish user-facing API input, internal conversation messages, system-generated input, sub-agent opening tasks, subscription events, and scheduled reminders.
 
 WHEN reminder input is admitted
 THE SYSTEM SHALL retain its validated reminder identity through durable admission, steering, persisted history, transport, UI attribution and model-bound rendering
