@@ -35,6 +35,7 @@ use super::types::{
     UpdateAutomaticContinuationRequest,
 };
 use super::AppState;
+use super::ConflictErrorResponse;
 use crate::db::{
     DbError, ProductConversationAggregate, ProductConversationCloseAvailability,
     ProductConversationCloseUnavailableReason, ProductConversationHandoff,
@@ -94,14 +95,108 @@ fn should_retry_aggregate_close(attempt: usize, error_type: &str) -> bool {
         )
 }
 
+/// User Close (REQ-WL-002f): stop the latest transcript's running turn, then run
+/// one re-runnable Close. A blocked Close answers 409 `close_blocked` with the
+/// inventory; an aggregate still fenced by a retained-operation attempt
+/// finishes through that attempt.
 pub async fn close_product_conversation(
     State(state): State<AppState>,
     Path(reference): Path<String>,
 ) -> Result<Json<super::types::SuccessResponse>, AppError> {
+    use crate::runtime::close_simple::{CloseError, CloseResult};
+
+    let product_conversation = state
+        .db
+        .read_ordinary_product_conversation_snapshot(&reference, None, None, 1)
+        .await
+        .map_err(db_to_app)?
+        .aggregate;
+    super::handlers::cancel_active_direct_turn(
+        &state,
+        &product_conversation.latest_transcript_row_id,
+    )
+    .await?;
+    match state
+        .runtime
+        .close_product_conversation("", product_conversation.product_conversation.id())
+        .await
+    {
+        Ok(CloseResult::Closed) => Ok(Json(super::types::SuccessResponse { success: true })),
+        Ok(CloseResult::AlreadyClosed) => {
+            Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                "ProductConversation is already in History",
+                "close_already_history",
+            ))))
+        }
+        Ok(CloseResult::Blocked {
+            blockers,
+            running_owned_processes,
+        }) => Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
+            blocked_summary(&blockers, &running_owned_processes),
+            "close_blocked",
+        )))),
+        Err(CloseError::LegacyAttemptActive(_)) => {
+            Box::pin(close_legacy_attempt(&state, &reference)).await
+        }
+        Err(CloseError::NotFound(id)) => Err(AppError::NotFound(id)),
+        Err(CloseError::Storage(detail)) => Err(AppError::Internal(detail)),
+    }
+}
+
+use std::fmt::Write as _;
+
+const BLOCKED_SUMMARY_ITEMS: usize = 12;
+
+fn blocked_summary(
+    blockers: &[crate::runtime::close_simple::Blocker],
+    running: &[crate::runtime::close_simple::RunningOwnedProcess],
+) -> String {
+    let kind = |blocker: &crate::runtime::close_simple::Blocker| {
+        serde_json::to_value(blocker.kind)
+            .ok()
+            .and_then(|value| value.as_str().map(|kind| kind.replace('_', " ")))
+            .unwrap_or_default()
+    };
+    let mut items: Vec<String> = blockers
+        .iter()
+        .take(BLOCKED_SUMMARY_ITEMS)
+        .map(|blocker| match &blocker.detail {
+            Some(detail) => format!("{} {} ({detail})", kind(blocker), blocker.item),
+            None => format!("{} {}", kind(blocker), blocker.item),
+        })
+        .collect();
+    if blockers.len() > BLOCKED_SUMMARY_ITEMS {
+        items.push(format!(
+            "and {} more",
+            blockers.len() - BLOCKED_SUMMARY_ITEMS
+        ));
+    }
+    let mut summary = format!(
+        "Close is blocked; nothing was stopped, moved, or deleted. Resolve these, then Close again: {}.",
+        items.join("; ")
+    );
+    if !running.is_empty() {
+        let processes: Vec<String> = running
+            .iter()
+            .map(|process| format!("{} {}", process.kind, process.identity))
+            .collect();
+        let _ = write!(
+            summary,
+            " Running processes Close will stop once nothing blocks: {}.",
+            processes.join("; ")
+        );
+    }
+    summary
+}
+
+async fn close_legacy_attempt(
+    state: &AppState,
+    reference: &str,
+) -> Result<Json<super::types::SuccessResponse>, AppError> {
     for attempt in 0..2 {
         let product_conversation = state
             .db
-            .read_ordinary_product_conversation_snapshot(&reference, None, None, 1)
+            .read_ordinary_product_conversation_snapshot(reference, None, None, 1)
             .await
             .map_err(db_to_app)?
             .aggregate;
@@ -112,7 +207,7 @@ pub async fn close_product_conversation(
             .map_err(super::handlers::map_admission_db_error)?;
         let _admission = admission.lock().await;
         match crate::api::lifecycle_handlers::close_product_conversation_with_active_work(
-            &state,
+            state,
             &product_conversation.latest_transcript_row_id,
         )
         .await
@@ -1667,6 +1762,68 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn user_close_reports_blockers_then_closes_when_cleared() {
+        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let conversation = state
+            .db
+            .create_conversation("user-close", "user-close", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        state
+            .db
+            .update_conversation_state(
+                "user-close",
+                &crate::state_machine::ConvState::LlmRequesting { attempt: 1 },
+            )
+            .await
+            .unwrap();
+        let Err(AppError::Conflict(conflict)) =
+            close_product_conversation(State(state.clone()), Path("user-close".to_string())).await
+        else {
+            panic!("a running turn blocks Close");
+        };
+        assert_eq!(conflict.error_type, "close_blocked");
+        assert!(conflict.error.contains("conversation working user-close"));
+        assert!(conflict
+            .error
+            .contains("nothing was stopped, moved, or deleted"));
+        assert!(
+            !state
+                .db
+                .get_conversation("user-close")
+                .await
+                .unwrap()
+                .archived
+        );
+
+        state
+            .db
+            .update_conversation_state("user-close", &crate::state_machine::ConvState::Idle)
+            .await
+            .unwrap();
+        assert!(
+            close_product_conversation(State(state.clone()), Path("user-close".to_string()))
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            state
+                .db
+                .get_conversation("user-close")
+                .await
+                .unwrap()
+                .archived
+        );
+        let Err(AppError::Conflict(conflict)) =
+            close_product_conversation(State(state), Path(conversation.id)).await
+        else {
+            panic!("a second Close reports History");
+        };
+        assert_eq!(conflict.error_type, "close_already_history");
+    }
     use crate::api::handlers::{create_router, hard_delete_cascade_tests::make_test_state};
     use crate::db::{ContinuationContent, ContinueOutcome, ConvState, MessageContent};
     use phoenix_workflow::ClientTurnKey;
