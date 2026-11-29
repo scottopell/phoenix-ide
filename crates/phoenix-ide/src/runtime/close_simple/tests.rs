@@ -203,6 +203,77 @@ fn blocked_close_has_no_effects_and_lists_every_blocker_and_running_process() {
 }
 
 #[test]
+fn blockers_name_the_ignored_or_untracked_root_not_its_tracked_parent() {
+    let f = Fixture::new();
+    std::fs::write(f.wt().join(".gitignore"), "target/\nnode_modules/\n*.log\n").unwrap();
+    run(f.wt(), &["add", ".gitignore"]);
+    run(
+        f.wt(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "ignore",
+        ],
+    );
+    std::fs::create_dir_all(f.wt().join("ui/src")).unwrap();
+    std::fs::write(f.wt().join("ui/src/app.ts"), "tracked\n").unwrap();
+    run(f.wt(), &["add", "ui"]);
+    run(
+        f.wt(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "ui",
+        ],
+    );
+    std::fs::create_dir_all(f.wt().join("ui/node_modules/pkg")).unwrap();
+    std::fs::write(f.wt().join("ui/node_modules/pkg/index.js"), "x").unwrap();
+    std::fs::write(f.wt().join("ui/src/debug.log"), "x").unwrap();
+    std::fs::write(f.wt().join("ui/src/new.ts"), "x").unwrap();
+    std::fs::create_dir_all(f.wt().join("scratch/deep")).unwrap();
+    std::fs::write(f.wt().join("scratch/deep/a"), "x").unwrap();
+    let outcome = close_worktrees(
+        std::slice::from_ref(&f.target),
+        &FakeProcesses::default(),
+        &FakeProbe::default(),
+    );
+    let found: Vec<_> = kinds(&outcome)
+        .into_iter()
+        .filter(|(kind, _)| matches!(kind, BlockerKind::Ignored | BlockerKind::Untracked))
+        .collect();
+    let expected = vec![
+        (BlockerKind::Ignored, "ui/node_modules/".into()),
+        (BlockerKind::Ignored, "ui/src/debug.log".into()),
+        (BlockerKind::Untracked, "scratch/".into()),
+        (BlockerKind::Untracked, "ui/src/new.ts".into()),
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:?}");
+    for item in &expected {
+        assert!(
+            found.contains(item),
+            "missing {item:?} in {found:?}; a tracked parent such as ui/ is never a blocker item"
+        );
+    }
+}
+
+#[test]
+fn closed_message_says_what_was_deleted() {
+    assert!(super::closed_message(0).contains("there was no worktree, so nothing was deleted"));
+    assert!(super::closed_message(1).contains("the worktree was deleted"));
+    assert!(super::closed_message(2).contains("its 2 worktrees were deleted"));
+}
+
+#[test]
 fn removing_build_output_then_closing_again_succeeds() {
     let f = Fixture::new();
     std::fs::create_dir_all(f.wt().join("target/debug")).unwrap();

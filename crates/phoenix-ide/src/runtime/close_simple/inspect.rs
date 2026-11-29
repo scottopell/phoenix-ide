@@ -80,7 +80,7 @@ pub(crate) fn inspect_worktree(scope: &str, path: &Path) -> Vec<Blocker> {
             "--porcelain=v2",
             "-z",
             "--ignored=matching",
-            "--untracked-files=all",
+            "--untracked-files=normal",
             "--ignore-submodules=none",
         ],
     ) {
@@ -213,14 +213,8 @@ fn parse_status(scope: &str, root: &Path, status: &[u8]) -> Vec<Blocker> {
 }
 
 fn add_to_group(groups: &mut BTreeMap<String, Group>, root: &Path, relative: &str) {
-    let trimmed = relative.trim_end_matches('/');
-    let top = match trimmed.split_once('/') {
-        Some((first, _)) => format!("{first}/"),
-        None if relative.ends_with('/') => format!("{trimmed}/"),
-        None => trimmed.to_string(),
-    };
-    let (entries, bytes) = measure(&root.join(trimmed));
-    let group = groups.entry(top).or_default();
+    let (entries, bytes) = measure(&root.join(relative.trim_end_matches('/')));
+    let group = groups.entry(relative.to_string()).or_default();
     group.entries += entries;
     group.bytes += bytes;
 }

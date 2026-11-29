@@ -9,7 +9,7 @@ One re-runnable Close operation for a Git-backed ProductConversation. Close insp
 - `close_conversation` may be called by the conversation's own agent, its parent or Coordinator, or the user. A sub-agent cannot close its parent's conversation.
 - Every call runs from current state. Nothing from an earlier Close is retained or consulted. "Already closed" is the only replayed result.
 - Staged, unstaged, conflicted, untracked, ignored (including build), submodule, and unreachable-commit content blocks deletion. `.gitignore` is not permission to discard, and there is no force or discard option.
-- A blocked result lists every blocker across every WorkScope, groups ignored and untracked content by top-level directory, and lists running owned processes that Close would stop.
+- A blocked result lists every blocker across every WorkScope, reports ignored and untracked content by its ignored or untracked root (never a tracked parent), and lists running owned processes that Close would stop.
 - After the move aside, only positive evidence of an external writer blocks; an uninspectable process is logged, not a blocker.
 - A late blocker moves the worktree back to its original path; nothing is deleted.
 - Startup performs no Close effects. A worktree left at a retirement path is picked up by the next Close.
@@ -26,7 +26,7 @@ Every Close entry point runs the ADR-300 core (`runtime/close_simple`). A retain
 | Self-close ends the calling turn | No further tool call or LLM request after success | Partial: a History conversation's next LLM dispatch becomes a cancel (REQ-BED-029). Tool calls issued in the same round after `close_conversation` still run; Bash and browser are already stopped, but a file tool can recreate a stray directory at the deleted path |
 | Repeated request | Runs again from current state; "already closed" from History | Implemented for the Coordinator tool |
 | Blocked Close has no effects | Inspect before stopping processes | Implemented for the Coordinator tool |
-| Complete grouped inventory plus running owned processes | One result, grouped by top-level directory | Implemented for the Coordinator tool |
+| Complete grouped inventory plus running owned processes | One result, one entry per ignored or untracked root | Implemented for the Coordinator tool |
 | Running turn of another participant | Blocker naming the participant | Implemented for the Coordinator tool |
 | Move aside, recheck, delete | Rename, positive-evidence writer check, re-inspect, delete | Implemented (`close_simple::close_worktrees`) |
 | Move back on late blocker | Rename back to original path | Implemented; stopped processes stay stopped and Bash/tmux admission reopens |

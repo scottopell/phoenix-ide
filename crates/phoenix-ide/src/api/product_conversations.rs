@@ -120,7 +120,7 @@ pub(crate) async fn close_for_user(
         .close_product_conversation("", product_conversation.product_conversation.id())
         .await
     {
-        Ok(CloseResult::Closed) => Ok(Json(super::types::SuccessResponse { success: true })),
+        Ok(CloseResult::Closed { .. }) => Ok(Json(super::types::SuccessResponse { success: true })),
         Ok(CloseResult::AlreadyClosed) => {
             Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
                 "ProductConversation is already in History",
