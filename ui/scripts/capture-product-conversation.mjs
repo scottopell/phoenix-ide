@@ -501,7 +501,27 @@ async function assertCollapsedSystemInput(page, messageId, viewport, expectedSum
   const height = await toggle.evaluate(element => element.getBoundingClientRect().height);
   if (viewport.hasTouch && height < 44) throw new Error(`${messageId} collapsed tap target is ${height}px (< 44px)`);
   const rowHeight = await row.evaluate(element => element.getBoundingClientRect().height);
-  if (rowHeight > 64) throw new Error(`${messageId} collapsed system input is not one line: ${rowHeight}px`);
+  const compact = viewport.width <= 768;
+  const summaryLines = await row.locator('.system-input-summary').evaluate(element => {
+    const lineHeight = Number.parseFloat(getComputedStyle(element).lineHeight);
+    return Math.round(element.getBoundingClientRect().height / lineHeight);
+  });
+  if (!Number.isFinite(summaryLines)) throw new Error(`${messageId} collapsed summary line count is not measurable`);
+  const placement = await row.evaluate(element => {
+    const sender = element.querySelector('.system-input-toggle .message-sender').getBoundingClientRect();
+    const summaryElement = element.querySelector('.system-input-summary');
+    const summaryRect = summaryElement.getBoundingClientRect();
+    return {
+      below: summaryRect.top >= sender.bottom - 1,
+      clipped: summaryElement.scrollWidth > summaryElement.clientWidth || summaryElement.scrollHeight > summaryElement.clientHeight + 1,
+    };
+  });
+  if (placement.below !== compact) throw new Error(`${messageId} collapsed summary is ${placement.below ? 'below' : 'beside'} its origin at ${viewport.width}px`);
+  if (compact && viewport.width >= 390 && placement.clipped) throw new Error(`${messageId} collapsed summary is clipped at ${viewport.width}px`);
+  const maxSummaryLines = compact ? 2 : 1;
+  if (summaryLines > maxSummaryLines) throw new Error(`${messageId} collapsed summary spans ${summaryLines} lines (max ${maxSummaryLines})`);
+  const maxRowHeight = compact ? 76 : 64;
+  if (rowHeight > maxRowHeight) throw new Error(`${messageId} collapsed system input row is ${rowHeight}px (max ${maxRowHeight})`);
   trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
 }
 
