@@ -35,4 +35,15 @@ describe('formatReminderWakeTime', () => {
     // Same offset under another name is not a different zone for the reader.
     expect(formatReminderWakeTime(at('2030-01-01T19:30:00Z', 'Etc/UTC'), now, 'UTC')).toBe('19:30');
   });
+
+  it('compares zones at the reminder instant across a DST change', () => {
+    // Viewed on Saturday 2030-03-09 (EST) for Monday 2030-03-11 09:00 EDT, after the spring-forward.
+    const saturday = Date.parse('2030-03-09T17:00:00Z');
+    const monday = at('2030-03-11T13:00:00Z', 'America/New_York');
+    expect(formatReminderWakeTime(monday, saturday, 'America/New_York')).toBe('Mon 09:00');
+    // The marker names the zone in effect at the wake instant (EDT), not at viewing time (EST).
+    expect(formatReminderWakeTime(monday, saturday, 'America/Phoenix')).toBe('Mon 09:00 EDT');
+    // Toronto shifts with New York, so no marker even though "now" was still EST.
+    expect(formatReminderWakeTime(monday, saturday, 'America/Toronto')).toBe('Mon 09:00');
+  });
 });

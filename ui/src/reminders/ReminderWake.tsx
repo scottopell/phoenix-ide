@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { AlarmClock } from 'lucide-react';
 import type { Reminder } from '../generated/Reminder';
 import type { ConversationReminders, ReminderWake } from './useConversationReminders';
@@ -24,7 +24,7 @@ function reminderWakeTitle(handle: ConversationReminders): string {
   const { wake } = handle;
   const base = wake.kind === 'active' ? [
     wake.dueCount > 0 && `${wake.dueCount} reminder${wake.dueCount === 1 ? ' is' : 's are'} due`,
-    wake.next && `next reminder wakes this conversation at ${formatReminderTime(wake.next)}`,
+    wake.next && `next wake ${formatReminderWakeTime(wake.next)}`,
   ].filter(Boolean).join('; ')
     : wake.kind === 'unknown' ? 'Reminder state could not be loaded'
       : 'No reminder is scheduled';
@@ -114,6 +114,11 @@ function ReminderCard({ reminder, confirmed, readOnly, saving, editing, onResche
   </li>;
 }
 
+function focusFirstControl(dialog: HTMLElement | null) {
+  const first = dialog?.querySelector<HTMLElement>('button:not([disabled]), summary, input:not([disabled]), [href]');
+  (first ?? dialog)?.focus();
+}
+
 function wakeClass(handle: ConversationReminders): string {
   return [
     'statebar-reminder',
@@ -130,23 +135,34 @@ export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationR
   const triggerRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const popoverId = useId();
+  const focusInside = useRef(false);
   useEffect(() => {
     if (!open) return;
     const onPointer = (event: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        focusInside.current = false;
+        setOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onPointer);
     return () => document.removeEventListener('pointerdown', onPointer);
   }, [open]);
   useEffect(() => {
-    if (!open) return;
-    const dialog = dialogRef.current;
-    const first = dialog?.querySelector<HTMLElement>('button:not([disabled]), summary, input, [href]');
-    (first ?? dialog)?.focus();
+    if (open) focusFirstControl(dialogRef.current);
   }, [open]);
+  useLayoutEffect(() => {
+    // A focused control that unmounts (a confirmed cancel) drops focus to <body>, and a disabled
+    // one swallows keys; either way Escape no longer reaches the popover, so refocus inside it.
+    if (!open || !focusInside.current) return;
+    const active = document.activeElement;
+    const stranded = !active || active === document.body
+      || (dialogRef.current?.contains(active) === true && active.matches(':disabled'));
+    if (stranded) focusFirstControl(dialogRef.current);
+  });
   if (!open && !reminderWakeVisible(handle)) return null;
   const label = reminderWakeLabel(handle.wake) ?? 'reminders';
   const close = (returnFocus: boolean) => {
+    focusInside.current = false;
     setOpen(false);
     if (returnFocus) triggerRef.current?.focus();
   };
@@ -158,10 +174,14 @@ export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationR
       event.stopPropagation();
       close(true);
     }}
+    onFocus={() => { focusInside.current = true; }}
     onBlur={(event) => {
       // A null relatedTarget is focus lost to removal (e.g. a cancelled row's button), not a move away.
       const next = event.relatedTarget as Node | null;
-      if (open && next && !event.currentTarget.contains(next)) setOpen(false);
+      if (next && !event.currentTarget.contains(next)) {
+        focusInside.current = false;
+        if (open) setOpen(false);
+      }
     }}>
     <button ref={triggerRef} type="button" className={wakeClass(handle)} aria-expanded={open}
       aria-controls={open ? popoverId : undefined} aria-haspopup="dialog" title={reminderWakeTitle(handle)}

@@ -36,6 +36,11 @@ export interface ConversationReminders {
 
 const EMPTY = {} as const;
 
+/** A list-read failure tagged with the conversation it was read for. */
+class OwnedLoadFailure {
+  constructor(readonly owner: string, readonly failure: unknown) {}
+}
+
 function sameRows(a: Reminder[] | null, b: Reminder[]): boolean {
   return a !== null && a.length === b.length && JSON.stringify(a) === JSON.stringify(b);
 }
@@ -51,7 +56,8 @@ export function useConversationReminders(conversationId: string | null): Convers
   const [errors, setErrors] = useState<Record<string, string>>(EMPTY);
   const [unconfirmed, setUnconfirmed] = useState<Record<string, UnconfirmedMutation>>(EMPTY);
   const [edit, setEdit] = useState<ReminderEdit | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [savingOwner, setSavingOwner] = useState<string | null>(null);
+  const saving = savingOwner !== null && savingOwner === conversationId;
   const [confirmedChanges, setConfirmedChanges] = useState<Record<string, ConfirmedReminderChange>>(EMPTY);
   const changeEpoch = useRef(0);
   const ownerRef = useRef(conversationId);
@@ -70,8 +76,11 @@ export function useConversationReminders(conversationId: string | null): Convers
   const load = useCallback(async (signal: AbortSignal) => {
     const epoch = refreshVersion;
     const owner = conversationId!;
-    const rows = await api.listReminders(owner, signal);
-    return { rows, epoch, owner };
+    try {
+      return { rows: await api.listReminders(owner, signal), epoch, owner };
+    } catch (failure) {
+      throw new OwnedLoadFailure(owner, failure);
+    }
   }, [conversationId, refreshVersion]);
   const receive = useCallback(({ rows, epoch, owner }: { rows: Reminder[]; epoch: number; owner: string }) => {
     if (owner !== ownerRef.current || epoch !== changeEpoch.current) return;
@@ -92,7 +101,11 @@ export function useConversationReminders(conversationId: string | null): Convers
       return kept.length === Object.keys(previous).length ? previous : Object.fromEntries(kept);
     });
   }, []);
-  const fail = useCallback((failure: unknown) => { setLoadError(failure instanceof Error ? failure.message : 'Failed to load reminders'); }, []);
+  const fail = useCallback((tagged: unknown) => {
+    const failure = tagged instanceof OwnedLoadFailure ? tagged.failure : tagged;
+    if (tagged instanceof OwnedLoadFailure && tagged.owner !== ownerRef.current) return;
+    setLoadError(failure instanceof Error ? failure.message : 'Failed to load reminders');
+  }, []);
   const refresh = useReminderRefresh(load, receive, fail, conversationId !== null);
 
   const clearError = useCallback((id: string) => {
@@ -103,7 +116,7 @@ export function useConversationReminders(conversationId: string | null): Convers
     if (conversationId === null) return;
     const owner = conversationId;
     const stillOwner = () => ownerRef.current === owner;
-    setSaving(true);
+    setSavingOwner(owner);
     clearError(reminder.id);
     setUnconfirmed((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => id !== reminder.id)));
     let freshReadRequired = false;
@@ -136,7 +149,7 @@ export function useConversationReminders(conversationId: string | null): Convers
         setRefreshVersion((version) => version + 1);
       }
     } finally {
-      setSaving(false);
+      setSavingOwner((current) => (current === owner ? null : current));
       if (!freshReadRequired && stillOwner()) refresh();
     }
   };

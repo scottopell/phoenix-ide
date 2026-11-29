@@ -438,7 +438,8 @@ describe('StateBar next-wake reminder item', () => {
   });
 
   it('moves focus into the popover, closes on Escape from inside it, and cancels through it', async () => {
-    listReminders().mockResolvedValueOnce([reminder()]).mockResolvedValue([]);
+    const later = reminder({ id: 'rem-2', text: 'Later one', due_at_us: reminder().due_at_us + 3_600_000_000 });
+    listReminders().mockResolvedValueOnce([reminder(), later]).mockResolvedValue([later]);
     renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
     const item = await screen.findByRole('button', { name: `next wake ${WAKE()}` });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -450,10 +451,17 @@ describe('StateBar next-wake reminder item', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(item).toHaveFocus();
     fireEvent.click(item);
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel reminder' }));
+    const cancel = screen.getAllByRole('button', { name: 'Cancel reminder' })[0]!;
+    act(() => { cancel.focus(); });
+    fireEvent.click(cancel);
     await waitFor(() => expect(api.manageReminder).toHaveBeenCalledWith('conv-1', 'rem-1', 'cancel', 1, undefined));
-    expect(await screen.findByText('No upcoming reminders.')).toBeInTheDocument();
-    expect(screen.getByRole('dialog', { name: 'Reminders' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('Check the deploy')).not.toBeInTheDocument());
+    expect(cancel).not.toBeInTheDocument();
+    const after = screen.getByRole('dialog', { name: 'Reminders' });
+    await waitFor(() => expect(after.contains(document.activeElement)).toBe(true));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(document.querySelector('.statebar-reminder')).toHaveFocus();
   });
 
   it('ignores Escape outside the popover and closes when focus moves elsewhere', async () => {

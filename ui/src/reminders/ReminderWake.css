@@ -233,10 +233,6 @@ button.statebar-reminder:focus-visible {
   box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
 }
 
-.statebar-reminder-popover[hidden] {
-  display: none;
-}
-
 .statebar-reminder--glyph {
   flex-shrink: 0;
   gap: 3px;
