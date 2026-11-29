@@ -171,7 +171,6 @@
   .system-input-toggle {
     flex-wrap: wrap;
     row-gap: 0;
-    padding-block: 6px;
   }
 
   .system-input-toggle .message-time {
