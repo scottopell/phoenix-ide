@@ -187,28 +187,12 @@ async fn assert_unknown_release_custody(drop_close_before_second_writer: bool) {
         })
         .await;
 
-    let read_service = crate::api::global_read::GlobalReadService::new(
-        fixture.db.clone(),
-        Arc::new(fixture.db.fts_retriever()),
-    );
     let send_chat = Arc::new(SendChatApplicationService::new(
         fixture.db.clone(),
         Arc::clone(&backend),
     ));
-    let tools = coordinator_tools::tools(
-        read_service,
-        send_chat,
-        crate::api::work_scope_load::WorkScopeLoadService::new(
-            backend.bash_handles(),
-            crate::api::resource_monitor::ResourceMonitor::new(),
-            backend.terminals.clone(),
-        ),
-        &fixture.db,
-    );
-    let close_tool = tools
-        .into_iter()
-        .find(|tool| tool.name() == "close_conversation")
-        .expect("coordinator registration includes close_conversation");
+    let close_tool: Arc<dyn crate::tools::Tool> =
+        Arc::new(coordinator_tools::close_conversation::legacy::LegacyNativeClose(send_chat));
 
     let (event_tx, event_rx) = mpsc::channel(32);
     let actor = ConversationRuntime::new(
