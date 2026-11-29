@@ -323,7 +323,11 @@ THE watch activity surface SHALL reflect current subscription state rather than 
 
 THE SYSTEM SHALL NOT present a separate current-attention pane, open-work list, deterministic work search, cross-scope resource explorer, or Conversation/Work view selector
 
+WHILE the Coordinator agent is idle
 THE composer SHALL provide a compact action that submits a normal Coordinator message requesting a bounded whole-stack check-in and coordination pass through existing owners within verified standing authority
+
+WHILE the Coordinator agent is working
+THE composer SHALL NOT present the briefing action
 
 THE briefing action SHALL preserve the user's draft and SHALL NOT create a separate message, streaming, persistence, or cancellation path
 

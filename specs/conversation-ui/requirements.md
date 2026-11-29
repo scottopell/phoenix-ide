@@ -138,7 +138,8 @@ WHEN user presses Shift+Enter
 THE SYSTEM SHALL insert a newline
 
 WHEN the agent is busy and accepts steering messages
-THE SYSTEM SHALL present the message action as Steer, making clear the composed message is applied at the agent's next step rather than after the whole turn
+THE SYSTEM SHALL present the message action as Steer, which submits the composed message as a steering message delivered at the agent's next step (the next model request after a tool round, or turn end), not deferred until the whole turn completes
+AND SHALL describe that delivery timing in the action's tooltip while keeping its accessible name "Steer"
 AND keep cancellation independently accessible when cancellation is also available
 
 WHEN the agent is working
@@ -296,6 +297,7 @@ WHEN agent is working and cancellation is available
 THE SYSTEM SHALL show a Stop action
 AND enable user to cancel the current operation
 AND keep the Steer action available when the current state accepts steering messages
+AND deliver pending steering messages when cancellation returns the agent to idle
 
 WHEN cancellation is in progress
 THE SYSTEM SHALL show "Stopping..." state
