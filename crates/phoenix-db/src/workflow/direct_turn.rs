@@ -2,8 +2,6 @@ use super::WorkflowRepository;
 use crate::sqlite_telemetry::{SqliteOperation, SqlitePhase};
 use crate::{require_product_conversation_admission_tx, DbError, DbResult};
 use chrono::{DateTime, Utc};
-#[cfg(test)]
-use phoenix_core::domain::close::TranscriptConversationId;
 use phoenix_core::domain::db_schema::{
     ConvState, FileAttachment, ImageData, Message, MessageContent,
 };
@@ -3784,12 +3782,6 @@ async fn update_conversation_projection_tx(
     conversation: &ConversationAuthority,
     projection: &PersistedConversationProjection,
 ) -> DbResult<()> {
-    crate::native_close::fence_native_retry_sources_tx(
-        &mut tx.tx,
-        &conversation.0,
-        &projection.state,
-    )
-    .await?;
     let state_json = serde_json::to_string(&projection.state)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
     let updated = sqlx::query(
@@ -3815,12 +3807,6 @@ async fn update_conversation_state_for_adoption_tx(
     conversation: &ConversationAuthority,
     input: &MaterializeAuthoritativeTurnInput,
 ) -> DbResult<()> {
-    crate::native_close::fence_native_retry_sources_tx(
-        &mut tx.tx,
-        &conversation.0,
-        &input.accepted_state,
-    )
-    .await?;
     let state_json = serde_json::to_string(&input.accepted_state)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
     let updated = sqlx::query(
@@ -4805,50 +4791,6 @@ mod tests {
             .set_idle_coordinator_language(&coordinator.id, LlmLanguage::Caveman)
             .await
             .unwrap());
-    }
-
-    #[tokio::test]
-    async fn close_admission_fence_preserves_admitted_turn_and_refuses_the_next_one() {
-        let db = Database::open_in_memory().await.unwrap();
-        db.create_conversation("conv-fenced", "Fenced", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        let repo = WorkflowRepository::new(db.pool().clone());
-        repo.accept_authoritative_turn(&input("conv-fenced", "admitted", 1))
-            .await
-            .established()
-            .expect("acceptance durability is established")
-            .unwrap();
-
-        let product_conversation_id = db
-            .get_conversation("conv-fenced")
-            .await
-            .unwrap()
-            .product_conversation_id;
-        db.begin_close_foundation(
-            &product_conversation_id,
-            &TranscriptConversationId::parse("conv-fenced").unwrap(),
-            "direct-turn-fence",
-        )
-        .await
-        .unwrap();
-
-        let error = repo
-            .accept_authoritative_turn(&input("conv-fenced", "refused", 2))
-            .await
-            .established()
-            .expect("acceptance durability is established")
-            .unwrap_err();
-        assert!(matches!(error, DbError::CloseAdmissionFenced(_)));
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM durable_turns WHERE conversation_id = 'conv-fenced'",
-            )
-            .fetch_one(db.pool())
-            .await
-            .unwrap(),
-            1
-        );
     }
 
     #[tokio::test]

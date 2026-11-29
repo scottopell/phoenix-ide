@@ -326,14 +326,14 @@ impl Database {
             }
             let resolved = Self::resolve_ordinary_product_conversation_on(&mut tx, command.product_conversation_id.as_str()).await;
             let resolved = match resolved { Ok(value) => value, Err(DbError::ConversationNotFound(_)) => return Ok(ProductConversationRenameResult::NotFound), Err(DbError::ProductConversationUnavailable(_)) => return Ok(ProductConversationRenameResult::Unavailable), Err(error) => return Err(error) };
-            match crate::close_foundation::require_product_conversation_admission_tx(
+            match crate::product_admission::require_product_conversation_admission_tx(
                 &mut tx,
                 &resolved.requested_transcript_row_id,
             )
             .await
             {
                 Ok(_) => {}
-                Err(DbError::CloseAdmissionFenced(_) | DbError::ProductConversationUnavailable(_)) => {
+                Err(DbError::ProductConversationUnavailable(_)) => {
                     return Ok(ProductConversationRenameResult::Unavailable);
                 }
                 Err(error) => return Err(error),
@@ -1052,55 +1052,6 @@ mod tests {
                 .await,
             Err(DbError::CurrentCoordinatorRequired)
         ));
-    }
-
-    #[tokio::test]
-    async fn active_close_fence_classifies_new_rename_as_unavailable() {
-        use phoenix_core::domain::close::TranscriptConversationId;
-
-        let db = Database::open_in_memory().await.unwrap();
-        let root = db
-            .create_conversation(
-                "close-fenced-root",
-                "close-fenced-root",
-                "/tmp",
-                true,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let gc = db
-            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
-            .await
-            .unwrap();
-        let mut command = test_command(uuid::Uuid::new_v4().to_string(), 0);
-        command.product_conversation_id = root.product_conversation_id.clone();
-        command.expected_root_transcript_id = root.id.clone();
-        command.source.source_instance_id = db.instance_id().await.unwrap();
-        command.source.product_conversation_id = gc.product_conversation_id;
-        command.source.transcript_id = gc.id.clone();
-        db.begin_close_foundation(
-            &root.product_conversation_id,
-            &TranscriptConversationId::parse(root.id.clone()).unwrap(),
-            "close-attempt",
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            db.rename_product_conversation(&gc.id, &command)
-                .await
-                .established()
-                .expect("rename classification")
-                .unwrap(),
-            ProductConversationRenameResult::Unavailable,
-        );
-        assert!(db
-            .read_product_conversation_rename_receipt(&gc.id, &command.operation_id)
-            .await
-            .unwrap()
-            .is_none());
     }
 
     #[tokio::test]

@@ -2534,7 +2534,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         };
-        if !crate::close_foundation::admit_product_conversation_operation_tx(
+        if !crate::product_admission::admit_product_conversation_operation_tx(
             &mut tx,
             &published_conversation_id,
         )

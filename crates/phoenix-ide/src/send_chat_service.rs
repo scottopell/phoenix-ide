@@ -124,8 +124,6 @@ pub(crate) enum SendChatServiceError {
     FederationSendAuthorityInactive,
     #[error("conversation is busy accepting another direct turn")]
     Busy,
-    #[error("conversation is fenced by an active Close attempt")]
-    CloseAdmissionFenced,
     #[error("conversation is permanently unavailable in History")]
     HistoryUnavailable,
 }
@@ -252,62 +250,6 @@ impl SendChatApplicationService {
         self.runtime
             .close_product_conversation(caller_transcript_id, &resolved.product_conversation_id)
             .await
-    }
-
-    /// Detached tool ingress; the source actor owns live authority and settlement.
-    // Retained-operation Close has no production caller; deleted with its machinery (task 32010).
-    #[allow(dead_code)]
-    pub(crate) async fn close_conversation(
-        &self,
-        source_transcript_id: &str,
-        source: phoenix_core::domain::db_schema::SourceToolCall,
-        intent: phoenix_db::native_close::NativeCloseIntent,
-    ) -> Result<
-        crate::runtime::NativeCloseApplicationResult,
-        crate::runtime::NativeCloseApplicationError,
-    > {
-        use crate::runtime::NativeCloseApplicationResult;
-        use phoenix_db::native_close::{NativeCloseIntent, NativeCloseRunRef};
-
-        match intent {
-            NativeCloseIntent::Initial { target } => self
-                .runtime
-                .apply_native_close_initial(source_transcript_id, source, target)
-                .await
-                .map(NativeCloseApplicationResult::Initial),
-            NativeCloseIntent::Observe {
-                target,
-                attempt_id,
-                run_ordinal,
-            } => self
-                .runtime
-                .apply_native_close_observe(
-                    source_transcript_id,
-                    source,
-                    NativeCloseRunRef {
-                        target,
-                        attempt_id,
-                        run_ordinal,
-                    },
-                )
-                .await
-                .map(NativeCloseApplicationResult::Observe),
-            NativeCloseIntent::ExplicitRetry {
-                target,
-                attempt_id,
-                failed_run_ordinal,
-            } => self
-                .runtime
-                .apply_native_close_explicit_retry(
-                    source_transcript_id,
-                    source,
-                    target,
-                    attempt_id,
-                    failed_run_ordinal,
-                )
-                .await
-                .map(NativeCloseApplicationResult::ExplicitRetry),
-        }
     }
 
     pub(crate) async fn source_conversation(
@@ -744,9 +686,6 @@ impl SendChatApplicationService {
             )
             | crate::db::MessageTargetAdmission::StandaloneAvailable => {}
             crate::db::MessageTargetAdmission::Aggregate(
-                crate::db::ProductConversationAdmission::Refused(_),
-            ) => return Ok(close_admission_fenced_outcome()),
-            crate::db::MessageTargetAdmission::Aggregate(
                 crate::db::ProductConversationAdmission::History(_),
             )
             | crate::db::MessageTargetAdmission::StandaloneArchived => {
@@ -833,9 +772,6 @@ impl SendChatApplicationService {
                 .map_err(map_conversation_load_error)?
             {
                 crate::db::ProductConversationAdmission::Accepted { .. } => {}
-                crate::db::ProductConversationAdmission::Refused(_) => {
-                    return Ok(close_admission_fenced_outcome());
-                }
                 crate::db::ProductConversationAdmission::History(_) => {
                     return Ok(history_unavailable_outcome());
                 }
@@ -978,9 +914,6 @@ impl SendChatApplicationService {
             }
             Err(crate::db::DbError::FederationSendAuthorityInactive) => {
                 return Err(SendChatServiceError::FederationSendAuthorityInactive);
-            }
-            Err(crate::db::DbError::CloseAdmissionFenced(_)) => {
-                return Ok(close_admission_fenced_outcome());
             }
             Err(crate::db::DbError::ProductConversationUnavailable(_)) => {
                 return Ok(history_unavailable_outcome());
@@ -1261,9 +1194,6 @@ fn map_steering_admission_error(
     replay: &mut SendChatReplay,
 ) -> Result<SendChatOutcome, SendChatServiceError> {
     match error {
-        crate::runtime::SteeringAdmissionError::CloseAdmissionFenced => {
-            Ok(close_admission_fenced_outcome())
-        }
         crate::runtime::SteeringAdmissionError::HistoryUnavailable => {
             Ok(history_unavailable_outcome())
         }
@@ -1302,16 +1232,8 @@ fn history_unavailable_outcome() -> SendChatOutcome {
     }
 }
 
-fn close_admission_fenced_outcome() -> SendChatOutcome {
-    SendChatOutcome::Rejected {
-        message: "Conversation is closing and cannot accept new work.".to_string(),
-        code: "close_admission_fenced",
-    }
-}
-
 fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceError {
     match error {
-        crate::db::DbError::CloseAdmissionFenced(_) => SendChatServiceError::CloseAdmissionFenced,
         crate::db::DbError::ProductConversationUnavailable(_) => {
             SendChatServiceError::HistoryUnavailable
         }
@@ -1365,7 +1287,6 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
 
 fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceError {
     match error {
-        crate::db::DbError::CloseAdmissionFenced(_) => SendChatServiceError::CloseAdmissionFenced,
         crate::db::DbError::ProductConversationUnavailable(_) => {
             SendChatServiceError::HistoryUnavailable
         }
@@ -1731,13 +1652,12 @@ mod tests {
     use super::DirectTurnAcceptancePass;
     use super::{
         accepts_user_message_direct_or_steering, active_turn_fences_direct_acceptance,
-        close_admission_fenced_outcome, expand_message, generated_predecessor_context_projection,
-        lookup_durable_replay, lookup_durable_steering_replay, map_conversation_load_error,
-        map_direct_turn_accept_error, map_steering_admission_error,
-        pending_queue_fences_direct_acceptance, persisted_skill_matches, queued_retry_matches,
-        should_enqueue_steering, submitted_identity_from_request, DurableReplayOutcome,
-        MessageExpansionPolicy, SendChatOutcome, SendChatReplay, SendChatRequest,
-        SendChatServiceError,
+        expand_message, generated_predecessor_context_projection, lookup_durable_replay,
+        lookup_durable_steering_replay, map_conversation_load_error, map_direct_turn_accept_error,
+        map_steering_admission_error, pending_queue_fences_direct_acceptance,
+        persisted_skill_matches, queued_retry_matches, should_enqueue_steering,
+        submitted_identity_from_request, DurableReplayOutcome, MessageExpansionPolicy,
+        SendChatOutcome, SendChatReplay, SendChatRequest, SendChatServiceError,
     };
     use crate::api::{FileAttachment, ImageAttachment};
     use crate::db::SteeringAcceptanceFingerprint;
@@ -2030,17 +1950,6 @@ mod tests {
                 }
             ));
         }
-    }
-
-    #[test]
-    fn close_admission_fence_is_a_typed_client_rejection() {
-        assert_eq!(
-            close_admission_fenced_outcome(),
-            SendChatOutcome::Rejected {
-                message: "Conversation is closing and cannot accept new work.".to_string(),
-                code: "close_admission_fenced",
-            }
-        );
     }
 
     #[test]

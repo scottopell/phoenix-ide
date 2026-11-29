@@ -12,9 +12,6 @@ use crate::runtime::close_simple::{CloseError, CloseResult};
 use crate::send_chat_service::SendChatApplicationService;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 
-#[cfg(test)]
-pub(crate) mod legacy;
-
 pub(super) struct CloseConversation(pub Arc<SendChatApplicationService>);
 
 #[derive(Deserialize)]
