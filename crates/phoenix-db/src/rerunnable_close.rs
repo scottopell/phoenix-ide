@@ -27,6 +27,8 @@ pub struct RerunnableCloseTarget {
     pub latest_transcript_id: String,
     /// Every transcript row and subordinate conversation of the aggregate.
     pub participant_ids: Vec<String>,
+    /// Participants whose creation job has not reached a terminal status.
+    pub creating_ids: Vec<String>,
     pub scopes: Vec<RerunnableCloseScope>,
 }
 
@@ -107,6 +109,16 @@ impl Database {
         .bind(product.as_str())
         .fetch_all(&mut *tx)
         .await?;
+        let creating_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT job.conversation_id FROM conversation_creation_jobs job
+             JOIN conversations conversation ON conversation.id = job.conversation_id
+             WHERE conversation.product_conversation_id = ?1
+               AND job.status NOT IN ('ready', 'failed', 'cancelled')
+             ORDER BY job.conversation_id",
+        )
+        .bind(product.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
         let rows = sqlx::query(
             "SELECT DISTINCT scope.id, scope.environment_kind, scope.worktree_path
              FROM conversations conversation
@@ -136,6 +148,7 @@ impl Database {
         Ok(RerunnableCloseLookup::Open(RerunnableCloseTarget {
             latest_transcript_id: topology.latest.id,
             participant_ids,
+            creating_ids,
             scopes,
         }))
     }
