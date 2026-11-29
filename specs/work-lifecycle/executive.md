@@ -23,7 +23,7 @@ Every Close entry point runs the ADR-300 core (`runtime/close_simple`). A retain
 | Area | Contract | Status |
 |---|---|---|
 | Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator, the conversation's own agent, and the user (Close button, Abandon, Mark-merged, Archive, and Archive chain; the latest running turn is stopped first). Sub-agents never receive the tool (separate registry). A parent conversation closing its child is not implemented |
-| Self-close ends the calling turn | No further tool call or LLM request after success | Partial: a History conversation's next LLM dispatch becomes a cancel (REQ-BED-029). Tool calls issued in the same round after `close_conversation` still run; Bash and browser are already stopped, but a file tool can recreate a stray directory at the deleted path |
+| Self-close ends the calling turn | No further tool call or LLM request after success | Done: a self-close mixed with other tool calls in one response is rejected before any runs (`test_self_close_must_be_only_tool`), and a History conversation's next LLM dispatch becomes a cancel (REQ-BED-029) |
 | Repeated request | Runs again from current state; "already closed" from History | Implemented for the Coordinator tool |
 | Blocked Close has no effects | Inspect before stopping processes | Implemented for the Coordinator tool |
 | Complete grouped inventory plus running owned processes | One result, grouped by top-level directory | Implemented for the Coordinator tool |
