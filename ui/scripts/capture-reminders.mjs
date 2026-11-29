@@ -158,7 +158,16 @@ runSurfaceCapture({
       const list = await openReminders(page, viewport);
       const expectedText = Array.from({ length: 18 }, (_, index) => `Line ${index + 1}: review the deployment checklist, confirm the service owner, inspect the latest monitoring evidence, and record any follow-up before the scheduled release window.`).join('\n');
       assert.equal(await list.locator('.reminder-card p').textContent(), expectedText, 'open list renders exact full long text');
+      const container = await list.boundingBox();
+      assert.ok(container.y >= 0 && container.y + container.height <= viewport.height, 'reminder list container stays inside the viewport');
+      const statebar = await page.locator('#state-bar').boundingBox();
+      if (!viewport.isMobile) assert.ok(container.y + container.height <= statebar.y + 1, `desktop popover never runs under the status bar: ${JSON.stringify({ container, statebar })}`);
+      assert.match(await list.locator('.reminder-card p').getAttribute('class'), /reminder-card__text--clamped/, 'long text starts clamped');
+      const time = await list.locator('.reminder-card time').boundingBox();
+      assert.ok(time && time.y + time.height <= container.y + container.height, 'wake time visible without scrolling');
       if (id === 'compact-scheduled') {
+        const cancelBox = await list.getByRole('button', { name: 'Cancel reminder' }).boundingBox();
+        assert.ok(cancelBox && cancelBox.y + cancelBox.height <= container.y + container.height, 'row actions visible without scrolling past the text');
         await list.getByRole('button', { name: 'Reschedule' }).waitFor({ state: 'visible' });
         const cancel = list.getByRole('button', { name: 'Cancel reminder' });
         await cancel.waitFor({ state: 'visible' });
@@ -181,6 +190,9 @@ runSurfaceCapture({
       const expandedStem = `${id}--${viewport.name}--expanded`;
       await page.screenshot({ path: path.join(outDir, `${expandedStem}.png`), fullPage: false });
       await writeFile(path.join(outDir, `${expandedStem}.json`), JSON.stringify({ id, viewport, geometry: { item: await page.evaluate(rect, '.statebar-reminder'), list: await page.evaluate(rect, '.reminder-list'), composer: await page.evaluate(rect, '#input-area') } }, null, 2));
+      await list.getByRole('button', { name: 'Show full text' }).click();
+      assert.doesNotMatch(await list.locator('.reminder-card p').getAttribute('class'), /clamped/, 'in-row toggle reveals full text');
+      await page.screenshot({ path: path.join(outDir, `${id}--${viewport.name}--full-text.png`), fullPage: false });
       await closeReminders(page, viewport);
       journey.push(`${id}: compact item → refresh keeps it closed → open shows full text and correct actions → refresh keeps it open → close`);
       return true;

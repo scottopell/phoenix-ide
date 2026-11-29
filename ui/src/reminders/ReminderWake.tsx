@@ -6,6 +6,8 @@ import { formatReminderTime, formatReminderWakeTime, reminderLocalInput } from '
 import './ReminderWake.css';
 
 const STATE_ORDER = { due: 0, scheduled: 1, cancelled: 2 };
+/** Text beyond this (or any multi-line text) is clamped until the row is expanded. */
+const LONG_TEXT_CHARS = 120;
 
 function reminderWakeLabel(wake: ReminderWake): string | null {
   switch (wake.kind) {
@@ -87,11 +89,16 @@ function ReminderCard({ reminder, confirmed, readOnly, saving, editing, onResche
 }) {
   const manageable = !confirmed && reminder.state.kind === 'scheduled';
   const readOnlyTitle = readOnly ? 'This conversation is read-only' : undefined;
+  const [textExpanded, setTextExpanded] = useState(false);
+  const textId = useId();
+  const long = reminder.text.length > LONG_TEXT_CHARS || reminder.text.includes('\n');
   return <li className={`reminder-card reminder-card--${reminder.state.kind}`}>
     <span className="reminder-card__state">{confirmed
       ? `${confirmed === 'cancel' ? 'Cancellation' : 'Reschedule'} saved — list not refreshed`
       : reminder.state.kind === 'due' ? 'Reminder due' : reminder.state.kind === 'cancelled' ? 'Cancelled' : 'Upcoming'}</span>
-    <p>{reminder.text}</p>
+    <p id={textId} className={long && !textExpanded ? 'reminder-card__text reminder-card__text--clamped' : 'reminder-card__text'}>{reminder.text}</p>
+    {long && <button type="button" className="reminder-card__text-toggle" aria-expanded={textExpanded} aria-controls={textId}
+      onClick={() => setTextExpanded((value) => !value)}>{textExpanded ? 'Show less' : 'Show full text'}</button>}
     {!confirmed && <time dateTime={new Date(reminder.due_at_us / 1000).toISOString()}>{formatReminderTime(reminder)}</time>}
     {manageable && <div className="reminder-card__actions">
       <button type="button" disabled={saving || readOnly} title={readOnlyTitle} onClick={onReschedule}>Reschedule</button>

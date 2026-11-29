@@ -142,6 +142,22 @@ describe('reminder visibility and management', () => {
     expect(screen.getByRole('button', { name: 'Cancel reminder' })).toBeDisabled();
   });
 
+  it('clamps long reminder text with an in-row toggle that reveals the full text', async () => {
+    const long = Array.from({ length: 6 }, (_, index) => `Line ${index + 1}: long reminder body`).join('\n');
+    vi.mocked(api.listReminders).mockResolvedValue([reminder({ text: long }), reminder({ id: 'short', text: 'Short one' })]);
+    render(<RemindersPanel conversationId="owner" />);
+    await expandReminders();
+    const text = (await screen.findByText(/Line 1: long reminder body/)).closest('p')!;
+    expect(text).toHaveClass('reminder-card__text--clamped');
+    expect(text).toHaveTextContent('Line 6: long reminder body');
+    const toggles = screen.getAllByRole('button', { name: 'Show full text' });
+    expect(toggles).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: 'Cancel reminder' })).toHaveLength(2);
+    fireEvent.click(toggles[0]!);
+    expect(text).not.toHaveClass('reminder-card__text--clamped');
+    expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute('aria-expanded', 'true');
+  });
+
   it('makes no request without a reminder owner', async () => {
     render(<RemindersPanel conversationId={null} />);
     await act(async () => {});
