@@ -73,6 +73,17 @@ specifications, dev.py tests, and API end-to-end tests. Six checks were skipped:
 four unchanged UI lanes and optional ast-grep/cargo-deny, which were unavailable.
 No production deployment is claimed.
 
+## Direct Google tool-result images (2026-11-29)
+
+On Google's own Chat Completions endpoint, tool-result images follow the tool
+messages in a user message
+([ADR-301](../adrs/301_deliver-direct-google-tool-images-in-a-user-message.md)).
+The ignored `gemini_gateway_tool_result_images` probe, pointed at that endpoint,
+passed all four Gemini 4 models in streaming and non-streaming modes. Switching
+to Gemini while the current turn holds another provider's unsigned tool calls is
+rejected by Google for a missing thought signature; Phoenix does not handle it.
+No production deployment is claimed.
+
 ## Gemini / Anthropic model-switch qualification (2026-11-23)
 
 The running development server reporting build
@@ -187,7 +198,8 @@ existing Responses rows and canonical receipt hashes/timestamps. Provider unit
 fixtures cover late streaming signatures, immutable metadata, rewritten-owner
 rejection, and accounting for separately reported Gemini reasoning tokens.
 The built-in Gemini Chat route preserves images returned by screenshot and
-read-image tools in the owning tool-role message. Route-selection and wire
+read-image tools: in the owning tool-role message on gateway endpoints, and in a
+following user message on Google's own endpoint. Route-selection and wire
 regressions cover image ordering, error text, remapped model names, and unchanged
 text-only behavior for unqualified Chat routes; the opt-in gateway image test
 exercises the real adapter with synthetic image content and restored private replay.

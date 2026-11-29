@@ -3685,15 +3685,20 @@ pub async fn complete_streaming_chat(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatRoute {
     OpenAi,
-    Gemini,
+    GeminiGateway,
+    GeminiDirect,
     Compatible,
 }
 
+const GOOGLE_GEMINI_API_HOST: &str = "generativelanguage.googleapis.com";
+
 impl ChatRoute {
     fn for_model(spec: &ModelSpec, endpoint: Option<&str>) -> Self {
-        if endpoint.is_none_or(|url| url == "https://api.openai.com/v1/chat/completions") {
-            Self::OpenAi
-        } else if spec.source == super::models::ModelSource::BuiltIn
+        let Some(url) = endpoint.filter(|url| *url != "https://api.openai.com/v1/chat/completions")
+        else {
+            return Self::OpenAi;
+        };
+        if spec.source == super::models::ModelSource::BuiltIn
             && spec.backend == super::models::ModelBackend::OpenAIChatCompletions
             && matches!(
                 spec.id.as_str(),
@@ -3703,7 +3708,13 @@ impl ChatRoute {
                     | "google/gemini-4-argon"
             )
         {
-            Self::Gemini
+            let direct = reqwest::Url::parse(url)
+                .is_ok_and(|url| url.host_str() == Some(GOOGLE_GEMINI_API_HOST));
+            if direct {
+                Self::GeminiDirect
+            } else {
+                Self::GeminiGateway
+            }
         } else {
             Self::Compatible
         }
@@ -3754,6 +3765,9 @@ fn translate_to_chat_request_with_route(
             });
         }
     }
+
+    // Parts owed to a user message once the current run of tool messages ends.
+    let mut deferred_images: Vec<ChatContentPart> = Vec::new();
 
     for msg in &request.messages {
         let replay = request
@@ -3862,6 +3876,7 @@ fn translate_to_chat_request_with_route(
                 None
             };
 
+            flush_deferred_images(&mut messages, &mut deferred_images);
             messages.push(ChatMessage {
                 role: role.to_string(),
                 content,
@@ -3882,15 +3897,23 @@ fn translate_to_chat_request_with_route(
                 is_error,
             } = block
             {
+                let result = chat_tool_result_content(content, *is_error, images, route);
+                if !result.deferred_images.is_empty() {
+                    deferred_images.push(ChatContentPart::Text {
+                        text: format!("Images returned by tool call {tool_use_id}:"),
+                    });
+                    deferred_images.extend(result.deferred_images);
+                }
                 messages.push(ChatMessage {
                     role: "tool".to_string(),
-                    content: Some(chat_tool_result_content(content, *is_error, images, route)),
+                    content: Some(result.content),
                     tool_calls: None,
                     tool_call_id: Some(tool_use_id.clone()),
                 });
             }
         }
     }
+    flush_deferred_images(&mut messages, &mut deferred_images);
 
     let tools = if request.tool_availability.declarations().is_empty() {
         None
@@ -3927,44 +3950,74 @@ fn translate_to_chat_request_with_route(
     }
 }
 
+/// A tool result projected onto a route: the tool-role message content, plus
+/// any image parts the route only accepts in a user message.
+struct ChatToolResultProjection {
+    content: ChatContent,
+    deferred_images: Vec<ChatContentPart>,
+}
+
 fn chat_tool_result_content(
     content: &str,
     is_error: bool,
     images: &[super::types::ImageSource],
     route: ChatRoute,
-) -> ChatContent {
+) -> ChatToolResultProjection {
     let text = if is_error {
         format!("Error: {content}")
     } else {
         content.to_owned()
     };
+    let text_only = |text| ChatToolResultProjection {
+        content: ChatContent::Text(text),
+        deferred_images: Vec::new(),
+    };
     if images.is_empty() {
-        return ChatContent::Text(text);
+        return text_only(text);
     }
+    let image_parts = images.iter().map(|source| {
+        let super::types::ImageSource::Base64 { media_type, data } = source;
+        ChatContentPart::ImageUrl {
+            image_url: ChatImageUrl {
+                url: format!("data:{media_type};base64,{data}"),
+            },
+        }
+    });
     match route {
-        ChatRoute::Gemini => {
+        ChatRoute::GeminiGateway => {
             let mut parts = Vec::with_capacity(images.len() + 1);
             if !text.is_empty() {
                 parts.push(ChatContentPart::Text { text });
             }
-            parts.extend(images.iter().map(|source| {
-                let super::types::ImageSource::Base64 { media_type, data } = source;
-                ChatContentPart::ImageUrl {
-                    image_url: ChatImageUrl {
-                        url: format!("data:{media_type};base64,{data}"),
-                    },
-                }
-            }));
-            ChatContent::Parts(parts)
+            parts.extend(image_parts);
+            ChatToolResultProjection {
+                content: ChatContent::Parts(parts),
+                deferred_images: Vec::new(),
+            }
         }
+        ChatRoute::GeminiDirect => ChatToolResultProjection {
+            content: ChatContent::Text(text),
+            deferred_images: image_parts.collect(),
+        },
         ChatRoute::OpenAi | ChatRoute::Compatible => {
             tracing::debug!(
                 n = images.len(),
                 ?route,
                 "dropping images from chat completions tool result — unsupported on this route"
             );
-            ChatContent::Text(text)
+            text_only(text)
         }
+    }
+}
+
+fn flush_deferred_images(messages: &mut Vec<ChatMessage>, deferred: &mut Vec<ChatContentPart>) {
+    if !deferred.is_empty() {
+        messages.push(ChatMessage {
+            role: "user".to_string(),
+            content: Some(ChatContent::Parts(std::mem::take(deferred))),
+            tool_calls: None,
+            tool_call_id: None,
+        });
     }
 }
 
@@ -9110,7 +9163,7 @@ mod tests {
         for spec in models {
             let route =
                 ChatRoute::for_model(&spec, Some("https://gateway.example/v1/chat/completions"));
-            assert_eq!(route, ChatRoute::Gemini);
+            assert_eq!(route, ChatRoute::GeminiGateway);
             let wire = serde_json::to_value(translate_to_chat_request_with_route(
                 "custom-wire-alias",
                 &request,
@@ -9137,19 +9190,75 @@ mod tests {
             data: "image-data".into(),
         }];
         assert_eq!(
-            serde_json::to_value(chat_tool_result_content(
-                "",
-                false,
-                &images,
-                ChatRoute::Gemini
-            ))
+            serde_json::to_value(
+                chat_tool_result_content("", false, &images, ChatRoute::GeminiGateway).content
+            )
             .unwrap(),
             serde_json::json!([{"type":"image_url","image_url":{"url":"data:image/png;base64,image-data"}}])
         );
         assert_eq!(
-            serde_json::to_value(chat_tool_result_content("", false, &[], ChatRoute::Gemini))
-                .unwrap(),
+            serde_json::to_value(
+                chat_tool_result_content("", false, &[], ChatRoute::GeminiGateway).content
+            )
+            .unwrap(),
             serde_json::json!("")
+        );
+    }
+
+    #[test]
+    fn direct_google_moves_tool_images_after_the_whole_tool_result_run() {
+        let result = |id: &str, data: &str| LlmMessage {
+            source_message_id: None,
+            role: MessageRole::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: format!("loaded {id}"),
+                is_error: false,
+                images: vec![super::super::types::ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: data.into(),
+                }],
+            }],
+        };
+        let mut request = empty_request();
+        request.messages = vec![
+            result("call-1", "one"),
+            result("call-2", "two"),
+            LlmMessage {
+                source_message_id: None,
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::text("seen")],
+            },
+            result("call-3", "three"),
+        ];
+        let spec = crate::all_models()
+            .into_iter()
+            .find(|spec| spec.id == "google/gemini-4-neon")
+            .unwrap();
+        let route = ChatRoute::for_model(
+            &spec,
+            Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+        );
+        assert_eq!(route, ChatRoute::GeminiDirect);
+        let wire = serde_json::to_value(translate_to_chat_request_with_route(
+            "gemini-4-neon",
+            &request,
+            route,
+        ))
+        .unwrap();
+        let tool = |id: &str| serde_json::json!({"role":"tool","tool_call_id":id,"content":format!("loaded {id}")});
+        let label = |id: &str| serde_json::json!({"type":"text","text":format!("Images returned by tool call {id}:")});
+        let image = |data: &str| serde_json::json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}});
+        assert_eq!(
+            wire["messages"],
+            serde_json::json!([
+                tool("call-1"),
+                tool("call-2"),
+                {"role":"user","content":[label("call-1"), image("one"), label("call-2"), image("two")]},
+                {"role":"assistant","content":"seen"},
+                tool("call-3"),
+                {"role":"user","content":[label("call-3"), image("three")]},
+            ])
         );
     }
 
