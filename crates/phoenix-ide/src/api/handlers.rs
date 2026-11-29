@@ -20,10 +20,8 @@ use super::git_handlers::{
 };
 use super::global_read;
 use super::lifecycle_handlers::{
-    abandon_task, approve_fork_proposal, approve_task, cancel_close_before_retirement,
-    confirm_close_loss_retirement, confirm_close_stop_work, dismiss_fork_proposal,
-    list_fork_proposals, mark_merged, reject_task, request_changes_on_fork_proposal,
-    retry_close_retirement, task_feedback,
+    abandon_task, approve_fork_proposal, approve_task, dismiss_fork_proposal, list_fork_proposals,
+    mark_merged, reject_task, request_changes_on_fork_proposal, task_feedback,
 };
 use super::product_conversations::{
     close_product_conversation, get_product_conversation, list_product_conversation_creations,
@@ -364,22 +362,6 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/conversations/{id}/abandon-task", post(abandon_task))
         // Mark as merged (REQ-PROJ-026)
         .route("/api/conversations/{id}/mark-merged", post(mark_merged))
-        .route(
-            "/api/conversations/{id}/close/confirm-stop-work",
-            post(confirm_close_stop_work),
-        )
-        .route(
-            "/api/conversations/{id}/close/confirm-loss-retirement",
-            post(confirm_close_loss_retirement),
-        )
-        .route(
-            "/api/conversations/{id}/close/cancel-before-retirement",
-            post(cancel_close_before_retirement),
-        )
-        .route(
-            "/api/conversations/{id}/close/retry-retirement",
-            post(retry_close_retirement),
-        )
         // Lifecycle (REQ-API-006). Archive and delete are both terminal
         // transitions that run the resource-cleanup cascade (REQ-BED-032);
         // archive preserves the row, delete removes it. There is no
@@ -7037,14 +7019,7 @@ async fn archive_conversation_inner(
 ) -> Result<Json<SuccessResponse>, AppError> {
     refuse_if_chain_member(&state, &id, "archive").await?;
     refuse_if_coordinator(&state, &id, "archive").await?;
-    let admission = state
-        .runtime
-        .mutation_admission(&id)
-        .await
-        .map_err(map_admission_db_error)?;
-    let _admission_guard = admission.lock().await;
-    super::lifecycle_handlers::close_legacy_compat(&state, &id, "archive").await?;
-    Ok(Json(SuccessResponse { success: true }))
+    super::product_conversations::close_for_user(&state, &id).await
 }
 
 /// Archive cascade: same resource cleanup as hard-delete (bash kill, tmux
@@ -16329,7 +16304,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
-    async fn chat_only_close_settles_live_subordinate_before_history() {
+    async fn chat_only_close_waits_for_a_subordinate_still_being_created() {
         let state = make_test_state().await;
         let root = state
             .db
@@ -16374,34 +16349,24 @@ pub(crate) mod hard_delete_cascade_tests {
 
         let first = archive_conversation(State(state.clone()), Path(root.id.clone())).await;
         assert!(
-            matches!(first, Err(AppError::Conflict(detail)) if detail.error_type == "close_settlement_in_progress")
+            matches!(&first, Err(AppError::Conflict(detail)) if detail.error_type == "close_blocked" && detail.error.contains("chat-close-subordinate"))
         );
-        let aggregate = state
-            .db
-            .get_ordinary_product_conversation(&root.product_conversation_id)
-            .await
-            .unwrap();
+        let product = root.product_conversation_id.clone();
+        let lifecycle = |state: AppState| {
+            let product = product.clone();
+            async move {
+                state
+                    .db
+                    .get_ordinary_product_conversation(&product)
+                    .await
+                    .unwrap()
+                    .product_conversation
+                    .ordinary_lifecycle()
+            }
+        };
         assert_eq!(
-            aggregate.product_conversation.ordinary_lifecycle(),
+            lifecycle(state.clone()).await,
             Some(phoenix_core::domain::product_conversation::OrdinaryProductConversationLifecycle::Open)
-        );
-        let obligation = state
-            .db
-            .get_active_close_obligation_for_product(&root.product_conversation_id)
-            .await
-            .unwrap()
-            .expect("durable Close obligation");
-        assert_eq!(
-            obligation.phase(),
-            phoenix_core::domain::close::ClosePhase::SettlingActiveWork
-        );
-        assert_eq!(
-            state
-                .db
-                .list_close_settlement_conversation_ids(obligation.attempt_id().as_str())
-                .await
-                .unwrap(),
-            vec![root.id.clone(), "chat-close-subordinate".to_string()]
         );
 
         sqlx::query(
@@ -16413,40 +16378,15 @@ pub(crate) mod hard_delete_cascade_tests {
         .execute(state.db.pool())
         .await
         .unwrap();
-        let _response = archive_conversation(State(state.clone()), Path(root.id.clone()))
-            .await
-            .expect("retry completes durable Close");
-
-        let aggregate = state
-            .db
-            .get_ordinary_product_conversation(&root.product_conversation_id)
-            .await
-            .unwrap();
+        assert!(
+            archive_conversation(State(state.clone()), Path(root.id.clone()))
+                .await
+                .expect("Close succeeds once the subordinate is no longer being created")
+                .success
+        );
         assert_eq!(
-            aggregate.product_conversation.ordinary_lifecycle(),
+            lifecycle(state.clone()).await,
             Some(phoenix_core::domain::product_conversation::OrdinaryProductConversationLifecycle::History)
-        );
-        let outcome_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM messages
-             WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'",
-        )
-        .bind(&root.id)
-        .fetch_one(state.db.pool())
-        .await
-        .unwrap();
-        assert_eq!(outcome_count, 1);
-        let completed = state
-            .db
-            .get_close_obligation(obligation.attempt_id().as_str())
-            .await
-            .unwrap();
-        assert_eq!(
-            completed.phase(),
-            phoenix_core::domain::close::ClosePhase::Completed
-        );
-        assert_eq!(
-            completed.close_outcome(),
-            Some(phoenix_core::domain::close::CloseCompletionOutcome::Archived)
         );
     }
 
@@ -16503,7 +16443,7 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn compatibility_archive_reports_cancelled_close_instead_of_success() {
+    async fn archive_is_blocked_while_the_conversation_is_being_created() {
         let state = make_test_state().await;
         let root = state
             .db
@@ -16533,45 +16473,9 @@ pub(crate) mod hard_delete_cascade_tests {
         .await
         .unwrap();
 
-        let first = archive_conversation(State(state.clone()), Path(root.id.clone())).await;
+        let blocked = archive_conversation(State(state.clone()), Path(root.id.clone())).await;
         assert!(
-            matches!(first, Err(AppError::Conflict(detail)) if detail.error_type == "close_settlement_in_progress")
-        );
-        let obligation = state
-            .db
-            .get_active_close_obligation_for_product(&root.product_conversation_id)
-            .await
-            .unwrap()
-            .expect("active Close obligation");
-        state
-            .db
-            .request_close_settlement_cancellation(obligation.attempt_id().as_str())
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE conversation_creation_jobs
-             SET status = 'cancelled', cancelled_at = '2025-01-01T00:00:01Z',
-                 updated_at = '2025-01-01T00:00:01Z'
-             WHERE id = 'chat-close-cancel-job'",
-        )
-        .execute(state.db.pool())
-        .await
-        .unwrap();
-
-        let retry = archive_conversation(State(state.clone()), Path(root.id.clone()))
-            .await
-            .expect_err("cancelled Close is not archive success");
-        assert!(
-            matches!(retry, AppError::Conflict(detail) if detail.error_type == "close_cancelled")
-        );
-        let completed = state
-            .db
-            .get_close_obligation(obligation.attempt_id().as_str())
-            .await
-            .unwrap();
-        assert_eq!(
-            completed.close_outcome(),
-            Some(phoenix_core::domain::close::CloseCompletionOutcome::Cancelled)
+            matches!(blocked, Err(AppError::Conflict(detail)) if detail.error_type == "close_blocked" && detail.error.contains("still being created"))
         );
         assert!(!state.db.get_conversation(&root.id).await.unwrap().archived);
     }
@@ -16714,7 +16618,7 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn archive_chain_enters_durable_close_when_member_busy() {
+    async fn archive_chain_is_blocked_when_member_busy() {
         let state = make_test_state().await;
         build_chain_for_test(&state, &["cab-a", "cab-b"]).await;
         state
@@ -16728,20 +16632,11 @@ pub(crate) mod hard_delete_cascade_tests {
             axum::extract::Path("cab-a".to_string()),
         )
         .await
-        .expect_err("must request durable stop-work confirmation");
+        .expect_err("a running member blocks Close");
         match err {
-            AppError::Conflict(detail) => {
-                assert_eq!(detail.error_type, "close_stop_work_confirmation_required");
-            }
+            AppError::Conflict(detail) => assert_eq!(detail.error_type, "close_blocked"),
             other => panic!("expected 409, got {other:?}"),
         }
-        let leaf = state.db.get_conversation("cab-b").await.unwrap();
-        assert!(state
-            .db
-            .get_active_close_obligation_for_product(&leaf.product_conversation_id)
-            .await
-            .unwrap()
-            .is_some());
 
         for id in ["cab-a", "cab-b"] {
             let conv = state.db.get_conversation(id).await.expect("row preserved");

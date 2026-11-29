@@ -18,11 +18,11 @@ The governing decision is [ADR-300](../adrs/300_close-is-a-rerunnable-inspect-th
 
 ## Implementation and Qualification Status
 
-The Coordinator's and each conversation's own `close_conversation` tool, and the user Close route, run the ADR-300 core (`runtime/close_simple`). Abandon, Mark-merged, and any aggregate still fenced by a retained-operation attempt run the superseded ADR-286 machinery, which remains in the tree until it is deleted.
+Every Close entry point runs the ADR-300 core (`runtime/close_simple`). A retained-operation (ADR-286) attempt no longer fences Close: the next Close runs from current state and supersedes it. The ADR-286 tables, the admission fence that reads them, and the native retry/observe machinery remain in the tree until the second deletion slice.
 
 | Area | Contract | Status |
 |---|---|---|
-| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator, the conversation's own agent, and the user (Close button stops the latest running turn first). Sub-agents never receive the tool (separate registry). A parent conversation closing its child is not implemented. Abandon and Mark-merged still run ADR-286 |
+| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator, the conversation's own agent, and the user (Close button, Abandon, Mark-merged, Archive, and Archive chain; the latest running turn is stopped first). Sub-agents never receive the tool (separate registry). A parent conversation closing its child is not implemented |
 | Self-close ends the calling turn | No further tool call or LLM request after success | Partial: a History conversation's next LLM dispatch becomes a cancel (REQ-BED-029). Tool calls issued in the same round after `close_conversation` still run; Bash and browser are already stopped, but a file tool can recreate a stray directory at the deleted path |
 | Repeated request | Runs again from current state; "already closed" from History | Implemented for the Coordinator tool |
 | Blocked Close has no effects | Inspect before stopping processes | Implemented for the Coordinator tool |

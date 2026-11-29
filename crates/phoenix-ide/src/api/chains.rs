@@ -222,7 +222,6 @@ async fn archive_chain_boxed_body(
         .chain_members_forward(&root_id)
         .await
         .map_err(db_to_app)?;
-    let _admission_guards = lock_chain_admissions(&state, &root_id, &member_ids).await?;
     for id in &member_ids {
         super::handlers::refuse_if_coordinator(&state, id, "archive").await?;
     }
@@ -230,9 +229,7 @@ async fn archive_chain_boxed_body(
     let active_id = member_ids
         .last()
         .ok_or_else(|| AppError::NotFound("chain has no members".to_string()))?;
-    super::lifecycle_handlers::close_legacy_compat(&state, active_id, "archive chain").await?;
-
-    Ok(Json(SuccessResponse { success: true }))
+    super::product_conversations::close_for_user(&state, active_id).await
 }
 
 async fn aggregate_is_absent_after_delete_serialization(
@@ -260,19 +257,6 @@ async fn lock_aggregate_admissions(
         guards.push(admission.lock_owned().await);
     }
     guards
-}
-
-async fn lock_chain_admissions(
-    state: &AppState,
-    root_id: &str,
-    member_ids: &[String],
-) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, AppError> {
-    let root = state
-        .db
-        .get_conversation(root_id)
-        .await
-        .map_err(db_to_app)?;
-    Ok(lock_aggregate_admissions(state, root.product_conversation_id.as_str(), member_ids).await)
 }
 
 async fn refuse_busy_chain_members(

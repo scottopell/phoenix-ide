@@ -59,7 +59,7 @@ async fn finish_moves_to_history_with_outcome_once() {
 }
 
 #[tokio::test]
-async fn retained_operation_attempt_fences_the_aggregate() {
+async fn retained_operation_attempt_is_superseded() {
     let db = Database::open_in_memory().await.unwrap();
     let product = open_conversation(&db, "close-legacy").await;
     let now = Utc::now().to_rfc3339();
@@ -72,15 +72,21 @@ async fn retained_operation_attempt_fences_the_aggregate() {
     .execute(db.pool())
     .await
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         db.rerunnable_close_target(&product).await.unwrap(),
-        RerunnableCloseLookup::LegacyAttemptActive {
-            attempt_id: "legacy-attempt".to_string()
-        }
-    );
-    assert!(db
-        .finish_rerunnable_close(&product, "close-legacy", "Closed.")
-        .await
-        .is_err());
-    assert!(!db.get_conversation("close-legacy").await.unwrap().archived);
+        RerunnableCloseLookup::Open(_)
+    ));
+    assert!(matches!(
+        db.finish_rerunnable_close(&product, "close-legacy", "Closed.")
+            .await
+            .unwrap(),
+        RerunnableCloseFinish::Closed { .. }
+    ));
+    assert!(db.get_conversation("close-legacy").await.unwrap().archived);
+    assert!(matches!(
+        db.product_conversation_admission("close-legacy")
+            .await
+            .unwrap(),
+        crate::ProductConversationAdmission::History(_)
+    ));
 }

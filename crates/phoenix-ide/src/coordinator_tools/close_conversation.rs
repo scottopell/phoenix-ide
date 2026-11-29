@@ -65,7 +65,6 @@ fn output(product_conversation_id: &str, result: CloseResult) -> Value {
 fn error(error: &CloseError) -> ToolOutput {
     let code = match error {
         CloseError::NotFound(_) => "not_found",
-        CloseError::LegacyAttemptActive(_) => "legacy_close_attempt_active",
         CloseError::Storage(_) => "storage_failed",
     };
     ToolOutput::error(json!({"code": code, "message": error.to_string()}).to_string())
@@ -216,12 +215,5 @@ mod tests {
         assert_eq!(value["blockers"][0]["item"], "target/");
         assert_eq!(value["blockers"][1]["kind"], "unstaged_change");
         assert_eq!(value["running_owned_processes"][0]["kind"], "bash");
-    }
-
-    #[test]
-    fn legacy_attempt_has_its_own_code() {
-        let rendered = error(&CloseError::LegacyAttemptActive("attempt".into()));
-        let value: Value = serde_json::from_str(rendered.output()).unwrap();
-        assert_eq!(value["code"], "legacy_close_attempt_active");
     }
 }

@@ -1485,22 +1485,6 @@ impl RuntimeManager {
             .await
     }
 
-    pub(crate) async fn cancel_close_before_retirement(
-        &self,
-        attempt_id: &CloseAttemptId,
-    ) -> Result<(), String> {
-        let _execution = self
-            .close_retirement_execution
-            .lock(attempt_id.as_str())
-            .await;
-        self.cancel_close_resource_leases(attempt_id).await?;
-        self.db()
-            .cancel_close_before_retirement(attempt_id.as_str())
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
     /// Builds the exact durable request from captured scopes and their original leases.
     /// This stage does not persist, classify, repair, or release custody.
     pub(crate) async fn prepare_close_retirement_inventory(

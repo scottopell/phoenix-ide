@@ -37,8 +37,6 @@ pub(crate) enum CloseResult {
 pub(crate) enum CloseError {
     #[error("ProductConversation {0} was not found")]
     NotFound(String),
-    #[error("Close attempt {0} from the earlier Close model still fences this conversation; finish or cancel it from the conversation's Close panel")]
-    LegacyAttemptActive(String),
     #[error("Close storage failed: {0}")]
     Storage(String),
 }
@@ -64,9 +62,6 @@ impl RuntimeManager {
         let target = match self.db().rerunnable_close_target(product).await {
             Ok(RerunnableCloseLookup::Open(target)) => target,
             Ok(RerunnableCloseLookup::History) => return Ok(CloseResult::AlreadyClosed),
-            Ok(RerunnableCloseLookup::LegacyAttemptActive { attempt_id }) => {
-                return Err(CloseError::LegacyAttemptActive(attempt_id))
-            }
             Err(crate::db::DbError::CloseFoundationNotFound(_)) => {
                 return Err(CloseError::NotFound(product.to_string()))
             }

@@ -36,10 +36,6 @@ pub struct RerunnableCloseTarget {
 pub enum RerunnableCloseLookup {
     Open(RerunnableCloseTarget),
     History,
-    /// A Close attempt from the retained-operation model still fences the aggregate.
-    LegacyAttemptActive {
-        attempt_id: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,16 +46,12 @@ pub enum RerunnableCloseFinish {
     AlreadyHistory,
 }
 
-enum Lifecycle {
-    Open,
-    History,
-    LegacyAttemptActive(String),
-}
-
-async fn lifecycle_tx(
+/// A retained-operation Close attempt never fences a re-runnable Close: the
+/// new Close runs from current state and supersedes it (ADR-300).
+async fn in_history_tx(
     tx: &mut Transaction<'_, Sqlite>,
     product: &ProductConversationId,
-) -> DbResult<Lifecycle> {
+) -> DbResult<bool> {
     let lifecycle: Option<String> = sqlx::query_scalar(
         "SELECT ordinary_lifecycle FROM product_conversations WHERE id = ?1 AND kind = 'ordinary'",
     )
@@ -67,19 +59,9 @@ async fn lifecycle_tx(
     .fetch_optional(&mut **tx)
     .await?;
     match lifecycle.as_deref() {
-        None => return Err(DbError::CloseFoundationNotFound(product.to_string())),
-        Some("history") => return Ok(Lifecycle::History),
-        Some(_) => {}
+        None => Err(DbError::CloseFoundationNotFound(product.to_string())),
+        Some(lifecycle) => Ok(lifecycle == "history"),
     }
-    let legacy: Option<String> = sqlx::query_scalar(
-        "SELECT attempt_id FROM close_obligations
-         WHERE product_conversation_id = ?1
-           AND (phase <> 'completed' OR close_outcome = 'close_incomplete')",
-    )
-    .bind(product.as_str())
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(legacy.map_or(Lifecycle::Open, Lifecycle::LegacyAttemptActive))
 }
 
 impl Database {
@@ -93,12 +75,8 @@ impl Database {
         product: &ProductConversationId,
     ) -> DbResult<RerunnableCloseLookup> {
         let mut tx = self.pool.begin().await?;
-        match lifecycle_tx(&mut tx, product).await? {
-            Lifecycle::History => return Ok(RerunnableCloseLookup::History),
-            Lifecycle::LegacyAttemptActive(attempt_id) => {
-                return Ok(RerunnableCloseLookup::LegacyAttemptActive { attempt_id })
-            }
-            Lifecycle::Open => {}
+        if in_history_tx(&mut tx, product).await? {
+            return Ok(RerunnableCloseLookup::History);
         }
         let topology = read_topology_tx(&mut tx, product)
             .await?
@@ -157,8 +135,7 @@ impl Database {
     /// transaction.
     ///
     /// # Errors
-    /// Returns [`DbError`] when a retained-operation Close attempt fences the
-    /// aggregate, the aggregate is missing, or persistence fails.
+    /// Returns [`DbError`] when the aggregate is missing or persistence fails.
     pub async fn finish_rerunnable_close(
         &self,
         product: &ProductConversationId,
@@ -166,14 +143,8 @@ impl Database {
         outcome: &str,
     ) -> DbResult<RerunnableCloseFinish> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        match lifecycle_tx(&mut tx, product).await? {
-            Lifecycle::History => return Ok(RerunnableCloseFinish::AlreadyHistory),
-            Lifecycle::LegacyAttemptActive(attempt_id) => {
-                return Err(DbError::CloseFoundationConflict(format!(
-                    "Close attempt {attempt_id} still fences ProductConversation {product}"
-                )))
-            }
-            Lifecycle::Open => {}
+        if in_history_tx(&mut tx, product).await? {
+            return Ok(RerunnableCloseFinish::AlreadyHistory);
         }
         let now = Utc::now().to_rfc3339();
         let sequence: i64 = sqlx::query_scalar(
