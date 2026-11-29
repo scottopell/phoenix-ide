@@ -2848,7 +2848,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::raw_sql(include_str!("migrations/sub_agent_task_origin.sql"))
+        sqlx::query(crate::migrations::MIGRATION_193_BACKFILL)
             .execute(db.pool())
             .await
             .unwrap();
