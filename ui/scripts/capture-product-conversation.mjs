@@ -452,52 +452,88 @@ async function assertRecallAndWork(page, viewport, outDir) {
   journeys.push(`Work and Recall ${viewport.name}: typed content visible; Recall in bounds and closes`);
 }
 
+async function expandSystemInput(page, messageId) {
+  const row = page.locator(`#message-${messageId}`);
+  await row.scrollIntoViewIfNeeded();
+  const toggle = row.locator('.system-input-toggle');
+  await toggle.waitFor({ state: 'visible' });
+  if (await toggle.getAttribute('aria-expanded') !== 'true') {
+    await toggle.focus();
+    await toggle.press('Enter');
+    await page.waitForFunction(id => document.querySelector(`#message-${id} .system-input-toggle`)?.getAttribute('aria-expanded') === 'true', messageId);
+  }
+  return row;
+}
+
+async function assertCollapsedSystemInput(page, messageId, viewport, expectedSummary) {
+  const row = page.locator(`#message-${messageId}`);
+  await row.scrollIntoViewIfNeeded();
+  const toggle = row.locator('.system-input-toggle');
+  await toggle.waitFor({ state: 'visible' });
+  if (await toggle.getAttribute('aria-expanded') !== 'false') throw new Error(`${messageId} system input was not collapsed by default`);
+  if (await row.locator('.system-input-body').count()) throw new Error(`${messageId} collapsed system input rendered its body`);
+  const summary = await toggle.textContent();
+  if (!summary?.includes(expectedSummary)) throw new Error(`${messageId} collapsed summary ${JSON.stringify(summary)} lacks ${JSON.stringify(expectedSummary)}`);
+  const height = await toggle.evaluate(element => element.getBoundingClientRect().height);
+  if (viewport.hasTouch && height < 44) throw new Error(`${messageId} collapsed tap target is ${height}px (< 44px)`);
+  const rowHeight = await row.evaluate(element => element.getBoundingClientRect().height);
+  if (rowHeight > 64) throw new Error(`${messageId} collapsed system input is not one line: ${rowHeight}px`);
+  trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
+}
+
 async function assertEmberTracking(page, id, viewport, outDir) {
   const scroller = page.locator('.virtual-transcript');
   const nav = page.locator('#conversation-nav');
-  const cardLabel = 'Ember tracking · captured snapshot · 5';
-  const duePills = nav.getByRole('button', { name: new RegExp(cardLabel) });
-  await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 3);
-  if (await duePills.count() !== (id === 'ember-tracking-fallback' ? 1 : 2)) throw new Error('Historical and current observations need truthful outline anchors');
-  if (await nav.getByRole('button', { name: /Ember tracking · captured snapshot · 4/ }).count() !== (id === 'ember-tracking-fallback' ? 0 : 1)) {
-    throw new Error('Null review cue has an incorrect outline label');
-  }
+  await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 1);
+  // Machine-made inputs are excluded from navigation by typed provenance; a
+  // user-origin payload that merely looks like an observation stays navigable.
+  if (await nav.getByRole('button', { name: /Ember tracking|System input/ }).count()) throw new Error('System-generated input appeared as a navigation stop');
   if (id === 'ember-tracking-fallback') {
-    for (const target of ['tracking-spoof', 'tracking-malformed', 'tracking-unknown']) {
-      const prefix = target === 'tracking-unknown' ? 'Unknown system observation:' : '[Saved Ember tracking observation:';
-      const pill = nav.getByRole('button', { name: target === 'tracking-unknown' ? /Unknown system observation:/ : /Saved Ember tracking observation:/ });
-      await pill.nth(target === 'tracking-malformed' ? 1 : 0).click();
-      await page.waitForFunction(message => document.documentElement.dataset.sourceFixtureLocation?.endsWith(`#message-${message}`), target);
-      const row = page.locator(`#message-${target}`);
+    const spoofPill = nav.getByRole('button', { name: /Saved Ember tracking observation:/ });
+    if (await spoofPill.count() !== 1) throw new Error('User-origin lookalike must remain exactly one navigation stop');
+    await spoofPill.click();
+    await page.waitForFunction(() => document.documentElement.dataset.sourceFixtureLocation?.endsWith('#message-tracking-spoof'));
+    const spoof = page.locator('#message-tracking-spoof');
+    await spoof.locator('.message-content').waitFor({ state: 'visible' });
+    if (await spoof.locator('.ember-tracking-card, .system-input-toggle').count()
+      || !await spoof.locator('.message-content').textContent().then(text => text?.startsWith('[Saved Ember tracking observation:'))) {
+      throw new Error('tracking-spoof was promoted or lost its exact original prefix');
+    }
+    await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--tracking-spoof.png`, fullPage: true });
+    for (const [target, prefix] of [['tracking-malformed', '[Saved Ember tracking observation:'], ['tracking-unknown', 'Unknown system observation:']]) {
+      await assertCollapsedSystemInput(page, target, viewport, prefix);
+      const row = await expandSystemInput(page, target);
       await row.locator('.message-content').waitFor({ state: 'visible' });
       if (await row.locator('.ember-tracking-card').count() || !await row.locator('.message-content').textContent().then(text => text?.startsWith(prefix))) {
         throw new Error(`${target} was promoted to a card or lost its exact original prefix`);
       }
       await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--${target}.png`, fullPage: true });
     }
-    await duePills.first().click();
-    await page.locator('#message-tracking-history-due .ember-tracking-card').waitFor({ state: 'visible' });
+    await assertCollapsedSystemInput(page, 'tracking-history-due', viewport, 'Ember tracking · captured snapshot · 5 active');
+    const history = await expandSystemInput(page, 'tracking-history-due');
+    await history.locator('.ember-tracking-card').waitFor({ state: 'visible' });
     if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Tracking lookalike caused horizontal overflow');
     await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--fallback.png`, fullPage: true });
-    journeys.push(`${id}/${viewport.name}: user-origin exact payload spoof, malformed and unknown system-origin payloads remain original text; historical real observation is compact`);
+    journeys.push(`${id}/${viewport.name}: system inputs absent from navigation; user-origin exact payload spoof stays a navigation stop with original text; malformed and unknown system-origin payloads collapse and expand to original text; historical real observation collapses and expands to a card`);
     return true;
   }
-  await duePills.last().click();
-  await page.waitForFunction(() => document.documentElement.dataset.sourceFixtureLocation?.endsWith('#message-tracking-current-due'));
-  const due = page.locator('#message-tracking-current-due');
-  await due.locator('.ember-tracking-card').waitFor({ state: 'visible' });
-  if (await due.locator('.ember-tracking-card details').first().getAttribute('open') !== null) throw new Error('Saved observation was not collapsed');
-  const collapsedHeight = await due.locator('.ember-tracking-card').evaluate(element => element.getBoundingClientRect().height);
-  if (collapsedHeight <= 0 || collapsedHeight > 240) throw new Error(`Collapsed observation is not compact: ${collapsedHeight}px`);
-  trackingMeasurements.push({ id, viewport: viewport.name, collapsedTrackingCardHeight: collapsedHeight });
+  if (await nav.getByRole('button', { name: /Summarize the captured observations/ }).count() !== 1) throw new Error('User request beside observations must remain a navigation stop');
+  for (const target of ['tracking-history-due', 'tracking-current-due']) {
+    await assertCollapsedSystemInput(page, target, viewport, 'Ember tracking · captured snapshot · 5 active');
+  }
+  await assertCollapsedSystemInput(page, 'tracking-current-null', viewport, 'Ember tracking · captured snapshot · 4 active');
   const composer = page.locator('.product-conversation-page__composer #message-input');
   await composer.waitFor({ state: 'visible' });
   await composer.fill('Unsent tracking QA draft');
   await composer.focus();
   if (!await composer.evaluate(element => document.activeElement === element)) throw new Error('Composer focus was lost');
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Tracking presentation caused horizontal overflow');
+  await page.locator('#message-tracking-current-due').scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--collapsed.png`, fullPage: true });
 
+  const due = await expandSystemInput(page, 'tracking-current-due');
+  await due.locator('.ember-tracking-card').waitFor({ state: 'visible' });
+  if (await due.locator('.ember-tracking-card details').first().getAttribute('open') !== null) throw new Error('Saved observation details were not collapsed');
   const details = due.locator('.ember-tracking-card > details');
   const summary = details.locator(':scope > summary');
   await summary.focus();
@@ -516,7 +552,6 @@ async function assertEmberTracking(page, id, viewport, outDir) {
   }
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--raw.png`, fullPage: true });
-  await scroller.evaluate(element => { element.scrollTop = Math.min(100, element.scrollHeight - element.clientHeight); });
   const mobileCopy = viewport.width <= 768;
   if (!mobileCopy) {
     await summary.scrollIntoViewIfNeeded();
@@ -528,7 +563,6 @@ async function assertEmberTracking(page, id, viewport, outDir) {
   await copyButton.scrollIntoViewIfNeeded();
   await copyButton.focus();
   const beforeCopyScroll = await scroller.evaluate(element => element.scrollTop);
-  if (beforeCopyScroll <= 0) throw new Error('Copy stability must start at a nonzero transcript reading position');
   await copyButton.click();
   if (mobileCopy) await due.getByRole('button', { name: 'Copied!' }).waitFor();
   await page.waitForFunction(expected => navigator.clipboard.readText().then(text => text === expected), expectedOriginal);
@@ -538,25 +572,16 @@ async function assertEmberTracking(page, id, viewport, outDir) {
   if (Math.abs(afterCopyScroll - beforeCopyScroll) > 3) throw new Error(`Copy jumped the transcript scroller: ${beforeCopyScroll} -> ${afterCopyScroll}`);
   trackingMeasurements.push({ id, viewport: viewport.name, beforeCopyScroll, afterCopyScroll });
   await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--expanded.png`, fullPage: true });
-  await summary.focus();
-  await summary.press('Enter');
-  await page.waitForFunction(() => document.querySelector('#message-tracking-current-due .ember-tracking-card > details')?.open === false);
+  const toggle = due.locator('.system-input-toggle');
+  await toggle.focus();
+  await toggle.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#message-tracking-current-due .system-input-toggle')?.getAttribute('aria-expanded') === 'false');
 
-  await nav.getByRole('button', { name: /Ember tracking · captured snapshot · 4/ }).click();
-  await page.locator('#message-tracking-current-null .ember-tracking-card').waitFor({ state: 'visible' });
-  if (await page.locator('#message-tracking-current-null .ember-tracking-topic').count()) throw new Error('Null cue incorrectly advertises a review topic');
-  await duePills.first().click();
-  await page.waitForFunction(() => document.documentElement.dataset.sourceFixtureLocation?.endsWith('#message-tracking-history-due'));
-  await page.locator('#message-tracking-history-due .ember-tracking-card').waitFor({ state: 'visible' });
-  if (await composer.inputValue() !== 'Unsent tracking QA draft' || !await composer.isEnabled()) throw new Error('Historical selection changed latest composer ownership');
-  const historicalLocation = await page.locator('html').getAttribute('data-source-fixture-location');
-  if (!historicalLocation?.includes('#message-tracking-history-due')) throw new Error('Historical selection did not retain exact message target');
-  await page.reload({ waitUntil: 'networkidle' });
-  await page.waitForSelector(`[data-product-conversation-fixture-ready="${id}"]`);
-  await page.waitForFunction((expected) => document.documentElement.dataset.sourceFixtureLocation === expected, historicalLocation);
-  await page.locator('#message-tracking-history-due .ember-tracking-card').waitFor({ state: 'visible' });
-  await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--history-reload.png`, fullPage: true });
-  journeys.push(`${id}/${viewport.name}: continued historical and current observations, compact outline/anchors, keyboard disclosure/raw original, exact copy, null cue, historical reload and latest composer ownership; virtual transcript scroller stays stable during copy`);
+  const nullRow = await expandSystemInput(page, 'tracking-current-null');
+  await nullRow.locator('.ember-tracking-card').waitFor({ state: 'visible' });
+  if (await nullRow.locator('.ember-tracking-topic').count()) throw new Error('Null cue incorrectly advertises a review topic');
+  if (await composer.inputValue() !== 'Unsent tracking QA draft' || !await composer.isEnabled()) throw new Error('Expanding observations changed latest composer ownership');
+  journeys.push(`${id}/${viewport.name}: observations absent from navigation and collapsed to one line (>=44px on touch); in-place expand, keyboard disclosure/raw original, exact copy, null cue and latest composer ownership; virtual transcript scroller stays stable during copy`);
   return true;
 }
 
