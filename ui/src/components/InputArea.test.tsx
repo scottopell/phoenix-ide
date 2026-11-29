@@ -574,16 +574,48 @@ describe('InputArea compact composer layout', () => {
     expect(textarea).toHaveAttribute('rows', '1');
   });
 
-  it('uses concise queue copy when the agent is working', () => {
+  it('uses steering copy when the agent is working', () => {
     renderInput({
       cwd: 'conv-working',
       convState: { type: 'llm_requesting', attempt: 1 },
       draft: '',
     });
 
-    expect(screen.getByRole('textbox')).toHaveAttribute('placeholder', 'Queue follow-up...');
+    expect(screen.getByRole('textbox')).toHaveAttribute('placeholder', 'Steer the agent…');
     expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Queue follow-up' })).toBeInTheDocument();
+    const steer = screen.getByRole('button', { name: 'Steer' });
+    expect(steer).toHaveAttribute('title', 'Steer (applied at next step) (Enter)');
+    expect(screen.queryByRole('button', { name: /queue/i })).not.toBeInTheDocument();
+  });
+
+  it('uses the short steering placeholder at phone width', () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      matches: query === '(width <= 480px)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+    }));
+    try {
+      renderInput({
+        cwd: 'conv-working-phone',
+        convState: { type: 'llm_requesting', attempt: 1 },
+        draft: '',
+      });
+
+      expect(screen.getByRole('textbox')).toHaveAttribute('placeholder', 'Steer…');
+      const steer = screen.getByRole('button', { name: 'Steer' });
+      expect(steer).toHaveAttribute('title', 'Steer (applied at next step) (Enter)');
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('keeps idle send copy unchanged', () => {
+    renderInput({ cwd: 'conv-idle-copy', draft: '' });
+
+    const send = screen.getByRole('button', { name: 'Send message' });
+    expect(send).toHaveAttribute('title', 'Send message (Enter)');
+    expect(screen.getByRole('textbox').getAttribute('placeholder')).toMatch(/^Type a message\.\.\./);
   });
 
   it('uses icon-only action buttons with preserved accessible names and titles', () => {
@@ -591,6 +623,26 @@ describe('InputArea compact composer layout', () => {
       cwd: 'conv-icons',
       convState: { type: 'llm_requesting', attempt: 1 },
       draft: 'change direction',
+    });
+
+    const stop = screen.getByRole('button', { name: 'Stop' });
+    expect(stop).toHaveAttribute('title', 'Stop agent (Esc)');
+    expect(stop).toContainHTML('svg');
+
+    const steer = screen.getByRole('button', { name: 'Steer' });
+    expect(steer).toHaveAttribute('title', 'Steer (applied at next step) (Enter)');
+    expect(steer).toContainHTML('svg');
+  });
+
+  it.each<ConversationState>([
+    { type: 'llm_requesting', attempt: 1 },
+    { type: 'awaiting_llm' },
+    { type: 'cancelling_tool', tool_use_id: 't', skipped_tools: [] },
+  ])('does not render the quick action while the agent is working ($type)', (convState) => {
+    renderInput({
+      cwd: `conv-quick-${convState.type}`,
+      convState,
+      draft: '',
       quickAction: {
         label: 'Brief me on current work',
         compactLabel: 'Brief me',
@@ -598,17 +650,8 @@ describe('InputArea compact composer layout', () => {
       },
     });
 
-    const quickAction = screen.getByRole('button', { name: 'Brief me on current work' });
-    expect(quickAction).toHaveAttribute('title', 'Brief me on current work');
-    expect(quickAction).toContainHTML('svg');
-
-    const stop = screen.getByRole('button', { name: 'Stop' });
-    expect(stop).toHaveAttribute('title', 'Stop agent (Esc)');
-    expect(stop).toContainHTML('svg');
-
-    const queue = screen.getByRole('button', { name: 'Queue follow-up' });
-    expect(queue).toHaveAttribute('title', 'Queue follow-up (Enter)');
-    expect(queue).toContainHTML('svg');
+    expect(screen.queryByRole('button', { name: 'Brief me on current work' })).not.toBeInTheDocument();
+    expect(document.querySelector('.input-quick-action')).toBeNull();
   });
 
   it('keeps quick action and send controls together without adding a second composer action row', async () => {
@@ -817,7 +860,7 @@ describe('InputArea focusRequest contract', () => {
 });
 
 describe('InputArea cancellation affordance', () => {
-  it('keeps Stop and steering Queue independently available while working', () => {
+  it('keeps Stop and Steer independently available while working', () => {
     const onCancel = vi.fn();
     const onSend = vi.fn();
     renderInput({
@@ -829,10 +872,10 @@ describe('InputArea cancellation affordance', () => {
     });
 
     const stop = screen.getByRole('button', { name: 'Stop' });
-    const queue = screen.getByRole('button', { name: 'Queue follow-up' });
-    expect(queue).toHaveAttribute('title', 'Queue follow-up (Enter)');
+    const steer = screen.getByRole('button', { name: 'Steer' });
+    expect(steer).toHaveAttribute('title', 'Steer (applied at next step) (Enter)');
 
-    fireEvent.click(queue);
+    fireEvent.click(steer);
     expect(onSend).toHaveBeenCalledWith('change direction', [], []);
     expect(onCancel).not.toHaveBeenCalled();
 
@@ -840,7 +883,7 @@ describe('InputArea cancellation affordance', () => {
     expect(onCancel).toHaveBeenCalledOnce();
   });
 
-  it('queues a steering message with Enter while working', () => {
+  it('sends a steering message with Enter while working', () => {
     const onSend = vi.fn();
     renderInput({
       cwd: 'conv-steer',
@@ -875,7 +918,7 @@ describe('InputArea cancellation affordance', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Compacting conversation...');
     expect(screen.getByText(/preserve context for a new conversation/i)).toBeInTheDocument();
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /stop|send|queue/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /stop|send|steer/i })).not.toBeInTheDocument();
   });
 
   it('keeps the embedded composer identity while continuation progress and handoff gate actions', () => {
@@ -974,7 +1017,7 @@ describe('InputArea cancellation affordance', () => {
     expect(textarea).toBeEnabled();
     fireEvent.change(textarea, { target: { value: 'retained draft!' } });
     expect(onDraftChange).toHaveBeenCalled();
-    expect(screen.queryByRole('button', { name: /send|queue follow-up/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /send|steer/i })).not.toBeInTheDocument();
   });
 
   it('allows ordinary overload steering but disables continuation overload input', () => {
@@ -1019,10 +1062,10 @@ describe('InputArea cancellation affordance', () => {
       />,
     );
     expect(screen.getByRole('textbox')).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Queue follow-up' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Steer' })).not.toBeInTheDocument();
   });
 
-  it('keeps Stopping disabled while allowing a queued follow-up during tool cancellation', () => {
+  it('keeps Stopping disabled while allowing a steering message during tool cancellation', () => {
     const onSend = vi.fn();
     render(
       <InputArea
@@ -1043,7 +1086,7 @@ describe('InputArea cancellation affordance', () => {
     );
 
     expect(screen.getByRole('button', { name: 'Stopping...' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Queue follow-up' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Steer' })).toBeEnabled();
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
     expect(onSend).toHaveBeenCalledWith('do not send', [], []);
   });
@@ -1068,7 +1111,7 @@ describe('InputArea cancellation affordance', () => {
       />,
     );
 
-    expect(screen.queryByRole('button', { name: /send|queue/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /send|steer/i })).not.toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
     expect(onSend).not.toHaveBeenCalled();
   });
@@ -1087,7 +1130,7 @@ describe('InputArea cancellation affordance', () => {
     const onSend = vi.fn();
     renderInput({ cwd: 'conv-blocked', convState, draft: 'must not send', onSend });
 
-    expect(screen.queryByRole('button', { name: /send|queue/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /send|steer/i })).not.toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
     expect(onSend).not.toHaveBeenCalled();
   });

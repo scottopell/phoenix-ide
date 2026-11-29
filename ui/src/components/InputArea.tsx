@@ -17,7 +17,7 @@ import {
 } from 'react';
 import { Square, SendHorizontal, Zap } from 'lucide-react';
 import type { QueuedMessage } from '../hooks';
-import { useDraftActions, useDraftValue, useScopedState, useInlineReferences } from '../hooks';
+import { useDraftActions, useDraftValue, useScopedState, useInlineReferences, useMediaQuery } from '../hooks';
 import type { ConversationState, FileAttachment, ImageData } from '../api';
 import { api, ExpansionError, MAX_FILE_ATTACHMENT_SIZE, MAX_FILE_ATTACHMENTS, MAX_TOTAL_FILE_ATTACHMENT_SIZE } from '../api';
 import { canCancelConversationState, isAgentWorking, isCancellingState } from '../utils';
@@ -658,6 +658,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   }, [draft]);
 
   const hint = placeholderHints[hintIndex];
+  const isPhoneWidth = useMediaQuery('(width <= 480px)');
   const isExplore = convModeLabel?.toLowerCase() === 'explore';
   const baseText = isExplore
     ? 'Explore this codebase or describe a change to plan...'
@@ -669,7 +670,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
       : convState.type === 'awaiting_llm'
         ? 'Preparing request...'
         : agentWorking
-          ? 'Queue follow-up...'
+          ? (isPhoneWidth ? 'Steer…' : 'Steer the agent…')
           : hint ? `${baseText} (${hint})` : baseText;
 
   // =========================================================================
@@ -851,7 +852,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
             onSelect={ir.onSelectionChange}
           />
           <div className="input-inline-actions">
-            {quickAction && (
+            {quickAction && !agentWorking && (
               <button
                 type="button"
                 className="input-quick-action"
@@ -898,8 +899,8 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                 type="submit"
                 className="input-send-btn"
                 disabled={!sendEnabled}
-                title={agentWorking ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
-                aria-label={agentWorking ? 'Queue follow-up' : 'Send message'}
+                title={agentWorking ? 'Steer (applied at next step) (Enter)' : 'Send message (Enter)'}
+                aria-label={agentWorking ? 'Steer' : 'Send message'}
               >
                 <SendHorizontal size={18} aria-hidden="true" />
               </button>
