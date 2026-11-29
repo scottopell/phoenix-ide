@@ -2826,11 +2826,15 @@ mod tests {
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
-        sqlx::query("UPDATE messages SET origin_kind = 'system_generated' WHERE message_id = 'initial'")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        for (id, conversation, sequence) in [("child-later", "child", 2), ("parent-opening", "parent", 1)] {
+        sqlx::query(
+            "UPDATE messages SET origin_kind = 'system_generated' WHERE message_id = 'initial'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        for (id, conversation, sequence) in
+            [("child-later", "child", 2), ("parent-opening", "parent", 1)]
+        {
             sqlx::query(
                 "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at, origin_kind)
                  VALUES (?1, ?2, ?3, 'user', ?4, ?5, 'system_generated')",

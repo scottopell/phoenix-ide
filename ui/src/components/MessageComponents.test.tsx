@@ -433,7 +433,7 @@ describe('user message provenance rendering', () => {
 
   it('expands a collapsed system input when find hits one of its attachments', () => {
     const message = { ...userMessage('sys-attach', 'with attachment', { isMeta: true, origin: { kind: 'system_generated' } }),
-      content: { text: 'with attachment', is_meta: true, files: [{ original_name: 'report-needle.txt', size_bytes: 10 }] } } as Message;
+      content: { text: 'with attachment', is_meta: true, files: [{ original_name: 'report-needle.txt', size_bytes: 10, media_type: 'text/plain', stored_path: '/tmp/report-needle.txt' }] } } as Message;
     const { container } = render(<MemoryRouter><UserMessage message={message}
       activeHighlight={{ owner: 'message-attachment', fragmentId: 'message-attachment-0', start: 7, end: 13 }} /></MemoryRouter>);
     expect(screen.getByRole('button', { name: /System input/ })).toHaveAttribute('aria-expanded', 'true');
