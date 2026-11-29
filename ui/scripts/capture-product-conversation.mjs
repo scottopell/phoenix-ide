@@ -534,7 +534,8 @@ async function assertNavigationSurface(page, id, viewport, outDir, theme) {
     const expected = width <= 1024 || id === 'rail-navigation-narrow-pane'
       ? { surface: 'strip', margin: null }
       : { surface: 'rail', margin: width >= 1280 ? 'cards' : 'gutter' };
-    await page.waitForFunction(({ surface }) => document.querySelector('.conversation-panes')?.dataset.navSurface === surface, expected);
+    await page.waitForFunction(({ surface, margin }) => document.querySelector('.conversation-panes')?.dataset.navSurface === surface
+      && (document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin ?? null) === margin, expected);
     await page.waitForFunction(() => document.querySelector('#conversation-nav-trail [data-active="true"]'));
     const observed = await page.evaluate(() => {
       const trail = document.querySelectorAll('#conversation-nav-trail');
