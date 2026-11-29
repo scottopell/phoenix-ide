@@ -1,4 +1,4 @@
-# ADR-301: Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant
+# ADR-302: Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant
 
 - **Status:** Proposed
 - **Date:** 2026-11-29
