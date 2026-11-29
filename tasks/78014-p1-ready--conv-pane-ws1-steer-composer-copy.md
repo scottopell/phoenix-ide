@@ -7,9 +7,13 @@ Sending while the agent works is a steering message applied at the agent's next 
 - Mobile: same, shortened to "Steer…" at <=480px.
 - Both: the composer quick action (lightning; pages pass `composerQuickAction`, InputArea receives it as `quickAction`) is hidden while the agent is working; shown only when idle.
 
+## Placeholder precedence
+Existing `awaiting_llm` ("Preparing request...") and cancelling ("Stopping...") placeholders keep precedence; Steer copy applies only where the composer accepts a steering message.
+
 ## Where
 - `ui/src/components/InputArea.tsx` (placeholder, Send title/aria-label, quick-action render condition).
 - Spec `specs/conversation-ui/requirements.md`: REQ-CONV-003 names queueing twice ("queues the composed message as a follow-up", "send, queue, and cancellation actions") and REQ-CONV-008 names "the follow-up Queue action" twice. Rewrite all four to steering semantics (drain on entering LlmRequesting after a tool round and on entering Idle, including after cancellation; see steering-messages.allium / executor `is_steering_drain_hook`).
+- `specs/conversation-ui/executive.md` REQ-CONV-003 row.
 - Spec `specs/global-recall/requirements.md` REQ-GR-010: the compact composer action has no idle condition today; add it (only producer is `COORDINATOR_QUICK_ACTION`).
 
 ## Done when

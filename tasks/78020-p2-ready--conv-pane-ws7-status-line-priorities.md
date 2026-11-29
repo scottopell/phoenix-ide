@@ -3,7 +3,7 @@
 Mid-turn the user decides two things from the status bar: is it working or stuck, and how much context is left. Model, effort, Watching/Running, Auto and continuation sit at equal weight today.
 
 ## Behavior
-- Desktop: order is run state + elapsed, context used / limit, next wake (WS3). Model, effort, sub-agent counts, Auto and the automatic continuation control sit behind one "details" control.
+- Desktop: order is run state + elapsed, context used / limit, next wake (WS3). Model, effort, sub-agent counts, Watching (subscriptions; REQ-WPV-005 keeps subscription details in the activity disclosure), Auto and the automatic continuation control sit behind one "details" control.
 - Mobile: collapsed primary row shows run state + elapsed and context; the rest stays in the existing expanded drawer.
 - Coordinator page: question dock stays its own zone above the composer; continuation control joins the status line.
 

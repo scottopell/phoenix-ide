@@ -8,6 +8,7 @@
 - Exhaustive match, no default branch. Presentation classes in `inputOriginPresentation.ts` (which styles remote kinds as `meta`) are separate from navigability; leave them.
 - Transcript: system-input cards render as one muted line (e.g. "system input · Ember tracking · 39 active"), expandable in place. Mobile tap target >= 44px (REQ-CONV-010).
 - Mobile top strip gets the same filter automatically.
+- The collapsed one-line form is the baseline at both densities (REQ-CONV-022), including "Sub-agent results" observations.
 
 ## Where
 - `ui/src/conversation/conversationChapters.ts` (`buildConversationChapters`).
