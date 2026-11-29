@@ -21,11 +21,23 @@ use super::{
 use crate::db::Conversation;
 use crate::runtime::RuntimeManager;
 
-const CLOSED_OUTCOME: &str = "Closed: owned processes were stopped and the worktree was deleted. This conversation is now in History.";
+/// The success text recorded in the transcript and returned to the caller.
+pub(crate) fn closed_message(deleted_worktrees: usize) -> String {
+    let deleted = match deleted_worktrees {
+        0 => "there was no worktree, so nothing was deleted".to_string(),
+        1 => "the worktree was deleted".to_string(),
+        n => format!("its {n} worktrees were deleted"),
+    };
+    format!(
+        "Closed: owned processes were stopped and {deleted}. This conversation is now in History."
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CloseResult {
-    Closed,
+    Closed {
+        deleted_worktrees: usize,
+    },
     AlreadyClosed,
     Blocked {
         blockers: Vec<Blocker>,
@@ -115,6 +127,7 @@ impl RuntimeManager {
                 running_owned_processes: processes.running_async().await,
             });
         }
+        let deleted_worktrees = worktrees.len();
         let core_processes = Arc::clone(&processes);
         let outcome = match tokio::task::spawn_blocking(move || {
             super::close_worktrees(&worktrees, core_processes.as_ref(), &HostWriterProbe)
@@ -139,9 +152,10 @@ impl RuntimeManager {
                 })
             }
             CloseOutcome::Closed => {
-                self.finish_close(product, &target).await?;
+                self.finish_close(product, &target, deleted_worktrees)
+                    .await?;
                 drop(acceptance);
-                Ok(CloseResult::Closed)
+                Ok(CloseResult::Closed { deleted_worktrees })
             }
         }
     }
@@ -223,10 +237,15 @@ impl RuntimeManager {
         &self,
         product: &ProductConversationId,
         target: &RerunnableCloseTarget,
+        deleted_worktrees: usize,
     ) -> Result<(), CloseError> {
         let finish = self
             .db()
-            .finish_rerunnable_close(product, &target.latest_transcript_id, CLOSED_OUTCOME)
+            .finish_rerunnable_close(
+                product,
+                &target.latest_transcript_id,
+                &closed_message(deleted_worktrees),
+            )
             .await
             .map_err(|error| CloseError::Storage(error.to_string()))?;
         let RerunnableCloseFinish::Closed {

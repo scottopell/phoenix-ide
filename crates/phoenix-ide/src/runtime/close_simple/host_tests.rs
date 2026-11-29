@@ -125,7 +125,9 @@ async fn blocked_close_changes_nothing_then_close_again_succeeds() {
             .close_product_conversation("coordinator", &h.product)
             .await
             .unwrap(),
-        CloseResult::Closed
+        CloseResult::Closed {
+            deleted_worktrees: 1
+        }
     );
     assert!(!h.worktree.exists());
     assert!(!h.repo.join(".git/worktrees/wt").exists());
@@ -171,7 +173,9 @@ async fn working_participant_blocks_but_the_caller_does_not() {
             .close_product_conversation("host-busy", &h.product)
             .await
             .unwrap(),
-        CloseResult::Closed
+        CloseResult::Closed {
+            deleted_worktrees: 1
+        }
     );
 }
 
@@ -217,7 +221,9 @@ async fn worktree_recorded_through_a_symlink_closes_and_drops_its_registration()
             .close_product_conversation("coordinator", &h.product)
             .await
             .unwrap(),
-        CloseResult::Closed
+        CloseResult::Closed {
+            deleted_worktrees: 1
+        }
     );
     assert!(!h.repo.join(".phoenix/worktrees/wt").exists());
     assert!(!h.repo.join(".git/worktrees/wt").exists());
@@ -250,7 +256,12 @@ async fn close_waits_for_a_participant_accepting_a_message() {
     );
     assert!(h.worktree.exists());
     drop(accepting);
-    assert_eq!(close.await.unwrap().unwrap(), CloseResult::Closed);
+    assert_eq!(
+        close.await.unwrap().unwrap(),
+        CloseResult::Closed {
+            deleted_worktrees: 1
+        }
+    );
 }
 
 #[test]

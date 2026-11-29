@@ -407,8 +407,8 @@ invariant CloseNeverCreatesRecoveryArtifacts {
 --       WorkScope that owns a Git-backed worktree, at its original path, or at
 --       its retirement path when an earlier interrupted request left it there.
 --       Blockers: staged, unstaged and conflicted tracked paths; untracked and
---       ignored (including build) paths, grouped per top-level directory with
---       entry count and size; initialized-submodule dirty/untracked state; a
+--       ignored (including build) paths, one per ignored or untracked root
+--       (never a tracked parent) with entry count and size; initialized-submodule dirty/untracked state; a
 --       HEAD or detached commit unreachable from refs/heads, refs/remotes,
 --       refs/tags or refs/stash; incomplete inspection; any registered
 --       resource whose identity cannot be proven (including tmux, REQ-WL-002d).

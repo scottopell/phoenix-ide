@@ -75,7 +75,7 @@ WHEN inspection finds one or more blockers
 THE SYSTEM SHALL return a blocked result to the caller without stopping any process, moving or deleting any resource, or changing the conversation's lifecycle
 AND SHALL include every blocker across every attached WorkScope in that one result, not only the first found
 AND SHALL identify each blocker by WorkScope, category, and path or commit
-AND SHALL group ignored and untracked content by top-level directory with entry counts and total size, rather than listing every file beneath a directory such as `target/` or `node_modules/`
+AND SHALL report ignored and untracked content by its ignored or untracked root, the outermost path that is itself ignored or untracked (such as `target/` or `ui/node_modules/`), with entry counts and total size, rather than listing every file beneath it or naming a tracked parent directory such as `ui/`
 AND SHALL list, separately from the blockers, the conversation's owned processes that are still running, marked as processes Close will stop once the blockers are cleared
 
 **Rationale:** One complete inventory lets the agent or user clear everything in one round. Listing running owned processes lets them stop a process, such as a build, that would otherwise recreate content they are about to delete. Because a blocked Close does nothing, trying Close early is free.

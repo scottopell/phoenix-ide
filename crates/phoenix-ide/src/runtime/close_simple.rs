@@ -12,7 +12,7 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
-pub(crate) use host::{CloseError, CloseResult};
+pub(crate) use host::{closed_message, CloseError, CloseResult};
 pub(crate) use inspect::inspect_worktree;
 
 /// One Git worktree registered to an attached `WorkScope`.
@@ -32,9 +32,9 @@ pub(crate) enum BlockerKind {
     StagedChange,
     UnstagedChange,
     Conflicted,
-    /// Untracked content, grouped per top-level directory.
+    /// Untracked content, one blocker per untracked root.
     Untracked,
-    /// Ignored content (including build output), grouped per top-level directory.
+    /// Ignored content (including build output), one blocker per ignored root.
     Ignored,
     SubmoduleState,
     /// An index entry marked assume-unchanged or skip-worktree hides its state.

@@ -40,10 +40,11 @@ fn schema() -> Value {
 
 fn output(product_conversation_id: &str, result: CloseResult) -> Value {
     match result {
-        CloseResult::Closed => json!({
+        CloseResult::Closed { deleted_worktrees } => json!({
             "status": "closed",
             "product_conversation_id": product_conversation_id,
-            "message": "Owned processes were stopped, the worktree was deleted, and the conversation is now in History."
+            "deleted_worktrees": deleted_worktrees,
+            "message": crate::runtime::close_simple::closed_message(deleted_worktrees)
         }),
         CloseResult::AlreadyClosed => json!({
             "status": "already_closed",
