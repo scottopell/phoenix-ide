@@ -260,3 +260,44 @@ fn missing_worktree_in_an_unresolvable_repository_is_a_blocker() {
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
 }
+
+#[tokio::test]
+async fn own_agent_closes_its_conversation_through_the_self_close_tool() {
+    let h = harness("host-self").await;
+    let tool = crate::coordinator_tools::close_conversation::self_close_tool(
+        &h.manager,
+        h.product.clone(),
+    );
+    let context = crate::tools::ToolContext::new(
+        tokio_util::sync::CancellationToken::new(),
+        "host-self".to_string(),
+        h.worktree.clone(),
+        Arc::new(crate::tools::BrowserSessionManager::default()),
+        Arc::new(crate::tools::BashHandleRegistry::new()),
+        Arc::new(phoenix_llm::ModelRegistry::new_empty()),
+        phoenix_terminal::ActiveTerminals::new(),
+        Arc::new(crate::tools::TmuxRegistry::new()),
+        None,
+        phoenix_core::work_scope::WorkScopeId::parse("self-close-test").unwrap(),
+    );
+    assert!(tool
+        .run(
+            serde_json::json!({"product_conversation_id": "other"}),
+            context.clone()
+        )
+        .await
+        .output()
+        .contains("invalid_input"));
+    let output = tool.run(serde_json::json!({}), context).await;
+    let value: serde_json::Value = serde_json::from_str(output.output()).unwrap();
+    assert_eq!(value["status"], "closed");
+    assert!(!h.worktree.exists());
+    assert!(
+        h.manager
+            .db()
+            .get_conversation("host-self")
+            .await
+            .unwrap()
+            .archived
+    );
+}

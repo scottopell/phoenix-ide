@@ -22,7 +22,8 @@ The Coordinator's `close_conversation` tool runs the ADR-300 core (`runtime/clos
 
 | Area | Contract | Status |
 |---|---|---|
-| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator only. Self-close needs a turn-ending tool result; the user route is still ADR-286 |
+| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator and the conversation's own agent. Sub-agents never receive the tool (separate registry). A parent conversation closing its child and the user route (still ADR-286) are not implemented |
+| Self-close ends the calling turn | No further tool call or LLM request after success | Partial: a History conversation's next LLM dispatch becomes a cancel (REQ-BED-029). Tool calls issued in the same round after `close_conversation` still run; Bash and browser are already stopped, but a file tool can recreate a stray directory at the deleted path |
 | Repeated request | Runs again from current state; "already closed" from History | Implemented for the Coordinator tool |
 | Blocked Close has no effects | Inspect before stopping processes | Implemented for the Coordinator tool |
 | Complete grouped inventory plus running owned processes | One result, grouped by top-level directory | Implemented for the Coordinator tool |
