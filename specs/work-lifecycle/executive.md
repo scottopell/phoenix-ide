@@ -18,11 +18,11 @@ The governing decision is [ADR-300](../adrs/300_close-is-a-rerunnable-inspect-th
 
 ## Implementation and Qualification Status
 
-The Coordinator's `close_conversation` tool runs the ADR-300 core (`runtime/close_simple`). The UI Close route and Abandon/Mark-merged still run the superseded ADR-286 machinery, which remains in the tree until it is deleted.
+The Coordinator's and each conversation's own `close_conversation` tool, and the user Close route, run the ADR-300 core (`runtime/close_simple`). Abandon, Mark-merged, and any aggregate still fenced by a retained-operation attempt run the superseded ADR-286 machinery, which remains in the tree until it is deleted.
 
 | Area | Contract | Status |
 |---|---|---|
-| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator and the conversation's own agent. Sub-agents never receive the tool (separate registry). A parent conversation closing its child and the user route (still ADR-286) are not implemented |
+| Callers | Own agent, parent/Coordinator, user; sub-agent refused | Partial: Coordinator, the conversation's own agent, and the user (Close button stops the latest running turn first). Sub-agents never receive the tool (separate registry). A parent conversation closing its child is not implemented. Abandon and Mark-merged still run ADR-286 |
 | Self-close ends the calling turn | No further tool call or LLM request after success | Partial: a History conversation's next LLM dispatch becomes a cancel (REQ-BED-029). Tool calls issued in the same round after `close_conversation` still run; Bash and browser are already stopped, but a file tool can recreate a stray directory at the deleted path |
 | Repeated request | Runs again from current state; "already closed" from History | Implemented for the Coordinator tool |
 | Blocked Close has no effects | Inspect before stopping processes | Implemented for the Coordinator tool |

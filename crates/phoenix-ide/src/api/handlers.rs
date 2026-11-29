@@ -5934,7 +5934,7 @@ async fn send_chat(
     }))
 }
 
-async fn cancel_active_direct_turn(
+pub(super) async fn cancel_active_direct_turn(
     state: &AppState,
     conversation_id: &str,
 ) -> Result<Option<phoenix_workflow::Materialization>, AppError> {
