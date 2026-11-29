@@ -14,6 +14,17 @@ use tokio::sync::{Mutex, RwLock};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Server command with the shared passthrough environment plus the server's
+/// configured `env`, never the Phoenix server environment (REQ-MCP-021).
+fn server_command(command: &str, args: &[String], env: &HashMap<String, String>) -> Command {
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .env_clear()
+        .envs(phoenix_core::child_env::child_env(&[]))
+        .envs(env);
+    cmd
+}
+
 /// Stdio transport: a child process exchanging JSON-RPC 2.0 over its
 /// stdin/stdout (REQ-MCP-003).
 pub struct StdioTransport {
@@ -44,10 +55,8 @@ impl StdioTransport {
         env: &HashMap<String, String>,
         pending_oauth_urls: Arc<RwLock<HashMap<String, String>>>,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(command);
-        cmd.args(args)
-            .envs(env)
-            .stdin(std::process::Stdio::piped())
+        let mut cmd = server_command(command, args, env);
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -354,6 +363,42 @@ impl McpTransport for StdioTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stdio_servers_never_inherit_the_server_environment() {
+        // The test process carries many CARGO_* variables; none may reach the server.
+        assert!(std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("CARGO_")));
+        let configured = HashMap::from([("SERVER_CONFIGURED".to_string(), "1".to_string())]);
+        let output = server_command(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "env -0 | tr '\\0' '\\n' | cut -d= -f1".to_string(),
+            ],
+            &configured,
+        )
+        .output()
+        .await
+        .expect("run env");
+        assert!(output.status.success());
+        let expected: std::collections::BTreeSet<String> = phoenix_core::child_env::child_env(&[])
+            .into_iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .chain(["SERVER_CONFIGURED", "PWD", "SHLVL", "_", "OLDPWD"].map(str::to_owned))
+            .collect();
+        let keys: Vec<&str> = std::str::from_utf8(&output.stdout)
+            .expect("utf8")
+            .lines()
+            .filter(|key| !key.is_empty())
+            .collect();
+        assert!(keys.contains(&"SERVER_CONFIGURED"), "{keys:?}");
+        for key in keys {
+            assert!(
+                expected.contains(key),
+                "stdio server inherited unexpected variable {key}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn shutdown_confirms_child_exit_and_settles_stderr_task() {
