@@ -16378,9 +16378,12 @@ pub(crate) mod hard_delete_cascade_tests {
         .execute(state.db.pool())
         .await
         .unwrap();
-        archive_conversation(State(state.clone()), Path(root.id.clone()))
-            .await
-            .expect("Close succeeds once the subordinate is no longer being created");
+        assert!(
+            archive_conversation(State(state.clone()), Path(root.id.clone()))
+                .await
+                .expect("Close succeeds once the subordinate is no longer being created")
+                .success
+        );
         assert_eq!(
             lifecycle(state.clone()).await,
             Some(phoenix_core::domain::product_conversation::OrdinaryProductConversationLifecycle::History)
