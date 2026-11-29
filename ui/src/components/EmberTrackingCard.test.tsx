@@ -12,8 +12,8 @@ const captured = { captured_registry: { registry_revision: 2, active_count: 4, r
   has_more: false, next_cursor: null, omitted_count: 0 }, requested_item_due_for_review: null,
   captured_at_us: 1791800000123456, admitted_input_sequence_id: 11 };
 const rawText = EMBER_TRACKING_PREFIX + JSON.stringify(captured);
-function message(text = rawText): Message {
-  return { message_id: 'obs-1', sequence_id: 12, conversation_id: 'c1', message_type: 'user',
+function message(text = rawText, id = 'obs-1'): Message {
+  return { message_id: id, sequence_id: 12, conversation_id: 'c1', message_type: 'user',
     origin: { kind: 'system_generated' }, event_presentation: null,
     content: { text, is_meta: true } as Message['content'], created_at: '2026-10-12T00:00:00Z' };
 }
@@ -48,7 +48,7 @@ describe('Ember tracking message presentation', () => {
     expect(container.querySelector('[data-fragment-id="message-text"] mark')).toHaveTextContent(rawText.slice(1, 6));
   });
   it('renders malformed content collapsed, expanding to the ordinary unaltered meta message', () => {
-    const { container } = render(<UserMessage message={message(EMBER_TRACKING_PREFIX + '{bad')} />);
+    const { container } = render(<UserMessage message={message(EMBER_TRACKING_PREFIX + '{bad', 'obs-malformed')} />);
     expect(container.querySelector('.message-content')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /System input/ }));
     expect(container.querySelector('.ember-tracking-card')).toBeNull();

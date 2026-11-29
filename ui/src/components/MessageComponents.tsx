@@ -440,6 +440,7 @@ function UserMessageImpl({ message, activeHighlight = null }: { message: Message
         message={message}
         summary={trackingObservation ? emberTrackingSummary(trackingObservation) : truncateLabel(text, 80)}
         activeHighlight={activeHighlight}
+        className={trackingObservation ? 'ember-tracking-message' : undefined}
       >
         {trackingObservation ? <EmberTrackingCard observation={trackingObservation} originalText={text} activeHighlight={activeHighlight} /> : body}
       </SystemInputMessage>
@@ -447,7 +448,7 @@ function UserMessageImpl({ message, activeHighlight = null }: { message: Message
   }
 
   return (
-    <div id={`message-${message.message_id}`} className={`message ${isMeta ? 'meta' : 'user'}${trackingObservation ? ' ember-tracking-message' : ''}`} data-sequence-id={message.sequence_id}>
+    <div id={`message-${message.message_id}`} className={`message ${isMeta ? 'meta' : 'user'}`} data-sequence-id={message.sequence_id}>
       <div className="message-header">
         <span className="message-header-meta">
           <InputSender origin={message.origin} />
@@ -462,31 +463,45 @@ function UserMessageImpl({ message, activeHighlight = null }: { message: Message
           <MessageCopyButton message={message} title="Copy input message" />
         </span>
       </div>
-      {trackingObservation ? <EmberTrackingCard observation={trackingObservation} originalText={text} activeHighlight={activeHighlight} /> : body}
+      {body}
     </div>
   );
 }
 
+/** Expansion survives virtualizer unmount/remount of the row. */
+const expandedSystemInputs = new Set<string>();
+
+function revealsSystemInputBody(highlight: ConversationHighlight | null): boolean {
+  return highlight?.owner === 'message-attachment'
+    || (highlight?.owner === 'message-text' && highlight.fragmentId === 'message-text');
+}
+
 /** Machine-made system input: one muted line by default, expandable in place.
  *  Keeps the message anchor (`id`, `data-sequence-id`) on the outer element in
- *  both states. A find-in-conversation highlight on its text expands it. */
-function SystemInputMessage({ message, summary, activeHighlight, children }: {
+ *  both states. A find-in-conversation hit on its text or attachments expands it. */
+function SystemInputMessage({ message, summary, activeHighlight, className, children }: {
   message: Message;
   summary: string;
   activeHighlight: ConversationHighlight | null;
+  className?: string | undefined;
   children: React.ReactNode;
 }) {
-  const highlighted = activeHighlight?.owner === 'message-text' && activeHighlight.fragmentId === 'message-text';
-  const [expanded, setExpanded] = useState(highlighted);
+  const id = message.message_id;
+  const [expanded, setExpandedState] = useState(() => expandedSystemInputs.has(id) || revealsSystemInputBody(activeHighlight));
+  const setExpanded = useCallback((next: boolean) => {
+    if (next) expandedSystemInputs.add(id);
+    else expandedSystemInputs.delete(id);
+    setExpandedState(next);
+  }, [id]);
   useLayoutEffect(() => {
-    if (highlighted) setExpanded(true);
-  }, [highlighted]);
+    if (revealsSystemInputBody(activeHighlight)) setExpanded(true);
+  }, [activeHighlight, setExpanded]);
   const bodyId = `system-input-body-${message.message_id}`;
   const timestamp = message.created_at;
   return (
     <div
       id={`message-${message.message_id}`}
-      className={`message meta system-input-message${expanded ? ' expanded' : ' collapsed'}`}
+      className={`message meta system-input-message${expanded ? ' expanded' : ' collapsed'}${className ? ` ${className}` : ''}`}
       data-sequence-id={message.sequence_id}
     >
       <div className="system-input-row">
@@ -495,7 +510,7 @@ function SystemInputMessage({ message, summary, activeHighlight, children }: {
           className="system-input-toggle"
           aria-expanded={expanded}
           aria-controls={expanded ? bodyId : undefined}
-          onClick={() => setExpanded((value) => !value)}
+          onClick={() => setExpanded(!expanded)}
         >
           <span className="system-input-chevron" aria-hidden="true">{expanded ? '\u25BE' : '\u25B8'}</span>
           <span className="message-sender">{inputOriginPresentation(message.origin).label}</span>

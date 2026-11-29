@@ -431,6 +431,49 @@ describe('user message provenance rendering', () => {
     expect(container.querySelector('mark')).toHaveTextContent('needle');
   });
 
+  it('expands a collapsed system input when find hits one of its attachments', () => {
+    const message = { ...userMessage('sys-attach', 'with attachment', { isMeta: true, origin: { kind: 'system_generated' } }),
+      content: { text: 'with attachment', is_meta: true, files: [{ original_name: 'report-needle.txt', size_bytes: 10 }] } } as Message;
+    const { container } = render(<MemoryRouter><UserMessage message={message}
+      activeHighlight={{ owner: 'message-attachment', fragmentId: 'message-attachment-0', start: 7, end: 13 }} /></MemoryRouter>);
+    expect(screen.getByRole('button', { name: /System input/ })).toHaveAttribute('aria-expanded', 'true');
+    expect(container.querySelector('[data-fragment-id="message-attachment-0"] mark')).toHaveTextContent('needle');
+  });
+
+  it('re-expands on a new find match after a manual collapse', () => {
+    const message = userMessage('sys-refind', 'needle and needle', { isMeta: true, origin: { kind: 'system_generated' } });
+    const { rerender } = render(<MemoryRouter><UserMessage message={message}
+      activeHighlight={{ owner: 'message-text', fragmentId: 'message-text', start: 0, end: 6 }} /></MemoryRouter>);
+    const toggle = screen.getByRole('button', { name: /System input/ });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    rerender(<MemoryRouter><UserMessage message={message}
+      activeHighlight={{ owner: 'message-text', fragmentId: 'message-text', start: 11, end: 17 }} /></MemoryRouter>);
+    expect(screen.getByRole('button', { name: /System input/ })).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('keeps a system input expanded across unmount and remount of its row', () => {
+    const message = userMessage('sys-remount', 'remount body', { isMeta: true, origin: { kind: 'system_generated' } });
+    const first = render(<MemoryRouter><UserMessage message={message} /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: /System input/ }));
+    first.unmount();
+    const { container } = render(<MemoryRouter><UserMessage message={message} /></MemoryRouter>);
+    expect(screen.getByRole('button', { name: /System input/ })).toHaveAttribute('aria-expanded', 'true');
+    expect(container.querySelector('[data-fragment-id="message-text"]')).toHaveTextContent('remount body');
+  });
+
+  it('renders a sub-agent opening task as a normal prompt, not a collapsed system input', () => {
+    const { container } = render(<MemoryRouter><UserMessage message={userMessage('sub-open', 'Audit the migration', {
+      sequenceId: 1, origin: { kind: 'sub_agent_task' },
+    })} /></MemoryRouter>);
+    const outer = container.querySelector('#message-sub-open');
+    expect(outer).toHaveClass('message', 'user');
+    expect(outer).not.toHaveClass('system-input-message');
+    expect(screen.getByText('Sub-agent task')).toBeInTheDocument();
+    expect(screen.getByText('Audit the migration')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /System input/ })).not.toBeInTheDocument();
+  });
+
   it('labels user-facing API input by channel', () => {
     render(
       <MemoryRouter>

@@ -1,4 +1,4 @@
-.message.meta.ember-tracking-message { opacity: 1; }
+.message.meta.system-input-message.expanded.ember-tracking-message { opacity: 1; }
 
 .ember-tracking-card {
   min-width: 0;
