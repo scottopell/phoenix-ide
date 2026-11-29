@@ -6,8 +6,8 @@
 // units are skimmable "chapters" the nav strip can jump to.
 //
 // Chapters are the conversation's signposts:
-//   - every user-authored prompt (kind: 'prompt'); machine-made inputs are
-//     excluded by typed provenance (`isUserAuthoredInput`)
+//   - every prompt (kind: 'prompt') except machine-generated inputs, decided
+//     by typed provenance (`isNavigableInput`)
 //   - every assistant text block at/over the significance threshold
 //     (kind: 'prose'), reusing `isSignificantText` so the nav strip and
 //     the compact-density feature agree on what counts as "significant".
@@ -62,24 +62,24 @@ export function truncateLabel(text: string, max = LABEL_MAX_CHARS): string {
   return `${safePrefix(oneLine, max - 1).trimEnd()}…`;
 }
 
-/** Whether an input's typed provenance makes it a user-authored prompt (a
- *  navigation chapter) rather than a machine-made input. Decided only by
+/** Whether an input's typed provenance makes it a navigation chapter
+ *  rather than a machine-generated input. Decided only by
  *  `origin.kind`, never by message text. No default branch: a new origin kind
  *  fails to compile until it is classified here. */
-export function isUserAuthoredInput(origin: InputOrigin): boolean {
+export function isNavigableInput(origin: InputOrigin): boolean {
   switch (origin.kind) {
     case 'user_api':
     case 'coordinator_question_reply':
     case 'slack_gateway':
     case 'remote_api':
     case 'unknown_historical':
+    case 'internal_conversation':
+    case 'remote_conversation':
+    case 'remote_coordinator':
       return true;
     case 'system_generated':
     case 'scheduled_reminder':
     case 'subscription_event':
-    case 'internal_conversation':
-    case 'remote_conversation':
-    case 'remote_coordinator':
       return false;
   }
 }
@@ -128,7 +128,7 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
         // fallback. Steering status does not change the local API channel.
         const origin: InputOrigin = unit.message.origin
           ?? (unit.kind === 'pending_user' ? { kind: 'user_api' } : { kind: 'unknown_historical' });
-        if (!isUserAuthoredInput(origin)) break;
+        if (!isNavigableInput(origin)) break;
         const text = userText(unit);
         if (text.trim().length === 0) break;
         chapters.push({

@@ -12,7 +12,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { MockInstance } from 'vitest';
 import {
   buildConversationChapters,
-  isUserAuthoredInput,
+  isNavigableInput,
   truncateLabel,
 } from './conversationChapters';
 import { buildRenderUnits, type HistoricalUnit } from './renderUnits';
@@ -345,21 +345,21 @@ describe('chapter provenance classification', () => {
     subscription_event: { origin: { kind: 'subscription_event', event_id: 'e1' }, chapter: false },
     internal_conversation: {
       origin: { kind: 'internal_conversation', product_conversation_id: 'pc', transcript_id: 't', source_call: sourceCall },
-      chapter: false,
+      chapter: true,
     },
     remote_conversation: {
       origin: { kind: 'remote_conversation', instance_id: 'i1', product_conversation_id: 'pc', transcript_id: 't', source_call: null },
-      chapter: false,
+      chapter: true,
     },
     remote_coordinator: {
       origin: { kind: 'remote_coordinator', instance_id: 'i1', product_conversation_id: 'pc', transcript_id: 't', source_call: sourceCall },
-      chapter: false,
+      chapter: true,
     },
   };
 
   for (const [kind, { origin, chapter }] of Object.entries(cases)) {
     it(`${chapter ? 'includes' : 'excludes'} ${kind} inputs, persisted and pending, without shifting later indexes`, () => {
-      expect(isUserAuthoredInput(origin)).toBe(chapter);
+      expect(isNavigableInput(origin)).toBe(chapter);
       const persisted = userUnit(`p-${kind}`, 'Sub-agent results (2 completed): looks like a prompt', 2);
       if (persisted.kind !== 'user') throw new Error('expected user');
       persisted.message.origin = origin;
@@ -372,6 +372,14 @@ describe('chapter provenance classification', () => {
       expect(chapters.map((c) => c.unitIndex)).toEqual(chapter ? [0, 1, 2] : [2]);
     });
   }
+
+  it('keeps an internal_conversation opening objective as the first chapter', () => {
+    const opening = userUnit('opening', 'Investigate the flaky deploy step', 1);
+    if (opening.kind === 'user') {
+      opening.message.origin = { kind: 'internal_conversation', product_conversation_id: 'coord', transcript_id: 'coord-row', source_call: sourceCall };
+    }
+    expect(buildConversationChapters([opening]).map((c) => [c.unitIndex, c.label])).toEqual([[0, 'Investigate the flaky deploy step']]);
+  });
 
   it('decides by provenance, not text: a user prompt quoting a system-input label stays navigable', () => {
     const quoting = userUnit('quote', 'System input · Ember tracking · 39 active — what is this?', 1);
