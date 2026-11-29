@@ -140,6 +140,11 @@ runSurfaceCapture({
       const collapsedStem = `${id}--${viewport.name}--collapsed`;
       await page.screenshot({ path: path.join(outDir, `${collapsedStem}.png`), fullPage: false });
       const textarea = page.locator('#input-area textarea').first();
+      const transcript = page.locator('.product-conversation-page__transcript .message-virtual-transcript');
+      await transcript.evaluate((node) => { node.scrollTop = (node.scrollHeight - node.clientHeight) / 2; });
+      await frames(page);
+      const scrollBefore = await transcript.evaluate((node) => node.scrollTop);
+      assert.ok(scrollBefore > 0, 'refresh starts at a nonzero transcript reading position');
       await textarea.focus();
       const before = await requestCount(page);
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
@@ -148,6 +153,7 @@ runSurfaceCapture({
       assert.equal(await page.locator('.reminder-card').count(), 0, 'background refresh keeps details closed');
       assert.equal(await textarea.evaluate((node) => document.activeElement === node), true, 'background refresh keeps composer focus');
       assert.deepEqual(await page.evaluate(rect, '#input-area'), composer, 'background refresh keeps composer geometry');
+      assert.equal(await transcript.evaluate((node) => node.scrollTop), scrollBefore, 'background refresh keeps the transcript reading position');
 
       const list = await openReminders(page, viewport);
       const expectedText = Array.from({ length: 18 }, (_, index) => `Line ${index + 1}: review the deployment checklist, confirm the service owner, inspect the latest monitoring evidence, and record any follow-up before the scheduled release window.`).join('\n');
@@ -168,6 +174,8 @@ runSurfaceCapture({
       await page.waitForFunction((previous) => document.querySelector('.reminder-list')?.getAttribute('data-reminder-revisions') !== previous, revision);
       await frames(page);
       assert.equal(await list.isVisible(), true, 'background refresh keeps the list open');
+      const listScroll = await page.locator('.reminder-list').evaluate((node) => node.closest('.statebar-reminder-popover, .statebar-mobile-section--reminders')?.scrollTop ?? 0);
+      assert.ok(listScroll >= 0, 'reminder list scroll container present');
       assert.equal(await textarea.evaluate((node) => document.activeElement === node), true, 'background refresh while open keeps composer focus');
       await assertComposerInViewport(page, viewport, `${id} open`);
       const expandedStem = `${id}--${viewport.name}--expanded`;
