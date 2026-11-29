@@ -3,9 +3,9 @@
 Mid-turn the user decides two things from the status bar: is it working or stuck, and how much context is left. Model, effort, Watching/Running, Auto and continuation sit at equal weight today.
 
 ## Behavior
-- Desktop: order is run state + elapsed, context used / limit, next wake (WS3). Model, effort, sub-agent counts, Watching (subscriptions; REQ-WPV-005 keeps subscription details in the activity disclosure), Auto and the automatic continuation control sit behind one "details" control.
+- Desktop: order is run state + elapsed (including the required `sub-agents (N/M done)` progress label, REQ-CONV-007), the connection chip and heartbeat-watchdog indicator (REQ-WPV-004/005, stay primary), context used / limit, next wake (WS3). Model, effort, Running (count of live Coordinator Bash commands, `GlobalLiveCommands` in `CoordinatorPage.tsx`; not a sub-agent count), Watching (subscriptions; REQ-WPV-005 keeps subscription details in the activity disclosure), Auto and the automatic continuation control sit behind one "details" control.
 - Mobile: collapsed primary row shows run state + elapsed and context; the rest stays in the existing expanded drawer.
-- Coordinator page: question dock stays its own zone above the composer; continuation control joins the status line.
+- Coordinator page: `CoordinatorQuestionDock` keeps its current zone at the top of the page above the transcript; no relocation. `AutomaticContinuationControl` is already in the Coordinator `stateBarExtension.details`; on ordinary conversations it lives in the `ProductConversationPage.tsx` header. Decide whether it moves into the details control there.
 
 ## Investigate
 Elapsed counter exists (REQ-WPV-003: exactly one elapsed counter in the StateBar, fed by `phaseStateUpdatedAt`; REQ-WPV-005: the same status projection in Global and ordinary conversation StateBars) but a Coordinator screenshot showed "awaiting LLM response…" with no time. Find whether the coordinator `stateBarExtension` hides it; that would violate REQ-WPV-005.
@@ -14,7 +14,7 @@ Elapsed counter exists (REQ-WPV-003: exactly one elapsed counter in the StateBar
 `specs/work-actions-bar/requirements.md` requires the StateBar PR selector to remain available; moving items behind "details" must not hide it.
 
 ## Where
-`ui/src/components/StateBar.tsx` / `StateBar.css`, `ui/src/pages/CoordinatorPage.tsx`, `AutomaticContinuationControl.tsx`.
+`ui/src/components/StateBar.tsx` / `StateBar.css`, `ui/src/pages/CoordinatorPage.tsx`, `ui/src/pages/ProductConversationPage.tsx`, `AutomaticContinuationControl.tsx`.
 
 ## Depends on
 WS3 status item.
