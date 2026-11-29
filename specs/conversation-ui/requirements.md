@@ -251,10 +251,10 @@ AND NOT show duplicate messages
 
 The live "is the agent working right now" indicator is owned by the StateBar
 and nothing else. No other conversation surface may duplicate, summarize, or
-compete with that live-activity answer. The top horizontal slot above the
-message list is the Conversation Navigation strip (REQ-CONV-023), not a
-live-activity trail and not a per-turn step trail; it carries whole-
-conversation chapters whose role is fixed across cold load and streaming.
+compete with that live-activity answer. The conversation navigation surface
+(strip or rail, REQ-CONV-023) is not a live-activity trail and not a per-turn
+step trail; it carries whole-conversation chapters whose role is fixed across
+cold load and streaming.
 
 WHEN agent is working
 THE SYSTEM SHALL show the activity indicator (yellow pulsing dot) in the StateBar
@@ -286,7 +286,7 @@ THE SYSTEM SHALL require an explicit display label before it can be rendered
 WHEN agent is idle, in error, or in a terminal state
 THE SYSTEM SHALL NOT show the activity indicator
 
-**Rationale:** Users need confidence the system is making progress (transparency questions 1-2). Exhaustive state labels prevent silent degradation when backend states evolve. The "is the agent working?" question must have exactly one detailed answer derived from one source. The StateBar owns that full activity label and elapsed phase detail; compact attention markers in the conversation list and collapsed sidebar remain available under REQ-CONV-012 and REQ-CONV-016 for locating conversations that need attention. A slot that changes role between cold load and streaming blurs two visually-similar but semantically-distinct things; each detailed concern therefore has a single fixed home — live activity in the StateBar, whole-conversation navigation in the top strip (REQ-CONV-023), and per-turn tool detail inline in the message list (REQ-CONV-022).
+**Rationale:** Users need confidence the system is making progress (transparency questions 1-2). Exhaustive state labels prevent silent degradation when backend states evolve. The "is the agent working?" question must have exactly one detailed answer derived from one source. The StateBar owns that full activity label and elapsed phase detail; compact attention markers in the conversation list and collapsed sidebar remain available under REQ-CONV-012 and REQ-CONV-016 for locating conversations that need attention. A slot that changes role between cold load and streaming blurs two visually-similar but semantically-distinct things; each detailed concern therefore has a single fixed home — live activity in the StateBar, whole-conversation navigation in the navigation surface (strip or rail, REQ-CONV-023), and per-turn tool detail inline in the message list (REQ-CONV-022).
 
 
 ---
@@ -405,14 +405,20 @@ acknowledgement.
 
 ### REQ-CONV-014: Desktop Message Readability
 
-WHEN viewport is desktop-sized (> 768px)
-THE SYSTEM SHALL constrain message content width to a readable maximum (approximately 800px)
-AND center the constrained content within available space
+THE SYSTEM SHALL constrain message content width to a readable maximum (approximately 800px) at every layout tier; the maximum is a cap, not a guaranteed width
+AND center the constrained content within the column that remains after the navigation rail and right margin (REQ-CONV-023), or within the pane when neither is shown
+
+WHEN viewport is desktop-sized (> 1024px) and the conversation pane is wide enough for the navigation rail
+THE SYSTEM SHALL spend the additional width on the rail and the right margin rather than on a wider message column
+AND place the right margin inside the transcript's scroll container, so it scrolls with message rows
+AND size the margin as an icon gutter in the desktop-narrow arrangement and as a card column in the desktop-wide arrangement
+AND omit the margin whenever the navigation strip is shown
+AND keep the StateBar at full pane width, outside the rail, message column and margin
 
 WHEN code blocks or wide content appear
 THE SYSTEM SHALL allow horizontal scroll within the block rather than expanding the container
 
-**Rationale:** Unconstrained line lengths on wide displays harm readability. Comfortable reading width (60-80 characters for prose) reduces eye strain during long sessions.
+**Rationale:** Unconstrained line lengths on wide displays harm readability, so spare width serves navigation and margin content ([ADR-304](../adrs/304_three-slot-desktop-conversation-layout.md)). Centering in the remaining column keeps the text equidistant from its neighbors when the rail and margin differ in width. Comfortable reading width (60-80 characters for prose) reduces eye strain during long sessions.
 
 ---
 
@@ -643,10 +649,25 @@ than collapsing to a lower-information badge.
 
 ### REQ-CONV-023: Conversation Navigation
 
-THE SYSTEM SHALL display a persistent conversation navigation strip in the top horizontal slot above the message list
+THE SYSTEM SHALL display persistent conversation navigation as exactly one surface at a time: a horizontal strip above the message list, or a rail to its left
 AND populate it with chapters from the available conversation history in conversation order
-AND extend the strip as older history becomes available
-AND assign the strip a single fixed role that does not change between cold load and streaming
+AND extend the surface as older history becomes available
+AND assign the surface a single fixed role that does not change between cold load and streaming, across tiers, or when the surface switches
+AND give both surfaces the same chapters, filters, ordering, accessible stops, scroll-spy index and positioning command
+
+WHEN the viewport is compact (<= 1024px), or the conversation pane is too narrow to hold the rail beside a readable message column, or the pane has not yet been measured
+THE SYSTEM SHALL show the strip
+
+WHEN the viewport is desktop-sized (> 1024px) and the conversation pane's own measured width holds the rail
+THE SYSTEM SHALL show the rail in place of the strip
+AND use the desktop-narrow arrangement (one-line labels) on a 1025-1279px viewport, or on a wider viewport whose pane cannot hold the desktop-wide arrangement
+AND use the desktop-wide arrangement (labels up to two lines) on a viewport of at least 1280px whose pane can hold it
+AND present user prompts as primary, with assistant prose indented and muted and context boundaries set apart
+AND scroll the rail independently of the transcript while keeping the current chapter in view
+AND make every chapter operable from the keyboard
+
+WHEN the conversation pane changes width, such as when the sidebar, file explorer or a split-pane viewer opens or closes
+THE SYSTEM SHALL choose the surface again from the new pane width without remounting the transcript
 
 THE SYSTEM SHALL treat as a chapter every prompt except machine-generated inputs, and every assistant text block at or above the significance threshold (REQ-CONV-022)
 AND SHALL treat as machine-generated exactly the inputs whose stored provenance is system-generated (including sub-agent results and saved tracking observations), a scheduled-reminder delivery, or a subscription event
@@ -654,9 +675,9 @@ AND SHALL keep every other provenance navigable, including inputs sent by anothe
 AND SHALL determine this classification solely from typed provenance, not from message text, so a user prompt quoting a system-input label remains navigable
 AND SHALL require every provenance kind to be explicitly classified, so a new kind cannot become a navigation stop or be excluded by default
 AND SHALL exclude machine-generated inputs from navigation stops without removing them from the chronological transcript or changing message anchors
-AND render each chapter as a type-styled pill distinguishing a user prompt, assistant prose, and a continuation boundary
-AND label prompt and prose pills with human-meaningful conversation text — the truncated prompt or the first line of the prose
-AND label continuation pills as context boundaries in aggregate chronological order
+AND render each chapter as a type-styled item distinguishing a user prompt, assistant prose, and a continuation boundary
+AND label prompt and prose items with human-meaningful conversation text — the opening of the prompt or prose, truncated by each surface when it renders rather than in the chapter itself
+AND label continuation items as context boundaries in aggregate chronological order
 AND NOT expose opaque internal display identifiers, render-unit keys, sequence numbers, or placeholder IDs as the chapter label
 
 THE SYSTEM SHALL use the same persisted continuation-message identity for the chronological boundary marker and its navigation stop
@@ -664,41 +685,45 @@ AND SHALL make unloaded boundaries selectable from aggregate topology without ea
 AND SHALL resolve such a selection through the bounded earlier-history loader and exact-message positioning authority
 AND SHALL present completed boundaries as compact native web markers with handoff text and provenance disclosed on demand, not as ordinary conversational prose
 
-WHEN a chapter pill is clicked
+WHEN a chapter item is activated
 THE SYSTEM SHALL issue one virtualizer-owned positioning command to that chapter's message, including when the loaded target is outside the rendered window
 AND SHALL give the reader durable scroll ownership so later tail growth does not displace the selected chapter
 AND SHALL briefly highlight the selected message once its row is rendered
 AND SHALL NOT use delayed DOM scroll-position corrections to land or highlight the target
 
-WHEN another chapter pill is clicked before the prior selected row is rendered
+WHEN another chapter item is activated before the prior selected row is rendered
 THE SYSTEM SHALL make the newest selection authoritative for both positioning and highlighting
 
 WHILE the user scrolls the conversation
 THE SYSTEM SHALL highlight the chapter currently in view (scroll-spy)
 
 WHILE an agent turn is streaming
-THE SYSTEM SHALL surface that turn as the newest chapter as its significant prose accumulates, without changing the strip's role
+THE SYSTEM SHALL surface that turn as the newest chapter as its significant prose accumulates, without changing the surface's role
 
 **REQ-CONV-023a:** THE SYSTEM SHALL render a system-generated input in the chronological transcript as one muted line by default, naming its origin and a short summary (at widths of 768px and below the summary sits beneath the origin line and may wrap to two lines, [ADR-303](../adrs/303_compact-system-input-summary-may-wrap.md)), and SHALL let the user expand it in place to its full content and collapse it again. The collapsed line SHALL keep the input's message anchor, SHALL be a touch target of at least 44px on touch input and in the compact layout, and SHALL expand when find-in-conversation highlights its text or one of its attachments. Only system-generated inputs collapse: scheduled-reminder deliveries and subscription events are excluded from navigation (REQ-CONV-023) but keep their own transcript presentations, and a sub-agent's opening task renders as an ordinary prompt.
 
-**Rationale:** The whole-conversation chapter strip is the navigation aid for a
+**Rationale:** The whole-conversation chapter surface is the navigation aid for a
 long scrollback — it answers "what happened, and how do I get back to it"
 (transparency questions 4, 8, 11-12). Sharing the significance threshold with
 the compact-density upper bound (REQ-CONV-022) keeps a single definition of
 "significant," so a prompt or substantial finding is exactly the content the
 user can both skim to and jump to. The chapter label must be human-meaningful
-because the strip is a reading/navigation aid, not a debugger surface; showing
+because the surface is a reading/navigation aid, not a debugger surface; showing
 an opaque internal identifier would force the user to decode implementation
 state instead of recognizing the moment they want. A fixed role — navigation
 always, on cold load and while streaming — avoids the ambiguity of a slot that
 means different things at different moments; live activity is the StateBar's
 job (REQ-CONV-007). Users navigate by their own prompts and assigned objectives; machine-generated
 inputs (tracking snapshots, sub-agent results, reminders, subscription events)
-would crowd those prompts out of the strip and interrupt reading in the
-transcript, so they stay chronological and anchored but leave the strip;
+would crowd those prompts out of the surface and interrupt reading in the
+transcript, so they stay chronological and anchored but leave navigation;
 system-generated inputs additionally render collapsed. Classifying by typed provenance rather than text keeps a user
 prompt that quotes such an input navigable, and an exhaustive classification
 forces each new provenance kind to be decided rather than defaulted ([ADR-302](../adrs/302_machine-generated-inputs-are-not-navigation-stops.md)).
+A rail shows enough of a prompt to recognize it and uses side space that the
+reading maximum leaves empty; the strip remains wherever that space does not
+exist. The pane's measured width decides, because the sidebar, file explorer
+and split-pane viewers consume viewport width ([ADR-304](../adrs/304_three-slot-desktop-conversation-layout.md)).
 
 ---
 

@@ -525,6 +525,58 @@ async function assertCollapsedSystemInput(page, messageId, viewport, expectedSum
   trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
 }
 
+// Every navigation tier, independent of the matrix viewport (REQ-CONV-023).
+async function assertNavigationSurface(page, id, viewport, outDir, theme) {
+  if (viewport.isMobile && viewport.width !== 390) return;
+  const sizes = viewport.isMobile ? [[390, 844]] : [[1024, 768], [1100, 800], [1600, 1000]];
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    const expected = width <= 1024 || id === 'rail-navigation-narrow-pane'
+      ? { surface: 'strip', margin: null }
+      : { surface: 'rail', margin: width >= 1280 ? 'cards' : 'gutter' };
+    await page.waitForFunction(({ surface }) => document.querySelector('.conversation-panes')?.dataset.navSurface === surface, expected);
+    await page.waitForFunction(() => document.querySelector('#conversation-nav-trail [data-active="true"]'));
+    const observed = await page.evaluate(() => {
+      const trail = document.querySelectorAll('#conversation-nav-trail');
+      const box = element => element?.getBoundingClientRect();
+      const active = box(trail[0].querySelector('[data-active="true"]'));
+      const nav = box(document.querySelector('#conversation-nav'));
+      const slot = document.querySelector('.conversation-margin-slot');
+      const slotBox = box(slot);
+      const rows = [...document.querySelectorAll('.virtual-transcript-row')].map(box);
+      return {
+        trails: trail.length, rail: !!document.querySelector('#conversation-nav.conversation-rail'),
+        items: trail[0].querySelectorAll('.conversation-nav-item').length,
+        activeInside: active.top >= nav.top - 1 && active.bottom <= nav.bottom + 1,
+        margin: slot?.dataset.conversationMargin ?? null, slotInScroller: !!slot?.closest('#messages'),
+        rowMax: Math.max(...rows.map(row => row.width)),
+        overlap: !!slotBox && rows.some(row => row.right > slotBox.left + 0.5),
+        statusFullWidth: Math.abs(box(document.querySelector('#state-bar'))?.width - box(document.querySelector('.product-conversation-page')).width) < 1,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    if (observed.trails !== 1 || observed.rail !== (expected.surface === 'rail') || observed.margin !== expected.margin
+      || observed.items <= 64 || !observed.activeInside || observed.rowMax > 800.5 || observed.overlap || observed.overflow
+      || !observed.statusFullWidth || (observed.margin !== null && !observed.slotInScroller)) {
+      throw new Error(`${id}/${width}: navigation surface assertion failed: ${JSON.stringify(observed)}`);
+    }
+    await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}.png` });
+  }
+  if (id === 'rail-navigation' && !viewport.isMobile) {
+    const target = page.locator('#conversation-nav').getByRole('button', { name: /: 6\. Write the regression/ });
+    await target.focus();
+    await target.press('Enter');
+    await page.waitForFunction(() => {
+      const row = document.querySelector('#message-rail-prompt-5')?.getBoundingClientRect();
+      const view = document.querySelector('#messages').getBoundingClientRect();
+      return row && row.bottom > view.top && row.top < view.bottom;
+    });
+    await page.waitForFunction(() => document.querySelector('#conversation-nav [data-active="true"]')?.textContent.startsWith('6. '));
+    await page.screenshot({ path: `${outDir}/${id}--1600x1000--${theme}--jumped.png` });
+    journeys.push(`${id}/${viewport.name}: strip/rail tiers, one trail, StateBar width, margin slot in scroller, and keyboard jump from the rail`);
+  }
+}
+
 async function assertSubAgentOpening(page, viewport, outDir, theme) {
   const nav = page.locator('#conversation-nav');
   await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 1);
@@ -702,6 +754,7 @@ runSurfaceCapture({
       return false;
     }
     if (id === 'source-call-global' || id === 'source-call-ordinary') { await assertSourceCall(page, id, viewport, outDir); return false; }
+    if (id === 'rail-navigation' || id === 'rail-navigation-narrow-pane') { await assertNavigationSurface(page, id, viewport, outDir, theme); return false; }
     if (id === 'sub-agent-opening') { await assertTranscriptGeometry(page, id, viewport, theme); await assertSubAgentOpening(page, viewport, outDir, theme); return false; }
     if (!['loading', 'error'].includes(id)) await assertTranscriptGeometry(page, id, viewport, theme);
     await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--${theme}--initial.png`, fullPage: true });

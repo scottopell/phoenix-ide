@@ -1,0 +1,92 @@
+#conversation-nav.conversation-rail {
+  flex: 0 0 var(--conversation-rail-width);
+  width: var(--conversation-rail-width);
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  white-space: normal;
+  background: var(--bg-primary);
+  border-right: 1px solid var(--border-color);
+  border-bottom: 0;
+}
+
+.conversation-rail #conversation-nav-trail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  align-items: stretch;
+  height: 100%;
+  padding: 8px 6px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.conversation-rail .conversation-nav-item {
+  display: block;
+  flex: none;
+  max-width: none;
+  padding: 5px 8px;
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 18px;
+  background: transparent;
+  border: 0;
+  border-inline-start: 2px solid transparent;
+  border-radius: 4px;
+}
+
+.conversation-rail .conversation-nav-item:hover {
+  background: var(--bg-tertiary);
+}
+
+.conversation-rail .conversation-nav-item:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
+.conversation-rail .conversation-nav-item.meta {
+  border-inline-start: 2px dashed var(--border-color);
+}
+
+.conversation-rail .conversation-nav-item.assistant {
+  padding-inline-start: 20px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.conversation-rail .conversation-nav-item.boundary {
+  margin-block: 6px;
+  padding-block: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  border-block-start: 1px solid var(--border-color);
+  border-radius: 0;
+}
+
+.conversation-rail .conversation-nav-item.active {
+  color: var(--accent-blue);
+  background: rgb(88 166 255 / 15%);
+  border-inline-start-color: var(--accent-blue);
+}
+
+.conversation-rail__origin {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.conversation-rail__label {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.conversation-rail[data-label-lines="1"] .conversation-rail__label {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

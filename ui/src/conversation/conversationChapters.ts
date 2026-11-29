@@ -1,20 +1,20 @@
-// Chapter derivation for the conversation navigation strip.
+// Chapter derivation for the conversation navigation surface (strip or rail).
 //
 // Pure transform: HistoricalUnit[] -> Chapter[]. A sibling to
 // `buildRenderUnits` (renderUnits.ts) — it does NOT change which messages
 // render or how they group; it only classifies which already-built render
-// units are skimmable "chapters" the nav strip can jump to.
+// units are skimmable "chapters" the navigation surface can jump to.
 //
 // Chapters are the conversation's signposts:
 //   - every prompt (kind: 'prompt') except machine-generated inputs, decided
 //     by typed provenance (`isNavigableInput`)
 //   - every assistant text block at/over the significance threshold
-//     (kind: 'prose'), reusing `isSignificantText` so the nav strip and
+//     (kind: 'prose'), reusing `isSignificantText` so the navigation surface and
 //     the compact-density feature agree on what counts as "significant".
 //
 // The emitted `unitIndex` is the position of the chapter's unit within the
 // SAME `historicalUnits` array the caller passed in — which is the array
-// MessageList feeds to VirtualTranscript (followed by tail units). The nav strip
+// MessageList feeds to VirtualTranscript (followed by tail units). The navigation surface
 // uses it directly as the VirtualTranscript `scrollToIndex` target.
 
 import type { InputOrigin } from '../api';
@@ -29,7 +29,8 @@ interface ChapterBase {
    *  its VirtualTranscript item index (tail units always follow historical units, so
    *  a historical unit's index is identical in both coordinate spaces). */
   unitIndex: number;
-  /** Truncated prompt / first line of prose, for the pill label. */
+  /** Untruncated prompt / prose text. Each navigation surface truncates it
+   *  when rendering. */
   label: string;
   /** Sequence id of the underlying message, when present — used for
    *  scroll-spy matching against rendered `data-sequence-id` nodes. Pending
@@ -55,7 +56,7 @@ export type Chapter = ChapterBase & (
 
 const LABEL_MAX_CHARS = 40;
 
-/** Collapse whitespace and clip to a single readable line for a pill. */
+/** Collapse whitespace and clip to a single readable line for a label. */
 export function truncateLabel(text: string, max = LABEL_MAX_CHARS): string {
   const oneLine = text.replace(/\s+/g, ' ').trim();
   if (oneLine.length <= max) return oneLine;
@@ -135,7 +136,7 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
         chapters.push({
           unitIndex,
           kind: 'prompt',
-          label: truncateLabel(text),
+          label: text,
           sequenceId: unit.kind === 'user' ? unit.message.sequence_id : undefined,
           target: unit.kind === 'user'
             ? { kind: 'persisted', messageId: unit.message.message_id, transcriptId: unit.message.conversation_id }
@@ -161,7 +162,7 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
         chapters.push({
           unitIndex,
           kind: 'prose',
-          label: truncateLabel(prose),
+          label: prose,
           sequenceId: unit.agent.sequence_id,
           target: { kind: 'persisted', messageId: unit.agent.message_id, transcriptId: unit.agent.conversation_id },
         });

@@ -50,8 +50,9 @@ ui/src/
 │   ├── InputArea.tsx             # Message composition
 │   ├── StateBar.tsx              # Bottom bar (slug, model, live agent status)
 │   ├── PillStrip.tsx             # Shared horizontal pill list primitive
-│   ├── ConversationNav.tsx       # Top-slot conversation chapter strip
-│   ├── ConversationNavStack.tsx  # Nav strip + MessageList coordination
+│   ├── ConversationNav.tsx       # Conversation chapter navigation (strip or rail)
+│   ├── ConversationRail.tsx      # Desktop left-rail presentation
+│   ├── ConversationNavStack.tsx  # Nav surface + MessageList coordination, margin slot
 │   ├── DensityProvider.tsx       # Full|Compact density context provider
 │   ├── SettingsFields.tsx        # Directory/model pickers (reusable)
 │   ├── DirectoryPicker.tsx       # Directory selection with validation
@@ -403,8 +404,9 @@ The conversation view exposes three places where the agent's activity could be
 surfaced. Each has a single fixed role, so no slot changes meaning between cold
 load and streaming:
 
-- **Top horizontal slot → Conversation Navigation, always (REQ-CONV-023).**
-  Occupied by `ConversationNav`, a whole-conversation chapter strip. Its role is
+- **Navigation surface → Conversation Navigation, always (REQ-CONV-023).**
+  Occupied by `ConversationNav`: a top strip, or a left rail when the measured
+  desktop pane is wide enough (ADR-304). Its role is
   identical on cold load and while streaming; an in-flight turn simply appears as
   the newest chapter once its prose crosses the significance threshold. This slot
   is never a live-activity trail and never a per-turn step trail.
@@ -414,7 +416,7 @@ load and streaming:
   source for "is the agent working?".
 - **Per-turn tool detail → inline in the message list (REQ-CONV-022).**
   In compact density, each completed turn's tool activity collapses into an
-  inline pill strip rendered by `MessageComponents`, never into the top slot or
+  inline pill strip rendered by `MessageComponents`, never into the navigation surface or
   the StateBar.
 
 ### Shared `<PillStrip>` primitive
@@ -761,8 +763,8 @@ The app machine coordinates:
 | `InputArea` | Composition, drafts, queue | REQ-CONV-003, REQ-CONV-004 |
 | `StateBar` | Connection status, context info, live agent-activity indicator | REQ-CONV-005, REQ-CONV-007 |
 | `PillStrip` | Shared horizontal pill list primitive (separators, active visibility, auto-scroll-to-end) | REQ-CONV-022, REQ-CONV-023 |
-| `ConversationNav` | Whole-conversation chapter strip in the top slot | REQ-CONV-023 |
-| `ConversationNavStack` | Nav strip ↔ `MessageList` coordination (chapters, scroll-spy, jump) | REQ-CONV-023 |
+| `ConversationNav` | Whole-conversation chapter navigation: top strip or left rail | REQ-CONV-023 |
+| `ConversationNavStack` | Nav surface ↔ `MessageList` coordination (chapters, scroll-spy, jump) | REQ-CONV-023 |
 | `DensityProvider` / `useDensity` | Full \| Compact density preference + significance threshold | REQ-CONV-022 |
 
 ---

@@ -1,26 +1,33 @@
 import { useLocation, useNavigate } from 'react-router-dom';
-import { memo, useCallback, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
 import type { VirtualTranscriptRange } from './VirtualTranscript';
 import { MessageList, type MessageListHandle } from './MessageList';
 import { ConversationNav } from './ConversationNav';
 import { resolveActiveUnitIndex } from './conversationNavSpy';
 import type { Chapter, ChapterTarget } from '../conversation/conversationChapters';
 import type { RestoreBasis } from '../conversation/historyExpansion';
+import { resolveConversationPaneLayout } from '../conversation/conversationPaneLayout';
+import { usePublishConversationMarginSlot } from '../contexts/ConversationMarginSlotContext';
+import { useIsDesktop, useIsWideDesktop } from '../hooks/useMediaQuery';
+import { usePaneWidth } from '../hooks/usePaneWidth';
+import './ConversationNavStack.css';
 import type { ConversationHistoryBoundaryView } from '../generated/ConversationHistoryBoundaryView';
 
 /** Everything MessageList accepts, minus the wiring this stack owns
  *  (`onVisibleRangeChange`, `onChaptersChange`, and the imperative ref). */
 type StackProps = Omit<
   React.ComponentProps<typeof MessageList>,
-  'onVisibleRangeChange' | 'onChaptersChange' | 'ref'
+  'onVisibleRangeChange' | 'onChaptersChange' | 'marginSlot' | 'ref'
 > & { historyBoundaries?: ConversationHistoryBoundaryView[]; onViewChaptersReady?: ((count: number) => void) | undefined };
 
 /**
- * Coordinates the conversation nav strip with the virtualized message list.
- * Owns the imperative `MessageListHandle` ref (so a pill click can jump to an
+ * Coordinates the conversation nav surface with the virtualized message list.
+ * Owns the imperative `MessageListHandle` ref (so a chapter click can jump to an
  * off-screen, unmounted row via `scrollToIndex`), the chapter list (built
  * inside MessageList from the canonical `historicalUnits`), and the scroll-spy
- * active index. Renders the nav as a fixed-height strip above the list.
+ * active index. Renders the nav as a strip above the list or, when the pane is
+ * wide enough, as a rail beside it with a right margin slot in the scroller.
  */
 export const ConversationNavStack = memo(function ConversationNavStack(props: StackProps) {
   const { onLoadOlderMessages, onUpdateOlderMessagesRestore, historyBoundaries, onViewChaptersReady, ...listProps } = props;
@@ -31,6 +38,29 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
   if (sourceToolId && location.hash.startsWith('#message-')) {
     try { sourceCallTarget = { messageId: decodeURIComponent(location.hash.slice(9)), toolUseId: sourceToolId }; } catch { /* Invalid external locator is not a navigation target. */ }
   }
+  const [pane, setPane] = useState<HTMLElement | null>(null);
+  const isDesktop = useIsDesktop();
+  const isWideDesktop = useIsWideDesktop();
+  const layout = resolveConversationPaneLayout(
+    isWideDesktop ? 'desktop-wide' : isDesktop ? 'desktop-narrow' : 'compact',
+    usePaneWidth(pane),
+  );
+  const margin = layout.nav === 'rail' ? layout.margin : null;
+  const [marginElement, setMarginElement] = useState<HTMLElement | null>(null);
+  const publishMarginSlot = usePublishConversationMarginSlot();
+  useEffect(() => {
+    if (!publishMarginSlot || !margin || !marginElement) return undefined;
+    publishMarginSlot({ kind: margin, element: marginElement });
+    return () => publishMarginSlot(null);
+  }, [margin, marginElement, publishMarginSlot]);
+  const marginSlot = useMemo(
+    () => margin ? <div ref={setMarginElement} className="conversation-margin-slot" data-conversation-margin={margin} /> : null,
+    [margin],
+  );
+  const paneStyle = useMemo(() => layout.nav === 'rail' ? {
+    '--conversation-rail-width': `${layout.railWidth}px`,
+    '--conversation-margin-width': `${layout.marginWidth}px`,
+  } as CSSProperties : undefined, [layout]);
   const listRef = useRef<MessageListHandle>(null);
   const [publishedChapters, setChapters] = useState<Chapter[] | null>(null);
   const chapters = publishedChapters ?? [];
@@ -78,8 +108,9 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
   }, [onLoadOlderMessages]);
 
   return (
-    <>
+    <div ref={setPane} className="conversation-panes" data-nav-surface={layout.nav} style={paneStyle}>
       <ConversationNav
+        layout={layout}
         chapters={chapters}
         activeUnitIndex={activeUnitIndex}
         onJump={handleJump}
@@ -94,12 +125,13 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
       <MessageList
         ref={listRef}
         {...listProps}
+        marginSlot={marginSlot}
         sourceCallTarget={sourceCallTarget}
         onLoadOlderMessages={onLoadOlderMessages ? handleLoadOlderMessages : undefined}
         onUpdateOlderMessagesRestore={onUpdateOlderMessagesRestore}
         onChaptersChange={handleChaptersChange}
         onVisibleRangeChange={handleVisibleRangeChange}
       />
-    </>
+    </div>
   );
 });

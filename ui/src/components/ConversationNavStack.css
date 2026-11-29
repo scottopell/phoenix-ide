@@ -1,0 +1,38 @@
+.conversation-panes {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.conversation-panes[data-nav-surface="rail"] {
+  flex-direction: row;
+}
+
+.conversation-panes[data-nav-surface="rail"] > .chat-main-area {
+  min-width: 0;
+}
+
+.conversation-panes[data-nav-surface="rail"] .virtual-transcript__inner {
+  position: relative;
+  padding-inline-end: var(--conversation-margin-width);
+}
+
+.conversation-panes[data-nav-surface="rail"] .jump-to-newest {
+  left: calc((100% - var(--conversation-margin-width)) / 2);
+}
+
+/* Passive gaps must not swallow selection or scrolling over the transcript. */
+.conversation-margin-slot {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  width: var(--conversation-margin-width);
+  pointer-events: none;
+}
+
+.conversation-margin-slot > * {
+  pointer-events: auto;
+}

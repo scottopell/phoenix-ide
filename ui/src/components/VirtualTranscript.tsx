@@ -109,6 +109,8 @@ export interface VirtualTranscriptProps<T> {
   initialTail?: boolean;
   estimatedExtent: number | ((item: T, index: number) => number);
   className?: string;
+  /** Out-of-flow column rendered in the scroll content, after the rows. */
+  marginSlot?: ReactNode;
   scrollerId?: string;
   /** Names the scroll region. Required: it is a landmark and a focus stop, and
    *  an unnamed one is an anonymous stop (REQ-VT-013). */
@@ -839,6 +841,7 @@ function VirtualTranscriptInner<T>(
     overscan = 0,
     estimatedExtent,
     className,
+    marginSlot,
     scrollerId,
     ariaLabel,
     scrollerRef,
@@ -1375,6 +1378,7 @@ function VirtualTranscriptInner<T>(
             <div className="virtual-transcript__spacer" style={{ height: bottomSpacer }} />
           </>
         )}
+        {marginSlot}
       </div>
     </div>
   );

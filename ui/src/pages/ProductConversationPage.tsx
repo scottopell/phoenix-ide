@@ -26,6 +26,7 @@ import type { HistoryScrollCommand, RestoreBasis } from '../conversation/history
 import { transcriptPositioningInputCommandKey, type TranscriptPositioningCompletion, type TranscriptPositioningInput } from '../conversation/transcriptPositioning';
 import { OPEN_MESSAGE_VIEWER_EVENT, type OpenMessageViewerEventDetail } from '../components/MessageContextMenu';
 import { useReaderNavigationKey, useViewerSlot } from '../contexts/ViewerSlotContext';
+import { ConversationMarginSlotProvider } from '../contexts/ConversationMarginSlotContext';
 import { ReviewNotesProvider } from '../contexts/ReviewNotesContext';
 import { useIsWideDesktop } from '../hooks/useMediaQuery';
 import { useResizablePane } from '../hooks';
@@ -886,7 +887,9 @@ export function ProductConversationPage(props: HistoryPageProps = {}) {
   const scopeKey = props.productId ?? params.productConversationId;
   return (
     <ReviewNotesProvider scopeKey={scopeKey}>
-      <ProductConversationPageInner {...props} />
+      <ConversationMarginSlotProvider>
+        <ProductConversationPageInner {...props} />
+      </ConversationMarginSlotProvider>
     </ReviewNotesProvider>
   );
 }

@@ -1,6 +1,7 @@
 import { makeMobileContinuationScenario, makeVirtualizedReactionScenario } from '../fixtures/productConversation/scenarios';
 import { duePayload, makeEmberTrackingScenario } from '../fixtures/productConversation/emberTracking';
 import { makeSubAgentOpeningScenario } from '../fixtures/productConversation/subAgentOpening';
+import { makeRailNavigationScenario } from '../fixtures/productConversation/railNavigation';
 import type { Story } from '@ladle/react';
 import {
   getProductConversationScenario,
@@ -90,6 +91,15 @@ EmberTrackingFallback.storyName = 'ember-tracking-fallback';
 const subAgentOpening = makeSubAgentOpeningScenario();
 export const SubAgentOpening: Story = () => <ProductConversationFixture scenario={subAgentOpening} />;
 SubAgentOpening.storyName = 'sub-agent-opening';
+
+const railNavigation = makeRailNavigationScenario();
+export const RailNavigation: Story = () => <ProductConversationFixture scenario={railNavigation} />;
+RailNavigation.storyName = 'rail-navigation';
+
+// A desktop viewport whose conversation pane is squeezed below the rail minimum.
+const railNavigationNarrowPane = makeRailNavigationScenario('rail-navigation-narrow-pane');
+export const RailNavigationNarrowPane: Story = () => <div style={{ maxWidth: 700 }}><ProductConversationFixture scenario={railNavigationNarrowPane} /></div>;
+RailNavigationNarrowPane.storyName = 'rail-navigation-narrow-pane';
 
 const reminderBase = getProductConversationScenario('mobile-open');
 const reminderOwner = reminderBase.snapshot?.product_conversation_id;

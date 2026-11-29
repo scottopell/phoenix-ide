@@ -104,6 +104,7 @@ const chainStream = vi.hoisted(() => {
 });
 
 vi.mock('../hooks/useMediaQuery', () => ({
+  useIsDesktop: () => viewportFlags.isWideDesktop,
   useIsWideDesktop: () => viewportFlags.isWideDesktop,
 }));
 
