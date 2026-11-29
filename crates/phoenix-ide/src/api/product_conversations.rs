@@ -87,14 +87,6 @@ pub struct RenameProductConversationRequest {
     pub title: String,
 }
 
-fn should_retry_aggregate_close(attempt: usize, error_type: &str) -> bool {
-    attempt == 0
-        && matches!(
-            error_type,
-            "inactive_close_transcript" | "stale_latest_close_transcript"
-        )
-}
-
 /// User Close (REQ-WL-002f): stop the latest transcript's running turn, then run
 /// one re-runnable Close. A blocked Close answers 409 `close_blocked` with the
 /// inventory; an aggregate still fenced by a retained-operation attempt
@@ -103,16 +95,23 @@ pub async fn close_product_conversation(
     State(state): State<AppState>,
     Path(reference): Path<String>,
 ) -> Result<Json<super::types::SuccessResponse>, AppError> {
+    close_for_user(&state, &reference).await
+}
+
+pub(crate) async fn close_for_user(
+    state: &AppState,
+    reference: &str,
+) -> Result<Json<super::types::SuccessResponse>, AppError> {
     use crate::runtime::close_simple::{CloseError, CloseResult};
 
     let product_conversation = state
         .db
-        .read_ordinary_product_conversation_snapshot(&reference, None, None, 1)
+        .read_ordinary_product_conversation_snapshot(reference, None, None, 1)
         .await
         .map_err(db_to_app)?
         .aggregate;
     super::handlers::cancel_active_direct_turn(
-        &state,
+        state,
         &product_conversation.latest_transcript_row_id,
     )
     .await?;
@@ -135,9 +134,6 @@ pub async fn close_product_conversation(
             blocked_summary(&blockers, &running_owned_processes),
             "close_blocked",
         )))),
-        Err(CloseError::LegacyAttemptActive(_)) => {
-            Box::pin(close_legacy_attempt(&state, &reference)).await
-        }
         Err(CloseError::NotFound(id)) => Err(AppError::NotFound(id)),
         Err(CloseError::Storage(detail)) => Err(AppError::Internal(detail)),
     }
@@ -187,38 +183,6 @@ fn blocked_summary(
         );
     }
     summary
-}
-
-async fn close_legacy_attempt(
-    state: &AppState,
-    reference: &str,
-) -> Result<Json<super::types::SuccessResponse>, AppError> {
-    for attempt in 0..2 {
-        let product_conversation = state
-            .db
-            .read_ordinary_product_conversation_snapshot(reference, None, None, 1)
-            .await
-            .map_err(db_to_app)?
-            .aggregate;
-        let admission = state
-            .runtime
-            .mutation_admission(&product_conversation.latest_transcript_row_id)
-            .await
-            .map_err(super::handlers::map_admission_db_error)?;
-        let _admission = admission.lock().await;
-        match crate::api::lifecycle_handlers::close_product_conversation_with_active_work(
-            state,
-            &product_conversation.latest_transcript_row_id,
-        )
-        .await
-        {
-            Ok(()) => break,
-            Err(AppError::Conflict(conflict))
-                if should_retry_aggregate_close(attempt, &conflict.error_type) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Json(super::types::SuccessResponse { success: true }))
 }
 
 pub async fn rename_product_conversation(
@@ -2961,20 +2925,6 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_body["chain_name"], serde_json::Value::Null);
         assert_eq!(legacy_body["display_name"], "Renamed Product Conversation");
-    }
-
-    #[test]
-    fn aggregate_close_retries_only_once_for_stale_latest_conflicts() {
-        assert!(should_retry_aggregate_close(0, "inactive_close_transcript"));
-        assert!(should_retry_aggregate_close(
-            0,
-            "stale_latest_close_transcript"
-        ));
-        assert!(!should_retry_aggregate_close(
-            1,
-            "stale_latest_close_transcript"
-        ));
-        assert!(!should_retry_aggregate_close(0, "close_start_failed"));
     }
 
     #[tokio::test]

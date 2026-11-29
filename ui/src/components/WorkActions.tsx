@@ -12,7 +12,6 @@ import { derivePrRailAvailability } from './prRailAvailability';
 import { prReviewState } from './prReviewState';
 import { useIsCompactLayout } from '../hooks';
 import { subscribeCloseSnapshotChanged } from '../notifications';
-import { CloseStatusPanel } from './CloseStatusPanel';
 import './WorkActions.css';
 
 interface WorkControlBarProps {
@@ -300,8 +299,7 @@ export function WorkControlBar({
   const closeSnapshotRequestRef = useRef(0);
   const usesCompactLayout = useIsCompactLayout();
   const isLoading = markingMerged || abandoning;
-  const readOnly = !mutationEnabled || closeSnapshot?.close?.outcome === 'close_incomplete'
-    || closeSnapshot?.ordinary_lifecycle === 'history';
+  const readOnly = !mutationEnabled || closeSnapshot?.ordinary_lifecycle === 'history';
   const { openDiffFullscreen } = useViewerSlotCommands();
   const openSelectorFromFallback = () => {
     fallbackSelectorOriginRef.current = true;
@@ -533,30 +531,7 @@ export function WorkControlBar({
     return labels.length > 1 ? `Associated PRs: ${labels.join(' · ')}. Cleanup still applies only to this task branch.` : null;
   }, [actionablePrs, associatedPrs]);
 
-  const surfaceCloseConflict = async (err: unknown, fallback: string): Promise<boolean> => {
-    const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
-    if (
-      code === 'close_loss_confirmation_required'
-      || code === 'close_inspection_failed'
-      || code === 'close_retirement_needs_repair'
-      || code === 'close_incomplete'
-      || code === 'close_stop_work_confirmation_required'
-      || code === 'close_settlement_in_progress'
-      || code === 'stale_close_inspection'
-    ) {
-      try {
-        const request = ++closeSnapshotRequestRef.current;
-        const snapshot = await api.getProductConversationSnapshot(conversationId);
-        if (request === closeSnapshotRequestRef.current) {
-          setCloseSnapshot(snapshot.close ? snapshot : null);
-          if (snapshot.close?.phase === 'completed') onCloseCompleted?.();
-        }
-        return false;
-      } catch (snapshotError) {
-        setError(snapshotError instanceof Error ? snapshotError.message : 'Failed to load Close status');
-        return false;
-      }
-    }
+  const surfaceCloseConflict = (err: unknown, fallback: string): boolean => {
     setError(err instanceof Error ? err.message : fallback);
     return false;
   };
@@ -583,53 +558,6 @@ export function WorkControlBar({
 
   const handleCleanUp = () => runCloseVerb('clean_up');
   const handleAbandon = () => runCloseVerb('abandon');
-
-  const confirmCloseStopWork = async () => {
-    const attemptId = closeSnapshot?.close?.attempt_id;
-    if (!attemptId) return;
-    setError(null);
-    setAbandoning(true);
-    try {
-      await api.confirmCloseStopWork(conversationId, attemptId);
-      setCloseSnapshot(null);
-      onCloseCompleted?.();
-    } catch (err) {
-      await surfaceCloseConflict(err, 'Failed to confirm stop-work');
-    } finally {
-      setAbandoning(false);
-    }
-  };
-
-  const cancelClose = async () => {
-    setError(null);
-    setAbandoning(true);
-    try {
-      const attemptId = closeSnapshot?.close?.attempt_id;
-      if (!attemptId) return;
-      await api.cancelCloseBeforeRetirement(conversationId, attemptId);
-      setCloseSnapshot(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to cancel Close');
-    } finally {
-      setAbandoning(false);
-    }
-  };
-
-  const retryClose = async () => {
-    setError(null);
-    setMarkingMerged(true);
-    try {
-      const attemptId = closeSnapshot?.close?.attempt_id;
-      if (!attemptId) return;
-      await api.retryCloseRetirement(conversationId, attemptId);
-      setCloseSnapshot(null);
-      onCloseCompleted?.();
-    } catch (err) {
-      await surfaceCloseConflict(err, 'Failed to retry Close retirement');
-    } finally {
-      setMarkingMerged(false);
-    }
-  };
 
   const resumePrInference = async () => {
     if (!prStatusHandle.resumeInference) return;
@@ -665,7 +593,7 @@ export function WorkControlBar({
     }
   };
 
-  if (!disposition.visible && !closeSnapshot && !error) return null;
+  if (!disposition.visible && !error) return null;
 
   const primaryClass = (role: 'review' | 'resolve' | 'clean_up' | 'abandon') =>
     !explicitSelectionUnresolved && disposition.primary === role ? ' work-actions-btn--primary' : '';
@@ -681,21 +609,10 @@ export function WorkControlBar({
     ? `${addressFeedbackLabel}. Review ${activePrLabel} diff separately if needed.`
     : addressFeedbackLabel;
 
-  const closeResolutionBusy = isLoading;
-  const closePanel = closeSnapshot ? (
-    <CloseStatusPanel
-      snapshot={closeSnapshot}
-      busy={closeResolutionBusy}
-      onConfirmStopWork={() => { void confirmCloseStopWork(); }}
-      onCancel={() => { void cancelClose(); }}
-      onRetry={() => { void retryClose(); }}
-    />
-  ) : null;
 
   if (!disposition.visible) {
     return (
       <>
-        {closePanel}
         {error && <div className="work-actions-error" role="alert">{error}</div>}
       </>
     );
@@ -851,7 +768,6 @@ export function WorkControlBar({
             )}
           </div>
         )}
-        {closePanel}
         {error && <div className="work-actions-error mobile-work-fallback-error" role="alert">{error}</div>}
       </div>
     );
@@ -982,7 +898,6 @@ export function WorkControlBar({
             );
           })}
         </div>
-        {closePanel}
         {error && <div className="work-actions-error" role="alert">{error}</div>}
         {note && <span className="work-actions-note mobile-pr-dock-note">{note.text}</span>}
       </div>
@@ -1095,7 +1010,6 @@ export function WorkControlBar({
           </span>
         )}
       </div>
-      {closePanel}
       {error && <div className="work-actions-error desktop-work-actions-error" role="alert">{error}</div>}
     </div>
   );

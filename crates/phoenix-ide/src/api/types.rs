@@ -760,21 +760,6 @@ pub enum OrdinaryProductConversationLifecycleView {
     History,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CancelCloseBeforeRetirementRequest {
-    pub attempt_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ConfirmCloseStopWorkRequest {
-    pub attempt_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RetryCloseRetirementRequest {
-    pub attempt_id: String,
-}
-
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../../ui/src/generated/")]
 pub struct ProductConversationCloseView {
@@ -1157,16 +1142,6 @@ pub enum ChainDeleteOutcome {
         deleted_conversation_ids: Vec<String>,
     },
     AlreadyAbsent,
-}
-
-/// Frozen compatibility wire shape for the reject-only loss-retirement route.
-/// Fields remain required for deserialization but never authorize retirement.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)] // Preserve the rejected legacy request contract without reading its fields.
-pub struct ConfirmCloseLossRetirementRequest {
-    pub attempt_id: String,
-    pub inspection_generation: String,
-    pub inspection_fingerprint: String,
 }
 
 #[derive(Debug, Deserialize)]

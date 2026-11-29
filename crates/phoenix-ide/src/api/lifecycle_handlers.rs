@@ -3,14 +3,11 @@
 
 use super::handlers::AppError;
 use super::types::{
-    CancelCloseBeforeRetirementRequest, ConfirmCloseLossRetirementRequest,
-    ConfirmCloseStopWorkRequest, ConflictErrorResponse, ForkDismissResponse, ForkPromoteResponse,
-    ForkProposalListResponse, ForkProposalSummary, ForkSpawnResponse, RequestChangesRequest,
-    RetryCloseRetirementRequest, SuccessResponse, TaskApprovalRequest, TaskApprovalResponse,
-    TaskFeedbackRequest,
+    ConflictErrorResponse, ForkDismissResponse, ForkPromoteResponse, ForkProposalListResponse,
+    ForkProposalSummary, ForkSpawnResponse, RequestChangesRequest, SuccessResponse,
+    TaskApprovalRequest, TaskApprovalResponse, TaskFeedbackRequest,
 };
 use super::AppState;
-use crate::close_service::run_legacy_close_compat;
 #[cfg(test)]
 use crate::db::Conversation;
 use crate::runtime::fork_resolve::ForkResolveError;
@@ -382,343 +379,24 @@ pub(crate) async fn list_fork_proposals(
 // Task Abandon (REQ-PROJ-010)
 // ============================================================
 
-/// Abandon a Work or Branch conversation: delete worktree, optionally delete branch,
-/// capture diff snapshot, transition to Terminal.
-/// Single-phase endpoint -- the frontend confirms via a dialog before calling this.
-/// Retired compatibility endpoint. Reject before consulting state or performing
-/// inspection/mutation; native Close owns loss-bearing outcomes.
-pub(crate) async fn confirm_close_loss_retirement(
-    State(_state): State<AppState>,
-    Path(_id): Path<String>,
-    Json(_request): Json<ConfirmCloseLossRetirementRequest>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-        "Loss retirement confirmation is no longer supported; native Close owns loss-bearing outcomes and will retain them for explicit recovery",
-        "native_close_loss_retirement_only",
-    ))))
-}
-
-pub(crate) async fn confirm_close_stop_work(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(request): Json<ConfirmCloseStopWorkRequest>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    let admission = state
-        .runtime
-        .mutation_admission(&id)
-        .await
-        .map_err(super::handlers::map_admission_db_error)?;
-    let _guard = admission.lock().await;
-    let transcript = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
-    let aggregate = state
-        .db
-        .get_ordinary_product_conversation(&transcript.product_conversation_id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
-    if aggregate
-        .segments
-        .last()
-        .map(|segment| segment.transcript_row.conversation.id.as_str())
-        != Some(id.as_str())
-    {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Stop-work confirmation is accepted only from the active aggregate transcript",
-            "inactive_close_transcript",
-        ))));
-    }
-    let obligation = state
-        .db
-        .get_active_close_obligation_for_product(&transcript.product_conversation_id)
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?
-        .ok_or_else(|| {
-            AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                "No active Close attempt",
-                "close_attempt_not_active",
-            )))
-        })?;
-    if obligation.attempt_id().as_str() != request.attempt_id {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close attempt changed; refresh before confirming stop-work",
-            "stale_close_attempt",
-        ))));
-    }
-    state
-        .db
-        .begin_close_active_work_settlement(obligation.attempt_id().as_str())
-        .await
-        .map_err(|error| {
-            AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                error.to_string(),
-                "close_stop_work_confirmation_failed",
-            )))
-        })?;
-    state
-        .runtime
-        .resume_pending_close_settlements()
-        .await
-        .map_err(|error| {
-            AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                error,
-                "close_settlement_in_progress",
-            )))
-        })?;
-    let refreshed = state
-        .db
-        .get_close_obligation(obligation.attempt_id().as_str())
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?;
-    match refreshed.phase() {
-        phoenix_core::domain::close::ClosePhase::SettlingActiveWork
-        | phoenix_core::domain::close::ClosePhase::CancelRequestedDuringSettlement => {
-            Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                "Close settlement remains in progress",
-                "close_settlement_in_progress",
-            ))))
-        }
-        phoenix_core::domain::close::ClosePhase::AwaitingLossConfirmation => {
-            Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                "Close requires confirmation of the freshly inspected loss inventory",
-                "close_loss_confirmation_required",
-            ))))
-        }
-        _ => Ok(Json(SuccessResponse { success: true })),
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn cancel_close_before_retirement(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(request): Json<CancelCloseBeforeRetirementRequest>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    let admission = state
-        .runtime
-        .mutation_admission(&id)
-        .await
-        .map_err(super::handlers::map_admission_db_error)?;
-    let _guard = admission.lock().await;
-    let transcript = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
-    let aggregate = state
-        .db
-        .get_ordinary_product_conversation(&transcript.product_conversation_id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
-    if aggregate
-        .segments
-        .last()
-        .map(|segment| segment.transcript_row.conversation.id.as_str())
-        != Some(id.as_str())
-    {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close cancellation is accepted only from the active aggregate transcript",
-            "inactive_close_transcript",
-        ))));
-    }
-    let obligation = state
-        .db
-        .get_active_close_obligation_for_product(&transcript.product_conversation_id)
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?
-        .ok_or_else(|| {
-            AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                "No active Close attempt",
-                "close_attempt_not_active",
-            )))
-        })?;
-    if obligation.attempt_id().as_str() != request.attempt_id {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close attempt changed; refresh before cancelling",
-            "stale_close_attempt",
-        ))));
-    }
-    state
-        .runtime
-        .cancel_close_before_retirement(obligation.attempt_id())
-        .await
-        .map_err(|error| {
-            AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                error.clone(),
-                "close_cancel_failed",
-            )))
-        })?;
-    Ok(Json(SuccessResponse { success: true }))
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn retry_close_retirement(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(request): Json<RetryCloseRetirementRequest>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    let transcript = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
-    let aggregate = state
-        .db
-        .get_ordinary_product_conversation(&transcript.product_conversation_id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
-    let active_transcript = aggregate
-        .segments
-        .last()
-        .map(|segment| segment.transcript_row.conversation.id.as_str());
-    if active_transcript != Some(id.as_str()) {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close retry is accepted only from the active aggregate transcript",
-            "inactive_close_transcript",
-        ))));
-    }
-    let attempt = state
-        .db
-        .get_active_close_obligation_for_product(&transcript.product_conversation_id)
-        .await
-        .map_err(|error| {
-            AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                error.to_string(),
-                "close_retry_unavailable",
-            )))
-        })?;
-    let attempt = attempt.ok_or_else(|| {
-        AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "No active Close attempt is available for retry",
-            "close_retry_unavailable",
-        )))
-    })?;
-    if attempt.attempt_id().as_str() != request.attempt_id {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close attempt changed; refresh before retrying",
-            "stale_close_attempt",
-        ))));
-    }
-    let retried = state
-        .db
-        .retry_close_retirement(attempt.attempt_id())
-        .await
-        .map_err(|error| {
-            AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                error.to_string(),
-                "close_retry_unavailable",
-            )))
-        })?;
-    let retry_result = if retried.phase()
-        == phoenix_core::domain::close::ClosePhase::AwaitingRetirementInspection
-    {
-        state
-            .runtime
-            .inspect_close_retirement(retried.attempt_id().clone())
-            .await
-            .map(|_| ())
-    } else {
-        state
-            .runtime
-            .retire_close_runtime_resources(retried.attempt_id().clone())
-            .await
-    };
-    if let Err(error) = retry_result {
-        let authoritative = state
-            .db
-            .get_close_obligation(retried.attempt_id().as_str())
-            .await
-            .map_err(|reload_error| AppError::Internal(reload_error.to_string()))?;
-        if authoritative.phase() == phoenix_core::domain::close::ClosePhase::RetirementRequested {
-            let scope = state
-                .db
-                .list_close_attempt_scopes(retried.attempt_id().as_str())
-                .await
-                .map_err(|route_error| AppError::Internal(route_error.to_string()))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| AppError::Internal("Close retry has no captured scope".to_string()))?
-                .scope;
-            state
-                .runtime
-                .route_close_attempt_to_repair::<()>(
-                    retried.attempt_id(),
-                    &scope,
-                    phoenix_core::domain::close::RetirementFailureReason::ManualRepairRequired,
-                    error.clone(),
-                )
-                .await
-                .expect_err("repair routing returns the persisted repair detail");
-        }
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            error,
-            "close_retirement_needs_repair",
-        ))));
-    }
-    let authoritative = state
-        .db
-        .get_close_obligation(retried.attempt_id().as_str())
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?;
-    if authoritative.phase() == phoenix_core::domain::close::ClosePhase::AwaitingLossConfirmation {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close requires confirmation of the freshly inspected loss inventory",
-            "close_loss_confirmation_required",
-        ))));
-    }
-    Ok(Json(SuccessResponse { success: true }))
-}
-
-pub(crate) async fn close_legacy_compat(
-    state: &AppState,
-    id: &str,
-    action: &str,
-) -> Result<(), AppError> {
-    run_legacy_close_compat(state, id, action, false).await
-}
-
-pub(crate) async fn close_product_conversation_with_active_work(
-    state: &AppState,
-    id: &str,
-) -> Result<(), AppError> {
-    run_legacy_close_compat(state, id, "archive", false).await
-}
-
+/// Abandon (REQ-PROJ-010) and Mark-merged (REQ-PROJ-026) are user Close under
+/// ADR-300: same inspection, same blockers, no branch or PR effects.
 pub(crate) async fn abandon_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    let admission = state
-        .runtime
-        .mutation_admission(&id)
-        .await
-        .map_err(super::handlers::map_admission_db_error)?;
-    let _admission = admission.lock().await;
-    run_legacy_close_compat(&state, &id, "abandon", false).await?;
-    Ok(Json(SuccessResponse { success: true }))
+    super::product_conversations::close_for_user(&state, &id).await
 }
 
 // ============================================================
 // Mark as Merged (REQ-PROJ-026)
 // ============================================================
 
-/// Mark a Work or Branch conversation as merged: delete worktree, optionally delete branch,
-/// transition to Terminal. The user has already merged/PR'd the branch externally.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn mark_merged(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    let admission = state
-        .runtime
-        .mutation_admission(&id)
-        .await
-        .map_err(super::handlers::map_admission_db_error)?;
-    let _admission = admission.lock().await;
-    run_legacy_close_compat(&state, &id, "mark as merged", false).await?;
-    Ok(Json(SuccessResponse { success: true }))
+    super::product_conversations::close_for_user(&state, &id).await
 }
 
 // ============================================================
@@ -888,14 +566,12 @@ mod tests {
             require_task_lifecycle_admission(&state, &child).await,
             Err(AppError::BadRequest(message)) if message == "Sub-agents cannot own task lifecycle decisions"
         ));
-        assert!(run_legacy_close_compat(&state, &child.id, "abandon", false)
+        assert!(abandon_task(State(state.clone()), Path(child.id.clone()))
             .await
             .is_err());
-        assert!(
-            run_legacy_close_compat(&state, &child.id, "mark as merged", false)
-                .await
-                .is_err()
-        );
+        assert!(mark_merged(State(state.clone()), Path(child.id.clone()))
+            .await
+            .is_err());
         let retained_parent = state.db.get_conversation(id).await.unwrap();
         assert_eq!(
             retained_parent.attached_work_scope_id,

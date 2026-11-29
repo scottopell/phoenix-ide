@@ -2642,61 +2642,6 @@ export const api = {
     return resp.json();
   },
 
-  async confirmCloseStopWork(conversationId: string, attemptId: string): Promise<{ success: boolean }> {
-    const resp = await fetch(`/api/conversations/${conversationId}/close/confirm-stop-work`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attempt_id: attemptId }),
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({})) as { error?: string; error_type?: string };
-      throw new ApiResponseError(err.error ?? 'Failed to confirm stop-work', resp.status, err.error_type);
-    }
-    return resp.json();
-  },
-
-  async confirmCloseLossRetirement(
-    conversationId: string,
-    request: { attempt_id: string; inspection_generation: string; inspection_fingerprint: string },
-  ): Promise<{ success: boolean }> {
-    const resp = await fetch(`/api/conversations/${conversationId}/close/confirm-loss-retirement`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({})) as { error?: string; error_type?: string };
-      throw new ApiResponseError(err.error ?? 'Failed to confirm Close losses', resp.status, err.error_type);
-    }
-    return resp.json();
-  },
-
-  async cancelCloseBeforeRetirement(conversationId: string, attemptId: string): Promise<{ success: boolean }> {
-    const resp = await fetch(`/api/conversations/${conversationId}/close/cancel-before-retirement`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attempt_id: attemptId }),
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({})) as { error?: string; error_type?: string };
-      throw new ApiResponseError(err.error ?? 'Failed to cancel Close', resp.status, err.error_type);
-    }
-    return resp.json();
-  },
-
-  async retryCloseRetirement(conversationId: string, attemptId: string): Promise<{ success: boolean }> {
-    const resp = await fetch(`/api/conversations/${conversationId}/close/retry-retirement`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attempt_id: attemptId }),
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({})) as { error?: string; error_type?: string };
-      throw new ApiResponseError(err.error ?? 'Failed to retry Close retirement', resp.status, err.error_type);
-    }
-    return resp.json();
-  },
-
   async getPrStatus(conversationId: string): Promise<PrStatusResponse> {
     const resp = await fetch(`/api/conversations/${conversationId}/pr-status`);
     if (!resp.ok) { const err = await resp.json(); throw new Error(err.error || 'Failed to fetch PR status'); }
