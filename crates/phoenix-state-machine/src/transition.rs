@@ -51,6 +51,9 @@ pub const USER_QUESTION_DISMISSED_MARKER: &str = "[ask-user-question-dismissed]"
 /// last message, so recovery sees a deliberate dismissal and stays `Idle`.
 pub const ERROR_DISMISSED_MARKER: &str = "[error-dismissed]";
 
+/// Tool name of an ordinary conversation's self-close (REQ-WL-002f).
+pub const SELF_CLOSE_TOOL_NAME: &str = "close_conversation";
+
 /// Statuses a task file may be in for `propose_task` to accept it.
 const ACCEPTABLE_PROPOSE_STATUSES: &[taskmd_core::constants::Status] = &[
     taskmd_core::constants::Status::Ready,
@@ -3087,6 +3090,51 @@ pub fn transition_parent(
                 stamp_retry_count(&mut dd, final_attempt);
                 dd
             };
+            // REQ-WL-002f: self-close must be the only tool call in its response.
+            let self_close_mixed = !context.is_coordinator
+                && tool_calls.len() > 1
+                && tool_calls.iter().any(|t| match &t.input {
+                    ToolInput::Unknown { name, .. } | ToolInput::Malformed { name, .. } => {
+                        name == SELF_CLOSE_TOOL_NAME
+                    }
+                    ToolInput::Bash(_)
+                    | ToolInput::Think(_)
+                    | ToolInput::Patch(_)
+                    | ToolInput::KeywordSearch(_)
+                    | ToolInput::ReadImage(_)
+                    | ToolInput::PresentSvg(_)
+                    | ToolInput::CoordinatorPresentSvg(_)
+                    | ToolInput::SpawnAgents(_)
+                    | ToolInput::SubmitResult(_)
+                    | ToolInput::SubmitError(_)
+                    | ToolInput::ProposeTask(_)
+                    | ToolInput::AskUserQuestion(_) => false,
+                });
+            if self_close_mixed {
+                let msg = format!(
+                    "{SELF_CLOSE_TOOL_NAME} must be the only tool in response; none of these \
+                     calls ran. Finish other work first, then call {SELF_CLOSE_TOOL_NAME} alone."
+                );
+                let display_data = make_display_data(&content);
+                let assistant_message = AssistantMessage::new(
+                    request_id.clone(),
+                    content,
+                    Some(usage_data),
+                    display_data,
+                );
+                let error_results: Vec<ToolResult> = tool_calls
+                    .iter()
+                    .map(|t| ToolResult::error(t.id.clone(), msg.clone()))
+                    .collect();
+                let checkpoint = CheckpointData::tool_round(assistant_message, error_results)?;
+                return Ok(ParentTransitionResult::new(ParentState::Core(
+                    CoreState::LlmRequesting { attempt: 1 },
+                ))
+                .with_effect(Effect::PersistCheckpoint { data: checkpoint })
+                .with_effect(Effect::PersistState)
+                .with_effect(Effect::notify_state_change())
+                .with_effect(Effect::RequestLlm));
+            }
             // REQ-BED-028: propose_task interception (checked first).
             //
             // Find the propose_task call whether it parsed as typed input or
@@ -9010,6 +9058,134 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::RequestLlm)),
             "Should have RequestLlm effect to feed errors back"
+        );
+    }
+
+    #[test]
+    fn test_self_close_must_be_only_tool() {
+        use crate::state::ToolInput;
+        use phoenix_core::domain::llm_types::{ContentBlock, Usage};
+
+        let ctx = test_context();
+        let close_tool = ToolCall::new(
+            "tool-close-1",
+            ToolInput::Unknown {
+                name: SELF_CLOSE_TOOL_NAME.to_string(),
+                input: serde_json::json!({}),
+            },
+        );
+        let bash_tool = ToolCall::new(
+            "tool-bash-1",
+            ToolInput::from(phoenix_core::domain::bash_types::BashToolInput::run(
+                "echo test",
+            )),
+        );
+
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &ctx,
+            Event::LlmResponse {
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "tool-close-1".to_string(),
+                        name: SELF_CLOSE_TOOL_NAME.to_string(),
+                        input: serde_json::json!({}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "tool-bash-1".to_string(),
+                        name: "bash".to_string(),
+                        input: serde_json::json!({"op": "run", "cmd": "echo test"}),
+                    },
+                ],
+                tool_calls: vec![close_tool, bash_tool],
+                end_turn: false,
+                usage: Usage::default(),
+                request_id: "test-req-id".to_string(),
+            },
+        )
+        .expect("Should produce Ok transition");
+
+        assert!(
+            matches!(result.new_state, ConvState::LlmRequesting { .. }),
+            "mixed self-close must re-request the LLM without running tools, got {:?}",
+            result.new_state
+        );
+        assert!(
+            !result
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::ExecuteTool { .. })),
+            "no tool may run when self-close is mixed with other calls"
+        );
+        let checkpoint = result
+            .effects
+            .iter()
+            .find_map(|e| {
+                if let Effect::PersistCheckpoint { data } = e {
+                    Some(format!("{data:?}"))
+                } else {
+                    None
+                }
+            })
+            .expect("checkpoint with error results");
+        assert_eq!(
+            checkpoint
+                .matches("must be the only tool in response")
+                .count(),
+            2,
+            "both calls get the rejection: {checkpoint}"
+        );
+    }
+
+    #[test]
+    fn test_coordinator_close_conversation_may_be_mixed() {
+        use crate::state::ToolInput;
+        use phoenix_core::domain::llm_types::{ContentBlock, Usage};
+
+        let mut ctx = test_context();
+        ctx.is_coordinator = true;
+        let calls = vec![
+            ToolCall::new(
+                "tool-close-1",
+                ToolInput::Unknown {
+                    name: SELF_CLOSE_TOOL_NAME.to_string(),
+                    input: serde_json::json!({"product_conversation_id": "p"}),
+                },
+            ),
+            ToolCall::new(
+                "tool-think-1",
+                ToolInput::Unknown {
+                    name: "other".to_string(),
+                    input: serde_json::json!({}),
+                },
+            ),
+        ];
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &ctx,
+            Event::LlmResponse {
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "tool-close-1".to_string(),
+                        name: SELF_CLOSE_TOOL_NAME.to_string(),
+                        input: serde_json::json!({"product_conversation_id": "p"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "tool-think-1".to_string(),
+                        name: "other".to_string(),
+                        input: serde_json::json!({}),
+                    },
+                ],
+                tool_calls: calls,
+                end_turn: false,
+                usage: Usage::default(),
+                request_id: "test-req-id".to_string(),
+            },
+        )
+        .expect("Should produce Ok transition");
+        assert!(
+            !matches!(result.new_state, ConvState::LlmRequesting { .. }),
+            "Coordinator close_conversation targets another conversation and is not exclusive"
         );
     }
 

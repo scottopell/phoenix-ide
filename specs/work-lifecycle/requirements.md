@@ -193,6 +193,10 @@ WHEN a conversation's own agent requests Close and Close succeeds
 THE SYSTEM SHALL deliver the success result as the final result of the calling turn
 AND SHALL run no further tool calls in that conversation
 
+WHEN a conversation's own agent requests Close in the same response as any other tool call
+THE SYSTEM SHALL run none of that response's tool calls
+AND SHALL return an error to each call telling the agent to request Close alone
+
 WHEN a conversation's own agent requests Close and Close is blocked
 THE SYSTEM SHALL deliver the blocked result as the tool result
 AND SHALL let the conversation continue normally

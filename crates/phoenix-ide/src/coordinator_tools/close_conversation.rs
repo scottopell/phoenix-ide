@@ -81,7 +81,7 @@ impl Tool for CloseConversation {
     }
 
     fn description(&self) -> String {
-        "Close a conversation: inspect its worktree, and if nothing would be lost, stop its owned processes, delete the worktree, and move it to History. If anything would be lost (uncommitted, untracked, or ignored content such as build output, commits on no branch, a running turn, an external process writing in the worktree), nothing happens and every blocker is returned at once. Resolve them and call close_conversation again; each call starts from scratch.".into()
+        "Close a conversation: inspect its worktree, and if nothing would be lost, stop its owned processes, delete the worktree, and move it to History. If anything would be lost (uncommitted, untracked, or ignored content such as build output, commits on no branch, a running turn, an external process writing in the worktree), nothing happens and every blocker is returned at once. Resolve them and call close_conversation again; each call starts from scratch. close_conversation must be the only tool call in its response.".into()
     }
 
     fn input_schema(&self) -> Value {
@@ -140,11 +140,11 @@ impl Tool for SelfCloseConversation {
     }
 
     fn name(&self) -> &'static str {
-        "close_conversation"
+        phoenix_state_machine::transition::SELF_CLOSE_TOOL_NAME
     }
 
     fn description(&self) -> String {
-        "Close this conversation when its work is done: inspect its worktree, and if nothing would be lost, stop its processes, delete the worktree, and move it to History. Success ends your turn. If anything would be lost (uncommitted, untracked, or ignored content such as build output, commits on no branch, a running sub-agent, an external process writing in the worktree), nothing happens and every blocker is returned at once. Resolve them (for example rm -rf target/ after confirming it is only build output) and call close_conversation again; each call starts from scratch.".into()
+        "Close this conversation when its work is done: inspect its worktree, and if nothing would be lost, stop its processes, delete the worktree, and move it to History. Success ends your turn. If anything would be lost (uncommitted, untracked, or ignored content such as build output, commits on no branch, a running sub-agent, an external process writing in the worktree), nothing happens and every blocker is returned at once. Resolve them (for example rm -rf target/ after confirming it is only build output) and call close_conversation again; each call starts from scratch. close_conversation must be the only tool call in its response.".into()
     }
 
     fn input_schema(&self) -> Value {

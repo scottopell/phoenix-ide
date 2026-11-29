@@ -335,7 +335,9 @@ rule OwnAgentSuccessEndsTheCallingTurn {
 
     @guidance
         -- No further tool call runs in that conversation. A blocked result is an
-        -- ordinary tool result and the conversation continues.
+        -- ordinary tool result and the conversation continues. An own-agent
+        -- close_conversation issued alongside other tool calls in one response
+        -- is rejected before any of them runs, so no call shares its round.
 }
 
 rule CloseResultIsRecordedAndDeliveredToWatchers {
