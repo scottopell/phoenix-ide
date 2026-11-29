@@ -138,8 +138,12 @@ WHEN user presses Shift+Enter
 THE SYSTEM SHALL insert a newline
 
 WHEN the agent is busy and accepts steering messages
-THE SYSTEM SHALL display a message action that queues the composed message as a follow-up
+THE SYSTEM SHALL present the message action as Steer, which submits the composed message as a steering message delivered at the next steering drain point: the next model request after a tool round, or when the agent returns to idle
+AND SHALL describe that delivery timing in the action's tooltip while keeping its accessible name "Steer"
 AND keep cancellation independently accessible when cancellation is also available
+
+WHEN the agent is working
+THE SYSTEM SHALL NOT display the composer quick action
 
 WHEN composer controls are displayed at any supported responsive width
 THE SYSTEM SHALL keep every control outside the editable and selectable text region
@@ -147,7 +151,7 @@ THE SYSTEM SHALL keep every control outside the editable and selectable text reg
 WHEN the composer is empty on a mobile-sized viewport
 THE SYSTEM SHALL begin as one compact control row
 AND SHALL expand the editable area only as its content grows up to the maximum height
-AND SHALL keep send, queue, and cancellation actions directly accessible as compact controls without reserving a second action row
+AND SHALL keep send, steer, and cancellation actions directly accessible as compact controls without reserving a second action row
 
 WHEN desktop navigation enters a live conversation whose message composer is the active interaction surface
 THE SYSTEM SHALL focus the composer after authoritative conversation state and viewer restoration settle
@@ -292,12 +296,13 @@ THE SYSTEM SHALL NOT show the activity indicator
 WHEN agent is working and cancellation is available
 THE SYSTEM SHALL show a Stop action
 AND enable user to cancel the current operation
-AND keep the follow-up Queue action available when the current state accepts steering messages
+AND keep the Steer action available when the current state accepts steering messages
+AND deliver pending steering messages when cancellation returns the agent to idle
 
 WHEN cancellation is in progress
 THE SYSTEM SHALL show "Stopping..." state
 AND disable further stop attempts
-AND keep the follow-up Queue action available when the cancellation state accepts steering messages
+AND keep the Steer action available when the cancellation state accepts steering messages
 
 **Rationale:** Users need escape hatch for runaway operations or mistakes.
 
