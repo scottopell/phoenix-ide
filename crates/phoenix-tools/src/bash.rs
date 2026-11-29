@@ -18,6 +18,7 @@
 //! for the authoritative behavioral specification.
 
 // Foundation submodules (task 02693) — used by the operations dispatch below.
+mod child_env;
 pub mod handle;
 pub mod launch_protocol;
 pub(crate) mod operations;
