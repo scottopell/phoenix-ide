@@ -5119,11 +5119,12 @@ mod tests {
         let calls: Vec<_> = response
             .content
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, name, input } => {
+            .filter_map(|block| {
+                if let ContentBlock::ToolUse { id, name, input } = block {
                     Some((id.clone(), name.clone(), input.clone()))
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect();
         assert_eq!(
