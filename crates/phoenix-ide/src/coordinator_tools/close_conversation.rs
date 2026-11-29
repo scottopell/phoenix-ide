@@ -116,6 +116,62 @@ impl Tool for CloseConversation {
     }
 }
 
+/// `close_conversation` for an ordinary conversation's own agent: closes the
+/// `ProductConversation` it belongs to. Sub-agents use a separate registry and
+/// never receive it.
+pub(crate) struct SelfCloseConversation {
+    runtime: std::sync::Weak<crate::runtime::RuntimeManager>,
+    product: phoenix_core::domain::product_conversation::ProductConversationId,
+}
+
+pub(crate) fn self_close_tool(
+    runtime: &Arc<crate::runtime::RuntimeManager>,
+    product: phoenix_core::domain::product_conversation::ProductConversationId,
+) -> Arc<dyn Tool> {
+    Arc::new(SelfCloseConversation {
+        runtime: Arc::downgrade(runtime),
+        product,
+    })
+}
+
+#[async_trait]
+impl Tool for SelfCloseConversation {
+    fn foreground_execution(&self) -> phoenix_tools::ForegroundExecution {
+        phoenix_tools::ForegroundExecution::Serial
+    }
+
+    fn name(&self) -> &'static str {
+        "close_conversation"
+    }
+
+    fn description(&self) -> String {
+        "Close this conversation when its work is done: inspect its worktree, and if nothing would be lost, stop its processes, delete the worktree, and move it to History. Success ends your turn. If anything would be lost (uncommitted, untracked, or ignored content such as build output, commits on no branch, a running sub-agent, an external process writing in the worktree), nothing happens and every blocker is returned at once. Resolve them (for example rm -rf target/ after confirming it is only build output) and call close_conversation again; each call starts from scratch.".into()
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {}, "additionalProperties": false})
+    }
+
+    async fn run(&self, input: Value, ctx: ToolContext) -> ToolOutput {
+        if input.as_object().is_some_and(|fields| !fields.is_empty()) {
+            return ToolOutput::error(
+                json!({"code":"invalid_input","message":"close_conversation takes no arguments"})
+                    .to_string(),
+            );
+        }
+        let Some(runtime) = self.runtime.upgrade() else {
+            return error(&CloseError::Storage("runtime is shutting down".into()));
+        };
+        match runtime
+            .close_product_conversation(&ctx.conversation_id, &self.product)
+            .await
+        {
+            Ok(result) => ToolOutput::success(output(self.product.as_str(), result).to_string()),
+            Err(close_error) => error(&close_error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

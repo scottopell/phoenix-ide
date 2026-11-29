@@ -7475,6 +7475,27 @@ where
     /// "attempt #{attempted} exceeds cap of {cap}" reads unambiguously,
     /// while a bare "limit reached ({cap})" invites confusion about whether
     /// the counter shown elsewhere (`cap + 1`) is a bug.
+    /// REQ-BED-029: a `ProductConversation` in History makes no further LLM
+    /// requests, including the one after its own successful self-Close.
+    async fn conversation_is_in_history(&self) -> bool {
+        let Some(db) = &self.actor_database else {
+            return false;
+        };
+        match db
+            .message_target_admission(&self.context.conversation_id)
+            .await
+        {
+            Ok(crate::db::MessageTargetAdmission::Aggregate(
+                crate::db::ProductConversationAdmission::History(_),
+            )) => true,
+            Ok(_) => false,
+            Err(error) => {
+                tracing::debug!(%error, "History admission unavailable before LLM dispatch");
+                false
+            }
+        }
+    }
+
     async fn halt_parent_cycle_cap(&mut self, cap: u32, attempted: u32) -> Result<Event, String> {
         let mut admitted = self.admit_authoritative_effect()?;
         let msg_id = uuid::Uuid::new_v4().to_string();
@@ -9957,6 +9978,12 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = std::time::Instant::now();
+        if self.conversation_is_in_history().await {
+            return Ok(Some(Event::UserCancel {
+                reason: Some("conversation_in_history".to_string()),
+                cause: crate::state_machine::event::CancelCause::UserRequested,
+            }));
+        }
         // Parent-conversation tool-use cycle cap (task 24680). Sub-agents
         // have their own lifetime cap below (REQ-PROJ-008); this branch
         // only fires for parent conversations. The counter is reset at
@@ -17759,6 +17786,31 @@ pub(crate) mod creation_completion_lifecycle_tests {
             }
         });
         (sender, task)
+    }
+
+    #[tokio::test]
+    async fn history_conversation_refuses_llm_dispatch() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let open = db
+            .create_conversation("open-conv", "open-conv", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let closed = db
+            .create_conversation("closed-conv", "closed-conv", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db.finish_rerunnable_close(&closed.product_conversation_id, "closed-conv", "Closed.")
+            .await
+            .unwrap();
+        for (id, in_history) in [(open.id, false), (closed.id, true)] {
+            let mut harness = runtime(ConvState::LlmRequesting { attempt: 1 });
+            harness.runtime.context.conversation_id = id;
+            harness.runtime = harness.runtime.with_actor_database(db.clone());
+            assert_eq!(
+                harness.runtime.conversation_is_in_history().await,
+                in_history
+            );
+        }
     }
 
     fn creation_claim() -> phoenix_core::domain::creation_protocol::CreationClaim {
