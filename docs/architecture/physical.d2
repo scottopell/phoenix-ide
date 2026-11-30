@@ -1,0 +1,107 @@
+# Descriptive current implementation, not the proposed multi-directory design.
+# Evidence and maintenance instructions: docs/architecture/README.md.
+direction: down
+vars: {
+  d2-config: {
+    theme-id: 1
+    theme-overrides: {
+      N1: "#181818"
+      N2: "#333333"
+      N3: "#555555"
+      N4: "#777777"
+      N5: "#cccccc"
+      N6: "#eeeeee"
+      N7: "#ffffff"
+      B1: "#181818"
+      B2: "#444444"
+      B3: "#888888"
+      B4: "#dddddd"
+      B5: "#f5f5f5"
+      B6: "#ffffff"
+      AA2: "#444444"
+      AA4: "#dddddd"
+      AA5: "#eeeeee"
+      AB4: "#dddddd"
+      AB5: "#eeeeee"
+    }
+  }
+}
+classes: {
+  owned: {style.fill: "#f2f2f2"; style.stroke: "#181818"}
+  legacy: {style.fill: "#fafafa"; style.stroke: "#555555"; style.stroke-width: 2}
+  dormant: {style.fill: "#f5f5f5"; style.stroke: "#777777"; style.stroke-dash: 5}
+  record: {style.fill: "#eeeeee"; style.stroke: "#444444"}
+}
+
+viewer: "Browser · may be on another machine" {
+  about: "About → architecture page\nStatic D2 snapshot bundled with this UI build"
+  ui: "Conversation UI\n/new submits a directory, not a Project"
+}
+
+server: "Phoenix server host" {
+  direction: right
+  runtime: "Rust runtime" {
+    actor: "Conversation actor / tool executor\nStarts tools at resolved cwd"
+    resources: "WorkScope-owned runtime resources\nBash, terminal/tmux, browser actors"
+    git: "Git status / diff / PR observations\nCallers select one checkout today"
+  }
+  database: "SQLite · persisted identity and authority" {
+    product: "ProductConversation\nStable identity · Open / History" {class: record}
+    transcript: "Conversation rows\nTranscript segments + persisted runtime state" {class: record}
+    scope: "WorkScope\nAuthority: Restricted Explore / Work / Direct\nLifecycle: Active / Retired" {class: record}
+    environment: "One scope environment\nAllocatedWorktree OR UnownedCwd\nOR CoordinatorHome OR no filesystem" {class: record}
+    identity: "Published worktree identity\nOne ID + administrative fingerprint per scope" {class: record}
+    approval: "Approved objective + scoped authority\nReviewed artifact content retained" {class: record}
+    reservation: "Creation job + resource reservation\nSource root · starting OID · ownership token" {class: record}
+    project: "Legacy Project\nOne canonical repository path + main_ref\nUsed by older creation paths" {class: legacy}
+  }
+  filesystem: "Server filesystem · ordinary Git-backed /new example" {
+    repository: "Common Git anchor <repo>/ · main-checkout example" {
+      source: "Source main-checkout files · user-owned\nSelected source may instead be linked elsewhere\nNot the conversation's execution cwd"
+      admin: ".git/worktrees/<entry>/\nGit administrative directory\nCreation owner-token marker" {class: owned}
+      managed: ".phoenix/worktrees/<product-id>/\nPhoenix-allocated worktree" {
+        class: owned
+        cwd: "Conversation execution cwd = this worktree\nChecked-out files, tasks, uncommitted edits\nOne repository; no outer scope container today"
+        pointer: ".git file → administrative directory"
+      }
+    }
+    direct: "Alternative: selected non-Git directory\nUnownedCwd · Direct authority\nNo allocated worktree" {style.fill: "#fafafa"}
+  }
+}
+
+dormant: "Not live authority · dormant repository Foundation" {
+  class: dormant
+  records: "GitRepository records + singular scope attachment\nNot populated by ordinary product creation\nNot the proposed logical Project"
+}
+
+viewer.ui -> server.runtime.actor: "HTTP / SSE" {link: "#evidence-transport"}
+server.database.product -> server.database.transcript: "segments belong to product" {link: "#evidence-continuation"}
+server.database.transcript -> server.database.scope: "attached scope survives context continuation"
+server.database.scope -> server.database.environment: "environment" {link: "#evidence-overview"}
+server.database.scope -> server.database.identity: "owned checkout identity" {link: "#evidence-close"}
+server.database.scope -> server.database.approval: "approved objective" {link: "#evidence-approval"}
+server.database.reservation -> server.filesystem.repository.managed: "provisions; records ownership before creation" {link: "#evidence-creation"}
+server.database.environment -> server.filesystem.repository.managed.cwd: "AllocatedWorktree: cwd + worktree path" {link: "#evidence-creation"}
+server.database.environment -> server.filesystem.direct: "UnownedCwd alternative" {link: "#evidence-creation"}
+server.filesystem.repository.managed.pointer -> server.filesystem.repository.admin: "Git registration" {link: "#evidence-creation"}
+server.runtime.actor -> server.database.environment: "resolve cwd / authority" {link: "#evidence-overview"}
+server.runtime.actor -> server.runtime.resources: "scope-affine resources" {link: "#evidence-runtime-resources"}
+server.runtime.git -> server.filesystem.repository.managed.cwd: "one explicit checkout argument; chosen via scope/mode" {link: "#evidence-git-targeting"}
+server.database.project -> server.filesystem.repository.source: "legacy repository association" {style.stroke-dash: 5; link: "#evidence-dormant-repository"}
+
+# Stable evidence IDs shared by human navigation and the maintenance brief.
+server.database.product.link: "#evidence-overview"
+server.database.transcript.link: "#evidence-continuation"
+server.database.scope.link: "#evidence-overview"
+server.database.environment.link: "#evidence-overview"
+server.database.identity.link: "#evidence-close"
+server.database.approval.link: "#evidence-approval"
+server.database.reservation.link: "#evidence-creation"
+server.database.project.link: "#evidence-dormant-repository"
+server.filesystem.repository.managed.link: "#evidence-creation"
+server.runtime.actor.link: "#evidence-delegation"
+server.runtime.resources.link: "#evidence-runtime-resources"
+viewer.ui.link: "#evidence-transport"
+server.runtime.git.link: "#evidence-git-targeting"
+dormant.records.link: "#evidence-dormant-repository"
+(server.database.transcript -> server.database.scope)[0].link: "#evidence-continuation"

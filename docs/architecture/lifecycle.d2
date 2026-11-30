@@ -1,0 +1,92 @@
+# Descriptive current implementation. Do not draw agreed future behavior here.
+# Rows/panels are independent workflows, not one ordered end-to-end process.
+direction: right
+vars: {
+  d2-config: {
+    theme-id: 1
+    theme-overrides: {
+      N1: "#181818"
+      N2: "#333333"
+      N3: "#555555"
+      N4: "#777777"
+      N5: "#cccccc"
+      N6: "#eeeeee"
+      N7: "#ffffff"
+      B1: "#181818"
+      B2: "#444444"
+      B3: "#888888"
+      B4: "#dddddd"
+      B5: "#f5f5f5"
+      B6: "#ffffff"
+      AA2: "#444444"
+      AA4: "#dddddd"
+      AA5: "#eeeeee"
+      AB4: "#dddddd"
+      AB5: "#eeeeee"
+    }
+  }
+}
+classes: {
+  durable: {style.fill: "#eeeeee"; style.stroke: "#444444"}
+  mutation: {style.fill: "#fafafa"; style.stroke: "#555555"; style.stroke-width: 2}
+  owned: {style.fill: "#f2f2f2"; style.stroke: "#181818"}
+}
+
+create: "1 · Ordinary product creation" {
+  request: "Accept directory + objective\nPersist creation job" {class: durable}
+  discover: "Prepare directory; discover Git\nNo Project lookup in this path"
+  pin: "Git: fetch origin default branch\nWithout origin: require local main\nPin exact starting commit"
+  allocate: "Reserve resource + ownership token\nCreate detached worktree + owner marker" {class: owned}
+  publish: "Publish scope + first transcript\nGit starts Restricted Explore\nNon-Git uses Direct / UnownedCwd" {class: durable}
+  request -> discover: "prepare directory" {link: "#evidence-creation"}
+  discover -> pin: "Git: pin starting commit" {link: "#evidence-creation"}
+  pin -> allocate: "reserve owned checkout" {link: "#evidence-creation"}
+  allocate -> publish: "publish atomically" {link: "#evidence-creation"}
+  discover -> publish: "non-Git: no allocation" {link: "#evidence-creation"}
+}
+
+approve: "2 · Task approval today" {
+  review: "Verify reviewed artifact\nGit-backed active-scope eligibility"
+  git: "Initial / follow-up task-file changes\nApproval-owned Git commits\nInitial path may create task branch" {class: mutation}
+  checkpoint: "Detached approved-task checkpoint\nReread reviewed file; no Git mutation" {class: durable}
+  settle: "Persist approved objective + message\nWorkScope authority + requesting state\nRefresh live capabilities" {class: durable}
+  fresh: "Separate approval option:\nnew ProductConversation + new WorkScope\nFresh worktree; approved artifact copied" {class: mutation}
+  review -> git: "initial / follow-up approval" {link: "#evidence-approval"}
+  review -> checkpoint: "detached checkpoint" {link: "#evidence-approval"}
+  checkpoint -> settle: "settle without Git" {link: "#evidence-approval"}
+  git -> settle: "continue here" {link: "#evidence-approval"}
+  git -> fresh: "start in new conversation" {link: "#evidence-approval"}
+}
+
+compact: "3 · Context continuation today" {
+  summary: "Generate tool-free handoff\nPersist fenced summary / recoverable failure" {class: durable}
+  successor: "Reserve successor transcript + opening intent\nSame ProductConversation + same WorkScope" {class: durable}
+  opening: "Deliver opening with stable identity\nExisting filesystem/resources preserved"
+  summary -> successor: "manual acceptance or admitted auto-continue" {link: "#evidence-continuation"}
+  successor -> opening: "deliver opening" {link: "#evidence-continuation"}
+}
+
+children: "4 · Ordinary sub-agents today" {
+  spawn: "Explore or Work request\nOptional cwd override for either mode"
+  admit: "Relative override resolves from parent cwd\nExplore override may leave parent worktree\nWork override stays within allocated parent worktree"
+  child: "Persist child and effective starting cwd\nExplore: read-only tools + Bash sandbox\nWork: write-capable; inherits scope authority\nCoordinator inline agents: no filesystem / no override"
+  spawn -> admit: "resolve cwd + authority" {link: "#evidence-delegation"}
+  admit -> child: "persist admitted child" {link: "#evidence-delegation"}
+}
+
+close: "5 · Close is live" {
+  begin: "One product Close admission\nGate live work; capture attached scopes" {class: durable}
+  inspect: "Inspect captured worktree identity + loss\nResolve required user confirmation"
+  retire: "Drain runtime resources\nVerify owned worktree before retirement\nReport failures; preserve user-owned cwd" {class: owned}
+  history: "Record terminal Close outcome\nProduct lifecycle / retained warnings" {class: durable}
+  begin -> inspect: "capture and inspect" {link: "#evidence-close"}
+  inspect -> retire: "confirm loss decision" {link: "#evidence-close"}
+  retire -> history: "record retirement outcome" {link: "#evidence-close"}
+}
+
+create.link: "#evidence-creation"
+approve.link: "#evidence-approval"
+compact.link: "#evidence-continuation"
+children.link: "#evidence-delegation"
+close.link: "#evidence-close"
+approve.checkpoint.link: "#evidence-approval"

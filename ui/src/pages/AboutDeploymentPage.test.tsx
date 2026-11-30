@@ -338,6 +338,12 @@ describe('AboutDeploymentPage disk usage health', () => {
     vi.clearAllMocks();
   });
 
+  it('links to the architecture page bundled with this UI build', async () => {
+    renderPage(deployment());
+    expect(await screen.findByRole('link', { name: 'Architecture' }))
+      .toHaveAttribute('href', '/assets/architecture-test.html');
+  });
+
   it('shows operational observations independently of failed deployment and disk inventory requests', async () => {
     apiMock.deploymentInfo.mockRejectedValue(new Error('facts offline'));
     apiMock.deploymentDiskInfo.mockRejectedValue(new Error('inventory offline'));

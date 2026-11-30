@@ -1,3 +1,4 @@
+import { architectureDocsPlugin } from './scripts/architectureDocs';
 import { frontendSource, viewReporterBuild } from './qualification/viewReporterBuild';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -174,7 +175,7 @@ export default defineConfig(isLadle ? {
   server: { fs: { allow: [resolve(__dirname), realpathSync(resolve(__dirname, 'node_modules'))] } },
 } : {
   define: sourceDefines,
-  plugins: [viewReporterBuild(), react(), shikiLangPrune(), gitkeep()],
+  plugins: [architectureDocsPlugin(), viewReporterBuild(), react(), shikiLangPrune(), gitkeep()],
   server: {
     allowedHosts: true,
     ...(httpsServer ? { https: httpsServer } : {}),
