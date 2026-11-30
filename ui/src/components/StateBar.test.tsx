@@ -8,6 +8,7 @@ import type { Reminder } from '../generated/Reminder';
 import { formatReminderWakeTime } from '../reminders/reminderTime';
 import { useGlobalKeyboardShortcuts } from '../hooks/useKeyboardNav';
 import { FocusScopeProvider } from '../hooks/useFocusScope';
+import { claimTopmostEscape } from '../hooks/topmostEscape';
 import { api, type AssociatedPrStatusEnvelope, type Conversation, type ConversationState, type ModelInfo, type PrStatusResponse } from '../api';
 
 vi.mock('../api', async (importOriginal) => {
@@ -496,6 +497,24 @@ describe('StateBar next-wake reminder item', () => {
     fireEvent.keyDown(document.body, { key: 'Escape' });
     expect(screen.getByTestId('path')).toHaveTextContent('/');
     expect(screen.getByTestId('path').textContent).toBe('/');
+  });
+
+  it('gives a claimed Escape to the rail hover card before the details popover', () => {
+    renderStateBar({});
+    const toggle = screen.getByRole('button', { name: 'Details' });
+    fireEvent.click(toggle);
+    const dismissCard = vi.fn();
+    const release = claimTopmostEscape(dismissCard);
+    try {
+      fireEvent.keyDown(toggle, { key: 'Escape' });
+      expect(dismissCard).toHaveBeenCalledTimes(1);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    } finally {
+      release();
+    }
+    fireEvent.keyDown(toggle, { key: 'Escape' });
+    expect(dismissCard).toHaveBeenCalledTimes(1);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('keeps the mobile glyph visible while only an action outcome is pending', async () => {
