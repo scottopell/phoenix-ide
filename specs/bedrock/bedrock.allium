@@ -1982,6 +1982,12 @@ rule UserAnswersQuestion {
         -- One transaction commits the answer message, the resolution and the
         -- new state; nothing publishes before it commits (REQ-AUQ-014). A wait
         -- with no asking message resolves it from the newest agent message.
+        -- The transaction requires the persisted state to wait on this ask and
+        -- request, and otherwise writes nothing. An accepted answer supersedes
+        -- a dismissal whose settlement failed: the turn completion that
+        -- dismissal owed and its retry are dropped before the answer settles,
+        -- and stay dropped if the answer then fails to commit, leaving the
+        -- question pending. A stale answer drops nothing.
 }
 
 -- The user dismisses a pending question instead of answering it, settling the
@@ -2003,6 +2009,9 @@ rule UserDismissesQuestion {
     @guidance
         -- One transaction commits the hidden marker, the resolution, the idle
         -- state and the completion of the direct turn it ends (REQ-AUQ-014).
+        -- A settlement known not to have committed is retried while the turn
+        -- completion is owed, unless a later reply supersedes it. One that
+        -- cannot be classified fails stop (REQ-BED-033).
 }
 
 -- ===========================================================

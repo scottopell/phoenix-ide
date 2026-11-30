@@ -15949,6 +15949,7 @@ mod scope_liveness_tests {
     async fn legacy_wait_is_identified_on_load_and_dismissal_ends_its_turn_atomically() {
         use phoenix_core::domain::db_schema::{AskReference, MessageContent, QuestionOutcome};
         use phoenix_core::domain::llm_types::ContentBlock;
+        use phoenix_db::{workflow::LocalAuthorityResult, QuestionSettlementOutcome};
 
         let manager = Arc::new(test_manager().await);
         let conversation_id = "restart-legacy-question";
@@ -15969,13 +15970,14 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         }
+        let request_authority = crate::state_machine::state::QuestionRequestAuthority::new();
         db.update_conversation_state(
             conversation_id,
             &ConvState::AwaitingUserResponse {
                 ask_message_id: None,
                 questions: Vec::new(),
                 tool_use_id: "reused".to_string(),
-                request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),
+                request_authority: request_authority.clone(),
             },
         )
         .await
@@ -16010,6 +16012,7 @@ mod scope_liveness_tests {
             ask: AskReference {
                 message_id: None,
                 tool_use_id: "reused".to_string(),
+                request_authority,
             },
             outcome: QuestionOutcome::Dismissed,
             state: ConvState::Idle,
@@ -16021,9 +16024,12 @@ mod scope_liveness_tests {
             .execute(db.pool())
             .await
             .unwrap();
-        MessageStore::settle_question(&storage, &write)
-            .await
-            .unwrap_err();
+        assert!(matches!(
+            MessageStore::settle_question(&storage, &write).await,
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::NotCommitted(
+                _
+            ))
+        ));
         assert!(!MessageStore::message_exists(&storage, "marker")
             .await
             .unwrap());
@@ -16037,9 +16043,10 @@ mod scope_liveness_tests {
             .await
             .unwrap();
 
-        MessageStore::settle_question(&storage, &write)
-            .await
-            .unwrap();
+        assert_eq!(
+            MessageStore::settle_question(&storage, &write).await,
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::Committed)
+        );
         assert_eq!(
             db.get_conversation(conversation_id).await.unwrap().state,
             ConvState::Idle
@@ -16054,6 +16061,24 @@ mod scope_liveness_tests {
                 .unwrap()
                 .is_none()
         );
+
+        // The turn has already ended: a settlement naming it would replay its
+        // terminal and write no state, so it must commit nothing.
+        db.update_conversation_state(conversation_id, &loaded)
+            .await
+            .unwrap();
+        let mut replay = write;
+        replay.message.message_id = "replayed".to_string();
+        replay.message.sequence_id = 101;
+        assert!(matches!(
+            MessageStore::settle_question(&storage, &replay).await,
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::NotCommitted(
+                _
+            ))
+        ));
+        assert!(!MessageStore::message_exists(&storage, "replayed")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

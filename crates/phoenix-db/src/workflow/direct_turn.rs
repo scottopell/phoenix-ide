@@ -2011,7 +2011,9 @@ impl WorkflowRepository {
     pub(crate) async fn settle_question_atomically(
         &self,
         input: &crate::QuestionSettlementInput,
-    ) -> DbResult<()> {
+    ) -> DbResult<crate::question_resolutions::SettlementWrite> {
+        use crate::question_resolutions::SettlementWrite;
+
         let telemetry = self.sqlite_telemetry(SqliteOperation::DirectTurnTerminalSettlement);
         let (mut connection, pool_timing) = telemetry
             .observe_pool_acquisition_sqlx(self.pool.acquire())
@@ -2023,11 +2025,15 @@ impl WorkflowRepository {
                 ))
             })
             .await?;
-        telemetry
+        let write = telemetry
             .observe_db(SqlitePhase::Statement, async {
-                crate::question_resolutions::record_settlement_tx(&mut tx.tx, input).await?;
+                let write =
+                    crate::question_resolutions::record_settlement_tx(&mut tx.tx, input).await?;
+                if write == SettlementWrite::NotWaiting {
+                    return Ok(write);
+                }
                 if let Some(command) = &input.terminal {
-                    self.terminalize_authoritative_turn_in_tx(
+                    let step = self.terminalize_authoritative_turn_in_tx(
                         &mut tx,
                         &TerminalizeAuthoritativeTurnInput {
                             command: command.clone(),
@@ -2042,15 +2048,28 @@ impl WorkflowRepository {
                         },
                     )
                     .await?;
-                    Ok(())
+                    // A replay writes no projection, so it cannot carry the state.
+                    if !matches!(step.outcome, TurnOutcome::Terminal { .. }) {
+                        return Err(DbError::Serialization(
+                            "question settlement did not end the turn it owns".to_string(),
+                        ));
+                    }
                 } else {
-                    crate::question_resolutions::write_settled_state_tx(&mut tx.tx, input).await
+                    crate::question_resolutions::write_settled_state_tx(&mut tx.tx, input).await?;
                 }
+                Ok(write)
             })
             .await?;
+        if write == SettlementWrite::NotWaiting {
+            telemetry
+                .observe_rollback_db(transaction_timing, tx.rollback())
+                .await?;
+            return Ok(write);
+        }
         telemetry
             .observe_commit_db(transaction_timing, tx.commit())
-            .await
+            .await?;
+        Ok(write)
     }
 
     pub async fn reconcile_legacy_continuation_atomically(

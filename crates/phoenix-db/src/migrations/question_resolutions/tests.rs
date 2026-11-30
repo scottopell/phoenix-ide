@@ -217,3 +217,20 @@ async fn leaves_other_states_alone() {
     assert!(t.migrate().await.is_empty());
     assert_eq!(t.state().await, json!({"type": "idle"}));
 }
+
+#[tokio::test]
+async fn an_undecodable_newest_agent_message_does_not_stop_startup() {
+    let mut t = Transcript::at_193().await;
+    t.ask("ask", false).await;
+    t.push(
+        "future",
+        "agent",
+        json!([{"type": "future_block"}]),
+        "system_generated",
+    )
+    .await;
+    let state = json!({"type": "awaiting_user_response", "questions": [], "tool_use_id": "reused"});
+    t.set_state(&state).await;
+    assert!(t.migrate().await.is_empty());
+    assert_eq!(t.state().await["ask_message_id"], Value::Null);
+}

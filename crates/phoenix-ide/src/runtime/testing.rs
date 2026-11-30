@@ -703,7 +703,12 @@ pub struct InMemoryStorage {
     self_goal_read_gate: PreparationReadBarrier,
     messages: Mutex<HashMap<String, Vec<Message>>>,
     pub question_settlements: Mutex<Vec<crate::runtime::traits::QuestionSettlementWrite>>,
-    pub settle_question_failures: Mutex<usize>,
+    /// Outcomes returned, without writing, before settlements succeed.
+    pub settle_question_outcomes: Mutex<
+        std::collections::VecDeque<
+            phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome>,
+        >,
+    >,
     states: Mutex<HashMap<String, ConvState>>,
     state_updated_ats: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     sub_agent_terminals: Mutex<
@@ -874,7 +879,7 @@ impl InMemoryStorage {
             self_goal_read_gate: PreparationReadBarrier::default(),
             messages: Mutex::new(HashMap::new()),
             question_settlements: Mutex::new(Vec::new()),
-            settle_question_failures: Mutex::new(0),
+            settle_question_outcomes: Mutex::default(),
             states: Mutex::new(HashMap::new()),
             state_updated_ats: Mutex::new(HashMap::new()),
             sub_agent_terminals: Mutex::new(HashMap::new()),
@@ -2104,13 +2109,10 @@ impl MessageStore for InMemoryStorage {
     async fn settle_question(
         &self,
         write: &crate::runtime::traits::QuestionSettlementWrite,
-    ) -> Result<(), String> {
-        {
-            let mut failures = self.settle_question_failures.lock().unwrap();
-            if *failures > 0 {
-                *failures -= 1;
-                return Err("injected question settlement failure".to_string());
-            }
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome> {
+        use phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished;
+        if let Some(outcome) = self.settle_question_outcomes.lock().unwrap().pop_front() {
+            return outcome;
         }
         let message = &write.message;
         self.messages
@@ -2134,7 +2136,7 @@ impl MessageStore for InMemoryStorage {
             .lock()
             .unwrap()
             .push(write.clone());
-        Ok(())
+        DurableFactEstablished(phoenix_db::QuestionSettlementOutcome::Committed)
     }
 
     async fn persist_active_direct_turn_terminal_obligation(

@@ -57,7 +57,7 @@ mod migrations;
 mod product_creation;
 mod provider_replay;
 mod question_resolutions;
-pub use question_resolutions::QuestionSettlementInput;
+pub use question_resolutions::{QuestionSettlementInput, QuestionSettlementOutcome};
 mod responses_replay;
 mod tool_availability;
 mod tool_discovery;

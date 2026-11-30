@@ -2745,6 +2745,7 @@ pub fn transition_parent(
                     ask: AskReference {
                         message_id: ask_message_id.clone(),
                         tool_use_id: tool_use_id.clone(),
+                        request_authority: request_authority.clone(),
                     },
                     message_id: uuid::Uuid::new_v4().to_string(),
                     settlement: QuestionSettlement::Dismissed {
@@ -2795,6 +2796,7 @@ pub fn transition_parent(
                     ask: AskReference {
                         message_id: ask_message_id.clone(),
                         tool_use_id: tool_use_id.clone(),
+                        request_authority: request_authority.clone(),
                     },
                     message_id: source.as_ref().map_or_else(
                         || uuid::Uuid::new_v4().to_string(),

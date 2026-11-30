@@ -205,14 +205,27 @@ WHEN clients receive a message that settled a question
 THE SYSTEM SHALL carry the recorded resolution with that message, including on
 shared transcripts
 
+THE settlement transaction SHALL require the persisted conversation to wait on
+that asking message, tool-use identity and request identity, and SHALL otherwise
+write nothing and rebuild the runtime from persisted state
+
 IF any part of a settlement fails
 THE SYSTEM SHALL commit none of it and SHALL leave the question pending
+
+IF a settlement command errors
+THE SYSTEM SHALL classify it once from the persisted resolution or state, never
+from the settling message's identity alone
+AND SHALL fail stop under REQ-BED-033 when that read is unavailable or incomplete
+
+WHEN a reply is accepted while an earlier dismissal's failed settlement is owed
+THE reply SHALL supersede that dismissal, which SHALL NOT be retried
 
 WHERE a wait has no recorded asking message
 THE SYSTEM SHALL identify it as the transcript's newest agent message when that
 message's only tool call carries the wait's tool-use identity, both when loading
 the conversation and when settling the question
-AND SHALL record no resolution when that message does not match
+AND SHALL record no resolution when that message does not match or cannot be
+decoded, without preventing startup, loading, answering or dismissal
 
 WHEN a recorded resolution and a pending wait name the same asking message
 THE resolution SHALL take precedence

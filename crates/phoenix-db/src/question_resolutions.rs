@@ -13,6 +13,7 @@ use phoenix_core::domain::sm_state::ConvState;
 use phoenix_workflow::TurnCommand;
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 
+use crate::workflow::LocalAuthorityResult;
 use crate::{Database, DbError, DbResult};
 
 /// Everything one question settlement commits together.
@@ -28,11 +29,70 @@ pub struct QuestionSettlementInput {
     pub terminal: Option<TurnCommand>,
 }
 
+/// What a settlement established. Inability to establish any of these is
+/// [`LocalAuthorityResult::DurableFactUnclassified`], never an ordinary error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionSettlementOutcome {
+    Committed,
+    /// Nothing was written, and the question still waits.
+    NotCommitted(String),
+    /// Nothing was written: the conversation no longer waits on this question.
+    NotWaiting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettlementWrite {
+    Written,
+    NotWaiting,
+}
+
+/// A persisted wait on one particular ask and request.
+struct PersistedWait {
+    ask_message_id: Option<String>,
+}
+
+fn waits_on(persisted: &str, ask: &AskReference) -> Option<PersistedWait> {
+    let Ok(ConvState::AwaitingUserResponse {
+        tool_use_id,
+        ask_message_id,
+        request_authority,
+        ..
+    }) = serde_json::from_str(persisted)
+    else {
+        return None;
+    };
+    let same_ask = match (&ask_message_id, &ask.message_id) {
+        (Some(persisted), Some(asked)) => persisted == asked,
+        // A wait from before ask identities was identified only in memory.
+        (None, _) | (_, None) => true,
+    };
+    (same_ask && tool_use_id == ask.tool_use_id && request_authority == ask.request_authority)
+        .then_some(PersistedWait { ask_message_id })
+}
+
+async fn persisted_state(
+    connection: &mut SqliteConnection,
+    conversation_id: &str,
+) -> DbResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT state FROM conversations WHERE id = ?1")
+            .bind(conversation_id)
+            .fetch_optional(connection)
+            .await?,
+    )
+}
+
 pub(crate) async fn record_settlement_tx(
     tx: &mut Transaction<'_, Sqlite>,
     input: &QuestionSettlementInput,
-) -> DbResult<()> {
+) -> DbResult<SettlementWrite> {
     let message = &input.message;
+    let Some(wait) = persisted_state(tx, &message.conversation_id)
+        .await?
+        .and_then(|state| waits_on(&state, &input.ask))
+    else {
+        return Ok(SettlementWrite::NotWaiting);
+    };
     crate::insert_message_tx(tx, message).await?;
     if matches!(
         message.origin,
@@ -44,8 +104,8 @@ pub(crate) async fn record_settlement_tx(
             .execute(&mut **tx)
             .await?;
     }
-    let ask_message_id = match &input.ask.message_id {
-        Some(message_id) => Some(message_id.clone()),
+    let ask_message_id = match wait.ask_message_id.or_else(|| input.ask.message_id.clone()) {
+        Some(message_id) => Some(message_id),
         None => newest_ask_message_id(tx, &message.conversation_id, &input.ask.tool_use_id).await?,
     };
     let Some(ask_message_id) = ask_message_id else {
@@ -53,9 +113,12 @@ pub(crate) async fn record_settlement_tx(
             conversation_id = %message.conversation_id,
             "settled question has no asking message; recording no resolution"
         );
-        return Ok(());
+        return Ok(SettlementWrite::Written);
     };
-    // `SELECT … WHERE` refuses an ask that belongs to another conversation.
+    // `SELECT … WHERE` refuses an ask that belongs to another conversation. A
+    // row can already exist only for a wait whose earlier answer committed
+    // before settlements were atomic; the conversation still waits, so this
+    // reply is the one it proceeds from.
     let inserted = sqlx::query(
         "INSERT INTO question_resolutions
              (ask_message_id, conversation_id, tool_use_id, outcome, resolution_message_id)
@@ -78,7 +141,7 @@ pub(crate) async fn record_settlement_tx(
             message.conversation_id
         )));
     }
-    Ok(())
+    Ok(SettlementWrite::Written)
 }
 
 pub(crate) async fn write_settled_state_tx(
@@ -121,9 +184,15 @@ pub(crate) async fn newest_ask_message_id(
         return Ok(None);
     };
     let content = serde_json::from_str(&content)
-        .map_err(|error| DbError::Serialization(error.to_string()))?;
-    let content = MessageContent::from_stored_json(MessageType::Agent, content)
-        .map_err(DbError::Serialization)?;
+        .map_err(|error| error.to_string())
+        .and_then(|content| MessageContent::from_stored_json(MessageType::Agent, content));
+    let content = match content {
+        Ok(content) => content,
+        Err(error) => {
+            tracing::warn!(%message_id, %error, "undecodable agent message identifies no ask");
+            return Ok(None);
+        }
+    };
     Ok((ask_tool_use_id(&content) == Some(tool_use_id)).then_some(message_id))
 }
 
@@ -144,14 +213,90 @@ pub(crate) fn ask_tool_use_id(content: &MessageContent) -> Option<&str> {
 }
 
 impl Database {
-    /// Commit a question's settling message, resolution and settled state.
-    ///
-    /// # Errors
-    /// Returns [`DbError`] and commits nothing if any part fails.
-    pub async fn settle_question(&self, input: &QuestionSettlementInput) -> DbResult<()> {
-        self.workflow_repository()
+    /// Commit a question's settling message, resolution and settled state, or
+    /// establish that nothing was committed.
+    pub async fn settle_question(
+        &self,
+        input: &QuestionSettlementInput,
+    ) -> LocalAuthorityResult<QuestionSettlementOutcome> {
+        match self
+            .workflow_repository()
             .settle_question_atomically(input)
             .await
+        {
+            Ok(SettlementWrite::Written) => {
+                LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::Committed)
+            }
+            Ok(SettlementWrite::NotWaiting) => {
+                LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::NotWaiting)
+            }
+            Err(error) => self.classify_settlement(input, &error.to_string()).await,
+        }
+    }
+
+    /// The one exact classification read after a settlement command errored.
+    pub(crate) async fn classify_settlement(
+        &self,
+        input: &QuestionSettlementInput,
+        command_error: &str,
+    ) -> LocalAuthorityResult<QuestionSettlementOutcome> {
+        match self.read_settlement(input, command_error).await {
+            Ok(Some(outcome)) => LocalAuthorityResult::DurableFactEstablished(outcome),
+            Ok(None) => {
+                tracing::error!(%command_error, "question settlement evidence is incomplete");
+                LocalAuthorityResult::DurableFactUnclassified
+            }
+            Err(error) => {
+                tracing::error!(%command_error, %error, "question settlement probe failed");
+                LocalAuthorityResult::DurableFactUnclassified
+            }
+        }
+    }
+
+    async fn read_settlement(
+        &self,
+        input: &QuestionSettlementInput,
+        command_error: &str,
+    ) -> DbResult<Option<QuestionSettlementOutcome>> {
+        let mut tx = self.pool().begin().await?;
+        let message_id = &input.message.message_id;
+        let present: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE message_id = ?1)")
+                .bind(message_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let state = persisted_state(&mut tx, &input.message.conversation_id).await?;
+        let recorded: Option<(String, String)> = sqlx::query_as(
+            "SELECT tool_use_id, outcome FROM question_resolutions
+             WHERE resolution_message_id = ?1 AND conversation_id = ?2",
+        )
+        .bind(message_id)
+        .bind(&input.message.conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let waits = state
+            .as_deref()
+            .is_some_and(|state| waits_on(state, &input.ask).is_some());
+        Ok(match (present, recorded) {
+            (false, None) if waits => Some(QuestionSettlementOutcome::NotCommitted(
+                command_error.to_string(),
+            )),
+            (false, None) => Some(QuestionSettlementOutcome::NotWaiting),
+            (true, Some((tool_use_id, outcome)))
+                if tool_use_id == input.ask.tool_use_id && outcome == input.outcome.as_str() =>
+            {
+                Some(QuestionSettlementOutcome::Committed)
+            }
+            // No ask could be identified, so only the state can prove it.
+            (true, None)
+                if state.as_deref().is_some_and(|state| {
+                    serde_json::from_str::<ConvState>(state).is_ok_and(|state| state == input.state)
+                }) =>
+            {
+                Some(QuestionSettlementOutcome::Committed)
+            }
+            _ => None,
+        })
     }
 
     /// Fill in the asking message of a wait that predates ask identities.

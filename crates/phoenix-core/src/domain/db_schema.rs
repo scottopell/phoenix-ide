@@ -1978,6 +1978,7 @@ pub struct AskReference {
     /// from the transcript where it is used.
     pub message_id: Option<String>,
     pub tool_use_id: String,
+    pub request_authority: super::sm_state::QuestionRequestAuthority,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]

@@ -382,7 +382,10 @@ pub trait MessageStore: Send + Sync {
         settlement: &ActiveDirectTurnSettlement,
     ) -> Result<(), String>;
 
-    async fn settle_question(&self, write: &QuestionSettlementWrite) -> Result<(), String>;
+    async fn settle_question(
+        &self,
+        write: &QuestionSettlementWrite,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome>;
 
     async fn persist_active_direct_turn_terminal_obligation(
         &self,
@@ -1208,7 +1211,10 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         (**self).load_active_direct_turn(conversation_id).await
     }
 
-    async fn settle_question(&self, write: &QuestionSettlementWrite) -> Result<(), String> {
+    async fn settle_question(
+        &self,
+        write: &QuestionSettlementWrite,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome> {
         (**self).settle_question(write).await
     }
 
@@ -2446,7 +2452,10 @@ impl MessageStore for DatabaseStorage {
         .map_err(|error| error.to_string())
     }
 
-    async fn settle_question(&self, write: &QuestionSettlementWrite) -> Result<(), String> {
+    async fn settle_question(
+        &self,
+        write: &QuestionSettlementWrite,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome> {
         self.db
             .settle_question(&phoenix_db::QuestionSettlementInput {
                 message: write.message.clone(),
@@ -2461,7 +2470,6 @@ impl MessageStore for DatabaseStorage {
                     .map(|(turn, terminal)| direct_turn_terminal_command(&turn, terminal)),
             })
             .await
-            .map_err(|error| error.to_string())
     }
 
     async fn persist_active_direct_turn_terminal_obligation(

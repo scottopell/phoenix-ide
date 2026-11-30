@@ -92,7 +92,7 @@ describe('label text', () => {
   it.each(['edit __init__.py and __main__.py', 'src/**/*.ts', '2*3*4', 'C:\\_foo\\*bar', '&amp;', '[foo]: http://bar', '1) first', '### x'])('shows the prompt %j as typed', (text) => {
     render(<ConversationNav chapters={[
       { kind: 'prompt', label: text, unitIndex: 0, sequenceId: 1, origin: { kind: 'user_api' }, target: { kind: 'persisted', messageId: 'a', transcriptId: 't' } },
-    ]} activeUnitIndex={null} onJump={vi.fn()} />);
+    ]} activeChapterKey={null} onJump={vi.fn()} />);
     expect(screen.getByRole('button', { name: `User · API: ${text}` }).textContent).toBe(text);
   });
 

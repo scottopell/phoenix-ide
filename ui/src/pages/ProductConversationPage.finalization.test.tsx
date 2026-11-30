@@ -324,6 +324,8 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
       wire('old-marker', 5, { message_type: 'system', content: { text: '[ask-user-question-dismissed]' }, display_data: { hidden: true }, question_resolution: { ask_message_id: 'old-dismissed', outcome: 'dismissed' } }),
     ] }) };
     await open();
+    // MessageList publishes chapters in a passive effect after its rows commit.
+    await waitFor(() => expect(document.querySelectorAll('.conversation-nav-item.ask')).toHaveLength(2));
     expect(Array.from(document.querySelectorAll('.conversation-nav-item.ask'), (item) => item.className.match(/ask-(\w+)/)![1]))
       .toEqual(['answered', 'dismissed']);
   });
