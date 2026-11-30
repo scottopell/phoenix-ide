@@ -5,7 +5,7 @@ import type { RailExpansion } from './ConversationRail';
 import { resolveConversationPaneLayout } from '../conversation/conversationPaneLayout';
 import * as displayText from './chapterDisplayText';
 import type { Chapter } from '../conversation/conversationChapters';
-import { buildConversationChapters } from '../conversation/conversationChapters';
+import { buildConversationChapters, chapterKey } from '../conversation/conversationChapters';
 import type { HistoricalUnit } from '../conversation/renderUnits';
 
 const chapters: Chapter[] = [
@@ -100,18 +100,18 @@ describe('label text', () => {
     const source = '### Verifying **interrupted** tools';
     render(<ConversationNav chapters={[
       { kind: 'prose', followsUnlistedInput: false, label: source, unitIndex: 0, sequenceId: 1, target: { kind: 'persisted', messageId: 'a', transcriptId: 't' } },
-    ]} activeUnitIndex={null} onJump={vi.fn()} />);
+    ]} activeChapterKey={null} onJump={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Assistant: Verifying interrupted tools' })).toHaveTextContent(/^Verifying interrupted tools$/);
   });
 
   it('does not derive chapter text again when only the active chapter changes', () => {
     const derive = vi.spyOn(displayText, 'proseDisplayText');
     const props = { chapters, onJump: vi.fn() };
-    const { rerender } = render(<ConversationNav {...props} activeUnitIndex={0} />);
+    const { rerender } = render(<ConversationNav {...props} activeChapterKey={chapterKey(chapters[0]!)} />);
     const calls = derive.mock.calls.length;
     expect(calls).toBeGreaterThan(0);
-    rerender(<ConversationNav {...props} activeUnitIndex={1} />);
-    rerender(<ConversationNav {...props} chapters={[...chapters]} activeUnitIndex={1} />);
+    rerender(<ConversationNav {...props} activeChapterKey={chapterKey(chapters[1]!)} />);
+    rerender(<ConversationNav {...props} chapters={[...chapters]} activeChapterKey={chapterKey(chapters[1]!)} />);
     expect(derive).toHaveBeenCalledTimes(calls);
     derive.mockRestore();
   });
@@ -155,7 +155,6 @@ describe('aggregate boundary navigation', () => {
     expect(jump).not.toHaveBeenCalled();
   });
 });
-});
 
 describe('ask navigation', () => {
   const target = { kind: 'persisted' as const, messageId: 'shared', transcriptId: 'c' };
@@ -172,7 +171,7 @@ describe('ask navigation', () => {
     render(<ConversationNav chapters={[ask(state)]} activeChapterKey={null} onJump={vi.fn()} />);
     const pill = screen.getByRole('button', { name });
     expect(pill).toHaveClass('ask', `ask-${state}`);
-    expect(pill.closest('.pill-pinned') !== null).toBe(state === 'pending');
+    expect(pill.closest('.pill-pinned') !== null).toBe(mounted === 'strip' && state === 'pending');
   });
 
   it('keeps an ask and prose of one message as two stops with one active', () => {
@@ -196,4 +195,5 @@ describe('ask navigation', () => {
       'Question, answered: Which way?', 'Load context boundary 1',
     ]);
   });
+});
 });

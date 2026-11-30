@@ -50,7 +50,7 @@ describe('resolveActiveChapterKey', () => {
     const target = { kind: 'persisted' as const, messageId: 'shared', transcriptId: 'test' };
     const shared: Chapter[] = [
       chapter(0),
-      { unitIndex: 3, kind: 'prose', target, label: 'prose', sequenceId: 3 },
+      { unitIndex: 3, kind: 'prose', followsUnlistedInput: false, target, label: 'prose', sequenceId: 3 },
       { unitIndex: 3, kind: 'ask', state: 'answered', target, label: 'ask', sequenceId: 3 },
       chapter(6),
     ];

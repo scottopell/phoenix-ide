@@ -534,4 +534,12 @@ describe('ask chapters', () => {
       ['ask', 'pending'],
     ]);
   });
+
+  it('ends the unlisted-input run, so later prose does not claim an input before the ask', () => {
+    const skill = message('skill', 1, 'skill', { trigger: '/review' } as unknown as Message['content']);
+    const later = message('later', 4, 'agent', [{ type: 'text', text: LONG_PROSE }]);
+    const chapters = chaptersOf([skill, ...ask('a', 2), later]);
+    expect(chapters.map((chapter) => chapter.kind)).toEqual(['ask', 'prose']);
+    expect(chapters[1]).toMatchObject({ followsUnlistedInput: false });
+  });
 });
