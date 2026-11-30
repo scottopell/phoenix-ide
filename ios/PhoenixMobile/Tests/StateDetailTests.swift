@@ -211,9 +211,13 @@ final class StateDetailTests: XCTestCase {
         XCTAssertEqual(identity("a", "x"), identity("a", "y"))
         XCTAssertNotEqual(identity("a", "x"), identity("b", "x"))
         XCTAssertNotEqual(identity(nil, "x"), identity(nil, "y"))
-        XCTAssertEqual(
-            StateDetail.Card.taskApproval(title: "a", priority: "", plan: "").identity,
-            StateDetail.Card.taskApproval(title: "b", priority: "", plan: "").identity)
+        func plan(_ title: String, _ priority: String, _ plan: String) -> AnyHashable {
+            StateDetail.Card.taskApproval(title: title, priority: priority, plan: plan).identity
+        }
+        XCTAssertEqual(plan("a", "p1", "x"), plan("a", "p1", "x"))
+        for other in [plan("b", "p1", "x"), plan("a", "p2", "x"), plan("a", "p1", "y")] {
+            XCTAssertNotEqual(plan("a", "p1", "x"), other)
+        }
         let cards: [StateDetail.Card] = [
             .questions([], requestId: nil), .emptyQuestions(requestId: nil),
             .taskApproval(title: "", priority: "", plan: ""),
@@ -223,14 +227,37 @@ final class StateDetailTests: XCTestCase {
         XCTAssertEqual(Set(cards.map(\.identity)).count, cards.count)
     }
 
-    // MARK: - Bounded card
-
-    func testHeightRule() {
-        XCTAssertEqual(BoundedStateCard<EmptyView>.height(content: 80, available: 800), 80)
-        XCTAssertEqual(BoundedStateCard<EmptyView>.height(content: 900, available: 800), 400)
-        XCTAssertEqual(BoundedStateCard<EmptyView>.height(content: 900, available: 200), 120)
-        XCTAssertEqual(BoundedStateCard<EmptyView>.height(content: 900, available: .infinity), 900)
+    /// What a card keeps is kept by its view, so a replaced card must be a new one.
+    func testAReplacedCardIsANewViewAndAnUnchangedOneIsNot() throws {
+        func plan(_ text: String) -> ConversationState {
+            .awaitingTaskApproval(title: "t", priority: "p1", plan: text)
+        }
+        func question(_ text: String, _ requestId: String?) -> ConversationState {
+            .awaitingUserResponse(
+                questions: [UserQuestion(question: text, header: "", options: [], multiSelect: false)],
+                requestId: requestId)
+        }
+        let cases: [(ConversationState, ConversationState, Bool)] = [
+            (plan("one"), plan("one"), false),
+            (plan("one"), plan("two"), true),
+            (question("a", "r1"), question("a", "r1"), false),
+            (question("a", "r1"), question("b", "r1"), false),
+            (question("a", "r1"), question("a", "r2"), true),
+            (question("a", nil), question("b", nil), true),
+            (plan("one"), question("a", "r1"), true),
+        ]
+        for (first, second, replaced) in cases {
+            let host = Host(
+                state: first, mode: "needs_action", size: CGSize(width: 320, height: 568),
+                type: .large)
+            let before = try XCTUnwrap(host.cardScrollView)
+            host.update(state: second, mode: "needs_action")
+            let after = try XCTUnwrap(host.cardScrollView)
+            XCTAssertEqual(before !== after, replaced, "\(first) then \(second)")
+        }
     }
+
+    // MARK: - Bounded card
 
     func testShortCardTakesOnlyItsOwnHeight() throws {
         let host = Host(
@@ -329,8 +356,45 @@ final class StateDetailTests: XCTestCase {
         private let window: UIWindow
         private let root: UIView
 
+        private let controller: UIHostingController<AnyView>
+        private let size: CGSize
+        private let type: DynamicTypeSize
+
         init(state: ConversationState, mode: String, size: CGSize, type: DynamicTypeSize) {
-            let view = VStack(spacing: 0) {
+            self.size = size
+            self.type = type
+            controller = UIHostingController(rootView: Self.view(state, mode, size, type))
+            // The bare window lies under the status bar, and a ScrollView that
+            // reaches the safe area grows into it. ConversationView keeps its
+            // cards inside the safe area.
+            controller.safeAreaRegions = []
+            window = UIWindow(frame: CGRect(origin: .zero, size: size))
+            // Without a scene, a hosted view does not process later updates.
+            window.windowScene = UIApplication.shared.connectedScenes.lazy
+                .compactMap { $0 as? UIWindowScene }.first
+            window.rootViewController = controller
+            window.isHidden = false
+            root = controller.view
+            root.frame = window.bounds
+            settle()
+        }
+
+        func update(state: ConversationState, mode: String) {
+            controller.rootView = Self.view(state, mode, size, type)
+            settle()
+        }
+
+        private func settle() {
+            for _ in 0..<5 {
+                root.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+
+        private static func view(
+            _ state: ConversationState, _ mode: String, _ size: CGSize, _ type: DynamicTypeSize
+        ) -> AnyView {
+            AnyView(VStack(spacing: 0) {
                 Spacer(minLength: 0)
                 StateDetailBody(
                     state: state, presentationMode: mode, agentWorking: false, isOnline: true,
@@ -341,21 +405,7 @@ final class StateDetailTests: XCTestCase {
                     onSend: {}, onCancel: {}, attachmentControl: AnyView(EmptyView()))
             }
             .frame(width: size.width, height: size.height)
-            .environment(\.dynamicTypeSize, type)
-            let controller = UIHostingController(rootView: view)
-            // The bare window lies under the status bar, and a ScrollView that
-            // reaches the safe area grows into it. ConversationView keeps its
-            // cards inside the safe area.
-            controller.safeAreaRegions = []
-            window = UIWindow(frame: CGRect(origin: .zero, size: size))
-            window.rootViewController = controller
-            window.isHidden = false
-            root = controller.view
-            root.frame = window.bounds
-            for _ in 0..<5 {
-                root.layoutIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            }
+            .environment(\.dynamicTypeSize, type))
         }
 
         private func descendants(_ view: UIView) -> [UIView] {

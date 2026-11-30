@@ -111,10 +111,6 @@ struct BoundedStateCard<Content: View>: View {
         max(120, available * 0.5)
     }
 
-    static func height(content: CGFloat, available: CGFloat) -> CGFloat {
-        min(content, limit(available: available))
-    }
-
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {

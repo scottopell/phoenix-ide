@@ -28,14 +28,17 @@ enum StateDetail: Equatable {
         case needsAction(icon: String, title: String, detail: String?, footnote: String)
         case error(String, dismissible: Bool)
 
-        /// A different card starts with fresh answers and focus.
+        /// A different card, or a different plan or request, starts with fresh
+        /// answers, feedback and focus.
         var identity: AnyHashable {
             switch self {
             case .questions(let questions, let requestId):
                 [AnyHashable("questions"), AnyHashable(requestId),
                  AnyHashable(requestId == nil ? questions : [])]
             case .emptyQuestions: "emptyQuestions"
-            case .taskApproval: "taskApproval"
+            case .taskApproval(let title, let priority, let plan):
+                [AnyHashable("taskApproval"), AnyHashable(title), AnyHashable(priority),
+                 AnyHashable(plan)]
             case .needsAction: "needsAction"
             case .error: "error"
             }

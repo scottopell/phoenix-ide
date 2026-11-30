@@ -400,7 +400,12 @@ struct FixtureBoundedCardScreen: View {
         VStack(spacing: 0) {
             HStack {
                 ForEach(FixtureBoundedCard.allCases, id: \.self) { value in
-                    Button(value.rawValue) { card = value }
+                    Button(value.rawValue) {
+                        // Zero until the new card reports its own height, so
+                        // that a test cannot read the previous card's.
+                        if card != value { contentHeight = 0 }
+                        card = value
+                    }
                         .accessibilityIdentifier("fixture.card.\(value.rawValue)")
                 }
             }
