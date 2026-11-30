@@ -45,6 +45,8 @@ export function AnnotationPopover({ annotations, findAnchor, actions, onSelect, 
   const beneath = useRef(scopes);
   beneath.current = beneath.current.filter(scope => scopes.includes(scope));
   const covered = scopes.some(scope => !beneath.current.includes(scope));
+  const coveredNow = useRef(covered);
+  useLayoutEffect(() => { coveredNow.current = covered; });
   useLayoutEffect(() => {
     if (covered) return undefined;
     return claimTopmostEscape(() => {
@@ -63,8 +65,9 @@ export function AnnotationPopover({ annotations, findAnchor, actions, onSelect, 
   useEffect(() => {
     const down = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null;
-      // The marker's own press reaches its click, which closes the popover.
-      if (!target || ref.current?.contains(target) || latest.current.findAnchor()?.contains(target)) return;
+      // A press on a surface above belongs to that surface. The marker's own
+      // press reaches its click, which closes the popover.
+      if (!target || coveredNow.current || ref.current?.contains(target) || latest.current.findAnchor()?.contains(target)) return;
       const anchor = latest.current.findAnchor();
       latest.current.onClose();
       if (!target.closest(CONTROL)) returnFocusAfterPress(anchor);

@@ -636,6 +636,10 @@ await check('popover: the shortcut help above it closes first', async () => {
   await page.locator('.annotation-popover').waitFor();
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('toggle-shortcut-help')));
   await page.locator('.shortcut-help-panel').waitFor();
+  await page.mouse.click(...await center(page.locator('.shortcut-help-row-description').first()));
+  await settle(page);
+  assert(await page.locator('.shortcut-help-panel').count() === 1 && await page.locator('.annotation-popover').count() === 1
+    && await focusName(page) !== 'Annotation 1', { what: 'a press on the help reached the popover', focus: await focusName(page) });
   await page.keyboard.press('Escape');
   await settle(page);
   assert(await page.locator('.shortcut-help-panel').count() === 0 && await page.locator('.annotation-popover').count() === 1, 'one Escape closed more than the help');

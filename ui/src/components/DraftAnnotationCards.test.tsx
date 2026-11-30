@@ -787,6 +787,24 @@ describe('gutter popover', () => {
     document.removeEventListener('keydown', palette);
   });
 
+  it('ignores a press while a surface above it is open', async () => {
+    const draft = new AnnotationDraftStore().forScope('a');
+    draft.add({ source, body: 'Only' });
+    let scopes!: ReturnType<typeof useFocusScope>;
+    function Scopes() { scopes = useFocusScope(); return null; }
+    render(<FocusScopeProvider><Scopes /><ConversationMarginSlotProvider><Page draft={draft} initial="gutter" /></ConversationMarginSlotProvider></FocusScopeProvider>);
+    fireEvent.click(marker('1'));
+    act(() => scopes.pushScope('shortcut-help'));
+    act(() => popoverRow(1).blur());
+    await press(screen.getByText('prose'));
+    expect(popover()).not.toBeNull();
+    expect(document.body).toHaveFocus();
+    act(() => scopes.popScope('shortcut-help'));
+    await press(screen.getByText('prose'));
+    expect(popover()).toBeNull();
+    expect(marker('1')).toHaveFocus();
+  });
+
   it('keeps its Escape when a scope beneath it goes and reveals another, but not when one returns above it', () => {
     const draft = new AnnotationDraftStore().forScope('a');
     draft.add({ source, body: 'Only' });
