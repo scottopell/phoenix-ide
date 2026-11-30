@@ -108,12 +108,12 @@ value TaskProposalSnapshot {
     priority: String
     plan: String
     task_kind: taskmd | plain_markdown
-    repo_relative_path: String
+    workspace_relative_path: String
     content_digest: String
 }
 
 value ReviewedProposalSnapshotIdentity {
-    repo_relative_path: String
+    workspace_relative_path: String
     task_kind: taskmd | plain_markdown
     content_digest: String
 }
@@ -1487,7 +1487,7 @@ rule ApprovalSnapshotMismatchRequiresRequestChanges {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
     requires: decision in { approved_continue_current, approved_compact_and_continue }
-    requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.repo_relative_path
+    requires: reread_task_workspace_relative_path(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.workspace_relative_path
         or reread_task_kind(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.task_kind
         or reread_task_digest(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.content_digest
     ensures: ApprovalRejectedUntilRequestChanges(conversation)
@@ -1791,27 +1791,27 @@ rule UserApprovesTaskCurrentConversation {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
     requires: decision = approved_continue_current
-    requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.repo_relative_path
+    requires: reread_task_workspace_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.workspace_relative_path
     requires: reread_task_kind(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.task_kind
     requires: reread_task_digest(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.content_digest
     ensures: ApprovalRereadSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest
     )
     ensures: ApprovalMatchesReviewedSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
     )
     ensures: ExactApprovedBodyPersisted(
         conversation,
-        repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         task_kind: conversation.proposal_snapshot.task_kind,
         content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
@@ -1824,7 +1824,7 @@ rule UserApprovesTaskCurrentConversation {
             body: reread_task_body(conversation.proposal_snapshot.task_file),
             identity: approved_task_identity(conversation.proposal_snapshot.task_file),
             reviewed_snapshot: ReviewedProposalSnapshotIdentity {
-                repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+                workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
                 task_kind: conversation.proposal_snapshot.task_kind,
                 content_digest: conversation.proposal_snapshot.content_digest
             },
@@ -1882,27 +1882,27 @@ rule UserApprovesTaskCompactAndContinue {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
     requires: decision = approved_compact_and_continue
-    requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.repo_relative_path
+    requires: reread_task_workspace_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.workspace_relative_path
     requires: reread_task_kind(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.task_kind
     requires: reread_task_digest(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.content_digest
     ensures: ApprovalRereadSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest
     )
     ensures: ApprovalMatchesReviewedSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
     )
     ensures: ExactApprovedBodyPersisted(
         conversation,
-        repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         task_kind: conversation.proposal_snapshot.task_kind,
         content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
@@ -1915,7 +1915,7 @@ rule UserApprovesTaskCompactAndContinue {
             body: reread_task_body(conversation.proposal_snapshot.task_file),
             identity: approved_task_identity(conversation.proposal_snapshot.task_file),
             reviewed_snapshot: ReviewedProposalSnapshotIdentity {
-                repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+                workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
                 task_kind: conversation.proposal_snapshot.task_kind,
                 content_digest: conversation.proposal_snapshot.content_digest
             },

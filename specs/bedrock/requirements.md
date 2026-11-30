@@ -45,14 +45,14 @@ AND read the file and persist the assistant message and a synthetic tool result 
 AND transition the conversation to AwaitingTaskApproval state
 AND pause ordinary agent execution until the user responds
 
-WHEN the task file's name parses as a taskmd filename but the path is **not** under the conversation repository's discovered tasks directory
+WHEN the task file's name parses as a taskmd filename but the path is **not** under the conversation working directory's discovered tasks directory
 THE SYSTEM SHALL reject the call
 
 WHEN the task file's name parses as taskmd but its status is not `ready` / `in-progress` / `brainstorming`
 THE SYSTEM SHALL reject the call
 
 THE AwaitingTaskApproval state SHALL carry the `task_file` path plus a display copy of the title, priority, and body
-AND SHALL persist one reviewed proposal snapshot identity containing the intended repo-relative path, task kind, and content digest bound to that reviewed body
+AND SHALL persist one reviewed proposal snapshot identity containing the intended path relative to the working directory, task kind, and content digest bound to that reviewed body
 AND, on approval, the executor SHALL re-read the file from disk only for that same reviewed path and task kind
 AND SHALL compare the re-read body, path, and task kind against the reviewed snapshot identity before approving
 AND SHALL require the user to request changes and capture a new reviewed snapshot before a changed path, changed task kind, or changed body can be approved
@@ -107,8 +107,8 @@ AND SHALL NOT perform any Git side effects
 ### REQ-PROJ-006: Task Files as Versioned Living Contracts
 
 WHEN the agent drafts a task file for `propose_task`
-THE SYSTEM SHALL place taskmd-named drafts in the conversation repository's discovered tasks directory: Phoenix scans immediate children of the repository root for taskmd sentinel files and prefers `tasks/`, otherwise the lexically-first discovered taskmd directory, otherwise literal `tasks/`
-AND the filename SHALL follow the taskmd 1.0 convention `{ID}-{priority}-{status}--{slug}.md` when the repository uses taskmd naming
+THE SYSTEM SHALL place taskmd-named drafts in the conversation working directory's discovered tasks directory: Phoenix scans immediate children of the working directory for taskmd sentinel files and prefers `tasks/`, otherwise the lexically-first discovered taskmd directory, otherwise literal `tasks/`
+AND the filename SHALL follow the taskmd 1.0 convention `{ID}-{priority}-{status}--{slug}.md` when the project uses taskmd naming
 AND the **filename** SHALL remain the sole authoritative source of taskmd metadata
 AND the body SHALL be free-form markdown
 
@@ -1196,11 +1196,11 @@ AND SHALL NOT dispatch an ordinary model request before the compaction
 WHEN the user provides annotation feedback while in AwaitingTaskApproval
 THE SYSTEM SHALL close the prose reader
 AND deliver the annotations to the agent as a user message
-AND transition the conversation back to its ordinary read-only planning authority
+AND resume the conversation in its prior execution authority
   (the agent may revise the task file and call `propose_task` again, re-entering AwaitingTaskApproval)
 
 WHEN the user discards the task while in AwaitingTaskApproval
-THE SYSTEM SHALL transition the conversation to Idle in its prior read-only planning authority
+THE SYSTEM SHALL transition the conversation to Idle in its prior execution authority
 AND NOT perform any repository lifecycle mutations (the task file stays on disk where the agent left it)
 
 **Persistence and restart:**

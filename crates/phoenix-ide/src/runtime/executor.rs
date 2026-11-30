@@ -22122,7 +22122,8 @@ mod approve_task_failure_effect_tests {
     #[tokio::test]
     async fn direct_conversation_outside_a_repository_approves_and_stays_active() {
         let directory = tempfile::tempdir().unwrap();
-        let task_file = "plan.md";
+        let task_file = "tasks/12345-p2-ready--plan.md";
+        std::fs::create_dir(directory.path().join("tasks")).unwrap();
         std::fs::write(directory.path().join(task_file), "# Plan\n").unwrap();
         let pending = ConvState::AwaitingTaskApproval {
             task_file: task_file.to_string(),
@@ -22162,7 +22163,10 @@ mod approve_task_failure_effect_tests {
                 .task_file,
             task_file
         );
-        assert!(directory.path().join(task_file).exists());
+        assert!(directory
+            .path()
+            .join("tasks/12345-p2-in-progress--plan.md")
+            .exists());
     }
 
     #[tokio::test]

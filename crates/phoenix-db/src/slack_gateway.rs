@@ -955,7 +955,26 @@ pub(crate) async fn record_slack_question_tx(
                 )
             },
         ),
-        _ => return Ok(()),
+        super::ConvState::Idle
+        | super::ConvState::LlmRequesting { .. }
+        | super::ConvState::ServerOverloadRetrying { .. }
+        | super::ConvState::SeededLlmRequesting { .. }
+        | super::ConvState::Provisioning { .. }
+        | super::ConvState::CreationCancelled { .. }
+        | super::ConvState::ToolExecuting { .. }
+        | super::ConvState::CancellingTool { .. }
+        | super::ConvState::AwaitingSubAgents { .. }
+        | super::ConvState::CancellingSubAgents { .. }
+        | super::ConvState::Completed { .. }
+        | super::ConvState::Failed { .. }
+        | super::ConvState::CreationFailed { .. }
+        | super::ConvState::Error { .. }
+        | super::ConvState::AwaitingRecovery { .. }
+        | super::ConvState::AwaitingContinuation { .. }
+        | super::ConvState::RecoverableContinuationFailure { .. }
+        | super::ConvState::ContextExhausted { .. }
+        | super::ConvState::HandedOff { .. }
+        | super::ConvState::Terminal => return Ok(()),
     };
     let inputs = current_execution_inputs(tx, transcript).await?;
     for input in inputs {
