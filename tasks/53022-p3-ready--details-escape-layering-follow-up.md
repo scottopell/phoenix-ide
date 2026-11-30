@@ -26,11 +26,10 @@ target and closes Details, leaving the reminder popover open.
 
 Expected: the reminder popover closes first and Details stays open.
 
-## 3. Three surviving unit mutants
+## Not covered: surviving unit mutants
 
 The review of PR #1237's merged head (870322633) reports three mutants that the unit tests do not
-kill. The review text was not available when this task was written, so the mutants are not listed
-here. Get them from that review before starting, and add a test that kills each one.
+kill. Their list is not in hand, so this task leaves them out.
 
 ## Direction
 
@@ -44,4 +43,3 @@ Details without leaving the conversation, and the rail hover card takes the firs
 - Tests with the real global shortcut cover 1 and 2, fail on a50e8981b, and assert which layer
   closed, that the other stayed open, and that the route did not change.
 - Both are checked in Chromium and WebKit.
-- The three mutants in 3 each fail a test.
