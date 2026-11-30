@@ -1,19 +1,17 @@
 import { useEffect, useRef } from 'react';
 import { api } from '../api';
 import type { ProductConversationListResponse } from '../api';
-import { notifyProductConversationListMayHaveChanged } from '../notifications';
+import { applyConfirmedReadState } from './productConversationList';
 
 const OBSERVE_DEBOUNCE_MS = 400;
 
 /** Explicit "mark read": clears an unread mark for every client. */
 export async function markProductConversationRead(productConversationId: string): Promise<void> {
-  await api.markProductConversationRead(productConversationId, 'acknowledged');
-  notifyProductConversationListMayHaveChanged();
+  applyConfirmedReadState(productConversationId, await api.markProductConversationRead(productConversationId, 'acknowledged'));
 }
 
 export async function markProductConversationUnread(productConversationId: string): Promise<void> {
-  await api.markProductConversationUnread(productConversationId);
-  notifyProductConversationListMayHaveChanged();
+  applyConfirmedReadState(productConversationId, await api.markProductConversationUnread(productConversationId));
 }
 
 function userIsLooking(): boolean {
@@ -46,7 +44,7 @@ export function useAutoMarkProductConversationRead(
     acknowledgedRef.current = id;
     advancedThroughRef.current = latestRef.current;
     void api.markProductConversationRead(id, kind)
-      .then(() => notifyProductConversationListMayHaveChanged())
+      .then((state) => applyConfirmedReadState(id, state))
       .catch(() => {
         advancedThroughRef.current = undefined;
         if (kind === 'acknowledged' && acknowledgedRef.current === id) acknowledgedRef.current = null;

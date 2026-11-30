@@ -22,8 +22,10 @@ import {
   setLastViewer,
 } from '../storage/lastViewerStorage';
 import { terminalPaneStorageKey } from '../storage/terminalPaneStorage';
-import type { Conversation } from '../api';
+import { api, type Conversation } from '../api';
 import {
+  getProductConversationListRevision,
+  subscribeProductConversationsReconciled,
   subscribeProductConversationListRevision,
   subscribeProductConversationSnapshotChanged,
 } from '../notifications';
@@ -111,6 +113,35 @@ describe('aggregate deletion event subscription', () => {
     });
     unsubscribe();
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('reports the Coordinator as authoritative and reads the list once when the stream opens', async () => {
+    const instances: Array<{ onopen: (() => void) | null }> = [];
+    class FakeEventSource {
+      onerror: (() => void) | null = null;
+      onopen: (() => void) | null = null;
+      close = vi.fn();
+      constructor() { instances.push(this); }
+      addEventListener() {}
+    }
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+    const list = vi.mocked(api.listProductConversations);
+    list.mockClear();
+    list.mockResolvedValueOnce({
+      product_conversations: [], coordinator: { product_conversation_id: 'ember', read_state: { state: 'read' } },
+    });
+    const reconciled = vi.fn();
+    const stop = subscribeProductConversationsReconciled(reconciled);
+    const revision = getProductConversationListRevision();
+    const unsubscribe = subscribeToAggregateDeletionEvents();
+    instances[0]!.onopen!();
+    await waitFor(() => expect(reconciled).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect([...reconciled.mock.calls[0]![0] as Set<string>]).toEqual(['ember']);
+    expect(getProductConversationListRevision()).toBe(revision);
+    expect(list).toHaveBeenCalledOnce();
+    unsubscribe();
+    stop();
   });
 
   it('keeps exponential stream backoff across successful REST reconciliation', async () => {

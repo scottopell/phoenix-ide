@@ -5,6 +5,8 @@ import type { ProductConversationListRow } from '../api';
 import { notifyProductConversationListMayHaveChanged } from '../notifications';
 import {
   __testing,
+  applyConfirmedReadState,
+  beginProductConversationListRead,
   refreshProductConversationList,
   updateProductConversationRows,
   useProductConversationList,
@@ -270,5 +272,73 @@ describe('useProductConversationList', () => {
     act(() => updateProductConversationRows((rows) => rows.filter((r) => r.product_conversation_id !== 'a')));
     expect(first.result.current.rows.map((r) => r.product_conversation_id)).toEqual(['b']);
     expect(second.result.current.rows.map((r) => r.product_conversation_id)).toEqual(['b']);
+  });
+
+  const unread = { state: 'unread', reason: 'new_activity' } as const;
+  const response = (id: string, state: ProductConversationListRow['read_state'] = { state: 'read' }) => ({
+    product_conversations: [{ ...row(id), read_state: state }],
+    coordinator: { product_conversation_id: 'ember', read_state: state },
+  });
+  const ids = (result: { current: { rows: readonly ProductConversationListRow[] } }) => (
+    result.current.rows.map((r) => r.product_conversation_id)
+  );
+  const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+  it('publishes another reader\'s newer list and discards the older one still in flight', async () => {
+    const older = deferred<ReturnType<typeof response>>();
+    const list = vi.spyOn(api, 'listProductConversations').mockReturnValue(older.promise);
+    const { result } = renderHook(() => useProductConversationList());
+    const adopt = beginProductConversationListRead();
+    act(() => adopt(response('newer')));
+    older.resolve(response('older'));
+    await settle();
+    expect(ids(result)).toEqual(['newer']);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops another reader\'s list when a newer request answered first', async () => {
+    vi.spyOn(api, 'listProductConversations').mockResolvedValue(response('newer'));
+    const adopt = beginProductConversationListRead();
+    const { result } = renderHook(() => useProductConversationList());
+    await waitFor(() => expect(ids(result)).toEqual(['newer']));
+    act(() => adopt(response('older')));
+    expect(ids(result)).toEqual(['newer']);
+  });
+
+  it('refetches instead of adopting a list read before a local row change', async () => {
+    const list = vi.spyOn(api, 'listProductConversations').mockResolvedValue(response('a'));
+    const { result } = renderHook(() => useProductConversationList());
+    await waitFor(() => expect(ids(result)).toEqual(['a']));
+    const adopt = beginProductConversationListRead();
+    act(() => updateProductConversationRows(() => []));
+    list.mockClear().mockResolvedValue(response('b'));
+    act(() => adopt(response('a')));
+    expect(ids(result)).toEqual([]);
+    await waitFor(() => expect(ids(result)).toEqual(['b']));
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies a confirmed read state without a request and keeps it over an older answer', async () => {
+    const list = vi.spyOn(api, 'listProductConversations').mockResolvedValue(response('a', unread));
+    const { result } = renderHook(() => useProductConversationList());
+    await waitFor(() => expect(ids(result)).toEqual(['a']));
+    const pending = deferred<ReturnType<typeof response>>();
+    list.mockClear().mockReturnValueOnce(pending.promise);
+    let refresh!: Promise<void>;
+    act(() => { refresh = refreshProductConversationList(); });
+    act(() => {
+      applyConfirmedReadState('a', { state: 'read' });
+      applyConfirmedReadState('ember', { state: 'read' });
+    });
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(result.current.rows[0]!.read_state).toEqual({ state: 'read' });
+    pending.resolve(response('a', unread));
+    await act(() => refresh);
+    expect(result.current.rows[0]!.read_state).toEqual({ state: 'read' });
+    expect(result.current.coordinator!.read_state).toEqual({ state: 'read' });
+
+    list.mockResolvedValue(response('a', unread));
+    await act(() => refreshProductConversationList());
+    expect(result.current.rows[0]!.read_state).toEqual(unread);
   });
 });
