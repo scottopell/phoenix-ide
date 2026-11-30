@@ -1,3 +1,4 @@
+import PhoenixMarkdownFFI
 import XCTest
 @testable import PhoenixMobile
 
@@ -86,6 +87,31 @@ final class MarkdownParserTests: XCTestCase {
         guard case .source(let text)? = document.blocks.first else { return XCTFail("source") }
         XCTAssertEqual(text.string.utf8.count, source.utf8.count)
         XCTAssertEqual(text.blockIndex, 2)
+    }
+
+    func testAMessageTooDeepToParseIsOneSourceBlock() {
+        let limit = Int(PHX_MD_MAX_LINE_DEPTH)
+        for marker in ["- ", "> ", "1. "] {
+            let source = String(repeating: marker, count: limit + 1) + "x\n\nafter"
+            let text = MarkdownText(string: source, blockIndex: 4)
+            XCTAssertEqual(
+                MarkdownParser.document(source, firstBlockIndex: 4),
+                MarkdownDocument(blocks: [.source(text)], nextBlockIndex: 5))
+            let allowed = String(repeating: marker, count: limit) + "x\n\nafter"
+            let blocks = MarkdownParser.parse(allowed).blocks
+            XCTAssertEqual(blocks.count, 2, marker)
+        }
+    }
+
+    /// A link's index means something only within its own text.
+    func testEachTextHasItsOwnTargets() throws {
+        let source = "[a](https://one.example) [b](https://two.example)\n\n[c](https://two.example)"
+        let texts = MarkdownParser.parse(source).blocks.compactMap { block -> MarkdownText? in
+            if case .paragraph(let text) = block { text } else { nil }
+        }
+        let one = try XCTUnwrap(URL(string: "https://one.example"))
+        let two = try XCTUnwrap(URL(string: "https://two.example"))
+        XCTAssertEqual(texts.map { $0.spans.map(\.target) }, [[.link(one), .link(two)], [.link(two)]])
     }
 
     func testEmptyAndDeepSourcesReturn() {

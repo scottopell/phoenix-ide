@@ -42,6 +42,37 @@ fn deep_nesting_crosses_the_boundary_on_a_small_stack() {
 }
 
 #[test]
+fn the_header_states_the_parsers_limits() {
+    let header = include_str!("../include/phoenix_markdown.h");
+    for (name, value) in [
+        ("PHX_MD_MAX_LINE_DEPTH", phoenix_markdown::MAX_LINE_DEPTH),
+        ("PHX_MD_MAX_NOTE_RESCAN", phoenix_markdown::MAX_NOTE_RESCAN),
+        ("PHX_MD_MAX_LENGTH", MAX_LENGTH),
+    ] {
+        assert!(
+            header.contains(&format!("#define {name} {value}\n")),
+            "{name} is {value}"
+        );
+    }
+}
+
+#[test]
+fn a_message_too_deep_to_parse_crosses_as_one_source_block() {
+    let source = format!("{}x", "- ".repeat(phoenix_markdown::MAX_LINE_DEPTH + 1));
+    let encoded = parse_bytes(source.as_bytes(), 5).unwrap();
+    // Version, next index 6, one block, of kind source.
+    let mut expected = vec![encode::VERSION];
+    for word in [6u32, 1] {
+        expected.extend(word.to_le_bytes());
+    }
+    expected.push(7);
+    assert!(encoded.starts_with(&expected));
+    assert!(encoded
+        .windows(source.len())
+        .any(|part| part == source.as_bytes()));
+}
+
+#[test]
 fn encoding_starts_with_its_version() {
     let encoded = parse_bytes(b"a", 7).unwrap();
     assert_eq!(encoded[0], encode::VERSION);
