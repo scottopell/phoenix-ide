@@ -16,6 +16,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Event target of every startup line, under the server's own log target so the default
+/// filter admits it.
+pub const TARGET: &str = "phoenix_ide::startup";
+
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const SUMMARY_LIMIT: usize = 10;
 
@@ -86,11 +90,12 @@ fn millis(duration: Duration) -> u64 {
 }
 
 fn log_started(path: &str) {
-    tracing::info!(phase = path, "Startup phase started");
+    tracing::info!(target: TARGET, phase = path, "Startup phase started");
 }
 
 fn log_completed(path: &str, duration: Duration, counts: &Counts) {
     tracing::info!(
+        target: TARGET,
         phase = path,
         duration_ms = millis(duration),
         counts = render_counts(counts),
@@ -100,6 +105,7 @@ fn log_completed(path: &str, duration: Duration, counts: &Counts) {
 
 fn log_interrupted(path: &str, duration: Duration, counts: &Counts) {
     tracing::warn!(
+        target: TARGET,
         phase = path,
         duration_ms = millis(duration),
         counts = render_counts(counts),
@@ -136,6 +142,7 @@ fn heartbeat_loop(shared: &Shared, interval: Duration) {
         let counts = render_counts(&innermost.unwrap_or(&state.phase).counts);
         drop(state);
         tracing::info!(
+            target: TARGET,
             phase,
             elapsed_ms = millis(elapsed),
             step,
@@ -195,7 +202,9 @@ impl StartupTimeline {
                     heartbeat_loop(&thread_shared, interval);
                 });
             })
-            .inspect_err(|error| tracing::warn!(%error, "Startup heartbeat unavailable"))
+            .inspect_err(
+                |error| tracing::warn!(target: TARGET, %error, "Startup heartbeat unavailable"),
+            )
             .ok();
         Self {
             shared,
@@ -264,6 +273,7 @@ impl StartupTimeline {
         };
         log_completed(&path, duration, &counts);
         tracing::info!(
+            target: TARGET,
             total_ms = millis(total),
             phases,
             slowest,
@@ -276,7 +286,7 @@ impl StartupTimeline {
         self.shared.stop.notify_all();
         if let Some(heartbeat) = self.heartbeat.take() {
             if heartbeat.join().is_err() {
-                tracing::warn!("Startup heartbeat panicked");
+                tracing::warn!(target: TARGET, "Startup heartbeat panicked");
             }
         }
     }
@@ -298,6 +308,7 @@ impl Drop for StartupTimeline {
         };
         log_interrupted(&path, duration, &counts);
         tracing::warn!(
+            target: TARGET,
             phase = path,
             total_ms = millis(self.started.elapsed()),
             "Startup ended before completion"

@@ -72,6 +72,7 @@ fn block_thread_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !condition() {
         assert!(Instant::now() < deadline, "condition not met");
+        // test-timing-allow: polls observed events while deliberately blocking the thread
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -106,11 +107,13 @@ fn heartbeat_fires_while_the_only_async_thread_is_blocked() {
 fn every_phase_and_step_logs_its_duration_and_counts() {
     let capture = captured(|_| {
         let mut timeline = StartupTimeline::begin_with_interval("one", NEVER);
+        // test-timing-allow: measured elapsed time is the behavior
         std::thread::sleep(Duration::from_millis(15));
         timeline.enter("two");
         timeline.count("conversations", 3_usize);
         let outer = timeline.observer().step("outer");
         let inner = timeline.observer().step("inner");
+        // test-timing-allow: measured elapsed time is the behavior
         std::thread::sleep(Duration::from_millis(30));
         inner.finish();
         outer.finish();
@@ -143,6 +146,7 @@ fn no_heartbeat_follows_completion() {
     });
     let at_finish = capture.lines();
     assert!(at_finish.last().unwrap().contains("Startup complete"));
+    // test-timing-allow: a later heartbeat can only be ruled out over elapsed time
     std::thread::sleep(FAST * 5);
     assert_eq!(capture.lines(), at_finish);
 }

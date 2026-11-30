@@ -1188,6 +1188,17 @@ mod tests {
     }
 
     #[test]
+    fn default_log_filter_admits_startup_phases() {
+        let filter = EnvFilter::try_new(DEFAULT_LOG_FILTER).unwrap();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(filter), || {
+            assert!(tracing::enabled!(
+                target: phoenix_core::startup_phases::TARGET,
+                tracing::Level::INFO
+            ));
+        });
+    }
+
+    #[test]
     fn default_log_filter_keeps_sqlite_observability_events() {
         let filter = EnvFilter::try_new(DEFAULT_LOG_FILTER).unwrap();
         assert!(filter
