@@ -957,6 +957,15 @@ async function assertAskNavigation(page, viewport, outDir, theme) {
       });
       if (!stays) throw new Error(`ask-navigation/${width}: pending question scrolled out of the strip`);
       await page.screenshot({ path: `${outDir}/ask-navigation--${width}x${height}--${theme}--strip-start.png` });
+      for (const state of ['dismissed', 'answered']) {
+        const covered = await page.locator('#conversation-nav').evaluate((nav, name) => {
+          const item = nav.querySelector(`.ask-${name}`);
+          nav.scrollLeft = item.offsetLeft - 16;
+          return item.getBoundingClientRect().left >= nav.querySelector('.ask-pending').getBoundingClientRect().left;
+        }, state);
+        if (covered) throw new Error(`ask-navigation/${width}: ${state} question is under the pinned one`);
+        await page.screenshot({ path: `${outDir}/ask-navigation--${width}x${height}--${theme}--strip-${state}.png` });
+      }
     }
   }
   journeys.push(`ask-navigation/${viewport.name}: four ask states, one active stop, rejected ask absent, pending ask visible on load`);
