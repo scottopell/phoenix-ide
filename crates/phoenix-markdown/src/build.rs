@@ -4,24 +4,24 @@ use std::ops::Range;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::autolink;
+use crate::marks::Marks;
 use crate::model::{
     Alignment, Block, Document, Footnote, Item, Span, SpanTarget, Style, Table, Text,
 };
-use crate::notes;
+use crate::{cost, notes, tables};
 
 /// Containers nested deeper than this are shown as source.
 pub const MAX_DEPTH: usize = 64;
 
-/// A message with a line that could open or continue more containers than this
-/// is shown as source, whole: the parser's work is the product of depth and
-/// lines, and it does its own nesting before `MAX_DEPTH` can apply.
+/// A message with more than this many container markers and steps of indentation
+/// on one line is shown as source, whole: the parser's work is the product of
+/// depth and lines, and it does its own nesting before `MAX_DEPTH` can apply.
 pub const MAX_LINE_DEPTH: usize = 4 * MAX_DEPTH;
 
-/// The parser reads the rest of the message again at each line that begins with
-/// `[^`. A message for which that adds up to more bytes is shown as source.
+/// The parser may read the rest of the message again at each line with `[^`. A message for which that adds up to more bytes is shown as source.
 pub const MAX_NOTE_RESCAN: usize = 128 * 1024 * 1024;
 
-const OPTIONS: Options = Options::ENABLE_TABLES
+pub(crate) const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
     .union(Options::ENABLE_FOOTNOTES);
 
@@ -34,14 +34,17 @@ pub fn parse(source: &str, first_block_index: u32) -> Document {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\0', "\u{fffd}");
-    let mut blocks = if is_too_costly(&source) {
+    let mut blocks = if cost::is_too_costly(&source) {
+        None
+    } else {
+        contained(&source)
+    }
+    .unwrap_or_else(|| {
         vec![Block::Source(Text {
             string: source.trim_end().to_owned(),
             ..Text::default()
         })]
-    } else {
-        parse_blocks(&source)
-    };
+    });
 
     let mut next = first_block_index;
     for block in &mut blocks {
@@ -58,24 +61,41 @@ pub fn parse(source: &str, first_block_index: u32) -> Document {
     }
 }
 
+/// Whatever the parser does, the message is shown. It has panicked on a line of
+/// only blanks after a definition in a container, so it is asked again without
+/// the blanks: that changes only blank lines in code.
+fn contained(source: &str) -> Option<Vec<Block>> {
+    let attempt = |source: &str| std::panic::catch_unwind(|| parse_blocks(source)).ok();
+    attempt(source).or_else(|| {
+        let emptied: Vec<&str> = source
+            .split('\n')
+            .map(|line| if line.trim().is_empty() { "" } else { line })
+            .collect();
+        attempt(&emptied.join("\n"))
+    })
+}
+
 fn parse_blocks(source: &str) -> Vec<Block> {
+    let mut marks = Marks::new(source);
+    let hidden = marks.hide_controls(source);
+    let source = hidden.as_deref().unwrap_or(source);
+    let tables = tables::separate(source, &read(source));
+    let source = tables.as_deref().unwrap_or(source);
     let mut events = read(source);
-    let separated = notes::separate(source, |found| {
+    let separated = notes::separate(source, &mut marks, |found| {
         for (event, _) in &events {
             if let Event::Start(Tag::FootnoteDefinition(label)) = event {
                 found.insert(note_key(label));
             }
         }
     });
-    let mut separator = None;
-    if let Some((separated, used)) = &separated {
+    if let Some(separated) = &separated {
         events = read(separated);
-        separator = Some(*used);
     }
-    let source = separated.as_ref().map_or(source, |(text, _)| text.as_str());
+    let source = separated.as_deref().unwrap_or(source);
     let mut builder = Builder {
         source,
-        separator,
+        marks: &marks,
         numbers: number_footnotes(&events),
         frames: vec![Frame::Root(Vec::new())],
         leaf: None,
@@ -94,72 +114,6 @@ fn read(source: &str) -> Vec<(Event<'_>, Range<usize>)> {
     Parser::new_ext(source, OPTIONS)
         .into_offset_iter()
         .collect()
-}
-
-/// Whether the parser's time on this message would grow faster than its length.
-fn is_too_costly(source: &str) -> bool {
-    let mut rescan = 0usize;
-    let mut start = 0;
-    for line in source.split('\n') {
-        let (depth, has_note) = line_cost(line);
-        if has_note {
-            rescan = rescan.saturating_add(source.len() - start);
-        }
-        if depth > MAX_LINE_DEPTH || rescan > MAX_NOTE_RESCAN {
-            return true;
-        }
-        start += line.len() + 1;
-    }
-    false
-}
-
-/// How many containers a line could be inside: its leading quote, list and note
-/// markers, and two columns of indentation for each list it could continue. And
-/// whether `[^` begins it or follows its markers.
-fn line_cost(line: &str) -> (usize, bool) {
-    let mut depth = 0;
-    let mut columns = 0;
-    let mut has_note = false;
-    let mut rest = line;
-    loop {
-        let trimmed = rest.trim_start_matches([' ', '\t']);
-        let space = rest.len() - trimmed.len();
-        columns += rest
-            .bytes()
-            .take(space)
-            .map(|b| if b == b'\t' { 4 } else { 1 })
-            .sum::<usize>();
-        has_note |= trimmed.starts_with("[^");
-        let Some(length) = marker(trimmed) else { break };
-        depth += 1;
-        rest = trimmed.get(length..).unwrap_or_default();
-    }
-    // One column after each marker belongs to it.
-    (depth + columns.saturating_sub(depth) / 2, has_note)
-}
-
-/// The length of the container marker the text begins with.
-fn marker(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let ends = |at: usize| bytes.get(at).is_none_or(|b| matches!(b, b' ' | b'\t'));
-    match bytes.first()? {
-        b'>' => Some(1),
-        b'-' | b'+' | b'*' => ends(1).then_some(1),
-        b'0'..=b'9' => {
-            let digits = bytes
-                .iter()
-                .take(10)
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            let closed = matches!(bytes.get(digits), Some(b'.' | b')')) && ends(digits + 1);
-            (digits < 10 && closed).then_some(digits + 1)
-        }
-        b'[' if bytes.get(1) == Some(&b'^') => {
-            let close = text.find(']')?;
-            (bytes.get(close + 1) == Some(&b':')).then_some(close + 2)
-        }
-        _ => None,
-    }
 }
 
 /// Numbers footnotes in order of first reference: the body first, then the
@@ -262,8 +216,7 @@ struct Leaf {
 
 struct Builder<'a> {
     source: &'a str,
-    /// A character added to the source, which is never shown.
-    separator: Option<char>,
+    marks: &'a Marks,
     numbers: HashMap<String, u32>,
     frames: Vec<Frame>,
     leaf: Option<Leaf>,
@@ -276,12 +229,8 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Without the separator the source may have been given.
     fn clean(&self, text: &str) -> String {
-        match self.separator {
-            Some(separator) => text.replace(separator, ""),
-            None => text.to_owned(),
-        }
+        self.marks.clean(text)
     }
 
     fn event(&mut self, event: Event<'_>, range: Range<usize>) {

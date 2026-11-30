@@ -34,7 +34,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Link appearance | underlined without hover, 4.5:1 contrast | CM "underlines inline links without hover, including on touch, with theme-aware color", "has at least 4.5:1 text contrast on %s conversation surfaces" | underline and 4.5:1 | attribute, contrast |
 | External link | new tab, noopener | CM "opens external destinations in a separate safe browsing context"; MC "opens finalized agent Markdown links in a new tab with safe rel attributes" | opens in the browser on tap, no preview | delegate |
 | Unsafe schemes | no destination: javascript, data, file, tel, sms | CM "keeps unsafe or malformed transcript href sanitized: %s" (javascript, data); MD "retains default URL sanitation for links, images and global references"; rendered for file, tel, sms | no link | scheme table |
-| Other destinations | irc, xmpp, relative and protocol-relative stay links | rendered; CM "preserves browser-link behavior for non-app destination %s" | http(s) and mailto only, without control characters: stricter, for privacy | scheme table |
+| Other destinations | irc, xmpp, relative and protocol-relative stay links | rendered; CM "preserves browser-link behavior for non-app destination %s" | http(s) and mailto only, without control, invisible or reordering characters: stricter, for privacy | scheme table |
 | Bare URL, www, email | linked, a host without a dot too; trailing punctuation excluded | PM (https, www, email); MC strikethrough/email test, "keeps finalized agent plain URL auto-links opening in a new tab"; rendered | linked | shared vectors |
 | `@conv:` link | routes to the conversation | CM "routes the actual typed conversation citation through the Markdown sanitizer and router" | text | - |
 | `@transcript:` link | routes with exact pinning | CM "routes the literal transcript citation with exact pinning and return state (%s)" | text | - |
@@ -171,9 +171,28 @@ Other:
   (`task-on-a-later-line`). A hard break directly after a task marker leaves a line
   break on the web (`task-before-hard-break`).
 - Text: a fence left open inside a list item keeps a trailing newline natively
-  (`fence-left-open-in-item`, `open-fence-in-task`, `indented-code-in-task-item`).
-- Text: a message with a line inside more than 256 containers, or that would make
-  the parser read more than 128 MiB, is one source block natively. The second
-  takes thousands of lines that begin with `[^`.
+  (`fence-left-open-in-item`, `open-fence-in-task`, `indented-code-in-task-item`),
+  as does one in a quote (`fence-left-open-in-quote-with-blanks`).
+- Text: a table whose header ends in a backslash, has only an escaped pipe, or has
+  one column and follows a line of text or a delimiter without a pipe is a paragraph
+  natively (`table-header-ends-in-backslash`, `table-header-only-escaped-pipe`,
+  `table-one-column-after-text`).
+- Text: an ordered list that does not begin at 1, as the first thing in a quote that
+  interrupts a paragraph, is text on the web (`ordered-list-after-quoted-text`).
+- Text: a line of HTML directly after a list item or a table is a block on the web,
+  and part of the item or a row natively (`html-line-after-item`,
+  `html-line-after-table`).
+- Text: a label left open directly after a defined reference keeps the reference's
+  brackets on the web (`label-left-open-after-reference`).
+- A reference in a fence's info string is decoded on the web only
+  (`fence-info-reference`).
+- Text: a numeric reference to a noncharacter is U+FFFD on the web and that
+  character natively (`noncharacter-reference`).
+- Text: a message is one source block natively when it has a line with more than 256
+  container marks and steps of indentation, counted wherever they stand, or when the
+  parser could read more than 128 MiB of it again at lines with `[^`. Lines inside
+  code count too: one indented by more than 512 columns or 128 tabs, or with more
+  than 256 separate `>`, makes the whole message source. Trailing space does not.
+- Text: a message on which the parser panics is one source block natively.
 
 Disclosures are shown as source where the native recognizer does not accept them.

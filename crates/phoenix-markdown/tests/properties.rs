@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt::Write;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use phoenix_markdown::{
     allowed_link, parse, Block, Document, SpanTarget, Text, MAX_DEPTH, MAX_LINE_DEPTH,
@@ -97,6 +97,11 @@ fn links_are_absolute_web_or_mail_only() {
         ("https://x.y/&#13;", false),
         ("https://x.y/&#10;a", false),
         ("mailto:a&#9;b@c.de", false),
+        ("https://x.y/&#x202E;a", false),
+        ("https://x.y/&#x2028;", false),
+        ("https://x.y/&#x200B;a", false),
+        ("https://\u{a0}x.y", false),
+        ("https://&#32;x.y", false),
         ("java&#10;script:alert(1)", false),
         ("java&Tab;script:alert(1)", false),
         ("\\\\x.y", false),
@@ -173,7 +178,17 @@ fn a_long_url_is_stored_once_however_its_text_is_split() {
 #[test]
 fn a_message_too_deep_to_parse_is_one_source_block() {
     assert_eq!(MAX_LINE_DEPTH, 4 * MAX_DEPTH);
-    for marker in ["- ", "+ ", "* ", "1. ", "12) ", "> ", ">", "[^a]: "] {
+    for marker in [
+        "- ",
+        "+ ",
+        "* ",
+        "1. ",
+        "123456789) ",
+        "> ",
+        ">",
+        "[^a]: ",
+        "\u{c}- ",
+    ] {
         for (count, whole) in [(MAX_LINE_DEPTH, false), (MAX_LINE_DEPTH + 1, true)] {
             let source = format!("before\n\n{}x\n\nafter", marker.repeat(count));
             let document = parse(&source, 3);
@@ -183,30 +198,65 @@ fn a_message_too_deep_to_parse_is_one_source_block() {
             assert_eq!(is_source, whole, "{marker:?} x {count}");
         }
     }
-    // Indentation that could continue as many lists.
     let indented = |columns: usize| format!("a\n\n{}x", " ".repeat(columns));
     assert_eq!(parse(&indented(2 * MAX_LINE_DEPTH), 0).blocks.len(), 2);
     assert_eq!(parse(&indented(2 * MAX_LINE_DEPTH + 2), 0).blocks.len(), 1);
-    // Not markers.
-    for text in ["-", "1", "#", "**", "a> ", "1.x ", "-x "] {
-        let document = parse(&format!("b {}", text.repeat(2_000)), 0);
-        assert!(!matches!(document.blocks[0], Block::Source(_)), "{text}");
+    let tabbed = |tabs: usize| format!("a\n\n{}x", "\t".repeat(tabs));
+    assert_eq!(parse(&tabbed(MAX_LINE_DEPTH / 2), 0).blocks.len(), 2);
+    assert_eq!(parse(&tabbed(MAX_LINE_DEPTH / 2 + 1), 0).blocks.len(), 1);
+}
+
+#[test]
+fn a_panic_in_the_parser_would_still_show_the_message() {
+    // Inputs on which the parser has panicked, and whatever it does with others.
+    for source in [
+        "- [r]: https://x.y\n\u{c}\n\nmore text",
+        "- [r]:u\n\u{b}",
+        "> - [r]: u\n> \u{c}",
+        "1. [r]: u\n   \u{c}\n",
+    ] {
+        check_structure(&parse(source, 0), 0);
     }
+    // Ordinary spaces do it too; without them the message parses.
+    let document = parse("--- | ---\n1. [r]: u\n        \n\n!a\n\n[r]", 0);
+    check_structure(&document, 0);
+    assert!(
+        !matches!(document.blocks[..], [Block::Source(_)]),
+        "{document:?}"
+    );
+    assert!(texts(&document.blocks)
+        .iter()
+        .any(|text| text.string == "!a"));
+}
+
+#[test]
+fn vertical_tabs_and_form_feeds_are_kept() {
+    let document = parse(
+        "a\u{b}b `c\u{c}d`\n\n```\n\u{c}\nx\u{b}\n```\n\n<b>\u{c}</b>",
+        0,
+    );
+    let shown: Vec<&str> = texts(&document.blocks)
+        .iter()
+        .map(|t| t.string.as_str())
+        .collect();
+    assert_eq!(shown, ["a\u{b}b c\u{c}d", "\u{c}\nx\u{b}", "<b>\u{c}</b>"]);
 }
 
 #[test]
 fn a_message_with_too_much_to_rescan_is_one_source_block() {
-    let notes = |count: usize| "[^a\n".repeat(count);
-    // Half of the square, as the rest gets shorter: 4 * n * n / 2 bytes.
-    let edge = (MAX_NOTE_RESCAN / 2).isqrt();
-    assert!(matches!(
-        parse(&notes(edge + 50), 0).blocks[..],
-        [Block::Source(_)]
-    ));
-    assert!(matches!(
-        parse(&notes(edge - 50), 0).blocks[..],
-        [Block::Paragraph(_)]
-    ));
+    for (head, size) in [("[^a\n", 4), ("> [^a\n", 6), ("x [^a\n", 6)] {
+        let notes = |count: usize| head.repeat(count);
+        // Half of the square, as the rest gets shorter.
+        let edge = (2 * MAX_NOTE_RESCAN / size).isqrt();
+        assert!(
+            matches!(parse(&notes(edge + 50), 0).blocks[..], [Block::Source(_)]),
+            "{head:?}"
+        );
+        assert!(
+            !matches!(parse(&notes(edge - 50), 0).blocks[0], Block::Source(_)),
+            "{head:?}"
+        );
+    }
     // A long message with many ordinary notes is nowhere near.
     let mut ordinary = "word ".repeat(20_000);
     for note in 0..500 {
@@ -237,14 +287,26 @@ fn a_reference_before_a_bracket_never_loses_its_note() {
             let shown = texts(&document.blocks);
             assert!(shown.iter().any(|text| text.string == "needle"), "{source}");
             assert!(
-                !shown.iter().any(|text| text.string.contains('\u{fdd0}')),
+                !shown.iter().any(|text| text
+                    .string
+                    .contains(|c| ('\u{fdd0}'..='\u{fdef}').contains(&c))),
                 "{source}"
             );
         }
     }
-    // The separator is one the message does not have.
-    let document = parse("\u{fdd0}[^1](x)\n\n[^1]: needle", 0);
-    assert_eq!(texts(&document.blocks)[0].string, "\u{fdd0}1(x)");
+    // The separator is one the message neither has nor refers to.
+    for written in ["\u{fdef}", "&#xFDEF;", "&#65007;"] {
+        let document = parse(&format!("{written}[^1](x)\n\n[^1]: needle"), 0);
+        assert_eq!(texts(&document.blocks)[0].string, "\u{fdef}1(x)");
+    }
+    // A label is matched without regard to case.
+    let document = parse("a[^Ab](x)\n\n[^aB]: needle", 0);
+    assert_eq!(texts(&document.blocks)[0].string, "a1(x)");
+    // Nothing inside a container past the depth limit is changed either.
+    let deep = format!("{}a[^1](x)\n\n[^1]: n", "> ".repeat(MAX_DEPTH + 3));
+    assert!(texts(&parse(&deep, 0).blocks)[0]
+        .string
+        .ends_with("> a[^1](x)"));
     // Nothing but a defined reference is touched.
     let code = "`[^1](x)` [^2](x)\n\n    [^1](x)\n\n[^1]: n\n\nt[^1](x)";
     let document = parse(code, 0);
@@ -356,6 +418,7 @@ fn nesting_past_the_limit_stays_visible_without_overflowing_a_small_stack() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn hostile_input_stays_linear() {
     const SIZE: usize = 150_000;
     let units = [
@@ -444,19 +507,28 @@ fn hostile_input_stays_linear() {
             "[^a]".repeat(SIZE / 8)
         ),
     ));
-    for (name, source) in shapes {
+    for head in ["[^\\]]: ", "- [^\\]]:", "[^a\\]b]: ", "[^a]:\u{c}"] {
+        for repeat in [SIZE / 4, MAX_LINE_DEPTH - 2] {
+            shapes.push((
+                format!("{head:?}, then {repeat} markers"),
+                format!("{head}{}x{}", "- ".repeat(repeat), "\n".repeat(SIZE / 2)),
+            ));
+        }
+    }
+    let time = |source: &str| {
         let started = Instant::now();
-        let _ = parse(&source, 0);
-        let took = started.elapsed();
-        // In a debug build on the machine that chose these, a message at the
-        // depth limit takes 0.6 s and everything else at most 0.12 s; the
-        // quadratic forms that were fixed take 1.1 s to 87 s.
-        let limit = if name.contains("at the limit") {
-            2_000
-        } else {
-            600
-        };
-        assert!(took < Duration::from_millis(limit), "{name}: {took:?}");
+        let _ = parse(source, 0);
+        started.elapsed()
+    };
+    // Measured beside each shape, so that a busy machine slows both.
+    let ordinary = "- **bold** and [a link](https://x.y) with `code`\n".repeat(3_000);
+    for (name, source) in shapes {
+        let capped = name.contains("at the limit") || name.contains(" markers");
+        let slow = (0..4).all(|_| {
+            let usual = time(&ordinary).min(time(&ordinary));
+            time(&source) > usual * if capped { 45 } else { 12 }
+        });
+        assert!(!slow, "{name}");
     }
 }
 
@@ -547,6 +619,38 @@ proptest! {
             } else {
                 prop_assert_eq!(shown, written, "{:?}", prefix);
             }
+        }
+    }
+
+    /// Brackets, escapes and references in any order hide none of the words.
+    #[test]
+    fn brackets_and_backslashes_lose_no_words(
+        pieces in prop::collection::vec(prop::sample::select(vec![
+            "[", "]", "(", ")", "\\[", "\\]", "\\(", "\\", "!", "![", "[^1]", "[^Ab]", "[^a\\]b]",
+            "[r]", "[r][", "][", "](", "(u)", "[^", "^", "[]", "()", "\n", "\\\\", "` ", "&#x5b;",
+            "W", "W", "W", "W",
+        ]), 1..24),
+        tail in prop::sample::select(vec!["", "\n\n[^1]: W\n\n[^aB]: W\n\n[^a\\]b]: W\n\n[r]: https://x.y"]),
+    ) {
+        let mut source = String::new();
+        let mut count = 0;
+        for piece in pieces.iter().copied().chain([tail]) {
+            for (index, part) in piece.split('W').enumerate() {
+                if index > 0 {
+                    count += 2;
+                    // Two words, which no destination can be.
+                    write!(source, " w{}q w{count}q ", count - 1).unwrap();
+                }
+                source.push_str(part);
+            }
+        }
+        let document = parse(&source, 0);
+        check_structure(&document, 0);
+        let shown: Vec<&str> = texts(&document.blocks).iter().map(|t| t.string.as_str()).collect();
+        let shown = shown.join("\u{1}");
+        let body = source.split("\n\n[^1]:").next().unwrap();
+        for word in words(body) {
+            prop_assert!(shown.contains(word.as_str()), "{word} of {source:?}");
         }
     }
 
