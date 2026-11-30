@@ -170,6 +170,13 @@ struct ConversationTranscriptView: View {
                     if !streamingText.isEmpty {
                         StreamingBubble(text: streamingText)
                             .id("streaming")
+                            // Text is drawn after it arrives, at most ten times
+                            // a second, so follow what is drawn.
+                            .background(GeometryReader { geometry in
+                                Color.clear.onChange(of: geometry.size.height) {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
+                            })
                     }
                     if let outboxSession {
                         OutboxSection(session: outboxSession)
@@ -231,20 +238,21 @@ struct ConnectionStateBody: View {
 /// In-flight LLM text from token events.
 struct StreamingBubble: View {
     let text: String
+    @State private var stream = MarkdownStream()
 
     var body: some View {
-        HStack {
-            Text(text)
-                .font(.body)
-                .padding(10)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Spacer(minLength: 40)
+        Group {
+            if let content = stream.content {
+                MarkdownView(content: content, isStreaming: true)
+                    .modifier(AgentBubble())
+            }
         }
-        .accessibilityElement(children: .combine)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: text, initial: true) { stream.update(text) }
+        .onDisappear { stream.cancel() }
+        .onAppear { stream.update(text) }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("message.streaming")
-        .opacity(0.85)
     }
 }
 

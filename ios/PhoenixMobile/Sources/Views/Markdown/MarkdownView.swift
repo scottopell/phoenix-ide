@@ -122,6 +122,8 @@ final class MarkdownExpansion {
 /// Renders the rows of one text content block.
 struct MarkdownView: View {
     let content: MarkdownContent
+    /// Whether the last row may still change.
+    var isStreaming = false
 
     @Environment(\.markdownMessageID) private var messageID
 
@@ -145,7 +147,8 @@ struct MarkdownView: View {
                     row: row,
                     previous: index > 0 ? rows[index - 1] : nil,
                     next: index + 1 < rows.count ? rows[index + 1] : nil,
-                    startsNotes: content.notesStart == row.id.ordinal)
+                    startsNotes: content.notesStart == row.id.ordinal,
+                    isTail: isStreaming && index + 1 == rows.count)
                     .equatable()
             }
         }
@@ -158,6 +161,8 @@ struct MarkdownRowView: View, Equatable {
     let previous: MarkdownRow?
     let next: MarkdownRow?
     let startsNotes: Bool
+    /// The row that is still arriving.
+    var isTail = false
 
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.legibilityWeight) private var legibility
@@ -173,7 +178,7 @@ struct MarkdownRowView: View, Equatable {
             && a.previous?.kind == b.previous?.kind
             && a.previous?.containers == b.previous?.containers
             && a.next?.containers == b.next?.containers
-            && a.startsNotes == b.startsNotes
+            && a.startsNotes == b.startsNotes && a.isTail == b.isTail
     }
 
     var body: some View {
@@ -230,6 +235,16 @@ struct MarkdownRowView: View, Equatable {
         row.containers.prefix(depth).filter { if case .item = $0 { true } else { false } }.count
     }
 
+    @ViewBuilder
+    private func tail(_ text: MarkdownText, _ kind: MarkdownRole.Kind) -> some View {
+        let role = MarkdownRole(kind: kind, muted: muted)
+        if text.string.utf16.count > MarkdownTailText.textViewLimit {
+            MarkdownTailText(text: text, role: role, metrics: metrics)
+        } else {
+            SelectableTextBlock(text: text, role: role, label: label)
+        }
+    }
+
     private var muted: Bool { MarkdownSpacing.inQuote(row) }
 
     /// What the containers' indents leave of a paragraph's width.
@@ -278,6 +293,10 @@ struct MarkdownRowView: View, Equatable {
 
     @ViewBuilder private var leaf: some View {
         switch row.kind {
+        case .paragraph(let text) where isTail, .source(let text) where isTail:
+            tail(text, .body)
+        case .heading(let level, let text) where isTail:
+            tail(text, .heading(level))
         case .paragraph(let text):
             prose(text, .body)
         case .heading(let level, let text):
@@ -285,7 +304,7 @@ struct MarkdownRowView: View, Equatable {
         case .source(let text):
             prose(text, .body)
         case .code(_, let text):
-            MarkdownCodeBlock(text: text, metrics: metrics, label: label)
+            MarkdownCodeBlock(text: text, metrics: metrics, label: label, isTail: isTail)
         case .table(let table):
             MarkdownTableView(table: table, metrics: metrics, label: label, muted: muted)
         case .rule:
@@ -439,6 +458,7 @@ struct MarkdownCodeBlock: View {
     let text: MarkdownText
     let metrics: MarkdownMetrics
     let label: String?
+    var isTail = false
 
     var body: some View {
         let role = MarkdownRole(kind: .code)
@@ -455,9 +475,7 @@ struct MarkdownCodeBlock: View {
     private func box(_ text: MarkdownText) -> some View {
         let size = MarkdownCodeSize.size(text.string, metrics)
         return ScrollView(.horizontal) {
-            SelectableTextBlock(
-                text: text, role: MarkdownRole(kind: .code), sizing: .fixed(size), label: label)
-                .padding(metrics.space(12))
+            block(text, size).padding(metrics.space(12))
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(height: size.height + 2 * metrics.space(12))
@@ -466,6 +484,19 @@ struct MarkdownCodeBlock: View {
         .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(uiColor: .separator), lineWidth: 1))
         .accessibilityIdentifier("markdown.code")
+    }
+
+    @ViewBuilder
+    private func block(_ text: MarkdownText, _ size: CGSize) -> some View {
+        let role = MarkdownRole(kind: .code)
+        if isTail {
+            Text(verbatim: text.string)
+                .font(Font(role.font(metrics)))
+                .lineSpacing(MarkdownCodeSize.lineHeight(metrics) - role.font(metrics).lineHeight)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+        } else {
+            SelectableTextBlock(text: text, role: role, sizing: .fixed(size), label: label)
+        }
     }
 }
 

@@ -87,6 +87,13 @@ struct MarkdownRole: Hashable {
     var color: UIColor { muted ? MarkdownColor.muted : .label }
 }
 
+enum MarkdownStyleSpacing {
+    /// Between the lines of a paragraph.
+    static func line(_ role: MarkdownRole, _ metrics: MarkdownMetrics) -> CGFloat {
+        role.kind == .code ? 0 : (role.fontSize(metrics) * 0.2).rounded()
+    }
+}
+
 enum MarkdownColor {
     /// At least 4.5:1 on a quote, in both appearances.
     static let muted = UIColor { traits in
@@ -244,7 +251,7 @@ enum MarkdownTextCache {
             paragraph.baseWritingDirection = .natural
             paragraph.alignment = .natural
             paragraph.lineBreakMode = .byWordWrapping
-            paragraph.lineSpacing = (role.fontSize(metrics) * 0.2).rounded()
+            paragraph.lineSpacing = MarkdownStyleSpacing.line(role, metrics)
         }
         let result = NSMutableAttributedString(string: text.string, attributes: [
             .font: font, .foregroundColor: role.color, .paragraphStyle: paragraph,
