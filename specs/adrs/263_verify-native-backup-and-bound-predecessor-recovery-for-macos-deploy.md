@@ -1,6 +1,6 @@
 # ADR-263: Verify a native backup and bound predecessor recovery for macOS deploy
 
-- **Status:** Accepted
+- **Status:** Accepted; verified backup superseded by [ADR-307](307_clone-the-stopped-database-before-macos-migration.md)
 - **Date:** 2026-11-16
 - **Affects:** REQ-LDD-002, REQ-LDD-004, REQ-LDD-009, REQ-LDD-029–031, REQ-PD-010, REQ-COMP-021
 - **Qualifies:** [ADR-230](230_simplify-macos-deployment-to-candidate-migration-and-manual-recovery.md)

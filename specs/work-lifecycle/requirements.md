@@ -204,6 +204,7 @@ AND SHALL let the conversation continue normally
 WHEN Close is requested while a participant of the aggregate other than the requesting transcript has a running turn
 THE SYSTEM SHALL treat that running turn as a blocker naming the participant
 AND SHALL NOT stop or cancel it as part of Close
+AND SHALL NOT treat a turn still recorded against a terminal participant as running
 
 WHEN the user requests Close for a conversation whose latest turn is running
 THE SYSTEM SHALL tell the user that the running work will be stopped
@@ -225,6 +226,7 @@ AND SHALL run the later request after the earlier one finishes, which returns "a
 WHEN Phoenix restarts and the latest Open row of a Git-backed `ProductConversation` has a registered attached `WorkScope` worktree whose path is missing or inaccessible on disk
 THE SYSTEM SHALL keep the owning `ProductConversation` Open
 AND SHALL show the condition on the conversation
+AND SHALL settle as failed, together with marking that row terminal, any turn the row still owns
 AND SHALL NOT fabricate a replacement `WorkScope`, worktree attachment, branch selection, or path continuity
 
 WHEN Close is later requested for that conversation

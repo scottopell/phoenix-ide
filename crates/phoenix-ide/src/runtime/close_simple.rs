@@ -12,6 +12,8 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+pub(crate) use host::tests::accept_live_turn;
 pub(crate) use host::{closed_message, CloseError, CloseResult};
 pub(crate) use inspect::inspect_worktree;
 

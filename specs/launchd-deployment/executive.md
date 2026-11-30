@@ -43,7 +43,7 @@ retired.
 
 | Requirements | Current implementation / verification |
 | --- | --- |
-| REQ-LDD-001–007,009–012,029 | `launchd_prod_deploy`, helper `validate_pre_disruption_handoff`/`activate`, `_preflight_backup_capacity`, `_first_install_capacity`, `sqlite_writer_guard`, `create_verified_database_backup`, `_verify_logical_equivalence`, `_backup_proof`, `_reserve_before_boundary`; focused typed-row, row-identity, FTS5-shadow and fail-closed regressions; disposable populated-database scale-qualification harness |
+| REQ-LDD-001–007,009–012,029 | `launchd_prod_deploy`, helper `validate_pre_disruption_handoff`/`activate`, `_preflight_backup_capacity`, `_first_install_capacity`, `sqlite_writer_guard`, `clone_database`, `_reserve_before_boundary`; WAL, writer-fencing and clone-failure regressions |
 | REQ-LDD-013 | Disposable native launchd harness rejects production resources |
 | REQ-LDD-014–016 | Installed-state restart helper; 38 focused tests and real initiator-death journey |
 | REQ-LDD-030–031 | `capture_predecessor`, `restore_predecessor`, `write_proof`, `prod status`; preboundary recovery proof and postboundary fail-stop, old-manifest refusal and UI/API unresolved-recovery block |
@@ -347,9 +347,9 @@ helper commands are not recovery APIs.
 SQLite capacity, backup source and writer reservation use encoded file URIs. Regression fixtures include URI metacharacters and control characters in directory and database names, verify actual rows and writer exclusion, and reject missing sources without creating siblings. Preboundary predecessor recovery publishes and bootstraps the canonical plist so the loaded path satisfies the unchanged normal-restart same-file check. A composition regression executes the actual restart validator with mocked loaded-path inspection; it is not a live-launchd recovery/restart qualification. ADR-265 records the ordering correction and the original fixture blind spots.
 
 
-## Bounded verification budget adjustment
+## Database clone
 
-The shared backup-verification limit is 1200 seconds; candidate migration remains 600 seconds. Exhaustive integrity, typed-row comparison, fsync, hashing and fail-closed recovery are unchanged. A production preboundary attempt exceeded 900 seconds while comparison was progressing: backup took 48.27 seconds and integrity 578.50 seconds, versus the prior successful 47.86/434.14-second phases and 361.44-second comparison. The 1200-second limit is a bounded operational allowance, not a guaranteed outage bound. Another timeout requires diagnosis rather than repeated increases. Historical measurements below/above retain their original budgets.
+[ADR-307](../adrs/307_clone-the-stopped-database-before-macos-migration.md) replaces the verified native backup with an APFS clone. Verification, its deadline, diagnostics and scale-qualification harness are removed; verification results elsewhere in this document are historical. A rehearsal on a 15.5 GB copy with a 20 MB WAL took 0.12 seconds for checkpoint, clone and fsync. Production deployment with the clone has not been observed.
 
 ## Requested reserve admission
 
