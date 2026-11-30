@@ -50,6 +50,8 @@ struct Record {
     pool_max: u32,
     pool_size: u32,
     pool_idle: usize,
+    /// Connections out of the pool that `holders` does not list: still opening.
+    unlisted: usize,
     /// How long the probe has waited so far. sqlx does not expose its queue.
     probe_wait_ms: Option<u64>,
     runtime_silent_ms: u64,
@@ -101,6 +103,7 @@ fn record(
     trigger: Trigger,
     boundary: Option<&'static str>,
 ) -> Record {
+    let holders: Vec<_> = db.pool_observer().holders().iter().map(holder).collect();
     Record {
         version: 1,
         trigger,
@@ -111,9 +114,10 @@ fn record(
         pool_max: db.pool().options().get_max_connections(),
         pool_size: db.pool().size(),
         pool_idle: db.pool().num_idle(),
+        unlisted: in_use(db).saturating_sub(holders.len()),
         probe_wait_ms: pulse.probe_wait(),
         runtime_silent_ms: pulse.silence(),
-        holders: db.pool_observer().holders().iter().map(holder).collect(),
+        holders,
         wal_bytes: None,
         host: None,
     }
@@ -226,6 +230,7 @@ fn report(db: &Database, pulse: &Pulse, policy: &policy::Window, window: &PoolWi
         pool_max = db.pool().options().get_max_connections(),
         pool_size = db.pool().size(),
         in_use = in_use(db),
+        unlisted = in_use(db).saturating_sub(holders.len()),
         peak_in_use = policy.peak_in_use,
         longest_acquire_wait_ms = policy.longest_probe_wait_ms,
         slow_acquires = policy.slow_acquires,
@@ -380,9 +385,7 @@ pub(crate) fn fatal_stop(boundary: &'static str) {
 pub fn finish_fatal_record() {
     if let Ok(watch) = WATCH.try_lock() {
         if let Some(watch) = watch.as_ref() {
-            if !watch.wait_for_fatal_record(FATAL_WRITE_BOUND) {
-                eprintln!("pool flight record unfinished");
-            }
+            watch.wait_for_fatal_record(FATAL_WRITE_BOUND);
         }
     }
 }

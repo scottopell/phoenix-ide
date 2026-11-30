@@ -62,6 +62,20 @@ pub struct PoolWindow {
 
 impl PoolWindow {
     pub const LONG: Duration = Duration::from_secs(1);
+
+    fn count(&mut self, hold: &Hold) {
+        if hold.operation == PROBE {
+            return;
+        }
+        let elapsed = hold.since.elapsed();
+        self.checkouts += 1;
+        self.unlabeled += u64::from(hold.operation == UNLABELED);
+        self.long_checkouts += u64::from(elapsed >= Self::LONG);
+        if elapsed > self.longest {
+            self.longest = elapsed;
+            self.longest_operation = Some(hold.operation);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -98,17 +112,22 @@ impl std::fmt::Debug for ConnectionSlot {
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        for slot in &mut self.observer.lock().slots {
-            if slot.generation == self.generation {
-                *slot = Slot::default();
-            }
+        let mut state = self.observer.lock();
+        let slot = state
+            .slots
+            .iter_mut()
+            .find(|slot| slot.generation == self.generation);
+        // A connection closed instead of returned still ends its checkout here.
+        if let Some(hold) = slot.and_then(|slot| std::mem::take(slot).hold) {
+            state.window.count(&hold);
         }
     }
 }
 
-struct Acquiring {
+pub(crate) struct Acquiring {
     observer: PoolObserver,
     generation: u64,
+    hold: Hold,
 }
 
 impl Drop for Acquiring {
@@ -134,7 +153,12 @@ impl PoolObserver {
             .test_before_acquire(false)
             .before_acquire(move |connection, _| {
                 let observer = acquired.clone();
-                Box::pin(async move { observer.checked_out(connection).await.map(|()| true) })
+                Box::pin(async move {
+                    let acquiring = observer.begin();
+                    let id = connection_id(connection).await?;
+                    observer.checked_out(acquiring, id);
+                    Ok(true)
+                })
             })
             .after_release(move |connection, _| {
                 let observer = released.clone();
@@ -163,7 +187,12 @@ impl PoolObserver {
         })
     }
 
-    fn begin(&self, hold: Hold) -> Acquiring {
+    /// Lists the acquiring task. Call before the first await of an acquire.
+    pub(crate) fn begin(&self) -> Acquiring {
+        let hold = Hold {
+            since: Instant::now(),
+            operation: current_operation(),
+        };
         let mut state = self.lock();
         state.generation += 1;
         let generation = state.generation;
@@ -173,27 +202,23 @@ impl PoolObserver {
         Acquiring {
             observer: self.clone(),
             generation,
+            hold,
         }
     }
 
-    pub(crate) async fn checked_out(
-        &self,
-        connection: &mut SqliteConnection,
-    ) -> Result<(), sqlx::Error> {
-        let hold = Hold {
-            since: Instant::now(),
-            operation: current_operation(),
-        };
-        let acquiring = self.begin(hold);
-        let id = connection_id(connection).await?;
+    /// The acquire now owns `connection`.
+    pub(crate) fn checked_out(&self, acquiring: Acquiring, connection: usize) {
         let mut state = self.lock();
-        match state.slots.iter_mut().find(|slot| slot.connection == id) {
-            Some(slot) => slot.hold = Some(hold),
+        let slot = state
+            .slots
+            .iter_mut()
+            .find(|slot| slot.connection == connection);
+        match slot {
+            Some(slot) => slot.hold = Some(acquiring.hold),
             None => state.window.untracked += 1,
         }
         drop(state);
         drop(acquiring);
-        Ok(())
     }
 
     async fn returned(&self, connection: &mut SqliteConnection) -> Result<(), sqlx::Error> {
@@ -201,17 +226,7 @@ impl PoolObserver {
         let mut state = self.lock();
         let slot = state.slots.iter_mut().find(|slot| slot.connection == id);
         if let Some(hold) = slot.and_then(|slot| slot.hold.take()) {
-            if hold.operation != PROBE {
-                let held = hold.since.elapsed();
-                let window = &mut state.window;
-                window.checkouts += 1;
-                window.unlabeled += u64::from(hold.operation == UNLABELED);
-                window.long_checkouts += u64::from(held >= PoolWindow::LONG);
-                if held > window.longest {
-                    window.longest = held;
-                    window.longest_operation = Some(hold.operation);
-                }
-            }
+            state.window.count(&hold);
         }
         Ok(())
     }

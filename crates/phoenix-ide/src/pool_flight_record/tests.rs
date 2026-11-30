@@ -11,6 +11,11 @@ const QUICK: Thresholds = Thresholds {
     between_records: Duration::from_secs(60),
     health_every: Duration::from_secs(3_600),
 };
+/// A slow machine cannot turn this one into a stall.
+const ONLY_SLOW_ACQUIRES: Thresholds = Thresholds {
+    stalled_runtime: Duration::from_secs(3_600),
+    ..QUICK
+};
 const NEVER: Thresholds = Thresholds {
     slow_acquire: Duration::from_secs(3_600),
     stalled_runtime: Duration::from_secs(3_600),
@@ -63,7 +68,7 @@ async fn an_exhausted_pool_is_recorded_with_its_holders() {
     let directory = tempfile::tempdir().unwrap();
     let db = database(directory.path()).await;
     let held = hold_every_connection(&db).await;
-    let _watch = begin(&db, directory.path(), QUICK).unwrap();
+    let _watch = begin(&db, directory.path(), ONLY_SLOW_ACQUIRES).unwrap();
     let path = directory.path().to_path_buf();
     let text = tokio::task::spawn_blocking(move || await_file(&path, "record.0.json"))
         .await
@@ -71,6 +76,7 @@ async fn an_exhausted_pool_is_recorded_with_its_holders() {
     let record = parse(&text);
     assert_eq!(record["trigger"], "slow_acquire");
     assert_eq!(record["pool_idle"], 0);
+    assert_eq!(record["unlisted"], 0);
     assert!(record["probe_wait_ms"].as_u64().unwrap() >= 1_500);
     assert!(record["wal_bytes"].is_u64() && record["host"].is_object());
     let holders = record["holders"].as_array().unwrap();

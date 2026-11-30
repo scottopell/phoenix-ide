@@ -41,9 +41,13 @@ fn server_failure_disposition(
     }
 }
 
-/// A fatal stop leaves its record before it exits with the fixed status.
+/// A fatal stop leaves its record before it exits with the fixed status, which
+/// nothing in leaving it may prevent: unwinding from here would wait for the runtime.
 fn exit_after_fatal_record<T>(finish: impl FnOnce(), exit: impl FnOnce(i32) -> T) -> T {
-    finish();
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finish)) {
+        // Dropping a payload can panic too.
+        std::mem::forget(panic);
+    }
     exit(phoenix_ide::FATAL_LOCAL_AUTHORITY_EXIT)
 }
 
@@ -126,6 +130,21 @@ mod tests {
         let exit =
             super::exit_after_fatal_record(|| finished.set(true), |code| (finished.get(), code));
         assert_eq!(exit, (true, 70));
+    }
+
+    #[test]
+    fn a_panic_while_finishing_the_record_cannot_prevent_the_fatal_exit() {
+        struct PanicsWhenDropped;
+        impl Drop for PanicsWhenDropped {
+            fn drop(&mut self) {
+                panic!("payload drop");
+            }
+        }
+        let exit = super::exit_after_fatal_record(
+            || std::panic::panic_any(PanicsWhenDropped),
+            |code| code,
+        );
+        assert_eq!(exit, 70);
     }
 
     #[test]

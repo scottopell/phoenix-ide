@@ -49,7 +49,10 @@ sampling stands.
   acquire that was polled once and abandoned, and a connection that is still held.
 - **Negative:** each acquire and each return makes one round trip to the
   connection's worker; acquire drops sqlx's ping, return keeps its own.
-- **Negative:** labels are coarse. All HTTP requests share one.
+- **Negative:** labels are coarse. All HTTP requests share one, and work after a
+  response has begun, such as streamed bodies and upgraded connections, has none.
+- **Negative:** sqlx's own opening of a connection precedes the hook, so an acquire
+  abandoned there is not named; it shows only as an unlisted connection.
 - **Negative:** a probe takes one connection once a second, which keeps up to one
   connection from being reaped as idle. A fatal exit waits up to two seconds.
 - **Negative:** sqlx does not expose its wait queue, so waiters are not listed.

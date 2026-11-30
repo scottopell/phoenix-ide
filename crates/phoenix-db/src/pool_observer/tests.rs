@@ -65,18 +65,16 @@ async fn a_full_pool_names_every_holder_without_using_a_connection() {
     nothing_held(db.pool_observer()).await;
 }
 
-#[tokio::test]
-async fn an_acquire_polled_once_and_abandoned_is_visible_then_gone() {
-    let (_directory, db) = database().await;
-    let mut acquire = Box::pin(operation("abandoned", db.pool().acquire()));
-    let until = Instant::now() + BOUND;
+/// Polls an acquire until it is listed as acquiring, then abandons it.
+async fn abandoned_acquire_is_listed_then_gone(pool: &sqlx::SqlitePool, observer: &PoolObserver) {
+    let mut acquire = Box::pin(operation("abandoned", pool.acquire()));
+    let deadline = Instant::now() + BOUND;
     let mut seen = false;
-    while !seen && Instant::now() < until {
+    while !seen && Instant::now() < deadline {
         let ready =
             std::future::poll_fn(|cx| std::task::Poll::Ready(acquire.as_mut().poll(cx).is_ready()))
                 .await;
-        seen = db
-            .pool_observer()
+        seen = observer
             .holders()
             .iter()
             .any(|holder| holder.acquiring && holder.operation == "abandoned");
@@ -84,13 +82,63 @@ async fn an_acquire_polled_once_and_abandoned_is_visible_then_gone() {
     }
     assert!(seen);
     drop(acquire);
-    nothing_held(db.pool_observer()).await;
-    assert!(db
-        .pool_observer()
-        .lock()
-        .acquiring
-        .iter()
-        .all(Option::is_none));
+    nothing_held(observer).await;
+    assert!(observer.lock().acquiring.iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn an_abandoned_acquire_of_an_idle_connection_is_visible_then_gone() {
+    let (_directory, db) = database().await;
+    until("a connection is idle", || db.pool().num_idle() > 0).await;
+    abandoned_acquire_is_listed_then_gone(db.pool(), db.pool_observer()).await;
+}
+
+#[tokio::test]
+async fn an_abandoned_acquire_that_opens_a_connection_is_visible_then_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let observer = PoolObserver::default();
+    // Nothing is open, so the acquire must go through `after_connect`.
+    let pool = crate::observe_connections(
+        observer.pool_options(),
+        &observer,
+        crate::SqliteWorkloadCollector::new(),
+    )
+    .connect_lazy_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(directory.path().join("opening.db"))
+            .create_if_missing(true),
+    );
+    assert_eq!(pool.size(), 0);
+    abandoned_acquire_is_listed_then_gone(&pool, &observer).await;
+}
+
+/// Nothing after the hook's first await may be where the opening acquire is listed.
+#[tokio::test]
+async fn an_opening_acquire_is_listed_before_its_connection_has_a_slot() {
+    let directory = tempfile::tempdir().unwrap();
+    let observer = PoolObserver::default();
+    let pool = crate::observe_connections(
+        observer.pool_options(),
+        &observer,
+        crate::SqliteWorkloadCollector::new(),
+    )
+    .connect_lazy_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(directory.path().join("order.db"))
+            .create_if_missing(true),
+    );
+    let mut acquire = Box::pin(operation("opening", pool.acquire()));
+    let deadline = Instant::now() + BOUND;
+    let mut slots_when_listed = None;
+    while slots_when_listed.is_none() && Instant::now() < deadline {
+        let _ =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(acquire.as_mut().poll(cx).is_ready()))
+                .await;
+        if !observer.holders().is_empty() {
+            slots_when_listed = Some(open_slots(&observer));
+        }
+    }
+    assert_eq!(slots_when_listed, Some(0));
 }
 
 #[tokio::test]
@@ -161,12 +209,14 @@ async fn closing_one_connection_leaves_the_older_and_newer_owners_listed() {
     let older = operation("older", db.pool().acquire()).await.unwrap();
     let mut closing = operation("closing", db.pool().acquire()).await.unwrap();
     let newer = operation("newer", db.pool().acquire()).await.unwrap();
+    let open = open_slots(db.pool_observer());
     closing.close_on_drop();
     drop(closing);
-    until("only the closed connection's slot is freed", || {
-        open_slots(db.pool_observer()) == 2
+    until("the closed connection's slot is freed", || {
+        open_slots(db.pool_observer()) < open
     })
     .await;
+    assert_eq!(open_slots(db.pool_observer()), open - 1);
     let mut owners: Vec<_> = db
         .pool_observer()
         .holders()
@@ -216,6 +266,18 @@ async fn a_window_counts_work_but_not_the_probe_and_starts_empty_again() {
     );
     assert_eq!(window.longest_operation, Some("slow_work"));
     assert_eq!(db.pool_observer().take_window().checkouts, 0);
+}
+
+#[tokio::test]
+async fn a_checkout_that_ends_by_closing_is_counted() {
+    let (_directory, db) = database().await;
+    let mut closing = operation("closing", db.pool().acquire()).await.unwrap();
+    closing.close_on_drop();
+    drop(closing);
+    nothing_held(db.pool_observer()).await;
+    let window = db.pool_observer().take_window();
+    assert_eq!(window.checkouts, 1);
+    assert_eq!(window.longest_operation, Some("closing"));
 }
 
 #[tokio::test]

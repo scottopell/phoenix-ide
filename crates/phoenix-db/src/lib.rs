@@ -1790,13 +1790,15 @@ fn observe_connections(
     options.after_connect(move |connection, _| {
         let (observer, collector) = (observer.clone(), collector.clone());
         Box::pin(async move {
+            let acquiring = observer.begin();
             let id = pool_observer::connection_id(connection).await?;
             let slot = observer.opened(id);
             sqlite_native_statement::install_native_statement_baseline_with_slot(
                 connection, collector, slot,
             )
             .await?;
-            observer.checked_out(connection).await
+            observer.checked_out(acquiring, id);
+            Ok(())
         })
     })
 }

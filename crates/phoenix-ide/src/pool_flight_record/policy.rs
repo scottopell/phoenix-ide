@@ -47,6 +47,8 @@ pub(super) struct Policy {
     window: Window,
     window_since: Duration,
     episode: Option<Trigger>,
+    /// The episode is not recorded yet.
+    pending: bool,
     quiet: u32,
     written_at: Option<Duration>,
 }
@@ -58,13 +60,15 @@ impl Policy {
             window: Window::default(),
             window_since: Duration::ZERO,
             episode: None,
+            pending: false,
             quiet: 0,
             written_at: None,
         }
     }
 
-    /// The record to write now, if any: the onset of an episode, and no more than
-    /// one per interval, so a long or repeating trouble cannot replace its onset.
+    /// The record to write now, if any: one per episode, as early in it as one per
+    /// interval allows, so a long trouble cannot replace its onset and one that
+    /// starts soon after another is still recorded if it lasts.
     pub fn step(
         &mut self,
         now: Duration,
@@ -90,21 +94,22 @@ impl Policy {
             return None;
         };
         self.quiet = 0;
-        if self.episode == Some(trigger) {
-            return None;
+        if self.episode != Some(trigger) {
+            self.episode = Some(trigger);
+            self.pending = true;
+            match trigger {
+                Trigger::SlowAcquire => window.slow_acquires += 1,
+                Trigger::StalledRuntime => window.stalls += 1,
+                Trigger::FatalStop => {}
+            }
         }
-        self.episode = Some(trigger);
-        match trigger {
-            Trigger::SlowAcquire => window.slow_acquires += 1,
-            Trigger::StalledRuntime => window.stalls += 1,
-            Trigger::FatalStop => {}
-        }
-        if self
+        let too_soon = self
             .written_at
-            .is_some_and(|at| now.saturating_sub(at) < self.thresholds.between_records)
-        {
+            .is_some_and(|at| now.saturating_sub(at) < self.thresholds.between_records);
+        if !self.pending || too_soon {
             return None;
         }
+        self.pending = false;
         self.written_at = Some(now);
         Some(trigger)
     }
@@ -169,6 +174,30 @@ mod tests {
         assert_eq!(written.len(), 2, "{written:?}");
         assert!(written[1].saturating_sub(written[0]) >= Duration::from_secs(60));
         assert!(policy.window.slow_acquires > 20);
+    }
+
+    /// First episode at 0 s; second from 30 s, inside the first one's interval.
+    fn second_episode_record(lasts_until: u32) -> Vec<Duration> {
+        let mut policy = Policy::new(Thresholds::PRODUCTION);
+        (0..400)
+            .filter(|tick| {
+                let trouble = *tick < 8 || (120..lasts_until).contains(tick);
+                let wait = trouble.then_some(2_000);
+                policy.step(at(*tick), 0, wait, 10).is_some()
+            })
+            .map(at)
+            .collect()
+    }
+
+    #[test]
+    fn an_episode_inside_the_interval_is_recorded_when_it_outlasts_it() {
+        let recorded = second_episode_record(300);
+        assert_eq!(recorded, [at(0), Duration::from_secs(60)]);
+    }
+
+    #[test]
+    fn an_episode_that_ends_inside_the_interval_is_counted_but_not_recorded() {
+        assert_eq!(second_episode_record(200), [at(0)]);
     }
 
     #[test]
