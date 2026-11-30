@@ -7,9 +7,19 @@ use crate::autolink;
 use crate::model::{
     Alignment, Block, Document, Footnote, Item, Span, SpanTarget, Style, Table, Text,
 };
+use crate::notes;
 
 /// Containers nested deeper than this are shown as source.
 pub const MAX_DEPTH: usize = 64;
+
+/// A message with a line that could open or continue more containers than this
+/// is shown as source, whole: the parser's work is the product of depth and
+/// lines, and it does its own nesting before `MAX_DEPTH` can apply.
+pub const MAX_LINE_DEPTH: usize = 4 * MAX_DEPTH;
+
+/// The parser reads the rest of the message again at each line that begins with
+/// `[^`. A message for which that adds up to more bytes is shown as source.
+pub const MAX_NOTE_RESCAN: usize = 128 * 1024 * 1024;
 
 const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
@@ -24,23 +34,14 @@ pub fn parse(source: &str, first_block_index: u32) -> Document {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\0', "\u{fffd}");
-    let events: Vec<_> = Parser::new_ext(&source, OPTIONS)
-        .into_offset_iter()
-        .collect();
-    let mut builder = Builder {
-        source: &source,
-        numbers: number_footnotes(&events),
-        frames: vec![Frame::Root(Vec::new())],
-        leaf: None,
-        table: None,
-        footnotes: HashMap::new(),
-        skipping: None,
-        position: 0,
+    let mut blocks = if is_too_costly(&source) {
+        vec![Block::Source(Text {
+            string: source.trim_end().to_owned(),
+            ..Text::default()
+        })]
+    } else {
+        parse_blocks(&source)
     };
-    for (event, range) in events {
-        builder.event(event, range);
-    }
-    let mut blocks = builder.finish();
 
     let mut next = first_block_index;
     for block in &mut blocks {
@@ -57,24 +58,134 @@ pub fn parse(source: &str, first_block_index: u32) -> Document {
     }
 }
 
+fn parse_blocks(source: &str) -> Vec<Block> {
+    let mut events = read(source);
+    let separated = notes::separate(source, |found| {
+        for (event, _) in &events {
+            if let Event::Start(Tag::FootnoteDefinition(label)) = event {
+                found.insert(note_key(label));
+            }
+        }
+    });
+    let mut separator = None;
+    if let Some((separated, used)) = &separated {
+        events = read(separated);
+        separator = Some(*used);
+    }
+    let source = separated.as_ref().map_or(source, |(text, _)| text.as_str());
+    let mut builder = Builder {
+        source,
+        separator,
+        numbers: number_footnotes(&events),
+        frames: vec![Frame::Root(Vec::new())],
+        leaf: None,
+        table: None,
+        footnotes: HashMap::new(),
+        skipping: None,
+        position: 0,
+    };
+    for (event, range) in events {
+        builder.event(event, range);
+    }
+    builder.finish()
+}
+
+fn read(source: &str) -> Vec<(Event<'_>, Range<usize>)> {
+    Parser::new_ext(source, OPTIONS)
+        .into_offset_iter()
+        .collect()
+}
+
+/// Whether the parser's time on this message would grow faster than its length.
+fn is_too_costly(source: &str) -> bool {
+    let mut rescan = 0usize;
+    let mut start = 0;
+    for line in source.split('\n') {
+        let (depth, has_note) = line_cost(line);
+        if has_note {
+            rescan = rescan.saturating_add(source.len() - start);
+        }
+        if depth > MAX_LINE_DEPTH || rescan > MAX_NOTE_RESCAN {
+            return true;
+        }
+        start += line.len() + 1;
+    }
+    false
+}
+
+/// How many containers a line could be inside: its leading quote, list and note
+/// markers, and two columns of indentation for each list it could continue. And
+/// whether `[^` begins it or follows its markers.
+fn line_cost(line: &str) -> (usize, bool) {
+    let mut depth = 0;
+    let mut columns = 0;
+    let mut has_note = false;
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let space = rest.len() - trimmed.len();
+        columns += rest
+            .bytes()
+            .take(space)
+            .map(|b| if b == b'\t' { 4 } else { 1 })
+            .sum::<usize>();
+        has_note |= trimmed.starts_with("[^");
+        let Some(length) = marker(trimmed) else { break };
+        depth += 1;
+        rest = trimmed.get(length..).unwrap_or_default();
+    }
+    // One column after each marker belongs to it.
+    (depth + columns.saturating_sub(depth) / 2, has_note)
+}
+
+/// The length of the container marker the text begins with.
+fn marker(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let ends = |at: usize| bytes.get(at).is_none_or(|b| matches!(b, b' ' | b'\t'));
+    match bytes.first()? {
+        b'>' => Some(1),
+        b'-' | b'+' | b'*' => ends(1).then_some(1),
+        b'0'..=b'9' => {
+            let digits = bytes
+                .iter()
+                .take(10)
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let closed = matches!(bytes.get(digits), Some(b'.' | b')')) && ends(digits + 1);
+            (digits < 10 && closed).then_some(digits + 1)
+        }
+        b'[' if bytes.get(1) == Some(&b'^') => {
+            let close = text.find(']')?;
+            (bytes.get(close + 1) == Some(&b':')).then_some(close + 2)
+        }
+        _ => None,
+    }
+}
+
 /// Numbers footnotes in order of first reference: the body first, then the
 /// referenced notes in turn. Text past `MAX_DEPTH` is source, so nothing in it
 /// refers to a note or defines one.
 fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32> {
-    let mut references: HashMap<Option<String>, Vec<String>> = HashMap::new();
-    let mut open: Vec<String> = Vec::new();
-    let mut defined: HashSet<String> = HashSet::new();
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut id = |label: &str| {
+        let next = ids.len();
+        *ids.entry(note_key(label)).or_insert(next)
+    };
+    // By the definition they are in, or `None` for the body.
+    let mut references: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut defined: HashSet<usize> = HashSet::new();
     // Open containers, the document included.
     let mut depth = 1;
     for (event, _) in events {
         match event {
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 depth += 1;
-                let key = note_key(label);
+                let id = id(label);
                 if depth <= MAX_DEPTH + 1 {
-                    defined.insert(key.clone());
+                    defined.insert(id);
                 }
-                open.push(key);
+                open.push(id);
             }
             Event::End(TagEnd::FootnoteDefinition) => {
                 depth -= 1;
@@ -83,9 +194,9 @@ fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32
             Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => depth += 1,
             Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => depth -= 1,
             Event::FootnoteReference(label) if depth <= MAX_DEPTH + 1 => references
-                .entry(open.last().cloned())
+                .entry(open.last().copied())
                 .or_default()
-                .push(note_key(label)),
+                .push(id(label)),
             Event::FootnoteReference(_)
             | Event::Start(_)
             | Event::End(_)
@@ -101,20 +212,22 @@ fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32
             | Event::TaskListMarker(_) => {}
         }
     }
-    let mut numbers = HashMap::new();
-    let mut queue: VecDeque<String> = references.remove(&None).unwrap_or_default().into();
-    while let Some(key) = queue.pop_front() {
-        if numbers.contains_key(&key) || !defined.contains(&key) {
+    let mut numbers: HashMap<usize, u32> = HashMap::new();
+    let mut queue: VecDeque<usize> = references.remove(&None).unwrap_or_default().into();
+    while let Some(note) = queue.pop_front() {
+        if numbers.contains_key(&note) || !defined.contains(&note) {
             continue;
         }
         let number = u32::try_from(numbers.len() + 1).unwrap_or(u32::MAX);
-        numbers.insert(key.clone(), number);
-        queue.extend(references.remove(&Some(key)).unwrap_or_default());
+        numbers.insert(note, number);
+        queue.extend(references.remove(&Some(note)).unwrap_or_default());
     }
-    numbers
+    ids.into_iter()
+        .filter_map(|(label, id)| Some((label, *numbers.get(&id)?)))
+        .collect()
 }
 
-fn note_key(label: &str) -> String {
+pub(crate) fn note_key(label: &str) -> String {
     label.to_lowercase()
 }
 
@@ -149,6 +262,8 @@ struct Leaf {
 
 struct Builder<'a> {
     source: &'a str,
+    /// A character added to the source, which is never shown.
+    separator: Option<char>,
     numbers: HashMap<String, u32>,
     frames: Vec<Frame>,
     leaf: Option<Leaf>,
@@ -161,6 +276,14 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    /// Without the separator the source may have been given.
+    fn clean(&self, text: &str) -> String {
+        match self.separator {
+            Some(separator) => text.replace(separator, ""),
+            None => text.to_owned(),
+        }
+    }
+
     fn event(&mut self, event: Event<'_>, range: Range<usize>) {
         self.position = range.start;
         if let Some((open, _)) = &mut self.skipping {
@@ -189,14 +312,29 @@ impl Builder<'_> {
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag),
-            Event::Text(text) => self.text().push(&text, Piece::Text),
+            Event::Text(text) => {
+                let text = self.clean(&text);
+                let verbatim = self
+                    .leaf
+                    .as_ref()
+                    .is_some_and(|leaf| matches!(leaf.kind, LeafKind::Code(_) | LeafKind::Html));
+                if verbatim {
+                    self.text().push(&text, Piece::Text);
+                } else {
+                    // A line ending written as a character reference.
+                    let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                    self.text().push(&text, Piece::Text);
+                }
+            }
             Event::Code(code) => {
+                let code = self.clean(&code);
                 let text = self.text();
                 text.open(Style::CODE);
                 text.push(&code, Piece::Other);
                 text.close(Style::CODE);
             }
             Event::InlineHtml(html) | Event::Html(html) => {
+                let html = self.clean(&html);
                 self.text().push(&html, Piece::Other);
             }
             Event::InlineMath(text) | Event::DisplayMath(text) => {
@@ -204,14 +342,21 @@ impl Builder<'_> {
             }
             Event::FootnoteReference(label) => {
                 let number = self.numbers.get(&note_key(&label)).copied();
+                let literal = format!("[^{}]", self.clean(&label));
                 let text = self.text();
                 match number {
                     Some(number) => text.push_note(number),
-                    None => text.push(&format!("[^{label}]"), Piece::Other),
+                    None => text.push(&literal, Piece::Other),
                 }
             }
             Event::SoftBreak => self.text().push(" ", Piece::Text),
-            Event::HardBreak => self.text().push("\n", Piece::Other),
+            Event::HardBreak => {
+                let text = self.text();
+                // An image's alternative text has no lines.
+                if text.images.is_empty() {
+                    text.push("\n", Piece::Other);
+                }
+            }
             Event::Rule => {
                 self.end_leaf();
                 self.push(Block::Rule);
@@ -233,7 +378,11 @@ impl Builder<'_> {
             })),
             Tag::CodeBlock(kind) => self.begin(LeafKind::Code(match kind {
                 CodeBlockKind::Indented => None,
-                CodeBlockKind::Fenced(info) => info.split_whitespace().next().map(str::to_owned),
+                CodeBlockKind::Fenced(info) => self
+                    .clean(&info)
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned),
             })),
             Tag::HtmlBlock => self.begin(LeafKind::Html),
             Tag::BlockQuote(_) => self.open(Frame::Quote(Vec::new()), range),
@@ -283,9 +432,18 @@ impl Builder<'_> {
                 link_type: LinkType::Email,
                 dest_url,
                 ..
-            } => self.text().open_link(&format!("mailto:{dest_url}")),
-            Tag::Link { dest_url, .. } => self.text().open_link(&dest_url),
-            Tag::Image { dest_url, .. } => self.text().open_image(&dest_url),
+            } => {
+                let url = format!("mailto:{}", self.clean(&dest_url));
+                self.text().open_link(&url);
+            }
+            Tag::Link { dest_url, .. } => {
+                let url = self.clean(&dest_url);
+                self.text().open_link(&url);
+            }
+            Tag::Image { dest_url, .. } => {
+                let url = self.clean(&dest_url);
+                self.text().open_image(&url);
+            }
             Tag::TableHead
             | Tag::DefinitionList
             | Tag::DefinitionListTitle
@@ -441,7 +599,7 @@ impl Builder<'_> {
         };
         let string = self.source.get(range).unwrap_or_default().trim_end();
         self.push(Block::Source(Text {
-            string: string.to_owned(),
+            string: self.clean(string),
             ..Text::default()
         }));
     }

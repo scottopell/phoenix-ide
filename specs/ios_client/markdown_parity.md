@@ -34,7 +34,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Link appearance | underlined without hover, 4.5:1 contrast | CM "underlines inline links without hover, including on touch, with theme-aware color", "has at least 4.5:1 text contrast on %s conversation surfaces" | underline and 4.5:1 | attribute, contrast |
 | External link | new tab, noopener | CM "opens external destinations in a separate safe browsing context"; MC "opens finalized agent Markdown links in a new tab with safe rel attributes" | opens in the browser on tap, no preview | delegate |
 | Unsafe schemes | no destination: javascript, data, file, tel, sms | CM "keeps unsafe or malformed transcript href sanitized: %s" (javascript, data); MD "retains default URL sanitation for links, images and global references"; rendered for file, tel, sms | no link | scheme table |
-| Other destinations | irc, xmpp, relative and protocol-relative stay links | rendered; CM "preserves browser-link behavior for non-app destination %s" | http(s) and mailto only: stricter, for privacy | scheme table |
+| Other destinations | irc, xmpp, relative and protocol-relative stay links | rendered; CM "preserves browser-link behavior for non-app destination %s" | http(s) and mailto only, without control characters: stricter, for privacy | scheme table |
 | Bare URL, www, email | linked, a host without a dot too; trailing punctuation excluded | PM (https, www, email); MC strikethrough/email test, "keeps finalized agent plain URL auto-links opening in a new tab"; rendered | linked | shared vectors |
 | `@conv:` link | routes to the conversation | CM "routes the actual typed conversation citation through the Markdown sanitizer and router" | text | - |
 | `@transcript:` link | routes with exact pinning | CM "routes the literal transcript citation with exact pinning and return state (%s)" | text | - |
@@ -105,7 +105,7 @@ Links and addresses:
   takes them into the URL as written; the native client ends the URL at the markup
   or decodes the entity, and the link opens that other URL
   (`url-against-emphasis`, `url-against-code`, `url-against-underscores`,
-  `url-against-entity`).
+  `url-against-entity`, `url-before-escape`, `url-before-escaped-underscore`).
 - The web runs its GFM syntax only on a message that looks as if it has some, and
   the native client always does. So an uppercase `HTTPS://` or `WWW.` URL alone is
   text on the web and a link natively (`url-upper-alone`, `www-upper-alone`), as is
@@ -113,16 +113,28 @@ Links and addresses:
 - An email address with a one-letter top-level domain is text natively. The web
   links it only in a message that has other GFM syntax
   (`email-one-letter-domain-prefiltered`).
-- An email directly after a non-ASCII letter, directly after a bare URL, or whose
-  local part is only punctuation, may link on one side only.
+- An email directly after a non-ASCII letter, directly beside other text, or whose
+  local part is only punctuation, may link on one side only
+  (`email-after-letter`).
+- A `www.` URL directly after a link or image may end elsewhere
+  (`www-after-link-before-star`).
 - A bare URL after an escaped or markup-hidden `[` may link on one side only.
+- A paragraph of nothing but an empty link is an empty paragraph on the web and no
+  block natively; neither has text (`empty-link-paragraph`).
 
 Footnotes:
 
 - Text: a footnote label with spaces is a note natively, not on the web
   (`footnote-label-with-space`).
 - Text: a footnote reference inside link text or image alternative text makes the
-  outer markup literal natively (`footnote-in-link`, `footnote-in-image-alt`).
+  outer markup literal natively (`footnote-in-link`, `footnote-in-image-alt`,
+  `note-before-paren-in-link`).
+- Text: a defined reference link directly before a footnote reference is a link
+  natively and text with its brackets on the web; both show the note
+  (`note-after-reference`).
+- Text: an image whose label is a footnote reference, followed by a defined
+  reference, is that image on the web. Natively it is `!`, the note and a link
+  (`image-of-note-label-reference`).
 - Text: labels that match only under full case folding, such as `ß` and `SS`, match
   on the web only (`footnote-label-sharp-s`).
 
@@ -131,17 +143,37 @@ Other:
 - Text: a strikethrough over a line break, in a message with no other GFM syntax,
   shows its tildes on the web (`strikethrough-over-lines-alone`).
 - Text: a single-tilde strikethrough directly against a word character or
-  punctuation is struck on the web, literal natively.
+  punctuation is struck on the web, literal natively (`single-tilde-in-word`).
 - Text: emphasis delimiters directly against an emoji sequence or other character
-  past U+FFFF.
+  past U+FFFF (`emphasis-before-emoji`), between a strikethrough and a word
+  (`strong-after-strike-before-word`), or around an escape (`escape-in-strong`).
+  Adjacent strong runs may also join, which changes no text.
+- Text: a list that could not interrupt a paragraph (ordered from a number other
+  than 1, or with an empty first item) directly after indented code is a paragraph
+  on the web, a list natively (`ordered-list-after-indented-code`,
+  `empty-item-after-indented-code`, `ordered-list-after-indented-code-in-quote`).
+- Text: a definition in a later nested item after indented code may be used on one
+  side only (`definition-in-item-after-indented-code`).
+- Text: an empty nested item in a list that interrupts a paragraph takes the next
+  line on the web (`text-after-nested-item-in-paragraph`,
+  `setext-after-nested-empty-item`).
 - Text: a pipe-less delimiter row that is also a list marker is a list on the web, a
   table natively (`pipe-less-delimiter-that-starts-a-list`), with lone carriage
   returns too (`lone-cr-pipe-less-table`).
+- Text: a line of HTML directly after a quote's paragraph ends the quote on the web
+  and continues it natively (`html-line-after-quote`).
+- Text: an indented line directly after a table is code on the web and a row
+  natively (`indented-line-after-table`); directly after a quote, the web splits
+  indented code at blank lines (`indented-code-after-quote`).
+- Text: table lines directly after a list that ends in a table are a paragraph on
+  the web, a table natively (`table-line-after-list-table`).
 - Text: a task marker on the line after its list marker is a task natively
-  (`task-on-a-later-line`).
-- A list item whose task marker is followed by a table: a paragraph on the web.
-- Indented code directly after a table or quote, where the web may split it at
-  blank lines.
-- Text: a fence left open inside a list item keeps a trailing newline natively.
+  (`task-on-a-later-line`). A hard break directly after a task marker leaves a line
+  break on the web (`task-before-hard-break`).
+- Text: a fence left open inside a list item keeps a trailing newline natively
+  (`fence-left-open-in-item`, `open-fence-in-task`, `indented-code-in-task-item`).
+- Text: a message with a line inside more than 256 containers, or that would make
+  the parser read more than 128 MiB, is one source block natively. The second
+  takes thousands of lines that begin with `[^`.
 
 Disclosures are shown as source where the native recognizer does not accept them.
