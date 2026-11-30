@@ -80,13 +80,13 @@ AND return the conversation to its prior Open planning state
 AND the agent MAY revise the plan and call `propose_task` again
 
 WHEN the user approves the task and chooses **Continue here**
-THE SYSTEM SHALL commit the approved task artifact according to REQ-PROJ-006
+THE SYSTEM SHALL persist the approved task artifact according to REQ-PROJ-006
 AND SHALL approve only the same reviewed snapshot identity rather than whatever file currently exists at approval time
 AND SHALL persist one typed approved-task objective that references the normalized approved-task source record
 AND SHALL persist Git-backed write authority by referencing that approved-task objective on the same Open conversation and the same attached `WorkScope`
 AND keep the same Open conversation and the same `WorkScope`
 AND resume execution in that conversation without changing its mode
-AND SHALL NOT create, rename, select, or delete a branch as an approval side effect
+AND SHALL NOT stage, commit, or write ignore configuration, and SHALL NOT create, rename, select, or delete a branch as an approval side effect
 
 WHEN the user approves the task and chooses **Start in new conversation**
 THE SYSTEM SHALL create a separate Open conversation derived from the source conversation
@@ -121,9 +121,12 @@ AND the body SHALL be free-form markdown
 
 WHEN the user approves a taskmd task
 THE SYSTEM SHALL parse the task ID, priority, status, and slug from the filename
-AND rename the file to `...-in-progress--{slug}.md` if its status is not already `in-progress`
 AND persist the approved content so the chosen conversation placement can continue to use the exact approved task
 AND SHALL persist the exact approved body together with the reviewed snapshot identity that justified that approval
+
+WHEN **Continue here** approval of a taskmd task is durably recorded
+THE SYSTEM SHALL then attempt to rename the file to `...-in-progress--{slug}.md` if its status is not already `in-progress`, with a bounded number of attempts and without overwriting another file
+AND IF the rename still fails, SHALL report it in the conversation, keep the approval valid, and continue the approved work
 
 WHEN the agent later updates the task file during active work
 THE SYSTEM SHALL allow edits to it like any other workspace file
@@ -1144,16 +1147,15 @@ THE HandedOff state SHALL reject further user messages;
 WHEN the user approves the task while in AwaitingTaskApproval with the
 Continue here policy
 THE SYSTEM SHALL record the approved task as the conversation's next objective through a typed approved-task objective value
-AND SHALL promote the task file's status to `in-progress` if needed
-AND SHALL commit only the approved task artifact if that task-tracking contract requires it
+AND SHALL NOT stage or commit the approved task artifact
 AND SHALL durably persist typed Git-backed write authority referencing that approved-task objective against the existing attached `WorkScope` before resuming execution
 AND SHALL continue the same product conversation as the current live writable conversation
 AND SHALL treat the approval as a checkpoint only
 AND SHALL NOT create a fresh conversation row
 AND SHALL NOT encode the approved task as `mode=work`-only conversation shape data
 AND SHALL leave the conversation's mode unchanged, including when the pre-approval mode is Explore
-AND SHALL NOT change `continued_in_conv_id`, `work_scope_id`, lifecycle, mode, repository state beyond the
-  approved task commit, `WorkScope` attachment, source/provenance records beyond the approval itself,
+AND SHALL apply the taskmd status rename of REQ-PROJ-006 only after that persistence
+AND SHALL NOT change `continued_in_conv_id`, `work_scope_id`, lifecycle, mode, repository state, `WorkScope` attachment, source/provenance records beyond the approval itself,
   or branch/worktree provenance
 
 ### REQ-BED-046: Publish Approved Capabilities as One Authority Projection
@@ -1168,7 +1170,7 @@ THEN THE SYSTEM SHALL NOT resume the conversation with a partially updated capab
 WHEN same-conversation approval adopts Work authority
 THE SYSTEM SHALL persist the approved objective, `WorkScope` authority, post-approval conversation state, and approved-plan context message in one atomic transaction before publishing the runtime capability projection
 
-IF any post-mutation approval step fails
+IF approval persistence or any later adoption step other than the taskmd status rename fails
 THEN THE SYSTEM SHALL retire the live actor for reconstruction from durable authority
 AND SHALL immediately rematerialize the retired conversation from its persisted state without relying on unfinished-turn discovery
 AND IF bounded rematerialization attempts are exhausted THE SYSTEM SHALL release the reserved event stream so clients reconnect and can initiate reconstruction
@@ -1184,8 +1186,8 @@ WHEN upgrading rows created before operation-scoped approval provenance exists
 THE SYSTEM SHALL NOT infer a pending approval request from lifetime objectives or message presentation text
 AND SHALL retain the ordinary interrupted-request recovery behavior for those rows
 
-WHEN approval performs Git or worktree mutation before adopting `LlmRequesting`
-THE SYSTEM SHALL capture the requesting-state timestamp after that mutation succeeds and immediately before atomic persistence and live-state adoption
+WHEN approval adopts `LlmRequesting`
+THE SYSTEM SHALL capture the requesting-state timestamp immediately before atomic persistence and live-state adoption
 
 WHEN a runtime is reconstructed after interruption
 THE SYSTEM SHALL derive every capability consumer from persisted `WorkScope` authority rather than from conversation mode provenance
@@ -1238,8 +1240,8 @@ set of valid incoming events (approve, discard, feedback) and a distinct UI
 representation (the task-approval reader). `propose_task` follows the submit_result
 interception pattern — pure data carrier (its `run()` is an unreachable fallback), no
 side effects, no tool execution. The plan is a real file the agent edits with `patch`,
-so revisions are file edits; all git operations are deferred to the approval moment and
-happen when the approved task artifact is committed; approval itself does not imply a task-branch lifecycle.
+so revisions are file edits. Approval is a database decision: it performs no Git operations, and
+the agent owns branches and commits during approved work.
 
 **Dependencies:** REQ-PROJ-003, REQ-PROJ-004
 

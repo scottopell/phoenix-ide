@@ -146,19 +146,6 @@ impl GitStartPoint {
         start.reserved_oid = Some(resolved.reserved_oid);
         Some(start)
     }
-
-    pub(crate) fn for_approval(
-        cwd: &Path,
-        repo_root: &Path,
-        desired_base_branch: Option<&str>,
-    ) -> Result<Self, GitStartError> {
-        let base_branch = match desired_base_branch {
-            Some(branch) => branch.to_string(),
-            None => current_branch(repo_root)?,
-        };
-        resolve_checkout_for_materialized_use(cwd, &base_branch)?;
-        Ok(Self::new(&base_branch, &base_branch, &base_branch))
-    }
 }
 
 pub(crate) fn is_explicit_ref(reference: &str) -> bool {
@@ -361,18 +348,6 @@ fn origin_head_branch(repo_root: &Path) -> Option<String> {
                 .strip_prefix("refs/remotes/origin/")
                 .map(String::from)
         })
-}
-
-fn current_branch(repo_root: &Path) -> Result<String, GitStartError> {
-    let branch = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map_err(GitStartError::Git)?
-        .trim()
-        .to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        Err(GitStartError::DetachedHead)
-    } else {
-        Ok(branch)
-    }
 }
 
 fn verify_commit(repo_root: &Path, rev: &str) -> bool {
