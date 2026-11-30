@@ -487,6 +487,55 @@ final class MarkdownLayoutTests: XCTestCase {
         return 0.2126 * linear(c.0) + 0.7152 * linear(c.1) + 0.0722 * linear(c.2)
     }
 
+    // MARK: - Disclosures
+
+    private func disclosure(_ attributes: String = "") -> MarkdownContent {
+        content("a\n\n<details\(attributes)><summary>Summary</summary>\n\nbody\n\n</details>\n\nb")
+    }
+
+    private func host(_ content: MarkdownContent, message: String) -> Host {
+        Host(MarkdownView(content: content).environment(\.markdownMessageID, message), width: 390)
+    }
+
+    func testADisclosureIsClosedUnlessTheSourceOpensIt() {
+        XCTAssertEqual(
+            host(disclosure(), message: "d-1").textViews.map(\.text), ["a", "Summary", "b"])
+        XCTAssertEqual(
+            host(disclosure(" open"), message: "d-1b").textViews.map(\.text),
+            ["a", "Summary", "body", "b"])
+    }
+
+    func testOpeningIsKeptOutsideTheRow() throws {
+        let content = disclosure()
+        guard case .summary(let text, _) = content.rows[1].kind else { return XCTFail("summary") }
+        let key = MarkdownExpansion.key(content.rows[1], text, messageID: "d-2")
+        let shown = host(content, message: "d-2")
+        MarkdownExpansion.shared.set(key, open: true)
+        shown.settle()
+        XCTAssertEqual(shown.textViews.map(\.text), ["a", "Summary", "body", "b"])
+        // A new view of the same message is open; another message is not.
+        XCTAssertEqual(host(content, message: "d-2").textViews.count, 4)
+        XCTAssertEqual(host(content, message: "d-3").textViews.count, 3)
+        MarkdownExpansion.shared.set(key, open: false)
+        shown.settle()
+        XCTAssertEqual(shown.textViews.map(\.text), ["a", "Summary", "b"])
+    }
+
+    func testTwoDisclosuresOpenSeparately() {
+        let one = "<details><summary>S</summary>b</details>"
+        let content = content("\(one)\n\n<details><summary></summary>c</details>\n\n\(one)")
+        let keys = content.rows.compactMap { row -> MarkdownExpansion.Key? in
+            guard case .summary(let text, _) = row.kind else { return nil }
+            return MarkdownExpansion.key(row, text, messageID: "d-4")
+        }
+        XCTAssertEqual(Set(keys).count, 3)
+    }
+
+    func testCollapsedBodiesStillCount() {
+        let indexes = disclosure().rows.flatMap { $0.texts.map(\.blockIndex) }
+        XCTAssertEqual(indexes, [0, 1, 2, 3])
+    }
+
     // MARK: - Spacing
 
     func testSpacingFollowsTheWebsCollapsedMargins() {

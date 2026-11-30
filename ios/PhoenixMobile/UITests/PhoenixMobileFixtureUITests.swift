@@ -332,7 +332,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             app.launch()
             XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
             XCTAssertTrue(element("markdown.code").exists || name == "XXXL")
-            for page in 1...(name == "XXXL" ? 12 : 5) {
+            for page in 1...(name == "XXXL" ? 14 : 6) {
                 attachScreenshot(named: "fixture-markdown-\(name)-\(page)")
                 app.swipeUp()
             }
@@ -431,6 +431,27 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(last.frame.minY, top, accuracy: 2, "the page moved")
         XCTAssertEqual(element("markdown.copyTable").frame.minX, copy.minX, accuracy: 2, "the page moved")
         attachScreenshot(named: "fixture-markdown-table-end")
+    }
+
+    func testADisclosureOpensAndCloses() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let button = app.buttons.matching(identifier: "markdown.disclosure").element(boundBy: 0)
+        for _ in 0..<16 where !(button.exists && button.isHittable) { app.swipeUp() }
+        XCTAssertTrue(button.isHittable)
+        XCTAssertEqual(button.value as? String, "Collapsed")
+        XCTAssertEqual(button.label, "Closed, with emphasis and code")
+        XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        let body = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Hidden until'")).firstMatch
+        XCTAssertFalse(body.exists)
+        attachScreenshot(named: "fixture-markdown-disclosure-closed")
+        button.tap()
+        XCTAssertTrue(body.waitForExistence(timeout: 5))
+        XCTAssertEqual(button.value as? String, "Expanded")
+        attachScreenshot(named: "fixture-markdown-disclosure-open")
+        button.tap()
+        XCTAssertTrue(body.waitForNonExistence(timeout: 5))
     }
 
     private func launchFixture(

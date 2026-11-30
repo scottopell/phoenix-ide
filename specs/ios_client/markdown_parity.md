@@ -118,6 +118,7 @@ Links and addresses:
   (`email-after-letter`).
 - A `www.` URL directly after a link or image may end elsewhere
   (`www-after-link-before-star`).
+- A link target with a control character, as from `&#13;`, is refused natively.
 - A bare URL after an escaped or markup-hidden `[` may link on one side only.
 - A paragraph of nothing but an empty link is an empty paragraph on the web and no
   block natively; neither has text (`empty-link-paragraph`).
@@ -174,6 +175,8 @@ Other:
   `empty-item-after-indented-code`, `ordered-list-after-indented-code-in-quote`).
 - Text: a definition in a later nested item after indented code may be used on one
   side only (`definition-in-item-after-indented-code`).
+- Text: an empty item nested in a list that interrupts a paragraph is its marker's
+  text on the web (`empty-item-in-list-after-paragraph`).
 - Text: an empty nested item in a list that interrupts a paragraph takes the next
   line on the web (`text-after-nested-item-in-paragraph`,
   `setext-after-nested-empty-item`).
@@ -195,7 +198,8 @@ Other:
   (`task-on-a-later-line`). A hard break directly after a task marker leaves a line
   break on the web (`task-before-hard-break`).
 - Text: a fence left open inside a list item keeps a trailing newline natively
-  (`fence-left-open-in-item`, `open-fence-in-task`, `indented-code-in-task-item`),
+  (`fence-left-open-in-item`, `open-fence-in-task`, `indented-code-in-task-item`,
+  `disclosure-77`),
   as does one in a quote (`fence-left-open-in-quote-with-blanks`).
 - Text: a table whose header ends in a backslash, has only an escaped pipe, or has
   one column and follows a line of text or a delimiter without a pipe is a paragraph
@@ -271,4 +275,15 @@ Other:
   feed or vertical tab (`definition-in-item-then-blanks`,
   `form-feed-after-definition`).
 
-Disclosures are shown as source where the native recognizer does not accept them.
+Disclosures:
+
+- A tag the web recognizes but does not accept is literal text on both sides. The web
+  renderer does not return on one that spans a line ending; the native client shows
+  it, with a space for the line ending.
+- Random malformed combinations of tags, fences, unfinished code spans and unfinished
+  titles may be accepted on one side only.
+- A message whose envelopes and surrounding text disagree about what owns a tag, or
+  that would take more than 32 times its length (at least 1 MiB) to search for root
+  blocks, shows its disclosures as source.
+- Text: a comment left open keeps its last line ending on the web
+  (`comment-left-open`).
