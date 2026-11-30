@@ -58,7 +58,8 @@
   pointer-events: none;
 }
 
-.conversation-panes[data-press="rail"] > .chat-main-area {
+.conversation-panes[data-press="rail"] > .chat-main-area,
+.conversation-panes[data-press="margin"] > .chat-main-area {
   /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
   -webkit-user-select: none;
   user-select: none;
@@ -79,11 +80,27 @@
   inset-block: 0;
   inset-inline-end: 0;
   width: var(--conversation-inset-end);
+  overflow: clip;
   pointer-events: none;
+}
+
+/* A boundary has no inner padding, so it stays above what reaches over it. */
+.conversation-panes[data-nav-surface="rail"] .conversation-history-boundary {
+  position: relative;
+  z-index: 1;
+}
+
+/* The gutter's 44px targets reach 8px over the row's own inner padding. */
+.conversation-margin-slot[data-conversation-margin="gutter"] {
+  width: calc(var(--conversation-inset-end) + 8px);
 }
 
 .conversation-margin-slot > * {
   pointer-events: auto;
+}
+
+.conversation-panes[data-press="transcript"] .conversation-margin-slot > * {
+  pointer-events: none;
 }
 
 @media (width > 1024px) {

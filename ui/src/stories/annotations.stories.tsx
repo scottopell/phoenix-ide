@@ -37,3 +37,11 @@ ManyAnnotations.storyName = '14-many-annotations';
 
 export const FocusedAnnotation = stateStory('15-focused-annotation');
 FocusedAnnotation.storyName = '15-focused-annotation';
+export const SameLine = stateStory('16-same-line');
+SameLine.storyName = '16-same-line';
+export const DenseEnd = stateStory('17-dense-end');
+DenseEnd.storyName = '17-dense-end';
+export const Unrendered = stateStory('18-unrendered');
+Unrendered.storyName = '18-unrendered';
+export const Popover = stateStory('19-popover');
+Popover.storyName = '19-popover';

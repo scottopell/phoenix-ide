@@ -681,6 +681,9 @@ AND keep prompts and the current row at a contrast of at least 4.5:1 in both the
 AND fade content that overflows the rail at its top and bottom edges, and keep its scrollbar hidden unless the rail is hovered, without the scrollbar changing the layout
 AND emphasize a pending question at rest, by text color alone and ahead of every row but the current one, as the only row so treated
 AND raise the rail's text, other than a pending question, one step of contrast while the pointer is over it or a row has keyboard-visible focus, moving and reflowing nothing
+AND scroll the rail independently of the transcript while keeping the current chapter, or the count row standing in for it, in view as chapters or the rail's size change; expanding or collapsing a group does not scroll the rail to it
+AND make every loaded chapter operable from the keyboard, directly or after expanding its group
+AND take the first measurement before the first paint
 
 WHEN a pointer rests on a rail row or a rail row receives keyboard-visible focus
 THE SYSTEM SHALL, after a short delay, show a supplementary card to the right of the rail with up to two lines of the row's prompt, up to three lines of the row's text, and its origin without opaque identifiers
@@ -700,9 +703,6 @@ THE SYSTEM SHALL select no transcript text
 
 WHEN the pointer wheel turns over the rail
 THE SYSTEM SHALL scroll only the rail, and scroll nothing once the rail has reached its end
-AND scroll the rail independently of the transcript while keeping the current chapter, or the count row standing in for it, in view as chapters or the rail's size change; expanding or collapsing a group does not scroll the rail to it
-AND make every loaded chapter operable from the keyboard, directly or after expanding its group
-AND take the first measurement before the first paint
 
 WHILE the rail is shown
 THE SYSTEM SHALL treat as one reply group every maximal run of assistant prose chapters with no other chapter, unloaded boundary or operator input between them, and SHALL NOT fold anything in the strip

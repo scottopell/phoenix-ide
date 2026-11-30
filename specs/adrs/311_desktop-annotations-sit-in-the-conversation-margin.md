@@ -29,6 +29,8 @@ Items are direct children of the slot, positioned relative to it, so native scro
 
 A press that begins on a margin item is its own press kind. Classifying it as a transcript press would make the item transparent to the pointer and lose its own click; leaving items opaque during a transcript press would end a selection outside its message and make it impossible to annotate.
 
+A marker's 44px target is wider than the 36px gutter. It reaches 8px to the left, over the message row's own inner padding, and the slot is that much wider. Reaching right is impossible: the scroller has no right padding, so an overhang there adds horizontal scroll. A context boundary has no inner padding, so it stays above the reach and a marker beside it keeps only the gutter's width.
+
 The popover is a portal to the body, because the transcript scroller's layout containment would clip and misplace it. It is not modal and follows its marker while the transcript scrolls or streams. `topmostEscape` is a stack, so a rail card opened over the popover returns Escape to it.
 
 Cards print the number and the comment, with the quotation only in the accessible description: it stands beside the card. Gutter markers replace the left number markers, which would repeat them. Beside cards the left markers stay, because stacking can move a card away from its passage.

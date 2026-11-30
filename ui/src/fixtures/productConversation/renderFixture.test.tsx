@@ -391,12 +391,14 @@ describe('ProductConversationFixture', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Add to message' }));
     }
     expect(draft).toHaveValue('Let’s keep the first version focused.');
+    fireEvent.click(screen.getByRole('button', { name: /^2 notes attached/ }));
     expect(screen.getByRole('button', { name: 'Edit annotation 2' })).toHaveTextContent('Strong idea; test deterministic state patterns.');
     fireEvent.click(screen.getByRole('button', { name: 'Edit annotation 1' }));
     expect(screen.getByRole('textbox', { name: 'Annotation 1 comment' })).toHaveValue('Preserve this guarantee.');
     fireEvent.change(screen.getByRole('textbox', { name: 'Annotation 1 comment' }), { target: { value: 'Preserve this guarantee, including cancellation.' } });
     expect(screen.getByRole('textbox', { name: 'Annotation 1 comment' })).toHaveValue('Preserve this guarantee, including cancellation.');
     expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     fireEvent.click(screen.getAllByRole('button', { name: 'Open message reviewer' })[0]!);
     const viewer = await screen.findByRole('dialog', { name: 'Message viewer: Agent message #2' });
@@ -428,7 +430,7 @@ describe('ProductConversationFixture', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add to message' }));
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
     if (sendFailure !== 'before-acceptance') {
-      await waitFor(() => expect(screen.queryByRole('button', { name: 'Edit annotation 1' })).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.queryByRole('button', { name: /notes? attached/ })).not.toBeInTheDocument());
       expect(draft).toHaveValue('');
       if (sendFailure === 'unacknowledged') {
         expect(await screen.findAllByRole('button', { name: 'Retry' })).not.toHaveLength(0);
@@ -436,10 +438,11 @@ describe('ProductConversationFixture', () => {
         act(() => window.dispatchEvent(new Event('product-conversation-fixture-acknowledge-last-send')));
       }
       await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument());
-      expect(screen.queryByRole('button', { name: 'Edit annotation 1' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /notes? attached/ })).not.toBeInTheDocument();
       expect(draft).toHaveValue('');
     } else {
       await screen.findByText('Fixture expansion rejected');
+      fireEvent.click(screen.getByRole('button', { name: /^1 note attached/ }));
       expect(screen.getByRole('button', { name: 'Edit annotation 1' })).toHaveTextContent('Acceptance race regression');
       expect(draft).toHaveValue('Let’s keep the first version focused.');
     }

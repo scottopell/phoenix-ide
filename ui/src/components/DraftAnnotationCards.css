@@ -6,57 +6,6 @@
   padding: 4px 12px 0;
 }
 
-.draft-annotation-heading {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 4px 4px;
-  color: var(--text-secondary);
-  font-size: 11px;
-  line-height: 18px;
-}
-
-.draft-annotation-scroller {
-  max-height: min(180px, 24dvh);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.draft-annotation-stack {
-  display: grid;
-  grid-auto-rows: 44px;
-  padding: 4px 4px 0;
-  overflow: clip;
-}
-
-.draft-annotation {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  height: 68px;
-  min-width: 0;
-  padding: 4px 10px 24px;
-  border: 1px solid var(--border-color);
-  border-left: 3px solid #dca72b;
-  border-radius: 10px 10px 0 0;
-  background: var(--bg-secondary);
-  color: var(--text-primary);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  box-shadow: 0 -2px 5px rgb(0 0 0 / 5%);
-}
-
-.draft-annotation:hover {
-  background: var(--bg-hover);
-}
-
-.draft-annotation.is-emphasized {
-  border-left-color: var(--accent-blue);
-  background: color-mix(in srgb, var(--accent-blue) 10%, var(--bg-secondary));
-}
-
 .annotation-source-markers {
   position: fixed;
   z-index: 5;
@@ -95,22 +44,10 @@
   color: white;
 }
 
-.annotation-source-marker sup { font-size: 8px; }
-
-.annotation-source-marker.is-emphasized:not(.is-listed) {
-  background: var(--accent-blue);
-  color: white;
-}
-
 .agent-text-block::highlight(phoenix-focused-annotation) {
   background-color: color-mix(in srgb, var(--accent-blue) 35%, transparent);
   text-decoration: underline;
   text-decoration-color: var(--accent-blue);
-}
-
-.draft-annotation:focus-visible {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -3px;
 }
 
 .draft-annotation-number {
@@ -125,11 +62,6 @@
   color: var(--text-secondary);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-}
-
-.draft-annotation.is-emphasized .draft-annotation-number {
-  background: var(--accent-blue);
-  color: white;
 }
 
 .draft-annotation-preview {
@@ -160,12 +92,6 @@
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 34px;
-}
-
-.draft-annotation > svg {
-  flex-shrink: 0;
-  margin-top: 10px;
-  color: var(--text-secondary);
 }
 
 .annotation-editor[open] {
@@ -389,4 +315,139 @@
   margin: 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.annotation-source-marker.is-faint {
+  background: none;
+  color: var(--text-secondary);
+}
+
+.draft-annotations.is-faint .draft-annotation-chip {
+  padding: 0 4px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--text-secondary);
+}
+
+.draft-annotations.is-faint .draft-annotation-chip:hover,
+.draft-annotations.is-faint .draft-annotation-chip:focus-visible {
+  color: var(--text-primary);
+}
+
+.annotation-margin-item {
+  position: absolute;
+  box-sizing: border-box;
+  inset-inline-start: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  text-align: start;
+  cursor: pointer;
+
+  /* A selection dragged here from the transcript must not extend into it. */
+  /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.annotation-card {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  width: 100%;
+  padding: 0 4px 0 12px;
+}
+
+.annotation-card-number {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.annotation-card-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.annotation-card-comment {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.annotation-card-state {
+  display: block;
+  font-size: 11px;
+}
+
+/* Numbers start on the passage's line, not in the middle of the target. */
+.annotation-marker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 44px;
+  padding-inline-start: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.annotation-card:hover,
+.annotation-card:focus-visible,
+.annotation-card.is-emphasized,
+.annotation-marker:hover,
+.annotation-marker:focus-visible,
+.annotation-marker[aria-expanded="true"],
+.annotation-marker > .is-emphasized {
+  color: var(--accent-blue);
+}
+
+.annotation-margin-item:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
+.annotation-popover {
+  position: fixed;
+  z-index: 20;
+  box-sizing: border-box;
+  width: min(340px, calc(100vw - 16px));
+  max-height: min(400px, calc(100dvh - 16px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
+  /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.annotation-popover-row {
+  display: flex;
+  box-sizing: border-box;
+  gap: 8px;
+  align-items: flex-start;
+  width: 100%;
+  min-height: 44px;
+  padding: 4px 12px;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.annotation-popover-row:hover { background: var(--bg-hover); }
+
+.annotation-popover-row:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
 }

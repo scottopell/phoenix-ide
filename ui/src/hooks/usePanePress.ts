@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 
 const RAIL_SURFACES = '.conversation-rail, .conversation-rail-card';
+const MARGIN_SURFACES = '.annotation-margin-item, .annotation-popover';
 
 /** Marks the pane with the side a mouse or pen press began on, for as long as
  *  the press lasts. Written to the DOM directly: it must apply before the
@@ -17,6 +18,7 @@ export function usePanePress(pane: HTMLElement | null): void {
       end();
       if (event.pointerType === 'touch' || event.button !== 0 || !(event.target instanceof Element)) return;
       if (event.target.closest(RAIL_SURFACES)) pane.dataset['press'] = 'rail';
+      else if (event.target.closest(MARGIN_SURFACES)) pane.dataset['press'] = 'margin';
       else if (event.target.closest('#messages') && pane.contains(event.target)) pane.dataset['press'] = 'transcript';
     };
     const move = (event: PointerEvent) => { if (event.buttons === 0) end(); };

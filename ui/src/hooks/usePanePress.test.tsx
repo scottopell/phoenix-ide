@@ -10,10 +10,11 @@ function Harness() {
     <>
       <div ref={setPane} data-testid="pane">
         <nav className="conversation-rail"><button type="button">row</button></nav>
-        <div id="messages"><p>text</p></div>
+        <div id="messages"><p>text</p><button type="button" className="annotation-margin-item"><span>item</span></button></div>
         <button type="button">other</button>
       </div>
       <div className="conversation-rail-card">card</div>
+      <div className="annotation-popover"><button type="button">popover row</button></div>
       <p>outside</p>
     </>
   );
@@ -24,7 +25,7 @@ const state = () => screen.getByTestId('pane').dataset['press'];
 afterEach(cleanup);
 
 describe('usePanePress', () => {
-  it.each([['text', 'transcript'], ['row', 'rail'], ['card', 'rail'], ['other', undefined], ['outside', undefined]])('a press on %s is %s', (text, expected) => {
+  it.each([['text', 'transcript'], ['row', 'rail'], ['card', 'rail'], ['item', 'margin'], ['popover row', 'margin'], ['other', undefined], ['outside', undefined]])('a press on %s is %s', (text, expected) => {
     render(<Harness />);
     press(text);
     expect(state()).toBe(expected);
@@ -56,6 +57,15 @@ describe('usePanePress', () => {
     fireEvent.pointerMove(screen.getByText('text'), { buttons: 1 });
     expect(state()).toBe('transcript');
     fireEvent.pointerMove(screen.getByText('row'), { buttons: 0 });
+    expect(state()).toBeUndefined();
+  });
+
+  it('ends a margin press whose release was lost', () => {
+    render(<Harness />);
+    press('item');
+    fireEvent.pointerMove(screen.getByText('text'), { buttons: 1 });
+    expect(state()).toBe('margin');
+    fireEvent.pointerMove(screen.getByText('text'), { buttons: 0 });
     expect(state()).toBeUndefined();
   });
 

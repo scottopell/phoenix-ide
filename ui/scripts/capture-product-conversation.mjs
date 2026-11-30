@@ -600,9 +600,9 @@ async function assertSelectionOverRail(page, id, width, theme, pill) {
 }
 
 async function assertReactionsOverRail(page, id, theme) {
-  for (const [width, height] of [[1100, 800], [1600, 1000]]) {
+  for (const [width, height, margin] of [[1100, 800, 'gutter'], [1600, 1000, 'cards']]) {
     await page.setViewportSize({ width, height });
-    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, width >= 1280 ? 'cards' : 'gutter');
+    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, margin);
     await page.waitForTimeout(300);
     await assertSelectionOverRail(page, id, width, theme, true);
   }
@@ -754,9 +754,9 @@ async function assertRailGrouping(page, id, viewport, outDir, theme) {
       maxScroll: trail.scrollHeight - trail.clientHeight,
     };
   });
-  for (const [width, height] of [[1100, 800], [1600, 1000]]) {
+  for (const [width, height, margin] of [[1100, 800, 'gutter'], [1600, 1000, 'cards']]) {
     await page.setViewportSize({ width, height });
-    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, width >= 1280 ? 'cards' : 'gutter');
+    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, margin);
     // Put a folded reply at the top of the transcript.
     await page.locator('#messages').evaluate(element => { element.scrollTop = element.scrollHeight * 0.62; });
     await settle();
@@ -808,12 +808,12 @@ async function assertRailGrouping(page, id, viewport, outDir, theme) {
 // Every navigation tier, independent of the matrix viewport (REQ-CONV-023).
 async function assertNavigationSurface(page, id, viewport, outDir, theme) {
   if (viewport.isMobile && viewport.width !== 390) return;
-  const sizes = viewport.isMobile ? [[390, 844]] : [[1024, 768], [1100, 800], [1600, 1000]];
-  for (const [width, height] of sizes) {
+  const sizes = viewport.isMobile ? [[390, 844]] : [[1024, 768], [1100, 800, 'gutter'], [1600, 1000, 'cards']];
+  for (const [width, height, margin] of sizes) {
     await page.setViewportSize({ width, height });
     const expected = width <= 1024 || id === 'rail-navigation-narrow-pane'
       ? { surface: 'strip', margin: null }
-      : { surface: 'rail', margin: width >= 1280 ? 'cards' : 'gutter' };
+      : { surface: 'rail', margin };
     await page.waitForFunction(({ surface, margin }) => document.querySelector('.conversation-panes')?.dataset.navSurface === surface
       && (document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin ?? null) === margin, expected);
     await page.waitForFunction(() => document.querySelector('#conversation-nav-trail [data-active="true"]'));
