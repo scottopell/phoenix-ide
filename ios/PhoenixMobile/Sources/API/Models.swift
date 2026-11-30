@@ -49,6 +49,22 @@ struct Conversation: Codable, Identifiable, Equatable, Hashable, Sendable {
     var transcript_generation: Int64?
     // additive-optional: older persisted rows omit role; nil is correct.
     var runtime_role: String?
+    /// The server response that supplied `product_conversation_id`, set when a
+    /// row is built from one. Conversation payloads never carry it.
+    // additive-optional: rows cached before the field have none, and
+    // `serverIdentity` then accepts only an identity that differs from the row.
+    var identity_source: String?
+
+    static let listIdentitySource = "list"
+
+    /// The ProductConversation identity a server response supplied. A row id
+    /// standing in for a missing identity is not one, and after the migration
+    /// that kept root row ids as identities, equality cannot tell them apart.
+    var serverIdentity: String? {
+        guard let product_conversation_id else { return nil }
+        return identity_source != nil || product_conversation_id != id
+            ? product_conversation_id : nil
+    }
 
     /// ProductConversation aggregate identity when present; transcript-row
     /// fallback preserves compatibility with cached legacy rows.
@@ -59,6 +75,13 @@ struct Conversation: Codable, Identifiable, Equatable, Hashable, Sendable {
     var transcriptRowIdentity: String { id }
 
     var isCoordinator: Bool { runtime_role == "coordinator" }
+
+    func adopting(_ identity: String, source: String?) -> Conversation {
+        var copy = self
+        copy.product_conversation_id = identity
+        copy.identity_source = source
+        return copy
+    }
 
     /// `state` is a discriminated union on the wire — either a bare string
     /// or `{ "type": "...", ... }`. Both shapes collapse to the type name.

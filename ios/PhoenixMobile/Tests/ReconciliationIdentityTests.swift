@@ -177,6 +177,21 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertEqual(Outbox.storedContents(conversationId: "R"), .empty)
     }
 
+    func testRowUpsertedAfterTheListNamedItJoinsThatConversation() async throws {
+        let model = AppModel()
+        await reconcile(model, products: [("product-X", "X", "X")])
+        model.listStore.upsert(try row("X", state: "idle"))
+        XCTAssertEqual(model.listStore.conversations.map(\.aggregateIdentity), ["product-X"])
+        await reconcileContinued(model)
+        model.listStore.upsert(try row("X", state: "idle"))
+        XCTAssertEqual(model.listStore.conversations.map(\.id), ["Y"])
+    }
+
+    private func reconcileContinued(_ model: AppModel) async {
+        model.foregrounded()
+        await reconcile(model, products: [("product-X", "Y", "X")])
+    }
+
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
         let model = AppModel()
         await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])

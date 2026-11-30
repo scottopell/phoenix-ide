@@ -432,12 +432,11 @@ final class AppModel {
 
     private func mergeAggregateProjection(
         existing: Conversation,
-        liveUpdate: Conversation,
-        aggregateIdentity: String
+        liveUpdate: Conversation
     ) -> Conversation {
         Conversation(
             id: existing.id == liveUpdate.id ? liveUpdate.id : existing.id,
-            product_conversation_id: aggregateIdentity,
+            product_conversation_id: existing.product_conversation_id,
             chain_root_id: existing.chain_root_id,
             slug: existing.slug,
             title: existing.title,
@@ -457,7 +456,8 @@ final class AppModel {
             presentation_mode: liveUpdate.presentation_mode,
             requires_action: liveUpdate.requires_action,
             transcript_generation: liveUpdate.transcript_generation,
-            runtime_role: existing.runtime_role ?? liveUpdate.runtime_role)
+            runtime_role: existing.runtime_role ?? liveUpdate.runtime_role,
+            identity_source: existing.identity_source)
     }
 
     private func handleSessionConversationUpdate(_ conversation: Conversation, transcriptRowId: String) {
@@ -470,8 +470,7 @@ final class AppModel {
         listStore.upsert(
             mergeAggregateProjection(
                 existing: existing,
-                liveUpdate: conversation,
-                aggregateIdentity: aggregateIdentity))
+                liveUpdate: conversation))
     }
 
     private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
@@ -1491,6 +1490,7 @@ final class AppModel {
     private func removeProductHistoryLocally(
         productConversationId: String,
         transcriptIds: Set<String>,
+        protectedTranscriptIds: Set<String> = [],
         startedGeneration: Int,
         tombstonesInstalled: (() -> Void)? = nil
     ) async -> Bool {
@@ -1508,6 +1508,7 @@ final class AppModel {
                 productConversationId: productConversationId) ? transcriptId : nil
         })
         let allTranscriptIds = transcriptIds.union(retainedTranscriptIds)
+            .subtracting(protectedTranscriptIds)
         deletedProductHistoryIds.insert(productConversationId)
         deletedProductHistoryIds.formUnion(allTranscriptIds)
         tombstonesInstalled?()
@@ -1804,9 +1805,10 @@ final class AppModel {
             && row.transcriptRowIdentity != rememberedCoordinatorTranscriptId
             && !coordinatorAggregateIds.contains(row.aggregateIdentity)
         {
-            add(aggregateId: row.aggregateIdentity, transcriptId: row.transcriptRowIdentity)
-            for transcriptId in listStore.transcriptRowIds(forAggregateId: row.aggregateIdentity) {
-                add(aggregateId: row.aggregateIdentity, transcriptId: transcriptId)
+            guard let aggregateId = row.serverIdentity else { continue }
+            add(aggregateId: aggregateId, transcriptId: row.transcriptRowIdentity)
+            for transcriptId in listStore.transcriptRowIds(forAggregateId: aggregateId) {
+                add(aggregateId: aggregateId, transcriptId: transcriptId)
             }
         }
         for name in DiskStore.listNames(prefix: "product-history-") {
@@ -1829,13 +1831,27 @@ final class AppModel {
             guard transcriptId != rememberedCoordinatorTranscriptId,
                   cached?.isCoordinator != true
             else { continue }
-            let aggregateId = listStore.aggregateId(forTranscriptRowId: transcriptId)
-                ?? cached?.product_conversation_id
+            let aggregateId = listStore.serverAggregateId(forTranscriptRowId: transcriptId)
+                ?? cached?.serverIdentity
             if let aggregateId, !coordinatorAggregateIds.contains(aggregateId) {
                 add(aggregateId: aggregateId, transcriptId: transcriptId)
             }
         }
         return owned
+    }
+
+    /// Rows that the applied list, or a known server relation, places in a
+    /// conversation the list still has (REQ-IOS-005).
+    private func rowsInSurvivingAggregates(_ fresh: [Conversation]) -> Set<String> {
+        let placed = ConversationListStore.rowsPlaced(by: fresh)
+        var rows = Set(placed.keys)
+        for aggregateId in Set(placed.values) {
+            rows.formUnion(listStore.transcriptRowIds(forAggregateId: aggregateId))
+            rows.formUnion(
+                cachedProductHistory(productConversationId: aggregateId)?
+                    .snapshot.segments.map(\.transcript_row_id) ?? [])
+        }
+        return rows
     }
 
     nonisolated static func removedAggregateIds(
@@ -1989,10 +2005,12 @@ final class AppModel {
                 ConversationState.parse(row.state).isProvisioningCreationShell
                     ? row.aggregateIdentity : nil
             }))
-        for aggregateId in removed.sorted() {
+        let surviving = rowsInSurvivingAggregates(fresh)
+        for aggregateId in removed.sorted() where !surviving.contains(aggregateId) {
             guard await removeProductHistoryLocally(
                 productConversationId: aggregateId,
                 transcriptIds: locallyOwned[aggregateId] ?? [],
+                protectedTranscriptIds: surviving,
                 startedGeneration: startedGeneration)
             else { return false }
         }
@@ -2016,11 +2034,10 @@ final class AppModel {
     }
 
     func integrateBackgroundConversationUpdate(existing: Conversation, update: Conversation) -> Conversation {
-        if let aggregateIdentity = existing.product_conversation_id {
+        if existing.product_conversation_id != nil {
             return mergeAggregateProjection(
                 existing: existing,
-                liveUpdate: update,
-                aggregateIdentity: aggregateIdentity)
+                liveUpdate: update)
         }
         return update
     }
