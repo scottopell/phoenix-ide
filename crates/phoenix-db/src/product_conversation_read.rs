@@ -1741,6 +1741,10 @@ impl Database {
             .bind(before.map(|(ordinal, _, _)| *ordinal))
             .fetch_all(&mut *connection)
             .await?;
+        debug_assert!(
+            transcripts.windows(2).all(|pair| pair[0].1 > pair[1].1),
+            "conversations_require_single_product_root_on_insert/_on_update give each ordinal one member"
+        );
         let mut rows = Vec::new();
         for (transcript_row_id, ordinal) in transcripts {
             let remaining = limit - rows.len();
@@ -2793,6 +2797,7 @@ mod tests {
         db: &Database,
         product_id: &str,
         before: Option<&(i64, i64, String)>,
+        ceilings: Option<&[ProductConversationSegmentCeiling]>,
     ) -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         let mut connection = db.pool.acquire().await.unwrap();
@@ -2810,7 +2815,7 @@ mod tests {
             &mut connection,
             &ProductConversationId::parse(product_id).unwrap(),
             before.cloned(),
-            None,
+            ceilings,
             51,
         )
         .await
@@ -2831,9 +2836,29 @@ mod tests {
         for per_member in [60, 2_000] {
             let (db, root) = message_chain_fixture(per_member).await;
             let product = root.product_conversation_id.as_str();
-            first_page.push(message_page_vm_steps(&db, product, None).await);
-            let cursor = (1, per_member - 5, format!("perf-1-{}", per_member - 5));
-            older_page.push(message_page_vm_steps(&db, product, Some(&cursor)).await);
+            first_page.push(message_page_vm_steps(&db, product, None, None).await);
+            let ceilings: Vec<_> = full_message_page_rows(
+                &mut *db.pool.acquire().await.unwrap(),
+                ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
+                product,
+                None,
+                None,
+                per_member * 3,
+            )
+            .await
+            .iter()
+            .filter(|row| row["sequence_id"] == per_member)
+            .map(|row| ProductConversationSegmentCeiling {
+                transcript_row_id: row["conversation_id"].as_str().unwrap().to_owned(),
+                tail_sequence_id: per_member,
+                tail_message_id: Some(row["message_id"].as_str().unwrap().to_owned()),
+            })
+            .collect();
+            assert_eq!(ceilings.len(), 3);
+            // The same distance from the start at both sizes: only a seek reaches it in equal work.
+            let cursor = (1, 55, "perf-1-55".to_string());
+            older_page
+                .push(message_page_vm_steps(&db, product, Some(&cursor), Some(&ceilings)).await);
         }
         for pages in [first_page, older_page] {
             assert!(
