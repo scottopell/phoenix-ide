@@ -6484,7 +6484,6 @@ impl RuntimeManager {
                 )
             }
         } else {
-            use crate::db::ConvMode;
             if is_coordinator {
                 let coordinator_catalog =
                     crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(
