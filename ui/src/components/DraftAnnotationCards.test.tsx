@@ -323,12 +323,15 @@ describe('compact annotation chip and sheet', () => {
     at(screen.getByRole('button', { name: 'Done' }), 340, 680);
     at(screen.getByRole('button', { name: 'Remove annotation 2' }), 344, 684);
     expect(draft.getSnapshot()).toHaveLength(2);
-    at(screen.getByRole('button', { name: 'Remove annotation 2' }), 364, 740);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove annotation 2' }), { clientX: 340, clientY: 680, detail: 1 });
+    expect(draft.getSnapshot()).toHaveLength(2);
+    fireEvent.pointerDown(row(1), { clientX: 40, clientY: 300 });
+    at(screen.getByRole('button', { name: 'Remove annotation 2' }), 340, 680);
     expect(draft.getSnapshot()).toHaveLength(1);
     at(row(1), 40, 300);
     at(screen.getByRole('button', { name: 'Done' }), 340, 680);
     fireEvent.keyDown(row(1), { key: 'Tab' });
-    fireEvent.click(screen.getByRole('button', { name: 'Remove annotation 1' }), { detail: 0 });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove annotation 1' }), { clientX: 340, clientY: 680, detail: 1 });
     expect(draft.getSnapshot()).toHaveLength(0);
   });
 
@@ -439,6 +442,9 @@ describe('crossing the compact boundary', () => {
     await cross(1440);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(row(2)).toHaveFocus();
+    await cross(390);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(chip()).toHaveFocus();
   });
 
   it('moves focus between a strip and the chip', async () => {
@@ -457,5 +463,8 @@ describe('crossing the compact boundary', () => {
     act(() => screen.getByRole('textbox', { name: 'Message' }).focus());
     await cross(390);
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveFocus();
+    act(() => screen.getByRole('textbox', { name: 'Message' }).blur());
+    await cross(1440);
+    expect(document.body).toHaveFocus();
   });
 });

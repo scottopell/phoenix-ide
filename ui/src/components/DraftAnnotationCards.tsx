@@ -189,7 +189,7 @@ function AnnotationSheet({ draft, annotations, disabled, initialId, onClose, onF
                   cancel();
                   const adjacent = annotations[index + 1] ?? annotations[index - 1];
                   const next = adjacent && scroller.current?.querySelector<HTMLElement>(`[data-annotation-id="${adjacent.id}"] .annotation-sheet-edit`);
-                  (next ?? done.current)?.focus({ preventScroll: event.detail > 0 });
+                  next?.focus({ preventScroll: event.detail > 0 });
                   setRemovedIds(new Set(removedIds).add(annotation.id));
                   draft.remove(annotation.id);
                 }}>
