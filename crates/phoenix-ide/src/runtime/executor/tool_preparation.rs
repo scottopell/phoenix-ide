@@ -4,11 +4,9 @@ use super::{
     ToolResult,
 };
 use crate::runtime::deny_gate::{CheckedToolCall, DenyGate};
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use std::{future::Future, sync::Arc};
+use tokio::{sync::Semaphore, task::JoinHandle};
+use tracing::Instrument as _;
 
 pub(super) struct DispatchSelection {
     runtime: uuid::Uuid,
@@ -106,7 +104,49 @@ impl From<PreparedOrdinaryTool> for PreparedTool {
     }
 }
 
-type PreparationFuture<P> = Pin<Box<dyn Future<Output = Result<P, String>> + Send>>;
+/// A preparation read that makes progress whether or not its owner is polling it,
+/// and is aborted when that owner drops it.
+struct PreparationRead<P>(JoinHandle<Result<P, String>>);
+
+impl<P: Send + 'static> PreparationRead<P> {
+    fn spawn(
+        admission: Option<Arc<Semaphore>>,
+        read: impl Future<Output = Result<P, String>> + Send + 'static,
+    ) -> Self {
+        Self(tokio::spawn(
+            async move {
+                let _admitted = match admission {
+                    Some(admission) => Some(
+                        admission
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| "tool preparation admission closed".to_string())?,
+                    ),
+                    None => None,
+                };
+                read.await
+            }
+            .in_current_span(),
+        ))
+    }
+
+    async fn finish(&mut self) -> Result<P, String> {
+        match (&mut self.0).await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // Only this owner's drop or runtime teardown aborts the read.
+                Err(_) => std::future::pending().await,
+            },
+        }
+    }
+}
+
+impl<P> Drop for PreparationRead<P> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub(super) struct ToolPreparation<P = PreparedTool> {
     selection: Arc<DispatchSelection>,
@@ -121,7 +161,7 @@ enum PreparationFailureBoundary {
 }
 
 enum PreparationPhase<P> {
-    Reading(Mutex<PreparationFuture<P>>),
+    Reading(PreparationRead<P>),
     Interrupted,
     NoRead,
 }
@@ -136,27 +176,23 @@ pub(super) struct PreparationObservation<P = PreparedTool> {
     result: PreparationDisposition<P>,
 }
 
-impl<P> ToolPreparation<P> {
+impl<P: Send + 'static> ToolPreparation<P> {
     fn reading(
         selection: Arc<DispatchSelection>,
         failure_boundary: PreparationFailureBoundary,
+        admission: Option<Arc<Semaphore>>,
         read: impl Future<Output = Result<P, String>> + Send + 'static,
     ) -> Self {
         Self {
             selection,
             failure_boundary,
-            phase: PreparationPhase::Reading(Mutex::new(Box::pin(read))),
+            phase: PreparationPhase::Reading(PreparationRead::spawn(admission, read)),
         }
     }
 
     pub(super) async fn observe(&mut self) -> PreparationObservation<P> {
         let result = match &mut self.phase {
-            PreparationPhase::Reading(read) => PreparationDisposition::Ready(
-                read.get_mut()
-                    .expect("exclusive tool preparation future")
-                    .as_mut()
-                    .await,
-            ),
+            PreparationPhase::Reading(read) => PreparationDisposition::Ready(read.finish().await),
             PreparationPhase::Interrupted => PreparationDisposition::Interrupted,
             PreparationPhase::NoRead => std::future::pending().await,
         };
@@ -220,7 +256,12 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
             (catalog, builtin_model),
             self_goal,
         );
-        ToolPreparation::reading(selection, failure_boundary, read)
+        ToolPreparation::reading(
+            selection,
+            failure_boundary,
+            self.storage.tool_preparation_admission(),
+            read,
+        )
     }
 
     fn make_ordinary_tool_preparation(
@@ -233,7 +274,12 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
             Arc::clone(&selection),
             self.preparation_surface(&selection),
         );
-        ToolPreparation::reading(selection, failure_boundary, read)
+        ToolPreparation::reading(
+            selection,
+            failure_boundary,
+            self.storage.tool_preparation_admission(),
+            read,
+        )
     }
 
     fn preparation_surface(&self, selection: &DispatchSelection) -> LlmToolSurface {

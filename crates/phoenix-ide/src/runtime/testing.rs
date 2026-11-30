@@ -215,24 +215,34 @@ type PreparationReadGate = (
 );
 
 #[derive(Default)]
-struct PreparationReadBarrier(Mutex<Option<PreparationReadGate>>);
+struct PreparationReadBarrier(Mutex<Option<(usize, PreparationReadGate)>>);
 
 impl PreparationReadBarrier {
     fn hold(
         &self,
+        after: usize,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
         let (started, entered) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
-        *self.0.lock().unwrap() = Some((started, wait));
+        *self.0.lock().unwrap() = Some((after, (started, wait)));
         (entered, release)
     }
 
     async fn wait(&self) -> Result<(), String> {
-        let gate = self.0.lock().unwrap().take();
-        if let Some((started, release)) = gate {
+        let gate = {
+            let mut slot = self.0.lock().unwrap();
+            match slot.as_mut() {
+                Some((after, _)) if *after > 0 => {
+                    *after -= 1;
+                    None
+                }
+                _ => slot.take(),
+            }
+        };
+        if let Some((_, (started, release))) = gate {
             let _ = started.send(());
             release
                 .await
@@ -271,7 +281,7 @@ impl MockToolExecutor {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.definitions_gate.hold()
+        self.definitions_gate.hold(0)
     }
 
     /// Add a tool with a predefined output
@@ -832,7 +842,17 @@ impl InMemoryStorage {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.tool_policy_read_gate.hold()
+        self.tool_policy_read_gate.hold(0)
+    }
+
+    /// Hold the second read from now: the sibling after the first.
+    pub fn hold_second_tool_policy_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        self.tool_policy_read_gate.hold(1)
     }
 
     pub fn hold_next_tool_scope_read(
@@ -841,7 +861,17 @@ impl InMemoryStorage {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.tool_scope_read_gate.hold()
+        self.tool_scope_read_gate.hold(0)
+    }
+
+    /// Hold the second read from now: the sibling after the first.
+    pub fn hold_second_tool_scope_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        self.tool_scope_read_gate.hold(1)
     }
 
     pub fn hold_next_self_goal_read(
@@ -850,7 +880,7 @@ impl InMemoryStorage {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.self_goal_read_gate.hold()
+        self.self_goal_read_gate.hold(0)
     }
 
     pub fn gate_tracking_observation(
@@ -2859,6 +2889,10 @@ impl StateStore for InMemoryStorage {
     ) -> Result<Vec<phoenix_llm::ToolDefinition>, String> {
         Err("local tool discovery requires the durable SQLite test store".into())
     }
+    fn tool_preparation_admission(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        None
+    }
+
     async fn load_tool_admission_policy(
         &self,
         conversation_id: &str,

@@ -494,7 +494,7 @@ async fn rejected_cancel_checkpoint_revokes_read_without_false_completion_or_lat
     let call = bash("cancel-persist", "git status --short");
     let mut runtime = runtime_for(call.clone()).await;
     selected(&mut runtime, "original", &call);
-    let (entered, release) = runtime.storage.hold_next_tool_policy_read();
+    let (entered, mut release) = runtime.storage.hold_next_tool_policy_read();
     runtime
         .execute_effect(Effect::ExecuteTool { tool: call })
         .await
@@ -515,10 +515,9 @@ async fn rejected_cancel_checkpoint_revokes_read_without_false_completion_or_lat
         .unwrap_err();
     assert!(error.contains("injected state update failure"));
     assert!(matches!(runtime.state, ConvState::ToolExecuting { .. }));
-    assert!(
-        release.send(Ok(())).is_err(),
-        "read was revoked despite the rejected checkpoint"
-    );
+    tokio::time::timeout(Duration::from_secs(10), release.closed())
+        .await
+        .expect("read was revoked despite the rejected checkpoint");
     assert!(
         runtime
             .observe_tool_preparation_for_test()
@@ -715,3 +714,5 @@ async fn later_policy_read_failure_preserves_required_completion_fail_stop() {
 async fn later_scope_read_failure_preserves_required_completion_fail_stop() {
     required_read_failure_stops_the_owning_actor(RequiredRead::Scope).await;
 }
+
+mod read_task;
