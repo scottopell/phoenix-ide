@@ -10,6 +10,25 @@ export const stockFactory = resolve(root, 'ui/src/hooks/conversationViewReporter
 export const controlledFactory = resolve(root, 'ui/qualification/conversationViewReporterFactory.controlled.ts');
 const sha256 = (data: string | Uint8Array) => createHash('sha256').update(data).digest('hex');
 const local = (path: string) => relative(root, path).replace(/\\/g, '/');
+
+export const GIT_TIMEOUT_MS = 60_000;
+export function buildGit(args: string[], cwd: string, timeout = GIT_TIMEOUT_MS): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', timeout }).trim();
+}
+export function frontendSource(cwd: string, production: boolean, timeout = GIT_TIMEOUT_MS): { revision: string | null; dirty: boolean } {
+  try {
+    return {
+      revision: buildGit(['rev-parse', 'HEAD'], cwd, timeout),
+      dirty: buildGit(['status', '--porcelain'], cwd, timeout).length > 0,
+    };
+  } catch (error) {
+    if (production && (error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+      throw new Error(`git did not report the build source within ${timeout} ms; refusing a production build with unknown source`);
+    }
+    return { revision: null, dirty: true };
+  }
+}
+
 export function viewReporterBuild(controlled = false): Plugin {
   const canonicalOutput = resolve(root, controlled ? 'ui/dist-controlled-functional' : 'ui/dist');
   let output = canonicalOutput;
@@ -76,7 +95,7 @@ export function viewReporterBuild(controlled = false): Plugin {
         expected[resolve(output, '.gitkeep')] = sha256('');
         const actual = inventory(output);
         if (JSON.stringify(Object.keys(actual).sort()) !== JSON.stringify(Object.keys(expected).sort()) || Object.entries(expected).some(([path, digest]) => actual[path] !== digest)) throw new Error('final artifact inventory or bytes mismatch');
-        const git = (args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', timeout: 1000 }).trim();
+        const git = (args: string[]) => buildGit(args, root);
         const dirty = git(['status', '--porcelain', '--untracked-files=normal']).length > 0;
         if (controlled && dirty) throw new Error('controlled artifact requires clean pinned source');
         const source = git(['rev-parse', 'HEAD']);
