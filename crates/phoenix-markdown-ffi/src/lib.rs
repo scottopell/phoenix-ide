@@ -3,6 +3,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+// A parser panic is caught to show the message as source, which takes unwinding.
+// This holds whichever of a profile, the build script or RUSTFLAGS sets it.
+#[cfg(not(panic = "unwind"))]
+compile_error!("phoenix-markdown-ffi must be built with panic = \"unwind\"");
+
 pub mod encode;
 
 use std::panic::catch_unwind;

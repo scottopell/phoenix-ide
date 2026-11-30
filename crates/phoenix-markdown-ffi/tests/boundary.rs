@@ -147,3 +147,20 @@ proptest! {
         prop_assert_eq!(call(source.as_ptr(), source.len()), 0);
     }
 }
+
+#[test]
+fn a_message_the_parser_panics_on_crosses_as_source() {
+    let source = "> - [r]: u\n>       \n\nx";
+    let expected = phoenix_markdown::Document {
+        blocks: vec![phoenix_markdown::Block::Source(phoenix_markdown::Text {
+            string: source.to_owned(),
+            block_index: Some(0),
+            ..Default::default()
+        })],
+        next_block_index: 1,
+    };
+    assert_eq!(
+        phoenix_markdown_ffi::parse_bytes(source.as_bytes(), 0),
+        Ok(phoenix_markdown_ffi::encode::document(&expected))
+    );
+}
