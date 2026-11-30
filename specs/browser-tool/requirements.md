@@ -482,7 +482,7 @@ AND SHALL treat those identities as unknown when any of them differs or cannot b
 
 WHILE a startup sweep is running
 THE SYSTEM SHALL serve other requests and shutdown signals
-AND SHALL delay launches for a bounded time only.
+AND SHALL have a launch wait for the sweep, for a bounded time only, before it inspects its profile.
 
 THE SYSTEM SHALL bound every wait for the launch lock and every wait of the sweep other than file deletion
 AND SHALL NOT delay process exit for either

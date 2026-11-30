@@ -345,6 +345,8 @@ impl LaunchSlot {
     }
 
     async fn initialize(&self, state: &mut LaunchState) -> Result<(), BrowserError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.records.wait_for_sweep().await;
         self.prepare_existing_profile()?;
         #[cfg(test)]
         let fault = self.fault.lock().unwrap().clone();
@@ -1011,6 +1013,31 @@ pub(super) mod tests {
             ..BrowserSessionManager::default()
         };
         (Arc::new(manager), fault)
+    }
+
+    /// The profile would refuse the launch, but the sweep is removing it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_launch_judges_its_profile_only_after_a_running_sweep() {
+        let (mut manager, fault) = manager_with_fault(true);
+        Arc::get_mut(&mut manager).unwrap().profile_policy = ProfilePolicy::StableScope;
+        let scope = scope();
+        let profile = user_data_dir_for_key(&manager.tmp_root, &scope.stable_key());
+        std::fs::create_dir_all(&profile).unwrap();
+        let sweep = manager.launch_records.hold_sweep().await;
+        let launching = manager.clone();
+        let launch = tokio::spawn(async move { launching.get_session(&scope).await.map(drop) });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            manager.launch_records.launch_is_waiting(),
+        )
+        .await
+        .expect("the launch waits for the sweep before judging its profile");
+        std::fs::remove_dir(&profile).unwrap();
+        drop(sweep);
+        let error = launch.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("injected opaque launch error"), "{error}");
+        assert_eq!(fault.attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

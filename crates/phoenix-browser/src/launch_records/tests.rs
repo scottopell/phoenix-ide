@@ -325,29 +325,101 @@ fn a_takeover_from_another_scope_spares_the_profile() {
     assert!(profile.exists());
 }
 
+/// Rewrites a record as one from a newer build, valid in every other respect.
+fn make_newer(fixture: &Fixture, uuid: &str) {
+    let path = fixture.records.path(uuid);
+    let mut record: LaunchRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record.version += 1;
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
 #[test]
-fn an_unrecognized_record_for_the_profile_spares_it() {
-    for claim in [
-        None,
-        Some(serde_json::json!({"version": RECORD_VERSION + 1})),
+fn a_valid_record_of_another_version_is_not_acted_on() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    let mut chrome = Process::using(&profile);
+    fixture.record("newer", &profile, dead(), Some(chrome.identity()));
+    make_newer(&fixture, "newer");
+    assert_eq!(fixture.records.reclaim_abandoned().unwrap(), []);
+    assert!(chrome.is_running() && profile.exists());
+    assert!(fixture.records.path("newer").exists());
+}
+
+#[test]
+fn a_valid_record_of_another_version_blocks_deletion_of_its_profile() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), None);
+    fixture.record("newer", &profile, dead(), None);
+    make_newer(&fixture, "newer");
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("an unrecognized record may claim the profile")
+    );
+    assert!(profile.exists() && fixture.records.path("a").exists());
+}
+
+#[test]
+fn an_illegible_record_blocks_deletion() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), None);
+    std::fs::write(fixture.records.path("other"), b"not json").unwrap();
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("an unrecognized record may claim the profile")
+    );
+    assert!(profile.exists());
+}
+
+#[test]
+fn a_helper_whose_arguments_are_one_joined_string_names_its_profile() {
+    let profile = std::path::Path::new("/tmp/a b/phoenix-chrome-1");
+    for argument in [
+        "--user-data-dir=/tmp/a b/phoenix-chrome-1",
+        "/opt/chrome --type=renderer --user-data-dir=/tmp/a b/phoenix-chrome-1 --lang=en",
+        "/opt/chrome --type=zygote --user-data-dir=/tmp/a b/phoenix-chrome-1",
     ] {
-        let fixture = Fixture::new();
-        let profile = fixture.profile("phoenix-chrome-a");
-        fixture.record("a", &profile, dead(), None);
-        let bytes = claim.map_or_else(
-            || b"not json".to_vec(),
-            |mut value| {
-                value["profile"] = profile.to_str().unwrap().into();
-                serde_json::to_vec(&value).unwrap()
-            },
+        assert!(
+            super::names_profile(argument.as_bytes(), profile),
+            "{argument}"
         );
-        std::fs::write(fixture.records.path("newer"), bytes).unwrap();
-        assert_eq!(
-            fixture.verdict(),
-            Verdict::Spared("an unrecognized record may claim the profile")
-        );
-        assert!(profile.exists());
     }
+    for argument in [
+        "",
+        "--user-data-dir=/tmp/a b/phoenix-chrome-12",
+        "--user-data-dir=/tmp/a b/phoenix-chrome-1-x --lang=en",
+        "/tmp/a b/phoenix-chrome-1",
+    ] {
+        assert!(
+            !super::names_profile(argument.as_bytes(), profile),
+            "{argument}"
+        );
+    }
+}
+
+/// A live process whose only argument is the joined string, as on Linux.
+#[test]
+fn a_profile_named_only_in_a_joined_string_is_in_use() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    let mut helper = Process(
+        Command::new("/bin/sh")
+            .args(["-c", "read line; exit 0"])
+            .arg(format!(
+                "chrome --type=renderer --user-data-dir={} --lang=en",
+                profile.display()
+            ))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    fixture.record("a", &profile, dead(), Some(dead()));
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("a process still uses the profile")
+    );
+    assert!(helper.is_running() && profile.exists());
 }
 
 #[test]

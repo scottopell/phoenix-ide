@@ -101,6 +101,8 @@ pub(crate) struct LaunchRecords {
     residue_limit: Duration,
     probes: Probes,
     sweep: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    waiting: tokio::sync::Notify,
 }
 
 struct Loaded {
@@ -144,6 +146,8 @@ impl LaunchRecords {
             residue_limit: RESIDUE_LIMIT,
             probes: Probes::default(),
             sweep: Arc::default(),
+            #[cfg(test)]
+            waiting: tokio::sync::Notify::new(),
         }
     }
 
@@ -162,18 +166,37 @@ impl LaunchRecords {
         });
     }
 
-    pub(crate) async fn claim(
-        self: &Arc<Self>,
-        launch_uuid: String,
-        profile: PathBuf,
-        launch_group: bool,
-    ) -> io::Result<()> {
+    /// Wait, for a bounded time, for a running sweep. A launch does so before it
+    /// looks at its profile: the sweep may be about to remove one that would
+    /// otherwise refuse the launch.
+    pub(crate) async fn wait_for_sweep(&self) {
+        #[cfg(test)]
+        self.waiting.notify_one();
         if tokio::time::timeout(SWEEP_WAIT, self.sweep.lock())
             .await
             .is_err()
         {
             tracing::warn!("browser launch proceeds while the startup sweep is still running");
         }
+    }
+
+    /// Stand in for a running sweep.
+    #[cfg(test)]
+    pub(crate) async fn hold_sweep(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.sweep.clone().lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn launch_is_waiting(&self) {
+        self.waiting.notified().await;
+    }
+
+    pub(crate) async fn claim(
+        self: &Arc<Self>,
+        launch_uuid: String,
+        profile: PathBuf,
+        launch_group: bool,
+    ) -> io::Result<()> {
         let records = self.clone();
         detached(move || {
             let lock = records.lock()?;
@@ -567,13 +590,17 @@ impl LaunchRecords {
     }
 
     fn profile_use(&self, profile: &Path) -> io::Result<ProfileUse> {
-        let expected = profile_argument(profile);
+        let used = |arguments: &[Vec<u8>]| {
+            arguments
+                .iter()
+                .any(|argument| names_profile(argument, profile))
+        };
         for pid in owner_guard::all_pids()? {
             match (self.probes.arguments)(pid) {
-                Some(arguments) if arguments.contains(&expected) => return Ok(ProfileUse::Used),
+                Some(arguments) if used(&arguments) => return Ok(ProfileUse::Used),
                 Some(_) => {}
                 None => match self.settled_arguments(pid) {
-                    Settled::Arguments(arguments) if arguments.contains(&expected) => {
+                    Settled::Arguments(arguments) if used(&arguments) => {
                         return Ok(ProfileUse::Used);
                     }
                     Settled::Hidden => return Ok(ProfileUse::Unknown(pid)),
@@ -611,6 +638,22 @@ fn profile_argument(profile: &Path) -> Vec<u8> {
     let mut argument = b"--user-data-dir=".to_vec();
     argument.extend_from_slice(profile.as_os_str().as_bytes());
     argument
+}
+
+/// Whether `argument` names the profile, alone or inside a longer string: on
+/// Linux Chrome's helpers replace their arguments with one space-joined string.
+/// Matching too much only spares a profile.
+fn names_profile(argument: &[u8], profile: &Path) -> bool {
+    let expected = profile_argument(profile);
+    argument
+        .windows(expected.len())
+        .enumerate()
+        .any(|(start, window)| {
+            window == expected
+                && argument
+                    .get(start + expected.len())
+                    .is_none_or(|next| !next.is_ascii_alphanumeric() && !b"-_.".contains(next))
+        })
 }
 
 #[cfg(test)]

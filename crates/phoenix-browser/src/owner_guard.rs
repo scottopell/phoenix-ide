@@ -432,6 +432,14 @@ fn signal(target: ProcessIdentity, group: Option<libc::pid_t>, number: libc::c_i
 /// A member is only ever signalled if it was seen in the group while the root
 /// was provably alive, so a later reuse of the group number cannot be hit.
 pub(crate) fn terminate(root: ProcessIdentity, group: bool) -> bool {
+    terminate_among(root, group, all_pids)
+}
+
+fn terminate_among(
+    root: ProcessIdentity,
+    group: bool,
+    mut list: impl FnMut() -> io::Result<Vec<u32>>,
+) -> bool {
     let Ok(root_group) = libc::pid_t::try_from(root.pid) else {
         return false;
     };
@@ -444,7 +452,7 @@ pub(crate) fn terminate(root: ProcessIdentity, group: bool) -> bool {
         // nothing would show that the group number is still this launch's.
         let mut group_empty = true;
         if group {
-            let listing = all_pids();
+            let listing = list();
             group_empty = listing.is_ok();
             let mut seen = Vec::new();
             for pid in listing.unwrap_or_default() {
@@ -812,18 +820,22 @@ mod tests {
         assert!(ended);
     }
 
-    /// The member is forked as the root exits, too late to be learned, and ends
-    /// by itself. Nothing may be reported done while it runs.
+    /// The member shows up only once the root is gone, so nothing proves it
+    /// belongs to the launch. It must be left to end by itself, past the grace
+    /// after which known members are killed, and nothing may be reported done
+    /// while it runs.
     #[test]
-    fn termination_waits_for_members_it_never_learned() {
+    fn termination_neither_kills_nor_forgets_members_it_never_learned() {
         use std::io::BufRead as _;
         use std::os::unix::process::CommandExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let finished = directory.path().join("finished");
         let mut leader = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
-                "trap '/bin/sleep 1 & exit 0' TERM; echo ready; while :; do read line; done",
+                "(/bin/sleep 3; : > \"$0\") & echo ready; exec /bin/sleep 300",
             ])
-            .stdin(std::process::Stdio::piped())
+            .arg(&finished)
             .stdout(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
@@ -833,10 +845,16 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         let root = current_process_identity(leader.id()).unwrap();
-        let started = std::time::Instant::now();
-        assert!(super::terminate(root, true));
-        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        let ended = super::terminate_among(root, true, || {
+            let mut pids = super::all_pids()?;
+            if presence(root) != Presence::Gone {
+                pids.retain(|pid| *pid == root.pid);
+            }
+            Ok(pids)
+        });
         leader.wait().unwrap();
+        assert!(finished.exists(), "an unproven member was signalled");
+        assert!(ended);
     }
 
     #[test]
