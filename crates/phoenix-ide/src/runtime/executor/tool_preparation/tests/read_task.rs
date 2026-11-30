@@ -1,6 +1,7 @@
 //! The preparation read's own task: abort, panic, admission and pool hygiene.
 use super::super::PreparationRead;
 use futures::FutureExt as _;
+use sqlx::Connection as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,19 +24,16 @@ async fn assert_pool_is_clean(db: &crate::db::Database) {
             .await
             .expect("every connection returns to the pool")
             .unwrap();
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *connection)
+        let mut tx = connection
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .expect("no transaction survives the abandoned read");
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM app_settings WHERE key = 'half-written'")
-                .fetch_one(&mut *connection)
+                .fetch_one(&mut *tx)
                 .await
                 .unwrap();
-        sqlx::query("ROLLBACK")
-            .execute(&mut *connection)
-            .await
-            .unwrap();
+        tx.rollback().await.unwrap();
         assert_eq!(rows, 0);
         held.push(connection);
     }
