@@ -122,7 +122,7 @@ final class MarkdownRowsTests: XCTestCase {
     /// rows take from the item and not from its text.
     func testAnEmptyQuoteKeepsTheTaskBox() {
         let rows = MarkdownContent(ordinal: 0, document: MarkdownDocument(
-            blocks: [.list(start: nil, items: [.init(task: true, blocks: [.quote([])])])],
+            blocks: [.list(start: nil, [.init(task: true, blocks: [.quote([])])])],
             nextBlockIndex: 0)).rows
         XCTAssertEqual(dump(rows), ["-[x] > empty"])
     }
