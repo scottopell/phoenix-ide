@@ -119,12 +119,6 @@
   color: var(--rail-reply-color);
 }
 
-.conversation-rail .conversation-nav-item.ask {
-  padding-inline-start: 20px;
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-
 .conversation-rail .conversation-nav-item.boundary {
   color: var(--rail-reply-color);
   font-size: 11px;
@@ -134,6 +128,12 @@
 /* Space, not a rule, separates turns. */
 .conversation-rail .conversation-nav-item:not(.assistant, :first-child) {
   margin-block-start: 10px;
+}
+
+#conversation-nav.conversation-rail .conversation-nav-item.ask {
+  padding-inline-start: 16px;
+  margin-block-start: 0;
+  border: 0;
 }
 
 .conversation-rail .conversation-nav-item.active,
