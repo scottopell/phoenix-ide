@@ -617,6 +617,9 @@ impl FatalLocalAuthorityFence {
                     true
                 }
             });
+        if first_fatal_notification {
+            crate::pool_flight_record::fatal_stop(boundary);
+        }
         self.external_effect_cancellation.cancel();
         drop(state);
         if first_fatal_notification {

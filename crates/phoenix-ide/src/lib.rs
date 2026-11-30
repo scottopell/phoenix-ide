@@ -29,11 +29,13 @@ pub(crate) mod git_start;
 mod mcp_oauth_store;
 mod message_expander;
 mod phx_cli;
+mod pool_flight_record;
 mod project_opportunistic_build_warm;
 mod reminder_delivery;
 mod reminder_service;
 mod resolution_root;
 mod resource_authority;
+pub use pool_flight_record::finish_fatal_record;
 mod resource_flight_recorder;
 mod runtime;
 mod send_chat_service;
@@ -1051,6 +1053,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     startup.enter("start_background_services");
+    pool_flight_record::start(&state.db, state.runtime_env.data_dir());
     if let Some(recorder) = resource_recorder {
         resource_flight_recorder::spawn_sampler(state.clone(), recorder);
     }

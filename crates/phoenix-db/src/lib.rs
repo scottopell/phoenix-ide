@@ -9,6 +9,8 @@ use phoenix_core::domain::tool_round::{
     tool_result_message, validate_tool_round_ids, ToolRoundError,
 };
 
+mod pool_observer;
+pub use pool_observer::{ConnectionHolder, PoolObserver};
 mod slack_gateway;
 pub use slack_gateway::*;
 mod close_foundation;
@@ -1778,9 +1780,28 @@ impl SteeringCapacityTestControl {
     }
 }
 
+/// `checked_out` asks the connection's worker for its identity, which proves
+/// liveness as sqlx's own pre-acquire ping would; the ping is off so an owner is
+/// recorded before its first await.
+fn observed_pool_options(observer: &PoolObserver) -> SqlitePoolOptions {
+    let acquired = observer.clone();
+    let released = observer.clone();
+    SqlitePoolOptions::new()
+        .test_before_acquire(false)
+        .before_acquire(move |conn, _meta| {
+            let observer = acquired.clone();
+            Box::pin(async move { observer.checked_out(conn).await.map(|()| true) })
+        })
+        .after_release(move |conn, _meta| {
+            let observer = released.clone();
+            Box::pin(async move { observer.returned(conn).await.map(|()| true) })
+        })
+}
+
 pub struct Database {
     authority_identity: std::sync::Arc<()>,
     pool: SqlitePool,
+    pool_observer: PoolObserver,
     slack_gateway_wakeup: std::sync::Arc<tokio::sync::Notify>,
     goal_version_committed:
         tokio::sync::broadcast::Sender<conversation_goals::GoalVersionCommittedNotification>,
@@ -1819,6 +1840,7 @@ impl Clone for Database {
         Self {
             authority_identity: self.authority_identity.clone(),
             pool: self.pool.clone(),
+            pool_observer: self.pool_observer.clone(),
             slack_gateway_wakeup: self.slack_gateway_wakeup.clone(),
             goal_version_committed: self.goal_version_committed.clone(),
             goal_control_installation: self.goal_control_installation,
@@ -2014,6 +2036,18 @@ impl Database {
         std::sync::Arc::ptr_eq(&self.authority_identity, &other.authority_identity)
     }
 
+    /// Who holds this database's pool connections.
+    #[must_use]
+    pub fn pool_observer(&self) -> &PoolObserver {
+        &self.pool_observer
+    }
+
+    /// Filesystem path of the database; empty for an in-memory one.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     /// Access the underlying connection pool (for migrations and testing).
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
@@ -2114,6 +2148,7 @@ impl Database {
         Self {
             authority_identity: std::sync::Arc::new(()),
             pool,
+            pool_observer: PoolObserver::default(),
             slack_gateway_wakeup: std::sync::Arc::new(tokio::sync::Notify::new()),
             goal_version_committed: tokio::sync::broadcast::channel(128).0,
             sqlite_workload_collector,
@@ -3664,13 +3699,17 @@ impl Database {
             .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
         let sqlite_workload_collector = SqliteWorkloadCollector::new();
-        let connect = SqlitePoolOptions::new()
+        let pool_observer = PoolObserver::default();
+        let connect = observed_pool_options(&pool_observer)
             .after_connect({
                 let sqlite_workload_collector = sqlite_workload_collector.clone();
+                let pool_observer = pool_observer.clone();
                 move |conn, _meta| {
                     let sqlite_workload_collector = sqlite_workload_collector.clone();
+                    let pool_observer = pool_observer.clone();
                     Box::pin(async move {
-                        install_native_statement_baseline(conn, sqlite_workload_collector).await
+                        install_native_statement_baseline(conn, sqlite_workload_collector).await?;
+                        pool_observer.checked_out(conn).await
                     })
                 }
             })
@@ -3681,11 +3720,12 @@ impl Database {
         // can leave it world-readable, so tighten to owner-only. Best-effort:
         // a chmod failure is logged, never fatal to startup.
         restrict_db_permissions(path);
-        let db = Self::new_with_generated_target_binding(
+        let mut db = Self::new_with_generated_target_binding(
             pool,
             path.to_string(),
             sqlite_workload_collector,
         );
+        db.pool_observer = pool_observer;
         db.run_migrations_observed(startup).await?;
         // `run_migrations` may have created the `-wal`/`-shm` sidecars that the
         // early chmod above could not see. Re-tighten now they exist. The prod

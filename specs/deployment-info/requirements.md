@@ -577,6 +577,21 @@ THE SYSTEM SHALL snapshot the existing operational boundary counters and logging
 
 Recorder queue-full, disconnected, encoding, and oversized drops SHALL use four fixed positive-delta slots. Failure and drop baselines SHALL advance only after a successful append and sync; a failed observation SHALL NOT consume its delta. Process-local boundary baselines SHALL restart with the process identity. Sampled, queued, appended, and committed recorder counters SHALL remain distinct in the in-memory diagnostic snapshot; neither queue admission nor observation time SHALL claim persistence. Storage failure diagnostics SHALL use fixed failure codes without paths or raw errors.
 
+### REQ-DEPLOY-007e: Pool and runtime flight record
+
+THE SYSTEM SHALL record, for every checked-out connection of the serving database pool, when it was taken, the acquiring task, and the Phoenix functions on the acquiring call stack. It SHALL NOT record SQL text, parameters, row data, message content, identifiers of conversations, or filesystem paths.
+
+WHEN the pool probe has waited, or the async runtime has been silent, beyond a fixed threshold
+THE SYSTEM SHALL write one bounded record from an OS thread that needs neither the database nor the async runtime, no more often than once a minute.
+
+WHEN fatal local-authority loss is first signalled
+THE SYSTEM SHALL capture the owners before they can release, without waiting and without using the database
+AND SHALL write the record before process exit, waiting no longer than two seconds for it.
+
+THE SYSTEM SHALL keep at most eight records of at most 64 KiB each, private to the effective user, replacing the oldest. Host load, memory, swap, free disk and WAL size SHALL be read only when a record is written. Failure to start the watcher or write a record SHALL NOT change startup, authority fencing, exit status or restart.
+
+**Rationale:** A process that stops because it could not reach its database leaves no evidence in that database. The record must exist without the resource whose loss it explains.
+
 
 ---
 
