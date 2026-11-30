@@ -147,9 +147,10 @@ and proxies API requests to Phoenix over HTTPS.
 Merge a version-bump PR to `main`. The release workflow tags that main commit and publishes checksummed native assets for:
 
 - `aarch64-apple-darwin`
-- `x86_64-apple-darwin`
 - `aarch64-unknown-linux-musl`
 - `x86_64-unknown-linux-musl`
+
+Releases are not published for Intel Macs; a source build there may work but is unsupported.
 
 Each stable asset URL follows:
 

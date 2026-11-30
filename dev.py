@@ -11996,6 +11996,12 @@ def _release_asset_name() -> str:
     import platform
 
     machine = platform.machine().lower()
+    if sys.platform == "darwin" and machine in {"x86_64", "amd64"}:
+        raise SystemExit(
+            "Phoenix does not publish releases for Intel Macs (this Python reports x86_64), so "
+            "--release is unavailable here. A source build may still work but is unsupported. "
+            "On an Apple Silicon Mac, rerun with an arm64 Python."
+        )
     architecture = {
         "arm64": "aarch64",
         "aarch64": "aarch64",
@@ -12516,6 +12522,9 @@ def launchd_prod_deploy(
 ):
     """Stage one ordinary candidate and hand activation to an independent helper."""
     import uuid
+
+    if release:
+        _release_asset_name()
 
     controller = controller or ProdDeployControllerOptions()
     controller.require_controller_source(release)
@@ -13082,6 +13091,8 @@ def cmd_prod_deploy(
     controller: "ProdDeployControllerOptions | None" = None,
 ):
     """Deploy local HEAD or an immutable published release."""
+    if release:
+        _release_asset_name()
     controller = controller or ProdDeployControllerOptions()
     controller.require_controller_source(release)
     controller.require_local_candidate_source(release)

@@ -219,7 +219,7 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertIn('python3 "$RUNNER_TEMP/frozen_rc8_prepare.py" provenance', WORKFLOW)
         self.assertNotIn('python3 scripts/frozen_rc8_prepare.py', WORKFLOW)
 
-    def test_matrix_uses_existing_both_architecture_default(self):
+    def test_matrix_keeps_both_architectures_of_frozen_source(self):
         self.assertNotIn('OPERATION" == prepare-frozen-rc8 ]]; then\n            echo \'matrix=', WORKFLOW)
         self.assertIn('macos-15-intel', WORKFLOW)
 
