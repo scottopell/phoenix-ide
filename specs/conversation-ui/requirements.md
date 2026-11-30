@@ -745,7 +745,8 @@ AND SHALL NOT scroll the strip when the pending question becomes current
 AND SHALL present pending as the state of that history entry, not as a live activity indicator (REQ-CONV-007)
 
 THE SYSTEM SHALL use the same persisted continuation-message identity for the chronological boundary marker and its navigation stop
-AND SHALL make unloaded boundaries selectable from aggregate topology without eagerly fetching their message history
+AND SHALL make unloaded boundaries selectable from the bounded boundary pages of REQ-API-034 without eagerly fetching their message history
+AND SHALL NOT delay the newest readable messages for boundary pages
 AND SHALL resolve such a selection through the bounded earlier-history loader and exact-message positioning authority
 AND SHALL present completed boundaries as compact native web markers with handoff text and provenance disclosed on demand, not as ordinary conversational prose
 
