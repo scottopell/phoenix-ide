@@ -40,8 +40,7 @@ use crate::db::{
     DbError, ProductConversationAggregate, ProductConversationCloseAvailability,
     ProductConversationCloseUnavailableReason, ProductConversationHandoff,
     ProductConversationListLifecycle, ProductConversationListProjection,
-    ProductConversationSegment, ProductConversationSegmentCeiling, ProductConversationSource,
-    ProductConversationSourceKind,
+    ProductConversationSegment, ProductConversationSource, ProductConversationSourceKind,
 };
 use crate::send_chat_service::accepts_user_message_direct_or_steering;
 
@@ -106,7 +105,7 @@ pub(crate) async fn close_for_user(
 
     let product_conversation = state
         .db
-        .read_ordinary_product_conversation_snapshot(reference, None, None, 1)
+        .read_ordinary_product_conversation_snapshot(reference, None, 1)
         .await
         .map_err(db_to_app)?
         .aggregate;
@@ -298,28 +297,15 @@ pub async fn regenerate_product_conversation_name(
 
 use crate::conversation_actions::{self, normalize_product_conversation_title};
 
+/// One position in an aggregate's history. Its size does not follow the aggregate's.
 #[derive(Debug, Serialize, Deserialize)]
 struct AggregateCursor {
     product_conversation_id: String,
-    generation: Vec<AggregateGeneration>,
-    segment_ceilings: Vec<AggregateSegmentCeiling>,
+    transcript_row_id: String,
+    transcript_generation: i64,
     before_segment_ordinal: i64,
     before_sequence_id: i64,
     before_message_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct AggregateGeneration {
-    transcript_row_id: String,
-    transcript_generation: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[allow(clippy::struct_field_names)]
-struct AggregateSegmentCeiling {
-    transcript_row_id: String,
-    tail_sequence_id: i64,
-    tail_message_id: Option<String>,
 }
 
 pub fn automatic_continuation_routes() -> Router<AppState> {
@@ -623,17 +609,6 @@ async fn get_coordinator_history_snapshot(
 ) -> Result<Json<CoordinatorConversationSnapshotView>, AppError> {
     let limit = message_limit(query.message_limit)?;
     let cursor = query.before.as_deref().map(decode_cursor).transpose()?;
-    let ceilings = cursor.as_ref().map(|cursor| {
-        cursor
-            .segment_ceilings
-            .iter()
-            .map(|ceiling| ProductConversationSegmentCeiling {
-                transcript_row_id: ceiling.transcript_row_id.clone(),
-                tail_sequence_id: ceiling.tail_sequence_id,
-                tail_message_id: ceiling.tail_message_id.clone(),
-            })
-            .collect::<Vec<_>>()
-    });
     let snapshot = state
         .db
         .read_coordinator_product_conversation_snapshot(
@@ -645,7 +620,6 @@ async fn get_coordinator_history_snapshot(
                     cursor.before_message_id.clone(),
                 )
             }),
-            ceilings.as_deref(),
             limit + 1,
         )
         .await
@@ -658,11 +632,6 @@ async fn get_coordinator_history_snapshot(
     if let Some(cursor) = &cursor {
         validate_cursor(&aggregate, cursor)?;
     }
-    let generation = aggregate_generation(&aggregate);
-    let ceilings = cursor.as_ref().map_or_else(
-        || aggregate_segment_ceilings(&aggregate),
-        |cursor| cursor.segment_ceilings.clone(),
-    );
     let (messages, has_older, page, _) = aggregate_messages(
         &state.db,
         &aggregate,
@@ -694,14 +663,11 @@ async fn get_coordinator_history_snapshot(
         writable_transcript_row_id: writable,
         latest_opening: snapshot.latest_opening.into(),
         updated_at: aggregate.updated_at.to_rfc3339(),
-        segments: aggregate
-            .segments
-            .iter()
+        segments: page_segments(&aggregate, cursor.as_ref())
             .map(|segment| history_segment_view(segment, &messages))
             .collect(),
         boundaries: history_boundaries(&aggregate),
-        before: has_older
-            .then(|| encode_cursor(&next_cursor(&aggregate, &generation, &ceilings, &page))),
+        before: has_older.then(|| encode_cursor(&next_cursor(&aggregate, &page))),
         has_older,
     }))
 }
@@ -742,17 +708,6 @@ pub async fn get_product_conversation(
     async move {
         let message_limit = message_limit(query.message_limit)?;
         let cursor = query.before.as_deref().map(decode_cursor).transpose()?;
-        let segment_ceilings = cursor.as_ref().map(|cursor| {
-            cursor
-                .segment_ceilings
-                .iter()
-                .map(|ceiling| ProductConversationSegmentCeiling {
-                    transcript_row_id: ceiling.transcript_row_id.clone(),
-                    tail_sequence_id: ceiling.tail_sequence_id,
-                    tail_message_id: ceiling.tail_message_id.clone(),
-                })
-                .collect::<Vec<_>>()
-        });
         let snapshot = state
             .db
             .read_ordinary_product_conversation_snapshot(
@@ -764,7 +719,6 @@ pub async fn get_product_conversation(
                         cursor.before_message_id.clone(),
                     )
                 }),
-                segment_ceilings.as_deref(),
                 message_limit + 1,
             )
             .await
@@ -1088,11 +1042,6 @@ async fn snapshot_view(
         }
         None => None,
     };
-    let generation = aggregate_generation(&aggregate);
-    let segment_ceilings = cursor.as_ref().map_or_else(
-        || aggregate_segment_ceilings(&aggregate),
-        |cursor| cursor.segment_ceilings.clone(),
-    );
     let (messages, has_older, page_messages, boundary_message_ids) =
         aggregate_messages(&state.db, &aggregate, page, message_limit, representation).await;
     let source = match aggregate.source.as_mut() {
@@ -1157,21 +1106,12 @@ async fn snapshot_view(
             }
         }),
     };
-    let before = has_older.then(|| {
-        encode_cursor(&next_cursor(
-            &aggregate,
-            &generation,
-            &segment_ceilings,
-            &page_messages,
-        ))
-    });
+    let before = has_older.then(|| encode_cursor(&next_cursor(&aggregate, &page_messages)));
     Ok(match representation {
         BoundaryRepresentation::HandoffMetadata => {
             OrdinarySnapshotResponse::HandoffMetadata(ProductConversationSnapshotView {
                 metadata,
-                segments: aggregate
-                    .segments
-                    .iter()
+                segments: page_segments(&aggregate, cursor.as_ref())
                     .map(|segment| segment_view(segment, &messages, &boundary_message_ids))
                     .collect(),
                 before,
@@ -1181,9 +1121,7 @@ async fn snapshot_view(
         BoundaryRepresentation::OriginalMessages => {
             OrdinarySnapshotResponse::OriginalMessages(ProductConversationHistorySnapshotView {
                 metadata,
-                segments: aggregate
-                    .segments
-                    .iter()
+                segments: page_segments(&aggregate, cursor.as_ref())
                     .map(|segment| history_segment_view(segment, &messages))
                     .collect(),
                 boundaries: history_boundaries(&aggregate),
@@ -1268,23 +1206,45 @@ async fn aggregate_messages(
 
 fn next_cursor(
     aggregate: &ProductConversationAggregate,
-    generation: &[AggregateGeneration],
-    segment_ceilings: &[AggregateSegmentCeiling],
     page_messages: &[(i64, crate::db::Message)],
 ) -> AggregateCursor {
     let (segment_ordinal, message) = page_messages
         .last()
         .expect("cursor emitted only for a non-empty page");
-    let sequence_id = message.sequence_id;
-    let message_id = message.message_id.clone();
+    let member = segment_at(aggregate, *segment_ordinal)
+        .expect("page messages belong to the aggregate read in the same snapshot");
     AggregateCursor {
         product_conversation_id: aggregate.product_conversation.id().to_string(),
-        generation: generation.to_vec(),
-        segment_ceilings: segment_ceilings.to_vec(),
+        transcript_row_id: member.id.clone(),
+        transcript_generation: member.transcript_generation,
         before_segment_ordinal: *segment_ordinal,
-        before_sequence_id: sequence_id,
-        before_message_id: message_id,
+        before_sequence_id: message.sequence_id,
+        before_message_id: message.message_id.clone(),
     }
+}
+
+/// Members newer than the cursor's are left to a read without one, which also carries the new head.
+fn page_segments<'a>(
+    aggregate: &'a ProductConversationAggregate,
+    cursor: Option<&AggregateCursor>,
+) -> impl Iterator<Item = &'a ProductConversationSegment> {
+    let newest = cursor.map_or(i64::MAX, |cursor| cursor.before_segment_ordinal);
+    aggregate
+        .segments
+        .iter()
+        .filter(move |segment| segment.transcript_row.segment_ordinal <= newest)
+}
+
+fn segment_at(
+    aggregate: &ProductConversationAggregate,
+    ordinal: i64,
+) -> Option<&crate::db::Conversation> {
+    aggregate
+        .segments
+        .iter()
+        .map(|segment| &segment.transcript_row)
+        .find(|row| row.segment_ordinal == ordinal)
+        .map(|row| &row.conversation)
 }
 
 fn history_segment_view(
@@ -1429,31 +1389,6 @@ fn source_view(source: &ProductConversationSource) -> ProductConversationSourceV
     }
 }
 
-fn aggregate_generation(aggregate: &ProductConversationAggregate) -> Vec<AggregateGeneration> {
-    aggregate
-        .segments
-        .iter()
-        .map(|segment| AggregateGeneration {
-            transcript_row_id: segment.transcript_row.conversation.id.clone(),
-            transcript_generation: segment.transcript_row.conversation.transcript_generation,
-        })
-        .collect()
-}
-
-fn aggregate_segment_ceilings(
-    aggregate: &ProductConversationAggregate,
-) -> Vec<AggregateSegmentCeiling> {
-    aggregate
-        .segments
-        .iter()
-        .map(|segment| AggregateSegmentCeiling {
-            transcript_row_id: segment.transcript_row.conversation.id.clone(),
-            tail_sequence_id: segment.transcript_row.tail_sequence_id,
-            tail_message_id: segment.transcript_row.tail_message_id.clone(),
-        })
-        .collect()
-}
-
 fn writable_transcript_row_id(
     lifecycle: OrdinaryProductConversationLifecycle,
     aggregate: &ProductConversationAggregate,
@@ -1469,8 +1404,12 @@ fn validate_cursor(
     aggregate: &ProductConversationAggregate,
     cursor: &AggregateCursor,
 ) -> Result<(), AppError> {
+    let member = segment_at(aggregate, cursor.before_segment_ordinal);
     if cursor.product_conversation_id != aggregate.product_conversation.id().as_str()
-        || cursor.generation != aggregate_generation(aggregate)
+        || !member.is_some_and(|member| {
+            member.id == cursor.transcript_row_id
+                && member.transcript_generation == cursor.transcript_generation
+        })
     {
         return Err(AppError::BadRequest(
             "stale or mismatched product conversation cursor".to_string(),
@@ -2488,8 +2427,8 @@ mod tests {
     fn rejects_stale_or_cross_aggregate_cursor() {
         let cursor = AggregateCursor {
             product_conversation_id: "one".to_string(),
-            generation: vec![],
-            segment_ceilings: vec![],
+            transcript_row_id: "root".to_string(),
+            transcript_generation: 1,
             before_segment_ordinal: 0,
             before_sequence_id: 1,
             before_message_id: "message-1".to_string(),
@@ -4074,6 +4013,182 @@ mod tests {
             .map(|message| message["message_id"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(appended_ids, vec!["root-1", "opening"]);
+    }
+
+    async fn history_page(
+        state: &AppState,
+        reference: &str,
+        before: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let suffix = before.map_or_else(String::new, |cursor| format!("&before={cursor}"));
+        let response = create_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/product-conversations/{reference}?message_limit=2&boundary_representation=original_messages{suffix}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn page_message_ids(page: &serde_json::Value) -> Vec<String> {
+        page["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|segment| segment["messages"].as_array().unwrap())
+            .map(|message| message["message_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A chain of `members`, each holding three messages and, but for the last, its boundary.
+    async fn history_chain(state: &AppState, members: usize) -> Vec<crate::db::Conversation> {
+        let mut chain = vec![state
+            .db
+            .create_conversation("root", "root", "/tmp", true, None, None)
+            .await
+            .unwrap()];
+        for member in 0..members {
+            for index in 0..3 {
+                let id = format!("m{member}-{index}");
+                state
+                    .db
+                    .add_message(
+                        &id,
+                        &chain[member].id,
+                        &MessageContent::user(id.as_str()),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            if member + 1 < members {
+                let next = create_completed_continuation(
+                    state,
+                    &chain[member],
+                    &format!("boundary-{member}"),
+                    &format!("opening-{member}"),
+                )
+                .await;
+                chain.push(next);
+            }
+        }
+        chain
+    }
+
+    #[tokio::test]
+    async fn aggregate_cursor_survives_appends_and_continuation_at_every_page() {
+        // For each page boundary in turn, append everywhere and continue the head there.
+        for interrupted_page in 0..8 {
+            let state = make_test_state().await;
+            let chain = history_chain(&state, 3).await;
+            let mut expected = Vec::new();
+            for member in &chain {
+                for message in state.db.get_messages(&member.id).await.unwrap() {
+                    expected.push(message.message_id);
+                }
+            }
+            let mut seen = Vec::new();
+            let mut before: Option<String> = None;
+            for page in 0..20 {
+                let (status, body) = history_page(&state, &chain[0].id, before.as_deref()).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "interrupted={interrupted_page} page={page}"
+                );
+                seen.extend(page_message_ids(&body));
+                assert!(
+                    body["segments"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|segment| { segment["segment_ordinal"].as_i64().unwrap() < 3 }),
+                    "a page listed the member continued after the walk began"
+                );
+                before = body["before"].as_str().map(str::to_owned);
+                if page == interrupted_page {
+                    for (index, member) in chain.iter().enumerate() {
+                        let id = format!("late-{index}");
+                        state
+                            .db
+                            .add_message(
+                                &id,
+                                &member.id,
+                                &MessageContent::user(id.as_str()),
+                                None,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    create_completed_continuation(
+                        &state,
+                        chain.last().unwrap(),
+                        "late-boundary",
+                        "late-opening",
+                    )
+                    .await;
+                }
+                if before.is_none() {
+                    break;
+                }
+            }
+            assert!(before.is_none(), "walk ended");
+            let mut unique = seen.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), seen.len(), "repeated: {seen:?}");
+            for id in &expected {
+                assert!(
+                    seen.contains(id),
+                    "interrupted={interrupted_page} omitted {id}: {seen:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_cursor_is_stale_only_for_its_own_member() {
+        let state = make_test_state().await;
+        let chain = history_chain(&state, 3).await;
+        let (_, first) = history_page(&state, &chain[0].id, None).await;
+        let cursor = first["before"].as_str().unwrap();
+        for (index, expected) in [
+            (0, StatusCode::OK),
+            (1, StatusCode::OK),
+            (2, StatusCode::BAD_REQUEST),
+        ] {
+            sqlx::query("UPDATE conversations SET transcript_generation = transcript_generation + 1 WHERE id = ?1")
+                .bind(&chain[index].id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let (status, _) = history_page(&state, &chain[0].id, Some(cursor)).await;
+            assert_eq!(status, expected, "generation change in member {index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_cursor_size_is_independent_of_member_count() {
+        let mut sizes = Vec::new();
+        for members in [2, 8] {
+            let state = make_test_state().await;
+            let chain = history_chain(&state, members).await;
+            let (_, first) = history_page(&state, &chain[0].id, None).await;
+            sizes.push(first["before"].as_str().unwrap().len());
+        }
+        assert!(
+            sizes[1] <= sizes[0] + 8,
+            "cursor grew with members: {sizes:?}"
+        );
     }
 
     #[tokio::test]

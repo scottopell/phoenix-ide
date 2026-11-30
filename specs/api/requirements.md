@@ -440,6 +440,7 @@ AND SHALL issue a page cursor whose size is independent of how many messages and
 THE SYSTEM SHALL validate a page cursor against the aggregate, the member it is positioned in, and that member's transcript generation
 AND SHALL reject it as stale when that member's transcript has changed generation
 AND SHALL NOT reject it for a change in another member or for a new successor
+AND SHALL list no member newer than the cursor's position in the page it returns, so a walk begun before a continuation does not acquire the new member without its messages
 AND SHALL NOT omit or repeat a message across pages read with successive cursors when messages are only appended between them.
 
 Work is observed as database steps and rows visited, compared between history sizes. Elapsed time is not evidence of this requirement.

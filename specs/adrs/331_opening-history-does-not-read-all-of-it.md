@@ -36,7 +36,7 @@ The duplicate-opening text comparison stays. All 833 generated openings on the c
 ## Consequences
 
 - **Positive:** history cost becomes a checkable property of the read, as SQLite steps and rows rather than milliseconds. Long chains can be read to their start. No migration is expected.
-- **Negative:** work still grows with members. The boundary wire type gains an unresolved state that the web must merge as pages arrive. A cursor issued before this change is rejected once.
+- **Negative:** work still grows with members. The boundary wire type gains an unresolved state that the web must merge as pages arrive. A cursor issued before this change is rejected once. A client that walks every page, as Swift does, no longer fails when another member changes generation mid-walk, so members it already read can be older than the ones it reads next.
 - **Neutral:** the default `handoff_metadata` projection used by Swift keeps its summaries. It uses the same cursor, which is opaque to its callers.
 
 ## References
