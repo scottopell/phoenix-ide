@@ -265,6 +265,28 @@ final class MarkdownWireTests: XCTestCase {
             [.table(MarkdownTable(alignments: [], rows: [[]]))])
     }
 
+    /// A count is refused before its elements are read: each first element here
+    /// would be refused for another reason.
+    func testEveryCountKnowsTheSizeOfItsElements() {
+        let pad = [UInt8](repeating: 0, count: 8)
+        refuses(block: join([4, 0], word(0), word(0), word(2), [3], pad), .truncated)
+        refuses(block: join([8], word(2), word(1), word(1), [9], [0, 0, 0, 0, 0, 0]), .truncated)
+        let noLinks = join(string("a"), [0], word(0))
+        refuses(block: join([0], noLinks, word(2), word(1), [0xFF, 0, 0]), .truncated)
+        let backwards = span(2, 1, style: 0, kind: 0, 0)
+        refuses(block: join([0], noLinks, word(0), word(2), backwards, pad, [0, 0, 0, 0, 0]), .truncated)
+        let badCell = join(string("a"), [2], word(0), [0, 0, 0, 0, 0, 0])
+        refuses(block: join([5], word(1), [0], word(1), badCell), .claims)
+    }
+
+    /// A claim is of all its elements' bytes, not of their number.
+    func testAClaimTakesTheBytesOfItsElements() {
+        let size = 1_000
+        let list = join([4, 0], word(0), word(0), word(120), [0], word(1))
+        let head = join([1], word(0), word(1), list, list)
+        refuses(head + [UInt8](repeating: 9, count: size - head.count), .claims)
+    }
+
     /// Counts that each fit in what is left may not claim it again and again.
     func testNestedCountsCannotClaimTheSameBytes() {
         var bytes: [UInt8] = [1, 0, 0, 0, 0]

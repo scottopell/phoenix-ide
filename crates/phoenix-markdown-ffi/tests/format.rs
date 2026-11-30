@@ -260,22 +260,25 @@ fn the_documents_swift_expects_are_current() {
         .iter()
         .map(|vector| {
             let document = parse(vector["source"].as_str().unwrap(), 7);
-            json!({
-                "name": vector["name"],
-                "next": document.next_block_index,
-                "blocks": shown(&document.blocks),
-            })
-            .to_string()
+            // Written out, as the order of a map's keys depends on which features
+            // of serde_json the build has on. `shown` has no maps.
+            format!(
+                "{{\"name\":{},\"next\":{},\"blocks\":{}}}",
+                vector["name"],
+                document.next_block_index,
+                Value::Array(shown(&document.blocks)),
+            )
         })
         .collect();
     let current = format!("[\n{}\n]\n", lines.join(",\n"));
+    let read = |text: &str| serde_json::from_str::<Value>(text).ok();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/decoded.json");
     if std::env::var_os("PHOENIX_MARKDOWN_WRITE_DECODED").is_some() {
         std::fs::write(path, &current).unwrap();
     }
     let written = std::fs::read_to_string(path).unwrap_or_default();
     assert!(
-        written == current,
+        read(&written) == read(&current),
         "run PHOENIX_MARKDOWN_WRITE_DECODED=1 cargo test -p phoenix-markdown-ffi"
     );
 }
