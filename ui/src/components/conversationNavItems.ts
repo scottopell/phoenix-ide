@@ -19,10 +19,8 @@ export interface ConversationNavSource {
   onJump: (chapter: Chapter) => void;
 }
 
-/** One navigation stop. Text is display-ready; each surface truncates it. */
-export interface ConversationNavItem {
+interface NavItemBase {
   key: string;
-  kind: ChapterKind;
   /** Chapter text without Markdown syntax, bounded but not surface-truncated. */
   text: string;
   /** Visible provenance shown before the text, when the origin warrants one. */
@@ -36,6 +34,12 @@ export interface ConversationNavItem {
   active: boolean;
   onSelect: () => void;
 }
+
+/** One navigation stop. Text is display-ready; each surface truncates it. */
+export type ConversationNavItem = NavItemBase & (
+  | { kind: 'prose'; followsUnlistedInput: boolean }
+  | { kind: Exclude<ChapterKind, 'prose'> }
+);
 
 /** Chapters are rebuilt while a turn streams; text already derived for the
  *  previous list is reused, and text no longer listed is released. */
@@ -93,7 +97,7 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
         const origin = chapter.kind === 'prompt' ? inputOriginPresentation(chapter.origin) : null;
         return {
           key: chapter.kind === 'boundary' ? chapter.messageId : chapter.target.kind === 'persisted' ? chapter.target.messageId : `pending-${chapter.unitIndex}`,
-          kind: chapter.kind,
+          ...(chapter.kind === 'prose' ? { kind: chapter.kind, followsUnlistedInput: chapter.followsUnlistedInput } : { kind: chapter.kind }),
           text: textByChapter.get(chapter)!,
           originLabel: origin && origin.className === 'meta' ? origin.label : undefined,
           accessible: chapter.kind === 'boundary'

@@ -21,6 +21,9 @@
   padding: 8px 6px;
   overflow: hidden auto;
   overscroll-behavior: contain;
+
+  /* Anchoring would move a toggled count row to hold its neighbours still. */
+  overflow-anchor: none;
 }
 
 .conversation-rail .conversation-nav-item {
@@ -96,4 +99,35 @@
 
 .conversation-rail-placeholder {
   flex: 0 0 var(--conversation-inset-start);
+}
+
+.conversation-rail__earlier {
+  flex: none;
+  padding: 3px 8px 3px 20px;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: start;
+  background: transparent;
+  border: 0;
+  border-inline-start: 2px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: none;
+}
+
+.conversation-rail__earlier:hover {
+  background: var(--bg-tertiary);
+}
+
+.conversation-rail__earlier:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
+.conversation-rail__earlier.active {
+  color: var(--accent-blue);
+  background: rgb(88 166 255 / 15%);
+  border-inline-start-color: var(--accent-blue);
 }

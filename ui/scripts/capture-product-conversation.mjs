@@ -525,6 +525,80 @@ async function assertCollapsedSystemInput(page, messageId, viewport, expectedSum
   trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
 }
 
+// Folded replies in the rail; the strip keeps one pill per chapter (REQ-CONV-023).
+async function assertRailGrouping(page, id, viewport, outDir, theme) {
+  if (viewport.isMobile) {
+    if (await page.locator('.conversation-rail__earlier').count()) throw new Error(`${id}: the strip folded replies`);
+    await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length > 64);
+    return;
+  }
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  const state = () => page.evaluate(() => {
+    const trail = document.querySelector('#conversation-nav-trail');
+    const messages = document.querySelector('#messages');
+    const top = messages.getBoundingClientRect().top;
+    const row = [...messages.querySelectorAll('[data-render-unit-key]')].find(candidate => candidate.getBoundingClientRect().bottom > top + 1);
+    const view = trail.getBoundingClientRect();
+    const active = [...trail.querySelectorAll('[data-active="true"]')];
+    const inside = element => { const box = element.getBoundingClientRect(); return box.top >= view.top - 1 && box.bottom <= view.bottom + 1; };
+    return {
+      transcriptRow: row.dataset.renderUnitKey, transcriptTop: row.getBoundingClientRect().top, url: location.href,
+      counts: trail.querySelectorAll('.conversation-rail__earlier').length, active: active.length,
+      activeIsCount: !!active[0]?.matches('.conversation-rail__earlier'),
+      activePairInside: active.length === 1 && inside(active[0]) && inside(active[0].nextElementSibling ?? active[0]),
+      maxScroll: trail.scrollHeight - trail.clientHeight,
+    };
+  });
+  for (const [width, height] of [[1100, 800], [1600, 1000]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, width >= 1280 ? 'cards' : 'gutter');
+    // Put a folded reply at the top of the transcript.
+    await page.locator('#messages').evaluate(element => { element.scrollTop = element.scrollHeight * 0.62; });
+    await settle();
+    // Row heights are measured as they mount, so step until a folded reply is current.
+    for (let step = 0; step < 12 && !(await state()).activeIsCount; step += 1) {
+      await page.locator('#messages').evaluate(element => { element.scrollTop += 150; });
+      await settle();
+    }
+    const before = await state();
+    if (before.counts !== 16 || before.active !== 1 || !before.activeIsCount || !before.activePairInside) {
+      throw new Error(`${id}/${width}: folded rail assertion failed: ${JSON.stringify(before)}`);
+    }
+    await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--collapsed.png` });
+    const toggle = page.locator('.conversation-rail__earlier[data-active="true"]');
+    const key = await toggle.getAttribute('data-row-key');
+    const row = page.locator(`[data-row-key="${key}"]`);
+    // Partially scrolled out at the top: the case where scroll anchoring could move it.
+    for (const partial of [false, true]) {
+      if (partial) await row.evaluate(element => { element.parentElement.scrollTop = element.offsetTop + 4; });
+      await settle();
+      for (const expanded of ['true', 'false']) {
+        const held = await state();
+        const offset = await row.evaluate(element => element.getBoundingClientRect().top);
+        await row.evaluate(element => element.click());
+        await page.waitForFunction(([selector, value]) => document.querySelector(selector)?.getAttribute('aria-expanded') === value, [`[data-row-key="${key}"]`, expanded]);
+        await settle();
+        const now = await state();
+        const moved = await row.evaluate(element => element.getBoundingClientRect().top) - offset;
+        const clamped = await row.evaluate(element => { const trail = element.parentElement; return Math.abs(trail.scrollTop - (trail.scrollHeight - trail.clientHeight)) < 1.5; });
+        if ((Math.abs(moved) > 1 && !clamped) || now.transcriptRow !== held.transcriptRow || Math.abs(now.transcriptTop - held.transcriptTop) > 1 || now.url !== held.url || now.active !== 1) {
+          throw new Error(`${id}/${width}: toggle moved something (partial=${partial}, expanded=${expanded}): ${JSON.stringify({ moved, held, now })}`);
+        }
+        if (!partial && expanded === 'true') await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--expanded.png` });
+      }
+    }
+    await row.focus();
+    await row.press('Enter');
+    await page.keyboard.press('Tab');
+    const next = await page.evaluate(() => document.activeElement?.textContent ?? '');
+    if (!/^Step \d+\.1 /.test(next)) throw new Error(`${id}/${width}: Tab from the count row reached ${JSON.stringify(next)}`);
+    await row.evaluate(element => element.click());
+    await settle();
+    if (!await row.evaluate(element => element === document.activeElement)) throw new Error(`${id}/${width}: collapsing lost keyboard focus`);
+  }
+  journeys.push(`${id}/${viewport.name}: folded replies, current count row with its latest reply in view, toggles move neither rail row nor transcript, keyboard order, focus after collapse`);
+}
+
 // Every navigation tier, independent of the matrix viewport (REQ-CONV-023).
 async function assertNavigationSurface(page, id, viewport, outDir, theme) {
   if (viewport.isMobile && viewport.width !== 390) return;
@@ -784,6 +858,7 @@ runSurfaceCapture({
       return false;
     }
     if (id === 'source-call-global' || id === 'source-call-ordinary') { await assertSourceCall(page, id, viewport, outDir); return false; }
+    if (id === 'rail-grouping') { await assertRailGrouping(page, id, viewport, outDir, theme); return false; }
     if (id === 'rail-navigation' || id === 'rail-navigation-narrow-pane') { await assertNavigationSurface(page, id, viewport, outDir, theme); return false; }
     if (id === 'sub-agent-opening') { await assertTranscriptGeometry(page, id, viewport, theme); await assertSubAgentOpening(page, viewport, outDir, theme); return false; }
     if (!['loading', 'error'].includes(id)) await assertTranscriptGeometry(page, id, viewport, theme);

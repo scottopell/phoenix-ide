@@ -1,37 +1,79 @@
-import { useCallback, useLayoutEffect, useRef } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { truncateLabel } from '../conversation/conversationChapters';
 import { navItemAccessibleName } from './conversationNavItems';
 import type { ConversationNavItem } from './conversationNavItems';
+import { buildRailRows, toggleReplyGroup } from './conversationRailRows';
+import type { RailRow } from './conversationRailRows';
 import './ConversationRail.css';
 
 // Bounds DOM text and accessible names; CSS clamps the visible lines.
 const RAIL_TEXT_MAX_CHARS = 200;
 
-interface ConversationRailProps {
+export interface RailExpansion {
+  expandedReplies: ReadonlySet<string>;
+  onExpandedRepliesChange: (update: (current: ReadonlySet<string>) => ReadonlySet<string>) => void;
+}
+
+interface ConversationRailProps extends RailExpansion {
   items: ConversationNavItem[];
   labelLines: 1 | 2;
 }
 
+/** The row that holds focus, kept after the row unmounts so focus can move to
+ *  whatever now stands for it. */
+interface FocusedRow {
+  element: HTMLElement;
+  /** Loaded stop the row stands for: its own, or a count row's last reply. */
+  member: string;
+  from: RailRow['kind'];
+}
+
+function findRow(trail: HTMLElement, key: string): HTMLElement | undefined {
+  return Array.from(trail.children).find((child): child is HTMLElement =>
+    child instanceof HTMLElement && child.dataset['rowKey'] === key);
+}
+
+/** Row now standing for a stop whose focused row was unmounted. */
+function replacementRowKey(rows: readonly RailRow[], focused: FocusedRow): string | undefined {
+  const own = rows.find((row) => row.kind === 'item' && row.item.key === focused.member);
+  const count = rows.find((row) => row.kind === 'earlier' && row.group.members.includes(focused.member));
+  return (focused.from === 'earlier' ? count ?? own : own ?? count)?.key;
+}
+
+function scrollIntoTrail(trail: HTMLElement, top: number, bottom: number): void {
+  const height = trail.clientHeight;
+  // Leave neighbouring rows visible on the side the reader is moving towards,
+  // without pushing the far edge of the revealed range out of view.
+  const context = Math.max(0, Math.min(height / 4, height - (bottom - top)));
+  if (top < trail.scrollTop) trail.scrollTop = Math.max(0, top - context);
+  else if (bottom > trail.scrollTop + height) trail.scrollTop = Math.min(top, bottom - height + context);
+}
+
 /** Left-hand chapter list, scrolled independently of the transcript. */
-export function ConversationRail({ items, labelLines }: ConversationRailProps) {
+export function ConversationRail({ items, labelLines, expandedReplies, onExpandedRepliesChange }: ConversationRailProps) {
   const trailRef = useRef<HTMLDivElement>(null);
-  const activeIndex = items.findIndex((item) => item.active);
-  const activeKey = items[activeIndex]?.key ?? null;
+  const focusedRef = useRef<FocusedRow | null>(null);
+  const rows = useMemo(() => buildRailRows(items, expandedReplies), [items, expandedReplies]);
+  const activeKey = items.find((item) => item.active)?.key ?? null;
+  // Changes exactly when stops are inserted, removed or reordered, and never
+  // when only expansion changes.
+  const stops = useMemo(() => items.map((item) => item.key).join('\n'), [items]);
 
   const revealActive = useCallback(() => {
     const trail = trailRef.current;
     const active = trail?.querySelector<HTMLElement>('[data-active="true"]');
     if (!trail || !active) return;
-    const top = active.offsetTop;
-    const bottom = top + active.offsetHeight;
-    // Leave neighbouring stops visible on the side the reader is moving towards.
-    const context = trail.clientHeight / 4;
-    if (top < trail.scrollTop) trail.scrollTop = Math.max(0, top - context);
-    else if (bottom > trail.scrollTop + trail.clientHeight) trail.scrollTop = bottom - trail.clientHeight + context;
+    const latest = active.classList.contains('conversation-rail__earlier') ? active.nextElementSibling : null;
+    if (!(latest instanceof HTMLElement)) {
+      scrollIntoTrail(trail, active.offsetTop, active.offsetTop + active.offsetHeight);
+      return;
+    }
+    const bottom = latest.offsetTop + latest.offsetHeight;
+    const fits = bottom - active.offsetTop <= trail.clientHeight;
+    scrollIntoTrail(trail, fits ? active.offsetTop : latest.offsetTop, bottom);
   }, []);
 
-  // `activeIndex` covers stops inserted above an unchanged current chapter.
-  useLayoutEffect(revealActive, [activeKey, activeIndex, labelLines, revealActive]);
+  useLayoutEffect(revealActive, [activeKey, stops, labelLines, revealActive]);
 
   useLayoutEffect(() => {
     if (!trailRef.current || typeof ResizeObserver === 'undefined') return undefined;
@@ -40,18 +82,63 @@ export function ConversationRail({ items, labelLines }: ConversationRailProps) {
     return () => observer.disconnect();
   }, [revealActive]);
 
+  useLayoutEffect(() => {
+    const focused = focusedRef.current;
+    const trail = trailRef.current;
+    if (!focused || !trail || focused.element.isConnected) return;
+    focusedRef.current = null;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    const key = replacementRowKey(rows, focused);
+    if (key !== undefined) findRow(trail, key)?.focus({ preventScroll: true });
+  }, [rows]);
+
+  const focusHandlers = (row: RailRow) => ({
+    onFocus: (event: React.FocusEvent<HTMLElement>) => {
+      focusedRef.current = {
+        element: event.currentTarget,
+        member: row.kind === 'item' ? row.item.key : row.group.members[row.group.members.length - 1]!,
+        from: row.kind,
+      };
+    },
+    // Switching windows blurs the row but leaves it the document's active
+    // element; React reports no blur for a row that is unmounted.
+    onBlur: (event: React.FocusEvent<HTMLElement>) => {
+      if (document.activeElement !== event.currentTarget) focusedRef.current = null;
+    },
+  });
+
   return (
     <nav id="conversation-nav" className="conversation-rail" aria-label="Conversation chapters" data-label-lines={labelLines}>
       <div id="conversation-nav-trail" ref={trailRef}>
-        {items.map((item) => {
+        {rows.map((row) => {
+          const shared = {
+            'data-row-key': row.key,
+            'data-active': row.current ? 'true' : undefined,
+            'aria-current': row.current ? 'location' as const : undefined,
+            ...focusHandlers(row),
+          };
+          if (row.kind === 'earlier') {
+            return (
+              <button
+                key={row.key}
+                type="button"
+                className={row.current ? 'conversation-rail__earlier active' : 'conversation-rail__earlier'}
+                aria-expanded={row.group.expanded}
+                aria-label={row.count === 1 ? '1 earlier reply' : `${row.count} earlier replies`}
+                onClick={() => onExpandedRepliesChange((current) => toggleReplyGroup(current, row.group))}
+                {...shared}
+              >
+                <span aria-hidden="true">{row.group.expanded ? '▾' : '▸'}</span> {row.count} earlier
+              </button>
+            );
+          }
+          const { item } = row;
           const text = truncateLabel(item.text, RAIL_TEXT_MAX_CHARS);
           return (
             <div
-              key={item.key}
-              className={['conversation-nav-item', item.active ? 'active' : '', item.className ?? ''].filter(Boolean).join(' ')}
+              key={row.key}
+              className={['conversation-nav-item', row.current ? 'active' : '', item.className ?? ''].filter(Boolean).join(' ')}
               data-kind={item.kind}
-              data-active={item.active ? 'true' : undefined}
-              aria-current={item.active ? 'location' : undefined}
               role="button"
               tabIndex={0}
               title={item.originLabel === undefined ? text : `${item.originLabel} · ${text}`}
@@ -62,6 +149,7 @@ export function ConversationRail({ items, labelLines }: ConversationRailProps) {
                 event.preventDefault();
                 item.onSelect();
               }}
+              {...shared}
             >
               <span className="conversation-rail__label">
                 {text}

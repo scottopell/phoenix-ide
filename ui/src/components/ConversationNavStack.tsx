@@ -9,9 +9,12 @@ import type { RestoreBasis } from '../conversation/historyExpansion';
 import { resolveConversationPaneLayout } from '../conversation/conversationPaneLayout';
 import { usePublishConversationMarginSlot } from '../contexts/ConversationMarginSlotContext';
 import { useIsDesktop, useIsWideDesktop } from '../hooks/useMediaQuery';
+import { useScopedState } from '../hooks/useScopedState';
 import { usePaneWidth } from '../hooks/usePaneWidth';
 import './ConversationNavStack.css';
 import type { ConversationHistoryBoundaryView } from '../generated/ConversationHistoryBoundaryView';
+
+const NO_EXPANDED_REPLIES: ReadonlySet<string> = new Set();
 
 /** Everything MessageList accepts, minus the wiring this stack owns
  *  (`onVisibleRangeChange`, `onChaptersChange`, and the imperative ref). */
@@ -68,6 +71,8 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
       host.style.removeProperty('--conversation-inset-end');
     };
   }, [pane, layout]);
+  // Held here because the rail unmounts on a rail/strip swap.
+  const [expandedReplies, setExpandedReplies] = useScopedState(listProps.conversationId, NO_EXPANDED_REPLIES);
   const listRef = useRef<MessageListHandle>(null);
   const [publishedChapters, setChapters] = useState<Chapter[] | null>(null);
   const chapters = publishedChapters ?? [];
@@ -118,6 +123,8 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
     <div ref={setPane} className="conversation-panes" data-nav-surface={layout.nav}>
       <ConversationNav
         layout={layout}
+        expandedReplies={expandedReplies}
+        onExpandedRepliesChange={setExpandedReplies}
         chapters={chapters}
         activeUnitIndex={activeUnitIndex}
         onJump={handleJump}

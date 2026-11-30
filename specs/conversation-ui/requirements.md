@@ -655,7 +655,7 @@ THE SYSTEM SHALL display persistent conversation navigation as exactly one surfa
 AND populate it with chapters from the available conversation history in conversation order
 AND extend the surface as older history becomes available
 AND assign the surface a single fixed role that does not change between cold load and streaming, across tiers, or when the surface switches
-AND give both surfaces the same chapters, filters, ordering, accessible stops, scroll-spy index and positioning command
+AND give both surfaces the same item model: chapters, filters, ordering, accessible provenance, scroll-spy result and positioning command; each surface truncates the conversation text in labels and accessible names, and the rail may fold earlier replies
 
 WHEN the viewport is compact (<= 1024px), or the conversation pane is narrower than 756px, or no measurement of the pane exists
 THE SYSTEM SHALL show the strip
@@ -665,9 +665,22 @@ THE SYSTEM SHALL show the rail in place of the strip
 AND use the desktop-narrow arrangement (one-line labels) on a 1025-1279px viewport, or on a wider viewport whose pane is narrower than 1140px
 AND use the desktop-wide arrangement (labels up to two lines) on a viewport of at least 1280px whose pane is at least 1140px
 AND present user prompts as primary, with assistant prose indented and muted and context boundaries set apart
-AND scroll the rail independently of the transcript while keeping the current chapter in view
-AND make every chapter operable from the keyboard
+AND scroll the rail independently of the transcript while keeping the current chapter, or the count row standing in for it, in view as chapters or the rail's size change; expanding or collapsing a group does not scroll the rail to it
+AND make every loaded chapter operable from the keyboard, directly or after expanding its group
 AND take the first measurement before the first paint
+
+WHILE the rail is shown
+THE SYSTEM SHALL treat as one reply group every maximal run of assistant prose chapters with no other chapter, unloaded boundary or operator input between them, and SHALL NOT fold anything in the strip
+AND end a group at every operator input whose provenance is navigable, including one that yields no chapter, such as a skill invocation or an attachment-only message
+AND NOT end a group at a machine-generated input, so a sub-agent result continues the turn and a reply to a tracking update, reminder or subscription event joins the preceding group
+AND treat prose before the first loaded prompt as a group with no prompt
+AND show a group of one reply as that reply alone, and a larger group as a count row naming its earlier replies followed by its latest reply, which is its last in loaded order and is never called final
+AND count loaded chapters only, so loading older history can grow a group at its start
+AND collapse every group by default and expand or collapse it only when the user activates its count row, never because of scrolling, find or a jump
+AND keep a group expanded while replies are appended or older replies are prepended, and after a split keep expanded only the part that was expanded by the user's activation
+AND reset expansion when the conversation changes, on unmount and on reload, but not when the surface switches
+AND present the count row as a disclosure that neither selects a chapter nor moves the transcript, with the prompt, count row, earlier replies when expanded, and latest reply in that focus order
+AND keep keyboard focus on the row that stands for the focused chapter when folding removes the focused row
 
 WHEN the conversation pane changes width, such as when the sidebar, file explorer or a split-pane viewer opens or closes
 THE SYSTEM SHALL choose the surface again from the new pane width without remounting the transcript
@@ -679,7 +692,7 @@ AND SHALL keep every other provenance navigable, including inputs sent by anothe
 AND SHALL determine this classification solely from typed provenance, not from message text, so a user prompt quoting a system-input label remains navigable
 AND SHALL require every provenance kind to be explicitly classified, so a new kind cannot become a navigation stop or be excluded by default
 AND SHALL exclude machine-generated inputs from navigation stops without removing them from the chronological transcript or changing message anchors
-AND render each chapter as a type-styled item distinguishing a user prompt, assistant prose, and a continuation boundary
+AND render each chapter that is not folded as a type-styled item distinguishing a user prompt, assistant prose, and a continuation boundary
 AND label prompt and prose items with human-meaningful conversation text — the opening of the prompt or prose, truncated by each surface when it renders rather than in the chapter itself
 AND show that text without its Markdown syntax on both surfaces, keeping list ordinals
 AND label continuation items as context boundaries in aggregate chronological order
@@ -700,7 +713,7 @@ WHEN another chapter item is activated before the prior selected row is rendered
 THE SYSTEM SHALL make the newest selection authoritative for both positioning and highlighting
 
 WHILE the user scrolls the conversation
-THE SYSTEM SHALL highlight the chapter currently in view (scroll-spy)
+THE SYSTEM SHALL highlight exactly one chapter currently in view, or the count row standing in for it, and none when no chapter is in range (scroll-spy)
 
 WHILE an agent turn is streaming
 THE SYSTEM SHALL surface that turn as the newest chapter as its significant prose accumulates, without changing the surface's role
@@ -728,7 +741,9 @@ forces each new provenance kind to be decided rather than defaulted ([ADR-302](.
 A rail shows enough of a prompt to recognize it and uses side space that the
 reading maximum leaves empty; the strip remains wherever that space does not
 exist. The pane's measured width decides, because the sidebar, file explorer
-and split-pane viewers consume viewport width ([ADR-304](../adrs/304_three-slot-desktop-conversation-layout.md)).
+and split-pane viewers consume viewport width. A tool-heavy turn yields many
+prose chapters, so the rail folds all but the latest to keep prompts close
+together; the strip has no room for a count row and keeps them all ([ADR-304](../adrs/304_three-slot-desktop-conversation-layout.md)).
 
 ---
 

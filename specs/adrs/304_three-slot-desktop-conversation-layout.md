@@ -22,6 +22,8 @@ For the right margin: a column beside the scroller, or a column inside the scrol
 
 For centering: relative to the whole pane, or to the column left between the rail and margin. Pane centering is stable across tiers, but with unequal side slots the text would sit off-center or collide with the rail.
 
+For a turn with many replies: list every prose chapter; list only prompts; or list the prompt, a count of earlier replies that expands, and the latest reply.
+
 For the composer and StateBar: inside the three columns or across the full pane.
 
 ## Decision
@@ -40,17 +42,20 @@ Message content is centered in the remaining column. The rail and margin widths 
 
 The pane is measured before first paint and then observed. The measured box contains both surfaces, so its width does not depend on the choice.
 
-The readiness probe inspects the active chapter before its bounded scan. Both surfaces keep that chapter in view, so a long rail scrolled to its end is ready although its first 64 items are not visible.
+The readiness probe inspects the active chapter, then the row after an active count row, before its bounded scan. Both surfaces keep that chapter in view, so a long rail scrolled to its end is ready although its first 64 items are not visible.
+
+The user chose the third form for replies, in the rail only. `buildRailRows` is a pure projection over the final ordered item model: it folds, and it neither reorders nor drops. A group is a run of prose ended by any other chapter or by an operator input, including one that yields no chapter (`followsUnlistedInput`). Expansion is a set of prose message ids kept in `ConversationNavStack`, because the rail unmounts on a swap; message ids survive append, prepend and re-indexing, which row positions do not. The count row is a disclosure, not a chapter, so it lacks the `conversation-nav-item` class. When it stands for a folded current chapter, the readiness probe accepts the reply row immediately after it, and reveal keeps both in view. The row is called the latest reply: the rail cannot know that a turn is finished, and live status belongs to the StateBar (REQ-CONV-007).
 
 ## Consequences
 
 - **Positive:** Prompts are recognizable, spare width is used, and opening a viewer or sidebar falls back predictably. Margin content scrolls natively with its passage. Compact layouts are unchanged.
 - **Negative:** Opening a pane can swap the navigation surface, which loses focus held by a navigation item and reflows rows. The card column is reserved while it is empty. A rail with many chapters adds many tab stops before the transcript, as the strip already does. An operator who scrolls the rail away from the current chapter before readiness can delay the ready mark when the first 64 items are also out of view.
+- **Negative:** A folded chapter needs one more activation to reach, and a reply to a tracking update or reminder can hide the answer before it.
 - **Neutral:** A pane that is hidden keeps its last measured width. A conversation with no chapters keeps an empty rail column, so its first chapter does not shift the transcript.
 
 ## References
 
-- `resolveConversationPaneLayout`, `usePaneWidth`, `ConversationNavStack`, `ConversationRail`, `useConversationNavItems`
+- `resolveConversationPaneLayout`, `usePaneWidth`, `ConversationNavStack`, `ConversationRail`, `buildRailRows`, `useConversationNavItems`
 - `ConversationMarginSlotProvider`, `useConversationMarginSlot`, `VirtualTranscript`
 - `ViewJourneyLifecycle::inspect`
 - `specs/conversation-ui/requirements.md`, `specs/conversation-view-telemetry/requirements.md`

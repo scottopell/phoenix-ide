@@ -97,6 +97,10 @@ export const RailNavigation: Story = () => <ProductConversationFixture scenario=
 RailNavigation.storyName = 'rail-navigation';
 
 // A desktop viewport whose conversation pane is squeezed below the rail minimum.
+const railGrouping = makeRailNavigationScenario('rail-grouping');
+export const RailGrouping: Story = () => <ProductConversationFixture scenario={railGrouping} />;
+RailGrouping.storyName = 'rail-grouping';
+
 const railNavigationNarrowPane = makeRailNavigationScenario('rail-navigation-narrow-pane');
 export const RailNavigationNarrowPane: Story = () => <div style={{ maxWidth: 700 }}><ProductConversationFixture scenario={railNavigationNarrowPane} /></div>;
 RailNavigationNarrowPane.storyName = 'rail-navigation-narrow-pane';

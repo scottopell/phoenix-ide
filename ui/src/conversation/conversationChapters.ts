@@ -50,7 +50,14 @@ export type ChapterTarget = PersistedChapterTarget | { kind: 'pending' };
 
 export type Chapter = ChapterBase & (
   | { kind: 'prompt'; target: ChapterTarget }
-  | { kind: 'prose'; target: PersistedChapterTarget }
+  | {
+    kind: 'prose';
+    target: PersistedChapterTarget;
+    /** An operator input that yields no chapter (a skill invocation, an
+     *  attachment-only message) came since the previous chapter or the start
+     *  of loaded history. */
+    followsUnlistedInput: boolean;
+  }
   | { kind: 'boundary'; messageId: string; transcriptId: string }
 );
 
@@ -120,6 +127,7 @@ function firstSignificantProse(
  */
 export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Chapter[] {
   const chapters: Chapter[] = [];
+  let unlistedInput = false;
 
   historicalUnits.forEach((unit, unitIndex) => {
     switch (unit.kind) {
@@ -132,7 +140,11 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
           ?? (unit.kind === 'pending_user' ? { kind: 'user_api' } : { kind: 'unknown_historical' });
         if (!isNavigableInput(origin)) break;
         const text = userText(unit);
-        if (text.trim().length === 0) break;
+        if (text.trim().length === 0) {
+          unlistedInput = true;
+          break;
+        }
+        unlistedInput = false;
         chapters.push({
           unitIndex,
           kind: 'prompt',
@@ -145,7 +157,12 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
         });
         break;
       }
+      case 'skill': {
+        if (isNavigableInput(unit.message.origin ?? { kind: 'unknown_historical' })) unlistedInput = true;
+        break;
+      }
       case 'continuation': {
+        unlistedInput = false;
         chapters.push({
           unitIndex,
           kind: 'boundary',
@@ -165,7 +182,9 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
           label: prose,
           sequenceId: unit.agent.sequence_id,
           target: { kind: 'persisted', messageId: unit.agent.message_id, transcriptId: unit.agent.conversation_id },
+          followsUnlistedInput: unlistedInput,
         });
+        unlistedInput = false;
         break;
       }
       // 'skill' and 'system' units are not chapters: skills are command

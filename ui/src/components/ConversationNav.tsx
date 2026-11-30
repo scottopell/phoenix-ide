@@ -2,6 +2,7 @@ import { useEffect, useMemo } from 'react';
 import { PillStrip } from './PillStrip';
 import type { PillItem } from './PillStrip';
 import { ConversationRail } from './ConversationRail';
+import type { RailExpansion } from './ConversationRail';
 import { truncateLabel } from '../conversation/conversationChapters';
 import { navItemAccessibleName, useConversationNavItems } from './conversationNavItems';
 import type { ConversationNavItem, ConversationNavSource } from './conversationNavItems';
@@ -10,7 +11,7 @@ import './ConversationNav.css';
 
 const STRIP_LAYOUT: ConversationPaneLayout = { nav: 'strip' };
 
-interface ConversationNavProps extends ConversationNavSource {
+interface ConversationNavProps extends ConversationNavSource, RailExpansion {
   onChaptersReady?: ((count: number) => void) | undefined;
   layout?: ConversationPaneLayout;
 }
@@ -21,7 +22,7 @@ interface ConversationNavProps extends ConversationNavSource {
  * streaming; selecting a chapter jumps the virtualized message list to that
  * unit, and the scroll-spy highlights the chapter currently in view.
  */
-export function ConversationNav({ onChaptersReady, layout = STRIP_LAYOUT, ...source }: ConversationNavProps) {
+export function ConversationNav({ onChaptersReady, layout = STRIP_LAYOUT, expandedReplies, onExpandedRepliesChange, ...source }: ConversationNavProps) {
   const items = useConversationNavItems(source);
 
   useEffect(() => { onChaptersReady?.(items.length); }, [items.length, onChaptersReady]);
@@ -32,7 +33,7 @@ export function ConversationNav({ onChaptersReady, layout = STRIP_LAYOUT, ...sou
   }
 
   return layout.nav === 'rail'
-    ? <ConversationRail items={items} labelLines={layout.labelLines} />
+    ? <ConversationRail items={items} labelLines={layout.labelLines} expandedReplies={expandedReplies} onExpandedRepliesChange={onExpandedRepliesChange} />
     : <ConversationStrip items={items} />;
 }
 

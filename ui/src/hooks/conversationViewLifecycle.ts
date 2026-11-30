@@ -33,10 +33,12 @@ function anyVisible(root: Element, selector: string, clip: Element, measurement:
   return false;
 }
 
-/** The active chapter is kept in view, so a long scrolled navigation surface
- *  presents it even when none of the first 64 items is visible. */
+/** The active chapter, or the count row standing in for it and the reply row
+ *  after that, is kept in view, so a long scrolled navigation surface presents
+ *  it even when none of the first 64 items is visible. */
 function anyChapterVisible(nav: Element, selector: string, measurement: ConversationViewJourney): boolean {
   return isCommitVisible(nav.querySelector(`${selector}[data-active="true"]`), nav)
+    || isCommitVisible(nav.querySelector(`[data-active="true"] + ${selector}`), nav)
     || anyVisible(nav, selector, nav, measurement);
 }
 

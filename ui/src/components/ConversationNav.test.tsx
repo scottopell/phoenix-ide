@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationNav as ConversationNavSurface } from './ConversationNav';
+import type { RailExpansion } from './ConversationRail';
 import { resolveConversationPaneLayout } from '../conversation/conversationPaneLayout';
 import * as displayText from './chapterDisplayText';
 import type { Chapter } from '../conversation/conversationChapters';
@@ -9,7 +10,7 @@ import type { HistoricalUnit } from '../conversation/renderUnits';
 
 const chapters: Chapter[] = [
   { unitIndex: 0, kind: 'prompt', target: { kind: 'persisted', messageId: 'chapter-0', transcriptId: 'fixture' }, label: 'API prompt', sequenceId: 1, origin: { kind: 'user_api' } },
-  { unitIndex: 1, kind: 'prose', target: { kind: 'persisted', messageId: 'chapter-1', transcriptId: 'fixture' }, label: 'Response', sequenceId: 2 },
+  { unitIndex: 1, kind: 'prose', followsUnlistedInput: false, target: { kind: 'persisted', messageId: 'chapter-1', transcriptId: 'fixture' }, label: 'Response', sequenceId: 2 },
   { unitIndex: 2, kind: 'prompt', target: { kind: 'persisted', messageId: 'chapter-2', transcriptId: 'fixture' }, label: 'Forwarded prompt', sequenceId: 3, origin: {
     kind: 'internal_conversation', source_call: null, product_conversation_id: 'source-product', transcript_id: 'source-row',
   } },
@@ -30,9 +31,10 @@ const surfaces = {
   strip: resolveConversationPaneLayout('compact', 390),
   rail: resolveConversationPaneLayout('desktop-wide', 1600),
 };
+const noneExpanded: ReadonlySet<string> = new Set();
 let surface: keyof typeof surfaces = 'strip';
-const ConversationNav = (props: Omit<React.ComponentProps<typeof ConversationNavSurface>, 'layout'>) =>
-  <ConversationNavSurface {...props} layout={surfaces[surface]} />;
+const ConversationNav = (props: Omit<React.ComponentProps<typeof ConversationNavSurface>, 'layout' | keyof RailExpansion>) =>
+  <ConversationNavSurface {...props} layout={surfaces[surface]} expandedReplies={noneExpanded} onExpandedRepliesChange={vi.fn()} />;
 /** The strip leads with the origin label; the rail leads with the text. */
 const labelled = (origin: string, text: string) => surface === 'strip' ? `${origin} · ${text}` : `${text} · ${origin}`;
 
@@ -90,7 +92,7 @@ describe('label text', () => {
   it('shows chapter text without Markdown syntax', () => {
     const source = '### Verifying **interrupted** tools';
     render(<ConversationNav chapters={[
-      { kind: 'prose', label: source, unitIndex: 0, sequenceId: 1, target: { kind: 'persisted', messageId: 'a', transcriptId: 't' } },
+      { kind: 'prose', followsUnlistedInput: false, label: source, unitIndex: 0, sequenceId: 1, target: { kind: 'persisted', messageId: 'a', transcriptId: 't' } },
     ]} activeUnitIndex={null} onJump={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Assistant: Verifying interrupted tools' })).toHaveTextContent(/^Verifying interrupted tools$/);
   });
