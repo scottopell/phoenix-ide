@@ -124,8 +124,23 @@ Links and addresses:
 
 Footnotes:
 
-- Text: a footnote label with spaces is a note natively, not on the web
-  (`footnote-label-with-space`).
+- A definition with a label the web does not accept is a note natively. A note is
+  shown only where something refers to it, so these lose text as well as differ.
+  The web hides a note that nothing refers to as well, but only for what it takes
+  as a note.
+- **Text is lost** natively: a label with spaces is a note natively and ordinary
+  text on the web (`footnote-label-with-space`). When nothing refers to it, which is
+  usual for text that was not meant as a note, the line and what continues it are
+  not shown (`unreferenced-spaced-label`, `unreferenced-spaced-label-after-text`).
+- **Text is lost** natively: a line of HTML directly after a note's text ends the
+  note on the web after that line. Natively every following line up to a blank one
+  stays in the note. `[^1]: Note text`, `<instructions>`, `Do the work`,
+  `</instructions>` is ordinary in a prompt, and when nothing refers to the note
+  **none of it is shown**, where the web shows the lines after the tag
+  (`html-line-after-unreferenced-note`). When something does, the lines are shown
+  in the note instead (`html-line-after-referenced-note`). A label defined twice
+  shows only its first note, so what a later one takes in is lost even when it is
+  referred to (`html-line-after-repeated-note`).
 - Text: a footnote reference inside link text or image alternative text makes the
   outer markup literal natively (`footnote-in-link`, `footnote-in-image-alt`,
   `note-before-paren-in-link`).
@@ -136,7 +151,8 @@ Footnotes:
   reference, is that image on the web. Natively it is `!`, the note and a link
   (`image-of-note-label-reference`).
 - Text: labels that match only under full case folding, such as `ß` and `SS`, match
-  on the web only (`footnote-label-sharp-s`).
+  on the web only (`footnote-label-sharp-s`). **The note's text is lost** natively,
+  because nothing then refers to it (`unreferenced-sharp-s-label`).
 
 Other:
 
@@ -159,11 +175,15 @@ Other:
   `setext-after-nested-empty-item`).
 - Text: a pipe-less delimiter row that is also a list marker is a list on the web, a
   table natively (`pipe-less-delimiter-that-starts-a-list`), with lone carriage
-  returns too (`lone-cr-pipe-less-table`).
+  returns too (`lone-cr-pipe-less-table`). **Text is lost** natively: cells beyond
+  the header's columns are dropped from what the web shows as a list
+  (`pipe-less-list-delimiter-with-more-cells`).
 - Text: a line of HTML directly after a quote's paragraph ends the quote on the web
   and continues it natively (`html-line-after-quote`).
 - Text: an indented line directly after a table is code on the web and a row
-  natively (`indented-line-after-table`); directly after a quote, the web splits
+  natively (`indented-line-after-table`). **Text is lost** natively: what follows
+  one pipe too many on that line, as in a shell pipeline, is dropped
+  (`indented-line-after-table-with-more-cells`). Directly after a quote, the web splits
   indented code at blank lines (`indented-code-after-quote`).
 - Text: table lines directly after a list that ends in a table are a paragraph on
   the web, a table natively (`table-line-after-list-table`).
@@ -182,10 +202,13 @@ Other:
   `table-after-text-in-quote`, `table-after-text-in-item`,
   `table-after-text-in-loose-item`, `table-after-two-lines`,
   `table-after-text-indented`, `table-after-text-definition-in-header`).
-- **Text is lost** natively: a table header that begins like a link definition
-  (`[a]: b | c`) is taken for one. The header is not shown at all, and the rest of
-  the table is a paragraph (`definition-like-table-header`,
-  `definition-like-table-header-with-row`). Copying the message keeps it.
+- **Text is lost** natively: a table header line that is a whole, valid link
+  definition (`[a]: b|c`, `[a]: <b | c>`, `[a]: b "c | d"`) is taken for one. The
+  header is not shown at all, and the rest of the table is a paragraph
+  (`definition-like-table-header`, `definition-like-table-header-with-row`,
+  `definition-as-header`, `angle-definition-as-header`,
+  `titled-definition-as-header`). `[a]: b | c` is not a valid definition and is the
+  table's header on both sides. Copying the message keeps the text.
 - Text: such table lines in a footnote's paragraph. The web ends the table, and so
   the note, at the first line that is not indented. Natively that line stays in the
   note (`table-like-lines-in-referenced-note`), so when nothing refers to the note
@@ -213,6 +236,9 @@ Other:
   parser could read more than 128 MiB of it again at lines with `[^`. Lines inside
   code count too: one indented by more than 512 columns or 128 tabs, or with more
   than 256 separate `>`, makes the whole message source. Trailing space does not.
+- A message shown as one source block is not byte for byte what was sent: line
+  endings are LF, a NUL is U+FFFD, a byte order mark at the start is gone, and so is
+  space at the end.
 - Text: a message on which the parser panics is one source block natively. One way
   is a definition in a list item followed by a line of only blanks, or of a form
   feed or vertical tab (`definition-in-item-then-blanks`,

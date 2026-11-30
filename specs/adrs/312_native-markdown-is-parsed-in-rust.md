@@ -31,6 +31,7 @@ Option 3. The user approved shipping Rust in the iOS app. `phoenix-markdown` hol
 ## Consequences
 
 - **Positive:** Exact ranges and indexes, time bounded by the two limits above rather than linear by construction, and one parser version for the server and the native client.
+- **Negative:** pulldown-cmark takes more text for footnote definitions than the web does, and a note that nothing refers to is hidden. Most of the text loss that remains comes from this; the parity document lists every known case.
 - **Negative:** Building the iOS app needs a Rust toolchain. Parsing crosses a foreign-function boundary.
 - **Negative:** The two parsers differ on rare inputs, chiefly a bare URL with markup directly against it. A pulldown-cmark upgrade can move block indexes; the vectors must show it, and the upgrade then needs a decision about stored anchors.
 - **Negative:** The web's disclosure recognizer depends on its tokenizer and is rewritten rather than reused.
