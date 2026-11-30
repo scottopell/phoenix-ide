@@ -27,6 +27,7 @@ struct FixtureMarkdownScreen: View {
 
     static let samples: [(id: String, source: String)] = [
         ("text", text),
+        ("tables", tables),
     ]
 
     private static let text = """
@@ -75,6 +76,38 @@ struct FixtureMarkdownScreen: View {
         Text with a note[^1] and עברית עם English.
 
         [^1]: The note.
+        """
+
+    private static let tables = """
+        Alignment and kinds:
+
+        | Left | Center | Right | Plain |
+        |:-----|:------:|------:|-------|
+        | a | b | 1 | short |
+        | longer words here | c | 23,456 | `code` |
+        | **bold** _em_ | [link](https://x.y) | 7% | ~~struck~~ |
+
+        | Path | Required right | Current situation |
+        |---|---|---|
+        | `/Users/scottopell` | Traverse/search | **Blocked** by your home’s `750` permissions |
+        | `.phoenix-ide` | Traverse/search | Already allowed by `755` |
+        | `prod.log` | Read | Already allowed by `644` |
+
+        | Component | State | Evidence | Notes |
+        |---|---|---|---|
+        | transcript-row | streaming | sequence-000184 | Long descriptive value that should remain available by scrolling horizontally |
+        | markdown-renderer | finalized | viewport-375-touch | Additional content across all columns |
+        | table-scroll-region | reachable | final-column-marker | The last cell must be reachable without widening the page |
+
+        | A | B |
+        |---|---|
+        | 1 |
+        | 2 | 3 | extra |
+
+        | Only header |
+        |---|
+
+        After the tables.
         """
 }
 #endif

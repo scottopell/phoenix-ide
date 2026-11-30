@@ -324,7 +324,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             app.launch()
             XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
             XCTAssertTrue(element("markdown.code").exists || name == "XXXL")
-            for page in 1...(name == "XXXL" ? 6 : 3) {
+            for page in 1...(name == "XXXL" ? 12 : 5) {
                 attachScreenshot(named: "fixture-markdown-\(name)-\(page)")
                 app.swipeUp()
             }
@@ -399,6 +399,27 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             "here||link", "Bullet|",
         ])
         for marker in markers { XCTAssertFalse(spoken.contains(marker + "|"), report) }
+    }
+
+    func testAWideTableScrollsToItsLastColumnWithoutMovingThePage() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let last = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Additional content'")).firstMatch
+        for _ in 0..<8 where !(last.exists && last.frame.maxY < app.frame.maxY - 40) { app.swipeUp() }
+        XCTAssertTrue(last.exists)
+        attachScreenshot(named: "fixture-markdown-table-start")
+        XCTAssertGreaterThan(last.frame.maxX, app.frame.maxX)
+        let copy = element("markdown.copyTable").frame
+        let top = last.frame.minY
+        let y = last.frame.midY / app.frame.height
+        let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: y))
+        let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: y))
+        for _ in 0..<3 where last.frame.maxX > app.frame.maxX { from.press(forDuration: 0.05, thenDragTo: to) }
+        XCTAssertLessThanOrEqual(last.frame.maxX, app.frame.maxX)
+        XCTAssertEqual(last.frame.minY, top, accuracy: 2, "the page moved")
+        XCTAssertEqual(element("markdown.copyTable").frame.minX, copy.minX, accuracy: 2, "the page moved")
+        attachScreenshot(named: "fixture-markdown-table-end")
     }
 
     private func launchFixture(

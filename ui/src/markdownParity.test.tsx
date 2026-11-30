@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { classifyTableColumn } from './components/conversationMarkdownTableSemantics';
 import { CONVERSATION_MARKDOWN_URL_TRANSFORM } from './components/conversationMarkdownImages';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { parityBlocks, type ParityBlock } from './markdownParity';
@@ -51,5 +52,15 @@ describe('native Markdown parity vectors', () => {
   // The vectors come from the prepared tree; this is the page itself.
   it.each(vectors)('$name is what MarkdownRenderer shows', ({ source, blocks }) => {
     expect(withoutSpace(renderedText(source))).toBe(withoutSpace(blocks.map(shownText).join('')));
+  });
+});
+
+const columns = JSON.parse(
+  readFileSync('../crates/phoenix-markdown/tests/table_columns.json', 'utf8'),
+) as { values: string[]; kind: string }[];
+
+describe('native table column vectors', () => {
+  it.each(columns)('$values is $kind', ({ values, kind }) => {
+    expect(classifyTableColumn(values)).toBe(kind);
   });
 });

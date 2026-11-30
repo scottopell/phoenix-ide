@@ -230,7 +230,7 @@ struct MarkdownRowView: View, Equatable {
         case .code(_, let text):
             MarkdownCodeBlock(text: text, metrics: metrics, label: label)
         case .table(let table):
-            MarkdownPlainTable(table: table, label: label)
+            MarkdownTableView(table: table, metrics: metrics, label: label)
         case .rule:
             Rectangle()
                 .fill(Color(uiColor: .separator))
@@ -407,25 +407,5 @@ struct MarkdownCodeBlock: View {
         .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(uiColor: .separator), lineWidth: 1))
         .accessibilityIdentifier("markdown.code")
-    }
-}
-
-/// Stands in for tables until they have a layout of their own: every cell shown.
-struct MarkdownPlainTable: View {
-    let table: MarkdownTable
-    let label: String?
-
-    var body: some View {
-        Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 8) {
-            ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
-                GridRow {
-                    ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                        SelectableTextBlock(
-                            text: cell, role: MarkdownRole(kind: index == 0 ? .headerCell : .cell),
-                            label: index == 0 ? label : nil)
-                    }
-                }
-            }
-        }
     }
 }

@@ -80,6 +80,10 @@ targets:
         buildPhase: resources
       - path: ../../crates/phoenix-markdown-ffi/tests/decoded.json
         buildPhase: resources
+      - path: ../../crates/phoenix-markdown/tests/table_columns.json
+        buildPhase: resources
+      - path: ../../ui/src/fixtures/assistantFinalization/acl-reply.md
+        buildPhase: resources
     dependencies:
       - target: PhoenixMobile
     settings:
