@@ -7741,17 +7741,16 @@ struct CascadeProjectsReport {
     /// Absolute worktree path that was (attempted to be) removed.
     /// `None` when the conversation has no worktree (Direct mode).
     worktree_path: Option<String>,
-    /// Branch name considered for deletion. `None` for Direct/Explore-
+    /// Branch left in place. `None` for Direct/Explore-
     /// without-worktree.
     branch_name: Option<String>,
     /// Set when the worktree-removal flow returned an error after
-    /// exhausting fallbacks. Branch deletion is best-effort and does
-    /// not populate this field.
+    /// exhausting fallbacks.
     error: Option<String>,
 }
 
 /// REQ-BED-032 step 4 / `WorktreeRemovedByConversationDelete`: clean
-/// up the conversation's worktree (and, where applicable, branch) on
+/// up the conversation's worktree on
 /// hard-delete. Reuses the same git incantations as `abandon_task`'s
 /// step 2c — but explicitly NOT abandon: no diff snapshot, no system
 /// message, no state-machine transition. The conversation row is about
@@ -7769,10 +7768,10 @@ struct CascadeProjectsReport {
 /// `inheritor_scope = Some(_)` means a live conversation OTHER THAN `conv`
 /// still owns the same `ResourceScopeKey` (e.g. a Work-mode sub-agent inherits the
 /// parent's `worktree_path`, so the parent shares the scope). In that case
-/// the worktree is still in use — removing it or deleting the branch would
+/// the worktree is still in use — removing it would
 /// destroy the live owner's checkout — so this cascade is a no-op and
 /// reports no worktree work (REQ-PROJ-029). When `None`, the conversation
-/// being deleted is the last owner and the worktree/branch are reaped as
+/// being deleted is the last owner and the worktree is reaped as
 /// usual.
 /// The `(branch_name, worktree_path)` cleanup target for a conversation, or
 /// `None` when there is no worktree to reap (Direct, or Explore with no
@@ -16776,7 +16775,7 @@ pub(crate) mod hard_delete_cascade_tests {
     /// the worktree out from under the leaf's row before the leaf row
     /// is even deleted.
     #[tokio::test]
-    async fn delete_chain_cleans_shared_worktree_and_branch_once() {
+    async fn delete_chain_cleans_shared_worktree_once_and_keeps_branch() {
         let state = make_test_state().await;
         let ids = ["dc-a", "dc-a2", "dc-a3"];
         let (_tmp, repo, worktree, branch) =
@@ -17162,7 +17161,7 @@ pub(crate) mod hard_delete_cascade_tests {
     /// parent here, with no live sibling) must still reap the worktree and
     /// the task branch as a normal solo Work conversation would.
     #[tokio::test]
-    async fn delete_last_owner_still_removes_worktree_and_branch() {
+    async fn delete_last_owner_removes_worktree_and_keeps_branch() {
         let state = make_test_state().await;
         let (_tmp, repo, worktree, branch) =
             build_parent_subagent_on_shared_worktree(&state, "wl-parent", "wl-child").await;

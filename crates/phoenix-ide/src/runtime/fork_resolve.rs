@@ -152,8 +152,7 @@ pub(crate) fn derive_conv_id(proposal_id: &str, kind: ResolutionKind) -> String 
 /// time, so a terminal transition or hard-delete arriving mid-approve cannot delete a
 /// worktree the in-flight approve is about to adopt, and the `pending` re-read by a
 /// later command is authoritative. The synchronous git work additionally takes
-/// [`TASK_APPROVAL_MUTEX`] to serialise branch-name races with the Explore-approval
-/// path (which is NOT a fork command). Guard to
+/// [`TASK_APPROVAL_MUTEX`]. Guard to
 /// `pending` proposals only at the call site — for a `spawned`/`promoted`
 /// proposal these paths are the LIVE decoupled fork/refinement, which must not
 /// be touched.
