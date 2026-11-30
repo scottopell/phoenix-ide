@@ -7741,17 +7741,16 @@ struct CascadeProjectsReport {
     /// Absolute worktree path that was (attempted to be) removed.
     /// `None` when the conversation has no worktree (Direct mode).
     worktree_path: Option<String>,
-    /// Branch name considered for deletion. `None` for Direct/Explore-
+    /// Branch left in place. `None` for Direct/Explore-
     /// without-worktree.
     branch_name: Option<String>,
     /// Set when the worktree-removal flow returned an error after
-    /// exhausting fallbacks. Branch deletion is best-effort and does
-    /// not populate this field.
+    /// exhausting fallbacks.
     error: Option<String>,
 }
 
 /// REQ-BED-032 step 4 / `WorktreeRemovedByConversationDelete`: clean
-/// up the conversation's worktree (and, where applicable, branch) on
+/// up the conversation's worktree on
 /// hard-delete. Reuses the same git incantations as `abandon_task`'s
 /// step 2c — but explicitly NOT abandon: no diff snapshot, no system
 /// message, no state-machine transition. The conversation row is about
@@ -7764,45 +7763,34 @@ struct CascadeProjectsReport {
 ///     no worktree of its own (REQ-PROJ-008 sub-agents share the parent's).
 ///
 /// Explore-with-worktree (top-level managed): this delete cascade removes the
-/// worktree plus the temporary `task-pending-{id_prefix}` branch that
-/// `create_managed_explore_worktree_blocking` created (REQ-PROJ-028). The
-/// branch was never promoted to a real task branch; it would otherwise
-/// linger as a dangling ref.
+/// worktree and leaves the planning branch, which may hold approved work.
 ///
 /// `inheritor_scope = Some(_)` means a live conversation OTHER THAN `conv`
 /// still owns the same `ResourceScopeKey` (e.g. a Work-mode sub-agent inherits the
 /// parent's `worktree_path`, so the parent shares the scope). In that case
-/// the worktree is still in use — removing it or deleting the branch would
+/// the worktree is still in use — removing it would
 /// destroy the live owner's checkout — so this cascade is a no-op and
 /// reports no worktree work (REQ-PROJ-029). When `None`, the conversation
-/// being deleted is the last owner and the worktree/branch are reaped as
+/// being deleted is the last owner and the worktree is reaped as
 /// usual.
-/// The `(branch_name, worktree_path, is_work_mode)` cleanup target for a
-/// conversation, or `None` when there is no worktree/branch to reap (Direct,
-/// or Explore with no worktree). `is_work_mode` gates the `branch -D`.
+/// The `(branch_name, worktree_path)` cleanup target for a conversation, or
+/// `None` when there is no worktree to reap (Direct, or Explore with no
+/// worktree). Branches are never deleted.
 async fn cascade_project_target(
     runtime: &crate::runtime::RuntimeManager,
     conv: &crate::db::Conversation,
-) -> Result<Option<(String, String, bool)>, crate::db::DbError> {
+) -> Result<Option<(String, String)>, crate::db::DbError> {
     let target = match &conv.conv_mode {
         ConvMode::Work {
             branch_name,
             worktree_path,
             ..
-        } => Some((
-            branch_name.to_string(),
-            worktree_path.to_string(),
-            crate::git_ops::run_git(
-                std::path::Path::new(worktree_path.as_str()),
-                &["symbolic-ref", "-q", "HEAD"],
-            )
-            .is_ok(),
-        )),
-        ConvMode::Branch {
+        }
+        | ConvMode::Branch {
             branch_name,
             worktree_path,
             ..
-        } => Some((branch_name.to_string(), worktree_path.to_string(), false)),
+        } => Some((branch_name.to_string(), worktree_path.to_string())),
         ConvMode::Explore {
             worktree_path: Some(wt),
             ..
@@ -7821,11 +7809,11 @@ async fn cascade_project_target(
                 std::path::Path::new(wt.as_str()),
                 &conversations,
             )
-            .map(|branch| (branch, wt.to_string(), true))
+            .map(|branch| (branch, wt.to_string()))
         }
         ConvMode::DetachedProductCreation { worktree_path, .. }
         | ConvMode::DetachedApprovedTask { worktree_path, .. } => {
-            Some((String::new(), worktree_path.to_string(), false))
+            Some((String::new(), worktree_path.to_string()))
         }
         ConvMode::Direct
         | ConvMode::AttachedWorkChild
@@ -7884,7 +7872,7 @@ async fn cascade_projects_on_delete(
             };
         }
     };
-    let Some((branch_name, worktree_path, is_work_mode)) = target else {
+    let Some((branch_name, worktree_path)) = target else {
         return CascadeProjectsReport::default();
     };
 
@@ -7968,16 +7956,6 @@ async fn cascade_projects_on_delete(
                         }
                     }
                     let _ = run_git(repo, &["worktree", "prune"]);
-                }
-
-                if is_work_mode {
-                    if let Err(e) = run_git(repo, &["branch", "-D", &branch_name]) {
-                        tracing::debug!(
-                            error = %e,
-                            branch = %branch_name,
-                            "branch delete failed (non-fatal in cascade)"
-                        );
-                    }
                 }
             } else if worktree_dir.exists() {
                 if let Err(rm_err) = std::fs::remove_dir_all(&worktree_dir) {
@@ -16797,7 +16775,7 @@ pub(crate) mod hard_delete_cascade_tests {
     /// the worktree out from under the leaf's row before the leaf row
     /// is even deleted.
     #[tokio::test]
-    async fn delete_chain_cleans_shared_worktree_and_branch_once() {
+    async fn delete_chain_cleans_shared_worktree_once_and_keeps_branch() {
         let state = make_test_state().await;
         let ids = ["dc-a", "dc-a2", "dc-a3"];
         let (_tmp, repo, worktree, branch) =
@@ -16825,8 +16803,8 @@ pub(crate) mod hard_delete_cascade_tests {
             "shared worktree must be removed after chain delete"
         );
         assert!(
-            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_err(),
-            "shared task branch must be deleted after chain delete (Work mode)"
+            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_ok(),
+            "shared task branch must survive chain delete"
         );
         for id in ids {
             assert!(
@@ -17183,7 +17161,7 @@ pub(crate) mod hard_delete_cascade_tests {
     /// parent here, with no live sibling) must still reap the worktree and
     /// the task branch as a normal solo Work conversation would.
     #[tokio::test]
-    async fn delete_last_owner_still_removes_worktree_and_branch() {
+    async fn delete_last_owner_removes_worktree_and_keeps_branch() {
         let state = make_test_state().await;
         let (_tmp, repo, worktree, branch) =
             build_parent_subagent_on_shared_worktree(&state, "wl-parent", "wl-child").await;
@@ -17229,8 +17207,8 @@ pub(crate) mod hard_delete_cascade_tests {
             "worktree must be removed when its last owner is deleted"
         );
         assert!(
-            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_err(),
-            "task branch must be deleted when the last owner is deleted (Work mode)"
+            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_ok(),
+            "task branch must survive deletion of its last owner"
         );
     }
 

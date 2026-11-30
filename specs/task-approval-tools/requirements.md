@@ -33,7 +33,7 @@ THE SYSTEM SHALL preserve existing mutation, owner, WorkScope, task lifecycle, C
 AND SHALL re-read only the reviewed path for the reviewed kind and compare body and digest before effects
 AND SHALL reject changed reviewed body, path, kind or occurrence, including identical-path/body re-proposal, requiring inspection and approval of the replacement.
 
-THE SYSTEM SHALL order new native approval admission against the explicit target conversation's Stop/pause latch at the owning pre-Git admission boundary; if Stop/pause is admitted first, approval SHALL return a typed refusal with no new approval effects
+THE SYSTEM SHALL order new native approval admission against the explicit target conversation's Stop/pause latch at the owning pre-effect admission boundary; if Stop/pause is admitted first, approval SHALL return a typed refusal with no new approval effects
 AND SHALL NOT clear, initialize, release or bypass that latch, force admission, or start/stop a Goal.
 
 A later Stop SHALL remain governed by existing dispatch and cancellation ownership; this requirement makes no global cancellation or rollback promise. The ordering boundary SHALL be proven before the native mutator is enabled. Suspension of a saved Goal alone SHALL NOT block approval. This native Stop policy SHALL NOT change HTTP approval behavior.
@@ -64,7 +64,7 @@ A receipt SHALL identify the historical fact and owner, not assert that the owne
 
 THE SYSTEM SHALL distinguish committed approval/continuation requested from dispatch, model response and fresh provisioning, using REQ-DWF-043's closed command-scoped outcomes.
 
-WHEN failure is fatal, unclassified, or follows Git mutation before approval database commit
+WHEN failure is fatal or unclassified
 THE SYSTEM SHALL preserve actionable evidence and fail-stop at the owning execution boundary, not report `NotApplied`, ordinary success or presumed safe automatic retry.
 
 WHEN authority projection fails after commit
