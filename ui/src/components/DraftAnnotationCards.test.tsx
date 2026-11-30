@@ -787,6 +787,23 @@ describe('gutter popover', () => {
     document.removeEventListener('keydown', palette);
   });
 
+  it('keeps its Escape when a scope beneath it goes and reveals another, but not when one returns above it', () => {
+    const draft = new AnnotationDraftStore().forScope('a');
+    draft.add({ source, body: 'Only' });
+    let scopes!: ReturnType<typeof useFocusScope>;
+    function Scopes() { scopes = useFocusScope(); return null; }
+    render(<FocusScopeProvider><Scopes /><ConversationMarginSlotProvider><Page draft={draft} initial="gutter" /></ConversationMarginSlotProvider></FocusScopeProvider>);
+    act(() => { scopes.pushScope('viewer'); scopes.pushScope('reaction-pill'); });
+    fireEvent.click(marker('1'));
+    act(() => scopes.popScope('reaction-pill'));
+    act(() => scopes.pushScope('reaction-pill'));
+    fireEvent.keyDown(popoverRow(1), { key: 'Escape' });
+    expect(popover()).not.toBeNull();
+    act(() => scopes.popScope('reaction-pill'));
+    fireEvent.keyDown(popoverRow(1), { key: 'Escape' });
+    expect(popover()).toBeNull();
+  });
+
   it('leaves Escape to a dialog opened over a surface that had claimed it', async () => {
     const { claimTopmostEscape } = await import('../hooks/topmostEscape');
     desktop('cards');

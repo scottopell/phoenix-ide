@@ -40,11 +40,11 @@ export function AnnotationPopover({ annotations, findAnchor, actions, onSelect, 
   // A recomputed layout can move the marker without any change the watcher sees.
   useLayoutEffect(() => position.current());
 
-  // A scope that became active after this opened belongs to a surface above it.
-  const { activeScope } = useFocusScope();
-  const beneath = useRef(activeScope);
-  if (activeScope === null) beneath.current = null;
-  const covered = activeScope !== beneath.current;
+  // A scope registered after this opened belongs to a surface above it.
+  const { scopes } = useFocusScope();
+  const beneath = useRef(scopes);
+  beneath.current = beneath.current.filter(scope => scopes.includes(scope));
+  const covered = scopes.some(scope => !beneath.current.includes(scope));
   useLayoutEffect(() => {
     if (covered) return undefined;
     return claimTopmostEscape(() => {
