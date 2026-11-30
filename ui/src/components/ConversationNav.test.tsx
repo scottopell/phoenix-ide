@@ -89,7 +89,14 @@ describe('ConversationNav input provenance', () => {
 });
 
 describe('label text', () => {
-  it('shows chapter text without Markdown syntax', () => {
+  it.each(['edit __init__.py and __main__.py', 'src/**/*.ts', '2*3*4', 'C:\\_foo\\*bar', '&amp;', '[foo]: http://bar', '1) first', '### x'])('shows the prompt %j as typed', (text) => {
+    render(<ConversationNav chapters={[
+      { kind: 'prompt', label: text, unitIndex: 0, sequenceId: 1, origin: { kind: 'user_api' }, target: { kind: 'persisted', messageId: 'a', transcriptId: 't' } },
+    ]} activeUnitIndex={null} onJump={vi.fn()} />);
+    expect(screen.getByRole('button', { name: `User · API: ${text}` }).textContent).toBe(text);
+  });
+
+  it('shows prose text without Markdown syntax', () => {
     const source = '### Verifying **interrupted** tools';
     render(<ConversationNav chapters={[
       { kind: 'prose', followsUnlistedInput: false, label: source, unitIndex: 0, sequenceId: 1, target: { kind: 'persisted', messageId: 'a', transcriptId: 't' } },
@@ -98,7 +105,7 @@ describe('label text', () => {
   });
 
   it('does not derive chapter text again when only the active chapter changes', () => {
-    const derive = vi.spyOn(displayText, 'chapterDisplayText');
+    const derive = vi.spyOn(displayText, 'proseDisplayText');
     const props = { chapters, onJump: vi.fn() };
     const { rerender } = render(<ConversationNav {...props} activeUnitIndex={0} />);
     const calls = derive.mock.calls.length;

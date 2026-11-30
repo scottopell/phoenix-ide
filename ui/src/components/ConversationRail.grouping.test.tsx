@@ -191,6 +191,31 @@ describe('current row', () => {
   });
 });
 
+describe('a range that arrives before its chapters', () => {
+  it.each([
+    ['in a loaded conversation', ['p1', 'r1', 'p2'], { startIndex: 1, endIndex: 2 }, 'r1'],
+    ['for the first message of an empty conversation', ['p1'], { startIndex: 0, endIndex: 0 }, 'p1'],
+  ])('marks the current chapter %s', (_name, ids, range, expected) => {
+    render(stack());
+    act(() => list.publish!([]));
+    act(() => list.range!(range));
+    expect(screen.queryByRole('button', { current: 'location' })).toBeNull();
+    publish(ids);
+    expect(screen.getByRole('button', { current: 'location' })).toBe(row(expected));
+  });
+
+  it('does not apply a range of another conversation', () => {
+    const view = start(['p1', 'p2']);
+    spy(1);
+    view.rerender(stack({ conversationId: 'B' }));
+    publish([]);
+    publish(['p8', 'p9']);
+    expect(screen.queryByRole('button', { current: 'location' })).toBeNull();
+    spy(0);
+    expect(screen.getByRole('button', { current: 'location' })).toBe(row('p8'));
+  });
+});
+
 describe('reveal', () => {
   beforeEach(() => {
     vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) { return Array.from(this.parentElement!.children).indexOf(this) * 30; });
@@ -301,6 +326,33 @@ describe('focus', () => {
     publish(['p1']);
     expect(document.activeElement).toBe(document.body);
     outside.remove();
+  });
+});
+
+describe('focus when pressing a button blurs the focused row first (Safari)', () => {
+  const press = (target: HTMLElement, focused: HTMLElement) => {
+    fireEvent.pointerDown(target);
+    act(() => focused.blur());
+  };
+
+  it('moves to the count row that collapsed around it', () => {
+    start(['p1', 'r1', 'r2', 'r3']);
+    fireEvent.click(count());
+    act(() => row('r1').focus());
+    press(count(), row('r1'));
+    fireEvent.pointerUp(count());
+    fireEvent.click(count());
+    expect(document.activeElement).toBe(count());
+  });
+
+  it('is forgotten after a press that unmounts nothing', async () => {
+    start(['p1', 'r1', 'r2']);
+    act(() => row('r2').focus());
+    press(count(), row('r2'));
+    fireEvent.pointerUp(count());
+    await act(() => new Promise((resolve) => { setTimeout(resolve, 5); }));
+    publish(['p1', 'r1', 'r2', 'r3']);
+    expect(document.activeElement).toBe(document.body);
   });
 });
 

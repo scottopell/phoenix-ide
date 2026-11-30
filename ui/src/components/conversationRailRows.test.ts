@@ -11,7 +11,7 @@ function items(specs: Spec[]): ConversationNavItem[] {
   return specs.map((spec) => {
     const active = spec.endsWith('*');
     const key = spec.replace('*', '');
-    const base = { key, text: key, originLabel: undefined, origin: undefined, accessible: { kind: 'name' as const, name: key }, className: undefined, active, onSelect: () => {} };
+    const base = { key, text: key, originLabel: undefined, origin: undefined, unitIndex: undefined, accessible: { kind: 'name' as const, name: key }, className: undefined, active, onSelect: () => {} };
     if (key[0] === 'p') return { ...base, kind: 'prompt' as const };
     if (key[0] === 'b') return { ...base, kind: 'boundary' as const };
     return { ...base, kind: 'prose' as const, followsUnlistedInput: key[0] === 'R' };

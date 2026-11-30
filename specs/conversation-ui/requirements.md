@@ -694,7 +694,7 @@ AND SHALL require every provenance kind to be explicitly classified, so a new ki
 AND SHALL exclude machine-generated inputs from navigation stops without removing them from the chronological transcript or changing message anchors
 AND render each chapter that is not folded as a type-styled item distinguishing a user prompt, assistant prose, and a continuation boundary
 AND label prompt and prose items with human-meaningful conversation text — the opening of the prompt or prose, truncated by each surface when it renders rather than in the chapter itself
-AND show that text without its Markdown syntax on both surfaces, keeping list ordinals
+AND on both surfaces show assistant prose as the transcript displays it, without its Markdown syntax but keeping list ordinals, and show prompt text as typed, changing only whitespace and length
 AND label continuation items as context boundaries in aggregate chronological order
 AND NOT expose opaque internal display identifiers, render-unit keys, sequence numbers, or placeholder IDs as the chapter label
 

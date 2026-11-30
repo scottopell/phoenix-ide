@@ -1,5 +1,5 @@
 import { useMemo, useRef } from 'react';
-import { chapterDisplayText } from './chapterDisplayText';
+import { literalDisplayText, proseDisplayText } from './chapterDisplayText';
 import type { Chapter, ChapterKind } from '../conversation/conversationChapters';
 import type { ConversationHistoryBoundaryView } from '../generated/ConversationHistoryBoundaryView';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
@@ -34,6 +34,8 @@ interface NavItemBase {
     | { kind: 'name'; name: string };
   className: string | undefined;
   active: boolean;
+  /** Virtual transcript index; undefined for a boundary that is not loaded. */
+  unitIndex: number | undefined;
   onSelect: () => void;
 }
 
@@ -43,21 +45,24 @@ export type ConversationNavItem = NavItemBase & (
   | { kind: Exclude<ChapterKind, 'prose'> }
 );
 
-/** Chapters are rebuilt while a turn streams; text already derived for the
- *  previous list is reused, and text no longer listed is released. */
+/** Chapters are rebuilt while a turn streams; prose already parsed for the
+ *  previous list is reused, and prose no longer listed is released. Only prose
+ *  is parsed: operator text is shown as typed. */
 function useDisplayTexts(chapters: Chapter[]): Map<Chapter, string> {
   const previous = useRef(new Map<string, string>());
   return useMemo(() => {
-    const bySource = new Map<string, string>();
+    const prose = new Map<string, string>();
     const byChapter = new Map<Chapter, string>();
     for (const chapter of chapters) {
-      const text = chapter.kind === 'boundary'
-        ? chapter.label
-        : bySource.get(chapter.label) ?? previous.current.get(chapter.label) ?? chapterDisplayText(chapter.label);
-      bySource.set(chapter.label, text);
+      if (chapter.kind !== 'prose') {
+        byChapter.set(chapter, literalDisplayText(chapter.label));
+        continue;
+      }
+      const text = prose.get(chapter.label) ?? previous.current.get(chapter.label) ?? proseDisplayText(chapter.label);
+      prose.set(chapter.label, text);
       byChapter.set(chapter, text);
     }
-    previous.current = bySource;
+    previous.current = prose;
     return byChapter;
   }, [chapters]);
 }
@@ -81,9 +86,9 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
   }, [chapters, historyBoundaries]);
   // Independent of the active chapter, so scrolling never re-derives text.
   const textByChapter = useDisplayTexts(chapters);
-  // Memoized so the list is referentially stable across the parent's unrelated
-  // re-renders (streaming token churn, heartbeat).
-  return useMemo(
+  // Memoized without the active chapter, so scrolling rebuilds no item and
+  // unrelated parent re-renders (streaming token churn, heartbeat) build none.
+  const inactive = useMemo(
     () => [
       ...(historyBoundaries ?? []).filter((boundary) => !chapters.some((chapter) => chapter.kind === 'boundary' && chapter.messageId === boundary.message_id)).map((boundary): ConversationNavItem => ({
         key: boundary.message_id,
@@ -94,6 +99,7 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
         accessible: { kind: 'name', name: `Load context boundary ${boundary.segment_ordinal + 1}` },
         className: 'boundary',
         active: false,
+        unitIndex: undefined,
         onSelect: () => onJumpBoundary?.(boundary.message_id),
       })),
       ...chapters.map((chapter): ConversationNavItem => {
@@ -108,13 +114,19 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
             ? { kind: 'name', name: `Context boundary ${(historyBoundaries?.find(boundary => boundary.message_id === chapter.messageId)?.segment_ordinal ?? chapters.filter(candidate => candidate.kind === 'boundary' && candidate.unitIndex < chapter.unitIndex).length) + 1}` }
             : { kind: 'prefix', prefix: origin?.title ?? PROSE_TITLE },
           className: chapter.kind === 'boundary' ? 'boundary' : chapter.kind === 'prose' ? 'assistant' : origin?.className,
-          active: chapter.unitIndex === activeUnitIndex,
+          active: false,
+          unitIndex: chapter.unitIndex,
           onSelect: () => chapter.kind === 'boundary' && chapter.messageId && onJumpBoundary
             ? onJumpBoundary(chapter.messageId) : onJump(chapter),
         };
       }),
     ].sort((left, right) => (orderByKey.get(left.key) ?? Number.MAX_SAFE_INTEGER) - (orderByKey.get(right.key) ?? Number.MAX_SAFE_INTEGER)),
-    [chapters, activeUnitIndex, onJump, historyBoundaries, onJumpBoundary, orderByKey, textByChapter],
+    [chapters, onJump, historyBoundaries, onJumpBoundary, orderByKey, textByChapter],
+  );
+  // Only the active item gets a new identity.
+  return useMemo(
+    () => activeUnitIndex === null ? inactive : inactive.map((item) => item.unitIndex === activeUnitIndex ? { ...item, active: true } : item),
+    [inactive, activeUnitIndex],
   );
 }
 

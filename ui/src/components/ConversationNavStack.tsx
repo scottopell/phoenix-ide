@@ -14,6 +14,7 @@ import { usePaneWidth } from '../hooks/usePaneWidth';
 import './ConversationNavStack.css';
 import type { ConversationHistoryBoundaryView } from '../generated/ConversationHistoryBoundaryView';
 
+const NO_CHAPTERS: Chapter[] = [];
 const NO_EXPANDED_REPLIES: ReadonlySet<string> = new Set();
 
 /** Everything MessageList accepts, minus the wiring this stack owns
@@ -75,8 +76,12 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
   const [expandedReplies, setExpandedReplies] = useScopedState(listProps.conversationId, NO_EXPANDED_REPLIES);
   const listRef = useRef<MessageListHandle>(null);
   const [publishedChapters, setChapters] = useState<Chapter[] | null>(null);
-  const chapters = publishedChapters ?? [];
-  const [activeUnitIndex, setActiveUnitIndex] = useState<number | null>(null);
+  const chapters = publishedChapters ?? NO_CHAPTERS;
+  // Chapters arrive after the range that displays them, and nothing need move
+  // afterwards, so each resolves against the latest of the other.
+  const visibleRef = useRef<{ conversationId: string | undefined; range: VirtualTranscriptRange } | null>(null);
+  const conversationId = listProps.conversationId;
+  const [activeUnitIndex, setActiveUnitIndex] = useScopedState<number | null>(conversationId, null);
 
   // Keep the latest chapters for the range callback without re-binding it.
   const chaptersRef = useRef<Chapter[]>(chapters);
@@ -84,12 +89,15 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
 
   const handleChaptersChange = useCallback((next: Chapter[]) => {
     setChapters(next);
-  }, []);
+    const visible = visibleRef.current;
+    if (visible !== null && visible.conversationId === conversationId) setActiveUnitIndex(resolveActiveUnitIndex(next, visible.range));
+  }, [conversationId, setActiveUnitIndex]);
 
   const handleVisibleRangeChange = useCallback((range: VirtualTranscriptRange) => {
+    visibleRef.current = { conversationId, range };
     const next = resolveActiveUnitIndex(chaptersRef.current, range);
     setActiveUnitIndex((prev) => (prev === next ? prev : next));
-  }, []);
+  }, [conversationId, setActiveUnitIndex]);
 
   const selectChapterTarget = useCallback((target: ChapterTarget) => {
     const query = new URLSearchParams(location.search);
@@ -111,6 +119,12 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
     if (target.kind === 'pending') listRef.current?.scrollToUnitIndex(chapter.unitIndex);
   }, [selectChapterTarget, onUpdateOlderMessagesRestore]);
 
+  const handleJumpBoundary = useCallback((messageId: string) => {
+    const loaded = chaptersRef.current.find((chapter) => chapter.kind === 'boundary' && chapter.messageId === messageId);
+    const transcriptId = loaded?.kind === 'boundary' ? loaded.transcriptId : historyBoundaries?.find((candidate) => candidate.message_id === messageId)?.predecessor_transcript_row_id;
+    selectChapterTarget({ kind: 'persisted', messageId, transcriptId });
+  }, [historyBoundaries, selectChapterTarget]);
+
   const handleLoadOlderMessages = useCallback(async (restoreBasis?: RestoreBasis) => {
     if (!onLoadOlderMessages) return;
     const list = listRef.current;
@@ -130,11 +144,7 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
         onJump={handleJump}
         historyBoundaries={historyBoundaries}
         onChaptersReady={publishedChapters === null ? undefined : onViewChaptersReady}
-        onJumpBoundary={(messageId) => {
-          const loaded = chapters.find((chapter) => chapter.kind === 'boundary' && chapter.messageId === messageId);
-          const transcriptId = loaded?.kind === 'boundary' ? loaded.transcriptId : historyBoundaries?.find((candidate) => candidate.message_id === messageId)?.predecessor_transcript_row_id;
-          selectChapterTarget({ kind: 'persisted', messageId, transcriptId });
-        }}
+        onJumpBoundary={handleJumpBoundary}
       />
       <MessageList
         ref={listRef}

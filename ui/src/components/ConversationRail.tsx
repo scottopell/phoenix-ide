@@ -1,4 +1,4 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react';
 import { truncateLabel } from '../conversation/conversationChapters';
 import { navItemAccessibleName } from './conversationNavItems';
 import type { ConversationNavItem } from './conversationNavItems';
@@ -97,75 +97,65 @@ export function ConversationRail({ items, expandedReplies, onExpandedRepliesChan
   const { card, open, close, keep, dismiss } = useRailHoverCard();
   const cardRow = card ? rows.find((row) => row.key === card.key) : undefined;
 
-  const rowHandlers = (row: RailRow) => ({
-    onPointerEnter: (event: React.PointerEvent<HTMLElement>) => { if (event.pointerType !== 'touch') open(row.key, event.currentTarget); },
-    onPointerLeave: close,
-    onPointerDown: dismiss,
-    onFocus: (event: React.FocusEvent<HTMLElement>) => {
-      focusedRef.current = {
-        element: event.currentTarget,
-        member: row.kind === 'item' ? row.item.key : row.group.members[row.group.members.length - 1]!,
-        from: row.kind,
+  // Stable, so a row re-renders only when what it shows changes.
+  const rowsRef = useRef(rows);
+  useLayoutEffect(() => { rowsRef.current = rows; }, [rows]);
+  const releaseRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => releaseRef.current?.(), []);
+  const actions = useMemo((): RowActions => ({
+    enter: (event, key) => { if (event.pointerType !== 'touch') open(key, event.currentTarget); },
+    leave: close,
+    press: (kind) => {
+      dismiss();
+      releaseRef.current?.();
+      if (kind !== 'earlier') return;
+      // Safari blurs the focused row when a button is pressed, before the click
+      // that may unmount it; the record must outlive that press and no longer.
+      const end = () => setTimeout(() => releaseRef.current?.(), 0);
+      const release = () => {
+        window.removeEventListener('pointerup', end, true);
+        window.removeEventListener('pointercancel', end, true);
+        releaseRef.current = null;
+        if (focusedRef.current && document.activeElement !== focusedRef.current.element) focusedRef.current = null;
       };
-      if (event.currentTarget.matches(':focus-visible')) open(row.key, event.currentTarget);
+      window.addEventListener('pointerup', end, true);
+      window.addEventListener('pointercancel', end, true);
+      releaseRef.current = release;
+    },
+    focus: (event, kind, member) => {
+      focusedRef.current = { element: event.currentTarget, member, from: kind };
+      if (event.currentTarget.matches(':focus-visible')) open(event.currentTarget.dataset['rowKey']!, event.currentTarget);
     },
     // Switching windows blurs the row but leaves it the document's active
     // element; React reports no blur for a row that is unmounted.
-    onBlur: (event: React.FocusEvent<HTMLElement>) => {
+    blur: (event) => {
       dismiss();
-      if (document.activeElement !== event.currentTarget) focusedRef.current = null;
+      if (releaseRef.current === null && document.activeElement !== event.currentTarget) focusedRef.current = null;
     },
-  });
+    toggle: (key) => {
+      const row = rowsRef.current.find((candidate) => candidate.key === key);
+      if (row?.kind === 'earlier') onExpandedRepliesChange((current) => toggleReplyGroup(current, row.group));
+    },
+  }), [close, dismiss, onExpandedRepliesChange, open]);
 
   return (
     <nav id="conversation-nav" className="conversation-rail" aria-label="Conversation chapters">
       <div id="conversation-nav-trail" ref={trailRef} onScroll={dismiss}>
         {rows.map((row) => {
-          const shared = {
-            'data-row-key': row.key,
-            'data-active': row.current ? 'true' : undefined,
-            'aria-current': row.current ? 'location' as const : undefined,
-            'aria-describedby': cardRow?.key === row.key ? cardId : undefined,
-            ...rowHandlers(row),
-          };
-          if (row.kind === 'earlier') {
-            return (
-              <button
-                key={row.key}
-                type="button"
-                className={row.current ? 'conversation-rail__earlier active' : 'conversation-rail__earlier'}
-                aria-expanded={row.group.expanded}
-                aria-label={row.accessibleName}
-                onClick={() => onExpandedRepliesChange((current) => toggleReplyGroup(current, row.group))}
-                {...shared}
-              >
-                {row.count} earlier
-              </button>
-            );
-          }
-          const { item } = row;
-          const text = truncateLabel(item.text, RAIL_TEXT_MAX_CHARS);
-          return (
-            <div
+          const describedBy = cardRow?.key === row.key ? cardId : undefined;
+          return row.kind === 'earlier' ? (
+            <EarlierRow
               key={row.key}
-              className={['conversation-nav-item', row.current ? 'active' : '', item.className ?? ''].filter(Boolean).join(' ')}
-              data-kind={item.kind}
-              role="button"
-              tabIndex={0}
-              aria-label={navItemAccessibleName(item, text)}
-              onClick={item.onSelect}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return;
-                event.preventDefault();
-                item.onSelect();
-              }}
-              {...shared}
-            >
-              <span className="conversation-rail__label">
-                {text}
-              </span>
-            </div>
-          );
+              rowKey={row.key}
+              count={row.count}
+              accessibleName={row.accessibleName}
+              lastMember={row.group.members[row.group.members.length - 1]!}
+              expanded={row.group.expanded}
+              current={row.current}
+              describedBy={describedBy}
+              actions={actions}
+            />
+          ) : <ItemRow key={row.key} item={row.item} current={row.current} describedBy={describedBy} actions={actions} />;
         })}
       </div>
       {card && cardRow && (
@@ -174,3 +164,75 @@ export function ConversationRail({ items, expandedReplies, onExpandedRepliesChan
     </nav>
   );
 }
+
+interface RowActions {
+  enter: (event: React.PointerEvent<HTMLElement>, key: string) => void;
+  leave: () => void;
+  press: (kind: RailRow['kind']) => void;
+  focus: (event: React.FocusEvent<HTMLElement>, kind: RailRow['kind'], member: string) => void;
+  blur: (event: React.FocusEvent<HTMLElement>) => void;
+  toggle: (key: string) => void;
+}
+
+interface RowProps {
+  current: boolean;
+  describedBy: string | undefined;
+  actions: RowActions;
+}
+
+function rowAttributes(key: string, kind: RailRow['kind'], member: string, { current, describedBy, actions }: RowProps) {
+  return {
+    'data-row-key': key,
+    'data-active': current ? 'true' : undefined,
+    'aria-current': current ? 'location' as const : undefined,
+    'aria-describedby': describedBy,
+    onPointerEnter: (event: React.PointerEvent<HTMLElement>) => actions.enter(event, key),
+    onPointerLeave: actions.leave,
+    onPointerDown: () => actions.press(kind),
+    onFocus: (event: React.FocusEvent<HTMLElement>) => actions.focus(event, kind, member),
+    onBlur: actions.blur,
+  };
+}
+
+const EarlierRow = memo(function EarlierRow({ rowKey, count, accessibleName, lastMember, expanded, ...row }: RowProps & {
+  rowKey: string;
+  count: number;
+  accessibleName: string;
+  lastMember: string;
+  expanded: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      className={row.current ? 'conversation-rail__earlier active' : 'conversation-rail__earlier'}
+      aria-expanded={expanded}
+      aria-label={accessibleName}
+      onClick={() => row.actions.toggle(rowKey)}
+      {...rowAttributes(rowKey, 'earlier', lastMember, row)}
+    >
+      {count} earlier
+    </button>
+  );
+});
+
+const ItemRow = memo(function ItemRow({ item, ...row }: RowProps & { item: ConversationNavItem }) {
+  const text = truncateLabel(item.text, RAIL_TEXT_MAX_CHARS);
+  return (
+    <div
+      className={['conversation-nav-item', row.current ? 'active' : '', item.className ?? ''].filter(Boolean).join(' ')}
+      data-kind={item.kind}
+      role="button"
+      tabIndex={0}
+      aria-label={navItemAccessibleName(item, text)}
+      onClick={item.onSelect}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        item.onSelect();
+      }}
+      {...rowAttributes(item.key, 'item', item.key, row)}
+    >
+      <span className="conversation-rail__label">{text}</span>
+    </div>
+  );
+});
