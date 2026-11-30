@@ -68,6 +68,75 @@ describe('AutomaticContinuationControl', () => {
     expect(summary).not.toHaveTextContent('On');
   });
 
+  it('leaves an ordinary conversation collapsed when its initial load fails', async () => {
+    vi.useFakeTimers();
+    apiMock.getProductConversationAutomaticContinuation.mockReset().mockRejectedValue(new Error('offline'));
+    render(<AutomaticContinuationControl scope={{ kind: 'ordinary', reference: 'pc-1' }} />);
+    const details = screen.getByTestId('automatic-continuation-control');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText('offline')).not.toBeVisible();
+    expect(details).not.toHaveAttribute('open');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(apiMock.getProductConversationAutomaticContinuation).toHaveBeenCalledTimes(3);
+    expect(details).not.toHaveAttribute('open');
+  });
+
+  it('leaves an ordinary conversation collapsed for a failed admission with no actionable failure', async () => {
+    apiMock.getProductConversationAutomaticContinuation.mockResolvedValue(view({
+      admission: { predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5, actionable_failure: null },
+    }));
+    render(<AutomaticContinuationControl scope={{ kind: 'ordinary', reference: 'pc-1' }} />);
+    expect(await screen.findByText('Failed', { selector: 'strong' })).not.toBeVisible();
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByTestId('automatic-continuation-control')).not.toHaveAttribute('open');
+  });
+
+  it('opens an ordinary conversation on each poll that returns an actionable failed admission', async () => {
+    vi.useFakeTimers();
+    apiMock.getProductConversationAutomaticContinuation.mockImplementation(async () => view({
+      admission: {
+        predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5,
+        actionable_failure: {
+          message: 'Successor dispatch could not be accepted.', first_message_id: 'm',
+          accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+        },
+      },
+    }));
+    render(<AutomaticContinuationControl scope={{ kind: 'ordinary', reference: 'pc-1' }} />);
+    const details = screen.getByTestId('automatic-continuation-control');
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(details).toHaveAttribute('open');
+    details.removeAttribute('open');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(details).toHaveAttribute('open');
+  });
+
+  it('leaves the Coordinator collapsed by the user while polls repeat the same failed admission', async () => {
+    vi.useFakeTimers();
+    const failure = (row: string) => view({
+      admission: {
+        predecessor_transcript_row_id: row, phase: 'failed', no_progress_attempts: 5,
+        actionable_failure: {
+          message: 'Successor dispatch could not be accepted.', first_message_id: 'm',
+          accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+        },
+      },
+    });
+    apiMock.getCoordinatorAutomaticContinuation.mockImplementation(async () => failure('row-1'));
+    render(<AutomaticContinuationControl scope={{ kind: 'coordinator' }} />);
+    const details = screen.getByTestId('automatic-continuation-control');
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(details).toHaveAttribute('open');
+    details.removeAttribute('open');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(details).not.toHaveAttribute('open');
+    apiMock.getCoordinatorAutomaticContinuation.mockImplementation(async () => failure('row-2'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(details).toHaveAttribute('open');
+  });
+
   it('preserves an existing ordinary ProductConversation OFF preference and PUTs the checked value', async () => {
     render(<AutomaticContinuationControl scope={{ kind: 'ordinary', reference: 'pc/1' }} />);
 

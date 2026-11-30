@@ -171,9 +171,10 @@ export function AutomaticContinuationControl({ scope, onStatusChange }: Automati
   }, [attention, compactStatus, onStatusChange]);
   const detailsRef = useRef<HTMLDetailsElement>(null);
 
+  const openFor = scopeKind === 'coordinator' ? attention : failedAdmission?.actionable_failure ?? null;
   useEffect(() => {
-    if (attention !== null) detailsRef.current?.setAttribute('open', '');
-  }, [attention]);
+    if (openFor !== null) detailsRef.current?.setAttribute('open', '');
+  }, [openFor]);
 
   return (
     <details ref={detailsRef} className="automatic-continuation" data-testid="automatic-continuation-control">
