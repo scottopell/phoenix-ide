@@ -871,3 +871,4 @@ WHEN the title and pull request badge cannot fit on one line
 THE SYSTEM SHALL truncate the title first and move the badge to a second line rather than hide it
 
 The pull request badge SHALL show the number and, when not open, its state, and SHALL expose the number, state, and review feedback status to accessibility.
+
