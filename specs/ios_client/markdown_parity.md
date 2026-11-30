@@ -128,13 +128,17 @@ Footnotes:
   shown only where something refers to it, so these lose text as well as differ.
   The web hides a note that nothing refers to as well, but only for what it takes
   as a note.
-- **Text is lost** natively: a label with spaces is a note natively and ordinary
-  text on the web (`footnote-label-with-space`). When nothing refers to it, which is
-  usual for text that was not meant as a note, the line and what continues it are
-  not shown (`unreferenced-spaced-label`, `unreferenced-spaced-label-after-text`).
-- **Text is lost** natively: a line of HTML directly after a note's text ends the
-  note on the web after that line. Natively every following line up to a blank one
-  stays in the note. `[^1]: Note text`, `<instructions>`, `Do the work`,
+- **Text is lost** natively: a label with spaces is a note natively, and never one
+  on the web. There the line is ordinary text, unless it is a whole, valid link
+  definition that does not continue a paragraph, as a body of one word makes it
+  (`[^Note 1]: see`, `footnote-label-with-space`): then it is hidden on the web too.
+  Where it is text on the web and nothing refers to it, which is usual for text that
+  was not meant as a note, the line and what continues it are not shown natively (`unreferenced-spaced-label`, `unreferenced-spaced-label-after-text`).
+- **Text is lost** natively: on the line directly after a note's text, one complete
+  tag alone that cannot interrupt a paragraph (`<t>`, `</t>`, `<t a="b">`, but not
+  `<div>`, a comment or `<t> x`) ends the note on the web after that line. Natively
+  the tag and what follows stay in the note as its paragraph, until a blank line or
+  a line that ends a paragraph, such as a heading, list, quote or fence. `[^1]: Note text`, `<instructions>`, `Do the work`,
   `</instructions>` is ordinary in a prompt, and when nothing refers to the note
   **none of it is shown**, where the web shows the lines after the tag
   (`html-line-after-unreferenced-note`). When something does, the lines are shown
