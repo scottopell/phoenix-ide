@@ -78,6 +78,22 @@ describe('PillStrip reveal', () => {
     expect(scrolled).toBe(1100 + 100 - (WIDTH - 140));
   });
 
+  it('clears the current pill when one commit swaps the pinned question', () => {
+    scrolled = 900;
+    const pin = mount(5, 10);
+    expect(scrolled).toBe(900);
+    pin(15);
+    expect(scrolled).toBe(1100 + 100 - (WIDTH - 140));
+  });
+
+  it('reveals the current question when one commit pins another instead', () => {
+    scrolled = 24;
+    const pin = mount(10, 10);
+    expect(scrolled).toBe(24);
+    pin(15);
+    expect(scrolled).toBe(1100 + 100 - (WIDTH - 140));
+  });
+
   it('does not scroll for an unrelated update', () => {
     const pin = mount(15, 10);
     scrolled = 0;
@@ -85,7 +101,7 @@ describe('PillStrip reveal', () => {
     expect(scrolled).toBe(0);
   });
 
-  it('keeps the current pill inside the strip padding, which carries safe areas', () => {
+  it('keeps the current pill inside the strip padding', () => {
     padding = 44;
     mount(null, 10);
     expect(scrolled).toBe(1100 + 100 - (WIDTH - 44));

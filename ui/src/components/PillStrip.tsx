@@ -40,7 +40,6 @@ function revealPill(bar: HTMLElement, pill: HTMLElement): void {
   if (pinned?.contains(pill)) return;
   const style = getComputedStyle(bar);
   const edge = bar.getBoundingClientRect();
-  // The strip's padding carries the safe-area insets.
   let left = edge.left + (parseFloat(style.paddingLeft) || 0);
   let right = edge.right - (parseFloat(style.paddingRight) || 0);
   if (pinned) {
