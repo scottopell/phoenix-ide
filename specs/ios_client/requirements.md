@@ -149,6 +149,14 @@ OR a reconnect receives a definitive not-found response for that conversation
 THE SYSTEM SHALL remove its transcript, snapshot, outbox, and list entry
 AND disable further interaction with the deleted conversation
 
+WHEN reconciliation compares local state with an applied server list
+THE SYSTEM SHALL NOT treat a row id standing in for a missing ProductConversation
+identity as an owned or removed ProductConversation, though a server-supplied
+identity equal to the row id is one
+AND SHALL remove no session, outbox, snapshot, draft or tombstone for a row that
+the newly applied list, or a known server relation, places in a surviving
+ProductConversation
+
 **Rationale:** Mirrors the web client's connection machine against the
 server contract in `specs/sse_wire/sse_wire.allium`; the init-as-resync
 design means the client never needs gap detection.
@@ -877,11 +885,6 @@ in grayscale
 AND SHALL expose the state in words to accessibility
 AND SHALL scale the indicator with Dynamic Type
 
-WHEN a conversation needs the user
-THE SYSTEM SHALL show a short reason when the list data identifies one:
-question, plan approval, or context full
-AND SHALL otherwise show the needs-you state without a guessed reason
-
 WHEN the title and pull request badge cannot fit on one line
 THE SYSTEM SHALL truncate the title first and move the badge to a second line rather than hide it
 
@@ -929,10 +932,6 @@ unresolved submission holds any annotation
 AND highlight each annotated passage and show its number beside it without
 changing the message text, restoring both when the passage's row is rebuilt
 AND expose every number where several annotations begin on the same line
-
-WHEN a draft is moved to its ProductConversation according to REQ-IOS-026
-THE SYSTEM SHALL give the moved annotations new numbers following those already
-there, as the only case in which an annotation is renumbered
 
 WHILE an annotation's sheet row has focus, it is open, or it was the target of a
 successful jump and the chip still has focus
@@ -1018,11 +1017,45 @@ two clients behave alike; ownership differs as REQ-IOS-026 requires.
 
 ### REQ-IOS-026: Durable Composer Draft
 
-THE SYSTEM SHALL own one composer draft per ProductConversation holding its
-text, staged images, annotations, and an unfinished note in the dock
-AND keep that draft across navigation, continuation to another transcript row,
-backgrounding, process termination and relaunch
-AND SHALL NOT show or send it in another conversation
+THE SYSTEM SHALL own one composer draft per transcript row, holding its text,
+staged images, annotations, and an unfinished note in the dock
+AND keep that draft across navigation, backgrounding, process termination and
+relaunch
+
+A draft belongs to one transcript row, known when that row's composer opens and
+never changed; a row's composer edits only that row's draft.
+
+A draft is non-empty when it has text, images, notes, an unfinished note, or a
+submission.
+
+WHEN a composer is shown for a transcript row
+THE SYSTEM SHALL show every other non-empty draft of the same ProductConversation
+above that composer as a read-only block
+
+WHEN the ProductConversation is in History, or no composer is shown for it
+THE SYSTEM SHALL show all its non-empty drafts as the same read-only blocks in
+whichever view is shown, including the History view
+
+WHEN a draft is shown as a block
+THE SYSTEM SHALL show its text, images, notes, unfinished note and submission
+AND offer Copy text, giving the text, the formatted notes, the unfinished note in
+the same form, and any submission's text and notes
+AND allow its images to be viewed and shared
+AND offer Discard, with confirmation, unless the draft holds a submission
+AND SHALL NOT append it to another draft or send it
+
+WHEN deciding which drafts belong to the same ProductConversation
+THE SYSTEM SHALL follow only relations the server supplied, from the list's row
+map, cached Product History, or a lookup by row id
+AND treat a stored Coordinator mark as the relation of Ember's drafts, which are
+never looked up
+AND keep a draft with no known relation and show it when its own row is opened
+
+WHILE online, after each list refresh and when any conversation opens
+THE SYSTEM SHALL look up every stored unmarked draft whose relation is absent or
+is only its own row id standing in for one
+AND delete nothing because a lookup failed or found nothing
+AND ignore a result from an earlier sign-in or cache generation
 
 WHEN the draft changes
 THE SYSTEM SHALL save it within one second, coalescing changes made meanwhile
@@ -1067,11 +1100,11 @@ memory only
 
 WHEN the submission is recorded
 THE SYSTEM SHALL, if the conversation still accepts chat, create its queue entry
-according to REQ-IOS-002 with the chat
-text, staged images and annotations formatted as REQ-IOS-025 requires
-AND persist on that entry the key of the ProductConversation or transcript that
-owns its draft until the server accepts the entry, or none when the submission
-was recorded in memory only
+according to REQ-IOS-002 with the chat text, staged images and annotations
+formatted as REQ-IOS-025 requires
+AND persist on that entry a mark that it came from a recorded draft, until the
+server accepts the entry; an entry from a submission recorded in memory only
+carries no mark
 AND show the contents as that queue entry and as sending notes rather than as
 editable text
 AND, if the conversation no longer accepts chat, create no entry and return the
@@ -1083,20 +1116,27 @@ AND keep text, images and annotations added after the send
 AND SHALL NOT attempt delivery of the entry until that removal is durable,
 unless the submission was recorded in memory only
 
-WHEN a queue entry that names a draft could be delivered, by an open conversation
-or by a persisted-queue sweep
-THE SYSTEM SHALL withhold it until that draft has been read and either holds no
-submission with the entry's identity or has durably removed it
+WHEN any delivery attempt is made for a row, by an open conversation or by the
+persisted-queue sweep
+THE SYSTEM SHALL first try to load that row's draft if it is unread and run
+first-load recovery
+AND withhold a marked entry only while that draft cannot be read or holds an
+unresolved submission with that entry's local id
+AND withhold an unmarked entry only while an in-memory submission with that local
+id has not been durably queued
 AND treat a missing draft as read and empty
-AND, while the draft is unreadable or written by a newer app version, keep the
-entry visible as queued with the reason
+AND keep a withheld entry visible as queued with the reason
+AND deliver other entries regardless of a withheld one
+AND try loading again on each delivery trigger
+
+THE SYSTEM SHALL include in the persisted-queue sweep every row whose stored
+draft holds a submission, or whose draft has not been read in this process,
+whether its outbox file is missing, empty, or holds no sendable entry
 
 WHILE a submission is unresolved
 THE SYSTEM SHALL accept further editing
 AND SHALL NOT start another send from that draft
-AND retry the failed write on the delivery triggers of REQ-IOS-004, whether they
-occur in the submission's own transcript session or in the session of a later
-transcript of the same ProductConversation
+AND retry the failed write on the delivery triggers of REQ-IOS-004
 
 WHEN a draft holding a submission is first loaded after the process starts
 THE SYSTEM SHALL remove the submission if a queue entry with its identity is in
@@ -1109,54 +1149,48 @@ AND, while the outbox is unreadable or written by a newer app version, show the
 submission's text, images and notes read-only with the reason, allow copying the
 text, and decide when the outbox becomes readable
 
-WHILE a draft holds a submission
-THE SYSTEM SHALL block Close and archive of its ProductConversation, whichever of
-its transcripts the submission belongs to, and explain why
+WHILE the draft of any known row of a ProductConversation holds a submission
+THE SYSTEM SHALL block Close and archive of that ProductConversation, and explain
+why
 
 WHEN a delivered entry is rejected, or fails in transport
 THE SYSTEM SHALL leave it to REQ-IOS-002 and SHALL NOT restore its contents to
 the draft
 
-WHEN the draft has no content, no submission, no unfinished note and no
-unfinished move, neither as the target nor as a source whose target is not yet
-durable
+WHEN a draft becomes empty
 THE SYSTEM SHALL remove its stored file
 
 WHEN the conversation moves to History
 THE SYSTEM SHALL keep its draft
 
-WHEN the ProductConversation is permanently deleted, or the user signs out or
-clears local data
-THE SYSTEM SHALL remove the draft and its submission, including any draft still
-owned by one of its transcript rows
-AND reject any earlier or in-flight save that would recreate them, whether or not
-a draft existed
-AND name unsent drafts in the confirmation of signing out or clearing local data
+WHEN a ProductConversation is permanently deleted, by either the live or the
+reconciled path
+THE SYSTEM SHALL first resolve every row of it known from the deletion event, the
+list row map, the history cache, sessions and draft relations
+AND fence all those rows' drafts, whether or not a draft exists, rejecting any
+earlier or in-flight save that would recreate them
+AND durably remove every one of those files before removing the history cache,
+any session's conversation, or any list relation, and before notifying any owner
+of the deletion
+AND remove the outboxes of the same rows
+AND, on a failure or a generation change, leave those relations in place so that
+the deletion is retried
+AND delete only its own draft for a row with no known relation
 
-WHEN a transcript has no known ProductConversation identity
-THE SYSTEM SHALL own its draft by transcript row
-AND move that draft to the ProductConversation when its identity becomes known
+WHEN reconciliation decides which ProductConversations were deleted
+THE SYSTEM SHALL count a draft only under an ordinary ProductConversation whose
+relation to that row came from a server list, Product History or lookup response,
+and never under the Coordinator's
 
-WHEN a draft is moved to its ProductConversation
-THE SYSTEM SHALL wait until neither draft holds a submission and both stores are
-writable
-AND attempt the move again when either draft's submission resolves, when the
-conversation opens, and on the delivery triggers of REQ-IOS-004
-AND, while waiting, keep the transcript's own draft in that transcript's
-composer, or the ProductConversation's draft when the transcript's store is not
-writable or another transcript is open
-AND show the contents and any submission of every other draft waiting to be
-joined read-only with the reason, and allow copying the text
-AND append its text, images and annotations to any draft already there, keeping
-that draft's numbers and giving the moved annotations the next ones
-AND keep every unfinished note, presenting the next once the one before it is
-added or discarded
-AND durably save the target together with the identity of the moved draft before
-removing the source
-AND treat the identity of a moved draft as durably removed when its stored file
-is missing at load
-AND on finding a source whose identity the target already holds, remove the
-source without appending it again
+WHEN the user signs out or clears local data
+THE SYSTEM SHALL remove every draft and submission, and the stored creation
+attempt of the New-conversation form
+AND reject any earlier or in-flight save that would recreate them
+AND name unsent drafts in the confirmation
+
+These rules cover composers of existing transcript rows. The New-conversation
+message belongs to its creation form and creation attempt, never to an IosDraft,
+and is not carried into the created row's draft.
 
 Photos being loaded but not yet staged are not part of the draft.
 

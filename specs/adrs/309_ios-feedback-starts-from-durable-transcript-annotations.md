@@ -30,11 +30,13 @@ For the handoff in option 3:
 
 Choose option 3, with the recorded submission. Transcript annotations are the iOS feedback path. The file prose reader and its comments (REQ-IOS-019 through REQ-IOS-021, ADR-030) keep their contract and are deferred; `ios_prose_feedback.allium` is unchanged.
 
-The draft belongs to the ProductConversation, because a continuation changes the transcript row but not what the user was writing. Delivery waits until the outbox write and then the removal of the recorded submission are both durable. No entry can therefore be delivered, reconciled and pruned while a draft still claims its contents. When the draft's storage refuses the recorded submission, the send is refused and nothing is enqueued.
+A draft belongs to one transcript row for life, like the session, outbox and snapshot. Two alternatives were rejected. A ProductConversation key is unknown to the session, because conversation payloads do not carry that identity; the key a draft received would depend on when the list loaded, and a composer choosing between two keys could switch while the user types. Moving a draft to the ProductConversation once its identity is known needs a second crash-safe handoff, with merging, renumbering and waiting states. Instead, the other non-empty drafts of a ProductConversation are shown read-only beside the composer, or in History, with their text copyable and their images shareable.
 
-Each entry made from a recorded submission persists the key of its draft's owner until the server accepts it. Withholding is decided from the entry, not from the draft, so an unreadable or newer draft file cannot let the launch sweep deliver words that a later version would restore for editing. Symmetrically, a send is refused while the outbox is unreadable, and Close is blocked while a submission is unresolved.
+Delivery waits until the outbox write and then the removal of the recorded submission are both durable. No entry can therefore be delivered, reconciled and pruned while a draft still claims its contents. When the draft's storage refuses the recorded submission, the send is refused and nothing is enqueued.
 
-Every draft also carries its own identity, distinct from its owner's key and used only by the move. A draft written before its transcript's ProductConversation is known moves there only when neither holds a submission, and the target records the moved draft's identity before the source is removed. An interrupted move therefore never appends twice. A move that must wait is attempted again, and meanwhile both drafts stay visible: one in the composer, the other read-only. This is the only case that renumbers annotations.
+Each entry made from a recorded submission is marked until the server accepts it. Withholding is decided from that mark, not from the draft, so an unreadable or newer draft file cannot let the launch sweep deliver words that a later version would restore for editing. A delivery attempt loads the draft itself, so a queued message never waits for its conversation to be opened. Symmetrically, a send is refused while the outbox is unreadable, and Close is blocked while a submission is unresolved.
+
+Deletion resolves every known row first and removes the draft files durably before it removes the relations that identify those rows, so an interrupted deletion can be retried. A row id used in place of a missing ProductConversation identity is never evidence that a ProductConversation is owned or was deleted.
 
 A draft is one file. Saving text rewrites its staged images, up to the 20 MB attachment budget; saves are coalesced rather than splitting the file, because splitting it would make recording a submission non-atomic. Drafts are excluded from device backup, since restoring an old recorded submission could return words that were already sent.
 
@@ -44,7 +46,7 @@ The presentation matches the web's compact layout (ADR-305, REQ-PF-018, REQ-PF-0
 
 A note anchors to a message, a text block and a UTF-16 range of that block's rendered text, plus the exact quotation. The quotation is the authority for what is sent; the range only locates the passage. Anchors need no WorkScope or revision binding, because a finalized message is not a mutable file.
 
-The conversation list keeps its order and sections. The state indicator carries shape and, when known, a reason, rather than adding a "needs you" section.
+The conversation list keeps its order and sections. The state indicator carries shape as well as color, rather than adding a "needs you" section. It shows no reason, because the list data carries none.
 
 ## Consequences
 
@@ -52,6 +54,8 @@ The conversation list keeps its order and sections. The state indicator carries 
 - **Negative:** The draft becomes a second durable store with its own schema, deletion fence and recovery rule. Only one submission can be unresolved at a time, so a send whose storage write keeps failing blocks the next one.
 - **Negative:** iOS and web differ: notes written on the web do not survive a reload, and notes do not move between devices.
 - **Negative:** An entry whose draft cannot be read stays queued until a version that can read it is installed, or the user clears local data.
+- **Negative:** A draft does not follow a continuation. It stays with its row and is shown as a block on the next one; its images must be attached again.
+- **Negative:** A draft whose row is deleted elsewhere while its relation is unknown stays on the device, unsent, until sign-out or clearing local data.
 - **Neutral:** No server, wire or database change. File-prose feedback remains specified and unscheduled.
 
 ## References

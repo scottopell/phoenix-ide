@@ -70,7 +70,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-019 grounding/files | Deferred (ADR-309) (`tasks/04009-p3-blocked--ios-vnext-grounding-files.md`) |
 | REQ-IOS-020 prose reader | Deferred (ADR-309); `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 | REQ-IOS-021 prose comments | Lifecycle specified in `ios_prose_feedback.allium`; deferred (ADR-309), `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
-| REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`; state shape, reason word and accessibility not started (`tasks/42004-p1-ready--ios-status-indicator-and-state-row.md`) |
+| REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`; state shape and accessibility not started (`tasks/42004-p1-ready--ios-status-indicator-and-state-row.md`) |
 | REQ-IOS-025 message annotations | Not started (`tasks/42005-p1-blocked--ios-message-annotations.md`) |
 | REQ-IOS-026 durable draft | Not started; the composer draft is `ConversationView` view state (`tasks/42003-p1-ready--ios-durable-composer-draft.md`). Lifecycle: `ios_draft.allium` |
 
@@ -130,6 +130,9 @@ migration.
 - Grounding/file browsing and the prose reader/commenting interface
   (`REQ-IOS-019` through `REQ-IOS-021`) are not implemented in the native
   client and are deferred by ADR-309.
+- Aggregate reconciliation can treat the row id of a conversation created on this
+  device as a removed ProductConversation and delete its session, snapshot and
+  outbox (deviation from REQ-IOS-005).
 - `Outbox.enqueue` returns an entry when its disk write fails, so the composer
   clears although the message is in memory only (deviation from REQ-IOS-026).
 - The `recoverable_inconsistency` trigger is time-based rather than
