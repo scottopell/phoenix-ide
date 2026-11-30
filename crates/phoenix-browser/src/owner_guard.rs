@@ -857,6 +857,62 @@ mod tests {
         assert!(ended);
     }
 
+    /// The child ends by itself with status 0 unless something killed it.
+    #[test]
+    fn a_signal_reaches_only_the_exact_process_in_the_named_group() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        let spawn = || {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "read line; exit 0"])
+                .stdin(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut child = spawn();
+        let identity = current_process_identity(child.id()).unwrap();
+        let reused = ProcessIdentity {
+            start_time: identity.start_time + 1,
+            ..identity
+        };
+        let group = libc::pid_t::try_from(identity.pid).unwrap();
+        super::signal(reused, None, libc::SIGKILL);
+        super::signal(reused, Some(group), libc::SIGKILL);
+        super::signal(identity, Some(1), libc::SIGKILL);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success(), "a mismatch was signalled");
+
+        for named in [None, Some(())] {
+            let mut child = spawn();
+            let identity = current_process_identity(child.id()).unwrap();
+            let group = named.map(|()| libc::pid_t::try_from(identity.pid).unwrap());
+            super::signal(identity, group, libc::SIGKILL);
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        }
+    }
+
+    #[test]
+    fn a_failed_process_listing_is_not_an_empty_group() {
+        use std::os::unix::process::CommandExt as _;
+        let mut leader = std::process::Command::new("/bin/sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let root = current_process_identity(leader.id()).unwrap();
+        let mut failures = 3;
+        let ended = super::terminate_among(root, true, || {
+            if presence(root) == Presence::Gone && failures > 0 {
+                failures -= 1;
+                return Err(std::io::Error::other("listing failed"));
+            }
+            super::all_pids()
+        });
+        leader.wait().unwrap();
+        assert_eq!(failures, 0, "a failed listing ended the wait");
+        assert!(ended);
+    }
+
     #[test]
     fn an_exited_unreaped_process_is_gone() {
         let mut child = std::process::Command::new("/bin/sh")

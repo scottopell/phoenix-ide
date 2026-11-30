@@ -659,3 +659,70 @@ fn reclamation_converges_against_a_real_writer_under_load() {
         }
     });
 }
+
+#[test]
+fn a_profile_under_another_root_is_never_deleted() {
+    let fixture = Fixture::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let nested = fixture.environment.tmp_root().join("nested");
+    for parent in [elsewhere.path(), nested.as_path()] {
+        let profile = parent.join("phoenix-chrome-a");
+        std::fs::create_dir_all(profile.join("Default")).unwrap();
+        fixture.record("a", &profile, dead(), Some(dead()));
+        assert_eq!(
+            fixture.verdict(),
+            Verdict::Spared("profile is outside this scratch root")
+        );
+        assert!(profile.join("Default").exists());
+        assert!(fixture.records.path("a").exists());
+    }
+}
+
+#[test]
+fn a_chrome_that_cannot_be_observed_keeps_its_profile() {
+    thread_local! {
+        static CHROME: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let mut fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    let chrome = dead();
+    CHROME.set(chrome.pid);
+    fixture.records.probes.presence = |process| {
+        if process.pid == CHROME.get() {
+            Presence::Unknown
+        } else {
+            crate::owner_guard::presence(process)
+        }
+    };
+    fixture.record("a", &profile, dead(), Some(chrome));
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("Chrome state is unknown")
+    );
+    assert!(profile.exists() && fixture.records.path("a").exists());
+}
+
+/// The in-use search accepts a joined string. Authority to signal does not.
+#[test]
+fn a_process_with_only_a_joined_string_is_not_the_recorded_chrome() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    let mut process = Process(
+        Command::new("/bin/sh")
+            .args(["-c", "read line; exit 0"])
+            .arg(format!(
+                "chrome --user-data-dir={} --lang=en",
+                profile.display()
+            ))
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    fixture.record("a", &profile, dead(), Some(process.identity()));
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("process is not the recorded Chrome")
+    );
+    assert!(process.is_running() && profile.exists());
+}

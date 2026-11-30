@@ -642,9 +642,9 @@ fn profile_argument(profile: &Path) -> Vec<u8> {
     argument
 }
 
-/// Whether `argument` names the profile, alone or inside a longer string: on
-/// Linux Chrome's helpers replace their arguments with one space-joined string.
-/// Matching too much only spares a profile.
+/// Whether `argument` names the profile, alone or inside a longer string.
+/// Chrome's helpers on Linux are believed, unchecked there, to replace their
+/// arguments with one space-joined string. Matching too much only spares a profile.
 fn names_profile(argument: &[u8], profile: &Path) -> bool {
     let expected = profile_argument(profile);
     argument

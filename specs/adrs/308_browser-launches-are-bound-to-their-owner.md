@@ -34,7 +34,7 @@ Deletion moves the profile aside under the launch lock and removes it after rele
 
 A process outside the launch group cannot be ended, because nothing identifies it, yet it can name the profile, write into it through an open directory, or recreate it. The sweep has no later turn in the same run, so it retries those three for five seconds and otherwise leaves the record. On Linux a thread group whose leader has exited reads as a zombie while its other threads can still write, so it counts as alive until one thread is left.
 
-On Linux Chrome's helpers replace their argument vector with one space-joined string. The search for processes using a profile therefore looks for the profile argument inside each argument. Identifying the recorded root stays exact, because there a match grants authority instead of withholding it.
+Chromium is understood to have its Linux helpers replace their argument vector with one space-joined string. This comes from knowledge of Chromium and was not checked on a Linux host. If it is wrong, the only cost is that a profile is spared more often. The search for processes using a profile therefore looks for the profile argument inside each argument. Identifying the recorded root stays exact, because there a match grants authority instead of withholding it.
 
 Draining a group on macOS also treats EPERM from a group signal as undelivered when the owned root is waitable: the kernel answers EPERM once only zombies remain, which failed closes that raced Chrome's exit and retained their profiles.
 
