@@ -7,29 +7,59 @@ final class MarkdownWireTests: XCTestCase {
         (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * UInt32($0))) }
     }
 
-    private func text(_ string: String, index: UInt32?, links: [String] = [], spans: [[UInt8]] = []) -> [UInt8] {
-        word(UInt32(string.utf8.count)) + Array(string.utf8) + [index == nil ? 0 : 1]
-            + word(index ?? 0) + word(UInt32(links.count))
-            + links.flatMap { word(UInt32($0.utf8.count)) + Array($0.utf8) }
-            + word(UInt32(spans.count)) + spans.flatMap { $0 }
+    /// Joins parts. A chain of `+` over arrays is too slow to type-check.
+    private func join(_ parts: [UInt8]...) -> [UInt8] {
+        var bytes: [UInt8] = []
+        for part in parts { bytes.append(contentsOf: part) }
+        return bytes
+    }
+
+    private func string(_ value: String) -> [UInt8] {
+        join(word(UInt32(value.utf8.count)), Array(value.utf8))
+    }
+
+    private func span(_ lower: UInt32, _ upper: UInt32, style: UInt8, kind: UInt8, _ value: UInt32) -> [UInt8] {
+        join(word(lower), word(upper), [style, kind], word(value))
+    }
+
+    private func text(_ value: String, index: UInt32?, links: [String] = [], spans: [[UInt8]] = []) -> [UInt8] {
+        var bytes = string(value)
+        bytes.append(index == nil ? 0 : 1)
+        bytes.append(contentsOf: word(index ?? 0))
+        bytes.append(contentsOf: word(UInt32(links.count)))
+        for link in links { bytes.append(contentsOf: string(link)) }
+        bytes.append(contentsOf: word(UInt32(spans.count)))
+        for span in spans { bytes.append(contentsOf: span) }
+        return bytes
+    }
+
+    private func document(next: UInt32, blocks: [UInt8]...) -> [UInt8] {
+        var bytes = join([1], word(next), word(UInt32(blocks.count)))
+        for block in blocks { bytes.append(contentsOf: block) }
+        return bytes
     }
 
     private var sample: [UInt8] {
-        let link = word(2) + word(3) + [2, 1] + word(0)
-        let note = word(3) + word(4) + [0, 2] + word(1)
-        return [1] + word(9) + word(8)
-            + [0] + text("👩 b1", index: 0, links: ["https://x.y"], spans: [
-                word(0) + word(2) + [1, 0] + word(0),
-                word(3) + word(4) + [2, 1] + word(0),
-                word(4) + word(5) + [0, 2] + word(1),
-            ])
-            + [1, 2] + text("H", index: 1)
-            + [2, 1] + word(5) + Array("swift".utf8) + text("", index: nil)
-            + [3] + word(1) + [7] + text("<b>", index: 2)
-            + [4, 1] + word(3) + word(0) + word(1) + [2] + word(1) + [0] + text("ab", index: 3, spans: [])
-            + [5] + word(1) + [2] + word(1) + text("h", index: 4) + text("c", index: 5)
-            + [6]
-            + [8] + word(1) + word(1) + word(1) + [0] + text("abcd", index: 6, links: ["https://x.y"], spans: [link, note])
+        let links = ["https://x.y"]
+        let paragraph = text("👩 b1", index: 0, links: links, spans: [
+            span(0, 2, style: 1, kind: 0, 0),
+            span(3, 4, style: 2, kind: 1, 0),
+            span(4, 5, style: 0, kind: 2, 1),
+        ])
+        let note = text("abcd", index: 6, links: links, spans: [
+            span(2, 3, style: 2, kind: 1, 0),
+            span(3, 4, style: 0, kind: 2, 1),
+        ])
+        return document(
+            next: 9,
+            blocks: join([0], paragraph),
+            join([1, 2], text("H", index: 1)),
+            join([2, 1], string("swift"), text("", index: nil)),
+            join([3], word(1), [7], text("<b>", index: 2)),
+            join([4, 1], word(3), word(0), word(1), [2], word(1), [0], text("ab", index: 3)),
+            join([5], word(1), [2], word(1), text("h", index: 4), text("c", index: 5)),
+            [6],
+            join([8], word(1), word(1), word(1), [0], note))
     }
 
     func testSampleDecodes() throws {
@@ -74,25 +104,33 @@ final class MarkdownWireTests: XCTestCase {
             return UInt8(truncatingIfNeeded: state >> 33)
         }
         for length in 0..<3_000 {
-            _ = try? MarkdownWire.decode([1] + (0..<length % 200).map { _ in next() % 12 })
+            var bytes: [UInt8] = [1]
+            for _ in 0..<length % 200 { bytes.append(next() % 12) }
+            _ = try? MarkdownWire.decode(bytes)
         }
     }
 
     func testALinkIndexMustExist() {
-        let span = word(0) + word(1) + [0, 1] + word(1)
-        let block = [0] + text("a", index: 0, links: ["https://x.y"], spans: [span])
-        XCTAssertThrowsError(try MarkdownWire.decode([1] + word(1) + word(1) + block))
+        let bad = span(0, 1, style: 0, kind: 1, 1)
+        let block = join([0], text("a", index: 0, links: ["https://x.y"], spans: [bad]))
+        XCTAssertThrowsError(try MarkdownWire.decode(document(next: 1, blocks: block)))
     }
 
     func testClaimedCountsCannotOverAllocate() {
         for huge in [UInt32.max, 1 << 30] {
-            XCTAssertThrowsError(try MarkdownWire.decode([1] + word(0) + word(huge)))
-            XCTAssertThrowsError(try MarkdownWire.decode([1] + word(0) + word(1) + [5] + word(1) + [0] + word(huge)))
+            let blocks = join([1], word(0), word(huge))
+            XCTAssertThrowsError(try MarkdownWire.decode(blocks))
+            let table = join([5], word(1), [0], word(huge))
+            XCTAssertThrowsError(try MarkdownWire.decode(document(next: 0, blocks: table)))
         }
     }
 
     func testNestingIsBounded() {
-        let deep = [UInt8](repeating: 0, count: 0) + (0..<10_000).flatMap { _ in [3] as [UInt8] + word(1) }
-        XCTAssertThrowsError(try MarkdownWire.decode([1] + word(0) + word(1) + deep + [6]))
+        var deep: [UInt8] = []
+        for _ in 0..<10_000 { deep.append(contentsOf: join([3], word(1))) }
+        deep.append(6)
+        XCTAssertThrowsError(try MarkdownWire.decode(document(next: 0, blocks: deep))) {
+            XCTAssertEqual($0 as? MarkdownWire.Failure, .depth)
+        }
     }
 }
