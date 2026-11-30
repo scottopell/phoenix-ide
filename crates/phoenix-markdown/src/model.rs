@@ -27,6 +27,12 @@ pub enum Block {
     /// Markup shown as written: raw HTML, and content nested past `MAX_DEPTH`.
     Source(Text),
     Footnotes(Vec<Footnote>),
+    /// A disclosure (REQ-CONV-025). Its contents count whether or not it is open.
+    Details {
+        open: bool,
+        summary: Text,
+        blocks: Vec<Block>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +135,14 @@ impl Block {
             | Self::Heading { text, .. }
             | Self::Code { text, .. }
             | Self::Source(text) => visit(text),
+            Self::Details {
+                summary, blocks, ..
+            } => {
+                visit(summary);
+                for block in blocks {
+                    block.visit_texts(visit);
+                }
+            }
             Self::Quote(blocks) => blocks.iter_mut().for_each(|b| b.visit_texts(visit)),
             Self::List { items, .. } => items
                 .iter_mut()

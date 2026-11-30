@@ -3,7 +3,7 @@
 
 use phoenix_markdown::{Alignment, Block, Document, Item, SpanTarget, Text};
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 #[must_use]
 pub fn document(document: &Document) -> Vec<u8> {
@@ -95,6 +95,15 @@ fn block(out: &mut Vec<u8>, block: &Block) {
         Block::Source(content) => {
             out.push(7);
             text(out, content);
+        }
+        Block::Details {
+            open,
+            summary,
+            blocks: body,
+        } => {
+            out.extend([9, u8::from(*open)]);
+            text(out, summary);
+            blocks(out, body);
         }
         Block::Footnotes(notes) => {
             out.push(8);

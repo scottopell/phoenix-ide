@@ -4,6 +4,7 @@ use std::ops::Range;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::autolink;
+use crate::disclosure::{self, Marked};
 use crate::marks::Marks;
 use crate::model::{
     Alignment, Block, Document, Footnote, Item, Span, SpanTarget, Style, Table, Text,
@@ -68,8 +69,17 @@ fn contained(source: &str) -> Option<Vec<Block>> {
 
 fn parse_blocks(source: &str) -> Vec<Block> {
     let mut marks = Marks::new(source);
+    disclosure::mark(source, &mut marks)
+        .and_then(|marked| interpret(&marked.source, Some(&marked), &mut marks))
+        .or_else(|| interpret(source, None, &mut marks))
+        .unwrap_or_default()
+}
+
+/// `None` when an envelope's markers were not all read as what they are: text
+/// around them owns one, such as a fence that the two parsers end differently.
+fn interpret(source: &str, marked: Option<&Marked>, marks: &mut Marks) -> Option<Vec<Block>> {
     let mut events = read(source);
-    let separated = notes::separate(source, &mut marks, |found| {
+    let separated = notes::separate(source, marks, |found| {
         for (event, _) in &events {
             if let Event::Start(Tag::FootnoteDefinition(label)) = event {
                 found.insert(note_key(label));
@@ -82,7 +92,13 @@ fn parse_blocks(source: &str) -> Vec<Block> {
     let source = separated.as_deref().unwrap_or(source);
     let mut builder = Builder {
         source,
-        marks: &marks,
+        marks,
+        disclosures: marked.map(|marked| Disclosures {
+            marked,
+            next: 0,
+            read: 0,
+            in_summary: false,
+        }),
         numbers: number_footnotes(&events),
         frames: vec![Frame::Root(Vec::new())],
         leaf: None,
@@ -94,7 +110,11 @@ fn parse_blocks(source: &str) -> Vec<Block> {
     for (event, range) in events {
         builder.event(event, range);
     }
-    builder.finish()
+    let complete = builder
+        .disclosures
+        .as_ref()
+        .is_none_or(|d| d.read == 3 * d.marked.open.len() && !d.in_summary);
+    complete.then(|| builder.finish())
 }
 
 fn read(source: &str) -> Vec<(Event<'_>, Range<usize>)> {
@@ -184,6 +204,20 @@ enum Frame {
         key: String,
         blocks: Vec<Block>,
     },
+    Details {
+        open: bool,
+        summary: Text,
+        blocks: Vec<Block>,
+    },
+}
+
+struct Disclosures<'a> {
+    marked: &'a Marked,
+    /// How many of `marked.open` have begun.
+    next: usize,
+    /// How many markers have been read; each envelope has three.
+    read: usize,
+    in_summary: bool,
 }
 
 enum LeafKind {
@@ -204,6 +238,7 @@ struct Leaf {
 struct Builder<'a> {
     source: &'a str,
     marks: &'a Marks,
+    disclosures: Option<Disclosures<'a>>,
     numbers: HashMap<String, u32>,
     frames: Vec<Frame>,
     leaf: Option<Leaf>,
@@ -217,7 +252,11 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn clean(&self, text: &str) -> String {
-        self.marks.clean(text)
+        let text = self.marks.clean(text);
+        match &self.disclosures {
+            Some(disclosures) => disclosures.marked.clean(&text),
+            None => text,
+        }
     }
 
     fn event(&mut self, event: Event<'_>, range: Range<usize>) {
@@ -248,6 +287,7 @@ impl Builder<'_> {
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag),
+            Event::Text(text) if self.is_in_summary() => self.summary_text(&text),
             Event::Text(text) => {
                 let text = self.clean(&text);
                 let verbatim = self
@@ -456,6 +496,15 @@ impl Builder<'_> {
         match kind {
             LeafKind::Paragraph => {
                 let mut text = text.finish();
+                if self.take_disclosure_marker(&text) {
+                    return;
+                }
+                if let (true, Some(Frame::Details { summary, .. })) =
+                    (self.is_in_summary(), self.frames.last_mut())
+                {
+                    *summary = text;
+                    return;
+                }
                 self.take_task_marker(&mut text, start);
                 if !text.string.is_empty() {
                     self.push(Block::Paragraph(text));
@@ -485,6 +534,62 @@ impl Builder<'_> {
                 }
             }
         }
+    }
+
+    fn is_in_summary(&self) -> bool {
+        self.disclosures.as_ref().is_some_and(|d| d.in_summary)
+    }
+
+    /// A summary's text, without its prefix and with its line breaks.
+    fn summary_text(&mut self, text: &str) {
+        let Some(hard_break) = self.disclosures.as_ref().map(|d| d.marked.hard_break) else {
+            return;
+        };
+        let is_first = self
+            .leaf
+            .as_ref()
+            .is_some_and(|leaf| leaf.text.string.is_empty() && leaf.start == self.position);
+        let text = match text.strip_prefix(disclosure::SUMMARY_PREFIX) {
+            Some(rest) if is_first => rest,
+            Some(_) | None => text,
+        };
+        for (at, part) in text.split(hard_break).enumerate() {
+            if at > 0 && self.text().images.is_empty() {
+                self.text().push("\n", Piece::Other);
+            }
+            let part = self.clean(part).replace(['\r', '\n'], " ");
+            if !part.is_empty() {
+                self.text().push(&part, Piece::Text);
+            }
+        }
+    }
+
+    /// Whether the paragraph is a marker around an envelope's part: the first of
+    /// three opens it, the second ends its summary, the third closes it.
+    fn take_disclosure_marker(&mut self, text: &Text) -> bool {
+        let Some(disclosures) = &mut self.disclosures else {
+            return false;
+        };
+        let mut chars = text.string.chars();
+        if (chars.next(), chars.next()) != (Some(disclosures.marked.marker), None) {
+            return false;
+        }
+        disclosures.read += 1;
+        if disclosures.in_summary {
+            disclosures.in_summary = false;
+        } else if matches!(self.frames.last(), Some(Frame::Details { .. })) {
+            self.close();
+        } else {
+            let open = disclosures.marked.open.get(disclosures.next).copied();
+            disclosures.next += 1;
+            disclosures.in_summary = true;
+            self.frames.push(Frame::Details {
+                open: open.unwrap_or_default(),
+                summary: Text::default(),
+                blocks: Vec::new(),
+            });
+        }
+        true
     }
 
     /// A list item's leading paragraph may open with `[ ]` or `[x]`. Read here
@@ -554,10 +659,23 @@ impl Builder<'_> {
             Some(Frame::Item(item)) => match self.frames.last_mut() {
                 Some(Frame::List { items, .. }) => items.push(item),
                 Some(
-                    Frame::Root(_) | Frame::Quote(_) | Frame::Item(_) | Frame::Footnote { .. },
+                    Frame::Root(_)
+                    | Frame::Quote(_)
+                    | Frame::Item(_)
+                    | Frame::Footnote { .. }
+                    | Frame::Details { .. },
                 )
                 | None => item.blocks.into_iter().for_each(|block| self.push(block)),
             },
+            Some(Frame::Details {
+                open,
+                summary,
+                blocks,
+            }) => self.push(Block::Details {
+                open,
+                summary,
+                blocks,
+            }),
             Some(Frame::Footnote { key, blocks }) => {
                 self.footnotes.entry(key).or_insert(blocks);
             }
@@ -568,7 +686,12 @@ impl Builder<'_> {
 
     fn push(&mut self, block: Block) {
         match self.frames.last_mut() {
-            Some(Frame::Root(blocks) | Frame::Quote(blocks) | Frame::Footnote { blocks, .. }) => {
+            Some(
+                Frame::Root(blocks)
+                | Frame::Quote(blocks)
+                | Frame::Footnote { blocks, .. }
+                | Frame::Details { blocks, .. },
+            ) => {
                 blocks.push(block);
             }
             Some(Frame::Item(item)) => item.blocks.push(block),
@@ -590,7 +713,11 @@ impl Builder<'_> {
         let mut blocks = match self.frames.pop() {
             Some(Frame::Root(blocks)) => blocks,
             Some(
-                Frame::Quote(_) | Frame::List { .. } | Frame::Item(_) | Frame::Footnote { .. },
+                Frame::Quote(_)
+                | Frame::List { .. }
+                | Frame::Item(_)
+                | Frame::Footnote { .. }
+                | Frame::Details { .. },
             )
             | None => Vec::new(),
         };

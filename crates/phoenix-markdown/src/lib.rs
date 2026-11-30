@@ -6,6 +6,7 @@
 mod autolink;
 mod build;
 mod cost;
+mod disclosure;
 mod marks;
 mod model;
 mod notes;
