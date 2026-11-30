@@ -178,6 +178,34 @@ describe('CoordinatorPage', () => {
       expect(screen.getByRole('button', { name: /^Details/ })).toHaveAttribute('aria-expanded', 'true');
     });
 
+    it('polls watches at most every 12 seconds, only while visible, and at once on return', async () => {
+      vi.useFakeTimers();
+      let visibility: DocumentVisibilityState = 'visible';
+      const spy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+      try {
+        const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        const calls = () => apiMock.listActiveCoordinatorWatches.mock.calls.length;
+        renderPage();
+        await advance(100);
+        const opened = calls();
+        expect(opened).toBeGreaterThan(0);
+        await advance(11_000);
+        expect(calls()).toBe(opened);
+        await advance(1_000);
+        expect(calls()).toBe(opened + 1);
+        visibility = 'hidden';
+        await advance(60_000);
+        expect(calls()).toBe(opened + 1);
+        visibility = 'visible';
+        document.dispatchEvent(new Event('visibilitychange'));
+        await advance(0);
+        expect(calls()).toBe(opened + 2);
+      } finally {
+        spy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
     describe('after the user closes it', () => {
       const failed = (row: string, message: string) => ({
         aggregate: { kind: 'coordinator', product_conversation_id: 'coordinator-product' },
@@ -257,6 +285,7 @@ describe('CoordinatorPage', () => {
           expectOpen(false);
           statusBarMode.generation += 1;
           apiMock.listActiveCoordinatorWatches.mockResolvedValue([]);
+          document.dispatchEvent(new Event('visibilitychange'));
           await settle(2_100);
           expectOpen(true);
           expect(screen.getByText('offline')).toBeVisible();
@@ -293,6 +322,7 @@ describe('CoordinatorPage', () => {
       .mockResolvedValue([]);
     renderPage();
     expect(await screen.findByRole('link', { name: 'Ending watch' })).toBeInTheDocument();
+    fireEvent(document, new Event('visibilitychange'));
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Active watches' })).not.toBeInTheDocument(), { timeout: 3_000 });
   });
 
@@ -305,6 +335,7 @@ describe('CoordinatorPage', () => {
       .mockRejectedValue(new Error('offline'));
     renderPage();
     expect(await screen.findByRole('link', { name: 'Retained watch' })).toBeInTheDocument();
+    fireEvent(document, new Event('visibilitychange'));
     expect(await screen.findByRole('status', {}, { timeout: 3_000 })).toHaveTextContent('Could not refresh active watches');
     expect(screen.getByRole('link', { name: 'Retained watch' })).toBeInTheDocument();
   });
