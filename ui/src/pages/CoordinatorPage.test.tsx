@@ -15,7 +15,7 @@ vi.mock('../hooks/conversationViewTelemetry', async importOriginal => {
 });
 
 const { apiMock, statusBarMode } = vi.hoisted(() => ({
-  statusBarMode: { real: false },
+  statusBarMode: { real: false, generation: 0 },
   apiMock: {
     ensureGlobalCoordinator: vi.fn(),
     getCoordinatorLanguage: vi.fn(),
@@ -46,6 +46,7 @@ vi.mock('./ProductConversationPage', () => ({
     };
   }) => statusBarMode.real ? (
     <StateBar
+      key={statusBarMode.generation}
       conversation={null}
       convState={{ type: 'idle' }}
       connectionState="connected"
@@ -106,6 +107,7 @@ describe('CoordinatorPage', () => {
     vi.useRealTimers();
     vi.clearAllMocks();
     statusBarMode.real = false;
+    statusBarMode.generation = 0;
     apiMock.ensureGlobalCoordinator.mockResolvedValue({ conversation: coordinatorConversation() });
     apiMock.getCoordinatorLanguage.mockResolvedValue({ language: 'phoenix-native', available: ['phoenix-native'], languages: [{ id: 'phoenix-native', label: 'Phoenix', description: 'Default style' }] });
     apiMock.resolveCoordinatorRoute.mockResolvedValue({ coordinator_id: 'conv-coordinator' });
@@ -213,6 +215,52 @@ describe('CoordinatorPage', () => {
         const text = screen.getByText(nextText);
         if (reopened) expect(text).toBeVisible();
         else expect(text).not.toBeVisible();
+      });
+
+      describe.each([['desktop', false], ['phone', true]])('on %s, while automatic continuation polls fail intermittently', (_, phone) => {
+        const disclosure = () => phone
+          ? document.querySelector<HTMLButtonElement>('.statebar-chevron')!
+          : toggle();
+        const expectOpen = (open: boolean) => expect(disclosure()).toHaveAttribute('aria-expanded', String(open));
+        const healthy = { ...failed('row', ''), admission: null };
+        const answers: Array<'fail' | 'ok'> = [];
+
+        beforeEach(async () => {
+          vi.spyOn(window, 'matchMedia').mockImplementation((media) => ({
+            matches: phone, media, onchange: null,
+            addEventListener: vi.fn(), removeEventListener: vi.fn(),
+            addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+          }));
+          apiMock.getCoordinatorAutomaticContinuation.mockImplementation(async () => {
+            if (answers.shift() === 'fail') throw new Error('offline');
+            return healthy;
+          });
+          answers.splice(0, answers.length, 'fail', 'ok', 'fail', 'ok', 'fail');
+          renderPage();
+          await settle(100);
+          expectOpen(true);
+          expect(screen.getByText('offline')).toBeVisible();
+          fireEvent.click(disclosure());
+          expectOpen(false);
+        });
+
+        it('stays closed when polls alternate between succeeding and failing', async () => {
+          for (let poll = 0; poll < 4; poll += 1) {
+            await settle(5_000);
+            expectOpen(false);
+          }
+          expect(answers).toHaveLength(0);
+        });
+
+        it('opens again when the control remounts and its first load fails again', async () => {
+          await settle(5_000);
+          expectOpen(false);
+          statusBarMode.generation += 1;
+          apiMock.listActiveCoordinatorWatches.mockResolvedValue([]);
+          await settle(2_100);
+          expectOpen(true);
+          expect(screen.getByText('offline')).toBeVisible();
+        });
       });
     });
   });

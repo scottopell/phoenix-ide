@@ -1373,6 +1373,32 @@ describe('StateBar status line priorities', () => {
     expect(toggle()).toHaveAccessibleName(/needs attention/);
   });
 
+  it.each([
+    ['desktop', false, '.statebar-conversation-extension-toggle'],
+    ['phone', true, '.statebar-chevron'],
+  ])('reopens on %s each time the same attention value returns after clearing', (_, phone, control) => {
+    if (phone) setMobileViewport(true);
+    const bar = (attention: string | null) => (
+      <MemoryRouter>
+        <StateBar conversation={makeConversation()} convState={{ type: 'idle' }} connectionState="connected" connectionAttempt={0}
+          nextRetryIn={null} contextWindowUsed={0} modelContextWindow={200_000}
+          conversationExtension={{ summary: <span>Auto</span>, details: <div>Retry</div>, attention }} />
+      </MemoryRouter>
+    );
+    const { rerender } = render(bar('load-failed'));
+    const disclosure = () => document.querySelector<HTMLButtonElement>(control)!;
+    for (let flap = 0; flap < 2; flap += 1) {
+      expect(disclosure()).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.click(disclosure());
+      rerender(bar('load-failed'));
+      expect(disclosure()).toHaveAttribute('aria-expanded', 'false');
+      rerender(bar(null));
+      expect(disclosure()).toHaveAttribute('aria-expanded', 'false');
+      rerender(bar('load-failed'));
+    }
+    expect(disclosure()).toHaveAttribute('aria-expanded', 'true');
+  });
+
   it('keeps the ordinary details popover above a tall composer', () => {
     const composer = document.createElement('div');
     composer.id = 'input-area';
