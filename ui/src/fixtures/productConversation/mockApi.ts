@@ -3,7 +3,7 @@ import { coordinatorSnapshot } from './scenarios';
 import type { ProductConversationScenario } from './types';
 
 function isOrdinarySnapshot(snapshot: NonNullable<ProductConversationScenario['snapshot']>): snapshot is ProductConversationHistorySnapshotView {
-  return 'close' in snapshot;
+  return 'ordinary_lifecycle' in snapshot;
 }
 
 function latestConversation(scenario: ProductConversationScenario): Conversation {
