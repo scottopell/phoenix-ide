@@ -14784,7 +14784,7 @@ fn rename_without_replacing(source: &Path, target: &Path) -> std::io::Result<()>
     let target = std::ffi::CString::new(target.as_os_str().as_bytes())?;
     // SAFETY: both names are NUL-terminated and outlive the call.
     let result = unsafe {
-        super::close_retirement::renameat_exclusive(
+        super::exclusive_rename::renameat_exclusive(
             libc::AT_FDCWD,
             source.as_ptr(),
             libc::AT_FDCWD,
