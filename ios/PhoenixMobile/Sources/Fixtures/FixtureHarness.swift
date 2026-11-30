@@ -348,19 +348,27 @@ enum FixtureBoundedCard: String, CaseIterable {
 
 struct FixtureBoundedCardScreen: View {
     @State private var card = FixtureBoundedCard.questions
-    @State private var availableHeight: CGFloat = 900
+    @State private var heightLimit: CGFloat = .infinity
     @State private var draft = ""
 
     var body: some View {
+        GeometryReader { proxy in
+            screen(available: proxy.size.height)
+        }
+        .navigationTitle("Bounded card")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func screen(available: CGFloat) -> some View {
         VStack(spacing: 0) {
             HStack {
                 ForEach(FixtureBoundedCard.allCases, id: \.self) { value in
                     Button(value.rawValue) { card = value }
                         .accessibilityIdentifier("fixture.card.\(value.rawValue)")
                 }
-                Button("shrink") { availableHeight = 260 }
+                Button("shrink") { heightLimit = 260 }
                     .accessibilityIdentifier("fixture.shrink")
-                Button("restore") { availableHeight = 900 }
+                Button("restore") { heightLimit = .infinity }
                     .accessibilityIdentifier("fixture.restore")
             }
             .font(.system(size: 12))
@@ -373,15 +381,13 @@ struct FixtureBoundedCardScreen: View {
                 acceptsActions: true,
                 busy: false,
                 convState: nil,
-                availableHeight: availableHeight,
+                availableHeight: min(available, heightLimit),
                 resolveNavigation: FixtureNavigationResolver.resolve,
                 onAction: { _ in })
             ComposerInputRow(
                 draft: $draft, isOnline: true, canSend: false, showsCancel: false,
                 onSend: {}, onCancel: {}, attachmentControl: AnyView(EmptyView()))
         }
-        .navigationTitle("Bounded card")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

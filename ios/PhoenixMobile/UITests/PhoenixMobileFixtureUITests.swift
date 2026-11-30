@@ -100,9 +100,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         option.tap()
         XCTAssertTrue(option.isSelected)
 
-        let other = app.buttons["Other…"].firstMatch
         let secondOther = app.buttons.matching(identifier: "Other…").element(boundBy: 1)
-        XCTAssertTrue(reveal(secondOther.exists ? secondOther : other))
+        XCTAssertTrue(reveal(secondOther, in: "state.questionCard"))
         secondOther.tap()
         let field = element("state.questionOther")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -112,7 +111,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         element("fixture.shrink").tap()
         XCTAssertTrue(element("conversation.composer").isHittable)
         attachScreenshot(named: "fixture-bounded-questions-small")
-        XCTAssertTrue(reveal(app.buttons["Send answers"]))
+        XCTAssertTrue(reveal(app.buttons["Send answers"], in: "state.questionCard"))
         element("fixture.restore").tap()
         XCTAssertEqual(field.value as? String, "kept words")
         XCTAssertTrue(option.isSelected)
@@ -123,7 +122,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(element("fixture.card.plan").waitForExistence(timeout: 10))
         element("fixture.card.plan").tap()
         app.buttons["Show full plan"].tap()
-        XCTAssertTrue(reveal(app.buttons["Request changes"]))
+        XCTAssertTrue(reveal(app.buttons["Request changes"], in: "state.taskApprovalCard"))
         app.buttons["Request changes"].tap()
         let field = element("state.taskFeedback")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -131,7 +130,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         field.typeText("kept feedback")
         element("fixture.shrink").tap()
         XCTAssertTrue(element("conversation.composer").isHittable)
-        XCTAssertTrue(reveal(app.buttons["Approve…"]))
+        XCTAssertTrue(reveal(app.buttons["Approve…"], in: "state.taskApprovalCard"))
         attachScreenshot(named: "fixture-bounded-plan-small")
         element("fixture.restore").tap()
         XCTAssertEqual(field.value as? String, "kept feedback")
@@ -147,8 +146,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         app.launch()
     }
 
-    private func reveal(_ target: XCUIElement) -> Bool {
-        let card = app.scrollViews.firstMatch
+    private func reveal(_ target: XCUIElement, in cardID: String) -> Bool {
+        let card = app.scrollViews.containing(.any, identifier: cardID).firstMatch
         for _ in 0..<12 {
             if target.exists && target.isHittable { return true }
             let start = card.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.8))
