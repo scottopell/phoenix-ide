@@ -115,8 +115,8 @@ fn a_fatal_stop_is_written_while_the_watcher_is_stuck_and_the_runtime_blocked() 
         let db = database(directory.path()).await;
         let held = hold_every_connection(&db).await;
         let watch = begin(&db, directory.path(), QUICK).unwrap();
-        // test-timing-allow: blocks the runtime past the stall threshold, so the
-        // watcher starts the write that never returns
+        // Long enough for the watcher to start the write that never returns.
+        // test-timing-allow: blocking the runtime past its threshold is the trigger
         std::thread::sleep(QUICK.stalled_runtime * 2);
         watch.fatal_stop("test_boundary");
         // Owners let go right after the fence closes; the record must not care.
