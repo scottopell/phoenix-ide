@@ -314,6 +314,34 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     private static let largestSize = "UICTContentSizeCategoryAccessibilityXXXL"
 
+    func testMarkdownCapturesInEachAppearanceAndSize() throws {
+        for (name, arguments) in [
+            ("light", []), ("dark", ["-fixture-dark"]),
+            ("XXXL", ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]),
+        ] {
+            app.terminate()
+            app.launchArguments = ["-fixture", FixtureID.markdown.rawValue] + arguments
+            app.launch()
+            XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("markdown.code").exists || name == "XXXL")
+            for page in 1...(name == "XXXL" ? 6 : 3) {
+                attachScreenshot(named: "fixture-markdown-\(name)-\(page)")
+                app.swipeUp()
+            }
+        }
+    }
+
+    func testALongPressSelectsWithinABlock() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let paragraph = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'First paragraph'")).firstMatch
+        XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+        paragraph.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.2)).press(forDuration: 1)
+        XCTAssertTrue(app.menuItems["Copy"].waitForExistence(timeout: 5))
+        attachScreenshot(named: "fixture-markdown-selection")
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
@@ -381,5 +409,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case readOnly = "read-only"
         case boundedCard = "bounded-card"
         case list
+        case markdown
     }
 }

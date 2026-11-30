@@ -85,12 +85,14 @@ struct FixtureScenario: Identifiable {
         case readOnly = "read-only"
         case boundedCard = "bounded-card"
         case list
+        case markdown
     }
 
     enum Payload {
         case conversation(FixtureConversationScreenModel)
         case boundedCard
         case list
+        case markdown
     }
 
     var id: ID
@@ -135,6 +137,11 @@ struct FixtureScenario: Identifiable {
             title: "List",
             summary: "Every conversation row state, in color and grayscale.",
             payload: .list),
+        .init(
+            id: .markdown,
+            title: "Markdown",
+            summary: "Every Markdown structure, as the transcript draws it.",
+            payload: .markdown),
     ]
 
     static func scenario(for id: ID) -> FixtureScenario {
@@ -251,6 +258,8 @@ struct FixtureScenarioView: View {
             FixtureBoundedCardScreen()
         case .list:
             FixtureListScreen()
+        case .markdown:
+            FixtureMarkdownScreen()
         }
     }
 }
