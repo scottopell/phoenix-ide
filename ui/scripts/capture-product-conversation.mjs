@@ -887,6 +887,45 @@ async function assertNavigationSurface(page, id, viewport, outDir, theme) {
   }
 }
 
+// The status line must not paint over the full-screen process inspector, and an
+// Escape from the page body closes open details without leaving the page.
+async function assertStatusLineLayers(page, id, outDir) {
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 1100, height: 800 });
+  const url = new URL(page.url());
+  const toggle = page.locator('.statebar-conversation-extension-toggle');
+  await toggle.waitFor();
+  // The fixture does not mount the app's window-level Escape-to-list shortcut,
+  // so observe whether the key would have reached it.
+  await page.evaluate(() => {
+    window.__escapesAtWindow = 0;
+    window.addEventListener('keydown', event => { if (event.key === 'Escape') window.__escapesAtWindow += 1; });
+  });
+  await toggle.click();
+  await page.getByText('Model', { exact: true }).click();
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press('Escape');
+  const reached = await page.evaluate(() => window.__escapesAtWindow);
+  if (await toggle.getAttribute('aria-expanded') !== 'false' || reached !== 0) {
+    throw new Error(`${id}: Escape with focus on the body did not stay with details: ${reached} reached the window`);
+  }
+  url.searchParams.set('fixtureEntry', '/product-conversations/fixture-product-conversation?viewer=inspect&handle=b-1');
+  await page.goto(url.href);
+  await page.locator('.pinsp-panel').waitFor();
+  const covered = await page.evaluate(() => {
+    const bar = document.querySelector('#state-bar').getBoundingClientRect();
+    const y = bar.top + bar.height / 2;
+    return [bar.left + 20, (bar.left + bar.right) / 2, bar.right - 20].map(x => !!document.elementFromPoint(x, y)?.closest('.pinsp-panel'));
+  });
+  if (covered.includes(false)) throw new Error(`${id}: the status line paints over the process inspector: ${JSON.stringify(covered)}`);
+  await page.screenshot({ path: `${outDir}/${id}--inspector-1100x800.png` });
+  url.searchParams.delete('fixtureEntry');
+  await page.setViewportSize(size);
+  await page.goto(url.href);
+  await page.waitForSelector(`[data-product-conversation-fixture-ready="${id}"]`);
+  journeys.push(`${id}: process inspector covers the status line at 1100px; Escape from the body closes details and reaches no window shortcut`);
+}
+
 async function assertSubAgentOpening(page, viewport, outDir, theme) {
   const nav = page.locator('#conversation-nav');
   await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 1);
@@ -1086,6 +1125,7 @@ runSurfaceCapture({
       journeys.push('awaiting continuation: compacting progress replaces the aggregate composer');
     }
     if (id === 'desktop-multi-segment-qa-work' && viewport.name === 'desktop-dark') {
+      await assertStatusLineLayers(page, id, outDir);
       await assertHistoricalBoundary(page);
     }
     if (id === 'desktop-multi-segment-qa-work' && viewport.name === 'desktop-light') {

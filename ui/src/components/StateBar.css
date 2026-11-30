@@ -234,6 +234,12 @@
   gap: 1px;
 }
 
+/* On narrow panes the state reason gives way to the PR badge and selector: its
+   grid lets the right side shrink to a short reason and the elapsed counter. */
+#state-bar-left:has(.statebar-pr-slot) {
+  flex-basis: 190px;
+}
+
 .statebar-line1,
 .statebar-line2 {
   display: flex;
@@ -670,6 +676,25 @@
   flex-shrink: 0;
 }
 
+#state-bar:not(.statebar-mobile) #state-bar-right {
+  flex: 0 1000 auto;
+  min-width: min-content;
+}
+
+#state-bar-right > #state-indicator {
+  flex: 0 1 auto;
+  min-width: min-content;
+}
+
+#state-bar-right > :not(#state-indicator) {
+  flex: none;
+}
+
+/* Keeps the reason readable ahead of the PR badge on the narrowest panes. */
+#state-text {
+  grid-template-columns: minmax(48px, max-content) auto minmax(0, max-content);
+}
+
 .statebar-files-btn {
   position: relative;
   width: 32px;
@@ -707,7 +732,7 @@
   outline-offset: 2px;
 }
 
-#state-bar:has(.statebar-conversation-extension-summary, .statebar-conversation-extension) {
+#state-bar:has(.statebar-conversation-extension-details:not([hidden])) {
   z-index: 60;
 }
 
@@ -816,7 +841,7 @@
   }
 
   .statebar-mobile-slug {
-    flex: 1 4 auto;
+    flex: 1 2 auto;
     min-width: 44px;
     max-width: none;
     font-size: 13px;
@@ -858,6 +883,31 @@
 
     .statebar-mobile-status .state-text__modifier {
       display: none;
+    }
+  }
+
+  /* Below this width the wake time truncates, after the title and the state
+     reason, rather than pushing the row past the screen edge. */
+  @media (width < 390px) {
+    .statebar-mobile-slug {
+      flex-shrink: 20000;
+      min-width: 28px;
+    }
+
+    .statebar-mobile-status {
+      flex-shrink: 10000;
+    }
+
+    .statebar-mobile-primary > .statebar-reminder--glyph {
+      flex-shrink: 1;
+      min-width: 28px;
+      overflow: hidden;
+    }
+
+    .statebar-mobile-primary > .statebar-reminder--glyph > span {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   }
 

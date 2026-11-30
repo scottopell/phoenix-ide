@@ -1399,6 +1399,148 @@ describe('StateBar status line priorities', () => {
     expect(toggle()).toHaveFocus();
   });
 
+  describe('Escape with the real global shortcut', () => {
+    const extension = { summary: <span>Watching 3</span>, details: <div>Extension details</div> };
+    const path = () => screen.getByTestId('path').textContent;
+    function Path() { return <output data-testid="path">{useLocation().pathname}</output>; }
+    function Shortcuts() { useGlobalKeyboardShortcuts(); return null; }
+    const bar = (props: Partial<ComponentProps<typeof StateBar>>) => (
+      <StateBar conversation={makeConversation()} connectionState="connected" connectionAttempt={0} nextRetryIn={null}
+        modelContextWindow={200_000} {...working} convState={{ type: 'idle' }} {...props} />
+    );
+    const renderApp = (props: Partial<ComponentProps<typeof StateBar>> = {}) => render(
+      <FocusScopeProvider><MemoryRouter initialEntries={['/product-conversations/p1']}>
+        <Shortcuts /><Path /><input aria-label="composer" />{bar(props)}
+      </MemoryRouter></FocusScopeProvider>,
+    );
+    const blur = () => act(() => { (document.activeElement as HTMLElement | null)?.blur(); });
+
+    it.each([
+      ['ordinary', {}],
+      ['Coordinator', { conversationExtension: extension }],
+    ])('closes %s details and keeps the route with focus on body', (_, props) => {
+      renderApp(props);
+      fireEvent.click(toggle());
+      blur();
+      expect(document.body).toHaveFocus();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(path()).toBe('/product-conversations/p1');
+      expect(toggle()).toHaveFocus();
+      blur();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(path()).toBe('/');
+    });
+
+    it.each([
+      ['the Model label', {}, () => screen.getByText('Model')],
+      ['the lock reason', { convState: working.convState }, () => screen.getByText(/locked until the current operation settles/)],
+    ])('closes and keeps the route after pressing %s', (_, props, target) => {
+      renderApp(props);
+      fireEvent.click(toggle());
+      fireEvent.pointerDown(target());
+      fireEvent.click(target());
+      blur();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    it('keeps the route when Escape is pressed on the toggle', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      act(() => { toggle().focus(); });
+      fireEvent.keyDown(toggle(), { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    it('closes ordinary details from the composer without taking its focus', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      const composer = screen.getByLabelText('composer');
+      act(() => { composer.focus(); });
+      fireEvent.keyDown(composer, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(composer).toHaveFocus();
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    it('leaves Coordinator details open when Escape belongs to the composer', () => {
+      renderApp({ conversationExtension: extension });
+      fireEvent.click(toggle());
+      const composer = screen.getByLabelText('composer');
+      act(() => { composer.focus(); });
+      fireEvent.keyDown(composer, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('gives Escape inside the reminder popover to that popover', async () => {
+      renderApp({ conversationExtension: extension });
+      const item = await screen.findByRole('button', { name: /next wake/ });
+      fireEvent.click(toggle());
+      fireEvent.click(item);
+      const dialog = screen.getByRole('dialog', { name: 'Reminders' });
+      await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+      expect(item).toHaveAttribute('aria-expanded', 'false');
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('leaves Escape to an open model dialog', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      fireEvent.click(modelControl()!);
+      fireEvent.keyDown(screen.getByRole('dialog', { name: /model, effort, and speed/i }), { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    // happy-dom does not match `dialog:modal`, so only details are asserted here.
+    it('does not close details behind an open model dialog', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      fireEvent.click(modelControl()!);
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('ignores Escape while composing text', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      fireEvent.keyDown(screen.getByLabelText('composer'), { key: 'Escape', isComposing: true });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+  });
+
+  it.each([
+    ['closes ordinary details', undefined, 'false'],
+    ['keeps Coordinator details open', { summary: <span>Watching 3</span>, details: <div>Extension details</div> }, 'true'],
+  ])('%s when the conversation changes', (_, conversationExtension, expanded) => {
+    const view = (id: string) => (
+      <MemoryRouter><StateBar conversation={makeConversation({ id })} convState={{ type: 'idle' }} connectionState="connected" connectionAttempt={0}
+        nextRetryIn={null} contextWindowUsed={0} modelContextWindow={200_000} conversationExtension={conversationExtension} /></MemoryRouter>
+    );
+    const { rerender } = render(view('conv-1'));
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    rerender(view('conv-2'));
+    expect(toggle()).toHaveAttribute('aria-expanded', expanded);
+  });
+
+  it('shows the context readout only on the collapsed row', () => {
+    setMobileViewport(true);
+    renderStateBar({ ...working, convState: { type: 'idle' } });
+    const row = document.querySelector<HTMLElement>('.statebar-mobile-primary')!;
+    const chevron = document.querySelector('.statebar-chevron')!;
+    expect(row.querySelector('.context-readout')).toBeVisible();
+    fireEvent.click(chevron);
+    expect(document.querySelector('.context-readout')).toBeNull();
+    expect(document.querySelectorAll('.context-indicator')).toHaveLength(1);
+    fireEvent.click(chevron);
+    expect(row.querySelector('.context-readout')).toBeVisible();
+  });
+
   it('keeps details open under the model dialog and restores focus to the model control', async () => {
     renderStateBar({ ...working, convState: { type: 'idle' } });
     fireEvent.click(toggle());
@@ -1553,7 +1695,10 @@ describe('StateBar working-phase indicators', () => {
 
     expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
     act(() => vi.advanceTimersByTime(36_000));
-    expect(statusText()).toMatch(/no signal from server for 36s/i);
+    const degraded = document.querySelector('.statebar-mobile-status .state-text');
+    expect(degraded).toBeVisible();
+    expect(degraded).toHaveTextContent(/no signal from server for 36s/i);
+    expect(degraded!.querySelector('.state-text__elapsed')).toBeVisible();
     expect(document.querySelector('.statebar-mobile-status .dot')).toHaveClass('degraded');
 
     lastEventRef.current = Date.now();

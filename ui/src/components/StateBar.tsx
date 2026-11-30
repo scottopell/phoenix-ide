@@ -392,6 +392,24 @@ export function StateBar({
     document.addEventListener("pointerdown", onPointer);
     return () => document.removeEventListener("pointerdown", onPointer);
   }, [detailsExpanded, hasConversationExtension, pickerOpen]);
+  useEffect(() => {
+    if (!detailsExpanded || usesCompactLayout || pickerOpen) return;
+    // Focus may be on the body: WebKit does not focus a clicked button, and
+    // neither engine focuses plain text inside the popover.
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      const target = event.target instanceof Element ? event.target : document.body;
+      const ownsFocus = target === document.body || Boolean(detailsRef.current?.contains(target));
+      if (!ownsFocus && (hasConversationExtension || target.closest('[role="dialog"], [role="menu"]'))) return;
+      event.preventDefault();
+      // Keeps the window-level Escape-to-list shortcut from leaving the conversation.
+      event.stopPropagation();
+      setDetailsExpanded(false);
+      if (ownsFocus) detailsToggleRef.current?.focus();
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [detailsExpanded, hasConversationExtension, pickerOpen, usesCompactLayout]);
   const conversationIdentityRef = useRef(conversation?.id);
   const modelMutationGenerationRef = useRef(0);
   useEffect(() => {
@@ -1526,14 +1544,6 @@ export function StateBar({
           <div
             ref={detailsRef}
             className="statebar-conversation-extension"
-            onKeyDown={(event) => {
-              if (!detailsExpanded || event.defaultPrevented || event.key !== "Escape") return;
-              // The global Escape shortcut listens on window; this Escape belongs to the popover.
-              event.preventDefault();
-              event.stopPropagation();
-              setDetailsExpanded(false);
-              detailsToggleRef.current?.focus();
-            }}
           >
             <button
               ref={detailsToggleRef}

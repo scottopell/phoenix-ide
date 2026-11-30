@@ -73,6 +73,43 @@ runSurfaceCapture({
         assert.equal(geometry.selector, true, message);
       }
     }
+    if (viewport.isMobile) {
+      // The widest row: long elapsed and a next-day wake.
+      for (const width of [320, 360, 390]) {
+        await page.setViewportSize({ width, height: viewport.height });
+        const row = await page.evaluate(() => {
+          const elapsed = document.querySelector('.statebar-mobile-status .state-text__elapsed');
+          if (elapsed) elapsed.textContent = '12m 34s';
+          const wake = document.querySelector('.statebar-mobile-primary .statebar-reminder--glyph > span');
+          if (wake) wake.textContent = 'Mon 00:33 UTC';
+          const primary = document.querySelector('.statebar-mobile-primary');
+          return {
+            width: innerWidth,
+            row: primary.scrollWidth - primary.clientWidth,
+            page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            chevronInside: document.querySelector('.statebar-chevron').getBoundingClientRect().right <= innerWidth,
+          };
+        });
+        assert.ok(row.row <= 0 && row.page <= 0 && row.chevronInside, `${label}: ${JSON.stringify(row)}`);
+        if (width < 390 && id === 'working') await page.screenshot({ path: `${outDir}/${id}--widest-row-${width}--${viewport.name.split('-').at(-1)}.png` });
+      }
+    }
+    if (!compact && viewport.width < 1280 && !id.startsWith('coordinator')) {
+      // A 745px pane: the narrowest desktop window beside a 280px sidebar.
+      await page.setViewportSize({ width: 1025, height: viewport.height });
+      const narrow = await page.evaluate(() => {
+        const box = (selector) => document.querySelector(selector)?.getBoundingClientRect() ?? null;
+        const left = box('#state-bar-left');
+        const selector = box('#state-bar-left .active-pr-selector-trigger');
+        return {
+          selectorInside: !!selector && selector.width > 0 && selector.right <= left.right + 0.5,
+          detailsInside: box('.statebar-conversation-extension-toggle').right <= innerWidth,
+          reason: box('#state-text .state-text__reason')?.width ?? 0,
+        };
+      });
+      assert.ok(narrow.selectorInside && narrow.detailsInside && narrow.reason > 30, `${label}: ${JSON.stringify(narrow)}`);
+      await page.screenshot({ path: `${outDir}/${id}--narrow-pane-745--${viewport.name.split('-').at(-1)}.png` });
+    }
     return true;
   },
 });
