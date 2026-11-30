@@ -28,6 +28,8 @@ Options 1, 4 and 7, with launch records for reclamation. The shim starts the gua
 
 Chromes under an owner without the shim, which only test binaries are, get a guardian forked after launch.
 
+Draining a group on macOS also treats EPERM from a group signal as undelivered when the owned root is waitable: the kernel answers EPERM once only zombies remain, which failed closes that raced Chrome's exit and retained their profiles.
+
 ## Consequences
 
 - **Positive:** Chrome ends when its owner does, including by SIGKILL. An abandoned launch group no longer blocks its scope's next launch once reclaimed.
