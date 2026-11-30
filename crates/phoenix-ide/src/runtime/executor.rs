@@ -13289,6 +13289,18 @@ where
                 return Err(error);
             }
         };
+        let had_approved_objective = match self
+            .storage
+            .get_approved_task_objective(&self.context.conversation_id)
+            .await
+        {
+            Ok(objective) => objective.is_some(),
+            Err(error) => {
+                let message = format!("could not read the current approved task: {error}");
+                self.restore_retryable_task_approval(approval, &message, admitted)?;
+                return Err(message);
+            }
+        };
         let TaskApprovalInput {
             title,
             priority,
@@ -13355,7 +13367,8 @@ where
                 "FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: approval projection failed: {error}"
             ));
         }
-        self.promote_live_approved_task_authority().await;
+        self.promote_live_approved_task_authority(had_approved_objective)
+            .await;
         self.publish_live_state_admitted();
 
         let _ = self
@@ -13448,8 +13461,14 @@ where
             });
     }
 
-    async fn promote_live_approved_task_authority(&mut self) {
-        if self.context.resource_authority == crate::work_scope::ResourceAuthority::Restricted {
+    async fn promote_live_approved_task_authority(&mut self, had_approved_objective: bool) {
+        // A planning conversation keeps its restricted tool set until it has an
+        // approved objective, even when its scope already has Work authority.
+        let restricted_tools = !had_approved_objective
+            && matches!(self.context.mode_context, Some(ModeContext::Explore { .. }));
+        if restricted_tools
+            || self.context.resource_authority == crate::work_scope::ResourceAuthority::Restricted
+        {
             self.context.resource_authority = crate::work_scope::ResourceAuthority::Work;
             let browser_promoted = self
                 .browser_sessions
@@ -21264,6 +21283,14 @@ mod approved_explore_follow_up_tests {
             .expect("initial approval");
 
         assert_eq!(
+            runtime
+                .tool_executor
+                .work_upgrades
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Work authority without an objective still needs the writing tool set"
+        );
+        assert_eq!(
             run_git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
             branch_before
         );
@@ -21579,6 +21606,14 @@ mod approved_explore_follow_up_tests {
             )
             .await
             .expect("follow-up approval");
+        assert_eq!(
+            runtime
+                .tool_executor
+                .work_upgrades
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a follow-up already runs with the writing tool set"
+        );
 
         let promoted_task_file = "tasks/72004-p1-in-progress--follow-up.md";
         assert!(!worktree.join(task_file).exists());

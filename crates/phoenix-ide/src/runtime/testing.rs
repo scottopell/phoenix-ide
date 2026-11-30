@@ -251,6 +251,8 @@ pub struct MockToolExecutor {
     clearable: std::collections::HashSet<String>,
     /// Record of tool executions
     pub executions: Mutex<Vec<(String, Value)>>,
+    /// Number of Work tool-set upgrades requested
+    pub work_upgrades: std::sync::atomic::AtomicUsize,
 }
 
 #[allow(dead_code)]
@@ -262,6 +264,7 @@ impl MockToolExecutor {
             definitions: Vec::new(),
             clearable: std::collections::HashSet::new(),
             executions: Mutex::new(Vec::new()),
+            work_upgrades: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -307,6 +310,11 @@ impl Default for MockToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for MockToolExecutor {
+    fn upgrade_to_work_mode(&self) {
+        self.work_upgrades
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     async fn execute(
         &self,
         call: crate::runtime::deny_gate::CheckedToolCall,
