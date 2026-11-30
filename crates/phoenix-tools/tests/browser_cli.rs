@@ -3142,12 +3142,11 @@ fn startup_reclaims_only_a_dead_owners_launch() {
     await_process_exit(abandoned);
     let deadline = Instant::now() + Duration::from_secs(20);
     while abandoned_profile.exists() {
-        if Instant::now() >= deadline {
-            panic!(
-                "abandoned profile was not removed\n{}",
-                reclamation_state(&cli, &abandoned_profile)
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "abandoned profile was not removed\n{}",
+            reclamation_state(&cli, &abandoned_profile)
+        );
         // test-timing-allow: poll an external deletion under a liveness deadline.
         std::thread::sleep(Duration::from_millis(20));
     }
