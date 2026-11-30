@@ -1798,10 +1798,16 @@ fn observed_pool_options(observer: &PoolObserver) -> SqlitePoolOptions {
         })
 }
 
+/// Tool-preparation reads admitted at once. A finished read's connection reaches
+/// the pool slightly after its admission, so briefly more than this many
+/// connections can be out; the rest of the pool stays available to settlement.
+pub const TOOL_PREPARATION_READS: usize = 4;
+
 pub struct Database {
     authority_identity: std::sync::Arc<()>,
     pool: SqlitePool,
     pool_observer: PoolObserver,
+    tool_preparation_admission: std::sync::Arc<tokio::sync::Semaphore>,
     slack_gateway_wakeup: std::sync::Arc<tokio::sync::Notify>,
     goal_version_committed:
         tokio::sync::broadcast::Sender<conversation_goals::GoalVersionCommittedNotification>,
@@ -1841,6 +1847,7 @@ impl Clone for Database {
             authority_identity: self.authority_identity.clone(),
             pool: self.pool.clone(),
             pool_observer: self.pool_observer.clone(),
+            tool_preparation_admission: std::sync::Arc::clone(&self.tool_preparation_admission),
             slack_gateway_wakeup: self.slack_gateway_wakeup.clone(),
             goal_version_committed: self.goal_version_committed.clone(),
             goal_control_installation: self.goal_control_installation,
@@ -2048,6 +2055,12 @@ impl Database {
         &self.path
     }
 
+    /// Admission for tool-preparation reads, shared by every conversation on this pool.
+    #[must_use]
+    pub fn tool_preparation_admission(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        std::sync::Arc::clone(&self.tool_preparation_admission)
+    }
+
     /// Access the underlying connection pool (for migrations and testing).
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
@@ -2149,6 +2162,9 @@ impl Database {
             authority_identity: std::sync::Arc::new(()),
             pool,
             pool_observer: PoolObserver::default(),
+            tool_preparation_admission: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                TOOL_PREPARATION_READS,
+            )),
             slack_gateway_wakeup: std::sync::Arc::new(tokio::sync::Notify::new()),
             goal_version_committed: tokio::sync::broadcast::channel(128).0,
             sqlite_workload_collector,

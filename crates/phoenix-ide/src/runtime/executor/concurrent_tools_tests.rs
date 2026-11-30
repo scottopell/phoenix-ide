@@ -841,13 +841,13 @@ async fn rejected_cancel_checkpoint_signals_all_controls_and_keeps_queued_proofs
 async fn required_sibling_read_failure(work_scope: bool) {
     let (mut runtime, mut starts, _directory) =
         prepared_batch_for_scope(calls(2, "slow-command"), work_scope).await;
+    let (entered, release) = if work_scope {
+        runtime.storage.hold_second_tool_scope_read()
+    } else {
+        runtime.storage.hold_second_tool_policy_read()
+    };
     launch_preparations(&mut runtime, 1).await;
     next_started(&mut starts).await;
-    let (entered, release) = if work_scope {
-        runtime.storage.hold_next_tool_scope_read()
-    } else {
-        runtime.storage.hold_next_tool_policy_read()
-    };
     let tools = Arc::clone(&runtime.tool_executor);
     let llm = Arc::clone(&runtime.llm_client);
     let fence = runtime.fatal_local_authority_fence.clone();
@@ -1377,3 +1377,5 @@ mod commit_cancellation;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native_bash;
+
+mod pool_starvation;

@@ -90,15 +90,17 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                         let assistant_message_id = assistant_message_id
                             .as_ref()
                             .ok_or("self-goal tool outside executing state")?;
-                        let pending = storage
-                            .prepare_self_goal_tool(
+                        let pending = super::tool_preparation::admitted_read(
+                            storage.tool_preparation_admission(),
+                            storage.prepare_self_goal_tool(
                                 &context.conversation_id,
                                 turn,
                                 assistant_message_id,
                                 &tool.id,
                                 operation,
-                            )
-                            .await?;
+                            ),
+                        )
+                        .await?;
                         ToolRoundResult::PendingSelfGoal {
                             pending,
                             duration_ms: None,

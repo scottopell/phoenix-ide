@@ -33,6 +33,9 @@ worker for its identity instead, which answers the same liveness question, and t
 owner is recorded before the first await. Host state is read only when a record is
 written, so REQ-DEPLOY-007a's limit on recurring host sampling stands.
 
+A fixed line of the same facts is logged each minute, so a trend is visible before a
+threshold is crossed. It is a log line, not an exported metric or an alert.
+
 ## Consequences
 
 - **Positive:** the next starvation or stall names its owners, including an acquire
@@ -44,6 +47,8 @@ written, so REQ-DEPLOY-007a's limit on recurring host sampling stands.
 - **Negative:** sqlx does not expose its wait queue, so waiters are not listed. A
   connection discarded without being returned stays listed until its address is
   reused. A single blocked worker, with others running, is not detected.
+- **Negative:** naming a long checkout reads symbols at most once a minute; its cost is
+  not measured.
 - **Neutral:** no history, API, UI, metric export or general monitoring framework.
 
 ## References

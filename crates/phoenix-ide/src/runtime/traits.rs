@@ -664,6 +664,10 @@ pub trait StateStore: Send + Sync {
         &self,
         conversation_id: &str,
     ) -> Result<Vec<phoenix_llm::ToolDefinition>, String>;
+    /// Admission a tool preparation holds while it reads this store. `None` when
+    /// the store has no bounded connection pool to protect.
+    fn tool_preparation_admission(&self) -> Option<Arc<tokio::sync::Semaphore>>;
+
     async fn load_tool_admission_policy(
         &self,
         conversation_id: &str,
@@ -1560,6 +1564,10 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         conversation_id: &str,
     ) -> Result<phoenix_core::domain::tool_availability::ToolAvailability, String> {
         (**self).load_tool_admission_policy(conversation_id).await
+    }
+
+    fn tool_preparation_admission(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        (**self).tool_preparation_admission()
     }
     async fn load_output_replay_state(
         &self,
@@ -3151,6 +3159,10 @@ impl StateStore for DatabaseStorage {
             .load_tool_admission_policy(conversation_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    fn tool_preparation_admission(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        Some(self.db.tool_preparation_admission())
     }
     async fn load_output_replay_state(
         &self,

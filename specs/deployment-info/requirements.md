@@ -588,6 +588,8 @@ WHEN fatal local-authority loss is first signalled
 THE SYSTEM SHALL capture the owners before they can release, without waiting and without using the database
 AND SHALL write the record before process exit, waiting no longer than two seconds for it.
 
+THE SYSTEM SHALL log, once a minute from the same thread, one line of fixed pool and runtime fields covering that minute: connections in use and their peak, the probe's longest wait, slow-acquire and stall episodes, checkouts and long checkouts, the longest checkout and, if it was long, the Phoenix functions that held it, the longest runtime silence, records written, process identity and uptime. The line SHALL follow the same content limits as a record.
+
 THE SYSTEM SHALL keep at most eight records of at most 64 KiB each, private to the effective user, replacing the oldest. Host load, memory, swap, free disk and WAL size SHALL be read only when a record is written. Failure to start the watcher or write a record SHALL NOT change startup, authority fencing, exit status or restart.
 
 **Rationale:** A process that stops because it could not reach its database leaves no evidence in that database. The record must exist without the resource whose loss it explains.
