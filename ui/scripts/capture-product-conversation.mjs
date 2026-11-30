@@ -609,6 +609,51 @@ async function assertRailPresentation(page, id, outDir, theme, width, height) {
   await page.locator('#conversation-nav-trail').evaluate(element => { element.scrollTop += element.scrollTop > 20 ? -20 : 20; });
   await pause(150);
   if (await card.count()) fail('card outlived a rail scroll', key);
+  // Dragging a transcript selection over the rail opens no card and takes no
+  // rail, card or status text; coming back leaves the transcript text alone.
+  await away();
+  await pause(250);
+  const text = await page.evaluate(() => {
+    const view = document.querySelector('#messages').getBoundingClientRect();
+    const paragraph = [...document.querySelectorAll('#messages p')].find(candidate => { const box = candidate.getBoundingClientRect(); return box.top > view.top + 150 && box.bottom < view.bottom - 40; });
+    const box = paragraph.getBoundingClientRect();
+    return { x: box.left + 150, left: box.left + 2, y: box.top + 8, line: paragraph.textContent };
+  });
+  const selection = () => page.evaluate(() => {
+    const current = getSelection();
+    const holds = selector => [...document.querySelectorAll(selector)].some(element => current.containsNode(element, false));
+    return {
+      text: current.toString(), rail: holds('#conversation-nav-trail > *'), status: holds('#state-bar'), card: document.querySelectorAll('.conversation-rail-card').length,
+      focusInCard: !!(current.focusNode?.parentElement ?? current.focusNode)?.closest?.('.conversation-rail-card'),
+      railText: [...document.querySelectorAll('.conversation-rail__earlier')].some(row => current.toString().includes(row.textContent)),
+    };
+  });
+  const railRow = (await visibleRows()).reduce((near, row) => Math.abs(row.y - text.y) < Math.abs(near.y - text.y) ? row : near);
+  await page.mouse.move(text.x, text.y);
+  await page.mouse.down();
+  await page.mouse.move(text.x - 40, text.y, { steps: 4 });
+  await page.mouse.move(railX, railRow.y, { steps: 10 });
+  await pause(700);
+  const onRail = await selection();
+  if (onRail.card || onRail.status || onRail.focusInCard || onRail.railText) fail('selection over the rail', { ...onRail, text: onRail.text.length });
+  await page.mouse.move(text.left, text.y, { steps: 10 });
+  await pause(100);
+  const back = await selection();
+  await page.mouse.up();
+  if (back.card || back.text.length < 5 || !text.line.startsWith(back.text.trim())) fail('selection after returning', back);
+  await page.evaluate(() => getSelection().removeAllRanges());
+  // One Escape dismisses only the card, with find open behind it.
+  await away();
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
+  const find = page.locator('[data-viewer-find-input]');
+  await find.waitFor();
+  await page.evaluate(() => document.activeElement?.blur());
+  await open(railRow.key);
+  await page.keyboard.press('Escape');
+  await card.waitFor({ state: 'detached' });
+  if (await find.count() !== 1) fail('one Escape dismissed the card and find', null);
+  await page.keyboard.press('Escape');
+  await find.waitFor({ state: 'detached' });
   // A row other than the described one is clickable while the card shows.
   await away();
   await pause(250);

@@ -96,6 +96,8 @@ export function ConversationRail({ items, expandedReplies, onExpandedRepliesChan
   const cardId = useId();
   const { card, open, close, keep, dismiss } = useRailHoverCard();
   const cardRow = card ? rows.find((row) => row.key === card.key) : undefined;
+  const cardOrphaned = card !== null && cardRow === undefined;
+  useLayoutEffect(() => { if (cardOrphaned) dismiss(); }, [cardOrphaned, dismiss]);
 
   // Stable, so a row re-renders only when what it shows changes.
   const rowsRef = useRef(rows);
@@ -103,7 +105,10 @@ export function ConversationRail({ items, expandedReplies, onExpandedRepliesChan
   const releaseRef = useRef<(() => void) | null>(null);
   useEffect(() => () => releaseRef.current?.(), []);
   const actions = useMemo((): RowActions => ({
-    enter: (event, key) => { if (event.pointerType !== 'touch') open(key, event.currentTarget); },
+    enter: (event, key) => {
+      if (event.buttons !== 0) dismiss();
+      else if (event.pointerType !== 'touch') open(key, event.currentTarget);
+    },
     leave: close,
     press: (kind) => {
       dismiss();
@@ -159,7 +164,7 @@ export function ConversationRail({ items, expandedReplies, onExpandedRepliesChan
         })}
       </div>
       {card && cardRow && (
-        <RailHoverCard id={cardId} row={cardRow} anchor={card.anchor} onPointerEnter={keep} onPointerLeave={close} />
+        <RailHoverCard id={cardId} row={cardRow} anchor={card.anchor} onDismiss={dismiss} onPointerEnter={(event) => event.buttons !== 0 ? dismiss() : keep()} onPointerLeave={close} />
       )}
     </nav>
   );

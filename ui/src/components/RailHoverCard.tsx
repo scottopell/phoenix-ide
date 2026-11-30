@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { truncateLabel } from '../conversation/conversationChapters';
+import { claimTopmostEscape } from '../hooks/topmostEscape';
 import type { RailRow } from './conversationRailRows';
 
 const EDGE_PX = 8;
@@ -10,12 +11,20 @@ interface RailHoverCardProps {
   id: string;
   row: RailRow;
   anchor: HTMLElement;
-  onPointerEnter: () => void;
+  onDismiss: () => void;
+  onPointerEnter: (event: React.PointerEvent) => void;
   onPointerLeave: () => void;
 }
 
-export function RailHoverCard({ id, row, anchor, onPointerEnter, onPointerLeave }: RailHoverCardProps) {
+export function RailHoverCard({ id, row, anchor, onDismiss, onPointerEnter, onPointerLeave }: RailHoverCardProps) {
   const ref = useRef<HTMLDivElement>(null);
+  // Held only while the card is mounted: its Escape belongs to the card, not to
+  // the app, and every other Escape to the app.
+  useLayoutEffect(() => claimTopmostEscape(onDismiss), [onDismiss]);
+  useEffect(() => {
+    window.addEventListener('resize', onDismiss);
+    return () => window.removeEventListener('resize', onDismiss);
+  }, [onDismiss]);
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;

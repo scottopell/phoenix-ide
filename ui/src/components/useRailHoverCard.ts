@@ -28,17 +28,5 @@ export function useRailHoverCard() {
   }, []);
   useEffect(() => () => clearTimeout(timer.current), []);
 
-  useEffect(() => {
-    if (!card) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      // This Escape belongs to the card, not to the app's global shortcut.
-      event.stopImmediatePropagation();
-      dismiss();
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [card, dismiss]);
-
   return { card, open, close, keep, dismiss };
 }

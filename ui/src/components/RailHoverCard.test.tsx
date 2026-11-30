@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationNavItem } from './conversationNavItems';
@@ -114,6 +115,86 @@ describe('rail hover card', () => {
     }
   });
 
+  it('never opens, and closes, for a pointer that is dragging', () => {
+    render(<Harness />);
+    fireEvent.pointerEnter(row('r2'), { pointerType: 'mouse', buttons: 1 });
+    wait(1000);
+    expect(card()).toBeNull();
+    enter('r2');
+    fireEvent.pointerEnter(row('p1'), { pointerType: 'mouse', buttons: 1 });
+    wait(1000);
+    expect(card()).toBeNull();
+    show('r2');
+    fireEvent.pointerEnter(card()!, { pointerType: 'mouse', buttons: 1 });
+    expect(card()).toBeNull();
+    show('r2');
+    fireEvent.pointerEnter(row('p1'), { pointerType: 'mouse', buttons: 1 });
+    expect(card()).toBeNull();
+  });
+
+  it('closes when the window is resized', () => {
+    render(<Harness />);
+    show('r2');
+    fireEvent(window, new Event('resize'));
+    expect(card()).toBeNull();
+  });
+
+  it.each([
+    ['below the viewport', 800, 768 - 100 - 8],
+    ['above the viewport', -40, 8],
+    ['inside the viewport', 300, 300],
+  ])('keeps the card in view for a row %s', (_name, rowTop, expected) => {
+    vi.stubGlobal('innerHeight', 768);
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(100);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('conversation-rail') ? new DOMRect(50, 0, 150, 768) : new DOMRect(50, rowTop, 150, 18);
+    });
+    render(<Harness />);
+    show('r2');
+    expect(card()!.style.top).toBe(`${expected}px`);
+    expect(card()!.style.left).toBe('204px');
+    vi.unstubAllGlobals();
+  });
+
+  it('gives the next Escape to the app once its row has been folded away', () => {
+    const appEscape = vi.fn();
+    window.addEventListener('keydown', appEscape);
+    try {
+      const { rerender } = render(<Harness />);
+      show('r3');
+      rerender(<Harness items={[...ITEMS, item('r4', 'prose')]} />);
+      expect(card()).toBeNull();
+      expect(row('earlier:r3')).not.toBeNull();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(appEscape).toHaveBeenCalledTimes(1);
+      // The card does not come back with its row.
+      fireEvent.click(row('earlier:r3'));
+      wait(1000);
+      expect(row('r3')).not.toBeNull();
+      expect(card()).toBeNull();
+    } finally {
+      window.removeEventListener('keydown', appEscape);
+    }
+  });
+
+  it('takes its Escape ahead of capture listeners registered before the rail mounted', () => {
+    const earlier = vi.fn();
+    window.addEventListener('keydown', earlier, true);
+    try {
+      render(<Harness />);
+      show('r2');
+      const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      act(() => { document.body.dispatchEvent(escape); });
+      expect(card()).toBeNull();
+      expect(earlier).not.toHaveBeenCalled();
+      expect(escape.defaultPrevented).toBe(true);
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(earlier).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('keydown', earlier, true);
+    }
+  });
+
   it('closes on rail scroll and press, and the pressed row still works', () => {
     render(<Harness />);
     show('r2');
@@ -139,6 +220,19 @@ describe('rail hover card', () => {
     unmount();
     wait(1000);
     expect(card()).toBeNull();
+  });
+});
+
+describe('rail styles', () => {
+  const css = readFileSync(`${process.cwd()}/src/components/ConversationRail.css`, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = Array.from(css.matchAll(/([^{}]+)\{([^{}]*)\}/g), ([, selector, body]) => ({ selector: selector!.trim(), body: body! }));
+  const chrome = rules.filter(({ selector }) => !selector.includes('conversation-rail-card') && !selector.startsWith('@property'));
+
+  it('draw no border, fill, shadow or rounded box on the rail or its rows', () => {
+    expect(chrome.length).toBeGreaterThan(10);
+    const drawn = chrome.flatMap(({ selector, body }) => Array.from(body.matchAll(/(?:^|[;\s])((?:border|background|box-shadow|text-decoration)[\w-]*)\s*:\s*([^;]+)/g), ([, property, value]) => `${selector} ${property}: ${value!.trim()}`))
+      .filter((declaration) => !/: (?:0|none|transparent)$/.test(declaration) && !declaration.endsWith('::-webkit-scrollbar-thumb background: var(--rail-scrollbar)'));
+    expect(drawn).toEqual([]);
   });
 });
 

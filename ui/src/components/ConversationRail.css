@@ -26,6 +26,11 @@
   white-space: normal;
   background: none;
   border: 0;
+
+  /* A selection dragged here from the transcript must not extend into it. */
+  /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
+  -webkit-user-select: none;
+  user-select: none;
   transition: --rail-prompt-color 200ms ease, --rail-reply-color 200ms ease;
 }
 
@@ -151,6 +156,9 @@
 .conversation-rail-card {
   position: fixed;
   z-index: 20;
+  /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
+  -webkit-user-select: none;
+  user-select: none;
   box-sizing: border-box;
   width: min(340px, calc(100vw - 24px));
   padding: 10px 12px;
