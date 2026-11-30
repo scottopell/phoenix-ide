@@ -48,6 +48,8 @@ pub use reminders::{
 pub use request_capacity::CapacityDiagnosticRow;
 mod git_repository_reconciliation;
 mod message_attachments;
+#[cfg(test)]
+mod startup_observation_tests;
 mod svg_artifacts;
 #[cfg(test)]
 mod tool_round_materialization_tests;
@@ -127,6 +129,7 @@ use phoenix_core::domain::retry_policy::OVERLOAD_MAX_ATTEMPTS;
 use phoenix_core::domain::sm_state::{
     ServerOverloadPhase, ServerOverloadTarget, LEGACY_CONTINUATION_OPERATION_ID,
 };
+use phoenix_core::startup_phases::{StartupObserver, StartupStep};
 use phoenix_core::work_scope::{
     AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId, WorkScopeLifecycle,
     WorkScopeRetirementBlocker, WorkScopeRetirementOutcome, WorkScopeRetirementPrecondition,
@@ -141,7 +144,7 @@ pub use coordinator_query::{
 pub(crate) use git_repository_reconciliation::{
     DormantGitRepositoryCatchupOutcome, DormantGitRepositoryCatchupPermit,
 };
-pub use migrations::run_pending_migrations;
+pub use migrations::{run_pending_migrations, run_pending_migrations_observed};
 pub use product_conversation_read::{
     ContinuationOpeningEdge, ContinuationOpeningPresentation, ContinuationOpeningRead,
     ContinuationOpeningUpdateRead, CoordinatorConversationSnapshotRead,
@@ -3466,10 +3469,11 @@ impl Database {
     /// Reconcile persisted worktree identity with the current Git administrative marker.
     ///
     /// Inaccessible worktrees remain unresolved instead of receiving fabricated continuity.
+    /// Returns the number of active allocated-worktree scopes observed.
     /// # Errors
     /// Returns a database error when an observed identity cannot be persisted.
     #[allow(clippy::too_many_lines)]
-    pub async fn reconcile_worktree_identities(&self) -> DbResult<()> {
+    pub async fn reconcile_worktree_identities(&self) -> DbResult<usize> {
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let scopes = sqlx::query_as::<_, (String, String)>(
@@ -3598,7 +3602,7 @@ impl Database {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(observations.len())
     }
 
     /// Open an existing database read-only without migrations or reconciliation.
@@ -3640,6 +3644,14 @@ impl Database {
     /// # Errors
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn open(path: &str) -> DbResult<Self> {
+        Box::pin(Self::open_observed(path, &StartupObserver::disabled())).await
+    }
+
+    /// [`Self::open`] with its stages timed as startup steps.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn open_observed(path: &str, startup: &StartupObserver) -> DbResult<Self> {
         let opts = SqliteConnectOptions::from_str(&format!("sqlite:{path}?mode=rwc"))?
             .journal_mode(SqliteJournalMode::Wal)
             // synchronous=NORMAL is safe under WAL: commits are durable across
@@ -3652,7 +3664,7 @@ impl Database {
             .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
         let sqlite_workload_collector = SqliteWorkloadCollector::new();
-        let pool = SqlitePoolOptions::new()
+        let connect = SqlitePoolOptions::new()
             .after_connect({
                 let sqlite_workload_collector = sqlite_workload_collector.clone();
                 move |conn, _meta| {
@@ -3662,8 +3674,8 @@ impl Database {
                     })
                 }
             })
-            .connect_with(opts)
-            .await?;
+            .connect_with(opts);
+        let pool = startup.run("connect_and_configure_pool", connect).await?;
         // The DB (and its WAL sidecars) holds conversation history — command
         // output, secrets the agent saw. On a multi-user host the default umask
         // can leave it world-readable, so tighten to owner-only. Best-effort:
@@ -3674,7 +3686,7 @@ impl Database {
             path.to_string(),
             sqlite_workload_collector,
         );
-        db.run_migrations().await?;
+        db.run_migrations_observed(startup).await?;
         // `run_migrations` may have created the `-wal`/`-shm` sidecars that the
         // early chmod above could not see. Re-tighten now they exist. The prod
         // path runs numbered migrations after `open` returns, so it must call
@@ -3752,11 +3764,17 @@ impl Database {
     }
 
     async fn run_migrations(&self) -> DbResult<()> {
-        lineage::preflight(&self.pool, migrations::migration_identities()).await?;
-        sqlx::raw_sql(ddl::SCHEMA).execute(&self.pool).await?;
-        sqlx::raw_sql(ddl::MIGRATION_TYPED_STATE)
-            .execute(&self.pool)
-            .await?;
+        Box::pin(self.run_migrations_observed(&StartupObserver::disabled())).await
+    }
+
+    async fn run_migrations_observed(&self, startup: &StartupObserver) -> DbResult<()> {
+        let preflight = lineage::preflight(&self.pool, migrations::migration_identities());
+        startup.run("lineage_preflight", preflight).await?;
+        let schema = sqlx::raw_sql(ddl::SCHEMA).execute(&self.pool);
+        startup.run("base_schema", schema).await?;
+        let typed_state = sqlx::raw_sql(ddl::MIGRATION_TYPED_STATE).execute(&self.pool);
+        startup.run("backfill_typed_state", typed_state).await?;
+        let legacy = startup.step("legacy_schema_bootstrap");
 
         // Drop the dead state_data column (task 02667). Ignored on fresh DBs
         // where SCHEMA no longer creates it; drops it on upgraded DBs that
@@ -3793,9 +3811,9 @@ impl Database {
             .await;
 
         // Replace "unknown" error_kind with "server_error" in stored conversation state
-        let _ = sqlx::raw_sql(ddl::MIGRATION_REMOVE_UNKNOWN_ERROR_KIND)
-            .execute(&self.pool)
-            .await;
+        let error_kind =
+            sqlx::raw_sql(ddl::MIGRATION_REMOVE_UNKNOWN_ERROR_KIND).execute(&self.pool);
+        let _ = startup.run("backfill_error_kind", error_kind).await;
 
         // Create projects table (idempotent via IF NOT EXISTS)
         let _ = sqlx::raw_sql(ddl::MIGRATION_CREATE_PROJECTS)
@@ -3856,6 +3874,7 @@ impl Database {
         .execute(&self.pool)
         .await;
 
+        legacy.finish();
         Ok(())
     }
 
@@ -12553,6 +12572,17 @@ impl Database {
     /// # Panics
     /// Panics only if the static `Idle` state cannot be serialized.
     pub async fn reset_all_to_idle(&self) -> DbResult<()> {
+        Box::pin(self.reset_all_to_idle_observed(&StartupObserver::disabled())).await
+    }
+
+    /// [`Self::reset_all_to_idle`] with its stages timed as startup steps.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] when recovery persistence fails.
+    ///
+    /// # Panics
+    /// Panics only if the static `Idle` state cannot be serialized.
+    pub async fn reset_all_to_idle_observed(&self, startup: &StartupObserver) -> DbResult<()> {
         let now = Utc::now();
         let idle_state = serde_json::to_string(&ConvState::Idle).unwrap();
 
@@ -12564,26 +12594,33 @@ impl Database {
         // persistence happens at end-of-round). Without this, a deploy/crash
         // mid-round silently drops them and rewinds the conversation to the
         // prior user turn (REQ-BED-007, F1).
+        let step = startup.step("materialize_in_flight_tool_rounds");
         let materialized = self.materialize_in_flight_tool_rounds(&now, None).await?;
         if !materialized.is_empty() {
             self.reconcile_startup_obligated_parents(&materialized)
                 .await?;
         }
+        step.count("conversations", materialized.len());
+        step.finish();
 
         // Then repair any orphaned tool_use blocks. After materialization the
         // round above is fully paired, so this is a no-op for it; it remains the
         // backstop for any other orphan shape (e.g. a partial pre-fix write).
-        self.repair_orphaned_tool_use(&now).await?;
+        let step = startup.step("repair_orphaned_tool_use");
+        self.repair_orphaned_tool_use(&now, &step).await?;
+        step.finish();
 
         // AwaitingRecovery is polymorphic: continuation-summary credential
         // recovery must survive restart, while an interrupted ordinary turn
         // resets per REQ-BED-007. Decode the aggregate rather than querying its
         // JSON fields from SQL.
+        let step = startup.step("reset_awaiting_recovery");
         let recovery_rows = sqlx::query(
             "SELECT id, state FROM conversations WHERE state_kind = 'awaiting_recovery'",
         )
         .fetch_all(&self.pool)
         .await?;
+        step.count("conversations", recovery_rows.len());
         for row in recovery_rows {
             let id: String = row.try_get("id")?;
             let state_json: String = row.try_get("state")?;
@@ -12601,6 +12638,7 @@ impl Database {
                 self.update_startup_recovered_state(&id, &ConvState::Idle, now).await?;
             }
         }
+        step.finish();
 
         // Reset non-terminal conversations to idle.
         // Preserved states (NOT reset):
@@ -12610,7 +12648,9 @@ impl Database {
         //   - awaiting_user_response: user questions pending; state data (questions/tool_use_id)
         //     is in the JSON column and must survive restart
         //   - completed/failed/terminal: lifecycle ended — permanently read-only
-        self.reset_restartable_conversations(&idle_state, now)
+        let reset = self.reset_restartable_conversations(&idle_state, now);
+        startup
+            .run("reset_restartable_conversations", reset)
             .await?;
 
         Ok(())
@@ -13684,11 +13724,18 @@ impl Database {
 
     /// Repair missing tool-result rows outside the frozen continuation and
     /// approval states. The child lifecycle can prove an accepted submission.
-    async fn repair_orphaned_tool_use(&self, now: &DateTime<Utc>) -> DbResult<()> {
+    async fn repair_orphaned_tool_use(
+        &self,
+        now: &DateTime<Utc>,
+        step: &StartupStep,
+    ) -> DbResult<()> {
         use phoenix_core::domain::llm_types::ContentBlock;
 
-        for (conv_id, terminal_state, terminal_cause, terminal_at) in
-            self.orphan_tool_repair_targets().await?
+        let targets = self.orphan_tool_repair_targets().await?;
+        step.count("conversations", targets.len());
+        let mut scanned_messages = 0_usize;
+        for (scanned, (conv_id, terminal_state, terminal_cause, terminal_at)) in
+            targets.into_iter().enumerate()
         {
             // Get all messages for this conversation in order
             let messages: Vec<OrphanToolHistoryRow> = sqlx::query_as(
@@ -13698,6 +13745,7 @@ impl Database {
             .bind(&conv_id)
             .fetch_all(&self.pool)
             .await?;
+            scanned_messages += messages.len();
 
             let terminal_acknowledgement = recover_sub_agent_terminal_acknowledgement(
                 &messages,
@@ -13775,6 +13823,8 @@ impl Database {
                     "Injected synthetic tool_result for orphaned tool_use"
                 );
             }
+            step.count("conversations_scanned", scanned + 1);
+            step.count("messages_scanned", scanned_messages);
         }
 
         Ok(())

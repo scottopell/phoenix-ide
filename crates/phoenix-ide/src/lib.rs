@@ -49,6 +49,7 @@ mod tls;
 // `crate::llm_language::…` / `crate::task_source::…` call sites resolve
 // unchanged (move-down, re-export-up).
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
+use phoenix_core::startup_phases::StartupTimeline;
 use phoenix_core::{llm_language, platform, task_source, work_scope};
 
 #[cfg(test)]
@@ -589,16 +590,35 @@ fn build_identity_requested() -> bool {
     matches!(args.next().as_deref(), Some("--build-identity")) && args.next().is_none()
 }
 
+fn file_bytes(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
+fn path_with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
+}
+
 async fn open_database_with_migrations(
     runtime_env: &PhoenixRuntimeEnvironment,
+    startup: &mut StartupTimeline,
 ) -> Result<Database, Box<dyn std::error::Error>> {
+    startup.enter("open_database");
     let db_path = runtime_env.db_path();
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let db = Database::open(&db_path.to_string_lossy()).await?;
-    db::run_pending_migrations(db.pool()).await?;
-    db.reconcile_worktree_identities().await?;
+    startup.count("database_bytes", file_bytes(&db_path));
+    startup.count("wal_bytes", file_bytes(&path_with_suffix(&db_path, "-wal")));
+    let db = Database::open_observed(&db_path.to_string_lossy(), &startup.observer()).await?;
+    startup.enter("database_migrations");
+    let applied = db::run_pending_migrations_observed(db.pool(), &startup.observer()).await?;
+    startup.count("applied", applied);
+    startup.enter("reconcile_worktree_identities");
+    let observed = db.reconcile_worktree_identities().await?;
+    startup.count("work_scopes", observed);
+    startup.enter("restrict_database_permissions");
     db.restrict_file_permissions();
     Ok(db)
 }
@@ -610,7 +630,9 @@ async fn open_database_with_migrations(
 /// Returns an error when the database cannot be opened or migrated.
 pub async fn migrate_database() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_env = PhoenixRuntimeEnvironment::detect();
-    open_database_with_migrations(&runtime_env).await?;
+    let mut startup = StartupTimeline::begin("migrate_only");
+    open_database_with_migrations(&runtime_env, &mut startup).await?;
+    startup.finish();
     Ok(())
 }
 
@@ -663,6 +685,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // tracer provider flush on shutdown; held until `main` returns.
     let log_config = logging::process_log_config().clone().prepare()?;
     let tracing_handles = logging::init(&log_config)?;
+    let mut startup = StartupTimeline::begin("process_setup");
 
     // Install a rustls crypto provider explicitly. rustls 0.23 refuses
     // to auto-pick when both `ring` and `aws-lc-rs` end up in the dep
@@ -730,6 +753,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // discovery (filesystem-shadows-builtin override, companion-file reads,
     // etc.). Failure is non-fatal — built-ins simply won't appear in the
     // catalog and the user can still install filesystem skills.
+    startup.enter("extract_builtin_skills");
     let builtin_skills_dir = runtime_env.builtin_skills_dir();
     match skills::builtin::extract_to(&builtin_skills_dir) {
         Ok(()) => tracing::info!(path = %builtin_skills_dir.display(), "extracted built-in skills"),
@@ -741,37 +765,49 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     tracing::info!(path = %db_path, "Opening database");
-    let db = open_database_with_migrations(&runtime_env).await?;
+    let db = open_database_with_migrations(&runtime_env, &mut startup).await?;
+    startup.enter("coordinator_home");
     coordinator_home::initialize(&db, &runtime_env)
         .await
         .map_err(std::io::Error::other)?;
+    startup.enter("clear_direct_turn_retirements");
     db.clear_direct_turn_retirements().await?;
+    startup.enter("load_terminal_obligations");
     let terminal_obligated_conversations = db.terminal_obligated_conversation_ids().await?;
+    startup.count("conversations", terminal_obligated_conversations.len());
+    startup.enter("abandon_unactivated_sub_agent_batches");
     db.abandon_all_unactivated_sub_agent_batches(chrono::Utc::now())
         .await?;
 
     // Reset all conversations to idle on startup (REQ-BED-007)
-    db.reset_all_to_idle().await?;
+    startup.enter("recover_conversation_state");
+    db.reset_all_to_idle_observed(&startup.observer()).await?;
 
     // Reconcile worktrees after excluding conversations whose exact terminal
     // projection is still owned by startup obligation settlement.
     let mut admit = || Ok::<(), ()>(());
-    let _ = reconcile_worktrees_excluding(&db, &terminal_obligated_conversations, &mut admit).await;
+    startup.enter("reconcile_worktrees");
+    let terminalized =
+        reconcile_worktrees_excluding(&db, &terminal_obligated_conversations, &mut admit).await;
+    startup.count("terminalized", terminalized.len());
 
     // Reconcile project main_ref to the resolved default branch (REQ-PROJ-034a):
     // rows whose main_ref was defaulted to a literal `main` are corrected before
     // forks (cut from main_ref) rely on them.
+    startup.enter("backfill_project_main_refs");
     reconcile_project_main_refs(&db).await;
 
     // Retire fork proposals stranded `pending` against a terminal origin
     // (REQ-PROJ-035): a crash after the origin went terminal but before its
     // proposals were retired leaves a Review action that can never spawn/promote.
     // This self-heals such rows to `dismissed` on restart.
+    startup.enter("reconcile_fork_proposals");
     crate::runtime::fork_resolve::reconcile_terminal_origin_fork_proposals(&db).await;
 
     // REQ-CHN-005 startup sweep: any chain_qa row left in_flight from a
     // previous process has no live stream behind it; flip it to abandoned
     // so the UI shows a re-ask affordance instead of an indefinite spinner.
+    startup.enter("sweep_chain_qa");
     match db.sweep_in_flight_chain_qa().await {
         Ok(0) => {}
         Ok(n) => tracing::info!(
@@ -782,6 +818,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Initialize LLM registry with model discovery
+    startup.enter("llm_model_discovery");
     let llm_config = LlmConfig::from_env(runtime_env.clone());
     let credential_helper = llm_config.credential_helper.clone();
     let llm_registry = Arc::new(ModelRegistry::new_with_discovery(&llm_config).await);
@@ -797,6 +834,8 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Detect platform sandboxing capability (REQ-PROJ-013)
+    startup.count("models", llm_registry.available_models().len());
+    startup.enter("platform_and_tmux_probe");
     let platform = crate::platform::PlatformCapability::detect();
     tracing::info!(?platform, "Platform capability detected");
 
@@ -843,6 +882,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Create the MCP manager. Discovery starts after the listener is bound,
     // below: the OAuth flow needs the server's own address for its callback
     // redirect before any server can 401 (REQ-MCP-011).
+    startup.enter("mcp_setup");
     let mcp_manager = Arc::new(crate::tools::mcp::McpClientManager::new());
     mcp_manager.set_oauth_store(Arc::new(mcp_oauth_store::DbOAuthStore::new(db.clone())));
 
@@ -865,6 +905,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     // Resolve TLS once so both the deployment report and the listener use the
     // same loaded config (avoids generating the auto cert twice).
+    startup.enter("tls_and_listener_bind");
     let loaded_tls = match &tls_source {
         Some(source) => Some(tls::load_config(source)?),
         None => None,
@@ -959,6 +1000,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     // Static deployment facts served read-only by GET /api/deployment
     // (specs/deployment-info/).
+    startup.enter("deployment_config");
     let deployment = Arc::new(build_deployment_config(
         bind_address,
         &runtime_env,
@@ -977,6 +1019,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // PTY PATH plus the env (API URL + capability token) it needs to call back.
     // The token persists across restarts (bound to the password fingerprint) so
     // terminals opened before a restart stay authorized.
+    startup.enter("terminal_companion");
     let suggest_token = resolve_suggest_token(
         &db,
         password
@@ -1003,9 +1046,11 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         runtime_env,
         suggest_token,
         federation_tls_trust,
+        &mut startup,
     )
     .await?;
 
+    startup.enter("start_background_services");
     if let Some(recorder) = resource_recorder {
         resource_flight_recorder::spawn_sampler(state.clone(), recorder);
     }
@@ -1062,6 +1107,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             .allow_headers(Any)
     };
 
+    startup.enter("build_router");
     let compression = CompressionLayer::new().gzip(true);
 
     // Clear-to-ready sweep: once a usage-limit window elapses, return the
@@ -1084,6 +1130,8 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         .start_reclaiming_abandoned_launches();
 
     let app = create_router(state).layer(cors).layer(compression);
+
+    startup.finish();
 
     // The listener was bound earlier so the deployment report could record the
     // real bind address (see above).

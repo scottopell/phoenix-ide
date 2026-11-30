@@ -16,6 +16,7 @@ pub mod platform;
 pub mod process_identity;
 pub mod runtime_env;
 pub mod sse_lines;
+pub mod startup_phases;
 pub mod subagent_qualification;
 pub mod task_handoff;
 pub mod task_source;

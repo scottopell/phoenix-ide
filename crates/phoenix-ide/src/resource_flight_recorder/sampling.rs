@@ -226,7 +226,7 @@ mod tests {
                 .find("resource_flight_recorder::initialize(&runtime_env)")
                 .unwrap()
                 < server
-                    .find("open_database_with_migrations(&runtime_env).await?")
+                    .find("open_database_with_migrations(&runtime_env, &mut startup).await?")
                     .unwrap()
         );
     }
