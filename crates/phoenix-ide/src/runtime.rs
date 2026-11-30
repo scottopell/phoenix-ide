@@ -23,6 +23,7 @@ pub(crate) mod close_simple;
 pub(crate) mod creation_worker;
 pub mod deny_gate;
 pub(crate) mod direct_turn_worker;
+mod exclusive_rename;
 pub(crate) mod executor;
 pub(crate) mod fork_resolve;
 pub mod pr_status_poll;

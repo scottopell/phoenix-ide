@@ -5755,60 +5755,6 @@ unsafe fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) unsafe fn renameat_exclusive(
-    directory: libc::c_int,
-    source: *const libc::c_char,
-    destination_directory: libc::c_int,
-    destination: *const libc::c_char,
-) -> libc::c_int {
-    // SAFETY: caller supplies valid descriptors and NUL-terminated names.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            directory,
-            source,
-            destination_directory,
-            destination,
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        0
-    } else {
-        -1
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(super) unsafe fn renameat_exclusive(
-    directory: libc::c_int,
-    source: *const libc::c_char,
-    destination_directory: libc::c_int,
-    destination: *const libc::c_char,
-) -> libc::c_int {
-    // SAFETY: caller supplies valid descriptors and NUL-terminated names.
-    unsafe {
-        libc::renameatx_np(
-            directory,
-            source,
-            destination_directory,
-            destination,
-            libc::RENAME_EXCL,
-        )
-    }
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(super) unsafe fn renameat_exclusive(
-    _directory: libc::c_int,
-    _source: *const libc::c_char,
-    _destination_directory: libc::c_int,
-    _destination: *const libc::c_char,
-) -> libc::c_int {
-    -1
-}
-
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeletionEntryIdentity {
@@ -6067,7 +6013,7 @@ impl OwnedWorktreeRenameLeaf {
         // SAFETY: self retains both verified descriptors and names. The kernel
         // supplies non-overwrite semantics; the source identity check is separate.
         if unsafe {
-            renameat_exclusive(
+            super::exclusive_rename::renameat_exclusive(
                 self.source.parent.as_raw_fd(),
                 self.source.name.as_ptr(),
                 self.root.retained.as_raw_fd(),
@@ -6170,7 +6116,7 @@ fn bind_deletion_entry_to_private_slot_with_executor<E: WorktreeMutationExecutor
         // SAFETY: the effect owns the descriptor and C strings. Exclusive
         // rename cannot overwrite another entry at the private destination.
         if unsafe {
-            renameat_exclusive(
+            super::exclusive_rename::renameat_exclusive(
                 effect_directory.as_raw_fd(),
                 effect_name.as_ptr(),
                 effect_directory.as_raw_fd(),
