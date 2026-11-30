@@ -167,7 +167,7 @@ mod tests {
             }
         }
         assert_eq!(written.len(), 2, "{written:?}");
-        assert!(written[1] - written[0] >= Duration::from_secs(60));
+        assert!(written[1].saturating_sub(written[0]) >= Duration::from_secs(60));
         assert!(policy.window.slow_acquires > 20);
     }
 

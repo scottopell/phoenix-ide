@@ -130,6 +130,7 @@ impl NativeStatementCallbackContext {
             statement_metadata: [CachedStatementMetadata::EMPTY; STATEMENT_CACHE_SIZE],
             writer_admitted_at: None,
             current_writer_category: SqliteWorkloadCategory::Other,
+            pool_slot: None,
             drop_counter: Some(drop_counter),
             observed_reprepare_count: None,
         }
@@ -152,6 +153,7 @@ impl NativeStatementCallbackContext {
             statement_metadata: [CachedStatementMetadata::EMPTY; STATEMENT_CACHE_SIZE],
             writer_admitted_at: None,
             current_writer_category: SqliteWorkloadCategory::Other,
+            pool_slot: None,
             drop_counter: None,
             observed_reprepare_count: Some(observed_reprepare_count),
         }

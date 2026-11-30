@@ -336,7 +336,7 @@ pub(crate) fn start(db: &Database, data_dir: &Path) {
         Ok(watch) => {
             *WATCH
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watch)
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watch);
         }
         Err(error) => {
             tracing::warn!(kind = ?error.kind(), "pool flight record unavailable; startup continues");
