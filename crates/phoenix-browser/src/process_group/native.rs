@@ -156,6 +156,14 @@ impl OwnedChromeGroup {
         } else {
             Err(io::Error::last_os_error())
         };
+        // macOS refuses a group whose only members are zombies. The waitable root
+        // proves the exit; completion still requires an empty group.
+        #[cfg(target_os = "macos")]
+        if let Err(error) = &result {
+            if error.raw_os_error() == Some(libc::EPERM) && self.waitable_exit()? {
+                return Ok(false);
+            }
+        }
         signal_delivery(result).inspect_err(|error| {
             #[cfg(target_os = "macos")]
             {
@@ -514,6 +522,47 @@ mod tests {
     use phoenix_core::process_identity::current_process_identity;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    /// macOS answers EPERM for a group holding only zombies. Signalling a root
+    /// that has just exited must not fail the whole drain.
+    #[tokio::test]
+    async fn signalling_an_exited_unreaped_root_is_not_a_drain_failure() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "echo ready; read release"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut ready))
+            .await
+            .unwrap()
+            .unwrap();
+        let identity = current_process_identity(child.id().unwrap()).unwrap();
+        let mut group = OwnedChromeGroup::adopt(identity, &mut child).unwrap();
+        drop(child.stdin.take());
+        // SAFETY: waits for the exact child without reaping it.
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                identity.pid,
+                &raw mut status,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0);
+        let delivered = group.signal(&mut child, libc::SIGKILL).unwrap();
+        assert_eq!(delivered, cfg!(target_os = "linux"));
+        group
+            .drain(&mut child, Duration::from_secs(5))
+            .await
+            .unwrap();
+        child.wait().await.unwrap();
+    }
 
     #[test]
     fn linux_scan_skips_only_kernel_proven_nonmembers_without_reading_stat() {

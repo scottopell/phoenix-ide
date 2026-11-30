@@ -1078,6 +1078,11 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let mut fatal_local_authority_rx = state.runtime.fatal_local_authority_receiver();
     let runtime_for_fatal = state.runtime.clone();
 
+    // REQ-BROWSER-001.
+    runtime_for_fatal
+        .browser_sessions()
+        .start_reclaiming_abandoned_launches();
+
     let app = create_router(state).layer(cors).layer(compression);
 
     // The listener was bound earlier so the deployment report could record the
@@ -1208,6 +1213,18 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // SHUTDOWN_KILL_GRACE_SECONDS so a stuck D-state child cannot delay
     // shutdown indefinitely.
     crate::tools::bash::shutdown_kill_tree(&bash_handles_for_shutdown).await;
+
+    // REQ-BROWSER-001: the Chrome guardian covers a close that overruns.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime_for_fatal.browser_sessions().shutdown_all(),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "browser sessions did not close at shutdown"),
+        Err(_) => tracing::warn!("browser sessions timed out closing at shutdown"),
+    }
 
     hot_restart::maybe_perform_hot_restart();
 

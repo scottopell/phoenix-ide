@@ -444,6 +444,63 @@ AND SHALL NOT persist a browser launch identity, profile-based Close receipt, or
 WHEN Phoenix restarts before that stop completes
 THE SYSTEM SHALL leave the former process epoch's browser session and profile untouched unless another explicit non-Close ownership contract authorizes it.
 
+REQ-BROWSER-001 is such a contract.
+
+---
+
+### REQ-BROWSER-001: A Launch Does Not Outlive Its Owner
+
+WHILE a Chrome launched through the exec shim is running
+THE SYSTEM SHALL keep a guardian outside Chrome's process group and the owner's session watching the owner's exact birth identity
+AND SHALL NOT start Chrome until that guardian is watching.
+
+WHEN the owner's exact process is gone, however it ended
+THE SYSTEM SHALL terminate the launch, learning its group's members before asking the root to exit and killing those that remain after a grace period.
+
+WHEN an owner without the exec shim launches Chrome
+THE SYSTEM SHALL start a guardian for the root once its identity is known.
+
+WHEN a launch is about to spawn
+THE SYSTEM SHALL durably record its owner, profile and launch identity in the Phoenix state directory
+AND SHALL add Chrome's birth identity once known
+AND SHALL remove the record only when the launch and its profile are proven gone.
+
+WHEN a Phoenix server or browser CLI daemon starts
+THE SYSTEM SHALL end each recorded Chrome and remove each recorded profile under its own scratch root whose owner is proven dead.
+
+THE SYSTEM SHALL signal a recorded Chrome only when its birth identity, user, profile argument and, for a launch group, group leadership all match the record
+AND SHALL signal another group member only if it was observed in that group while the root was provably alive
+AND SHALL leave the launch alone when any of these, or the owner's death, cannot be established
+AND SHALL NOT act on any process or directory that has no launch record.
+
+WHEN a process that outlived the recorded root still uses, writes to or recreates the profile
+THE SYSTEM SHALL wait for it for a bounded time without signalling it
+AND SHALL keep the launch record if the profile could not be removed.
+
+THE SYSTEM SHALL record the host, boot and, on Linux, PID namespace in which a launch's identities hold
+AND SHALL treat those identities as unknown when any of them differs or cannot be determined.
+
+WHILE a startup sweep is running
+THE SYSTEM SHALL serve other requests and shutdown signals
+AND SHALL have a launch wait for the sweep, for a bounded time only, before it inspects its profile.
+
+THE SYSTEM SHALL bound every wait for the launch lock and every wait of the sweep other than file deletion
+AND SHALL NOT delay process exit for either
+AND SHALL log why a launch whose owner is not alive was left alone.
+
+WHEN reclamation deletes a profile
+THE SYSTEM SHALL hold the lock under which launches are recorded
+AND SHALL leave the profile alone if another live owner records it, a process of the same user names it in its arguments or persistently hides its arguments, a record it cannot interpret may claim it, or its marker names another launch.
+
+WHEN the Phoenix server shuts down in an orderly way
+THE SYSTEM SHALL close its browser sessions within a bounded time.
+
+THE SYSTEM SHALL launch Chrome with its per-launch application bundle clone disabled.
+
+**Rationale:** A Chrome group is isolated from its owner's, so nothing else ends it when the owner dies. Ownership recorded inside a profile is not durable, because system temp cleaners delete files unread for days. Bundle clones carry no owner, so a clone that was never made is the only one that is safe to be rid of.
+
+**User Stories:** US-1, US-2, US-3
+
 ---
 
 ### REQ-BROWSER-WS-001: Sessions Keyed by WorkScope

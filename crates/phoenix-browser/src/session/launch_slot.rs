@@ -36,7 +36,7 @@ impl ProfilePolicy {
     fn path(self, root: &Path, key: &str, reservation: &str) -> PathBuf {
         match self {
             Self::StableScope => user_data_dir_for_key(root, key),
-            Self::CliTransient => root.join(format!("phoenix-browser-cli-{reservation}")),
+            Self::CliTransient => root.join(format!("{}{reservation}", super::CLI_PROFILE_PREFIX)),
         }
     }
 }
@@ -48,6 +48,8 @@ pub(super) struct LaunchSlot {
     observed_identity: StdMutex<BrowserLaunchIdentity>,
     scenario_owner: Arc<crate::scenario::ScenarioOwner>,
     key: String,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    records: Arc<crate::launch_records::LaunchRecords>,
     pub(super) retirement_gate: Arc<tokio::sync::Mutex<()>>,
     state: Arc<RwLock<LaunchState>>,
     changed: Notify,
@@ -118,7 +120,14 @@ enum InitialAuthority {
 }
 
 impl LaunchSlot {
-    pub(super) fn reserve(root: &Path, key: &str, policy: ProfilePolicy) -> Arc<Self> {
+    pub(super) fn reserve(
+        root: &Path,
+        key: &str,
+        policy: ProfilePolicy,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] records: Arc<
+            crate::launch_records::LaunchRecords,
+        >,
+    ) -> Arc<Self> {
         let identity = BrowserLaunchIdentity {
             launch_uuid: uuid::Uuid::new_v4().to_string(),
             chrome_process: None,
@@ -129,6 +138,8 @@ impl LaunchSlot {
             identity,
             scenario_owner: Arc::new(crate::scenario::ScenarioOwner::default()),
             key: key.to_owned(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            records,
             retirement_gate: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(RwLock::new(LaunchState::Reserved)),
             changed: Notify::new(),
@@ -290,7 +301,52 @@ impl LaunchSlot {
         Ok(())
     }
 
+    /// Create the profile and record its owner as one step, so reclamation in
+    /// another process can neither delete the profile under this launch nor
+    /// find it unowned.
+    async fn claim_profile(&self) -> Result<(), BrowserError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.records
+                .claim(
+                    self.identity.launch_uuid.clone(),
+                    self.profile.clone(),
+                    crate::process_group::ChromeExecShim::registered().is_some(),
+                )
+                .await
+                .map_err(|error| {
+                    BrowserError::LaunchFailed(format!(
+                        "browser launch could not be recorded: {error}"
+                    ))
+                })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        std::fs::create_dir_all(&self.profile)
+            .map_err(|error| BrowserError::LaunchFailed(error.to_string()))
+    }
+
+    /// Bind the spawned Chrome to its record. Until this succeeds the record
+    /// grants no authority to end a process, only to delete an unused profile.
+    async fn record_chrome(&self, identity: &BrowserLaunchIdentity) -> Result<(), BrowserError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.records
+            .identify(
+                identity.launch_uuid.clone(),
+                self.profile.clone(),
+                identity.chrome_process,
+                crate::process_group::ChromeExecShim::registered().is_some(),
+            )
+            .await
+            .map_err(|error| {
+                BrowserError::LaunchFailed(format!("browser launch could not be recorded: {error}"))
+            })?;
+        let _ = identity;
+        Ok(())
+    }
+
     async fn initialize(&self, state: &mut LaunchState) -> Result<(), BrowserError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.records.wait_for_sweep().await;
         self.prepare_existing_profile()?;
         #[cfg(test)]
         let fault = self.fault.lock().unwrap().clone();
@@ -311,8 +367,7 @@ impl LaunchSlot {
         #[cfg(not(test))]
         let executable = select_executable().await?;
         let config = BrowserSession::browser_config(&self.profile, Some(&executable))?;
-        std::fs::create_dir_all(&self.profile)
-            .map_err(|error| BrowserError::LaunchFailed(error.to_string()))?;
+        self.claim_profile().await?;
         *state = LaunchState::UnobservableAttempt(
             "browser launch has not yielded a recoverable child".into(),
         );
@@ -354,9 +409,7 @@ impl LaunchSlot {
         let result = async {
             let page = pending
                 .initialize(
-                    &self.profile,
-                    &self.key,
-                    &self.observed_identity,
+                    self,
                     #[cfg(test)]
                     fault,
                 )
@@ -553,6 +606,8 @@ impl LaunchSlot {
         .map_err(|error| {
             BrowserError::OperationFailed(format!("profile cleanup task failed: {error}"))
         })??;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.records.forget(&self.identity.launch_uuid);
         *state = LaunchState::Stopped;
         Ok(())
     }
@@ -614,16 +669,22 @@ async fn apply_initial_device(
 impl PendingBrowser {
     async fn initialize(
         &mut self,
-        profile: &Path,
-        key: &str,
-        observed_identity: &StdMutex<BrowserLaunchIdentity>,
+        slot: &LaunchSlot,
         #[cfg(test)] fault: Option<Arc<tests::LaunchFault>>,
     ) -> Result<Page, BrowserError> {
-        self.establish_authority(observed_identity)?;
-        let marker = BrowserProfileMarker::from_launch(key, &self.identity)
+        self.establish_authority(&slot.observed_identity)?;
+        slot.record_chrome(&self.identity).await?;
+        let marker = BrowserProfileMarker::from_launch(&slot.key, &self.identity)
             .expect("identity contains proven process");
-        write_profile_marker_atomic(profile, &marker)?;
+        write_profile_marker_atomic(&slot.profile, &marker)?;
         self.marker = true;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let (InitialAuthority::RootOnly, Some(chrome)) =
+            (&self.authority, self.identity.chrome_process)
+        {
+            crate::owner_guard::fork_guard(chrome)
+                .map_err(|error| BrowserError::LaunchFailed(error.to_string()))?;
+        }
         #[cfg(test)]
         if fault.is_some_and(|fault| !fault.opaque) {
             return Err(BrowserError::LaunchFailed(
@@ -912,6 +973,8 @@ pub(super) mod tests {
     }
 
     pub(in crate::session) struct LaunchFault {
+        /// Removed with the fixture, so an injected failure leaves no profile.
+        _scratch: tempfile::TempDir,
         pub(super) opaque: bool,
         pub(super) executable: Option<PathBuf>,
         pub(super) attempts: AtomicUsize,
@@ -930,7 +993,11 @@ pub(super) mod tests {
     }
 
     fn manager_with_fault(opaque: bool) -> (Arc<BrowserSessionManager>, Arc<LaunchFault>) {
+        let scratch = tempfile::tempdir().unwrap();
+        let environment =
+            phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(scratch.path());
         let fault = Arc::new(LaunchFault {
+            _scratch: scratch,
             opaque,
             executable: opaque.then(|| std::env::current_exe().unwrap()),
             attempts: AtomicUsize::new(0),
@@ -940,9 +1007,35 @@ pub(super) mod tests {
         let manager = BrowserSessionManager {
             launch_fault: Some(fault.clone()),
             profile_policy: ProfilePolicy::CliTransient,
+            tmp_root: environment.tmp_root().to_path_buf(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            launch_records: Arc::new(crate::launch_records::LaunchRecords::new(&environment)),
             ..BrowserSessionManager::default()
         };
         (Arc::new(manager), fault)
+    }
+
+    /// The profile would refuse the launch, but the sweep is removing it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_launch_judges_its_profile_only_after_a_running_sweep() {
+        let (mut manager, fault) = manager_with_fault(true);
+        Arc::get_mut(&mut manager).unwrap().profile_policy = ProfilePolicy::StableScope;
+        let scope = scope();
+        let profile = user_data_dir_for_key(&manager.tmp_root, &scope.stable_key());
+        std::fs::create_dir_all(&profile).unwrap();
+        let sweep = manager.launch_records.hold_sweep().await;
+        let launching = manager.clone();
+        let launch = tokio::spawn(async move { launching.get_session(&scope).await.map(drop) });
+        assert!(
+            manager.launch_records.launch_is_waiting().await,
+            "the launch waits for the sweep before judging its profile"
+        );
+        std::fs::remove_dir(&profile).unwrap();
+        drop(sweep);
+        let error = launch.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("injected opaque launch error"), "{error}");
+        assert_eq!(fault.attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1120,7 +1213,7 @@ pub(super) mod tests {
     ) -> Arc<LaunchSlot> {
         let actor = EffectiveResourceAccess::new("owner", ResourceAuthority::Work);
         let key = session_key(scope, &actor);
-        let slot = LaunchSlot::reserve(&manager.tmp_root, &key, manager.profile_policy);
+        let slot = manager.reserve_launch_slot(&key);
         let mut state = manager.state.write().await;
         let generation = BrowserSessionManager::destination_generation(&state, scope);
         state.sessions.insert(
@@ -1820,9 +1913,16 @@ pub(super) mod tests {
         assert_eq!(stop_attempts.load(Ordering::SeqCst), 2);
         assert!(dropped.load(Ordering::SeqCst));
         assert!(!manager.is_active(&scope).await);
-        let next = LaunchSlot::reserve(&manager.tmp_root, "same-key", ProfilePolicy::CliTransient);
-        let previous =
-            LaunchSlot::reserve(&manager.tmp_root, "same-key", ProfilePolicy::CliTransient);
+        let reserve = || {
+            LaunchSlot::reserve(
+                &manager.tmp_root,
+                "same-key",
+                ProfilePolicy::CliTransient,
+                manager.launch_records.clone(),
+            )
+        };
+        let next = reserve();
+        let previous = reserve();
         assert_ne!(next.profile, previous.profile);
     }
 
