@@ -190,7 +190,7 @@ describe('TaskApprovalReader feedback action emphasis', () => {
     expect(newConversationCue?.querySelector('.task-approval-context-cue__recommendation')).toHaveTextContent('Compact and continue recommended');
   });
 
-  it('recommends a new chat when context pressure is high', () => {
+  it('recommends compaction when context pressure is high', () => {
     renderTaskApprovalReader('# Plan', vi.fn(), {
       contextWindowUsed: 176_000,
       modelContextWindow: 200_000,

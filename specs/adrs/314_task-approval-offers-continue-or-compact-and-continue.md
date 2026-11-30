@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-30
-- **Affects:** REQ-PROJ-004, REQ-PROJ-006, REQ-BED-020, REQ-BED-021, REQ-BED-028, REQ-TAT-003
+- **Affects:** REQ-PROJ-004, REQ-PROJ-006, REQ-BED-020, REQ-BED-021, REQ-BED-028, REQ-TAT-003, REQ-IOS-013
 
 ## Context
 

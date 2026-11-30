@@ -685,8 +685,9 @@ variant Parent : Conversation {
     -- the Allium v3 grammar does not currently support transitions or
     -- invariants inside `variant` bodies — see the triage note below):
     --
-    --   awaiting_task_approval -> idle            (approve here / request changes / reject)
-    --   awaiting_task_approval -> idle            (approve into fresh conversation exits source)
+    --   awaiting_task_approval -> llm_requesting  (Continue / request changes)
+    --   awaiting_task_approval -> idle            (reject)
+    --   awaiting_task_approval -> awaiting_continuation (Compact and continue)
     --   awaiting_user_response -> idle            (user question exits)
     --   awaiting_recovery      -> idle            (conversation-turn recovery exits)
     --   awaiting_recovery      -> server_overload_retrying (overload recovery succeeds before its deadline and attempt cap)

@@ -362,12 +362,10 @@ AND an icon-only discard/reject affordance SHALL expose an accessible name that 
 WHEN user taps an approval action
 THE SYSTEM SHALL resolve the approval with an approved outcome
 AND close the task approval prose reader
-AND the system SHALL perform all git operations (write task file, commit, branch,
-  checkout) as defined in REQ-PROJ-004
+AND the system SHALL record the approval as defined in REQ-PROJ-004
 
 WHEN user taps the discard/reject affordance
-THE SYSTEM SHALL display a confirmation: "Discard this plan? The conversation will
-return to Explore mode."
+THE SYSTEM SHALL display a confirmation: that the plan is discarded
 AND on confirmation, resolve the approval with a rejected outcome
 AND close the task approval prose reader
 AND NOT perform any git operations (no file was written, nothing to clean up)
@@ -377,7 +375,7 @@ THE SYSTEM SHALL format the annotations as a structured message (per REQ-PF-009 
 AND deliver the formatted feedback to the agent as a user message (NOT a tool result —
   the propose_task tool result was already persisted when entering AwaitingTaskApproval)
 AND close the prose reader
-AND transition the conversation to Explore/Idle
+AND resume the conversation in its prior execution authority
 AND clear annotations after sending
 
 The agent may revise the plan and call `propose_task` again, which re-enters
