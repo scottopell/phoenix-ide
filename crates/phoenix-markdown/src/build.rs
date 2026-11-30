@@ -1,0 +1,675 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::autolink;
+use crate::model::{
+    Alignment, Block, Document, Footnote, Item, Span, SpanTarget, Style, Table, Text,
+};
+
+/// Containers nested deeper than this are shown as source.
+pub const MAX_DEPTH: usize = 64;
+
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_FOOTNOTES);
+
+/// Parses one text content block. `first_block_index` continues the message's
+/// numbering from the block before it.
+#[must_use]
+pub fn parse(source: &str, first_block_index: u32) -> Document {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    let events: Vec<_> = Parser::new_ext(&source, OPTIONS)
+        .into_offset_iter()
+        .collect();
+    let mut builder = Builder {
+        source: &source,
+        numbers: number_footnotes(&events),
+        frames: vec![Frame::Root(Vec::new())],
+        leaf: None,
+        table: None,
+        footnotes: HashMap::new(),
+        skipping: None,
+        position: 0,
+    };
+    for (event, range) in events {
+        builder.event(event, range);
+    }
+    let mut blocks = builder.finish();
+
+    let mut next = first_block_index;
+    for block in &mut blocks {
+        block.visit_texts(&mut |text| {
+            if !text.string.is_empty() {
+                text.block_index = Some(next);
+                next = next.saturating_add(1);
+            }
+        });
+    }
+    Document {
+        blocks,
+        next_block_index: next,
+    }
+}
+
+/// Numbers footnotes in order of first reference: the body first, then the
+/// referenced notes in turn.
+fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32> {
+    let mut references: HashMap<Option<String>, Vec<String>> = HashMap::new();
+    let mut open: Vec<String> = Vec::new();
+    let mut defined: HashSet<String> = HashSet::new();
+    for (event, _) in events {
+        match event {
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let key = note_key(label);
+                defined.insert(key.clone());
+                open.push(key);
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                open.pop();
+            }
+            Event::FootnoteReference(label) => references
+                .entry(open.last().cloned())
+                .or_default()
+                .push(note_key(label)),
+            Event::Start(_)
+            | Event::End(_)
+            | Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::Rule
+            | Event::TaskListMarker(_) => {}
+        }
+    }
+    let mut numbers = HashMap::new();
+    let mut queue: VecDeque<String> = references.remove(&None).unwrap_or_default().into();
+    while let Some(key) = queue.pop_front() {
+        if numbers.contains_key(&key) || !defined.contains(&key) {
+            continue;
+        }
+        let number = u32::try_from(numbers.len() + 1).unwrap_or(u32::MAX);
+        numbers.insert(key.clone(), number);
+        queue.extend(references.remove(&Some(key)).unwrap_or_default());
+    }
+    numbers
+}
+
+fn note_key(label: &str) -> String {
+    label.to_lowercase()
+}
+
+enum Frame {
+    Root(Vec<Block>),
+    Quote(Vec<Block>),
+    List {
+        start: Option<u64>,
+        items: Vec<Item>,
+    },
+    Item(Item),
+    Footnote {
+        key: String,
+        blocks: Vec<Block>,
+    },
+}
+
+enum LeafKind {
+    Paragraph,
+    Heading(u8),
+    Code(Option<String>),
+    Html,
+    Cell,
+}
+
+struct Leaf {
+    kind: LeafKind,
+    /// Where the leaf's content begins in the source.
+    start: usize,
+    text: TextBuilder,
+}
+
+struct Builder<'a> {
+    source: &'a str,
+    numbers: HashMap<String, u32>,
+    frames: Vec<Frame>,
+    leaf: Option<Leaf>,
+    table: Option<Table>,
+    footnotes: HashMap<String, Vec<Block>>,
+    /// Open tags inside a container past `MAX_DEPTH`, and that container's range.
+    skipping: Option<(usize, Range<usize>)>,
+    /// Source offset of the event being handled.
+    position: usize,
+}
+
+impl Builder<'_> {
+    fn event(&mut self, event: Event<'_>, range: Range<usize>) {
+        self.position = range.start;
+        if let Some((open, _)) = &mut self.skipping {
+            match event {
+                Event::Start(_) => *open += 1,
+                Event::End(_) => {
+                    *open -= 1;
+                    if *open == 0 {
+                        self.end_skipping();
+                    }
+                }
+                Event::Text(_)
+                | Event::Code(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_)
+                | Event::Html(_)
+                | Event::InlineHtml(_)
+                | Event::FootnoteReference(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::Rule
+                | Event::TaskListMarker(_) => {}
+            }
+            return;
+        }
+        match event {
+            Event::Start(tag) => self.start(tag, range),
+            Event::End(tag) => self.end(tag),
+            Event::Text(text) => self.text().push(&text, Piece::Text),
+            Event::Code(code) => {
+                let text = self.text();
+                text.open(Style::CODE);
+                text.push(&code, Piece::Other);
+                text.close(Style::CODE);
+            }
+            Event::InlineHtml(html) | Event::Html(html) => {
+                self.text().push(&html, Piece::Other);
+            }
+            Event::InlineMath(text) | Event::DisplayMath(text) => {
+                self.text().push(&text, Piece::Other);
+            }
+            Event::FootnoteReference(label) => {
+                let number = self.numbers.get(&note_key(&label)).copied();
+                let text = self.text();
+                match number {
+                    Some(number) => text.push_note(number),
+                    None => text.push(&format!("[^{label}]"), Piece::Other),
+                }
+            }
+            Event::SoftBreak => self.text().push(" ", Piece::Text),
+            Event::HardBreak => self.text().push("\n", Piece::Other),
+            Event::Rule => {
+                self.end_leaf();
+                self.push(Block::Rule);
+            }
+            Event::TaskListMarker(_) => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>, range: Range<usize>) {
+        match tag {
+            Tag::Paragraph => self.begin(LeafKind::Paragraph),
+            Tag::Heading { level, .. } => self.begin(LeafKind::Heading(match level {
+                HeadingLevel::H1 => 1,
+                HeadingLevel::H2 => 2,
+                HeadingLevel::H3 => 3,
+                HeadingLevel::H4 => 4,
+                HeadingLevel::H5 => 5,
+                HeadingLevel::H6 => 6,
+            })),
+            Tag::CodeBlock(kind) => self.begin(LeafKind::Code(match kind {
+                CodeBlockKind::Indented => None,
+                CodeBlockKind::Fenced(info) => info.split_whitespace().next().map(str::to_owned),
+            })),
+            Tag::HtmlBlock => self.begin(LeafKind::Html),
+            Tag::BlockQuote(_) => self.open(Frame::Quote(Vec::new()), range),
+            Tag::List(start) => self.open(
+                Frame::List {
+                    start,
+                    items: Vec::new(),
+                },
+                range,
+            ),
+            Tag::Item => {
+                // Items share their list's depth.
+                self.end_leaf();
+                self.frames.push(Frame::Item(Item {
+                    task: None,
+                    blocks: Vec::new(),
+                }));
+            }
+            Tag::FootnoteDefinition(label) => {
+                let key = note_key(&label);
+                self.open(
+                    Frame::Footnote {
+                        key,
+                        blocks: Vec::new(),
+                    },
+                    range,
+                );
+            }
+            Tag::Table(alignments) => {
+                self.end_leaf();
+                self.table = Some(Table {
+                    alignments: alignments.into_iter().map(alignment).collect(),
+                    header: Vec::new(),
+                    rows: Vec::new(),
+                });
+            }
+            Tag::TableRow => {
+                if let Some(table) = &mut self.table {
+                    table.rows.push(Vec::new());
+                }
+            }
+            Tag::TableCell => self.begin(LeafKind::Cell),
+            Tag::Emphasis => self.text().open(Style::EMPHASIS),
+            Tag::Strong => self.text().open(Style::STRONG),
+            Tag::Strikethrough => self.text().open(Style::STRIKETHROUGH),
+            Tag::Link { dest_url, .. } => self.text().open_link(&dest_url),
+            Tag::Image { dest_url, .. } => self.text().open_image(&dest_url),
+            Tag::TableHead
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition
+            | Tag::Superscript
+            | Tag::Subscript
+            | Tag::MetadataBlock(_) => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::Paragraph
+            | TagEnd::Heading(_)
+            | TagEnd::CodeBlock
+            | TagEnd::HtmlBlock
+            | TagEnd::TableCell => self.end_leaf(),
+            TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item | TagEnd::FootnoteDefinition => {
+                self.end_leaf();
+                self.close();
+            }
+            TagEnd::Table => {
+                if let Some(mut table) = self.table.take() {
+                    let columns = table.alignments.len();
+                    table.header.resize(columns, Text::default());
+                    for row in &mut table.rows {
+                        row.resize(columns, Text::default());
+                    }
+                    self.push(Block::Table(table));
+                }
+            }
+            TagEnd::Emphasis => self.text().close(Style::EMPHASIS),
+            TagEnd::Strong => self.text().close(Style::STRONG),
+            TagEnd::Strikethrough => self.text().close(Style::STRIKETHROUGH),
+            TagEnd::Link => self.text().close_link(),
+            TagEnd::Image => self.text().close_image(),
+            TagEnd::TableHead
+            | TagEnd::TableRow
+            | TagEnd::DefinitionList
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition
+            | TagEnd::Superscript
+            | TagEnd::Subscript
+            | TagEnd::MetadataBlock(_) => {}
+        }
+    }
+
+    /// The open text, or a new paragraph: tight list items have no paragraph tag.
+    fn text(&mut self) -> &mut TextBuilder {
+        let start = self.position;
+        &mut self
+            .leaf
+            .get_or_insert_with(|| Leaf {
+                kind: LeafKind::Paragraph,
+                start,
+                text: TextBuilder::default(),
+            })
+            .text
+    }
+
+    fn begin(&mut self, kind: LeafKind) {
+        self.end_leaf();
+        self.leaf = Some(Leaf {
+            kind,
+            start: self.position,
+            text: TextBuilder::default(),
+        });
+    }
+
+    fn end_leaf(&mut self) {
+        let Some(Leaf { kind, start, text }) = self.leaf.take() else {
+            return;
+        };
+        match kind {
+            LeafKind::Paragraph => {
+                let mut text = text.finish(true);
+                self.take_task_marker(&mut text, start);
+                if !text.string.is_empty() {
+                    self.push(Block::Paragraph(text));
+                }
+            }
+            LeafKind::Heading(level) => {
+                self.push(Block::Heading {
+                    level,
+                    text: text.finish(true),
+                });
+            }
+            LeafKind::Code(language) => {
+                self.push(Block::Code {
+                    language,
+                    text: text.finish_verbatim(),
+                });
+            }
+            LeafKind::Html => self.push(Block::Source(text.finish_verbatim())),
+            LeafKind::Cell => {
+                let text = text.finish(true);
+                if let Some(table) = &mut self.table {
+                    let columns = table.alignments.len();
+                    let row = table.rows.last_mut().unwrap_or(&mut table.header);
+                    if row.len() < columns {
+                        row.push(text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A list item's leading paragraph may open with `[ ]` or `[x]`. Read here
+    /// rather than by the parser so that headings and tables keep theirs, as on
+    /// the web.
+    fn take_task_marker(&mut self, text: &mut Text, start: usize) {
+        let Some(Frame::Item(item)) = self.frames.last_mut() else {
+            return;
+        };
+        let marker = self.source.as_bytes().get(start..start + 4);
+        let Some(&[b'[', mark, b']', b' ' | b'\t' | b'\n']) = marker else {
+            return;
+        };
+        let shown = text.string.as_bytes();
+        let unstyled = text.spans.first().is_none_or(|span| span.start >= 4);
+        let same = shown.first() == Some(&b'[')
+            && shown.get(1) == Some(&mark)
+            && shown.get(2) == Some(&b']')
+            && shown.get(3).is_some_and(u8::is_ascii_whitespace);
+        if !item.blocks.is_empty() || !unstyled || !same || !matches!(mark, b' ' | b'x' | b'X') {
+            return;
+        }
+        item.task = Some(mark != b' ');
+        text.string.drain(..4);
+        for span in &mut text.spans {
+            span.start -= 4;
+            span.end -= 4;
+        }
+    }
+
+    fn open(&mut self, frame: Frame, range: Range<usize>) {
+        self.end_leaf();
+        let depth = self
+            .frames
+            .iter()
+            .filter(|frame| !matches!(frame, Frame::Item(_)))
+            .count();
+        if depth > MAX_DEPTH {
+            self.skipping = Some((1, range));
+        } else {
+            self.frames.push(frame);
+        }
+    }
+
+    fn end_skipping(&mut self) {
+        let Some((_, range)) = self.skipping.take() else {
+            return;
+        };
+        let string = self.source.get(range).unwrap_or_default().trim_end();
+        self.push(Block::Source(Text {
+            string: string.to_owned(),
+            ..Text::default()
+        }));
+    }
+
+    fn close(&mut self) {
+        match self.frames.pop() {
+            Some(Frame::Quote(blocks)) => self.push(Block::Quote(blocks)),
+            Some(Frame::List { start, items }) => self.push(Block::List { start, items }),
+            Some(Frame::Item(item)) => match self.frames.last_mut() {
+                Some(Frame::List { items, .. }) => items.push(item),
+                Some(
+                    Frame::Root(_) | Frame::Quote(_) | Frame::Item(_) | Frame::Footnote { .. },
+                )
+                | None => item.blocks.into_iter().for_each(|block| self.push(block)),
+            },
+            Some(Frame::Footnote { key, blocks }) => {
+                self.footnotes.entry(key).or_insert(blocks);
+            }
+            Some(root @ Frame::Root(_)) => self.frames.push(root),
+            None => {}
+        }
+    }
+
+    fn push(&mut self, block: Block) {
+        match self.frames.last_mut() {
+            Some(Frame::Root(blocks) | Frame::Quote(blocks) | Frame::Footnote { blocks, .. }) => {
+                blocks.push(block);
+            }
+            Some(Frame::Item(item)) => item.blocks.push(block),
+            Some(Frame::List { items, .. }) => {
+                items.push(Item {
+                    task: None,
+                    blocks: vec![block],
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn finish(mut self) -> Vec<Block> {
+        self.end_leaf();
+        while self.frames.len() > 1 {
+            self.close();
+        }
+        let mut blocks = match self.frames.pop() {
+            Some(Frame::Root(blocks)) => blocks,
+            Some(
+                Frame::Quote(_) | Frame::List { .. } | Frame::Item(_) | Frame::Footnote { .. },
+            )
+            | None => Vec::new(),
+        };
+        let mut notes: Vec<Footnote> = self
+            .numbers
+            .into_iter()
+            .filter_map(|(key, number)| {
+                let blocks = self.footnotes.remove(&key)?;
+                Some(Footnote { number, blocks })
+            })
+            .collect();
+        if !notes.is_empty() {
+            notes.sort_by_key(|note| note.number);
+            blocks.push(Block::Footnotes(notes));
+        }
+        blocks
+    }
+}
+
+const fn alignment(alignment: pulldown_cmark::Alignment) -> Alignment {
+    match alignment {
+        pulldown_cmark::Alignment::None => Alignment::None,
+        pulldown_cmark::Alignment::Left => Alignment::Left,
+        pulldown_cmark::Alignment::Center => Alignment::Center,
+        pulldown_cmark::Alignment::Right => Alignment::Right,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    /// Literal text, in which bare URLs and emails become links.
+    Text,
+    Other,
+}
+
+struct Run {
+    bytes: Range<usize>,
+    style: Style,
+    target: Option<SpanTarget>,
+    linkable: bool,
+}
+
+#[derive(Default)]
+struct TextBuilder {
+    string: String,
+    runs: Vec<Run>,
+    styles: Vec<Style>,
+    /// One entry per open link; `None` when its URL is not allowed.
+    links: Vec<Option<String>>,
+    /// Open images, with the length of the string where each began.
+    images: Vec<(usize, Option<String>)>,
+}
+
+impl TextBuilder {
+    fn open(&mut self, style: Style) {
+        self.styles.push(style);
+    }
+
+    fn close(&mut self, style: Style) {
+        if let Some(at) = self.styles.iter().rposition(|s| *s == style) {
+            self.styles.remove(at);
+        }
+    }
+
+    fn open_link(&mut self, url: &str) {
+        self.links.push(crate::allowed_link(url).map(str::to_owned));
+    }
+
+    fn close_link(&mut self) {
+        self.links.pop();
+    }
+
+    fn open_image(&mut self, url: &str) {
+        let url = crate::allowed_link(url).map(str::to_owned);
+        self.images.push((self.string.len(), url));
+    }
+
+    fn close_image(&mut self) {
+        let Some((start, _)) = self.images.last() else {
+            return;
+        };
+        if self.string.len() == *start {
+            self.push("Image", Piece::Other);
+        }
+        self.images.pop();
+    }
+
+    fn target(&self) -> Option<SpanTarget> {
+        let url = match (self.links.last(), self.images.last()) {
+            (Some(link), _) => link.clone(),
+            (None, Some((_, image))) => image.clone(),
+            (None, None) => None,
+        };
+        url.map(SpanTarget::Link)
+    }
+
+    fn push(&mut self, text: &str, piece: Piece) {
+        let start = self.string.len();
+        self.string.push_str(text);
+        // An image's alternative text is plain.
+        let style = if self.images.is_empty() {
+            self.styles
+                .iter()
+                .fold(Style::default(), |all, s| all.with(*s))
+        } else {
+            Style::default()
+        };
+        self.runs.push(Run {
+            bytes: start..self.string.len(),
+            style,
+            target: self.target(),
+            linkable: piece == Piece::Text && self.links.is_empty() && self.images.is_empty(),
+        });
+    }
+
+    fn push_note(&mut self, number: u32) {
+        let start = self.string.len();
+        self.string.push_str(&number.to_string());
+        self.runs.push(Run {
+            bytes: start..self.string.len(),
+            style: Style::default(),
+            target: Some(SpanTarget::Footnote(number)),
+            linkable: false,
+        });
+    }
+
+    /// Code and raw HTML: the text as it is, without its one trailing newline.
+    fn finish_verbatim(self) -> Text {
+        let mut string = self.string;
+        if string.ends_with('\n') {
+            string.pop();
+        }
+        Text {
+            string,
+            ..Text::default()
+        }
+    }
+
+    fn finish(self, autolinks: bool) -> Text {
+        let mut spans = Spans::default();
+        let mut runs = self.runs.into_iter().peekable();
+        while let Some(mut run) = runs.next() {
+            if !(run.linkable && autolinks) {
+                spans.add(&self.string, run.bytes, run.style, run.target);
+                continue;
+            }
+            while let Some(next) = runs.next_if(|next| next.linkable && next.style == run.style) {
+                run.bytes.end = next.bytes.end;
+            }
+            let text = self.string.get(run.bytes.clone()).unwrap_or_default();
+            let mut cursor = run.bytes.start;
+            for link in autolink::find(text) {
+                let start = run.bytes.start + link.start;
+                let end = run.bytes.start + link.end;
+                spans.add(&self.string, cursor..start, run.style, None);
+                let target =
+                    crate::allowed_link(&link.url).map(|url| SpanTarget::Link(url.to_owned()));
+                spans.add(&self.string, start..end, run.style, target);
+                cursor = end;
+            }
+            spans.add(&self.string, cursor..run.bytes.end, run.style, None);
+        }
+        Text {
+            string: self.string,
+            spans: spans.spans,
+            block_index: None,
+        }
+    }
+}
+
+/// Collects spans in order, counting UTF-16 units as it goes.
+#[derive(Default)]
+struct Spans {
+    spans: Vec<Span>,
+    utf16: u32,
+}
+
+impl Spans {
+    fn add(&mut self, text: &str, bytes: Range<usize>, style: Style, target: Option<SpanTarget>) {
+        let units = text
+            .get(bytes)
+            .map_or(0, |part| part.encode_utf16().count());
+        let start = self.utf16;
+        let end = start.saturating_add(u32::try_from(units).unwrap_or(u32::MAX));
+        self.utf16 = end;
+        if start == end || (style == Style::default() && target.is_none()) {
+            return;
+        }
+        match self.spans.last_mut() {
+            Some(last) if last.end == start && last.style == style && last.target == target => {
+                last.end = end;
+            }
+            Some(_) | None => self.spans.push(Span {
+                start,
+                end,
+                style,
+                target,
+            }),
+        }
+    }
+}
