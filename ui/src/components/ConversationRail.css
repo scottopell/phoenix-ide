@@ -30,7 +30,7 @@
 }
 
 #conversation-nav.conversation-rail:hover,
-#conversation-nav.conversation-rail:focus-within {
+#conversation-nav.conversation-rail:has(:focus-visible) {
   --rail-prompt-color: var(--text-primary);
   --rail-reply-color: var(--text-secondary);
 }
