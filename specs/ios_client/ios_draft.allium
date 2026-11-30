@@ -54,12 +54,18 @@ use "../user_message_queue/user_message_queue.allium" as queue
 --   The set with that identity removed.
 -- draft_is_empty(draft) -> Boolean
 --   True when text is blank and there are no images, annotations, unfinished
---   note, submission, or moved_from identity.
+--   note, submission, or moved_from identity, and the draft is not the source
+--   of a move whose target save is not yet durable.
 -- draft_store_is_writable(owner) -> Boolean
 --   False when the stored draft is unreadable or from a newer app version.
 -- persisted_outbox_is_readable(scope) -> Boolean
 --   False when the stored outbox is unreadable or from a newer app version.
+--   Also false while the loaded outbox instance cannot write, so the answer
+--   never differs between the stored file and the instance.
 --   A missing outbox is readable and empty.
+-- trigger_reaches(session, submission) -> Boolean
+--   True when session.scope is the submission's scope or belongs to the same
+--   ProductConversation, as after a continuation.
 -- draft_has_been_read(owner) -> Boolean
 --   True when the owner's stored draft is missing, or was loaded in this
 --   process. False while unread, unreadable, or from a newer app version.
@@ -457,6 +463,10 @@ rule DurableEntryReleasesMemoryOnlySubmission {
 
     ensures: not exists submission
     ensures: QueueEntryMayBeDelivered(scope: scope, local_id: local_id)
+
+    @guidance
+        -- OutboxPersisted is raised by every successful write covering the
+        -- entry, including the delivery drain's own write before it posts.
 }
 
 rule DurableClearReleasesSubmission {
@@ -500,7 +510,7 @@ rule SessionTriggerReachesUnresolvedSubmission {
     when: trigger: lifecycle/QueueDeliveryTriggerOccurrence.created
 
     ensures:
-        for submission in IosDraftSubmissions where submission.scope = trigger.session.scope:
+        for submission in IosDraftSubmissions where trigger_reaches(trigger.session, submission):
             DraftDeliveryTrigger(submission: submission)
 }
 
@@ -633,6 +643,10 @@ rule OwnerDeletionFencesDraft {
     ensures: DeletedDraftFence.created(owner: owner)
     ensures: DraftRemovalRequested(owner: owner)
     ensures: DraftFileRemovalRequested(owner: owner)
+
+    @guidance
+        -- Deleting a ProductConversation makes permanently_deleted true for
+        -- each transcript-row owner too.
 }
 
 rule ClearingLocalDataRemovesDraft {
@@ -712,6 +726,12 @@ rule TranscriptDraftMovesToProductConversation {
     ensures: MoveTargetSaveRequested(source: source, target: target)
 
     @guidance
+        -- DraftOwnerIdentityKnown is raised when the identity becomes known
+        -- and, while both drafts exist, again when either submission resolves,
+        -- when the conversation opens, and on every delivery trigger. Until
+        -- the move runs the composer stays on the source, or uses the target
+        -- when the source's store is not writable; the other draft is shown
+        -- read-only.
         -- The source's stored file stays unchanged, and the composer edits only
         -- the target, until the target's save is durable. A process that ends
         -- before then repeats the move from the unchanged source file.
@@ -740,6 +760,8 @@ rule DurableMoveRemovesSource {
 rule DurableSourceRemovalForgetsMove {
     -- REQ-IOS-026
     when: MoveSourceRemovalPersisted(target, identity)
+    -- Raised when the removal is known to have happened, and at load when the
+    -- source's stored file is missing.
 
     ensures: target.moved_from = without(target.moved_from, identity)
     ensures: DraftSaveRequested(draft: target)
@@ -768,7 +790,7 @@ invariant AnnotationNumbersAreUnique {
 }
 
 invariant UnresolvedSubmissionsAreNeverPosted {
-    for submission in IosDraftSubmissions:
+    for submission in IosDraftSubmissions where not memory_only:
         not queue/PostAttempts.any(
             attempt => attempt.entry.scope = submission.scope
                 and attempt.entry.local_id = submission.local_id

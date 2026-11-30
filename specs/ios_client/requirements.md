@@ -1033,7 +1033,7 @@ WHEN a save, a recorded submission, a removal or a queue entry is treated as
 durable
 THE SYSTEM SHALL require evidence that its revision, or a newer revision with
 the same effect, was actually written
-AND SHALL NOT treat a superseded or failed write as that evidence
+AND SHALL NOT treat a superseded or failed write or removal as that evidence
 
 THE SYSTEM SHALL exclude stored drafts from device backup
 AND protect them so that they are readable after the first unlock following a
@@ -1069,9 +1069,9 @@ WHEN the submission is recorded
 THE SYSTEM SHALL, if the conversation still accepts chat, create its queue entry
 according to REQ-IOS-002 with the chat
 text, staged images and annotations formatted as REQ-IOS-025 requires
-AND persist on that entry the identity of the draft it came from until the
-server accepts the entry, or none when the submission was recorded in memory
-only
+AND persist on that entry the key of the ProductConversation or transcript that
+owns its draft until the server accepts the entry, or none when the submission
+was recorded in memory only
 AND show the contents as that queue entry and as sending notes rather than as
 editable text
 AND, if the conversation no longer accepts chat, create no entry and return the
@@ -1094,7 +1094,9 @@ entry visible as queued with the reason
 WHILE a submission is unresolved
 THE SYSTEM SHALL accept further editing
 AND SHALL NOT start another send from that draft
-AND retry the failed write on the delivery triggers of REQ-IOS-004
+AND retry the failed write on the delivery triggers of REQ-IOS-004, whether they
+occur in the submission's own transcript session or in the session of a later
+transcript of the same ProductConversation
 
 WHEN a draft holding a submission is first loaded after the process starts
 THE SYSTEM SHALL remove the submission if a queue entry with its identity is in
@@ -1116,7 +1118,8 @@ THE SYSTEM SHALL leave it to REQ-IOS-002 and SHALL NOT restore its contents to
 the draft
 
 WHEN the draft has no content, no submission, no unfinished note and no
-unfinished move
+unfinished move, neither as the target nor as a source whose target is not yet
+durable
 THE SYSTEM SHALL remove its stored file
 
 WHEN the conversation moves to History
@@ -1124,7 +1127,8 @@ THE SYSTEM SHALL keep its draft
 
 WHEN the ProductConversation is permanently deleted, or the user signs out or
 clears local data
-THE SYSTEM SHALL remove the draft and its submission
+THE SYSTEM SHALL remove the draft and its submission, including any draft still
+owned by one of its transcript rows
 AND reject any earlier or in-flight save that would recreate them, whether or not
 a draft existed
 AND name unsent drafts in the confirmation of signing out or clearing local data
@@ -1136,12 +1140,21 @@ AND move that draft to the ProductConversation when its identity becomes known
 WHEN a draft is moved to its ProductConversation
 THE SYSTEM SHALL wait until neither draft holds a submission and both stores are
 writable
+AND attempt the move again when either draft's submission resolves, when the
+conversation opens, and on the delivery triggers of REQ-IOS-004
+AND, while waiting, keep the transcript's own draft in that transcript's
+composer, or the ProductConversation's draft when the transcript's store is not
+writable or another transcript is open
+AND show the contents and any submission of every other draft waiting to be
+joined read-only with the reason, and allow copying the text
 AND append its text, images and annotations to any draft already there, keeping
 that draft's numbers and giving the moved annotations the next ones
 AND keep every unfinished note, presenting the next once the one before it is
 added or discarded
 AND durably save the target together with the identity of the moved draft before
 removing the source
+AND treat the identity of a moved draft as durably removed when its stored file
+is missing at load
 AND on finding a source whose identity the target already holds, remove the
 source without appending it again
 
