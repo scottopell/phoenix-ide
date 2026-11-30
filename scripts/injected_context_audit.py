@@ -144,7 +144,7 @@ def classify(row, tool_names: dict[str, str], images_by_msg: dict[str, int], wat
     elif origin == "system_generated":
         if text.startswith("Sub-agent results ("):
             cat = "subagent_summary"
-        elif text.startswith("Follow-up task approved"):
+        elif text.startswith(("Follow-up task approved", "Task approved in the current environment")):
             cat = "followup_approval"
         else:
             cat = "system_other"

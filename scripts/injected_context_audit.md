@@ -15,7 +15,7 @@ already on the table:
 
 1. Dedup or clear repeated skill bodies (the same skill invoked twice is
    carried twice).
-2. Replace the full plan in "Follow-up task approved" messages with a pointer.
+2. Replace the full plan in task-approval messages with a pointer.
 3. Collapse superseded Coordinator watch events, or batch events that arrive
    close together into one wake.
 4. Cap sub-agent summaries and Close-failure text.

@@ -258,7 +258,7 @@ REQ-BED-021's atomic pending-intent consumption is enforced for live opening ins
 
 ## Approval capability repair
 
-REQ-BED-046 is implemented by atomic approved-objective/state/message/obligation persistence and runtime capability publication, with actor reconstruction after post-mutation failures. Focused migration and approval retry tests cover provenance and promoted task paths. Full exact-head qualification is recorded on PR #765. Task66007 restores trusted unsandboxed Git-backed Work children under ADR-068; parent approval remains independent.
+REQ-BED-046 is implemented by atomic approved-objective/state/message/obligation persistence and runtime capability publication, with actor reconstruction after approval persistence failures. Approval performs no Git operation; a taskmd status rename follows persistence and its failure is reported without invalidating the approval. Full exact-head qualification is recorded on PR #765. Task66007 restores trusted unsandboxed Git-backed Work children under ADR-068; parent approval remains independent.
 
 ## Typed opening read repair
 

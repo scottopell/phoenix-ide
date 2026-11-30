@@ -261,6 +261,9 @@ pub struct MockToolExecutor {
     clearable: std::collections::HashSet<String>,
     /// Record of tool executions
     pub executions: Mutex<Vec<(String, Value)>>,
+    work_definitions: Vec<ToolDefinition>,
+    /// Number of Work tool-set upgrades requested
+    pub work_upgrades: std::sync::atomic::AtomicUsize,
 }
 
 #[allow(dead_code)]
@@ -272,6 +275,27 @@ impl MockToolExecutor {
             definitions: Vec::new(),
             clearable: std::collections::HashSet::new(),
             executions: Mutex::new(Vec::new()),
+            work_definitions: Vec::new(),
+            work_upgrades: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Add a clearable tool that exists only after the Work upgrade.
+    pub fn with_work_tool(mut self, name: &str) -> Self {
+        self.work_definitions.push(ToolDefinition {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            defer_loading: false,
+        });
+        self
+    }
+
+    fn upgraded_definitions(&self) -> &[ToolDefinition] {
+        if self.work_upgrades.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            &self.work_definitions
+        } else {
+            &[]
         }
     }
 
@@ -317,6 +341,11 @@ impl Default for MockToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for MockToolExecutor {
+    fn upgrade_to_work_mode(&self) {
+        self.work_upgrades
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     async fn execute(
         &self,
         call: crate::runtime::deny_gate::CheckedToolCall,
@@ -332,11 +361,15 @@ impl ToolExecutor for MockToolExecutor {
             .wait()
             .await
             .expect("definitions barrier released");
-        self.definitions.clone()
+        let mut definitions = self.definitions.clone();
+        definitions.extend_from_slice(self.upgraded_definitions());
+        definitions
     }
 
     fn clearable_tool_names(&self) -> std::collections::HashSet<String> {
-        self.clearable.clone()
+        let mut names = self.clearable.clone();
+        names.extend(self.upgraded_definitions().iter().map(|d| d.name.clone()));
+        names
     }
 }
 
