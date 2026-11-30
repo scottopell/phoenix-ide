@@ -13307,24 +13307,7 @@ where
             plan,
             ..
         } = approval;
-        let approval_msg = format!(
-            "Task approved in the current environment at {}.\n\n## Approved plan: {title}\n\nPriority: {priority}\n\n{plan}",
-            cwd.display(),
-        );
-        let msg_id = uuid::Uuid::new_v4().to_string();
-        let content = MessageContent::User(crate::db::UserContent::meta(&approval_msg));
-        let seq = self.broadcast_tx.next_seq();
-        let message = crate::db::Message {
-            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
-            message_id: msg_id,
-            conversation_id: self.context.conversation_id.clone(),
-            sequence_id: seq,
-            message_type: crate::db::MessageType::User,
-            content,
-            display_data: None,
-            usage_data: None,
-            created_at: Utc::now(),
-        };
+        let message = self.approved_plan_message(&title, priority, &plan);
         let approved_state = ConvState::LlmRequesting { attempt: 1 };
         let state_updated_at = Utc::now();
         let establishment = match self
@@ -13379,6 +13362,32 @@ where
         self.apply_approved_task_status(reviewed.task_file, admitted)
             .await;
         Ok(())
+    }
+
+    fn approved_plan_message(
+        &self,
+        title: &str,
+        priority: crate::task_source::Priority,
+        plan: &str,
+    ) -> crate::db::Message {
+        let approval_msg = format!(
+            "Task approved in the current environment at {}.\n\n## Approved plan: {title}\n\nPriority: {priority}\n\n{plan}",
+            self.context.filesystem_root().display(),
+        );
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let content = MessageContent::User(crate::db::UserContent::meta(&approval_msg));
+        let seq = self.broadcast_tx.next_seq();
+        crate::db::Message {
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            message_id: msg_id,
+            conversation_id: self.context.conversation_id.clone(),
+            sequence_id: seq,
+            message_type: crate::db::MessageType::User,
+            content,
+            display_data: None,
+            usage_data: None,
+            created_at: Utc::now(),
+        }
     }
 
     async fn apply_approved_task_status(
