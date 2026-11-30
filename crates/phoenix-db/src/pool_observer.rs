@@ -28,6 +28,30 @@ enum Key {
 struct State {
     next: u64,
     checkouts: HashMap<Key, Checkout>,
+    window: PoolWindow,
+}
+
+/// Checkouts taken and returned since the window was last taken.
+#[derive(Clone, Default)]
+pub struct PoolWindow {
+    pub checkouts: u64,
+    pub long_checkouts: u64,
+    pub longest: Duration,
+    longest_stack: Option<Arc<Backtrace>>,
+}
+
+impl PoolWindow {
+    pub const LONG: Duration = Duration::from_secs(1);
+
+    /// Who held the longest checkout, if it was a long one. Slow: see
+    /// [`ConnectionHolder::operation`].
+    #[must_use]
+    pub fn longest_operation(&self) -> Vec<String> {
+        match &self.longest_stack {
+            Some(stack) if self.longest >= Self::LONG => operation(stack),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -51,20 +75,22 @@ impl ConnectionHolder {
     /// symbols is slow: call it off the async runtime.
     #[must_use]
     pub fn operation(&self) -> Vec<String> {
-        const FRAMES: usize = 8;
-        const FRAME_BYTES: usize = 160;
-        self.stack
-            .to_string()
-            .lines()
-            .filter_map(|line| line.trim().split_once(": ").map(|(_, name)| name))
-            .filter(|name| name.starts_with("phoenix") || name.starts_with("<phoenix"))
-            .filter(|name| {
-                !name.contains("PoolObserver") && !name.contains("observed_pool_options")
-            })
-            .take(FRAMES)
-            .map(|name| name.chars().take(FRAME_BYTES).collect())
-            .collect()
+        operation(&self.stack)
     }
+}
+
+fn operation(stack: &Backtrace) -> Vec<String> {
+    const FRAMES: usize = 8;
+    const FRAME_BYTES: usize = 160;
+    stack
+        .to_string()
+        .lines()
+        .filter_map(|line| line.trim().split_once(": ").map(|(_, name)| name))
+        .filter(|name| name.starts_with("phoenix") || name.starts_with("<phoenix"))
+        .filter(|name| !name.contains("PoolObserver") && !name.contains("observed_pool_options"))
+        .take(FRAMES)
+        .map(|name| name.chars().take(FRAME_BYTES).collect())
+        .collect()
 }
 
 struct Pending {
@@ -119,12 +145,27 @@ impl PoolObserver {
         connection: &mut SqliteConnection,
     ) -> Result<(), sqlx::Error> {
         let id = connection_id(connection).await?;
-        let checkout = self.lock().checkouts.remove(&Key::Connection(id));
-        if let Some(checkout) = checkout {
-            let held = u64::try_from(checkout.since.elapsed().as_micros()).unwrap_or(u64::MAX);
-            self.longest_checkout_us.fetch_max(held, Ordering::Relaxed);
+        let mut state = self.lock();
+        let Some(checkout) = state.checkouts.remove(&Key::Connection(id)) else {
+            return Ok(());
+        };
+        let held = checkout.since.elapsed();
+        state.window.checkouts += 1;
+        state.window.long_checkouts += u64::from(held >= PoolWindow::LONG);
+        if held > state.window.longest {
+            state.window.longest = held;
+            state.window.longest_stack = Some(checkout.stack);
         }
+        drop(state);
+        let held = u64::try_from(held.as_micros()).unwrap_or(u64::MAX);
+        self.longest_checkout_us.fetch_max(held, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The window since the last call, and starts the next one.
+    #[must_use]
+    pub fn take_window(&self) -> PoolWindow {
+        std::mem::take(&mut self.lock().window)
     }
 
     /// Longest completed checkout since the process started.
@@ -263,6 +304,26 @@ mod tests {
         .unwrap();
         task.abort();
         all_returned(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_window_names_its_longest_checkout_and_starts_empty_again() {
+        let (_directory, db) = database().await;
+        all_returned(&db).await;
+        let _ = db.pool_observer().take_window();
+        let held = named_operation_holding_a_connection(&db).await;
+        // test-timing-allow: the checkout must last long enough to count as long
+        tokio::time::sleep(super::PoolWindow::LONG).await;
+        drop(held);
+        all_returned(&db).await;
+        let window = db.pool_observer().take_window();
+        assert_eq!((window.checkouts, window.long_checkouts), (1, 1));
+        assert!(window
+            .longest_operation()
+            .iter()
+            .any(|frame| frame.contains("named_operation_holding_a_connection")));
+        let next = db.pool_observer().take_window();
+        assert_eq!((next.checkouts, next.longest), (0, Duration::ZERO));
     }
 
     /// Run with `--ignored --nocapture`. "stock" is the test template's pool:

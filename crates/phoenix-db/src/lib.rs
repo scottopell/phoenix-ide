@@ -10,7 +10,7 @@ use phoenix_core::domain::tool_round::{
 };
 
 mod pool_observer;
-pub use pool_observer::{ConnectionHolder, PoolObserver};
+pub use pool_observer::{ConnectionHolder, PoolObserver, PoolWindow};
 mod slack_gateway;
 pub use slack_gateway::*;
 mod close_foundation;

@@ -20,6 +20,7 @@ const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_HOLDERS: usize = 16;
 const TICK: Duration = Duration::from_millis(250);
 const PROBE_EVERY: Duration = Duration::from_secs(1);
+const HEALTH_EVERY: Duration = Duration::from_secs(60);
 const FATAL_WRITE_BOUND: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
@@ -27,6 +28,7 @@ struct Thresholds {
     slow_acquire: Duration,
     stalled_runtime: Duration,
     between_records: Duration,
+    health_every: Duration,
 }
 
 impl Thresholds {
@@ -34,6 +36,7 @@ impl Thresholds {
         slow_acquire: Duration::from_secs(2),
         stalled_runtime: Duration::from_secs(2),
         between_records: Duration::from_secs(60),
+        health_every: HEALTH_EVERY,
     };
 }
 
@@ -284,6 +287,67 @@ fn next_slot(directory: &Path) -> u64 {
     newest.map_or(0, |(_, slot)| slot + 1)
 }
 
+/// One minute of pool and runtime behavior, for trends. Fixed fields, no SQL,
+/// parameters, conversations or paths.
+#[derive(Default)]
+struct Health {
+    since: Option<Instant>,
+    peak_in_use: usize,
+    longest_probe_wait_ms: u64,
+    slow_acquires: u64,
+    longest_silence_ms: u64,
+    stalls: u64,
+    records: u64,
+}
+
+impl Health {
+    fn sample(&mut self, db: &Database, silent: u64, probe_wait: Option<u64>) {
+        self.peak_in_use = self.peak_in_use.max(in_use(db));
+        self.longest_silence_ms = self.longest_silence_ms.max(silent);
+        // A silent runtime cannot poll the probe, so its wait says nothing.
+        if silent < millis(TICK * 2) {
+            self.longest_probe_wait_ms = self.longest_probe_wait_ms.max(probe_wait.unwrap_or(0));
+        }
+    }
+
+    /// Writes the line and starts the next window, once a window has passed.
+    fn report_if_due(&mut self, db: &Database, pulse: &Pulse, every: Duration) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() < every {
+            return;
+        }
+        let window = db.pool_observer().take_window();
+        tracing::info!(
+            target: "phoenix_ide::pool_health",
+            pid = std::process::id(),
+            uptime_ms = pulse.now(),
+            window_ms = millis(since.elapsed()),
+            pool_max = db.pool().options().get_max_connections(),
+            pool_size = db.pool().size(),
+            in_use = in_use(db),
+            peak_in_use = self.peak_in_use,
+            longest_acquire_wait_ms = self.longest_probe_wait_ms,
+            slow_acquires = self.slow_acquires,
+            checkouts = window.checkouts,
+            long_checkouts = window.long_checkouts,
+            longest_checkout_ms = millis(window.longest),
+            longest_checkout_operation = window.longest_operation().join(" < "),
+            longest_runtime_silence_ms = self.longest_silence_ms,
+            runtime_stalls = self.stalls,
+            flight_records = self.records,
+            "pool health"
+        );
+        *self = Self {
+            since: Some(Instant::now()),
+            ..Self::default()
+        };
+    }
+}
+
+fn in_use(db: &Database) -> usize {
+    (db.pool().size() as usize).saturating_sub(db.pool().num_idle())
+}
+
 fn watch(
     db: &Database,
     pulse: &Pulse,
@@ -294,6 +358,8 @@ fn watch(
 ) {
     let mut slot = next_slot(directory);
     let mut last: Option<Instant> = None;
+    let mut health = Health::default();
+    let mut ongoing: Option<Trigger> = None;
     loop {
         match fatal.recv_timeout(TICK) {
             Ok(moment) => {
@@ -305,25 +371,34 @@ fn watch(
             Err(RecvTimeoutError::Timeout) => {}
         }
         let silent = pulse.silence();
+        let probe_wait = pulse.probe_wait();
+        health.sample(db, silent, probe_wait);
         let trigger = if silent >= millis(thresholds.stalled_runtime) {
-            Trigger::StalledRuntime
+            Some(Trigger::StalledRuntime)
         } else if silent < millis(TICK * 2)
-            && pulse
-                .probe_wait()
-                .is_some_and(|wait| wait >= millis(thresholds.slow_acquire))
+            && probe_wait.is_some_and(|wait| wait >= millis(thresholds.slow_acquire))
         {
             // A silent runtime cannot poll the probe, so its wait says nothing.
-            Trigger::SlowAcquire
+            Some(Trigger::SlowAcquire)
         } else {
-            continue;
+            None
         };
-        if last.is_some_and(|at| at.elapsed() < thresholds.between_records) {
-            continue;
+        // Episodes, not ticks: a long one counts once.
+        if trigger != ongoing {
+            health.slow_acquires += u64::from(trigger == Some(Trigger::SlowAcquire));
+            health.stalls += u64::from(trigger == Some(Trigger::StalledRuntime));
+            ongoing = trigger;
         }
-        last = Some(Instant::now());
-        let moment = Moment::take(db, pulse, trigger, None);
-        write(&moment, db, pulse, directory, slot);
-        slot += 1;
+        if let Some(trigger) = trigger {
+            if last.is_none_or(|at| at.elapsed() >= thresholds.between_records) {
+                last = Some(Instant::now());
+                let moment = Moment::take(db, pulse, trigger, None);
+                write(&moment, db, pulse, directory, slot);
+                slot += 1;
+                health.records += 1;
+            }
+        }
+        health.report_if_due(db, pulse, thresholds.health_every);
     }
 }
 
@@ -428,11 +503,13 @@ mod tests {
         slow_acquire: Duration::from_millis(1_500),
         stalled_runtime: Duration::from_millis(1_000),
         between_records: Duration::from_secs(60),
+        health_every: Duration::from_secs(3_600),
     };
     const NEVER: Thresholds = Thresholds {
         slow_acquire: Duration::from_secs(3_600),
         stalled_runtime: Duration::from_secs(3_600),
         between_records: Duration::from_secs(3_600),
+        health_every: Duration::from_secs(3_600),
     };
 
     /// Opened the way production opens it: the test template builds another pool.
@@ -566,6 +643,64 @@ mod tests {
         let path = directory.path().join(DIRECTORY).join("record.0.json");
         let mode = std::fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn health_line_reports_one_window_and_starts_the_next_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = database(directory.path()).await;
+        let pulse = Pulse {
+            started: Instant::now(),
+            beat: AtomicU64::new(1),
+            probe_since: AtomicU64::new(0),
+            longest_silence: AtomicU64::new(0),
+        };
+        let held = hold_every_connection(&db).await;
+        let mut health = Health::default();
+        health.sample(&db, 0, Some(1_700));
+        health.sample(&db, 2_500, Some(9_000));
+        health.slow_acquires = 1;
+        health.stalls = 1;
+        drop(held);
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            health.report_if_due(&db, &pulse, Duration::ZERO);
+            health.report_if_due(&db, &pulse, Duration::from_secs(3_600));
+        });
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(line["target"], "phoenix_ide::pool_health");
+        let fields = &line["fields"];
+        assert_eq!(fields["pool_max"], 10);
+        assert_eq!(fields["peak_in_use"], 10);
+        // The wait seen while the runtime was silent is not an acquire wait.
+        assert_eq!(fields["longest_acquire_wait_ms"], 1_700);
+        assert_eq!(fields["longest_runtime_silence_ms"], 2_500);
+        assert_eq!(fields["slow_acquires"], 1);
+        assert_eq!(fields["runtime_stalls"], 1);
+        assert_eq!(
+            (health.peak_in_use, health.slow_acquires, health.stalls),
+            (0, 0, 0)
+        );
     }
 
     #[test]
