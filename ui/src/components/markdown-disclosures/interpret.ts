@@ -3,6 +3,7 @@ import { compiler } from 'mdast-util-from-markdown/phoenix';
 import type { Extension } from 'mdast-util-from-markdown';
 import type { Construct, Event, State, Token, TokenizeContext } from 'micromark-util-types';
 import type { Code, Definition, Root, RootContent } from 'mdast';
+import { markdownLineEnding } from 'micromark-util-character';
 import { recognizeDisclosures } from './recognize';
 import { append, basicOptions, constructList, createStats, membership, walk } from './support';
 import type {
@@ -137,17 +138,37 @@ export function interpretMarkdown(
         const tagEnd = end;
         return start;
         function start(code: Parameters<State>[0]): ReturnType<State> {
-          effects.enter('data');
+          if (markdownLineEnding(code)) return lineEnding(code);
+          const token = effects.enter('data');
           return consume(code);
-        }
-        function consume(code: Parameters<State>[0]): ReturnType<State> {
-          if (currentOffset() >= tagEnd) {
-            effects.exit('data');
-            return ok(code);
+
+          function consume(code: Parameters<State>[0]): ReturnType<State> {
+            const ended = currentOffset() >= tagEnd;
+            if (ended || markdownLineEnding(code)) {
+              effects.exit('data');
+              if (ended) return ok(code);
+              // Literal text to the compiler, but exempt from the native
+              // resolver that turns spaces before a line ending into a break.
+              token.type = 'htmlTextData';
+              return lineEnding(code);
+            }
+            if (code === null) return nok(code);
+            effects.consume(code);
+            return consume;
           }
-          if (code === null) return nok(code);
+        }
+        // Subtokenizing pairs each source line with one void token ending that
+        // line, so a line ending is always a token of its own.
+        function lineEnding(code: Parameters<State>[0]): ReturnType<State> {
+          effects.enter('lineEnding');
           effects.consume(code);
-          return consume;
+          effects.exit('lineEnding');
+          return next;
+        }
+        function next(code: Parameters<State>[0]): ReturnType<State> {
+          if (currentOffset() >= tagEnd) return ok(code);
+          if (code === null) return nok(code);
+          return start(code);
         }
       },
     });
