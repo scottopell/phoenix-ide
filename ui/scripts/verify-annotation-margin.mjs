@@ -649,6 +649,58 @@ await check('popover: the shortcut help above it closes first', async () => {
   await page.close();
 });
 
+for (const [margin, size] of LAYOUTS) {
+  await check(`${margin}: a blocking question hides the items, takes focus, and gives them back beside question chapters`, async () => {
+    const page = await openStory('product-conversation--ask-navigation', size);
+    const phase = async state => {
+      await page.evaluate(detail => window.dispatchEvent(new CustomEvent('product-conversation-fixture-phase', { detail })), state);
+      await page.waitForTimeout(400);
+      await settle(page);
+    };
+    await phase({ type: 'idle' });
+    await page.locator('#message-input').waitFor();
+    for (const id of ['ask-pending', 'ask-fix']) {
+      const at = await page.evaluate(message => {
+        const paragraph = document.querySelector(`[data-inline-reaction-message="${message}"] .agent-text-block p`);
+        paragraph.scrollIntoView({ block: 'center' });
+        const node = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT).nextNode();
+        const range = document.createRange(); range.setStart(node, 4); range.setEnd(node, 24);
+        const box = range.getClientRects()[0];
+        return { x: box.left, y: box.top + box.height / 2, right: box.right };
+      }, id);
+      await drag(page, { x: at.x + 1, y: at.y }, { x: at.right - 1, y: at.y });
+      await page.locator('[aria-label="Your reaction"]').fill(`Note on ${id}`);
+      await page.locator('.reaction-pill').getByRole('button', { name: 'Add to message' }).click();
+      await settle(page);
+    }
+    assert(await items(page).count() === 2 && await misalignment(page) <= 1, { placed: await items(page).count(), off: await misalignment(page) });
+    const before = await rows(page);
+    if (margin === 'gutter') {
+      await items(page).last().click();
+      await page.locator('.annotation-popover').waitFor();
+    }
+    await phase({
+      type: 'awaiting_user_response', request_id: 'ask-request', ask_message_id: 'ask-pending',
+      questions: [{ header: 'Rebuild', question: 'Online or offline?', options: [{ label: 'Online', description: '' }, { label: 'Offline', description: '' }], multiSelect: false }],
+    });
+    assert(await items(page).count() === 0 && await page.locator('.annotation-popover').count() === 0, 'items outlived the composer');
+    assert(await page.evaluate(() => document.activeElement.closest('.question-panel') !== null), await focusName(page));
+    assert(await page.locator('.conversation-rail .ask-pending').count() === 1, 'no pending question in the rail');
+    const widths = list => list.map(row => row.split(' ')).map(([key, left, , width]) => [key, left, width].join(' ')).join();
+    assert(widths(await rows(page)) === widths(before), { before, during: await rows(page) });
+    await phase({ type: 'idle' });
+    assert(await items(page).count() === 2 && await misalignment(page) <= 1, { returned: await items(page).count(), off: await misalignment(page) });
+    for (const state of ['ask-answered', 'ask-dismissed', 'ask-closed']) {
+      await page.locator(`.conversation-rail .${state}`).first().click();
+      await page.waitForTimeout(500);
+      await settle(page);
+      const off = await items(page).count() > 0 ? await misalignment(page) : 0;
+      assert(off <= 1 && (await metrics(page)).horizontal === 0, { state, off });
+    }
+    await page.close();
+  });
+}
+
 await browser.close();
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exitCode = failures ? 1 : 0;
