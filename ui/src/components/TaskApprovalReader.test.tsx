@@ -208,8 +208,14 @@ describe('TaskApprovalReader feedback action emphasis', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     expect(onApprove).toHaveBeenCalledWith('continue_in_current_conversation');
+  });
 
-    expect(screen.getByRole('button', { name: 'Compact and continue' })).toBeInTheDocument();
+  it('calls onApprove with the compaction choice', () => {
+    const onApprove = vi.fn();
+    renderTaskApprovalReader(undefined, onApprove);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compact and continue' }));
+    expect(onApprove).toHaveBeenCalledExactlyOnceWith('compact_and_continue');
   });
 
   it('clears approving state and shows async approval errors', () => {

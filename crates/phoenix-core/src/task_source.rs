@@ -5,8 +5,7 @@
 //!
 //! - [`TaskSource::Taskmd`] — a filename that parses as `NNNNN-pX-status--slug.md`
 //!   (taskmd 1.0). `id`, `priority`, `status`, and `slug` all come from the
-//!   filename; on approval the worktree's temp branch is renamed to
-//!   `task-{id}-{slug}` and the file's status segment is promoted to
+//!   filename; on approval the file's status segment is promoted to
 //!   `in-progress` if it isn't already.
 //!
 //! - [`TaskSource::PlainMarkdown`] — any other `.md` file. Treated as a free-form

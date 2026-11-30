@@ -12,29 +12,6 @@ use "../conversation-creation/conversation-creation.allium" as creation
 use "../bedrock/bedrock.allium" as bedrock
 use "../git-repository/git-repository.allium" as gitrep
 
-surface FreshWorkConversationProvisioningRequestImport {
-    facing conversation: bedrock/Conversation
-
-    provides:
-        FreshWorkConversationProvisioningRequestImported(
-            source_conversation,
-            target_conversation,
-            target_product_conversation,
-            source_work_scope_id
-        )
-            when bedrock/FreshWorkConversationProvisioningRequested(
-                source_conversation,
-                target_conversation,
-                target_product_conversation,
-                source_work_scope_id
-            )
-
-    @guarantee TypedProvisioningRequestBridge
-        -- The creation profile consumes the exact Bedrock Start-new boundary and
-        -- derives repository context through the named source WorkScope. It never
-        -- copies repository identity onto ProductConversation.
-}
-
 ------------------------------------------------------------
 -- Types
 ------------------------------------------------------------
@@ -182,8 +159,6 @@ config {
 -- next_product_conversation_id(), next_transcript_conversation_id(), creation_profile_ref(), creation_snapshot_codec(), creation_event_codec(), creation_effect_codec()
 -- creation_acceptance_scope(raw_intent), creation_request_id(raw_intent), creation_request_fingerprint(raw_intent)
 -- structurally_valid_intent(intent), normalized_intent(intent), creation_profile_accepting()
--- approved_task_creation_request(source_conversation, target_conversation, target_product_conversation, source_work_scope_id)
--- exact_source_repository_from_work_scope(source_work_scope_id): gitrep/GitRepository?
 -- resolved_repository_kind(observation): RepositoryKind
 -- hidden_repository_for_effect(effect): gitrep/GitRepository
 -- initial_creation_plan(binding), creation_effect_kind(effect): CreationEffectKind
@@ -352,19 +327,6 @@ rule UnavailableProfileRejectedBeforeShell {
     requires: structurally_valid_intent(raw_intent)
     requires: not creation_profile_accepting()
     ensures: CreationProfileAcceptanceRejected(profile_unavailable)
-}
-
-rule ApprovedStartNewUsesOrdinaryDurableCreation {
-    when: FreshWorkConversationProvisioningRequestImported(source_conversation, target_conversation, target_product_conversation, source_work_scope_id)
-    requires: exact_source_repository_from_work_scope(source_work_scope_id) != absent
-    let raw_intent = approved_task_creation_request(source_conversation, target_conversation, target_product_conversation, source_work_scope_id)
-    ensures: ConversationCreationRequested(CreationRequester, raw_intent)
-
-    @guidance
-        -- Start-new reuses durable creation with the target identities
-        -- allocated by Bedrock. Repository context is resolved from the exact source
-        -- WorkScope ID and remains pre-scope evidence until successful worktree
-        -- materialization creates a fresh target WorkScope attachment.
 }
 
 rule InitialCreationPlanDeclaresRepositoryResolutionFirst {

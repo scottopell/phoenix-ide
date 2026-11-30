@@ -93,7 +93,7 @@ THE SYSTEM SHALL record the approval exactly as for **Continue**
 AND SHALL durably record the chosen compaction in the same transaction, before any model request
 AND SHALL compact the conversation through the ordinary continuation and start the successor automatically, regardless of the aggregate's automatic-continuation setting
 AND SHALL keep the same ProductConversation, `WorkScope`, files, and scope-owned resources
-AND SHALL name the approved task and its task file in the committed handoff
+AND SHALL name the approved task and its task file in the handoff generated for that compaction; a revision the user reviews is the user's text
 AND SHALL preserve the chosen compaction across retry and restart
 
 WHEN the user rejects or discards the task

@@ -12576,11 +12576,6 @@ where
             .approved_task_for_continuation(&conv_id, &operation_id)
             .await?
             .map(|task| approved_task_handoff_pointer(&task));
-        let handoff_target = handoff_target.saturating_sub(
-            approved_task_pointer
-                .as_deref()
-                .map_or(0, estimate_text_tokens),
-        );
         let policy = CompactionPolicy::for_coordinator(self.context.is_coordinator);
         let mut continuation_prompt = policy.instruction(&rejected_tool_calls);
         continuation_prompt.push_str(&history.selection_notice(&conv_id));
@@ -12590,7 +12585,13 @@ where
             .saturating_add(CONTINUATION_MIN_HEADROOM_TOKENS)
             .saturating_add(CONTINUATION_SAFETY_MARGIN_TOKENS * 2);
         let next_compaction_input_budget = context_window.saturating_sub(next_compaction_overhead);
-        let handoff_target = handoff_target.min(next_compaction_input_budget);
+        let handoff_target = handoff_target
+            .min(next_compaction_input_budget)
+            .saturating_sub(
+                approved_task_pointer
+                    .as_deref()
+                    .map_or(0, estimate_text_tokens),
+            );
         if handoff_target == 0 {
             let evidence = capacity::InputAccounting::local(
                 successor_request.clone(),
@@ -13453,7 +13454,7 @@ where
                 error: crate::runtime::user_facing_error::UserFacingError::retryable(
                     "Task approval failed",
                     format!(
-                        "Phoenix could not finalise the task: {error}. The conversation stays in approval state — try approving again or abandon."
+                        "Phoenix could not finalise the task: {error}. The conversation stays in approval state — try approving again, request changes, or discard it."
                     ),
                 ),
             });
@@ -14763,8 +14764,7 @@ pub(crate) fn promote_task_status_to_in_progress(
     Ok(result.new_filename)
 }
 
-/// Global mutex serializing the scan-tasks + write + commit sequence.
-/// Task approval is rare; a single mutex is sufficient.
+/// Global mutex serializing fork-resolution Git work.
 pub(crate) static TASK_APPROVAL_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Names the approved task in a handoff. The task file carries the exact plan.
@@ -14803,17 +14803,29 @@ fn promote_approved_task_file(cwd: &Path, task_file: &str) -> Result<(), String>
     ));
     let mut last_error = String::new();
     for _ in 0..APPROVED_TASK_STATUS_ATTEMPTS {
-        match target.try_exists() {
-            Ok(false) => {}
-            Ok(true) => return Err(format!("'{}' already exists", target.display())),
+        // Linking fails when any entry, even a dangling symlink, has the name;
+        // `rename` would replace it.
+        match std::fs::hard_link(&source, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("'{}' already exists", target.display()));
+            }
             Err(error) => {
                 last_error = error.to_string();
                 continue;
             }
         }
-        match std::fs::rename(&source, &target) {
+        match std::fs::remove_file(&source) {
             Ok(()) => return Ok(()),
-            Err(error) => last_error = error.to_string(),
+            Err(error) => {
+                last_error = error.to_string();
+                if let Err(undo) = std::fs::remove_file(&target) {
+                    return Err(format!(
+                        "{last_error}; '{}' also remains: {undo}",
+                        target.display()
+                    ));
+                }
+            }
         }
     }
     Err(last_error)
@@ -21208,6 +21220,24 @@ mod approved_explore_follow_up_tests {
         assert_eq!(std::fs::read_to_string(in_progress).unwrap(), "unrelated");
     }
 
+    #[test]
+    fn task_status_update_never_replaces_a_dangling_symlink() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join("tasks")).unwrap();
+        let ready = "tasks/72004-p1-ready--follow-up.md";
+        let in_progress = cwd.path().join("tasks/72004-p1-in-progress--follow-up.md");
+        std::fs::write(cwd.path().join(ready), "reviewed").unwrap();
+        std::os::unix::fs::symlink("missing", &in_progress).unwrap();
+
+        promote_approved_task_file(cwd.path(), ready).expect_err("occupied target");
+
+        assert!(cwd.path().join(ready).exists());
+        assert_eq!(
+            std::fs::read_link(in_progress).unwrap(),
+            PathBuf::from("missing")
+        );
+    }
+
     #[tokio::test]
     async fn task_status_failure_keeps_the_approval_and_is_reported() {
         let (_tmp, repo_root) = init_repo();
@@ -21351,7 +21381,7 @@ mod approved_explore_follow_up_tests {
                 &mut admitted,
             )
             .await
-            .expect_err("post-Git persistence failure must retire actor");
+            .expect_err("persistence failure must retire actor");
 
         assert!(error.starts_with("approval persistence failed"));
         assert_eq!(
@@ -21915,14 +21945,6 @@ mod context_exhausted_preserves_worktree_tests {
     }
 }
 
-// ============================================================
-// CWD immutability: task 02702
-// ============================================================
-//
-// Verifies that for Managed conversations the Explore worktree is promoted
-// in place at approval time (branch renamed, same path returned) so
-// conv.cwd never changes across the Explore→Work transition.
-
 #[cfg(test)]
 mod approve_task_failure_effect_tests {
     use super::test_git_helpers::{add_explore_worktree, init_repo};
@@ -21936,19 +21958,259 @@ mod approve_task_failure_effect_tests {
     use tokio::sync::mpsc;
 
     #[tokio::test]
+    async fn first_restricted_approval_adopts_work_before_the_next_request() {
+        let (_tmp, repo_root) = init_repo();
+        let conv_id = "restricted-first-approval";
+        let explore_wt = add_explore_worktree(&repo_root, conv_id, "main");
+        std::fs::create_dir_all(explore_wt.join("tasks")).unwrap();
+        let task_file = "tasks/12345-p2-ready--first.md";
+        let plan = "# First\n\nUnique reviewed plan.\n";
+        std::fs::write(explore_wt.join(task_file), plan).unwrap();
+
+        let mut context =
+            ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
+        context.mode_context = Some(ModeContext::Explore {
+            next_taskmd_id_hint: None,
+        });
+        context.resource_authority = crate::work_scope::ResourceAuthority::Restricted;
+        context.work_scope_worktree = Some(explore_wt);
+        let (_event_tx, event_rx) = mpsc::channel(32);
+        let event_tx_dup = mpsc::channel::<Event>(1).0;
+        let storage = Arc::new(InMemoryStorage::new());
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        let mut requests = llm.subscribe_request_count();
+        let mut rt = ConversationRuntime::new(
+            context,
+            ConvState::AwaitingTaskApproval {
+                task_file: task_file.to_string(),
+                title: "First".to_string(),
+                priority: crate::task_source::Priority::P2,
+                plan: plan.to_string(),
+                reviewed_proposal: None,
+            },
+            storage.clone(),
+            llm.clone(),
+            Arc::new(MockToolExecutor::new().with_work_tool("patch")),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx_dup,
+            SseBroadcaster::new(128, 0),
+        )
+        .with_fatal_local_authority_fence(crate::runtime::FatalLocalAuthorityFence::new());
+
+        Box::pin(rt.process_event(Event::TaskApprovalDecided {
+            outcome: TaskApprovalOutcome::Approved {
+                handoff: TaskApprovalHandoff::ContinueInCurrentConversation,
+            },
+        }))
+        .await
+        .expect("first approval");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            requests.wait_for(|count| *count > 0),
+        )
+        .await
+        .expect("model request after approval")
+        .unwrap();
+
+        assert_eq!(
+            rt.context.resource_authority,
+            crate::work_scope::ResourceAuthority::Work
+        );
+        assert!(rt.clearable_names.contains("patch"));
+        let recorded = llm.recorded_requests();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].tool_availability.is_callable("patch"));
+        assert!(format!("{:?}", recorded[0].messages).contains("Unique reviewed plan."));
+    }
+
+    async fn database_runtime(
+        worktree: &Path,
+        state: ConvState,
+        db: &crate::db::Database,
+        llm: Arc<MockLlmClient>,
+    ) -> (
+        ConversationRuntime<
+            crate::runtime::traits::DatabaseStorage,
+            Arc<MockLlmClient>,
+            Arc<MockToolExecutor>,
+        >,
+        mpsc::Receiver<Event>,
+    ) {
+        let last_sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence_id), 0) FROM messages
+             WHERE conversation_id = 'compact-e2e'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let mut context = ConvContext::new(
+            "compact-e2e",
+            worktree.to_path_buf(),
+            "test-model",
+            200_000,
+            16_384,
+        );
+        context.mode_context = Some(ModeContext::Explore {
+            next_taskmd_id_hint: None,
+        });
+        context.work_scope_worktree = Some(worktree.to_path_buf());
+        let (_unused_tx, event_rx) = mpsc::channel(8);
+        let (event_tx, delivered) = mpsc::channel(8);
+        let runtime = ConversationRuntime::new(
+            context,
+            state,
+            crate::runtime::traits::DatabaseStorage::new(db.clone()),
+            llm,
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx,
+            SseBroadcaster::new(128, last_sequence),
+        )
+        .with_fatal_local_authority_fence(crate::runtime::FatalLocalAuthorityFence::new());
+        (runtime, delivered)
+    }
+
+    async fn compact_fixture(worktree: &Path, pending: &ConvState) -> crate::db::Database {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let conversation = db
+            .create_conversation_with_project(
+                "compact-e2e",
+                "compact-e2e",
+                worktree.to_str().unwrap(),
+                true,
+                None,
+                Some("test-model"),
+                None,
+                &crate::db::ConvMode::Explore {
+                    worktree_path: Some(
+                        crate::db::NonEmptyString::new(worktree.display().to_string()).unwrap(),
+                    ),
+                    next_taskmd_id_hint: None,
+                },
+                None,
+                None,
+                None,
+                phoenix_core::llm_language::LlmLanguage::default(),
+            )
+            .await
+            .unwrap();
+        db.set_auto_continue_on_context_exhaustion(
+            &conversation.product_conversation_id,
+            phoenix_core::domain::product_conversation::AutoContinueOnContextExhaustion::Disabled,
+        )
+        .await
+        .unwrap();
+        db.update_conversation_state("compact-e2e", pending)
+            .await
+            .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn compact_and_continue_survives_restart_and_admits_the_chosen_operation() {
+        let (_tmp, repo_root) = init_repo();
+        let worktree = add_explore_worktree(&repo_root, "compact-e2e", "main");
+        std::fs::create_dir_all(worktree.join("tasks")).unwrap();
+        let task_file = "tasks/12345-p2-ready--compact.md";
+        std::fs::write(worktree.join(task_file), "# Compact\n").unwrap();
+        let pending = ConvState::AwaitingTaskApproval {
+            task_file: task_file.to_string(),
+            title: "Compact".to_string(),
+            priority: crate::task_source::Priority::P2,
+            plan: "# Compact\n".to_string(),
+            reviewed_proposal: None,
+        };
+        let db = compact_fixture(&worktree, &pending).await;
+
+        let (mut approving, _) = database_runtime(
+            &worktree,
+            pending,
+            &db,
+            Arc::new(MockLlmClient::new("test-model")),
+        )
+        .await;
+        Box::pin(approving.process_event(Event::TaskApprovalDecided {
+            outcome: TaskApprovalOutcome::Approved {
+                handoff: TaskApprovalHandoff::CompactAndContinue,
+            },
+        }))
+        .await
+        .expect("approval");
+        let ConvState::AwaitingContinuation { request } = approving.state.clone() else {
+            panic!("compaction replaces the next ordinary turn");
+        };
+        drop(approving);
+
+        let persisted = db.get_conversation("compact-e2e").await.unwrap().state;
+        assert_eq!(
+            persisted,
+            ConvState::AwaitingContinuation {
+                request: request.clone()
+            }
+        );
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        llm.queue_response(phoenix_llm::LlmResponse {
+            provider_replay: None,
+            content: vec![phoenix_llm::ContentBlock::text("summary".to_string())],
+            end_turn: true,
+            usage: phoenix_llm::Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+        let (mut resumed, mut delivered) =
+            database_runtime(&worktree, persisted, &db, llm.clone()).await;
+        Box::pin(resumed.execute_effect(Effect::RequestContinuation {
+            request: request.clone(),
+        }))
+        .await
+        .unwrap();
+        resumed.llm_task_handle.take().unwrap().await.unwrap();
+        let event = delivered.try_recv().unwrap();
+        assert!(
+            matches!(event, Event::ContinuationResponse { .. }),
+            "{event:?}"
+        );
+        Box::pin(resumed.process_event(event))
+            .await
+            .expect("summary commit");
+
+        assert_eq!(llm.recorded_requests().len(), 1);
+        let committed = db.get_conversation("compact-e2e").await.unwrap().state;
+        let ConvState::ContextExhausted { summary } = committed else {
+            panic!("summary must commit: {committed:?}");
+        };
+        assert!(summary.contains(task_file));
+        let admitted: String = sqlx::query_scalar(
+            "SELECT operation_id FROM automatic_continuation_admissions
+             WHERE predecessor_conversation_id = 'compact-e2e'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(admitted, request.operation_id);
+    }
+
+    #[tokio::test]
     async fn approval_persistence_failure_retires_actor() {
         let (_tmp, repo_root) = init_repo();
         let conv_id = "approval-persistence-failure";
-        let base_branch = "main";
-        let explore_wt = add_explore_worktree(&repo_root, conv_id, base_branch);
+        let explore_wt = add_explore_worktree(&repo_root, conv_id, "main");
         let tasks_dir = explore_wt.join("tasks");
         std::fs::create_dir_all(&tasks_dir).unwrap();
         let task_filename = "12345-p2-ready--persist-failure.md";
         std::fs::write(tasks_dir.join(task_filename), "# Persist failure\n").unwrap();
 
-        let mut context =
-            ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
-        context.desired_base_branch = Some(base_branch.to_string());
+        let context = ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
         let storage = Arc::new(InMemoryStorage::new());
@@ -21982,7 +22244,7 @@ mod approve_task_failure_effect_tests {
             },
         }))
         .await
-        .expect_err("post-Git persistence failure must retire actor");
+        .expect_err("persistence failure must retire actor");
 
         assert_eq!(
             rt.recovery_disposition,
@@ -21994,17 +22256,14 @@ mod approve_task_failure_effect_tests {
     async fn approval_failure_does_not_dispatch_llm() {
         let (_tmp, repo_root) = init_repo();
         let conv_id = "collision-effect-1";
-        let base_branch = "main";
-        let explore_wt = add_explore_worktree(&repo_root, conv_id, base_branch);
+        let explore_wt = add_explore_worktree(&repo_root, conv_id, "main");
         let tasks_dir = explore_wt.join("tasks");
         std::fs::create_dir_all(&tasks_dir).unwrap();
         let task_filename = "12345-p2-ready--fix-the-login-bug.md";
         std::fs::write(tasks_dir.join(task_filename), "# Fix\n").unwrap();
         std::fs::remove_file(tasks_dir.join(task_filename)).unwrap();
 
-        let mut context =
-            ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
-        context.desired_base_branch = Some(base_branch.to_string());
+        let context = ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
         let llm = Arc::new(MockLlmClient::new("test-model"));
@@ -22053,10 +22312,6 @@ mod approve_task_failure_effect_tests {
         );
     }
 }
-
-// ============================================================
-// Plain-markdown task files (task 13009)
-// ============================================================
 
 // ============================================================
 // Explore prompt cache shape across tool loops

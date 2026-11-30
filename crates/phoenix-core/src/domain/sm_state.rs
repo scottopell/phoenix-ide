@@ -2813,8 +2813,6 @@ pub struct ConvContext {
     pub explore_bash: ExploreBashCapability,
     /// Maximum LLM turns for this conversation (0 = unlimited, for parent conversations)
     pub max_turns: u32,
-    /// Desired base branch for Managed mode (set at creation, consumed at task approval)
-    pub desired_base_branch: Option<String>,
     /// Mode category for transition-level guards (defense-in-depth behind tool registry)
     pub mode: ModeKind,
     /// Resource namespace for this runtime. Ordinary conversations carry a
@@ -2886,7 +2884,6 @@ impl ConvContext {
             mode_context: None,
             explore_bash: ExploreBashCapability::Unavailable,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: crate::work_scope::ResourceScopeKey::Work(
                 crate::work_scope::WorkScopeId::new(),
@@ -2976,7 +2973,6 @@ impl ConvContext {
             mode_context: None,
             explore_bash: ExploreBashCapability::Unavailable,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: crate::work_scope::ResourceScopeKey::Work(
                 crate::work_scope::WorkScopeId::new(),

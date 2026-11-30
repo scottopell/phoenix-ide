@@ -23,7 +23,6 @@ pub(crate) struct GitStartPoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GitStartError {
     BranchNotFound(String),
-    DetachedHead,
     Git(String),
 }
 
@@ -33,12 +32,6 @@ impl std::fmt::Display for GitStartError {
             Self::BranchNotFound(branch) => {
                 write!(f, "Branch '{branch}' not found locally or at origin")
             }
-            Self::DetachedHead => write!(
-                f,
-                "Cannot determine the base branch for this approval (the conversation didn't \
-                 record one and the repository is on a detached HEAD). Re-create the \
-                 conversation with an explicit base branch."
-            ),
             Self::Git(message) => f.write_str(message),
         }
     }
