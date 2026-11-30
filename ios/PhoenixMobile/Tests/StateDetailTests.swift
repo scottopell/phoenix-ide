@@ -5,37 +5,222 @@ import XCTest
 
 @MainActor
 final class StateDetailTests: XCTestCase {
-    func testToolText() {
-        XCTAssertEqual(StateDetailText.tool(name: "keyword_search", pending: 1), "Running keyword search")
-        XCTAssertEqual(StateDetailText.tool(name: "bash", pending: 3), "3 tools pending")
-    }
+    // MARK: - One value for every state, mode and working flag
 
-    func testUnrecognizedStateNeverShowsItsTypeName() {
-        let state: JSONValue = .object(["type": .string("made_up_state")])
-        XCTAssertEqual(ConversationState.parse(state), .other(type: "made_up_state"))
-        XCTAssertEqual(
-            StateDetailText.unrecognized(presentationMode: "working", agentWorking: true, state: state),
-            .working("Working…"))
-        XCTAssertEqual(
-            StateDetailText.unrecognized(presentationMode: "needs_action", agentWorking: false, state: state),
-            .needsAction(title: "Action needed", footnote: "Handle this from the web UI."))
-        XCTAssertEqual(
-            StateDetailText.unrecognized(presentationMode: "error", agentWorking: false, state: state),
-            .error("Something went wrong. See the web UI."))
-        for mode in ["idle", "done", ""] {
-            XCTAssertEqual(
-                StateDetailText.unrecognized(presentationMode: mode, agentWorking: false, state: state),
-                .none)
+    private static let modes = ["idle", "working", "needs_action", "error", "done", "", "future_mode"]
+
+    private static let workingLine = StateDetail.working(.status("Working…"), completed: nil)
+    private static let exhausted = StateDetail.card(.needsAction(
+        icon: "arrow.triangle.2.circlepath", title: "Context exhausted", detail: "some_summary",
+        footnote: "Continue this work from the web UI."))
+    private static let actionNeeded = StateDetail.card(.needsAction(
+        icon: "person.crop.circle.badge.exclamationmark", title: "Action needed", detail: nil,
+        footnote: "Handle this from the web UI."))
+    private static let somethingWrong = StateDetail.card(.error(
+        "Something went wrong. See the web UI.", dismissible: false))
+
+    private struct Row {
+        var state: ConversationState
+        var quiet: StateDetail
+        var working: StateDetail
+        /// Modes in which neither of the above is shown.
+        var byMode: [String: StateDetail] = [:]
+
+        init(_ state: ConversationState, _ always: StateDetail, byMode: [String: StateDetail] = [:]) {
+            self.init(state, quiet: always, working: always, byMode: byMode)
+        }
+
+        init(
+            _ state: ConversationState, quiet: StateDetail, working: StateDetail,
+            byMode: [String: StateDetail] = [:]
+        ) {
+            self.state = state
+            self.quiet = quiet
+            self.working = working
+            self.byMode = byMode
         }
     }
 
-    func testServerMessageIsVerbatim() {
-        let state: JSONValue = .object([
-            "type": .string("made_up_state"), "message": .string("tool_call failed"),
-        ])
+    private static let question = UserQuestion(
+        question: "which_one?", header: "", options: [], multiSelect: false)
+
+    private static func status(_ text: String) -> StateDetail {
+        .working(.status(text), completed: nil)
+    }
+
+    private static let rows: [Row] = [
+        Row(.idle, quiet: .none, working: workingLine),
+        Row(.awaitingLlm, quiet: .none, working: workingLine),
+        Row(.awaitingContinuation, quiet: .none, working: workingLine),
+        Row(.terminal, quiet: .none, working: workingLine),
+        Row(.llmRequesting(attempt: 1), status("Thinking…")),
+        Row(.llmRequesting(attempt: 3), status("Thinking… (attempt 3)")),
+        Row(
+            .serverOverloadRetrying(attempt: 2, maxAttempts: 5, retryAt: nil, continuationTarget: false),
+            .working(.overloadRetry(attempt: 2, maxAttempts: 5, retryAt: nil), completed: nil)),
+        Row(
+            .toolExecuting(toolName: "keyword_search", pendingCount: 1, completedCount: 0),
+            .working(.tool("Running keyword search"), completed: nil)),
+        Row(
+            .toolExecuting(toolName: "bash", pendingCount: 3, completedCount: 2),
+            .working(.tool("3 tools pending"), completed: "2 done")),
+        Row(
+            .awaitingSubAgents(pendingCount: 3, completedCount: 1),
+            status("Sub-agents: 1 done, 3 running")),
+        Row(
+            .awaitingUserResponse(questions: [question], requestId: "r"),
+            .card(.questions([question], requestId: "r"))),
+        Row(
+            .awaitingUserResponse(questions: [], requestId: "r"),
+            .card(.emptyQuestions(requestId: "r"))),
+        Row(
+            .awaitingTaskApproval(title: "a_title", priority: "p1", plan: "a_plan"),
+            .card(.taskApproval(title: "a_title", priority: "p1", plan: "a_plan"))),
+        Row(.awaitingRecovery(message: "server_said"), status("server_said")),
+        Row(.provisioning(jobId: "job"), status("Preparing conversation…")),
+        Row(.error(message: "tool_call failed", kind: .unknown),
+            .card(.error("tool_call failed", dismissible: true))),
+        Row(.creationFailed(message: "no_disk"), .card(.error("no_disk", dismissible: false))),
+        Row(.contextExhausted(summary: "some_summary"), exhausted, byMode: ["done": .none]),
+        Row(.cancelling, status("Cancelling…")),
+        Row(.cancellingTool, status("Cancelling…")),
+        Row(.cancellingSubAgents, status("Cancelling…")),
+        Row(.handedOff(successorConversationId: "next"), .openConversation("next")),
+        Row(.handedOff(successorConversationId: nil), .none),
+        Row(
+            .other(type: "made_up_state"), quiet: .none, working: workingLine,
+            byMode: ["needs_action": actionNeeded, "error": somethingWrong]),
+        Row(
+            .unknown, quiet: .none, working: workingLine,
+            byMode: ["needs_action": actionNeeded, "error": somethingWrong]),
+    ]
+
+    func testEveryStateModeAndWorkingFlagShowsExactlyOneValue() {
+        for row in Self.rows {
+            for mode in Self.modes {
+                for working in [false, true] {
+                    XCTAssertEqual(
+                        StateDetail.resolve(
+                            state: row.state, presentationMode: mode, agentWorking: working,
+                            payload: .object(["type": .string("made_up_state")])),
+                        row.byMode[mode] ?? (working ? row.working : row.quiet),
+                        "\(row.state) / \(mode) / \(working)")
+                }
+            }
+        }
+    }
+
+    func testTheTableCoversEveryState() {
+        // Exhaustive, so a new state does not compile until it is named here.
+        func name(_ state: ConversationState) -> String {
+            switch state {
+            case .idle: "idle"
+            case .awaitingLlm: "awaitingLlm"
+            case .llmRequesting: "llmRequesting"
+            case .serverOverloadRetrying: "serverOverloadRetrying"
+            case .toolExecuting: "toolExecuting"
+            case .awaitingSubAgents: "awaitingSubAgents"
+            case .awaitingContinuation: "awaitingContinuation"
+            case .awaitingUserResponse: "awaitingUserResponse"
+            case .awaitingTaskApproval: "awaitingTaskApproval"
+            case .awaitingRecovery: "awaitingRecovery"
+            case .provisioning: "provisioning"
+            case .error: "error"
+            case .creationFailed: "creationFailed"
+            case .contextExhausted: "contextExhausted"
+            case .cancelling: "cancelling"
+            case .cancellingTool: "cancellingTool"
+            case .cancellingSubAgents: "cancellingSubAgents"
+            case .terminal: "terminal"
+            case .handedOff: "handedOff"
+            case .other: "other"
+            case .unknown: "unknown"
+            }
+        }
+        XCTAssertEqual(Set(Self.rows.map { name($0.state) }).count, 21)
+    }
+
+    func testUnrecognizedErrorShowsTheServerMessageVerbatim() {
+        for state in [ConversationState.other(type: "made_up_state"), .unknown] {
+            XCTAssertEqual(
+                StateDetail.resolve(
+                    state: state, presentationMode: "error", agentWorking: false,
+                    payload: .object(["message": .string("tool_call failed")])),
+                .card(.error("tool_call failed", dismissible: false)))
+        }
+    }
+
+    func testLineText() throws {
+        let now = try XCTUnwrap(ServerTimestamp.parse("2026-01-01T00:00:00Z"))
+        XCTAssertEqual(StateDetail.Line.tool("a").text(now: now), "a")
+        XCTAssertEqual(StateDetail.Line.status("b").text(now: now), "b")
         XCTAssertEqual(
-            StateDetailText.unrecognized(presentationMode: "error", agentWorking: false, state: state),
-            .error("tool_call failed"))
+            StateDetail.Line.overloadRetry(attempt: 2, maxAttempts: 5, retryAt: nil).text(now: now),
+            "Model overloaded… (attempt 2/5)")
+        XCTAssertEqual(
+            StateDetail.Line.overloadRetry(
+                attempt: 2, maxAttempts: 5, retryAt: "2026-01-01T00:00:09Z").text(now: now),
+            "Model overloaded… (attempt 2/5) — retrying in 9s")
+    }
+
+    func testCardWords() {
+        let words: [(String, String)] = [
+            (StateCardText.openConversation, "Open new conversation"),
+            (StateCardText.errorTitle, "Agent error"),
+            (StateCardText.unrecognizedError, "Something went wrong. See the web UI."),
+            (StateCardText.dismissError, "Dismiss error"),
+            (StateCardText.emptyTitle, "The agent is waiting for a response"),
+            (StateCardText.emptyDetail, "The question payload is empty. Dismiss it to unblock the conversation."),
+            (StateCardText.dismissQuestion, "Dismiss question"),
+            (StateCardText.emptyConfirm, "Dismiss this unanswered prompt?"),
+            (StateCardText.emptyOffline, "Offline — dismissal needs a connection and is never queued."),
+            (StateCardText.taskTitle, "Task plan awaiting approval"),
+            (StateCardText.untitledTask, "(untitled task)"),
+            (StateCardText.showFullPlan, "Show full plan"),
+            (StateCardText.showLess, "Show less"),
+            (StateCardText.feedbackPrompt, "What should change?"),
+            (StateCardText.reject, "Reject"),
+            (StateCardText.requestChanges, "Request changes"),
+            (StateCardText.sendChanges, "Send changes"),
+            (StateCardText.approve, "Approve…"),
+            (StateCardText.approveHere, "Start here"),
+            (StateCardText.approveFresh, "New chat"),
+            (StateCardText.taskOffline, "Offline — approval needs a connection and is never queued."),
+            (StateCardText.rejectConfirm, "Reject this task plan?"),
+            (StateCardText.rejectPlan, "Reject plan"),
+            (StateCardText.questionTitle(count: 1), "The agent asked a question"),
+            (StateCardText.questionTitle(count: 4), "The agent asked 4 questions"),
+            (StateCardText.dismissQuestions, "Dismiss"),
+            (StateCardText.sendAnswers, "Send answers"),
+            (StateCardText.questionOffline, "Offline — answering needs a connection and is never queued."),
+            (StateCardText.questionConfirm, "Dismiss without answering? The conversation will return to idle."),
+            (StateCardText.questionConfirmButton, "Dismiss questions"),
+            (StateCardText.selectAll, "select all that apply"),
+            (StateCardText.other, "Other…"),
+            (StateCardText.answerPrompt, "Your answer"),
+        ]
+        for (shown, expected) in words { XCTAssertEqual(shown, expected) }
+    }
+
+    func testACardKeepsItsIdentityOnlyForTheSameRequest() {
+        func identity(_ requestId: String?, _ text: String) -> AnyHashable {
+            StateDetail.Card.questions(
+                [UserQuestion(question: text, header: "", options: [], multiSelect: false)],
+                requestId: requestId).identity
+        }
+        XCTAssertEqual(identity("a", "x"), identity("a", "y"))
+        XCTAssertNotEqual(identity("a", "x"), identity("b", "x"))
+        XCTAssertNotEqual(identity(nil, "x"), identity(nil, "y"))
+        XCTAssertEqual(
+            StateDetail.Card.taskApproval(title: "a", priority: "", plan: "").identity,
+            StateDetail.Card.taskApproval(title: "b", priority: "", plan: "").identity)
+        let cards: [StateDetail.Card] = [
+            .questions([], requestId: nil), .emptyQuestions(requestId: nil),
+            .taskApproval(title: "", priority: "", plan: ""),
+            .needsAction(icon: "", title: "", detail: nil, footnote: ""),
+            .error("", dismissible: true),
+        ]
+        XCTAssertEqual(Set(cards.map(\.identity)).count, cards.count)
     }
 
     // MARK: - Bounded card
@@ -57,7 +242,7 @@ final class StateDetailTests: XCTestCase {
     }
 
     func testTallCardsStayBoundedAndScrollToTheirEnd() throws {
-        for card in FixtureBoundedCard.allCases {
+        for card in [FixtureBoundedCard.questions, .plan, .error] {
             let host = Host(
                 state: card.state, mode: card == .error ? "error" : "needs_action",
                 size: CGSize(width: 320, height: 260), type: .accessibility5)
@@ -70,6 +255,54 @@ final class StateDetailTests: XCTestCase {
             let composer = try XCTUnwrap(host.composerFrame, card.rawValue)
             XCTAssertLessThanOrEqual(composer.maxY, 261, card.rawValue)
             XCTAssertGreaterThanOrEqual(composer.minY, 129, card.rawValue)
+        }
+    }
+
+    /// Nothing but the reveal moves this card: it holds no text field.
+    func testTheFocusedFieldIsRevealedAndStaysRevealedWhenTheCardShrinks() throws {
+        struct Content: View {
+            let focused: Bool
+            @Environment(\.revealInStateCard) private var reveal
+
+            var body: some View {
+                VStack(spacing: 0) {
+                    Color.gray.frame(height: 600)
+                    Color.red.frame(height: 40).id("field")
+                    Color.gray.frame(height: 600)
+                }
+                .onChange(of: focused, initial: true) { reveal(focused ? "field" : nil) }
+            }
+        }
+        func view(available: CGFloat, focused: Bool) -> AnyView {
+            AnyView(VStack(spacing: 0) {
+                BoundedStateCard(availableHeight: available) { Content(focused: focused) }
+                Spacer(minLength: 0)
+            })
+        }
+        let controller = UIHostingController(rootView: view(available: 500, focused: false))
+        controller.safeAreaRegions = []
+        let size = CGSize(width: 320, height: 568)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        window.rootViewController = controller
+        window.isHidden = false
+        func settle() {
+            for _ in 0..<10 {
+                controller.view.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+        func find(_ view: UIView) -> UIScrollView? {
+            (view as? UIScrollView) ?? view.subviews.lazy.compactMap(find).first
+        }
+        settle()
+        let scroll = try XCTUnwrap(find(controller.view))
+        XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
+        for available in [500.0, 260.0] {
+            controller.rootView = view(available: available, focused: true)
+            settle()
+            XCTAssertEqual(scroll.bounds.height, available / 2, accuracy: 1)
+            XCTAssertLessThanOrEqual(scroll.contentOffset.y, 601, "\(available)")
+            XCTAssertGreaterThanOrEqual(scroll.bounds.maxY, 639, "\(available)")
         }
     }
 

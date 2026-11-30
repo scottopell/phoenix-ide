@@ -323,7 +323,7 @@ struct FixtureListScreen: View {
 }
 
 enum FixtureBoundedCard: String, CaseIterable {
-    case questions, plan, error
+    case questions, plan, error, question, shortPlan
 
     var state: ConversationState {
         switch self {
@@ -344,6 +344,18 @@ enum FixtureBoundedCard: String, CaseIterable {
             .awaitingTaskApproval(
                 title: "Bound the card", priority: "p1",
                 plan: String(repeating: "A long plan step that wraps over several lines. ", count: 12))
+        // These two fit the card's height limit on a phone, and overflow it
+        // once the available height shrinks.
+        case .question:
+            .awaitingUserResponse(
+                questions: [UserQuestion(
+                    question: "One fixture question?",
+                    header: "Topic",
+                    options: [.init(label: "Only", description: "The only choice")],
+                    multiSelect: true)],
+                requestId: "fixture-one")
+        case .shortPlan:
+            .awaitingTaskApproval(title: "A short task", priority: "p1", plan: "One step.")
         case .error:
             .error(
                 message: String(repeating: "A long error message from the server. ", count: 8),
@@ -352,15 +364,34 @@ enum FixtureBoundedCard: String, CaseIterable {
     }
 }
 
+/// How the card is wrapped. The wrappers other than the product's drop what the
+/// user entered when the fit changes; the survival test proves it can tell.
+enum FixtureCardWrapper: String {
+    case product, conditional, fits
+
+    static let current: FixtureCardWrapper = {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "-fixture-wrapper"),
+              arguments.indices.contains(index + 1)
+        else { return .product }
+        return FixtureCardWrapper(rawValue: arguments[index + 1]) ?? .product
+    }()
+}
+
 struct FixtureBoundedCardScreen: View {
     @State private var card = FixtureBoundedCard.questions
     @State private var heightLimit: CGFloat = .infinity
     @State private var draft = ""
+    @State private var cardHeight: CGFloat = 0
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         GeometryReader { proxy in
             screen(available: proxy.size.height)
         }
+        // Without this the keyboard alone makes the control wrappers lose the
+        // field while it is being typed in, before the test gets to shrink.
+        .ignoresSafeArea(FixtureCardWrapper.current == .product ? [] : .keyboard)
         .navigationTitle("Bounded card")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -372,13 +403,43 @@ struct FixtureBoundedCardScreen: View {
                     Button(value.rawValue) { card = value }
                         .accessibilityIdentifier("fixture.card.\(value.rawValue)")
                 }
+            }
+            .font(.system(size: 12))
+            HStack {
                 Button("shrink") { heightLimit = 260 }
                     .accessibilityIdentifier("fixture.shrink")
                 Button("restore") { heightLimit = .infinity }
                     .accessibilityIdentifier("fixture.restore")
+                Button("hide keyboard") {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
+                .accessibilityIdentifier("fixture.hideKeyboard")
+                Text("\(Int(cardHeight.rounded()))/\(Int(contentHeight.rounded()))")
+                    .accessibilityIdentifier("fixture.cardHeights")
             }
             .font(.system(size: 12))
             Spacer(minLength: 0)
+            wrapped(available: min(available, heightLimit))
+                .background(GeometryReader { geometry in
+                    Color.clear
+                        .onAppear { cardHeight = geometry.size.height }
+                        .onChange(of: geometry.size.height) { cardHeight = geometry.size.height }
+                })
+                .onPreferenceChange(StateCardHeightKey.self) { contentHeight = $0 }
+            ComposerInputRow(
+                draft: $draft, isOnline: true, canSend: false, showsCancel: false,
+                onSend: {}, onCancel: {}, attachmentControl: AnyView(EmptyView()))
+        }
+    }
+}
+
+extension FixtureBoundedCardScreen {
+    @ViewBuilder
+    func wrapped(available: CGFloat) -> some View {
+        let height = max(120, available * 0.5)
+        switch FixtureCardWrapper.current {
+        case .product:
             StateDetailBody(
                 state: card.state,
                 presentationMode: card == .error ? "error" : "needs_action",
@@ -387,12 +448,38 @@ struct FixtureBoundedCardScreen: View {
                 acceptsActions: true,
                 busy: false,
                 convState: nil,
-                availableHeight: min(available, heightLimit),
+                availableHeight: available,
                 resolveNavigation: FixtureNavigationResolver.resolve,
                 onAction: { _ in })
-            ComposerInputRow(
-                draft: $draft, isOnline: true, canSend: false, showsCancel: false,
-                onSend: {}, onCancel: {}, attachmentControl: AnyView(EmptyView()))
+        case .conditional:
+            if height > 130 {
+                rawCard
+            } else {
+                ScrollView { rawCard }.frame(height: height)
+            }
+        case .fits:
+            ViewThatFits(in: .vertical) {
+                rawCard
+                ScrollView { rawCard }
+            }
+            .frame(maxHeight: height)
+        }
+    }
+
+    @ViewBuilder
+    private var rawCard: some View {
+        switch card.state {
+        case .awaitingUserResponse(let questions, _):
+            QuestionCardBody(
+                questions: questions, isOnline: true, acceptsActions: true, busy: false,
+                onAnswer: { _ in }, onDismiss: {})
+        case .awaitingTaskApproval(let title, let priority, let plan):
+            TaskApprovalCardBody(
+                title: title, priority: priority, plan: plan, isOnline: true,
+                acceptsActions: true, busy: false, onReject: {}, onFeedback: { _ in },
+                onApproveHere: {}, onApproveFresh: {})
+        default:
+            EmptyView()
         }
     }
 }

@@ -54,9 +54,7 @@ struct QuestionCardBody: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Label(
-                    questions.count == 1
-                        ? "The agent asked a question"
-                        : "The agent asked \(questions.count) questions",
+                    StateCardText.questionTitle(count: questions.count),
                     systemImage: "questionmark.bubble")
                     .font(.callout.bold())
                 Spacer()
@@ -70,7 +68,7 @@ struct QuestionCardBody: View {
             }
 
             HStack(spacing: 10) {
-                Button("Dismiss") {
+                Button(StateCardText.dismissQuestions) {
                     confirmDismiss = true
                 }
                 .font(.callout)
@@ -78,7 +76,7 @@ struct QuestionCardBody: View {
 
                 Spacer()
 
-                Button("Send answers") {
+                Button(StateCardText.sendAnswers) {
                     if let answers = encodedAnswers {
                         onAnswer(answers)
                         // Selections deliberately kept: on success the state
@@ -92,7 +90,7 @@ struct QuestionCardBody: View {
             }
 
             if !isOnline {
-                Text("Offline — answering needs a connection and is never queued.")
+                Text(StateCardText.questionOffline)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -107,10 +105,10 @@ struct QuestionCardBody: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .confirmationDialog(
-            "Dismiss without answering? The conversation will return to idle.",
+            StateCardText.questionConfirm,
             isPresented: $confirmDismiss, titleVisibility: .visible
         ) {
-            Button("Dismiss questions", role: .destructive) {
+            Button(StateCardText.questionConfirmButton, role: .destructive) {
                 onDismiss()
             }
         }
@@ -131,7 +129,7 @@ struct QuestionCardBody: View {
                         .clipShape(Capsule())
                 }
                 if question.multiSelect {
-                    Text("select all that apply")
+                    Text(StateCardText.selectAll)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -163,7 +161,7 @@ struct QuestionCardBody: View {
                         .font(.callout)
                         .foregroundStyle(otherRevealed.contains(question.question)
                             ? Color.accentColor : Color.secondary)
-                    Text("Other…")
+                    Text(StateCardText.other)
                         .font(.callout)
                         .foregroundStyle(.primary)
                 }
@@ -171,7 +169,7 @@ struct QuestionCardBody: View {
             .buttonStyle(.plain)
             if otherRevealed.contains(question.question) {
                 TextField(
-                    "Your answer",
+                    StateCardText.answerPrompt,
                     text: Binding(
                         get: { otherTexts[question.question] ?? "" },
                         set: { otherTexts[question.question] = $0 }),
@@ -180,10 +178,11 @@ struct QuestionCardBody: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.callout)
                     .accessibilityIdentifier("state.questionOther")
-                    .id(question.question)
+                    // The section already has the question itself as its id.
+                    .id("other:" + question.question)
                     .focused($focusedOther, equals: question.question)
                     .onChange(of: focusedOther) { _, focused in
-                        reveal(focused.map { AnyHashable($0) })
+                        reveal(focused.map { AnyHashable("other:" + $0) })
                     }
             }
         }

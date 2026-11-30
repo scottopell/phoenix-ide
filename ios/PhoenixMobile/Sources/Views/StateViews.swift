@@ -59,7 +59,7 @@ struct ErrorStateCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Agent error", systemImage: "exclamationmark.triangle.fill")
+            Label(StateCardText.errorTitle, systemImage: "exclamationmark.triangle.fill")
                 .font(.callout.bold())
                 .foregroundStyle(.red)
             Text(message)
@@ -68,7 +68,7 @@ struct ErrorStateCard: View {
             if dismissible {
                 HStack {
                     Spacer()
-                    Button("Dismiss error", action: onDismiss)
+                    Button(StateCardText.dismissError, action: onDismiss)
                         .font(.callout.bold())
                         .disabled(dismissDisabled)
                 }
@@ -84,38 +84,6 @@ struct ErrorStateCard: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .accessibilityIdentifier("state.error")
-    }
-}
-
-/// Status wording that never exposes a protocol identifier (REQ-IOS-011).
-/// Text supplied by the server is shown verbatim.
-enum StateDetailText {
-    enum Unrecognized: Equatable {
-        case none
-        case working(String)
-        case needsAction(title: String, footnote: String)
-        case error(String)
-    }
-
-    static let unrecognizedError = "Something went wrong. See the web UI."
-
-    static func tool(name: String, pending: Int) -> String {
-        pending == 1
-            ? "Running \(name.replacingOccurrences(of: "_", with: " "))"
-            : "\(pending) tools pending"
-    }
-
-    static func unrecognized(
-        presentationMode: String, agentWorking: Bool, state: JSONValue?
-    ) -> Unrecognized {
-        if presentationMode == "error" {
-            return .error(StateDetailBody.fallbackErrorMessage(type: "", state: state))
-        }
-        if presentationMode == "needs_action" {
-            return .needsAction(
-                title: "Action needed", footnote: "Handle this from the web UI.")
-        }
-        return agentWorking ? .working("Working…") : .none
     }
 }
 
@@ -171,7 +139,8 @@ struct BoundedStateCard<Content: View>: View {
     }
 }
 
-private struct StateCardHeightKey: PreferenceKey {
+/// The full height of the card inside a `BoundedStateCard`.
+struct StateCardHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
@@ -208,11 +177,6 @@ struct StateDetailView: View {
     }
 }
 
-private struct QuestionPresentationIdentity: Hashable {
-    let requestId: String?
-    let legacyQuestions: [UserQuestion]
-}
-
 struct StateDetailBody: View {
     let state: ConversationState
     let presentationMode: String
@@ -226,72 +190,69 @@ struct StateDetailBody: View {
     let onAction: (ConversationAction) -> Void
     @State private var confirmEmptyQuestionDismissal = false
 
+    private var detail: StateDetail {
+        .resolve(
+            state: state, presentationMode: presentationMode,
+            agentWorking: agentWorking, payload: convState)
+    }
+
     var body: some View {
-        switch state {
-        case .toolExecuting(let toolName, let pending, let completed):
-            workingRow {
+        switch detail {
+        case .none:
+            EmptyView()
+        case .working(let line, let completed):
+            WorkingStateRow {
                 HStack(spacing: 4) {
-                    Text(StateDetailText.tool(name: toolName, pending: pending))
-                        .font(.caption.bold())
-                    // Queue depth per REQ-API-011: evidence of progress.
-                    Text(completed > 0 ? "\(completed) done" : "")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    lineView(line)
+                    if let completed {
+                        Text(completed)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
+        case .card(let card):
+            BoundedStateCard(availableHeight: availableHeight) { cardView(card) }
+                .id(card.identity)
+        case .openConversation(let successorConversationId):
+            NavigationLink(value: resolveNavigation(successorConversationId)) {
+                Label(StateCardText.openConversation, systemImage: "arrow.right.circle")
+            }
+            .font(.callout.bold())
+        }
+    }
 
-        case .llmRequesting(let attempt):
-            workingRow {
-                Text(attempt > 1 ? "Thinking… (attempt \(attempt))" : "Thinking…")
+    @ViewBuilder
+    private func lineView(_ line: StateDetail.Line) -> some View {
+        switch line {
+        case .tool(let text):
+            Text(text).font(.caption.bold())
+        case .status(let text):
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        case .overloadRetry:
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(line.text(now: context.date))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
 
-        case .serverOverloadRetrying(let attempt, let maxAttempts, let retryAt, _):
-            workingRow {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(Self.overloadRetryText(
-                        attempt: attempt,
-                        maxAttempts: maxAttempts,
-                        retryAt: retryAt,
-                        now: context.date))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-        case .awaitingSubAgents(let pending, let completed):
-            workingRow {
-                Text("Sub-agents: \(completed) done, \(pending) running")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-        case .awaitingUserResponse(let questions, let requestId):
-            if questions.isEmpty {
-                BoundedStateCard(availableHeight: availableHeight) {
-                    emptyQuestionCard(requestId: requestId)
-                }
-            } else {
-                BoundedStateCard(availableHeight: availableHeight) {
-                    QuestionCardBody(
-                    questions: questions,
-                    isOnline: isOnline,
-                    acceptsActions: acceptsActions,
-                    busy: busy,
-                    onAnswer: {
-                        onAction(.respondToQuestions(requestId: requestId, answers: $0))
-                    },
-                    onDismiss: { onAction(.dismissQuestion(requestId: requestId)) })
-                    .id(QuestionPresentationIdentity(
-                        requestId: requestId,
-                        legacyQuestions: requestId == nil ? questions : []))
-                }
-            }
-
-        case .awaitingTaskApproval(let title, let priority, let plan):
-            BoundedStateCard(availableHeight: availableHeight) {
-              TaskApprovalCardBody(
+    @ViewBuilder
+    private func cardView(_ card: StateDetail.Card) -> some View {
+        switch card {
+        case .questions(let questions, let requestId):
+            QuestionCardBody(
+                questions: questions,
+                isOnline: isOnline,
+                acceptsActions: acceptsActions,
+                busy: busy,
+                onAnswer: { onAction(.respondToQuestions(requestId: requestId, answers: $0)) },
+                onDismiss: { onAction(.dismissQuestion(requestId: requestId)) })
+        case .emptyQuestions(let requestId):
+            emptyQuestionCard(requestId: requestId)
+        case .taskApproval(let title, let priority, let plan):
+            TaskApprovalCardBody(
                 title: title,
                 priority: priority,
                 plan: plan,
@@ -306,66 +267,14 @@ struct StateDetailBody: View {
                 onApproveFresh: {
                     onAction(.approveTask(handoff: .startFreshWorkConversation))
                 })
-            }
-
-        case .awaitingRecovery(let message):
-            workingRow {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-        case .provisioning:
-            workingRow {
-                Text("Preparing conversation…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-        case .error(let message, _):
-            errorCard(message: message)
-
-        case .creationFailed(let message):
-            errorCard(message: message, dismissible: false)
-
-        case .contextExhausted(let summary):
-            if presentationMode != "done" {
-                needsActionCard(
-                    icon: "arrow.triangle.2.circlepath",
-                    title: "Context exhausted",
-                    detail: summary,
-                    footnote: "Continue this work from the web UI.")
-            }
-
-        case .cancelling, .cancellingTool, .cancellingSubAgents:
-            workingRow {
-                Text("Cancelling…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-        case .other:
-            fallbackState()
-
-        case .unknown:
-            fallbackState()
-
-        case .handedOff(let successorConversationId):
-            if let successorConversationId {
-                NavigationLink(value: resolveNavigation(successorConversationId)) {
-                    Label("Open new conversation", systemImage: "arrow.right.circle")
-                }
-                .font(.callout.bold())
-            }
-
-        case .idle, .awaitingLlm, .awaitingContinuation, .terminal:
-            if agentWorking {
-                workingRow {
-                    Text("Working…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+        case .needsAction(let icon, let title, let detail, let footnote):
+            NeedsActionStateCard(icon: icon, title: title, detail: detail, footnote: footnote)
+        case .error(let message, let dismissible):
+            ErrorStateCard(
+                message: message,
+                dismissible: dismissible,
+                dismissDisabled: !isOnline || !acceptsActions || busy,
+                onDismiss: { onAction(.dismissError) })
         }
     }
 
@@ -387,75 +296,26 @@ struct StateDetailBody: View {
         state?["message"]?.stringValue
             ?? state?["error"]?.stringValue
             ?? state?["failure"]?["message"]?.stringValue
-            ?? StateDetailText.unrecognizedError
-    }
-
-    @ViewBuilder
-    private func fallbackState() -> some View {
-        switch StateDetailText.unrecognized(
-            presentationMode: presentationMode, agentWorking: agentWorking, state: convState)
-        {
-        case .error(let message):
-            errorCard(message: message, dismissible: false)
-        case .needsAction(let title, let footnote):
-            needsActionCard(
-                icon: "person.crop.circle.badge.exclamationmark",
-                title: title,
-                detail: nil,
-                footnote: footnote)
-        case .working(let text):
-            workingRow {
-                Text(text)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        case .none:
-            EmptyView()
-        }
-    }
-
-    private func workingRow(@ViewBuilder _ content: @escaping () -> some View) -> some View {
-        WorkingStateRow(content: content)
-    }
-
-    private func needsActionCard(
-        icon: String, title: String, detail: String?, footnote: String
-    ) -> some View {
-        BoundedStateCard(availableHeight: availableHeight) {
-            NeedsActionStateCard(
-                icon: icon, title: title, detail: detail, footnote: footnote)
-        }
-    }
-
-    private func errorCard(message: String, dismissible: Bool = true) -> some View {
-        BoundedStateCard(availableHeight: availableHeight) {
-            ErrorStateCard(
-                message: message,
-                dismissible: dismissible,
-                dismissDisabled: !isOnline
-                    || !acceptsActions
-                    || busy,
-                onDismiss: { onAction(.dismissError) })
-        }
+            ?? StateCardText.unrecognizedError
     }
 
     private func emptyQuestionCard(requestId: String?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("The agent is waiting for a response", systemImage: "questionmark.bubble")
+            Label(StateCardText.emptyTitle, systemImage: "questionmark.bubble")
                 .font(.callout.bold())
-            Text("The question payload is empty. Dismiss it to unblock the conversation.")
+            Text(StateCardText.emptyDetail)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("Dismiss question") {
+                Button(StateCardText.dismissQuestion) {
                     confirmEmptyQuestionDismissal = true
                 }
                 .font(.callout.bold())
                 .disabled(!isOnline || busy)
             }
             if !isOnline {
-                Text("Offline — dismissal needs a connection and is never queued.")
+                Text(StateCardText.emptyOffline)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -470,11 +330,11 @@ struct StateDetailBody: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .confirmationDialog(
-            "Dismiss this unanswered prompt?",
+            StateCardText.emptyConfirm,
             isPresented: $confirmEmptyQuestionDismissal,
             titleVisibility: .visible
         ) {
-            Button("Dismiss question", role: .destructive) {
+            Button(StateCardText.dismissQuestion, role: .destructive) {
                 onAction(.dismissQuestion(requestId: requestId))
             }
         }
@@ -532,7 +392,7 @@ struct TaskApprovalCardBody: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Label("Task plan awaiting approval", systemImage: "checklist")
+                Label(StateCardText.taskTitle, systemImage: "checklist")
                     .font(.callout.bold())
                 Spacer()
                 if busy {
@@ -541,7 +401,7 @@ struct TaskApprovalCardBody: View {
             }
 
             HStack(spacing: 6) {
-                Text(title.isEmpty ? "(untitled task)" : title)
+                Text(title.isEmpty ? StateCardText.untitledTask : title)
                     .font(.callout)
                     .lineLimit(2)
                 if !priority.isEmpty {
@@ -561,7 +421,7 @@ struct TaskApprovalCardBody: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(planExpanded ? nil : 4)
                         .textSelection(.enabled)
-                    Button(planExpanded ? "Show less" : "Show full plan") {
+                    Button(planExpanded ? StateCardText.showLess : StateCardText.showFullPlan) {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             planExpanded.toggle()
                         }
@@ -571,7 +431,7 @@ struct TaskApprovalCardBody: View {
             }
 
             if showFeedbackField {
-                TextField("What should change?", text: $feedbackText, axis: .vertical)
+                TextField(StateCardText.feedbackPrompt, text: $feedbackText, axis: .vertical)
                     .lineLimit(2...5)
                     .textFieldStyle(.roundedBorder)
                     .font(.callout)
@@ -584,12 +444,12 @@ struct TaskApprovalCardBody: View {
             }
 
             HStack(spacing: 10) {
-                Button("Reject", role: .destructive) {
+                Button(StateCardText.reject, role: .destructive) {
                     confirmReject = true
                 }
                 .disabled(!actionable)
 
-                Button(showFeedbackField ? "Send changes" : "Request changes") {
+                Button(showFeedbackField ? StateCardText.sendChanges : StateCardText.requestChanges) {
                     if showFeedbackField {
                         guard let feedback = TaskFeedback(feedbackText) else { return }
                         onFeedback(feedback)
@@ -606,10 +466,10 @@ struct TaskApprovalCardBody: View {
                 Spacer()
 
                 Menu {
-                    Button("Start here", action: onApproveHere)
-                    Button("New chat", action: onApproveFresh)
+                    Button(StateCardText.approveHere, action: onApproveHere)
+                    Button(StateCardText.approveFresh, action: onApproveFresh)
                 } label: {
-                    Label("Approve…", systemImage: "checkmark")
+                    Label(StateCardText.approve, systemImage: "checkmark")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!actionable)
@@ -617,7 +477,7 @@ struct TaskApprovalCardBody: View {
             .font(.callout)
 
             if !isOnline {
-                Text("Offline — approval needs a connection and is never queued.")
+                Text(StateCardText.taskOffline)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -634,10 +494,10 @@ struct TaskApprovalCardBody: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("state.taskApprovalCard")
         .confirmationDialog(
-            "Reject this task plan?",
+            StateCardText.rejectConfirm,
             isPresented: $confirmReject, titleVisibility: .visible
         ) {
-            Button("Reject plan", role: .destructive, action: onReject)
+            Button(StateCardText.rejectPlan, role: .destructive, action: onReject)
         }
     }
 }

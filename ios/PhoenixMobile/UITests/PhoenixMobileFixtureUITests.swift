@@ -79,6 +79,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             let row = element("fixture.list.needs-you")
             XCTAssertTrue(row.waitForExistence(timeout: 10))
             XCTAssertEqual(row.label, "Needs you, Approve the migration plan")
+            let unread = element("fixture.list.unread")
+            for _ in 0..<6 where !unread.exists { app.swipeUp() }
+            XCTAssertEqual(
+                unread.label,
+                "Idle, Unread with a merged pull request, New activity, PR 12345, merged")
+            for _ in 0..<6 where !row.isHittable { app.swipeDown() }
             attachScreenshot(named: "fixture-list-\(name)")
             // A capture that ignored the appearance would prove nothing.
             let brightness = try averageBrightness(XCUIScreen.main.screenshot().image)
@@ -128,30 +134,178 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(option.isSelected)
     }
 
-    func testBoundedCardKeepsTaskFeedbackWhileAvailableHeightChanges() throws {
+    /// Both cards fit their limit restored and overflow it shrunk, so a wrapper
+    /// that changes the view's identity when the fit changes loses what was entered.
+    func testAnswersSurviveACardThatStopsFittingAndFitsAgain() {
         launchFixture(.boundedCard)
+        enterQuestionAnswers()
+        assertFits()
+        shrink()
+        assertOverflows()
+        XCTAssertTrue(questionAnswersKept, "after shrinking")
+        attachScreenshot(named: "fixture-bounded-question-small")
+        restore()
+        assertFits()
+        XCTAssertTrue(questionAnswersKept, "after restoring")
+    }
+
+    func testFeedbackSurvivesACardThatStopsFittingAndFitsAgain() {
+        launchFixture(.boundedCard)
+        enterFeedback()
+        assertFits()
+        shrink()
+        assertOverflows()
+        XCTAssertTrue(feedbackKept, "after shrinking")
+        attachScreenshot(named: "fixture-bounded-short-plan-small")
+        restore()
+        assertFits()
+        XCTAssertTrue(feedbackKept, "after restoring")
+    }
+
+    /// The two tests above must be able to fail: the same steps in wrappers
+    /// that change identity do lose the entries.
+    func testSurvivalChecksDetectWrappersThatLoseEntries() {
+        for wrapper in ["conditional", "fits"] {
+            app.terminate()
+            launchFixture(.boundedCard, wrapper: wrapper)
+            enterQuestionAnswers()
+            shrink()
+            XCTAssertFalse(questionAnswersKept, wrapper)
+
+            app.terminate()
+            launchFixture(.boundedCard, wrapper: wrapper)
+            enterFeedback()
+            shrink()
+            XCTAssertFalse(feedbackKept, wrapper)
+        }
+    }
+
+    /// The last field sits at the bottom of a section taller than the card, so
+    /// revealing the section instead of the field would leave it out of view.
+    func testTheFocusedFieldStaysInsideTheCardWhenItShrinks() {
+        launchFixture(.boundedCard)
+        let other = app.buttons.matching(identifier: "Other…").element(boundBy: 3)
+        XCTAssertTrue(reveal(other, in: "state.questionCard"))
+        other.tap()
+        let field = element("state.questionOther")
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(reveal(field, in: "state.questionCard"))
+        field.tap()
+        element("fixture.shrink").tap()
+        let card = app.scrollViews.containing(.any, identifier: "state.questionCard").firstMatch
+        XCTAssertTrue(eventually {
+            card.frame.height <= 131
+                && field.frame.minY >= card.frame.minY - 1
+                && field.frame.maxY <= card.frame.maxY + 1
+        }, "field \(field.frame) card \(card.frame)")
+    }
+
+    func testExpandedPlanAtTheLargestSizeScrollsToItsControls() {
+        launchFixture(.boundedCard, contentSize: Self.largestSize)
         XCTAssertTrue(element("fixture.card.plan").waitForExistence(timeout: 10))
         element("fixture.card.plan").tap()
-        app.buttons["Show full plan"].tap()
-        XCTAssertTrue(reveal(app.buttons["Request changes"], in: "state.taskApprovalCard"))
+        let before = cardHeights().content
+        let expand = app.buttons["Show full plan"]
+        XCTAssertTrue(reveal(expand, in: "state.taskApprovalCard"))
+        expand.tap()
+        XCTAssertTrue(eventually { self.cardHeights().content > before })
+        shrink()
+        assertOverflows()
+        XCTAssertTrue(element("conversation.composer").isHittable)
+        XCTAssertTrue(reveal(app.buttons["Approve…"], in: "state.taskApprovalCard"))
+        attachScreenshot(named: "fixture-bounded-plan-XXXL")
+    }
+
+    // MARK: - Bounded card steps
+
+    private func enterQuestionAnswers() {
+        XCTAssertTrue(element("fixture.card.question").waitForExistence(timeout: 10))
+        element("fixture.card.question").tap()
+        let option = app.buttons["Only, The only choice"]
+        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        option.tap()
+        app.buttons["Other…"].tap()
+        let field = element("state.questionOther")
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("kept words")
+        hideKeyboard()
+        XCTAssertTrue(questionAnswersKept, "before shrinking")
+    }
+
+    private var questionAnswersKept: Bool {
+        let option = app.buttons["Only, The only choice"]
+        let field = element("state.questionOther")
+        return option.exists && option.isSelected
+            && field.exists && field.value as? String == "kept words"
+    }
+
+    private func enterFeedback() {
+        XCTAssertTrue(element("fixture.card.shortPlan").waitForExistence(timeout: 10))
+        element("fixture.card.shortPlan").tap()
+        XCTAssertTrue(app.buttons["Request changes"].waitForExistence(timeout: 5))
         app.buttons["Request changes"].tap()
         let field = element("state.taskFeedback")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
         field.typeText("kept feedback")
+        hideKeyboard()
+        XCTAssertTrue(feedbackKept, "before shrinking")
+    }
+
+    private var feedbackKept: Bool {
+        let field = element("state.taskFeedback")
+        return field.exists && field.value as? String == "kept feedback"
+    }
+
+    private func hideKeyboard() {
+        element("fixture.hideKeyboard").tap()
+        XCTAssertTrue(eventually { self.app.keyboards.count == 0 })
+    }
+
+    private func shrink() {
         element("fixture.shrink").tap()
-        XCTAssertTrue(element("conversation.composer").isHittable)
-        XCTAssertTrue(reveal(app.buttons["Approve…"], in: "state.taskApprovalCard"))
-        attachScreenshot(named: "fixture-bounded-plan-small")
+        XCTAssertTrue(eventually { self.cardHeights().shown <= 131 })
+    }
+
+    private func restore() {
         element("fixture.restore").tap()
-        XCTAssertEqual(field.value as? String, "kept feedback")
+        XCTAssertTrue(eventually { self.cardHeights().shown > 131 })
+    }
+
+    private func cardHeights() -> (shown: Int, content: Int) {
+        let parts = element("fixture.cardHeights").label.split(separator: "/").compactMap { Int($0) }
+        return parts.count == 2 ? (parts[0], parts[1]) : (0, 0)
+    }
+
+    private func assertFits(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(eventually {
+            let heights = self.cardHeights()
+            return heights.content > 131 && abs(heights.shown - heights.content) <= 1
+        }, "\(cardHeights())", file: file, line: line)
+    }
+
+    private func assertOverflows(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(eventually {
+            let heights = self.cardHeights()
+            return heights.shown == 130 && heights.content > 131
+        }, "\(cardHeights())", file: file, line: line)
+    }
+
+    private func eventually(_ condition: @escaping () -> Bool) -> Bool {
+        let expectation = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in condition() }, object: nil)
+        return XCTWaiter().wait(for: [expectation], timeout: 5) == .completed
     }
 
     private static let largestSize = "UICTContentSizeCategoryAccessibilityXXXL"
 
-    private func launchFixture(_ fixture: FixtureID, contentSize: String? = nil, dark: Bool = false) {
+    private func launchFixture(
+        _ fixture: FixtureID, contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
+    ) {
         app.launchArguments = ["-fixture", fixture.rawValue]
         if dark { app.launchArguments.append("-fixture-dark") }
+        if let wrapper { app.launchArguments += ["-fixture-wrapper", wrapper] }
         if let contentSize {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", contentSize]
         }

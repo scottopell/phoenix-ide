@@ -122,8 +122,8 @@ final class ConversationListStateTests: XCTestCase {
             for state in ConversationListState.allCases {
                 try add(state.rawValue, StateSymbol(state: state))
             }
-            try add("unread", Circle().fill(.black).frame(width: 8, height: 8))
-            try add("marked", Circle().strokeBorder(.black, lineWidth: 1.5).frame(width: 8, height: 8))
+            try add("unread", UnreadDot(reason: .newActivity))
+            try add("marked", UnreadDot(reason: .marked))
             for i in masks.indices {
                 for j in masks.indices where j > i {
                     let pairs = zip(masks[i].1, masks[j].1)
