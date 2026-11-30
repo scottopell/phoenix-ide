@@ -64,6 +64,7 @@ impl Fixture {
         let mut records = LaunchRecords::new(&environment);
         // Independent of what the test host exposes about itself.
         records.probes.host = || Some(scope("this boot"));
+        records.residue_limit = std::time::Duration::from_millis(300);
         Self {
             _root: root,
             records,
@@ -410,4 +411,177 @@ fn default_probes_observe_the_real_host() {
     assert_eq!((probes.presence)(own()), Presence::Present);
     assert_eq!((probes.presence)(dead()), Presence::Gone);
     assert!((probes.arguments)(std::process::id()).is_some());
+}
+
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Ends with its root still named by a process outside the launch group, which
+/// exits only once reclamation has already found the profile in use.
+#[test]
+fn a_helper_outside_the_group_that_outlives_the_root_is_waited_out() {
+    thread_local! {
+        static HELPER: std::cell::RefCell<Option<(Process, u32)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let mut fixture = Fixture::new();
+    fixture.records.residue_limit = PATIENCE;
+    let profile = fixture.profile("phoenix-chrome-a");
+    let mut chrome = Process::using(&profile);
+    let helper = Process::using(&profile);
+    HELPER.set(Some((helper, 0)));
+    // The scan looks at the helper's arguments once per attempt.
+    fixture.records.probes.arguments = |pid| {
+        let arguments = crate::owner_guard::arguments(pid);
+        HELPER.with_borrow_mut(|slot| {
+            if let Some((helper, looks)) = slot {
+                if helper.0.id() == pid {
+                    *looks += 1;
+                    if *looks == 3 {
+                        *slot = None;
+                    }
+                }
+            }
+        });
+        arguments
+    };
+    fixture.record("a", &profile, dead(), Some(chrome.identity()));
+    assert_eq!(fixture.verdict(), Verdict::Reclaimed);
+    assert!(
+        HELPER.take().is_none(),
+        "the helper was seen and then ended"
+    );
+    assert!(!chrome.is_running() && !profile.exists());
+    assert!(!fixture.records.path("a").exists());
+}
+
+/// A writer adds a file after removal emptied the directory: a real ENOTEMPTY.
+#[test]
+fn a_file_added_during_removal_is_waited_out() {
+    thread_local! {
+        static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let mut fixture = Fixture::new();
+    fixture.records.residue_limit = PATIENCE;
+    fixture.records.probes.remove = |path| {
+        if !path.exists() {
+            return std::fs::remove_dir_all(path);
+        }
+        CALLS.set(CALLS.get() + 1);
+        if CALLS.get() > 2 {
+            return std::fs::remove_dir_all(path);
+        }
+        std::fs::write(path.join("late"), "")?;
+        std::fs::remove_dir(path)
+    };
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), Some(dead()));
+    assert_eq!(fixture.verdict(), Verdict::Reclaimed);
+    assert_eq!(CALLS.get(), 3);
+    assert_eq!(
+        std::fs::read_dir(fixture.environment.tmp_root())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_profile_recreated_during_removal_is_removed_again() {
+    thread_local! {
+        static RECREATE: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let mut fixture = Fixture::new();
+    fixture.records.residue_limit = PATIENCE;
+    let profile = fixture.profile("phoenix-chrome-a");
+    RECREATE.set(Some(profile.clone()));
+    fixture.records.probes.remove = |path| {
+        if path.exists() {
+            if let Some(profile) = RECREATE.take() {
+                std::fs::create_dir_all(profile.join("Default"))?;
+            }
+        }
+        std::fs::remove_dir_all(path)
+    };
+    fixture.record("a", &profile, dead(), Some(dead()));
+    assert_eq!(fixture.verdict(), Verdict::Reclaimed);
+    assert!(!profile.exists());
+}
+
+#[test]
+fn residue_that_does_not_end_keeps_the_record_for_the_next_sweep() {
+    let mut fixture = Fixture::new();
+    fixture.records.probes.remove = |path| {
+        if !path.exists() {
+            return std::fs::remove_dir_all(path);
+        }
+        std::fs::write(path.join("late"), "")?;
+        std::fs::remove_dir(path)
+    };
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), None);
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("a process keeps writing to the profile")
+    );
+    assert!(fixture.records.path("a").exists());
+    fixture.records.probes.remove = Probes::default().remove;
+    assert_eq!(fixture.verdict(), Verdict::Reclaimed);
+}
+
+/// The same races with real processes and no seam, repeated under CPU load:
+/// a root that leads its group and a writer outside it, inside the profile.
+#[test]
+fn reclamation_converges_against_a_real_writer_under_load() {
+    const ROUNDS: usize = 50;
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let load = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZero::get)
+        .min(4);
+    std::thread::scope(|threads| {
+        for _ in 0..load {
+            threads.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let outcome = std::panic::catch_unwind(|| {
+            for round in 0..ROUNDS {
+                let mut fixture = Fixture::new();
+                fixture.records.residue_limit = PATIENCE;
+                let profile = fixture.profile("phoenix-chrome-a");
+                let chrome = Process::using(&profile);
+                // Creates files by relative path until reclamation has started
+                // and a little beyond, then exits on its own.
+                let mut writer = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "n=0; echo ready; while [ $n -lt 400 ]; do : > f$n; n=$((n+1)); done 2>/dev/null",
+                    ])
+                    .current_dir(profile.join("Default"))
+                    .stdout(Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let mut ready = [0_u8; 1];
+                std::io::Read::read_exact(writer.stdout.as_mut().unwrap(), &mut ready).unwrap();
+                fixture.record("a", &profile, dead(), Some(chrome.identity()));
+                let verdict = fixture.verdict();
+                writer.wait().unwrap();
+                assert_eq!(verdict, Verdict::Reclaimed, "round {round}");
+                assert_eq!(
+                    std::fs::read_dir(fixture.environment.tmp_root())
+                        .unwrap()
+                        .count(),
+                    0,
+                    "round {round}"
+                );
+            }
+        });
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    });
 }

@@ -473,6 +473,10 @@ AND SHALL signal another group member only if it was observed in that group whil
 AND SHALL leave the launch alone when any of these, or the owner's death, cannot be established
 AND SHALL NOT act on any process or directory that has no launch record.
 
+WHEN a process that outlived the recorded root still uses, writes to or recreates the profile
+THE SYSTEM SHALL wait for it for a bounded time without signalling it
+AND SHALL keep the launch record if the profile could not be removed.
+
 THE SYSTEM SHALL record the host, boot and, on Linux, PID namespace in which a launch's identities hold
 AND SHALL treat those identities as unknown when any of them differs or cannot be determined.
 

@@ -32,6 +32,8 @@ A PID means nothing outside its own host, boot and PID namespace, and state dire
 
 Deletion moves the profile aside under the launch lock and removes it after releasing the lock, so a large profile does not block launches. An interrupted removal is finished by a later sweep.
 
+A process outside the launch group cannot be ended, because nothing identifies it, yet it can name the profile, write into it through an open directory, or recreate it. The sweep has no later turn in the same run, so it retries those three for five seconds and otherwise leaves the record. On Linux a thread group whose leader has exited reads as a zombie while its other threads can still write, so it counts as alive until one thread is left.
+
 Draining a group on macOS also treats EPERM from a group signal as undelivered when the owned root is waitable: the kernel answers EPERM once only zombies remain, which failed closes that raced Chrome's exit and retained their profiles.
 
 ## Consequences

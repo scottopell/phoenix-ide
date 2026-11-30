@@ -20,7 +20,7 @@ pub(crate) enum Observed {
         group: libc::pid_t,
         uid: libc::uid_t,
     },
-    /// Absent, or exited and only awaiting its parent.
+    /// Absent, or every thread has exited and only its parent's wait is left.
     Gone,
     /// The host would not say. Never evidence of death.
     Unknown,
@@ -297,9 +297,12 @@ fn parse_stat(stat: &[u8], uid: libc::uid_t) -> Observed {
     let state = fields.next();
     let _parent = fields.next();
     let group = number(fields.next());
-    let start_time = number(fields.nth(16));
+    let threads = number(fields.nth(14));
+    let start_time = number(fields.nth(1));
     match (state, group, start_time) {
-        (Some(b"Z" | b"X"), _, _) => Observed::Gone,
+        // A thread group's leader shows as a zombie as soon as that one thread
+        // has exited. While others remain the process can still touch files.
+        (Some(b"Z" | b"X"), _, _) if threads.is_some_and(|threads| threads <= 1) => Observed::Gone,
         (Some(_), Some(group), Some(start_time)) => match libc::pid_t::try_from(group) {
             Ok(group) => Observed::Live {
                 start_time,
@@ -733,6 +736,54 @@ mod tests {
         assert!(scope.is_some());
     }
 
+    /// The kernel's own rendering of an exited leader with a running thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_whose_leader_exited_before_its_threads_is_not_gone() {
+        extern "C" fn pause(_: *mut libc::c_void) -> *mut libc::c_void {
+            // SAFETY: pause has no preconditions.
+            unsafe { libc::pause() };
+            std::ptr::null_mut()
+        }
+        // SAFETY: the child makes only raw calls, ends its leader thread, and
+        // is killed and reaped below.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                let mut thread = std::mem::zeroed();
+                libc::pthread_create(
+                    &raw mut thread,
+                    std::ptr::null(),
+                    pause,
+                    std::ptr::null_mut(),
+                );
+                libc::syscall(libc::SYS_exit, 0);
+            }
+        }
+        assert!(pid > 0);
+        let process = u32::try_from(pid).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let zombie = loop {
+            let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap();
+            if stat.rsplit_once(") ").unwrap().1.starts_with('Z') {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            // test-timing-allow: poll a kernel state under a liveness deadline.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let observed = observe(process);
+        // SAFETY: the exact unreaped child forked above.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(zombie, "the leader never became a zombie");
+        assert!(matches!(observed, Observed::Live { .. }), "{observed:?}");
+    }
+
     /// The group's member ignores SIGTERM, so only the escalation can end it.
     #[test]
     fn termination_kills_group_members_that_ignore_sigterm() {
@@ -856,6 +907,16 @@ mod tests {
             }
         );
         assert_eq!(parse_stat(stat("Z").as_bytes(), 5), Observed::Gone);
+        let exiting = "7 (a) Z 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 3 0 12345 0 0";
+        assert_eq!(
+            parse_stat(exiting.as_bytes(), 5),
+            Observed::Live {
+                start_time: 12345,
+                group: 42,
+                uid: 5
+            },
+            "other threads of an exited leader are still running"
+        );
         for broken in ["", "7 (a) S 1 42", "7 (a) S 1 x 0 0"] {
             assert_eq!(parse_stat(broken.as_bytes(), 5), Observed::Unknown);
         }

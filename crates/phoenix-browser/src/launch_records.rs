@@ -18,6 +18,9 @@ const RECORD_VERSION: u32 = 1;
 const LOCK_LIMIT: Duration = Duration::from_secs(5);
 /// How long one process may keep its arguments unreadable.
 const ARGUMENTS_LIMIT: Duration = Duration::from_millis(500);
+/// How long reclamation waits out processes that outlive the recorded root.
+const RESIDUE_LIMIT: Duration = Duration::from_secs(5);
+const PROFILE_IN_USE: Verdict = Verdict::Spared("a process still uses the profile");
 /// No further record is begun after this long.
 const SWEEP_LIMIT: Duration = Duration::from_secs(30);
 /// How long a launch waits for a running sweep before proceeding without it.
@@ -76,6 +79,7 @@ struct Probes {
     presence: fn(ProcessIdentity) -> Presence,
     arguments: fn(u32) -> Option<Vec<Vec<u8>>>,
     host: fn() -> Option<HostScope>,
+    remove: fn(&Path) -> io::Result<()>,
 }
 
 impl Default for Probes {
@@ -84,6 +88,7 @@ impl Default for Probes {
             presence: owner_guard::presence,
             arguments: owner_guard::arguments,
             host: owner_guard::host_scope,
+            remove: |path| std::fs::remove_dir_all(path),
         }
     }
 }
@@ -93,6 +98,7 @@ pub(crate) struct LaunchRecords {
     directory: PathBuf,
     tmp_root: PathBuf,
     lock_limit: Duration,
+    residue_limit: Duration,
     probes: Probes,
     sweep: Arc<tokio::sync::Mutex<()>>,
 }
@@ -135,6 +141,7 @@ impl LaunchRecords {
             directory: environment.phoenix_home().join("browser-launches"),
             tmp_root: environment.tmp_root().to_path_buf(),
             lock_limit: LOCK_LIMIT,
+            residue_limit: RESIDUE_LIMIT,
             probes: Probes::default(),
             sweep: Arc::default(),
         }
@@ -397,15 +404,75 @@ impl LaunchRecords {
                 Presence::Gone => {}
             }
         }
-        if let Some(verdict) = self.detach_profile(record)? {
-            return Ok(verdict);
+        self.remove_profile(record)
+    }
+
+    /// Remove the profile, waiting a bounded time for what the recorded root
+    /// left running. Processes outside its launch group cannot be ended here,
+    /// because nothing identifies them, and the sweep has no later turn.
+    /// - One that names the profile keeps it in use until it exits.
+    /// - One that holds a directory of it open can add a file during removal,
+    ///   which fails with ENOTEMPTY.
+    /// - One that knows its path can create it again after it was moved.
+    fn remove_profile(&self, record: &LaunchRecord) -> io::Result<Verdict> {
+        let deadline = Instant::now() + self.residue_limit;
+        loop {
+            let residue = match self.remove_profile_once(record)? {
+                Removal::Done => {
+                    self.forget(&record.launch_uuid);
+                    return Ok(Verdict::Reclaimed);
+                }
+                Removal::Refused(verdict) => return Ok(verdict),
+                Removal::Residue(verdict) => verdict,
+            };
+            if Instant::now() >= deadline {
+                return Ok(residue);
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        match std::fs::remove_dir_all(self.tombstone(record)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            Ok(()) | Err(_) => {}
+    }
+
+    fn remove_profile_once(&self, record: &LaunchRecord) -> io::Result<Removal> {
+        // Also finishes a removal that was interrupted or failed earlier.
+        if !self.remove_tombstone(record)? {
+            return Ok(Removal::Residue(Verdict::Spared(
+                "a process keeps writing to the profile",
+            )));
         }
-        self.forget(&record.launch_uuid);
-        Ok(Verdict::Reclaimed)
+        match self.detach_profile(record)? {
+            Some(PROFILE_IN_USE) => return Ok(Removal::Residue(PROFILE_IN_USE)),
+            Some(verdict) => return Ok(Removal::Refused(verdict)),
+            None => {}
+        }
+        if !self.remove_tombstone(record)? {
+            return Ok(Removal::Residue(Verdict::Spared(
+                "a process keeps writing to the profile",
+            )));
+        }
+        match std::fs::symlink_metadata(&record.profile) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Removal::Done),
+            Err(error) => Err(error),
+            Ok(_) => Ok(Removal::Residue(Verdict::Spared(
+                "a process recreated the profile",
+            ))),
+        }
+    }
+
+    /// Whether nothing is left of the moved profile.
+    fn remove_tombstone(&self, record: &LaunchRecord) -> io::Result<bool> {
+        match (self.probes.remove)(&self.tombstone(record)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Something inside may have gone first, so look again.
+                match std::fs::symlink_metadata(self.tombstone(record)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                    Err(error) => Err(error),
+                    Ok(_) => Ok(false),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Move an unused profile out of every launch's way, or say why not.
@@ -436,7 +503,7 @@ impl LaunchRecords {
         match self.profile_use(&record.profile)? {
             ProfileUse::Unused => {}
             ProfileUse::Used => {
-                return Ok(Some(Verdict::Spared("a process still uses the profile")));
+                return Ok(Some(PROFILE_IN_USE));
             }
             ProfileUse::Unknown(pid) => {
                 tracing::warn!(pid, "process arguments are unreadable");
@@ -516,6 +583,13 @@ impl LaunchRecords {
         }
         Ok(ProfileUse::Unused)
     }
+}
+
+enum Removal {
+    Done,
+    /// Something that can end by itself stands in the way.
+    Residue(Verdict),
+    Refused(Verdict),
 }
 
 enum Settled {

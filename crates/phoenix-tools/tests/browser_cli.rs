@@ -3103,11 +3103,23 @@ impl Drop for UnrelatedChrome {
     }
 }
 
+/// Repeated because what a real Chrome leaves running after its root exits
+/// differs from run to run.
 #[test]
 fn startup_reclaims_only_a_dead_owners_launch() {
     if !chrome_enabled() {
         return;
     }
+    let started = Instant::now();
+    for _ in 0..8 {
+        reclaim_a_dead_owners_launch();
+        if started.elapsed() >= Duration::from_secs(40) {
+            break;
+        }
+    }
+}
+
+fn reclaim_a_dead_owners_launch() {
     let cli = BrowserCli::new();
     cli.ok(&["open", &fixture()]);
     let (abandoned_profile, abandoned) = live_resources(&cli);
