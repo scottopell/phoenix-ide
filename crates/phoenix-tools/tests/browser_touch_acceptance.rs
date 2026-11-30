@@ -31,6 +31,7 @@ impl BrowserCli {
         command
             .env("PHOENIX_BROWSER_RUNTIME_DIR", self.dir.path())
             .env("PHOENIX_TMP_DIR", self.dir.path().join("scratch"))
+            .env("PHOENIX_STATE_DIR", self.dir.path().join("state"))
             .env_remove("PHOENIX_BROWSER_SESSION")
             .env_remove("PHOENIX_BROWSER_IDLE_TIMEOUT")
             .args(["--json", "--session", "touch-acceptance"])
@@ -86,6 +87,7 @@ impl Drop for BrowserCli {
         let _ = Command::new(env!("CARGO_BIN_EXE_phoenix-browser"))
             .env("PHOENIX_BROWSER_RUNTIME_DIR", self.dir.path())
             .env("PHOENIX_TMP_DIR", self.dir.path().join("scratch"))
+            .env("PHOENIX_STATE_DIR", self.dir.path().join("state"))
             .args(["--json", "--session", "touch-acceptance", "close"])
             .output();
         for path in self.artifacts.get_mut().unwrap().iter() {

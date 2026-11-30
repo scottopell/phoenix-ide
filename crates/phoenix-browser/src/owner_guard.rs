@@ -584,6 +584,60 @@ mod tests {
         child.wait().unwrap();
     }
 
+    const FIXTURE_ENV: &str = "PHOENIX_TEST_GUARDED_OWNER";
+
+    /// Not a test of its own: the body runs in the process that
+    /// `a_root_without_the_shim_dies_with_a_hard_killed_owner` kills.
+    #[test]
+    fn guarded_owner_fixture() {
+        use std::io::Write as _;
+        if std::env::var_os(FIXTURE_ENV).is_none() {
+            return;
+        }
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("300")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let root = current_process_identity(child.id()).unwrap();
+        super::fork_guard(root).unwrap();
+        println!("\nguarded={}", super::encode(root));
+        std::io::stdout().flush().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_root_without_the_shim_dies_with_a_hard_killed_owner() {
+        use std::io::BufRead as _;
+        let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "owner_guard::tests::guarded_owner_fixture",
+                "--nocapture",
+            ])
+            .env(FIXTURE_ENV, "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let root = std::io::BufReader::new(owner.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| super::decode(line.strip_prefix("guarded=")?))
+            .expect("fixture publishes its root");
+        assert_eq!(presence(root), Presence::Present);
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while presence(root) != Presence::Gone {
+            if std::time::Instant::now() >= deadline {
+                super::signal(root, None, libc::SIGKILL);
+                panic!("root survived its owner");
+            }
+            // test-timing-allow: poll an external process exit under a liveness deadline.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn linux_stat_parsing_fails_closed() {
         let stat = |state: &str| {

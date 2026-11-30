@@ -987,6 +987,8 @@ pub(super) mod tests {
     }
 
     pub(in crate::session) struct LaunchFault {
+        /// Removed with the fixture, so an injected failure leaves no profile.
+        _scratch: tempfile::TempDir,
         pub(super) opaque: bool,
         pub(super) executable: Option<PathBuf>,
         pub(super) attempts: AtomicUsize,
@@ -1005,7 +1007,11 @@ pub(super) mod tests {
     }
 
     fn manager_with_fault(opaque: bool) -> (Arc<BrowserSessionManager>, Arc<LaunchFault>) {
+        let scratch = tempfile::tempdir().unwrap();
+        let environment =
+            phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(scratch.path());
         let fault = Arc::new(LaunchFault {
+            _scratch: scratch,
             opaque,
             executable: opaque.then(|| std::env::current_exe().unwrap()),
             attempts: AtomicUsize::new(0),
@@ -1015,6 +1021,9 @@ pub(super) mod tests {
         let manager = BrowserSessionManager {
             launch_fault: Some(fault.clone()),
             profile_policy: ProfilePolicy::CliTransient,
+            tmp_root: environment.tmp_root().to_path_buf(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            launch_records: Arc::new(crate::launch_records::LaunchRecords::new(&environment)),
             ..BrowserSessionManager::default()
         };
         (Arc::new(manager), fault)
@@ -1895,8 +1904,16 @@ pub(super) mod tests {
         assert_eq!(stop_attempts.load(Ordering::SeqCst), 2);
         assert!(dropped.load(Ordering::SeqCst));
         assert!(!manager.is_active(&scope).await);
-        let next = manager.reserve_launch_slot("same-key");
-        let previous = manager.reserve_launch_slot("same-key");
+        let reserve = || {
+            LaunchSlot::reserve(
+                &manager.tmp_root,
+                "same-key",
+                ProfilePolicy::CliTransient,
+                manager.launch_records.clone(),
+            )
+        };
+        let next = reserve();
+        let previous = reserve();
         assert_ne!(next.profile, previous.profile);
     }
 

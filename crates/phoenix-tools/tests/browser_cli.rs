@@ -253,6 +253,7 @@ fn eval_returns_typed_values_without_reinterpreting_user_objects() {
         let output = Command::new(env!("CARGO_BIN_EXE_phoenix-browser"))
             .env("PHOENIX_BROWSER_RUNTIME_DIR", cli.directory.path())
             .env("PHOENIX_TMP_DIR", cli.directory.path().join("scratch"))
+            .env("PHOENIX_STATE_DIR", cli.directory.path().join("state"))
             .args(["--session", "integration", "eval", expression])
             .output()
             .unwrap();
@@ -2156,6 +2157,7 @@ fn initial_launch_failure_status(opaque: bool) {
         .args(["__daemon", &key, "named:integration", "300"])
         .arg(cli.directory.path())
         .env("PHOENIX_TMP_DIR", cli.directory.path().join("scratch"))
+        .env("PHOENIX_STATE_DIR", cli.directory.path().join("state"))
         .env(
             "PHOENIX_CHROME_EXECUTABLE",
             if opaque { &executable } else { &wrapper },
