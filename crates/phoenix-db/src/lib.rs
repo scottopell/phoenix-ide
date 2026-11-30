@@ -108,7 +108,6 @@ pub use sub_agent_lifecycle::*;
 // …) moved to the phoenix-core domain crate to break the db↔state_machine
 // cycle. Alias the module back as `schema` so the persistence logic in this
 // file and `phoenix_db::*` call sites resolve unchanged.
-use phoenix_core::domain::close::CloseAttemptId;
 use phoenix_core::domain::creation_protocol::{
     CreationClaim, CreationClaimToken, CreationError, CreationKind, CreationProtocolState,
     CreationStage, CreationStatus, CreationWorkerId,
@@ -2372,22 +2371,14 @@ impl Database {
     async fn conversation_retirement_blocker(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: &WorkScopeId,
-        close_attempt_id: Option<&CloseAttemptId>,
     ) -> DbResult<Option<WorkScopeRetirementBlocker>> {
         let owners = sqlx::query(
             "SELECT owner.runtime_role, owner.state, owner.continued_in_conv_id
              FROM conversations owner
              WHERE owner.work_scope_id = ?1
-               AND owner.archived = 0
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM close_attempt_participants captured
-                   WHERE captured.attempt_id = ?2
-                     AND captured.conversation_id = owner.id
-               )",
+               AND owner.archived = 0",
         )
         .bind(scope_id.as_str())
-        .bind(close_attempt_id.map(CloseAttemptId::as_str))
         .fetch_all(&mut **tx)
         .await?;
         for owner in owners {
@@ -2426,8 +2417,32 @@ impl Database {
         precondition: WorkScopeRetirementPrecondition,
         reason: &str,
     ) -> DbResult<WorkScopeRetirementOutcome> {
-        self.retire_work_scope_with_close_attempt(precondition, reason, None)
-            .await
+        if reason.trim().is_empty() {
+            return Err(DbError::Serialization(
+                "work scope retirement reason must not be empty".to_string(),
+            ));
+        }
+        let scope_id = precondition.scope_id();
+        let mut tx = self.pool.begin().await?;
+        let coordinator_owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1)",
+        )
+        .bind(scope_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if coordinator_owned {
+            tx.rollback().await?;
+            return Ok(WorkScopeRetirementOutcome::Blocked(
+                WorkScopeRetirementBlocker::CoordinatorOwned,
+            ));
+        }
+        let outcome = Self::retire_work_scope_lifecycle_tx(&mut tx, precondition, reason).await?;
+        if matches!(outcome, WorkScopeRetirementOutcome::Retired) {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
     }
 
     /// Report whether persisted `ProductConversation` ownership repair blocks
@@ -2453,146 +2468,11 @@ impl Database {
         .map_err(Into::into)
     }
 
-    /// Retire a scope under an exact active Close attempt's captured authority.
-    ///
-    /// The attempt must have sealed its topology and captured the target scope.
-    /// Only conversations captured by that exact attempt are exempt from ownership
-    /// blockers. Every uncaptured active participant remains a blocker, including one
-    /// owned by the same product-conversation aggregate.
-    /// # Errors
-    /// Returns a [`DbError`] when the supplied Close attempt is not active and
-    /// topology-sealed for the target scope, or the ordinary retirement operation fails.
-    pub async fn retire_work_scope_for_close_attempt(
-        &self,
-        attempt_id: &CloseAttemptId,
-        precondition: WorkScopeRetirementPrecondition,
-        reason: &str,
-    ) -> DbResult<WorkScopeRetirementOutcome> {
-        self.retire_work_scope_with_close_attempt(precondition, reason, Some(attempt_id))
-            .await
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn retire_work_scope_with_close_attempt(
-        &self,
-        precondition: WorkScopeRetirementPrecondition,
-        reason: &str,
-        close_attempt_id: Option<&CloseAttemptId>,
-    ) -> DbResult<WorkScopeRetirementOutcome> {
-        if reason.trim().is_empty() {
-            return Err(DbError::Serialization(
-                "work scope retirement reason must not be empty".to_string(),
-            ));
-        }
-        let scope_id = precondition.scope_id();
-        let mut tx = self.pool.begin().await?;
-        let coordinator_owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1)",
-        )
-        .bind(scope_id.as_str())
-        .fetch_one(&mut *tx)
-        .await?;
-        if coordinator_owned {
-            tx.rollback().await?;
-            return Ok(WorkScopeRetirementOutcome::Blocked(
-                WorkScopeRetirementBlocker::CoordinatorOwned,
-            ));
-        }
-        if let Some(attempt_id) = close_attempt_id {
-            let authorized: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                     SELECT 1
-                     FROM close_obligations obligation
-                     JOIN close_attempt_scopes captured
-                       ON captured.attempt_id = obligation.attempt_id
-                     WHERE obligation.attempt_id = ?1
-                       AND obligation.topology_sealed = 1
-                       AND captured.scope = ?2
-                       AND (obligation.native_managed = 0 OR obligation.phase <> 'completed')
-                       AND (obligation.phase <> 'completed' OR (
-                           obligation.close_outcome IN ('close_incomplete', 'archived_cleanup_attention')
-                           AND EXISTS (SELECT 1 FROM close_runs run JOIN close_run_retry_effects effect
-                               ON effect.attempt_id = run.attempt_id AND effect.run_ordinal = run.run_ordinal
-                               WHERE run.attempt_id = obligation.attempt_id AND run.status = 'running'
-                                 AND run.retry_evidence_kind = 'resource_plan'
-                                 AND run.run_ordinal = (SELECT MAX(run_ordinal) FROM close_runs WHERE attempt_id = run.attempt_id)
-                                 AND effect.scope = captured.scope AND effect.resource_kind = 'work_scope'
-                                 AND effect.identity_kind = 'opaque' AND effect.identity_codec = 'opaque_string_v1'
-                                 AND effect.identity_value = captured.scope
-                                 AND NOT EXISTS (SELECT 1 FROM close_run_retry_successes success
-                                     WHERE success.attempt_id = effect.attempt_id AND success.run_ordinal = effect.run_ordinal
-                                       AND success.ordinal = effect.ordinal))
-                       ))
-                 )",
-            )
-            .bind(attempt_id.as_str())
-            .bind(scope_id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-            if !authorized {
-                return Err(DbError::CloseFoundationPrecondition(format!(
-                    "Close attempt {attempt_id} is not active with a sealed topology capturing work scope {scope_id}"
-                )));
-            }
-            let resources_retired: bool = sqlx::query_scalar(
-                "SELECT NOT EXISTS(
-                     SELECT 1
-                     FROM close_expected_retirement_resources expected
-                     JOIN close_obligations obligation
-                       ON obligation.attempt_id = expected.attempt_id
-                      AND obligation.inspection_generation = expected.inspection_generation
-                      AND obligation.inspection_fingerprint = expected.inspection_fingerprint
-                     WHERE expected.attempt_id = ?1
-                       AND expected.scope = ?2
-                       AND expected.resource_kind <> 'work_scope'
-                       AND NOT (
-                           EXISTS (
-                               SELECT 1 FROM close_run_retry_effects effect
-                               JOIN close_run_retry_successes success ON success.attempt_id = effect.attempt_id
-                                 AND success.run_ordinal = effect.run_ordinal AND success.ordinal = effect.ordinal
-                               WHERE effect.attempt_id = expected.attempt_id
-                                 AND effect.scope = expected.scope AND effect.resource_kind = expected.resource_kind
-                                 AND effect.identity_kind = expected.identity_kind AND effect.identity_codec = expected.identity_codec
-                                 AND effect.identity_value = expected.identity_value
-                           ) OR EXISTS (
-                               SELECT 1 FROM close_retirement_resources receipt
-                               WHERE receipt.attempt_id = expected.attempt_id AND receipt.scope = expected.scope
-                                 AND receipt.inspection_generation = expected.inspection_generation
-                                 AND receipt.inspection_fingerprint = expected.inspection_fingerprint
-                                 AND receipt.resource_kind = expected.resource_kind AND receipt.identity_kind = expected.identity_kind
-                                 AND receipt.identity_codec = expected.identity_codec AND receipt.identity_value = expected.identity_value
-                                 AND receipt.proof_kind IN ('retired', 'absence_adopted')
-                           )
-                       )
-                 )",
-            )
-            .bind(attempt_id.as_str())
-            .bind(scope_id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-            if !resources_retired {
-                return Err(DbError::CloseFoundationPrecondition(format!(
-                    "Close attempt {attempt_id} has unresolved exact retirement resources for work scope {scope_id}"
-                )));
-            }
-        }
-        let outcome =
-            Self::retire_work_scope_lifecycle_tx(&mut tx, precondition, reason, close_attempt_id)
-                .await?;
-        if matches!(outcome, WorkScopeRetirementOutcome::Retired) {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        Ok(outcome)
-    }
-
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn retire_work_scope_lifecycle_tx(
         tx: &mut Transaction<'_, Sqlite>,
         precondition: WorkScopeRetirementPrecondition,
         reason: &str,
-        close_attempt_id: Option<&CloseAttemptId>,
     ) -> DbResult<WorkScopeRetirementOutcome> {
         let scope_id = precondition.scope_id();
         let lifecycle =
@@ -2623,9 +2503,7 @@ impl Database {
             ));
         }
 
-        if let Some(blocker) =
-            Self::conversation_retirement_blocker(tx, scope_id, close_attempt_id).await?
-        {
+        if let Some(blocker) = Self::conversation_retirement_blocker(tx, scope_id).await? {
             return Ok(WorkScopeRetirementOutcome::Blocked(blocker));
         }
 
@@ -2637,18 +2515,12 @@ impl Database {
                     JOIN conversations predecessor ON predecessor.continued_in_conv_id = successor.id
                     WHERE successor.work_scope_id = ?1 AND successor.runtime_role = 'user'
                       AND successor.archived = 0
-                      AND (?2 IS NULL OR NOT EXISTS (
-                          SELECT 1 FROM close_attempt_participants member
-                          WHERE member.attempt_id = ?2
-                            AND member.conversation_id = successor.id
-                      ))
                  )",
             ),
         ];
         for (blocker, query) in blockers {
             if sqlx::query_scalar::<_, i64>(query)
                 .bind(scope_id.as_str())
-                .bind(close_attempt_id.map(CloseAttemptId::as_str))
                 .fetch_one(&mut **tx)
                 .await?
                 != 0

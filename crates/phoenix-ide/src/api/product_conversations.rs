@@ -2830,6 +2830,8 @@ mod tests {
             .iter()
             .flat_map(|segment| segment["messages"].as_array().unwrap())
             .any(|message| message["message_id"] == "opening"));
+        assert_eq!(snapshot["latest_opening"]["status"], "pending");
+        assert!(snapshot["writable_transcript_row_id"].is_null());
     }
 
     #[tokio::test]
