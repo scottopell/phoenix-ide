@@ -812,6 +812,33 @@ mod tests {
         assert!(ended);
     }
 
+    /// The member is forked as the root exits, too late to be learned, and ends
+    /// by itself. Nothing may be reported done while it runs.
+    #[test]
+    fn termination_waits_for_members_it_never_learned() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        let mut leader = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap '/bin/sleep 1 & exit 0' TERM; echo ready; while :; do read line; done",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let root = current_process_identity(leader.id()).unwrap();
+        let started = std::time::Instant::now();
+        assert!(super::terminate(root, true));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        leader.wait().unwrap();
+    }
+
     #[test]
     fn an_exited_unreaped_process_is_gone() {
         let mut child = std::process::Command::new("/bin/sh")

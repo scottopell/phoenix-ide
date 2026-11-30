@@ -520,10 +520,12 @@ fn residue_that_does_not_end_keeps_the_record_for_the_next_sweep() {
     };
     let profile = fixture.profile("phoenix-chrome-a");
     fixture.record("a", &profile, dead(), None);
+    let started = std::time::Instant::now();
     assert_eq!(
         fixture.verdict(),
         Verdict::Spared("a process keeps writing to the profile")
     );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     assert!(fixture.records.path("a").exists());
     fixture.records.probes.remove = Probes::default().remove;
     assert_eq!(fixture.verdict(), Verdict::Reclaimed);
