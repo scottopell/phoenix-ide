@@ -107,7 +107,8 @@ Uses real mouse input in Chromium (the default) or WebKit against a running Ladl
 activation, selections released over the margin, drags begun on it, targets and
 scroll range, streaming, alignment, reading position, out-of-view notes, styling and
 contrast, keyboard order, Find, readiness, crossing 1260px, what lies under the
-gutter's reach, loading older history, and the popover.
+gutter's reach, loading older history, and the popover, including the command palette,
+composer autocomplete and shortcut help opened above it (`fixtureOverlays=1`).
 `VERIFY_ONLY` limits it to checks whose name contains the given text.
 
 For example:

@@ -4,6 +4,7 @@ import type { ConversationMarginSlot } from '../contexts/ConversationMarginSlotC
 import { AnnotationDraftStore } from '../conversation/AnnotationDraftStore';
 import { restoreReactionRange } from './reactionRange';
 import { useAnnotationPlacement } from './useAnnotationPlacement';
+import { watchTranscriptGeometry } from './watchTranscriptGeometry';
 
 vi.mock('./reactionRange', () => ({ restoreReactionRange: vi.fn() }));
 
@@ -104,6 +105,39 @@ it('drops an item as soon as its annotation leaves, before anything is measured 
   draft.remove(first!.id);
   rerender({ annotations: draft.getSnapshot() });
   expect(result.current.items.flatMap(item => item.ids)).not.toContain(first!.id);
+});
+
+it('shows nothing measured for another slot, not even for one render', () => {
+  passages = { a: [[10, 20]] };
+  const draft = new AnnotationDraftStore().forScope('a');
+  draft.add({ source: { messageId: 'm', sequenceId: 1, quote: 'a' }, body: '' });
+  const annotations = draft.getSnapshot();
+  const renders: [string, number, number][] = [];
+  const cards: ConversationMarginSlot = { kind: 'cards', element };
+  const gutter: ConversationMarginSlot = { kind: 'gutter', element };
+  const hook = renderHook(({ slot }: { slot: NonNullable<ConversationMarginSlot> }) => {
+    const placement = useAnnotationPlacement(annotations, slot, true);
+    renders.push([slot.kind, placement.items.length, placement.items[0]?.height ?? 0]);
+    return placement;
+  }, { initialProps: { slot: cards } });
+  hook.rerender({ slot: gutter });
+  expect(renders.find(([kind]) => kind === 'gutter')).toEqual(['gutter', 0, 0]);
+  expect(renders.at(-1)).toEqual(['gutter', 1, 44]);
+});
+
+it('finds a passage once per pass, however many listeners ask for it', async () => {
+  const source = { messageId: 'm', sequenceId: 1, quote: 'a' };
+  passages = { a: [[10, 20]] };
+  const stops = [1, 2, 3].map(() => watchTranscriptGeometry(resolve => { resolve(source); }));
+  vi.mocked(restoreReactionRange).mockClear();
+  act(() => { window.dispatchEvent(new Event('resize')); });
+  await settle();
+  expect(restoreReactionRange).toHaveBeenCalledTimes(1);
+  stops.forEach(stop => stop());
+  vi.mocked(restoreReactionRange).mockClear();
+  act(() => { window.dispatchEvent(new Event('resize')); });
+  await settle();
+  expect(restoreReactionRange).not.toHaveBeenCalled();
 });
 
 it('follows a DOM change, keeping the same state when nothing moved', async () => {

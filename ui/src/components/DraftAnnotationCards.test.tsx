@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AnnotationDraftStore, type AnnotationDraft, type DraftAnnotation } from '../conversation/AnnotationDraftStore';
 import { ConversationMarginSlotProvider, usePublishConversationMarginSlot, type ConversationMarginSlot } from '../contexts/ConversationMarginSlotContext';
+import { FocusScopeProvider, useFocusScope } from '../hooks/useFocusScope';
 import { setTestViewportWidth } from '../testFixtures/viewport';
 vi.mock('./AnnotationSourceMarkers', () => ({
   AnnotationSourceMarkers: ({ annotations, emphasizedIds, numbers }: { annotations: readonly DraftAnnotation[]; emphasizedIds: readonly string[]; numbers: string }) =>
@@ -345,7 +346,8 @@ describe('compact annotation chip and sheet', () => {
 
 
 type Kind = 'cards' | 'gutter' | null;
-let publish!: (kind: Kind, blank?: boolean) => void;
+let publish!: (kind: Kind) => void;
+let remountSlot!: () => void;
 
 /** Mirrors ConversationNavStack: the slot's element lives in the transcript, so
  *  it can leave the document before the composer learns that it has. */
@@ -353,11 +355,12 @@ function Page({ draft, initial }: { draft: AnnotationDraft; initial: Kind }) {
   const [kind, setKind] = useState<Kind>(initial);
   const [element, setElement] = useState<HTMLElement | null>(null);
   const publishSlot = usePublishConversationMarginSlot()!;
-  useLayoutEffect(() => { publish = setKind; }, []);
+  const [generation, setGeneration] = useState(0);
+  useLayoutEffect(() => { publish = setKind; remountSlot = () => setGeneration(value => value + 1); }, []);
   useLayoutEffect(() => { publishSlot(kind && element ? { kind, element } : null); }, [publishSlot, kind, element]);
   const annotations = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
   return <>
-    <div id="messages" tabIndex={0} aria-label="Transcript"><p>prose</p>{kind && <div key={kind} ref={setElement} data-testid="slot" />}</div>
+    <div id="messages" tabIndex={0} aria-label="Transcript"><p>prose</p>{kind && <div key={`${kind}${generation}`} ref={setElement} data-testid="slot" />}</div>
     <button type="button">Elsewhere</button>
     <textarea id="message-input" aria-label="Message" />
     <DraftAnnotationCards draft={draft} annotations={annotations} disabled={false} />
@@ -728,6 +731,60 @@ describe('gutter popover', () => {
     release();
     fireEvent.keyDown(popoverRow(3), { key: 'Escape' });
     expect(popover()).toBeNull();
+  });
+
+  it('closes when a gutter slot is replaced by another, and moves its focus to the same marker', async () => {
+    desktop('gutter');
+    fireEvent.click(marker('3'));
+    act(() => remountSlot());
+    expect(popover()).toBeNull();
+    await frames();
+    expect(marker('3')).toHaveFocus();
+  });
+
+  it('closes without moving focus when another surface takes it', async () => {
+    desktop('gutter');
+    fireEvent.click(marker('3'));
+    act(() => message().focus());
+    expect(popover()).toBeNull();
+    await frames();
+    expect(message()).toHaveFocus();
+    const { claimTopmostEscape } = await import('../hooks/topmostEscape');
+    const below = vi.fn();
+    const release = claimTopmostEscape(below);
+    fireEvent.keyDown(message(), { key: 'Escape' });
+    expect(below).toHaveBeenCalledTimes(1);
+    release();
+  });
+
+  it('stays open while focus moves among its rows, its marker and the transcript', () => {
+    desktop('gutter');
+    fireEvent.click(marker('1, 2'));
+    act(() => popoverRow(2).focus());
+    act(() => marker('1, 2').focus());
+    act(() => screen.getByLabelText('Transcript').focus());
+    expect(popover()).not.toBeNull();
+  });
+
+  it('yields Escape while a focus scope opened after it is active, and takes it back afterwards', () => {
+    const draft = new AnnotationDraftStore().forScope('a');
+    draft.add({ source, body: 'Only' });
+    let scopes!: ReturnType<typeof useFocusScope>;
+    function Scopes() { scopes = useFocusScope(); return null; }
+    render(<FocusScopeProvider><Scopes /><ConversationMarginSlotProvider><Page draft={draft} initial="gutter" /></ConversationMarginSlotProvider></FocusScopeProvider>);
+    act(() => scopes.pushScope('reaction-pill'));
+    fireEvent.click(marker('1'));
+    act(() => scopes.pushScope('command-palette'));
+    const palette = vi.fn();
+    document.addEventListener('keydown', palette);
+    fireEvent.keyDown(popoverRow(1), { key: 'Escape' });
+    expect(palette).toHaveBeenCalledTimes(1);
+    expect(popover()).not.toBeNull();
+    act(() => scopes.popScope('command-palette'));
+    fireEvent.keyDown(popoverRow(1), { key: 'Escape' });
+    expect(popover()).toBeNull();
+    expect(palette).toHaveBeenCalledTimes(1);
+    document.removeEventListener('keydown', palette);
   });
 
   it('leaves Escape to a dialog opened over a surface that had claimed it', async () => {

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { DraftAnnotation } from '../conversation/AnnotationDraftStore';
-import { restoreReactionRange } from './reactionRange';
+import { watchTranscriptGeometry } from './watchTranscriptGeometry';
 
 const NUMBER_HEIGHT = 18;
 const MIN_NUMBER_HEIGHT = 10;
@@ -63,21 +63,13 @@ export function AnnotationSourceMarkers({ annotations, emphasizedIds, numbers }:
       registry!.set('phoenix-focused-annotation', highlight);
     }
     const emphasized = new Set(emphasizedKey.split(' '));
-    let frame = 0;
-    let observedTranscript: HTMLElement | null = null;
-    const paint = () => {
-      frame = 0;
+    const stop = watchTranscriptGeometry(resolve => {
       highlight?.clear();
       const transcript = document.getElementById('messages');
-      if (transcript !== observedTranscript) {
-        if (observedTranscript) resize.unobserve(observedTranscript);
-        if (transcript) resize.observe(transcript);
-        observedTranscript = transcript;
-      }
       const bounds = transcript?.getBoundingClientRect();
       const next: Marker[] = [];
       for (const annotation of annotations) {
-        const range = restoreReactionRange(annotation.source);
+        const range = resolve(annotation.source);
         if (!range) continue;
         if (emphasized.has(annotation.id)) highlight?.add(range);
         if (!numbered || !bounds || typeof range.getClientRects !== 'function') continue;
@@ -94,25 +86,9 @@ export function AnnotationSourceMarkers({ annotations, emphasizedIds, numbers }:
       }
       const placed = bounds && next.length > 0 ? layOutMarkers(next, bounds) : [];
       setMarkers(previous => JSON.stringify(previous) === JSON.stringify(placed) ? previous : placed);
-    };
-    const schedule = () => { if (!frame) frame = requestAnimationFrame(paint); };
-    const observer = new MutationObserver(schedule);
-    observer.observe(document.body, { subtree: true, childList: true, characterData: true });
-    const resize = new ResizeObserver(schedule);
-    resize.observe(document.body);
-    document.addEventListener('scroll', schedule, true);
-    window.addEventListener('resize', schedule);
-    window.visualViewport?.addEventListener('resize', schedule);
-    window.visualViewport?.addEventListener('scroll', schedule);
-    paint();
+    });
     return () => {
-      observer.disconnect();
-      resize.disconnect();
-      cancelAnimationFrame(frame);
-      document.removeEventListener('scroll', schedule, true);
-      window.removeEventListener('resize', schedule);
-      window.visualViewport?.removeEventListener('resize', schedule);
-      window.visualViewport?.removeEventListener('scroll', schedule);
+      stop();
       if (highlight && registry?.get('phoenix-focused-annotation') === highlight) registry.delete('phoenix-focused-annotation');
     };
   }, [annotations, emphasizedKey, numbered]);

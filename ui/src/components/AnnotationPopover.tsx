@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { DraftAnnotation } from '../conversation/AnnotationDraftStore';
 import { claimTopmostEscape } from '../hooks/topmostEscape';
+import { useFocusScope } from '../hooks/useFocusScope';
 import { annotationHandlers, editLabel, type AnnotationActions } from './annotationActions';
 import { watchTranscriptGeometry } from './watchTranscriptGeometry';
 
@@ -39,7 +40,22 @@ export function AnnotationPopover({ annotations, findAnchor, actions, onSelect, 
   // A recomputed layout can move the marker without any change the watcher sees.
   useLayoutEffect(() => position.current());
 
-  useLayoutEffect(() => claimTopmostEscape(() => latest.current.onEscape()), []);
+  // A scope that became active after this opened belongs to a surface above it.
+  const { activeScope } = useFocusScope();
+  const beneath = useRef(activeScope);
+  if (activeScope === null) beneath.current = null;
+  const covered = activeScope !== beneath.current;
+  useLayoutEffect(() => {
+    if (covered) return undefined;
+    return claimTopmostEscape(() => {
+      const active = document.activeElement;
+      const holdsFocus = active === null || active === document.body
+        || Boolean(ref.current?.contains(active) || latest.current.findAnchor()?.contains(active));
+      if (holdsFocus) latest.current.onEscape();
+      else latest.current.onClose();
+    });
+  }, [covered]);
+
   useLayoutEffect(() => {
     ref.current?.querySelector('button')?.focus({ preventScroll: true });
   }, []);
@@ -55,6 +71,17 @@ export function AnnotationPopover({ annotations, findAnchor, actions, onSelect, 
     };
     window.addEventListener('pointerdown', down, true);
     return () => window.removeEventListener('pointerdown', down, true);
+  }, []);
+
+  // Focus in another surface's control ends the popover, whose Escape would be taken from it.
+  useEffect(() => {
+    const focused = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest(CONTROL) || ref.current?.contains(target) || latest.current.findAnchor()?.contains(target)) return;
+      latest.current.onClose();
+    };
+    document.addEventListener('focusin', focused);
+    return () => document.removeEventListener('focusin', focused);
   }, []);
 
   const label = `Annotation${annotations.length === 1 ? '' : 's'} ${annotations.map(annotation => annotation.number).join(', ')}`;

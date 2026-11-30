@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronRight, Trash2 } from 'lucide-react';
 import type { AnnotationDraft, DraftAnnotation } from '../conversation/AnnotationDraftStore';
-import { useConversationMarginSlot, type ConversationMarginSlot } from '../contexts/ConversationMarginSlotContext';
+import { useConversationMarginSlot } from '../contexts/ConversationMarginSlotContext';
 import { useIsCompactLayout } from '../hooks';
 import { useRegisterFocusScope } from '../hooks/useFocusScope';
 import { claimTopmostEscape } from '../hooks/topmostEscape';
@@ -225,7 +225,7 @@ type Origin = 'margin' | 'popover' | 'sheet';
 type View =
   | { kind: 'closed'; locatedId: string | null }
   | { kind: 'sheet'; initialId: string | null }
-  | { kind: 'popover'; ids: readonly string[]; slot: ConversationMarginSlot }
+  | { kind: 'popover'; ids: readonly string[] }
   | { kind: 'editor'; id: string; origin: Origin };
 
 const CLOSED: View = { kind: 'closed', locatedId: null };
@@ -241,6 +241,8 @@ function findItem(ids: readonly string[]): HTMLElement | null {
 const findChip = () => document.querySelector<HTMLElement>('.draft-annotation-chip');
 const findTarget = (ids: readonly string[]) => findItem(ids) ?? findChip() ?? document.getElementById('message-input');
 
+const isFocusFree = () => document.activeElement === null || document.activeElement === document.body;
+
 /** Follows focus among the items, popover rows and desktop chip, and moves it on
  *  when the element that holds it unmounts. */
 function useItemFocus(onLost: () => void) {
@@ -249,7 +251,7 @@ function useItemFocus(onLost: () => void) {
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
   const request = useCallback((ids: readonly string[]) => {
     cancelAnimationFrame(frame.current);
-    frame.current = requestAnimationFrame(() => findTarget(ids)?.focus({ preventScroll: true }));
+    frame.current = requestAnimationFrame(() => { if (isFocusFree()) findTarget(ids)?.focus({ preventScroll: true }); });
   }, []);
   useLayoutEffect(() => {
     const lost = focused.current;
@@ -259,7 +261,7 @@ function useItemFocus(onLost: () => void) {
     // A crossing publishes no slot for one render, so the target is resolved after it.
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
-      if (document.activeElement === null || document.activeElement === document.body) findTarget(lost.ids)?.focus({ preventScroll: true });
+      if (isFocusFree()) findTarget(lost.ids)?.focus({ preventScroll: true });
     });
   });
   const focus = useCallback((element: HTMLElement, ids: readonly string[]) => { focused.current = { element, ids }; }, []);
@@ -306,7 +308,7 @@ export function DraftAnnotationCards({ draft, annotations, disabled }: DraftAnno
   const group = view.kind === 'popover' ? items.find(item => item.ids.some(id => view.ids.includes(id)))?.ids ?? view.ids : NO_IDS;
   const listed = annotations.filter(annotation => group.includes(annotation.id));
   const orphaned = view.kind === 'editor' ? !edited
-    : view.kind === 'popover' && (slot?.kind !== 'gutter' || view.slot !== slot || listed.length === 0);
+    : view.kind === 'popover' && (slot?.kind !== 'gutter' || listed.length === 0);
   if (state.draft !== draft || orphaned) {
     setState({ draft, view: CLOSED });
     setFocusedIds(null);
@@ -339,7 +341,7 @@ export function DraftAnnotationCards({ draft, annotations, disabled }: DraftAnno
         openIds={view.kind === 'popover' ? group : NO_IDS} actions={actions} onSelect={annotation => edit(annotation, 'margin')}
         onToggle={ids => view.kind === 'popover' && ids.some(id => view.ids.includes(id))
           ? leave(CLOSED, NO_IDS)
-          : leave({ kind: 'popover', ids, slot }, NO_IDS)} />}
+          : leave({ kind: 'popover', ids }, NO_IDS)} />}
       {view.kind === 'popover' && !orphaned && <AnnotationPopover key={view.ids.join()} annotations={listed} findAnchor={() => findItem(group)} actions={actions}
         onSelect={annotation => edit(annotation, 'popover')} onClose={() => leave(CLOSED, NO_IDS)}
         onEscape={() => { leave(CLOSED, NO_IDS); itemFocus.request(group); }} />}

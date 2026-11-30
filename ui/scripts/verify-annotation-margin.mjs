@@ -25,7 +25,7 @@ async function open(state, { width = 1600, height = 1000, pane } = {}) {
   const errors = [];
   page.on('pageerror', error => errors.push(String(error)));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-  const url = buildLadleStoryUrl(base, `annotations--${state}`, { fixtureTheme: 'dark', ...(pane ? { fixturePaneWidth: String(pane) } : {}) });
+  const url = buildLadleStoryUrl(base, `annotations--${state}`, { fixtureTheme: 'dark', fixtureOverlays: '1', ...(pane ? { fixturePaneWidth: String(pane) } : {}) });
   await page.goto(url);
   await page.waitForSelector(`html[data-annotation-design-ready="${state}"]`, { state: 'attached', timeout: 20_000 });
   page.errors = errors;
@@ -597,12 +597,51 @@ await check('popover: Escape order with a rail card, the reaction pill and Find'
   await page.keyboard.press('Enter');
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
   await page.locator('.viewer-find-bar').waitFor();
+  await settle(page);
+  assert(await popover.count() === 0 && await page.evaluate(() => document.activeElement.matches('[data-viewer-find-input]')), { what: 'Find did not take focus', focus: await focusName(page) });
   await page.keyboard.press('Escape');
   await settle(page);
-  assert(await popover.count() === 0 && await page.locator('.viewer-find-bar').count() === 1, 'the popover first, then Find');
+  assert(await page.locator('.viewer-find-bar').count() === 0 && !await page.evaluate(() => document.activeElement.matches('.annotation-margin-item')), { what: 'one Escape closes Find and focus stays out of the gutter', focus: await focusName(page) });
+  await page.close();
+});
+
+for (const [surface, openSurface, isOpen, focused] of [
+  ['the command palette', async page => { await page.keyboard.press('Control+p'); await page.locator('.cp-input').waitFor(); await page.keyboard.type('re'); },
+    page => page.locator('.cp-overlay').count(), page => page.evaluate(() => document.activeElement?.matches('input'))],
+  ['composer autocomplete', async page => { await page.evaluate(() => {
+    const fetched = window.fetch;
+    window.fetch = (input, init) => String(input).startsWith('/api/skills')
+      ? Promise.resolve(Response.json({ skills: [{ name: 'review', description: 'Review', argument_hint: null, source: 'builtin', path: '/skills/review' }] }))
+      : fetched(input, init);
+  }); await page.locator('#message-input').focus(); await page.keyboard.press('End'); await page.keyboard.type(' /'); await page.locator('.iac-dropdown').waitFor(); },
+    page => page.locator('.iac-dropdown').count(), page => page.evaluate(() => document.activeElement?.id === 'message-input')],
+]) await check(`popover: ${surface} keeps its own Escape and focus`, async () => {
+  const page = await open('06-several-annotations', { width: 1100, height: 800 });
+  await items(page).first().click();
+  await page.locator('.annotation-popover').waitFor();
+  await openSurface(page);
+  await settle(page);
+  assert(await isOpen(page) > 0 && await focused(page), { what: 'did not open with focus', focus: await focusName(page) });
   await page.keyboard.press('Escape');
   await settle(page);
-  assert(await page.locator('.viewer-find-bar').count() === 0, 'Find did not close');
+  assert(await isOpen(page) === 0, 'Escape did not reach the surface');
+  const focus = await page.evaluate(() => [document.activeElement?.id, document.activeElement?.matches('.annotation-margin-item, .annotation-popover *')]);
+  assert(!focus[1] && (surface !== 'composer autocomplete' || focus[0] === 'message-input'), focus);
+  await page.close();
+});
+
+await check('popover: the shortcut help above it closes first', async () => {
+  const page = await open('06-several-annotations', { width: 1100, height: 800 });
+  await items(page).first().click();
+  await page.locator('.annotation-popover').waitFor();
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('toggle-shortcut-help')));
+  await page.locator('.shortcut-help-panel').waitFor();
+  await page.keyboard.press('Escape');
+  await settle(page);
+  assert(await page.locator('.shortcut-help-panel').count() === 0 && await page.locator('.annotation-popover').count() === 1, 'one Escape closed more than the help');
+  await page.keyboard.press('Escape');
+  await settle(page);
+  assert(await page.locator('.annotation-popover').count() === 0 && await focusName(page) === 'Annotation 1', await focusName(page));
   await page.close();
 });
 

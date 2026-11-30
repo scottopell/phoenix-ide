@@ -1,4 +1,8 @@
-import { useContext, useEffect, useMemo } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
+import { CommandPalette } from '../../components/CommandPalette';
+import { FileExplorerProvider } from '../../components/FileExplorer';
+import { ViewerSlotProvider } from '../../contexts/ViewerSlotContext';
+import { ShortcutHelpPanel } from '../../components/ShortcutHelpPanel';
 import { InlineReactionContext, type ReactionSource } from '../../conversation/InlineReactionStore';
 import { useAnnotationDraft, useDraftActions } from '../../hooks/useDraft';
 import { ProductConversationFixture } from '../productConversation/renderFixture';
@@ -227,6 +231,17 @@ function SeedAnnotationState({ state, composerScope }: { state: AnnotationDesign
   return null;
 }
 
+/** The app-level surfaces that can open above a popover. */
+function FixtureOverlays() {
+  const [help, setHelp] = useState(false);
+  useEffect(() => {
+    const toggle = () => setHelp(shown => !shown);
+    window.addEventListener('toggle-shortcut-help', toggle);
+    return () => window.removeEventListener('toggle-shortcut-help', toggle);
+  }, []);
+  return <><ViewerSlotProvider scopeKey="fixture-overlays" browserSessionActive={false}><FileExplorerProvider><CommandPalette conversations={[]} productConversations={[]} activeConversation={null} /></FileExplorerProvider></ViewerSlotProvider><ShortcutHelpPanel visible={help} onClose={() => setHelp(false)} /></>;
+}
+
 export function AnnotationDesignFixture({ state }: { state: AnnotationDesignState }) {
   const scenario = useMemo(() => ({
     ...makeVirtualizedReactionScenario(),
@@ -234,6 +249,7 @@ export function AnnotationDesignFixture({ state }: { state: AnnotationDesignStat
     ...(state === '08-sending' ? { latestConversationState: { type: 'awaiting_llm' as const } } : {}),
   }), [state]);
   const paneWidth = new URLSearchParams(window.location.search).get('fixturePaneWidth');
-  const fixture = <ProductConversationFixture scenario={scenario}><SeedAnnotationState state={state} composerScope={`product:${scenario.snapshot.product_conversation_id}`} /></ProductConversationFixture>;
+  const overlays = new URLSearchParams(window.location.search).get('fixtureOverlays') === '1';
+  const fixture = <ProductConversationFixture scenario={scenario}>{overlays && <FixtureOverlays />}<SeedAnnotationState state={state} composerScope={`product:${scenario.snapshot.product_conversation_id}`} /></ProductConversationFixture>;
   return paneWidth ? <div style={{ width: Number(paneWidth), maxWidth: '100%' }}>{fixture}</div> : fixture;
 }
