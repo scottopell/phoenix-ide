@@ -91,27 +91,47 @@ fn a_long_url_is_encoded_once() {
 /// The licenses of what the app links are shown in its settings.
 #[test]
 fn every_linked_crate_has_a_notice() {
-    let tree = std::process::Command::new(env!("CARGO"))
-        .args(["tree", "--offline", "--locked", "--edges", "normal"])
-        .args(["--package", "phoenix-markdown-ffi", "--prefix", "none"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .unwrap();
-    assert!(tree.status.success(), "{tree:?}");
+    let lock = include_str!("../../../Cargo.lock");
     let notices =
         include_str!("../../../ios/PhoenixMobile/Sources/Resources/ThirdPartyNotices.txt");
-    let tree = String::from_utf8(tree.stdout).unwrap();
-    let linked: Vec<&str> = tree
-        .lines()
-        .filter(|line| !line.starts_with("phoenix-markdown"))
-        .filter_map(|line| line.split_once(" v"))
-        .map(|(name, _)| name)
-        .collect();
-    assert!(linked.contains(&"pulldown-cmark"), "{linked:?}");
-    for name in linked {
+    // A workspace crate's lock entry also lists what only its tests use.
+    let mut linked = declared(include_str!("../Cargo.toml"));
+    linked.extend(declared(include_str!("../../phoenix-markdown/Cargo.toml")));
+    let mut at = 0;
+    while let Some(name) = linked.get(at).cloned() {
+        at += 1;
+        if name.starts_with("phoenix-markdown") {
+            continue;
+        }
         let heading = format!("\n{name} ");
         assert!(notices.contains(&heading), "no notice for {name}");
+        let entry = lock
+            .split("[[package]]")
+            .find(|entry| entry.contains(&format!("\nname = \"{name}\"\n")))
+            .unwrap();
+        for dependency in entry.lines().filter_map(|line| line.strip_prefix(" \"")) {
+            let dependency = dependency.trim_end_matches("\",");
+            let dependency = dependency.split(' ').next().unwrap_or_default().to_owned();
+            if !linked.contains(&dependency) {
+                linked.push(dependency);
+            }
+        }
     }
+    for name in ["pulldown-cmark", "bitflags", "memchr", "unicase"] {
+        assert!(linked.iter().any(|linked| linked == name), "{linked:?}");
+    }
+}
+
+/// The names under `[dependencies]`.
+fn declared(manifest: &str) -> Vec<String> {
+    manifest
+        .lines()
+        .skip_while(|line| *line != "[dependencies]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, _)| name.to_owned())
+        .collect()
 }
 
 proptest! {
