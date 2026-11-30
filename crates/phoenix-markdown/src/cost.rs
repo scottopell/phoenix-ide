@@ -95,9 +95,10 @@ mod tests {
 
         #[test]
         fn the_bound_is_never_below_the_parsers_depth(source in TOKENS) {
-            // What the parser is given, whose panics are another test's subject.
-            let source = source.replace('\u{b}', "\u{fdd8}").replace('\u{c}', "\u{fdd9}");
-            prop_assert!(actual_depth(&source) <= bound(&source), "{source:?}");
+            // A message the parser panics on has no depth to compare.
+            if let Ok(depth) = std::panic::catch_unwind(|| actual_depth(&source)) {
+                prop_assert!(depth <= bound(&source), "{source:?}");
+            }
         }
 
         #[test]

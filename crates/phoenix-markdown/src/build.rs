@@ -8,7 +8,7 @@ use crate::marks::Marks;
 use crate::model::{
     Alignment, Block, Document, Footnote, Item, Span, SpanTarget, Style, Table, Text,
 };
-use crate::{cost, notes, tables};
+use crate::{cost, notes};
 
 /// Containers nested deeper than this are shown as source.
 pub const MAX_DEPTH: usize = 64;
@@ -61,26 +61,13 @@ pub fn parse(source: &str, first_block_index: u32) -> Document {
     }
 }
 
-/// Whatever the parser does, the message is shown. It has panicked on a line of
-/// only blanks after a definition in a container, so it is asked again without
-/// the blanks: that changes only blank lines in code.
+/// Whatever the parser does, the message is shown.
 fn contained(source: &str) -> Option<Vec<Block>> {
-    let attempt = |source: &str| std::panic::catch_unwind(|| parse_blocks(source)).ok();
-    attempt(source).or_else(|| {
-        let emptied: Vec<&str> = source
-            .split('\n')
-            .map(|line| if line.trim().is_empty() { "" } else { line })
-            .collect();
-        attempt(&emptied.join("\n"))
-    })
+    std::panic::catch_unwind(|| parse_blocks(source)).ok()
 }
 
 fn parse_blocks(source: &str) -> Vec<Block> {
     let mut marks = Marks::new(source);
-    let hidden = marks.hide_controls(source);
-    let source = hidden.as_deref().unwrap_or(source);
-    let tables = tables::separate(source, &read(source));
-    let source = tables.as_deref().unwrap_or(source);
     let mut events = read(source);
     let separated = notes::separate(source, &mut marks, |found| {
         for (event, _) in &events {

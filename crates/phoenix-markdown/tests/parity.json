@@ -220,5 +220,17 @@
 {"name":"fence-info-reference","source":"```&nbsp;\na\n```","blocks":[{"kind":"code","language":" ","text":"a"}]},
 {"name":"hidden-character-in-target","source":"[a](https://x.y/&#x202E;b)","blocks":[{"kind":"paragraph","content":{"text":"a","spans":[[0,1,"","https://x.y/‮b"]]}}]},
 {"name":"noncharacter-reference","source":"&#xFDD0;[^1](x)\n\n[^1]: n","blocks":[{"kind":"paragraph","content":{"text":"�1(x)","spans":[[1,2,"","note:1"]]}},{"kind":"footnotes","notes":[{"number":1,"blocks":[{"kind":"paragraph","content":{"text":"n","spans":[]}}]}]}]},
-{"name":"fence-left-open-in-quote-with-blanks","source":"> ```\n> a\n>\n>\n\nb","blocks":[{"kind":"quote","blocks":[{"kind":"code","language":null,"text":"a\n"}]},{"kind":"paragraph","content":{"text":"b","spans":[]}}]}
+{"name":"fence-left-open-in-quote-with-blanks","source":"> ```\n> a\n>\n>\n\nb","blocks":[{"kind":"quote","blocks":[{"kind":"code","language":null,"text":"a\n"}]},{"kind":"paragraph","content":{"text":"b","spans":[]}}]},
+{"name":"table-after-text-definition-in-header","source":"see\n[needle]: u|x\n:-|-\n1|2","blocks":[{"kind":"paragraph","content":{"text":"see","spans":[]}},{"kind":"table","align":["left",null],"rows":[[{"text":"[needle]: u","spans":[]},{"text":"x","spans":[]}],[{"text":"1","spans":[]},{"text":"2","spans":[]}]]}]},
+{"name":"code-lines-in-text-like-a-table","source":"Here:\n    Name | Age\n    ---- | ---\n    Bob | 3","blocks":[{"kind":"paragraph","content":{"text":"Here: Name | Age ---- | --- Bob | 3","spans":[]}}]},
+{"name":"definition-like-table-header","source":"[w1q]: w2q|w3q\n|-|-|\n","blocks":[{"kind":"table","align":[null,null],"rows":[[{"text":"[w1q]: w2q","spans":[]},{"text":"w3q","spans":[]}]]}]},
+{"name":"definition-like-table-header-with-row","source":"[w1q]: w2q|w3q\n|-|-|\n|a|b|\n\nend","blocks":[{"kind":"table","align":[null,null],"rows":[[{"text":"[w1q]: w2q","spans":[]},{"text":"w3q","spans":[]}],[{"text":"a","spans":[]},{"text":"b","spans":[]}]]},{"kind":"paragraph","content":{"text":"end","spans":[]}}]},
+{"name":"table-like-lines-in-note","source":"[^1]: \\|\nw1q\n :-|-\n    :-|-\nw2q","blocks":[{"kind":"paragraph","content":{"text":"w2q","spans":[]}}]},
+{"name":"table-like-lines-in-referenced-note","source":"t[^1]\n\n[^1]: \\|\nw1q\n :-|-\n    :-|-\nw2q","blocks":[{"kind":"paragraph","content":{"text":"t1","spans":[[1,2,"","note:1"]]}},{"kind":"paragraph","content":{"text":"w2q","spans":[]}},{"kind":"footnotes","notes":[{"number":1,"blocks":[{"kind":"paragraph","content":{"text":"| w1q","spans":[]}},{"kind":"table","align":["left",null],"rows":[[{"text":":-","spans":[]},{"text":"-","spans":[]}]]}]}]}]},
+{"name":"form-feed-in-destination","source":"[t](a\fb) x","blocks":[{"kind":"paragraph","content":{"text":"[t](a\fb) x","spans":[]}}]},
+{"name":"form-feed-in-definition","source":"[r]: a\fb\n\ny","blocks":[{"kind":"paragraph","content":{"text":"[r]: a\fb","spans":[]}},{"kind":"paragraph","content":{"text":"y","spans":[]}}]},
+{"name":"vertical-tab-in-destination","source":"[t](a\u000bb) x","blocks":[{"kind":"paragraph","content":{"text":"[t](a\u000bb) x","spans":[]}}]},
+{"name":"definition-in-item-then-blanks","source":"> - [r]: u\n>       \n\nx","blocks":[{"kind":"quote","blocks":[{"kind":"list","start":null,"items":[{"task":null,"blocks":[]}]}]},{"kind":"paragraph","content":{"text":"x","spans":[]}}]},
+{"name":"form-feed-ends-definition","source":"[r]: w1q\f\n\ny","blocks":[{"kind":"paragraph","content":{"text":"[r]: w1q\f","spans":[]}},{"kind":"paragraph","content":{"text":"y","spans":[]}}]},
+{"name":"form-feed-ends-title","source":"[r]: u \"w1q\"\f\n\ny","blocks":[{"kind":"paragraph","content":{"text":"[r]: u \"w1q\"\f","spans":[]}},{"kind":"paragraph","content":{"text":"y","spans":[]}}]}
 ]

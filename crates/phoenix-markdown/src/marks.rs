@@ -3,15 +3,9 @@
 
 use std::collections::HashSet;
 
-/// The parser takes these two for space, the web does not, and alone on a line
-/// after a definition they make the parser panic.
-const CONTROLS: [char; 2] = ['\u{b}', '\u{c}'];
-
 pub(crate) struct Marks {
     unused: Vec<char>,
     separator: Option<char>,
-    /// Stand-ins for `CONTROLS`.
-    controls: Option<[char; 2]>,
 }
 
 impl Marks {
@@ -22,7 +16,6 @@ impl Marks {
                 .filter(|c| !used.contains(c))
                 .collect(),
             separator: None,
-            controls: None,
         }
     }
 
@@ -32,37 +25,12 @@ impl Marks {
         self.separator
     }
 
-    /// The source with its vertical tabs and form feeds replaced, if it has any
-    /// and there are characters to spare.
-    pub(crate) fn hide_controls(&mut self, source: &str) -> Option<String> {
-        if !source.contains(CONTROLS) {
-            return None;
-        }
-        let hidden = [self.unused.pop()?, self.unused.pop()?];
-        self.controls = Some(hidden);
-        Some(source.chars().map(|c| swap(c, CONTROLS, hidden)).collect())
-    }
-
     /// The message's own text.
     pub(crate) fn clean(&self, text: &str) -> String {
-        let text = match self.separator {
+        match self.separator {
             Some(separator) => text.replace(separator, ""),
             None => text.to_owned(),
-        };
-        match self.controls {
-            Some(hidden) => text.chars().map(|c| swap(c, hidden, CONTROLS)).collect(),
-            None => text,
         }
-    }
-}
-
-fn swap(c: char, from: [char; 2], to: [char; 2]) -> char {
-    if c == from[0] {
-        to[0]
-    } else if c == from[1] {
-        to[1]
-    } else {
-        c
     }
 }
 

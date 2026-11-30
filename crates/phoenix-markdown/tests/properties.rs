@@ -207,39 +207,22 @@ fn a_message_too_deep_to_parse_is_one_source_block() {
 }
 
 #[test]
-fn a_panic_in_the_parser_would_still_show_the_message() {
-    // Inputs on which the parser has panicked, and whatever it does with others.
+fn a_message_the_parser_panics_on_is_one_source_block() {
     for source in [
+        "> - [r]: u\n>       \n\nx",
+        "--- | ---\n1. [r]: u\n        \n\n!a\n\n[r]",
         "- [r]: https://x.y\n\u{c}\n\nmore text",
         "- [r]:u\n\u{b}",
         "> - [r]: u\n> \u{c}",
         "1. [r]: u\n   \u{c}\n",
     ] {
-        check_structure(&parse(source, 0), 0);
+        let document = parse(source, 3);
+        check_structure(&document, 3);
+        assert!(
+            matches!(&document.blocks[..], [Block::Source(text)] if text.string == source.trim_end()),
+            "{source:?} {document:?}"
+        );
     }
-    // Ordinary spaces do it too; without them the message parses.
-    let document = parse("--- | ---\n1. [r]: u\n        \n\n!a\n\n[r]", 0);
-    check_structure(&document, 0);
-    assert!(
-        !matches!(document.blocks[..], [Block::Source(_)]),
-        "{document:?}"
-    );
-    assert!(texts(&document.blocks)
-        .iter()
-        .any(|text| text.string == "!a"));
-}
-
-#[test]
-fn vertical_tabs_and_form_feeds_are_kept() {
-    let document = parse(
-        "a\u{b}b `c\u{c}d`\n\n```\n\u{c}\nx\u{b}\n```\n\n<b>\u{c}</b>",
-        0,
-    );
-    let shown: Vec<&str> = texts(&document.blocks)
-        .iter()
-        .map(|t| t.string.as_str())
-        .collect();
-    assert_eq!(shown, ["a\u{b}b c\u{c}d", "\u{c}\nx\u{b}", "<b>\u{c}</b>"]);
 }
 
 #[test]

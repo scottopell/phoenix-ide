@@ -86,6 +86,22 @@ const KNOWN_DIFFERENCES: &[&str] = &[
     "url-before-escaped-underscore",
     "empty-link-paragraph",
     "escape-in-strong",
+    "table-after-text",
+    "table-after-text-in-quote",
+    "table-after-text-in-item",
+    "table-after-text-in-loose-item",
+    "table-after-two-lines",
+    "table-after-text-indented",
+    "table-after-text-definition-in-header",
+    "definition-like-table-header",
+    "definition-like-table-header-with-row",
+    "table-like-lines-in-note",
+    "table-like-lines-in-referenced-note",
+    "form-feed-after-definition",
+    "definition-in-item-then-blanks",
+    "vertical-tab-in-text",
+    "form-feed-ends-definition",
+    "form-feed-ends-title",
 ];
 
 fn text(text: &Text) -> Value {

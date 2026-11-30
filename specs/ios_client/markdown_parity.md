@@ -61,7 +61,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Inline formatting in cells | bold, code, links | ST (`strong`, `code` token kinds) | same | golden, capture |
 | Short row | padded with empty cells | rendered | same | golden |
 | Too many cells | extra cells are dropped | rendered | dropped, as on the web; copying the message keeps them | golden |
-| Pipe-less and quoted tables | tables | PM | same | golden |
+| Pipe-less and quoted tables | tables | PM | same, but a pipe-less table directly after a line of text is a paragraph | golden |
 | Streaming | no table until the delimiter row is complete; then live and final markup are identical at every partial token | ST "preserves the actual ACL reply through cumulative partial table tokens and finalization" | same, with the same fixture `fixtures/assistantFinalization/acl-reply.md` | the ST cut points |
 | Selection across rows | browser selection | no test | within a cell; Copy table for more | delegate, pasteboard |
 | Copy | per message, as Markdown; none per table or code block | MC "copies finalized agent text blocks as markdown from the mobile copy button" | Copy table and Copy code are additions beyond the web | pasteboard |
@@ -177,6 +177,26 @@ Other:
   one column and follows a line of text or a delimiter without a pipe is a paragraph
   natively (`table-header-ends-in-backslash`, `table-header-only-escaped-pipe`,
   `table-one-column-after-text`).
+- Text: a table whose header has no leading pipe, directly after a line of text, is
+  part of that paragraph natively, with all its text (`table-after-text`,
+  `table-after-text-in-quote`, `table-after-text-in-item`,
+  `table-after-text-in-loose-item`, `table-after-two-lines`,
+  `table-after-text-indented`, `table-after-text-definition-in-header`).
+- **Text is lost** natively: a table header that begins like a link definition
+  (`[a]: b | c`) is taken for one. The header is not shown at all, and the rest of
+  the table is a paragraph (`definition-like-table-header`,
+  `definition-like-table-header-with-row`). Copying the message keeps it.
+- Text: such table lines in a footnote's paragraph. The web ends the table, and so
+  the note, at the first line that is not indented. Natively that line stays in the
+  note (`table-like-lines-in-referenced-note`), so when nothing refers to the note
+  **the line is not shown** (`table-like-lines-in-note`).
+- Text: a vertical tab or form feed at the end of a line is space natively, and is
+  dropped (`vertical-tab-in-text`).
+- **Text is lost** natively: a line like a link definition with a vertical tab or
+  form feed beside its destination or after its title is one natively, and so is
+  hidden. On the web it is text (`form-feed-ends-definition`,
+  `form-feed-ends-title`). Elsewhere these characters can decide whether a line is
+  blank or a marker on one side only, which changes blocks.
 - Text: an ordered list that does not begin at 1, as the first thing in a quote that
   interrupts a paragraph, is text on the web (`ordered-list-after-quoted-text`).
 - Text: a line of HTML directly after a list item or a table is a block on the web,
@@ -193,6 +213,9 @@ Other:
   parser could read more than 128 MiB of it again at lines with `[^`. Lines inside
   code count too: one indented by more than 512 columns or 128 tabs, or with more
   than 256 separate `>`, makes the whole message source. Trailing space does not.
-- Text: a message on which the parser panics is one source block natively.
+- Text: a message on which the parser panics is one source block natively. One way
+  is a definition in a list item followed by a line of only blanks, or of a form
+  feed or vertical tab (`definition-in-item-then-blanks`,
+  `form-feed-after-definition`).
 
 Disclosures are shown as source where the native recognizer does not accept them.

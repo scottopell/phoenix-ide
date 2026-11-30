@@ -10,7 +10,6 @@ mod marks;
 mod model;
 mod notes;
 mod punctuation;
-mod tables;
 
 pub use build::{parse, MAX_DEPTH, MAX_LINE_DEPTH, MAX_NOTE_RESCAN};
 pub use model::{Alignment, Block, Document, Footnote, Item, Span, SpanTarget, Style, Table, Text};

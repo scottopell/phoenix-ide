@@ -90,3 +90,24 @@ fn is_image(bytes: &[u8], bracket: usize) -> bool {
     let slashes = rest.iter().rev().take_while(|&&b| b == b'\\').count();
     slashes % 2 == 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::boundaries;
+
+    #[test]
+    fn a_boundary_is_after_a_label_or_before_an_escaped_bracket() {
+        for (source, found) in [
+            ("[^a](x)", vec![(Some("a"), 4)]),
+            ("[^a][b]", vec![(Some("a"), 4)]),
+            ("[r]\\[b", vec![(None, 3)]),
+            ("[r]\\(b", vec![(None, 3)]),
+            ("[r]\\x", vec![]),
+            ("[^a\nb](x)", vec![]),
+            ("[^](x)", vec![]),
+            ("![^a](x)", vec![]),
+        ] {
+            assert_eq!(boundaries(source), found, "{source:?}");
+        }
+    }
+}
