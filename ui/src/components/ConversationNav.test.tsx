@@ -35,8 +35,8 @@ const noneExpanded: ReadonlySet<string> = new Set();
 let surface: keyof typeof surfaces = 'strip';
 const ConversationNav = (props: Omit<React.ComponentProps<typeof ConversationNavSurface>, 'layout' | keyof RailExpansion>) =>
   <ConversationNavSurface {...props} layout={surfaces[surface]} expandedReplies={noneExpanded} onExpandedRepliesChange={vi.fn()} />;
-/** The strip leads with the origin label; the rail leads with the text. */
-const labelled = (origin: string, text: string) => surface === 'strip' ? `${origin} · ${text}` : `${text} · ${origin}`;
+/** The rail leaves the origin to the hover card and the accessible name. */
+const labelled = (origin: string, text: string) => surface === 'strip' ? `${origin} · ${text}` : text;
 
 describe.each(['strip', 'rail'] as const)('on the %s', (mounted) => {
 beforeEach(() => { surface = mounted; });

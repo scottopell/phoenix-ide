@@ -6,16 +6,16 @@ export type ConversationViewportTier = 'compact' | 'desktop-narrow' | 'desktop-w
  *  without a rail is unrepresentable. */
 export type ConversationPaneLayout =
   | { nav: 'strip' }
-  | { nav: 'rail'; railWidth: number; labelLines: 1 | 2; margin: ConversationMargin; marginWidth: number };
+  | { nav: 'rail'; railWidth: number; margin: ConversationMargin; marginWidth: number };
 
 type RailLayout = Extract<ConversationPaneLayout, { nav: 'rail' }>;
 
 const STRIP: ConversationPaneLayout = { nav: 'strip' };
-const NARROW: RailLayout = { nav: 'rail', railWidth: 200, labelLines: 1, margin: 'gutter', marginWidth: 36 };
-const WIDE: RailLayout = { nav: 'rail', railWidth: 260, labelLines: 2, margin: 'cards', marginWidth: 240 };
+const NARROW: RailLayout = { nav: 'rail', railWidth: 150, margin: 'gutter', marginWidth: 36 };
+const WIDE: RailLayout = { nav: 'rail', railWidth: 180, margin: 'cards', marginWidth: 240 };
 
-const NARROW_MIN_COLUMN = 520;
-const WIDE_MIN_COLUMN = 640;
+const NARROW_MIN_COLUMN = 570;
+const WIDE_MIN_COLUMN = 720;
 
 export const RAIL_MIN_PANE_WIDTH = NARROW.railWidth + NARROW_MIN_COLUMN + NARROW.marginWidth;
 export const WIDE_MIN_PANE_WIDTH = WIDE.railWidth + WIDE_MIN_COLUMN + WIDE.marginWidth;

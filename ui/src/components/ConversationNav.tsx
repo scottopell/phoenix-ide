@@ -33,7 +33,7 @@ export function ConversationNav({ onChaptersReady, layout = STRIP_LAYOUT, expand
   }
 
   return layout.nav === 'rail'
-    ? <ConversationRail items={items} labelLines={layout.labelLines} expandedReplies={expandedReplies} onExpandedRepliesChange={onExpandedRepliesChange} />
+    ? <ConversationRail items={items} expandedReplies={expandedReplies} onExpandedRepliesChange={onExpandedRepliesChange} />
     : <ConversationStrip items={items} />;
 }
 

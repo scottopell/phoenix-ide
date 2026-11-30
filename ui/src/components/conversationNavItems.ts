@@ -25,6 +25,8 @@ interface NavItemBase {
   text: string;
   /** Visible provenance shown before the text, when the origin warrants one. */
   originLabel: string | undefined;
+  /** Provenance for supplementary presentation; never an opaque identifier. */
+  origin: string | undefined;
   accessible:
     /** Provenance spoken before the surface-truncated text. */
     | { kind: 'prefix'; prefix: string }
@@ -88,6 +90,7 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
         kind: 'boundary',
         text: `Context ${boundary.segment_ordinal + 1} · load`,
         originLabel: undefined,
+        origin: undefined,
         accessible: { kind: 'name', name: `Load context boundary ${boundary.segment_ordinal + 1}` },
         className: 'boundary',
         active: false,
@@ -99,6 +102,7 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
           key: chapter.kind === 'boundary' ? chapter.messageId : chapter.target.kind === 'persisted' ? chapter.target.messageId : `pending-${chapter.unitIndex}`,
           ...(chapter.kind === 'prose' ? { kind: chapter.kind, followsUnlistedInput: chapter.followsUnlistedInput } : { kind: chapter.kind }),
           text: textByChapter.get(chapter)!,
+          origin: chapter.kind === 'boundary' ? undefined : origin?.label ?? PROSE_TITLE,
           originLabel: origin && origin.className === 'meta' ? origin.label : undefined,
           accessible: chapter.kind === 'boundary'
             ? { kind: 'name', name: `Context boundary ${(historyBoundaries?.find(boundary => boundary.message_id === chapter.messageId)?.segment_ordinal ?? chapters.filter(candidate => candidate.kind === 'boundary' && candidate.unitIndex < chapter.unitIndex).length) + 1}` }

@@ -19,6 +19,6 @@ describe('resolveConversationPaneLayout', () => {
   ] as const)('%s viewport with pane %s resolves to %s', (tier, width, expected) => {
     const layout = resolveConversationPaneLayout(tier, width);
     expect(layout.nav === 'strip' ? 'strip' : layout.margin).toBe(expected);
-    if (layout.nav === 'rail') expect(layout.labelLines).toBe(layout.margin === 'cards' ? 2 : 1);
+    if (layout.nav === 'rail') expect(layout.railWidth).toBe(layout.margin === 'cards' ? 180 : 150);
   });
 });

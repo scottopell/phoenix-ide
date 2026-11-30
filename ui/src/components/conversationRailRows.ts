@@ -9,10 +9,11 @@ export interface RailReplyGroup {
   expanded: boolean;
 }
 
+/** `prompt` is the text of the loaded prompt a reply row belongs to. */
 export type RailRow =
-  | { kind: 'item'; key: string; item: ConversationNavItem; current: boolean }
+  | { kind: 'item'; key: string; item: ConversationNavItem; current: boolean; prompt: string | undefined }
   /** Stands for every reply of `group` except its latest. */
-  | { kind: 'earlier'; key: string; group: RailReplyGroup; count: number; current: boolean };
+  | { kind: 'earlier'; key: string; group: RailReplyGroup; accessibleName: string; count: number; current: boolean; prompt: string | undefined };
 
 function endsGroup(item: ConversationNavItem): boolean {
   return item.kind !== 'prose' || item.followsUnlistedInput;
@@ -23,6 +24,7 @@ function endsGroup(item: ConversationNavItem): boolean {
 export function buildRailRows(items: readonly ConversationNavItem[], expandedReplies: ReadonlySet<string>): RailRow[] {
   const rows: RailRow[] = [];
   const currentIndex = items.findIndex((item) => item.active);
+  let prompt: string | undefined;
   let start = 0;
   while (start < items.length) {
     let end = start + 1;
@@ -30,15 +32,19 @@ export function buildRailRows(items: readonly ConversationNavItem[], expandedRep
       while (end < items.length && !endsGroup(items[end]!)) end += 1;
     }
     const run = items.slice(start, end);
+    const first = run[0]!;
+    if (first.kind === 'boundary' || (first.kind === 'prose' && first.followsUnlistedInput)) prompt = undefined;
+    const groupPrompt = first.kind === 'prose' ? prompt : undefined;
+    if (first.kind === 'prompt') prompt = first.text;
     const itemRow = (item: ConversationNavItem, offset: number): RailRow =>
-      ({ kind: 'item', key: item.key, item, current: start + offset === currentIndex });
+      ({ kind: 'item', key: item.key, item, current: start + offset === currentIndex, prompt: groupPrompt });
     const last = run.length - 1;
     if (last > 0) {
       const members = run.map((item) => item.key) as [string, ...string[]];
       const expanded = members.some((member) => expandedReplies.has(member));
       const holdsCurrent = currentIndex >= start && currentIndex < end - 1;
       const key = `earlier:${members[0]}`;
-      rows.push({ kind: 'earlier', key, group: { key, members, expanded }, count: last, current: holdsCurrent && !expanded });
+      rows.push({ kind: 'earlier', key, group: { key, members, expanded }, count: last, accessibleName: last === 1 ? '1 earlier reply' : `${last} earlier replies`, current: holdsCurrent && !expanded, prompt: groupPrompt });
       if (expanded) rows.push(...run.slice(0, last).map(itemRow));
     }
     rows.push(itemRow(run[last]!, last));

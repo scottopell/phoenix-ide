@@ -52,7 +52,7 @@ const stack = ({ conversationId = 'A', boundaries, onReady }: StackOptions = {})
   </MemoryRouter>
 );
 const trail = () => document.querySelector<HTMLElement>('#conversation-nav-trail')!;
-const rows = () => Array.from(trail().children, (row) => row.textContent!.replace(/[▸▾]/, '').trim());
+const rows = () => Array.from(trail().children, (row) => row.textContent!);
 const row = (id: string) => trail().querySelector<HTMLElement>(`[data-row-key="${id}"]`)!;
 const count = (index = 0) => Array.from(trail().querySelectorAll<HTMLElement>('.conversation-rail__earlier'))[index]!;
 const publish = (ids: string[]) => act(() => list.publish!(chapters(ids)));
@@ -94,7 +94,7 @@ describe('count row', () => {
   it('tabs through prompt, count row, earlier replies and latest reply', () => {
     start(['p1', 'r1', 'r2', 'r3', 'p2']);
     fireEvent.click(count());
-    const focusable = Array.from(trail().querySelectorAll<HTMLElement>('button, [tabindex="0"]'), (element) => element.textContent!.replace(/[▸▾]/, '').trim());
+    const focusable = Array.from(trail().querySelectorAll<HTMLElement>('button, [tabindex="0"]'), (element) => element.textContent!);
     expect(focusable).toEqual(['text p1', '2 earlier', 'text r1', 'text r2', 'text r3', 'text p2']);
   });
 

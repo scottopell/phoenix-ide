@@ -104,10 +104,10 @@ describe('page insets', () => {
     const { rerender } = render(page());
     const style = screen.getByTestId('page').style;
     const insets = () => [style.getPropertyValue('--conversation-inset-start'), style.getPropertyValue('--conversation-inset-end')];
-    expect(insets()).toEqual(['260px', '240px']);
+    expect(insets()).toEqual(['180px', '240px']);
     env.width = 1000;
     rerender(page());
-    expect(insets()).toEqual(['200px', '36px']);
+    expect(insets()).toEqual(['150px', '36px']);
     env.width = 700;
     rerender(page());
     expect(insets()).toEqual(['', '']);

@@ -1,9 +1,11 @@
-import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef } from 'react';
 import { truncateLabel } from '../conversation/conversationChapters';
 import { navItemAccessibleName } from './conversationNavItems';
 import type { ConversationNavItem } from './conversationNavItems';
 import { buildRailRows, toggleReplyGroup } from './conversationRailRows';
 import type { RailRow } from './conversationRailRows';
+import { RailHoverCard } from './RailHoverCard';
+import { useRailHoverCard } from './useRailHoverCard';
 import './ConversationRail.css';
 
 // Bounds DOM text and accessible names; CSS clamps the visible lines.
@@ -16,7 +18,6 @@ export interface RailExpansion {
 
 interface ConversationRailProps extends RailExpansion {
   items: ConversationNavItem[];
-  labelLines: 1 | 2;
 }
 
 /** The row that holds focus, kept after the row unmounts so focus can move to
@@ -50,7 +51,7 @@ function scrollIntoTrail(trail: HTMLElement, top: number, bottom: number): void 
 }
 
 /** Left-hand chapter list, scrolled independently of the transcript. */
-export function ConversationRail({ items, labelLines, expandedReplies, onExpandedRepliesChange }: ConversationRailProps) {
+export function ConversationRail({ items, expandedReplies, onExpandedRepliesChange }: ConversationRailProps) {
   const trailRef = useRef<HTMLDivElement>(null);
   const focusedRef = useRef<FocusedRow | null>(null);
   const rows = useMemo(() => buildRailRows(items, expandedReplies), [items, expandedReplies]);
@@ -73,7 +74,7 @@ export function ConversationRail({ items, labelLines, expandedReplies, onExpande
     scrollIntoTrail(trail, fits ? active.offsetTop : latest.offsetTop, bottom);
   }, []);
 
-  useLayoutEffect(revealActive, [activeKey, stops, labelLines, revealActive]);
+  useLayoutEffect(revealActive, [activeKey, stops, revealActive]);
 
   useLayoutEffect(() => {
     if (!trailRef.current || typeof ResizeObserver === 'undefined') return undefined;
@@ -92,30 +93,40 @@ export function ConversationRail({ items, labelLines, expandedReplies, onExpande
     if (key !== undefined) findRow(trail, key)?.focus({ preventScroll: true });
   }, [rows]);
 
-  const focusHandlers = (row: RailRow) => ({
+  const cardId = useId();
+  const { card, open, close, keep, dismiss } = useRailHoverCard();
+  const cardRow = card ? rows.find((row) => row.key === card.key) : undefined;
+
+  const rowHandlers = (row: RailRow) => ({
+    onPointerEnter: (event: React.PointerEvent<HTMLElement>) => { if (event.pointerType !== 'touch') open(row.key, event.currentTarget); },
+    onPointerLeave: close,
+    onPointerDown: dismiss,
     onFocus: (event: React.FocusEvent<HTMLElement>) => {
       focusedRef.current = {
         element: event.currentTarget,
         member: row.kind === 'item' ? row.item.key : row.group.members[row.group.members.length - 1]!,
         from: row.kind,
       };
+      if (event.currentTarget.matches(':focus-visible')) open(row.key, event.currentTarget);
     },
     // Switching windows blurs the row but leaves it the document's active
     // element; React reports no blur for a row that is unmounted.
     onBlur: (event: React.FocusEvent<HTMLElement>) => {
+      dismiss();
       if (document.activeElement !== event.currentTarget) focusedRef.current = null;
     },
   });
 
   return (
-    <nav id="conversation-nav" className="conversation-rail" aria-label="Conversation chapters" data-label-lines={labelLines}>
-      <div id="conversation-nav-trail" ref={trailRef}>
+    <nav id="conversation-nav" className="conversation-rail" aria-label="Conversation chapters">
+      <div id="conversation-nav-trail" ref={trailRef} onScroll={dismiss}>
         {rows.map((row) => {
           const shared = {
             'data-row-key': row.key,
             'data-active': row.current ? 'true' : undefined,
             'aria-current': row.current ? 'location' as const : undefined,
-            ...focusHandlers(row),
+            'aria-describedby': cardRow?.key === row.key ? cardId : undefined,
+            ...rowHandlers(row),
           };
           if (row.kind === 'earlier') {
             return (
@@ -124,11 +135,11 @@ export function ConversationRail({ items, labelLines, expandedReplies, onExpande
                 type="button"
                 className={row.current ? 'conversation-rail__earlier active' : 'conversation-rail__earlier'}
                 aria-expanded={row.group.expanded}
-                aria-label={row.count === 1 ? '1 earlier reply' : `${row.count} earlier replies`}
+                aria-label={row.accessibleName}
                 onClick={() => onExpandedRepliesChange((current) => toggleReplyGroup(current, row.group))}
                 {...shared}
               >
-                <span aria-hidden="true">{row.group.expanded ? '▾' : '▸'}</span> {row.count} earlier
+                {row.count} earlier
               </button>
             );
           }
@@ -141,7 +152,6 @@ export function ConversationRail({ items, labelLines, expandedReplies, onExpande
               data-kind={item.kind}
               role="button"
               tabIndex={0}
-              title={item.originLabel === undefined ? text : `${item.originLabel} · ${text}`}
               aria-label={navItemAccessibleName(item, text)}
               onClick={item.onSelect}
               onKeyDown={(event) => {
@@ -153,12 +163,14 @@ export function ConversationRail({ items, labelLines, expandedReplies, onExpande
             >
               <span className="conversation-rail__label">
                 {text}
-                {item.originLabel !== undefined && <span className="conversation-rail__origin"> · {item.originLabel}</span>}
               </span>
             </div>
           );
         })}
       </div>
+      {card && cardRow && (
+        <RailHoverCard id={cardId} row={cardRow} anchor={card.anchor} onPointerEnter={keep} onPointerLeave={close} />
+      )}
     </nav>
   );
 }
