@@ -283,6 +283,9 @@ final class StateDetailTests: XCTestCase {
         controller.safeAreaRegions = []
         let size = CGSize(width: 320, height: 568)
         let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        // Without a scene, a hosted view does not process later updates.
+        window.windowScene = UIApplication.shared.connectedScenes.lazy
+            .compactMap { $0 as? UIWindowScene }.first
         window.rootViewController = controller
         window.isHidden = false
         func settle() {
