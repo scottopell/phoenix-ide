@@ -14,6 +14,8 @@ final class ReconciliationIdentityTests: XCTestCase {
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-reconciliation-identity-\(UUID().uuidString)")
         UserDefaults.standard.removeObject(forKey: "phoenix.coordinatorConversationId")
+        // Another suite may have left a server behind.
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
         server = try await StubServer.start()
     }
 
@@ -33,6 +35,8 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     private func queue(_ text: String, in model: AppModel, row: String) async throws {
+        // A session needs a client; this one never reaches a server.
+        if model.serverURLString.isEmpty { model.installAPIForTesting() }
         let session = try XCTUnwrap(model.session(for: row))
         _ = await session.outbox.enqueue(text: text)
         XCTAssertEqual(Outbox.storedContents(conversationId: row), .hasVisibleEntries)
