@@ -16880,6 +16880,7 @@ mod scope_liveness_tests {
             .update_conversation_state(
                 conversation_id,
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: Vec::new(),
                     tool_use_id: "answered-question".to_string(),
                     request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),
@@ -16949,6 +16950,7 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         let wait = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: Vec::new(),
             tool_use_id: "follow-up-question".to_string(),
             request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),
@@ -17853,6 +17855,7 @@ mod scope_liveness_tests {
             .update_conversation_state(
                 conversation_id,
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: Vec::new(),
                     tool_use_id: "question".to_string(),
                     request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),

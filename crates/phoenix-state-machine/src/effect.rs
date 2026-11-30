@@ -6,7 +6,8 @@ use crate::state::{
 use chrono::{DateTime, Utc};
 use phoenix_bash_display::display_command;
 use phoenix_core::domain::db_schema::{
-    FileAttachment, ImageData, MessageContent, ToolContent, ToolContentImage, ToolResult, UsageData,
+    FileAttachment, ImageData, MessageContent, QuestionResolution, ToolContent, ToolContentImage,
+    ToolResult, UsageData,
 };
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::llm_types::ContentBlock;
@@ -89,6 +90,8 @@ pub enum Effect {
         origin: phoenix_core::domain::db_schema::InputOrigin,
         content: MessageContent,
         message_id: String,
+        /// The blocking question this input answers, recorded with the message.
+        resolves: Option<QuestionResolution>,
     },
     PersistAuthoritativeUserMessage {
         payload: Box<PreparedDirectTurnPayload>,
@@ -186,6 +189,8 @@ pub enum Effect {
     PersistHiddenSystemMarker {
         marker: &'static str,
         message_id: String,
+        /// The blocking question this marker dismisses, recorded with the marker.
+        resolves: Option<QuestionResolution>,
     },
 
     /// Persist aggregated sub-agent results as a message

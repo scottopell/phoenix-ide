@@ -233,6 +233,7 @@ mod tests {
         let request_authority = QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: vec![
                 UserQuestion {
                     question: "Which database?".into(),

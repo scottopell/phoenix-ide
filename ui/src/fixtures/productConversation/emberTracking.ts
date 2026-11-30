@@ -37,7 +37,7 @@ export const nullPayload = trackingPreamble + JSON.stringify(nullObservation);
 function message(id: string, sequence: number, row: string, text: string, origin: EnrichedMessage['origin'], isMeta = false): EnrichedMessage {
   return {
     message_id: id, conversation_id: row, sequence_id: sequence, message_type: 'user', origin,
-    event_presentation: null, content: isMeta ? { text, is_meta: true } : { text },
+    event_presentation: null, question_resolution: null, content: isMeta ? { text, is_meta: true } : { text },
     display_data: null, usage_data: null, created_at: '2026-10-12T08:53:20.123Z',
   };
 }

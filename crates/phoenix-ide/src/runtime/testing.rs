@@ -702,6 +702,8 @@ pub struct InMemoryStorage {
     tool_scope_read_gate: PreparationReadBarrier,
     self_goal_read_gate: PreparationReadBarrier,
     messages: Mutex<HashMap<String, Vec<Message>>>,
+    pub question_resolutions:
+        Mutex<Vec<(String, phoenix_core::domain::db_schema::QuestionResolution)>>,
     states: Mutex<HashMap<String, ConvState>>,
     state_updated_ats: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     sub_agent_terminals: Mutex<
@@ -871,6 +873,7 @@ impl InMemoryStorage {
             tool_scope_read_gate: PreparationReadBarrier::default(),
             self_goal_read_gate: PreparationReadBarrier::default(),
             messages: Mutex::new(HashMap::new()),
+            question_resolutions: Mutex::new(Vec::new()),
             states: Mutex::new(HashMap::new()),
             state_updated_ats: Mutex::new(HashMap::new()),
             sub_agent_terminals: Mutex::new(HashMap::new()),
@@ -1740,6 +1743,38 @@ impl MessageStore for InMemoryStorage {
             .push(msg.clone());
 
         Ok(msg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_message_resolving_question(
+        &self,
+        message_id: &str,
+        conv_id: &str,
+        sequence_id: i64,
+        content: &MessageContent,
+        display_data: Option<&Value>,
+        usage_data: Option<&UsageData>,
+        origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
+    ) -> Result<Message, String> {
+        let message = self
+            .add_message_with_seq_and_origin(
+                message_id,
+                conv_id,
+                sequence_id,
+                content,
+                display_data,
+                usage_data,
+                origin,
+            )
+            .await?;
+        if let Some(resolution) = resolves {
+            self.question_resolutions
+                .lock()
+                .unwrap()
+                .push((message_id.to_string(), resolution.clone()));
+        }
+        Ok(message)
     }
 
     async fn add_message_with_seq_and_terminal_obligation(
@@ -2893,10 +2928,11 @@ impl StateStore for InMemoryStorage {
         display_data: Option<&serde_json::Value>,
         usage_data: Option<&crate::db::UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         _state: &phoenix_core::domain::sm_state::ConvState,
         _state_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::db::Message, String> {
-        self.add_message_with_seq_and_origin(
+        self.add_message_resolving_question(
             message_id,
             conversation_id,
             sequence_id,
@@ -2904,6 +2940,7 @@ impl StateStore for InMemoryStorage {
             display_data,
             usage_data,
             origin,
+            resolves,
         )
         .await
     }

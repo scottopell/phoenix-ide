@@ -495,6 +495,7 @@ impl Database {
             display_data,
             usage_data,
             &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            None,
             state,
             state_updated_at,
         )
@@ -514,6 +515,7 @@ impl Database {
         display_data: Option<&serde_json::Value>,
         usage_data: Option<&phoenix_core::domain::db_schema::UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         state: &phoenix_core::domain::sm_state::ConvState,
         state_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> DbResult<phoenix_core::domain::db_schema::Message> {
@@ -559,6 +561,7 @@ impl Database {
                 .bind(conversation_id).bind(message_id).execute(&mut *tx).await?;
         }
         crate::message_attachments::insert(&mut tx, message_id, content).await?;
+        crate::question_resolutions::record(&mut tx, conversation_id, message_id, resolves).await?;
         sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(conversation_id)
@@ -950,6 +953,7 @@ mod tests {
             None,
             None,
             &origin,
+            None,
             &phoenix_core::domain::sm_state::ConvState::Idle,
             chrono::Utc::now(),
         )
@@ -999,6 +1003,7 @@ mod tests {
                     None,
                     None,
                     &origin,
+                    None,
                     &phoenix_core::domain::sm_state::ConvState::Idle,
                     chrono::Utc::now(),
                 )
@@ -1045,6 +1050,7 @@ mod tests {
                 None,
                 None,
                 &InputOrigin::UserApi,
+                None,
                 &state,
                 chrono::Utc::now(),
             )
@@ -1075,6 +1081,7 @@ mod tests {
                 None,
                 None,
                 &InputOrigin::UserApi,
+                None,
                 &state,
                 chrono::Utc::now(),
             )

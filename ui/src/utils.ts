@@ -342,10 +342,12 @@ export function parseConversationState(raw: unknown): ConversationState {
       };
     case 'awaiting_user_response': {
       const requestId = obj['request_id'];
+      const askMessageId = obj['ask_message_id'];
       return {
         type: 'awaiting_user_response',
         questions: (obj['questions'] as UserQuestion[]) ?? [],
         ...(typeof requestId === 'string' ? { request_id: requestId } : {}),
+        ...(typeof askMessageId === 'string' ? { ask_message_id: askMessageId } : {}),
       };
     }
     case 'context_exhausted':

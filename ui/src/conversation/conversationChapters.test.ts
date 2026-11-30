@@ -12,6 +12,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { MockInstance } from 'vitest';
 import {
   buildConversationChapters,
+  chapterKey,
+  collectQuestionResolutions,
   isNavigableInput,
   truncateLabel,
 } from './conversationChapters';
@@ -413,5 +415,123 @@ describe('chapter provenance classification', () => {
     trusted.message.origin = { kind: 'system_generated' };
     trusted.message.content = { text, is_meta: true } as Message['content'];
     expect(buildConversationChapters([trusted])).toEqual([]);
+  });
+});
+
+describe('ask chapters', () => {
+  function message(
+    id: string,
+    sequence: number,
+    type: Message['message_type'],
+    content: Message['content'],
+    extra: Partial<Message> = {},
+  ): Message {
+    return {
+      message_id: id,
+      sequence_id: sequence,
+      conversation_id: 'c1',
+      message_type: type,
+      event_presentation: null,
+      content,
+      created_at: '',
+      ...extra,
+    };
+  }
+
+  function ask(id: string, sequence: number, toolUseId = 'call', prose?: string): Message[] {
+    const blocks: ContentBlock[] = [
+      { type: 'tool_use', id: toolUseId, name: 'ask_user_question', input: { questions: [{ question: `Ask ${id}?` }] } },
+    ];
+    if (prose) blocks.unshift({ type: 'text', text: prose });
+    return [
+      message(id, sequence, 'agent', blocks),
+      message(`${id}-result`, sequence + 1, 'tool', { tool_use_id: toolUseId, content: 'Awaiting', is_error: false }),
+    ];
+  }
+
+  function answer(id: string, sequence: number, askMessageId: string): Message {
+    return message(id, sequence, 'user', { text: `answer ${id}` }, {
+      origin: { kind: 'user_api' },
+      question_resolution: { ask_message_id: askMessageId, tool_use_id: 'call', outcome: 'answered' },
+    });
+  }
+
+  function chaptersOf(messages: Message[], pendingAskMessageId: string | null = null) {
+    const { historicalUnits } = buildRenderUnits({
+      messages,
+      pendingMessages: [],
+      convState: { type: 'idle' },
+      streamingHandle: null,
+    });
+    return buildConversationChapters(historicalUnits, {
+      resolutions: collectQuestionResolutions(messages),
+      pendingAskMessageId,
+    });
+  }
+
+  const summary = (messages: Message[], pending: string | null = null) =>
+    chaptersOf(messages, pending).map((chapter) => [chapter.kind, chapter.kind === 'ask' ? chapter.state : chapter.label]);
+
+  it('marks the ask the newest member waits on as pending', () => {
+    expect(summary(ask('a', 1), 'a')).toEqual([['ask', 'pending']]);
+  });
+
+  it('keeps an answered ask and its answer as separate chapters', () => {
+    expect(summary([...ask('a', 1), answer('reply', 3, 'a')])).toEqual([
+      ['ask', 'answered'],
+      ['prompt', 'answer reply'],
+    ]);
+  });
+
+  it('marks a dismissed ask from its hidden marker, with no reply chapter', () => {
+    const marker = message('m', 3, 'system', { text: 'marker' }, {
+      display_data: { hidden: true },
+      question_resolution: { ask_message_id: 'a', tool_use_id: 'call', outcome: 'dismissed' },
+    });
+    expect(summary([...ask('a', 1), marker])).toEqual([['ask', 'dismissed']]);
+  });
+
+  it('closes an accepted ask with no recorded resolution, whatever follows it', () => {
+    const unrelated = message('later', 3, 'user', { text: 'Here are my answers: no' }, { origin: { kind: 'user_api' } });
+    expect(summary([...ask('a', 1), unrelated])[0]).toEqual(['ask', 'closed']);
+  });
+
+  it('does not show another member\'s wait as this ask pending', () => {
+    expect(summary(ask('a', 1), 'b')).toEqual([['ask', 'closed']]);
+  });
+
+  it('omits rejected asks and asks sharing a response with another call', () => {
+    const rejected = ask('a', 1);
+    rejected[1]!.content = { tool_use_id: 'call', content: 'bad', is_error: true };
+    const shared = ask('b', 3);
+    (shared[0]!.content as ContentBlock[]).push({ type: 'tool_use', id: 'other', name: 'bash', input: {} });
+    expect(summary([...rejected, ...shared])).toEqual([]);
+  });
+
+  it('keeps an answer as a prompt when its ask is in an unloaded page', () => {
+    expect(summary([answer('reply', 3, 'unloaded')])).toEqual([['prompt', 'answer reply']]);
+  });
+
+  it('resolves each ask separately when a provider reuses a tool-use id', () => {
+    expect(summary([...ask('a', 1), answer('reply', 3, 'a'), ...ask('b', 4)], 'b')).toEqual([
+      ['ask', 'answered'],
+      ['prompt', 'answer reply'],
+      ['ask', 'pending'],
+    ]);
+  });
+
+  it('gives an ask and the prose in its message distinct keys', () => {
+    const chapters = chaptersOf(ask('a', 1, 'call', LONG_PROSE));
+    expect(chapters.map((chapter) => chapter.kind)).toEqual(['prose', 'ask']);
+    expect(new Set(chapters.map(chapterKey)).size).toBe(2);
+    expect(new Set(chapters.map((chapter) => chapter.unitIndex)).size).toBe(1);
+  });
+
+  it('finds asks inside a grouped run of tool-only turns', () => {
+    const dismissed = message('m', 3, 'system', { text: 'marker' }, { display_data: { hidden: true } });
+    expect(summary([...ask('a', 1), dismissed, ...ask('b', 4)], 'b')).toEqual([
+      ['ask', 'closed'],
+      ['ask', 'pending'],
+    ]);
   });
 });

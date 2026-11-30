@@ -26,6 +26,7 @@ import type { ChainSseWireEvent } from './generated/ChainSseWireEvent';
 import * as v from 'valibot';
 import { ContinuationOpeningSchema } from './conversation/opening';
 import type { EventPresentation } from './generated/EventPresentation';
+import type { QuestionResolution } from './generated/QuestionResolution';
 import type { ErrorKind as WireErrorKind } from './generated/sse';
 import type { Conversation, InputOrigin, Message, QueuedSteeringMessage } from './api';
 // Generated wire types — aliased so we can reuse the short `Sse*Data`
@@ -159,6 +160,12 @@ const FederatedNavigationSchema = v.variant('status', [
   v.looseObject({ status: v.literal('unavailable') }),
 ]);
 
+const QuestionResolutionSchema: v.GenericSchema<unknown, QuestionResolution> = v.object({
+  ask_message_id: v.string(),
+  tool_use_id: v.string(),
+  outcome: v.picklist(['answered', 'dismissed']),
+});
+
 export const EventPresentationSchema: v.GenericSchema<unknown, EventPresentation> = v.variant('status', [
   v.looseObject({
     status: v.literal('available'),
@@ -242,6 +249,7 @@ const MessageSchema = v.pipe(
     message_type: v.picklist(MESSAGE_TYPE_OPTIONS),
     origin: InputOriginSchema,
     event_presentation: v.nullable(EventPresentationSchema),
+    question_resolution: v.optional(v.nullable(QuestionResolutionSchema)),
     content: v.unknown(),
     display_data: v.optional(v.unknown()),
     usage_data: v.optional(v.unknown()),

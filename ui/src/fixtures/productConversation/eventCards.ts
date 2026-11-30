@@ -22,7 +22,7 @@ const completed = {
 function eventMessage(id: string, sequence: number, presentation: EventPresentation, text: string) {
   return {
     message_id: id, conversation_id: 'source-member', sequence_id: sequence, message_type: 'user',
-    origin: { kind: 'subscription_event', event_id: presentation.event_id }, event_presentation: presentation,
+    origin: { kind: 'subscription_event', event_id: presentation.event_id }, event_presentation: presentation, question_resolution: null,
     content: { text }, display_data: null, usage_data: null, created_at: '2026-10-12T08:53:20.123Z',
   } satisfies EnrichedMessage;
 }
@@ -40,7 +40,7 @@ export function makeCompactEventsScenario(global: boolean, redacted = false): Pr
       '[fixture original missing event]\nRetain this exact text when event metadata is unavailable.'),
     {
       message_id: 'event-human-prompt', conversation_id: 'source-member', sequence_id: 4, message_type: 'user',
-      origin: { kind: 'user_api' }, event_presentation: null,
+      origin: { kind: 'user_api' }, event_presentation: null, question_resolution: null,
       content: { text: 'Review these events without treating them as new user chapters.' },
       display_data: null, usage_data: null, created_at: '2026-10-12T08:54:00Z',
     },

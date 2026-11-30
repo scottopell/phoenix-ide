@@ -9772,7 +9772,7 @@ async fn get_shared_conversation(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    let presentations = EventPresentations::redacted();
+    let presentations = EventPresentations::load_shared(&state.db, &messages).await;
     let enriched_msgs: Vec<super::wire::EnrichedMessage> = messages
         .iter()
         .map(|message| presentations.enrich(message))
@@ -14999,6 +14999,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .update_conversation_state(
                 "c-question",
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: vec![],
                     tool_use_id: "tool-question".to_string(),
                     request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),
@@ -20686,6 +20687,7 @@ mod lifecycle_handler_tests {
             .update_conversation_state(
                 "identified-question",
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: vec![],
                     tool_use_id: "provider-tool".into(),
                     request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),

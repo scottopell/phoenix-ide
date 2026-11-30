@@ -304,6 +304,7 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
     expect(staleMessage.content).toEqual({ text: 'Live question' });
     const snapshotMessage: EnrichedMessage = { ...staleMessage,
       origin: staleMessage.origin ?? { kind: 'unknown_historical' },
+      question_resolution: staleMessage.question_resolution ?? null,
       display_data: staleMessage.display_data ?? null, usage_data: staleMessage.usage_data ?? null };
 
     snapshot = { ...snapshot, ordinary_lifecycle: 'open', writable_transcript_row_id: null,

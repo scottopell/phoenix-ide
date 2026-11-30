@@ -11,18 +11,43 @@
 //   - every assistant text block at/over the significance threshold
 //     (kind: 'prose'), reusing `isSignificantText` so the navigation surface and
 //     the compact-density feature agree on what counts as "significant".
+//   - every accepted blocking question (kind: 'ask')
 //
 // The emitted `unitIndex` is the position of the chapter's unit within the
 // SAME `historicalUnits` array the caller passed in — which is the array
 // MessageList feeds to VirtualTranscript (followed by tail units). The navigation surface
 // uses it directly as the VirtualTranscript `scrollToIndex` target.
 
-import type { InputOrigin } from '../api';
-import type { HistoricalUnit } from './renderUnits';
+import type { InputOrigin, Message, ToolResultContent } from '../api';
+import type { QuestionResolution } from '../generated/QuestionResolution';
+import type { AgentTurnUnit, HistoricalUnit } from './renderUnits';
+import { agentTurnsInHistoricalUnit } from './renderUnits';
 import { isSignificantText } from '../hooks/useDensity';
 import { safePrefix } from '../utils/textBounds';
 
-export type ChapterKind = 'prompt' | 'prose' | 'boundary';
+export type ChapterKind = 'prompt' | 'prose' | 'ask' | 'boundary';
+
+/** `closed` is an accepted question with no recorded resolution. */
+export type AskState = 'pending' | 'answered' | 'dismissed' | 'closed';
+
+export interface AskFacts {
+  /** Recorded resolutions keyed by asking message. */
+  resolutions: ReadonlyMap<string, QuestionResolution>;
+  /** Asking message the newest member is waiting on. */
+  pendingAskMessageId: string | null;
+}
+
+const NO_ASK_FACTS: AskFacts = { resolutions: new Map(), pendingAskMessageId: null };
+
+export function collectQuestionResolutions(
+  messages: readonly Message[],
+): ReadonlyMap<string, QuestionResolution> {
+  const resolutions = new Map<string, QuestionResolution>();
+  for (const { question_resolution: resolution } of messages) {
+    if (resolution) resolutions.set(resolution.ask_message_id, resolution);
+  }
+  return resolutions;
+}
 
 interface ChapterBase {
   /** Index of this chapter's unit within the `historicalUnits` array — i.e.
@@ -58,8 +83,23 @@ export type Chapter = ChapterBase & (
      *  of loaded history. */
     followsUnlistedInput: boolean;
   }
+  | { kind: 'ask'; target: PersistedChapterTarget; state: AskState }
   | { kind: 'boundary'; messageId: string; transcriptId: string }
 );
+
+/** Identity of a chapter. An ask and a prose chapter can share one message. */
+export function chapterKey(chapter: Chapter): string {
+  switch (chapter.kind) {
+    case 'boundary':
+      return chapter.messageId;
+    case 'ask':
+      return `ask:${chapter.target.messageId}`;
+    case 'prose':
+      return chapter.target.messageId;
+    case 'prompt':
+      return chapter.target.kind === 'persisted' ? chapter.target.messageId : `pending-${chapter.unitIndex}`;
+  }
+}
 
 const LABEL_MAX_CHARS = 40;
 
@@ -120,12 +160,43 @@ function firstSignificantProse(
   return undefined;
 }
 
+function askChapter(
+  member: AgentTurnUnit,
+  unitIndex: number,
+  { resolutions, pendingAskMessageId }: AskFacts,
+): Chapter | null {
+  const blocks = member.agent.content;
+  if (!Array.isArray(blocks)) return null;
+  const calls = blocks.filter((block) => block.type === 'tool_use');
+  const [call] = calls;
+  if (calls.length !== 1 || call?.name !== 'ask_user_question') return null;
+
+  const messageId = member.agent.message_id;
+  const pending = pendingAskMessageId === messageId;
+  const result = call.id ? member.toolResultsByUseId.get(call.id) : undefined;
+  const accepted = result !== undefined && !(result.content as ToolResultContent).is_error;
+  if (!pending && !accepted) return null;
+
+  const input = call.input as { questions?: { question?: string }[] } | undefined;
+  return {
+    unitIndex,
+    kind: 'ask',
+    label: input?.questions?.[0]?.question ?? 'Question',
+    sequenceId: member.agent.sequence_id,
+    target: { kind: 'persisted', messageId, transcriptId: member.agent.conversation_id },
+    state: pending ? 'pending' : resolutions.get(messageId)?.outcome ?? 'closed',
+  };
+}
+
 /**
  * Derive the conversation chapters from the already-built historical render
  * units. The `unitIndex` of each chapter is its position in `historicalUnits`,
  * which equals its VirtualTranscript item index.
  */
-export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Chapter[] {
+export function buildConversationChapters(
+  historicalUnits: HistoricalUnit[],
+  askFacts: AskFacts = NO_ASK_FACTS,
+): Chapter[] {
   const chapters: Chapter[] = [];
   let unlistedInput = false;
 
@@ -175,16 +246,32 @@ export function buildConversationChapters(historicalUnits: HistoricalUnit[]): Ch
       }
       case 'agent_turn': {
         const prose = firstSignificantProse(unit);
-        if (prose === undefined) break;
-        chapters.push({
-          unitIndex,
-          kind: 'prose',
-          label: prose,
-          sequenceId: unit.agent.sequence_id,
-          target: { kind: 'persisted', messageId: unit.agent.message_id, transcriptId: unit.agent.conversation_id },
-          followsUnlistedInput: unlistedInput,
-        });
-        unlistedInput = false;
+        if (prose !== undefined) {
+          chapters.push({
+            unitIndex,
+            kind: 'prose',
+            label: prose,
+            sequenceId: unit.agent.sequence_id,
+            target: { kind: 'persisted', messageId: unit.agent.message_id, transcriptId: unit.agent.conversation_id },
+            followsUnlistedInput: unlistedInput,
+          });
+          unlistedInput = false;
+        }
+        const ask = askChapter(unit, unitIndex, askFacts);
+        if (ask) {
+          chapters.push(ask);
+          unlistedInput = false;
+        }
+        break;
+      }
+      case 'tool_only_agent_turn_group': {
+        for (const member of agentTurnsInHistoricalUnit(unit)) {
+          const ask = askChapter(member, unitIndex, askFacts);
+          if (ask) {
+            chapters.push(ask);
+            unlistedInput = false;
+          }
+        }
         break;
       }
       // 'skill' and 'system' units are not chapters: skills are command

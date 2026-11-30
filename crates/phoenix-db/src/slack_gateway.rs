@@ -2293,6 +2293,7 @@ mod tests {
         db.update_conversation_state(
             &conv.id,
             &ConvState::AwaitingUserResponse {
+                ask_message_id: None,
                 questions: vec![phoenix_core::domain::sm_state::UserQuestion {
                     header: "Private".into(),
                     question: "Private clarification?".into(),
@@ -2468,6 +2469,7 @@ mod tests {
         db.update_conversation_state(
             &conv.id,
             &phoenix_core::domain::sm_state::ConvState::AwaitingUserResponse {
+                ask_message_id: None,
                 questions: vec![],
                 tool_use_id: "question-tool".into(),
                 request_authority: authority.clone(),
@@ -2612,6 +2614,7 @@ mod tests {
             db.update_conversation_state(
                 &conv.id,
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: vec![],
                     tool_use_id: "original".into(),
                     request_authority: original.clone(),
@@ -2652,6 +2655,7 @@ mod tests {
             };
             let state = if replaced {
                 ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: vec![],
                     tool_use_id: "private-question".into(),
                     request_authority: QuestionRequestAuthority::new(),
@@ -2937,6 +2941,7 @@ mod tests {
             db.update_conversation_state(
                 &conv.id,
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: vec![],
                     tool_use_id: "q".into(),
                     request_authority: authority.clone(),

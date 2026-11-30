@@ -406,6 +406,7 @@ mod tests {
         let request_authority = QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().to_string();
         let waiting = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: vec![UserQuestion {
                 question: "Which database?".into(),
                 header: "DB".into(),

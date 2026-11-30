@@ -230,6 +230,19 @@ pub trait MessageStore: Send + Sync {
     ) -> Result<Message, String>;
 
     #[allow(clippy::too_many_arguments)]
+    async fn add_message_resolving_question(
+        &self,
+        message_id: &str,
+        conv_id: &str,
+        sequence_id: i64,
+        content: &MessageContent,
+        display_data: Option<&Value>,
+        usage_data: Option<&UsageData>,
+        origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
+    ) -> Result<Message, String>;
+
+    #[allow(clippy::too_many_arguments)]
     async fn add_message_with_seq_and_terminal_obligation(
         &self,
         message_id: &str,
@@ -686,6 +699,7 @@ pub trait StateStore: Send + Sync {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> Result<Message, String>;
@@ -1047,6 +1061,32 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
                 display_data,
                 usage_data,
                 origin,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_message_resolving_question(
+        &self,
+        message_id: &str,
+        conv_id: &str,
+        sequence_id: i64,
+        content: &MessageContent,
+        display_data: Option<&Value>,
+        usage_data: Option<&UsageData>,
+        origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
+    ) -> Result<Message, String> {
+        (**self)
+            .add_message_resolving_question(
+                message_id,
+                conv_id,
+                sequence_id,
+                content,
+                display_data,
+                usage_data,
+                origin,
+                resolves,
             )
             .await
     }
@@ -1591,6 +1631,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> Result<Message, String> {
@@ -1603,6 +1644,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 display_data,
                 usage_data,
                 origin,
+                resolves,
                 state,
                 state_updated_at,
             )
@@ -2010,6 +2052,33 @@ impl MessageStore for DatabaseStorage {
                 display_data,
                 usage_data,
                 origin,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_message_resolving_question(
+        &self,
+        message_id: &str,
+        conv_id: &str,
+        sequence_id: i64,
+        content: &MessageContent,
+        display_data: Option<&Value>,
+        usage_data: Option<&UsageData>,
+        origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
+    ) -> Result<Message, String> {
+        self.db
+            .add_message_resolving_question(
+                message_id,
+                conv_id,
+                sequence_id,
+                content,
+                display_data,
+                usage_data,
+                origin,
+                resolves,
             )
             .await
             .map_err(|e| e.to_string())
@@ -3170,6 +3239,7 @@ impl StateStore for DatabaseStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> Result<Message, String> {
@@ -3182,6 +3252,7 @@ impl StateStore for DatabaseStorage {
                 display_data,
                 usage_data,
                 origin,
+                resolves,
                 state,
                 state_updated_at,
             )

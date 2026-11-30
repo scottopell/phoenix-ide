@@ -94,6 +94,7 @@ enum AuthoritativeEffect {
         message_id: String,
         idempotent: bool,
         origin: phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<phoenix_core::domain::db_schema::QuestionResolution>,
     },
     PersistAuthoritativeUserMessage {
         payload: Box<phoenix_core::domain::sm_event::PreparedDirectTurnPayload>,
@@ -134,6 +135,7 @@ enum AuthoritativeEffect {
     PersistHiddenSystemMarker {
         marker: &'static str,
         message_id: String,
+        resolves: Option<phoenix_core::domain::db_schema::QuestionResolution>,
     },
     PersistSubAgentResults {
         results: Vec<SubAgentResult>,
@@ -251,11 +253,13 @@ impl ClassifiedEffect {
                 message_id,
                 idempotent,
                 origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                resolves: None,
             })),
             Effect::PersistUserInputMessage {
                 origin,
                 content,
                 message_id,
+                resolves,
             } => Self::Authoritative(Box::new(AuthoritativeEffect::PersistMessage {
                 content,
                 display_data: None,
@@ -263,6 +267,7 @@ impl ClassifiedEffect {
                 message_id,
                 idempotent: false,
                 origin,
+                resolves,
             })),
             Effect::PersistAuthoritativeUserMessage {
                 payload,
@@ -325,12 +330,15 @@ impl ClassifiedEffect {
                     results,
                 }))
             }
-            Effect::PersistHiddenSystemMarker { marker, message_id } => {
-                Self::Authoritative(Box::new(AuthoritativeEffect::PersistHiddenSystemMarker {
-                    marker,
-                    message_id,
-                }))
-            }
+            Effect::PersistHiddenSystemMarker {
+                marker,
+                message_id,
+                resolves,
+            } => Self::Authoritative(Box::new(AuthoritativeEffect::PersistHiddenSystemMarker {
+                marker,
+                message_id,
+                resolves,
+            })),
             Effect::PersistSubAgentResults {
                 results,
                 spawn_tool_id,
@@ -8372,6 +8380,7 @@ where
                 message_id,
                 idempotent,
                 origin,
+                resolves,
             } => {
                 // Idempotent recovery paths skip an already-persisted identity;
                 // ordinary message effects avoid the extra existence query.
@@ -8404,6 +8413,7 @@ where
                             display_data.as_ref(),
                             usage_data.as_ref(),
                             &origin,
+                            resolves.as_ref(),
                             &self.state,
                             self.state_updated_at,
                         )
@@ -8412,7 +8422,7 @@ where
                     message
                 } else {
                     self.storage
-                        .add_message_with_seq_and_origin(
+                        .add_message_resolving_question(
                             &message_id,
                             &self.context.conversation_id,
                             seq,
@@ -8420,6 +8430,7 @@ where
                             display_data.as_ref(),
                             usage_data.as_ref(),
                             &origin,
+                            resolves.as_ref(),
                         )
                         .await?
                 };
@@ -9274,19 +9285,25 @@ where
                 Ok(None)
             }
 
-            AuthoritativeEffect::PersistHiddenSystemMarker { marker, message_id } => {
+            AuthoritativeEffect::PersistHiddenSystemMarker {
+                marker,
+                message_id,
+                resolves,
+            } => {
                 let seq = self.broadcast_tx.next_seq();
                 let content = MessageContent::system(marker);
                 let display_data = Some(serde_json::json!({ "hidden": true }));
                 let msg = self
                     .storage
-                    .add_message_with_seq(
+                    .add_message_resolving_question(
                         &message_id,
                         &self.context.conversation_id,
                         seq,
                         &content,
                         display_data.as_ref(),
                         None,
+                        &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                        resolves.as_ref(),
                     )
                     .await?;
 
@@ -30586,6 +30603,7 @@ mod steer_drain_detector_tests {
             vec![],
         );
         rt.execute_effect(Effect::PersistUserInputMessage {
+            resolves: None,
             origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
             content: MessageContent::user("answer"),
             message_id: "answer-1".to_string(),
@@ -31291,6 +31309,7 @@ mod steer_drain_detector_tests {
                 reviewed_proposal: None,
             },
             ConvState::AwaitingUserResponse {
+                ask_message_id: None,
                 questions: vec![],
                 tool_use_id: "question".into(),
                 request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),

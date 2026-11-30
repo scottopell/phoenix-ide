@@ -273,6 +273,7 @@ fn arb_awaiting_user_response_state() -> impl Strategy<Value = ConvState> {
         "[a-z]{8}",
     )
         .prop_map(|(questions, tool_use_id)| ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions,
             tool_use_id,
             request_authority: QuestionRequestAuthority::new(),

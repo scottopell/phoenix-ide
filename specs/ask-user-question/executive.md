@@ -41,8 +41,9 @@ selected labels, preview content, and user notes.
 | **REQ-AUQ-011:** Answer Coordinator Questions Outside the Transcript | 🔄 In review | `GET /api/coordinator/questions`, answer/dismiss endpoints, retrying reply delivery in input discovery sent with the `coordinator_question_reply` input origin under a reserved `coordinator-question-reply:` message id, with delivery recorded by acceptance triggers on `durable_turns` and `steering_messages`; `CoordinatorQuestionDock` on Ember's page, Ember entry count, question notifications (5 s poll, which also runs in hidden tabs so notifications arrive; opens `/global`). Unit and runtime tests; not checked in a browser; not deployed. |
 | **REQ-AUQ-012:** Withdraw and List Coordinator Questions | 🔄 In review | `withdraw_user_question`, `list_user_questions`; database and tool tests. Not deployed. |
 | **REQ-AUQ-013:** Focused Mobile Coordinator Questions | 🔄 In review | Native mobile modal, one content scroller, non-destructive Return, retained request input, inactive keyboard scopes, visual viewport bounds. Hosted Chromium journeys and pinned-base comparison passed at `09f3b07df` in PR #1151, including outside-dock desktop shortcuts and actual in-flight history isolation; physical iPhone keyboard qualification remains unverified. |
+| **REQ-AUQ-014:** Record How Each Question Was Settled | 🔄 In review | `question_resolutions` table (migration 194 with positional backfill), written by `add_message_resolving_question` and the replay-clearing insert; `ask_message_id` in `AwaitingUserResponse`; `EnrichedMessage.question_resolution` on private and shared wires. Transition, database, migration and projection tests. Not deployed. |
 
-**Progress:** 9 of 13 complete; REQ-AUQ-010 to REQ-AUQ-013 in review.
+**Progress:** 9 of 14 complete; REQ-AUQ-010 to REQ-AUQ-014 in review.
 
 ## Mobile surface qualification
 

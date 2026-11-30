@@ -185,6 +185,39 @@ AND a completion from the previous request SHALL NOT close or advance the newer 
 
 ---
 
+### REQ-AUQ-014: Record How Each Question Was Settled
+
+WHEN a blocking structured question is accepted
+THE SYSTEM SHALL persist, with the pending conversation state, the identity of
+the message that asked it
+
+WHEN the user or the Coordinator answers that question, or the user dismisses it
+THE SYSTEM SHALL record one resolution naming the asking message, the tool-use
+identity, whether the outcome was answered or dismissed, and the message that
+settled it
+AND SHALL commit the resolution in the same transaction as the settling message
+AND SHALL identify the question by its asking message, so a provider that
+reuses a tool-use identity cannot cross-link two questions
+
+WHEN clients receive a message that settled a question
+THE SYSTEM SHALL carry the recorded resolution with that message, including on
+shared transcripts
+
+IF the conversation is still awaiting that question after a resolution was
+recorded, because the settled state did not commit
+THE next accepted answer or dismissal SHALL replace the recorded resolution
+
+WHERE a question was settled without a recorded asking message
+THE SYSTEM SHALL record no resolution and SHALL NOT infer one from message text
+or origin
+
+**Rationale:** An answer carries the origin of whoever sent it and a dismissal
+is a hidden marker, so neither identifies the question it settles. Navigation
+needs to show whether each question is waiting, answered or closed without
+guessing from prose. Coordinator questions (REQ-AUQ-010) keep their own record.
+
+---
+
 ### REQ-AUQ-010: Coordinator Questions Do Not Block Coordination
 
 THE Coordinator SHALL ask the user structured questions with a non-blocking

@@ -73,6 +73,7 @@ import {
 } from '../conversation/renderUnits';
 import {
   buildConversationChapters,
+  collectQuestionResolutions,
   type Chapter,
 } from '../conversation/conversationChapters';
 import {
@@ -842,9 +843,13 @@ function MessageListImpl({
   // `historicalUnits` array the virtual transcript renders — a chapter's
   // `unitIndex` is therefore a valid `scrollToIndex` target with no second build to drift
   // against. Reported up via callback for the nav strip above the list.
+  const resolutions = useMemo(() => collectQuestionResolutions(messages), [messages]);
+  const pendingAskMessageId = convState.type === 'awaiting_user_response'
+    ? convState.ask_message_id ?? null
+    : null;
   const chapters = useMemo(
-    () => buildConversationChapters(historicalUnits),
-    [historicalUnits],
+    () => buildConversationChapters(historicalUnits, { resolutions, pendingAskMessageId }),
+    [historicalUnits, resolutions, pendingAskMessageId],
   );
   const onChaptersChangeRef = useRef(onChaptersChange);
   onChaptersChangeRef.current = onChaptersChange;

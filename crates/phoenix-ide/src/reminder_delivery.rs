@@ -691,6 +691,7 @@ mod tests {
             (
                 "pending-question",
                 ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: vec![],
                     tool_use_id: "question".into(),
                     request_authority:

@@ -25,7 +25,9 @@ use super::state::{
 };
 use super::{ConvContext, ConvState, Effect, Event};
 use phoenix_core::domain::conversation_goal::ToolRoundResult;
-use phoenix_core::domain::db_schema::{ErrorKind, ToolResult, UsageData};
+use phoenix_core::domain::db_schema::{
+    ErrorKind, QuestionOutcome, QuestionResolution, ToolResult, UsageData,
+};
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::mode_context::ModeContext;
 use phoenix_core::domain::retry_policy::{
@@ -42,6 +44,18 @@ use thiserror::Error;
 /// an `ask_user_question` panel without answering. Recovery uses this to
 /// distinguish deliberate dismissal from an interrupted tool turn.
 pub const USER_QUESTION_DISMISSED_MARKER: &str = "[ask-user-question-dismissed]";
+
+fn question_resolution(
+    ask_message_id: Option<&str>,
+    tool_use_id: &str,
+    outcome: QuestionOutcome,
+) -> Option<QuestionResolution> {
+    ask_message_id.map(|ask_message_id| QuestionResolution {
+        ask_message_id: ask_message_id.to_string(),
+        tool_use_id: tool_use_id.to_string(),
+        outcome,
+    })
+}
 
 /// Stable marker persisted as a hidden system message when the user dismisses
 /// a persisted error (`DismissError`). Without it, a usage-limit error that
@@ -2693,6 +2707,7 @@ pub fn transition_parent(
                     origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
                     content: phoenix_core::domain::db_schema::MessageContent::user(annotations),
                     message_id: uuid::Uuid::new_v4().to_string(),
+                    resolves: None,
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change())
@@ -2732,7 +2747,10 @@ pub fn transition_parent(
 
         (
             ParentState::AwaitingUserResponse {
-                request_authority, ..
+                ask_message_id,
+                tool_use_id,
+                request_authority,
+                ..
             },
             ParentEvent::Parent(ParentOnlyEvent::UserQuestionDismissed { request_id }),
         ) if request_authority.matches_submitted(request_id.as_ref()) => Ok(
@@ -2740,6 +2758,11 @@ pub fn transition_parent(
                 .with_effect(Effect::PersistHiddenSystemMarker {
                     marker: USER_QUESTION_DISMISSED_MARKER,
                     message_id: uuid::Uuid::new_v4().to_string(),
+                    resolves: question_resolution(
+                        ask_message_id.as_deref(),
+                        tool_use_id,
+                        QuestionOutcome::Dismissed,
+                    ),
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change()),
@@ -2748,8 +2771,9 @@ pub fn transition_parent(
         (
             ParentState::AwaitingUserResponse {
                 questions,
+                ask_message_id,
+                tool_use_id,
                 request_authority,
-                ..
             },
             ParentEvent::Parent(ParentOnlyEvent::UserQuestionResponse {
                 source,
@@ -2790,6 +2814,11 @@ pub fn transition_parent(
                         .map_or(phoenix_core::domain::db_schema::InputOrigin::UserApi, |s| {
                             s.origin
                         }),
+                    resolves: question_resolution(
+                        ask_message_id.as_deref(),
+                        tool_use_id,
+                        QuestionOutcome::Answered,
+                    ),
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change())
@@ -2954,6 +2983,7 @@ pub fn transition_parent(
         .with_effect(Effect::PersistHiddenSystemMarker {
             marker: ERROR_DISMISSED_MARKER,
             message_id: uuid::Uuid::new_v4().to_string(),
+            resolves: None,
         })
         .with_effect(Effect::PersistState)
         .with_effect(Effect::notify_state_change())),
@@ -3488,12 +3518,14 @@ pub fn transition_parent(
                     Some(usage_data),
                     display_data,
                 );
+                let ask_message_id = assistant_message.message_id.clone();
                 let checkpoint = CheckpointData::tool_round(assistant_message, vec![tool_result])?;
 
                 return Ok(
                     ParentTransitionResult::new(ParentState::AwaitingUserResponse {
                         questions: input.questions,
                         tool_use_id: tool.id.clone(),
+                        ask_message_id: Some(ask_message_id),
                         request_authority:
                             phoenix_core::domain::sm_state::QuestionRequestAuthority::new(),
                     })
@@ -8861,8 +8893,11 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(result.new_state, ConvState::AwaitingUserResponse { .. }),
-            "Should go to AwaitingUserResponse, got {:?}",
+            matches!(
+                &result.new_state,
+                ConvState::AwaitingUserResponse { ask_message_id: Some(id), .. } if id == "test-req-id"
+            ),
+            "Should await the persisted asking message, got {:?}",
             result.new_state
         );
 
@@ -9399,6 +9434,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask-message".to_string()),
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9432,11 +9468,17 @@ mod tests {
 
         // User answers are persisted with explicit user-input provenance.
         assert!(
-            result
-                .effects
-                .iter()
-                .any(|e| matches!(e, Effect::PersistUserInputMessage { .. })),
-            "Should have explicit user-input persistence effect for answers"
+            result.effects.iter().any(|e| matches!(
+                e,
+                Effect::PersistUserInputMessage { resolves: Some(resolution), .. }
+                    if *resolution == QuestionResolution {
+                        ask_message_id: "ask-message".to_string(),
+                        tool_use_id: "tool-auq-1".to_string(),
+                        outcome: QuestionOutcome::Answered,
+                    }
+            )),
+            "the answer input resolves the ask: {:?}",
+            result.effects
         );
         assert!(
             result
@@ -9454,6 +9496,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask-message".to_string()),
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9517,6 +9560,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask-message".to_string()),
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9540,6 +9584,20 @@ mod tests {
             matches!(result.new_state, ConvState::Idle),
             "Dismiss should return to Idle so the user can type a message, got {:?}",
             result.new_state
+        );
+
+        assert!(
+            result.effects.iter().any(|e| matches!(
+                e,
+                Effect::PersistHiddenSystemMarker { resolves: Some(resolution), .. }
+                    if *resolution == QuestionResolution {
+                        ask_message_id: "ask-message".to_string(),
+                        tool_use_id: "tool-auq-1".to_string(),
+                        outcome: QuestionOutcome::Dismissed,
+                    }
+            )),
+            "the dismissal marker resolves the ask: {:?}",
+            result.effects
         );
 
         assert!(
@@ -9572,6 +9630,7 @@ mod tests {
         use crate::state::UserQuestion;
 
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9609,6 +9668,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),

@@ -226,3 +226,53 @@ fn ordinary_message_serializes_explicit_null_and_all_outcomes_preserve_reasons()
         assert_eq!(value["provenance"], "mandatory_close_failure");
     }
 }
+
+#[tokio::test]
+async fn settling_message_carries_its_question_resolution_on_private_and_shared_wires() {
+    use phoenix_core::domain::db_schema::{QuestionOutcome, QuestionResolution};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let conversation = db
+        .create_conversation("c", "c", "/tmp", true, None, None)
+        .await
+        .unwrap();
+    let ask = db
+        .add_message(
+            "ask",
+            &conversation.id,
+            &MessageContent::agent(vec![]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let resolution = QuestionResolution {
+        ask_message_id: "ask".into(),
+        tool_use_id: "tool".into(),
+        outcome: QuestionOutcome::Dismissed,
+    };
+    let marker = db
+        .add_message_resolving_question(
+            "marker",
+            &conversation.id,
+            9,
+            &MessageContent::system("marker"),
+            Some(&serde_json::json!({ "hidden": true })),
+            None,
+            &InputOrigin::SystemGenerated,
+            Some(&resolution),
+        )
+        .await
+        .unwrap();
+    let messages = [ask, marker];
+    for presentations in [
+        EventPresentations::load(&db, &messages).await,
+        EventPresentations::load_shared(&db, &messages).await,
+    ] {
+        assert_eq!(presentations.enrich(&messages[0]).question_resolution, None);
+        assert_eq!(
+            presentations.enrich(&messages[1]).question_resolution,
+            Some(resolution.clone())
+        );
+    }
+}
