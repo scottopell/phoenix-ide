@@ -94,7 +94,9 @@ try {
   if (!stories.length) throw new Error('No annotation stories in the Ladle manifest');
   const captures = [];
   for (const theme of themes) for (const layout of layouts) {
-    // A fresh browser per group: story loads stop becoming ready after about 75 in one session.
+    // A fresh browser per group: after about 75 story loads in one phoenix-browser session, stories
+    // stop becoming ready. It also happens without annotations; plain Playwright does not stall, which
+    // points at phoenix-browser or its CDP use. Root cause unknown (task 51012).
     await browser('close').catch(() => {});
     await browser('open', base);
     await browser('resize', String(layout.width), String(layout.height));
@@ -199,12 +201,42 @@ try {
           document.querySelector('[aria-label="Remove annotation 1"]').click();
           await settle('Edit annotation 3');
           document.querySelector('[aria-label="Remove annotation 3"]').click();
+          const emptied=await settle('selection-dialog__apply');
+          document.querySelector('.annotation-sheet .selection-dialog__apply').click();
           const deadline=Date.now()+5000;while(document.activeElement?.id!=='message-input' && Date.now()<deadline)await new Promise(requestAnimationFrame);
-          return {row,dialogs,next,chip,composer:document.activeElement?.id};
+          return {row,dialogs,next,chip,emptied,composer:document.activeElement?.id};
         })()`);
         const focus = result.data?.value;
-        if (focus?.row !== 'Edit annotation 2' || focus.dialogs !== 1 || focus.next !== 'Edit annotation 3' || focus.chip !== 'draft-annotation-chip' || focus.composer !== 'message-input') throw new Error(`Compact focus return failed: ${JSON.stringify(focus)}`);
+        if (focus?.row !== 'Edit annotation 2' || focus.dialogs !== 1 || focus.next !== 'Edit annotation 3' || focus.chip !== 'draft-annotation-chip' || focus.emptied !== 'selection-dialog__apply' || focus.composer !== 'message-input') throw new Error(`Compact focus return failed: ${JSON.stringify(focus)}`);
         metrics.focusReturn = focus;
+      }
+      if (story.id === '14-many-annotations' && layout.compact) {
+        // Repeats each tap at a fixed point, hit-testing afresh, so only layout decides what it reaches.
+        const result = await browser('eval', `(async()=>{
+          const rows=()=>[...document.querySelectorAll('.annotation-sheet-row')];
+          const live=()=>rows().filter(row=>!row.classList.contains('is-gone')).length;
+          const positions=()=>JSON.stringify(rows().map(row=>row.getBoundingClientRect().top));
+          const tap=(x,y,detail)=>{const target=document.elementFromPoint(x,y);for(const type of ['pointerdown','mousedown','pointerup','mouseup','click'])target.dispatchEvent(new (type.startsWith('pointer')?PointerEvent:MouseEvent)(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,detail}));};
+          const scroller=document.querySelector('.annotation-sheet-scroller');
+          const count=rows().length;
+          const outcomes=[];
+          for(const [index,delay] of [[count-1,80],[0,400],[3,0],[1,250],[4,400],[2,0],[6,400],[5,400]]){
+            scroller.scrollTop=index>3?scroller.scrollHeight:0;
+            await new Promise(requestAnimationFrame);
+            const button=rows()[index].querySelector('[aria-label^="Remove"]').getBoundingClientRect();
+            const [x,y]=[button.left+button.width/2,button.top+button.height/2];
+            const before=[live(),positions()];
+            tap(x,y,1);
+            await new Promise(resolve=>setTimeout(resolve,delay));
+            tap(x,y,delay===400?1:2);
+            await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);
+            outcomes.push({index,delay,removed:before[0]-live(),held:before[1]===positions()});
+          }
+          return {outcomes,open:!!document.querySelector('.annotation-sheet[open]'),sends:document.documentElement.dataset.productConversationFixtureSendCount??'0'};
+        })()`);
+        const taps = result.data?.value;
+        if (taps?.outcomes?.length !== 8 || taps.outcomes.some(item => item.removed !== 1 || !item.held) || !taps.open || taps.sends !== '0') throw new Error(`Repeated taps reached another control: ${JSON.stringify(taps)}`);
+        metrics.repeatedTaps = taps;
       }
       captures.push({ id: story.id, theme: theme.name, layout: layout.name, file, ...metrics });
       console.log(`✓ ${story.id} · ${layout.name} · ${theme.name} · composer ${Math.round(metrics.composerHeight)}px`);

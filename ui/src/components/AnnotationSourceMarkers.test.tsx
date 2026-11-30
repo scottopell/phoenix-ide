@@ -106,3 +106,21 @@ it('shifts a listed group up when it would extend below the transcript', () => {
   const marker = document.querySelector<HTMLElement>('.annotation-source-marker')!;
   expect([marker.textContent, Number.parseFloat(marker.style.top)]).toEqual(['12', 164]);
 });
+
+it.each([[8, 9], [40, 14]])('never places %i listed numbers above the transcript or past its bottom', (count, groups) => {
+  // The fixture's transcript spans 100 to 200.
+  const store = new AnnotationDraftStore().forScope('a');
+  for (let index = 0; index < count; index++) store.add({ source: { messageId: 'answer', sequenceId: 2, quote: String(index % groups) }, body: '' });
+  vi.mocked(restoreReactionRange).mockImplementation(source => {
+    const clone = range.cloneRange();
+    Object.defineProperty(clone, 'getClientRects', { value: () => [new DOMRect(20, 100 + Number(source.quote) * 5, 100, 20)] });
+    return clone;
+  });
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={store.getSnapshot()} emphasizedId={null} showAllNumbers /></>);
+  const boxes = [...document.querySelectorAll<HTMLElement>('.annotation-source-marker')].map(marker => ({ top: Number.parseFloat(marker.style.top), bottom: Number.parseFloat(marker.style.top) + Number.parseFloat(marker.style.height) }));
+  expect(boxes.length).toBeGreaterThan(0);
+  expect(Math.min(...boxes.map(box => box.top))).toBeGreaterThanOrEqual(100);
+  expect(Math.max(...boxes.map(box => box.bottom))).toBeLessThanOrEqual(200.01);
+  boxes.slice(1).forEach((box, index) => expect(box.top).toBeGreaterThanOrEqual(boxes[index]!.bottom));
+  if (count === 8) expect(document.querySelectorAll('.annotation-source-number')).toHaveLength(8);
+});

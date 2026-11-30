@@ -1,8 +1,13 @@
 import { useSyncExternalStore } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AnnotationDraftStore, type AnnotationDraft } from '../conversation/AnnotationDraftStore';
+import { AnnotationDraftStore, type AnnotationDraft, type DraftAnnotation } from '../conversation/AnnotationDraftStore';
 import { setTestViewportWidth } from '../testFixtures/viewport';
+vi.mock('./AnnotationSourceMarkers', () => ({
+  AnnotationSourceMarkers: ({ annotations, emphasizedId }: { annotations: readonly DraftAnnotation[]; emphasizedId: string | null }) =>
+    <div data-testid="emphasized">{annotations.find(item => item.id === emphasizedId)?.number ?? 'none'}</div>,
+}));
+
 import { DraftAnnotationCards } from './DraftAnnotationCards';
 
 const source = { messageId: 'answer', sequenceId: 2, quote: 'The complete original passage.' };
@@ -167,7 +172,12 @@ describe('compact annotation chip and sheet', () => {
     await frames();
     expect(row(1)).toHaveFocus();
     remove(1);
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    if (screen.queryByRole('dialog')) {
+      // Row removal holds the emptied sheet so a repeated tap cannot reach the composer.
+      expect(screen.getByRole('dialog')).toHaveTextContent('No notes attached');
+      expect(screen.getByRole('button', { name: 'Done' })).toHaveFocus();
+      fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    }
     await frames();
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveFocus();
     act(() => draft.add({ source, body: 'Fourth comment' }));
@@ -229,38 +239,119 @@ describe('compact annotation chip and sheet', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 
-  it('locks in-flight rows while later notes stay editable, then drops them on acceptance', async () => {
+  it('inspects in-flight rows without editing or removing them, and holds their place on acceptance', async () => {
     const draft = setup();
     let submission!: ReturnType<AnnotationDraft['beginSubmission']>;
     act(() => { submission = draft.beginSubmission(); });
     act(() => draft.add({ source, body: 'Later comment' }));
-    openSheet();
-    expect(row(1)).toHaveTextContent('Sending…');
-    expect(row(1)).toHaveAttribute('aria-disabled', 'true');
+    const sheet = openSheet();
+    const inspect = screen.getByRole('button', { name: 'Inspect annotation 1' });
+    expect(inspect).toHaveTextContent('Sending…');
     expect(screen.getByRole('button', { name: 'Remove annotation 1' })).toHaveAttribute('aria-disabled', 'true');
-    fireEvent.click(row(1));
-    expect(screen.queryByRole('textbox', { name: /Annotation/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Remove annotation 1' }));
     expect(draft.getSnapshot()).toHaveLength(3);
-    expect(row(3)).not.toHaveAttribute('aria-disabled');
-    expect(row(1)).toHaveFocus();
+    fireEvent.click(inspect);
+    expect(screen.getByRole('dialog')).toHaveTextContent(source.quote);
+    expect(screen.getByRole('textbox', { name: 'Annotation 1 comment' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Delete annotation' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await frames();
+    expect(screen.getByRole('button', { name: 'Inspect annotation 1' })).toHaveFocus();
+    expect(sheet).not.toBeInTheDocument();
     act(() => draft.finishSubmission(submission, true));
-    expect(screen.getAllByRole('button', { name: /Edit annotation/ })).toEqual([row(3)]);
+    const rows = [...document.querySelectorAll('.annotation-sheet-row')];
+    expect(rows.map(item => item.textContent)).toEqual(['1No longer attached', '2No longer attached', expect.stringContaining('Later comment')]);
     expect(row(3)).toHaveFocus();
   });
 
-  it('unlocks rejected rows and closes the sheet when the last batch is accepted', async () => {
+  it('unlocks rejected rows and holds the sheet when the last batch is accepted', async () => {
     const draft = setup();
     let submission!: ReturnType<AnnotationDraft['beginSubmission']>;
     act(() => { submission = draft.beginSubmission(); });
     openSheet();
     act(() => draft.finishSubmission(submission, false));
-    expect(row(1)).not.toHaveAttribute('aria-disabled');
+    expect(row(1)).toBeInTheDocument();
     act(() => { submission = draft.beginSubmission(); });
     act(() => draft.finishSubmission(submission, true));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toHaveTextContent('No notes attached');
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     await frames();
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveFocus();
+  });
+
+  it.each([1, 2, 3])('a repeated click on Remove for row %i deletes only that note', number => {
+    const draft = setup();
+    act(() => draft.add({ source, body: 'Third comment' }));
+    openSheet();
+    const before = [...document.querySelectorAll('.annotation-sheet-row')];
+    const remove = screen.getByRole('button', { name: `Remove annotation ${number}` });
+    fireEvent.click(remove, { detail: 1 });
+    const after = [...document.querySelectorAll('.annotation-sheet-row')];
+    expect(after).toHaveLength(before.length);
+    const gone = after[number - 1]!;
+    expect(gone).toHaveTextContent(`${number}Removed`);
+    expect(gone.querySelector('button')).toBeNull();
+    fireEvent.click(gone, { detail: 2 });
+    expect(draft.getSnapshot().map(item => item.number)).toEqual([1, 2, 3].filter(item => item !== number));
+  });
+
+  it.each([[1, 1, 1], [2, 1, 0], [1, 2, 0]])('guards Delete against a tap repeated from the row (detail %i, then %i)', (first, second, remaining) => {
+    const draft = new AnnotationDraftStore().forScope('a');
+    draft.add({ source, body: 'Only comment' });
+    render(<Harness draft={draft} />);
+    openSheet();
+    const tap = (element: Element, detail: number) => {
+      fireEvent.pointerDown(element, { clientX: 40, clientY: 600 });
+      fireEvent.click(element, { clientX: 40, clientY: 600, detail });
+    };
+    tap(row(1), first);
+    tap(screen.getByRole('button', { name: 'Delete annotation' }), second);
+    expect(draft.getSnapshot()).toHaveLength(1);
+    if (remaining === 0 && second === 2) tap(screen.getByRole('button', { name: 'Delete annotation' }), 3);
+    expect(draft.getSnapshot()).toHaveLength(1);
+    if (second === 2) return;
+    tap(screen.getByRole('button', { name: 'Delete annotation' }), 1);
+    expect(draft.getSnapshot()).toHaveLength(0);
+  });
+
+  it('guards Remove against a tap repeated from the editor, but not a deliberate tap elsewhere or the keyboard', () => {
+    const draft = setup();
+    const at = (element: Element, x: number, y: number) => {
+      fireEvent.pointerDown(element, { clientX: x, clientY: y });
+      fireEvent.click(element, { clientX: x, clientY: y, detail: 1 });
+    };
+    openSheet();
+    at(row(1), 40, 300);
+    at(screen.getByRole('button', { name: 'Done' }), 340, 680);
+    at(screen.getByRole('button', { name: 'Remove annotation 2' }), 344, 684);
+    expect(draft.getSnapshot()).toHaveLength(2);
+    at(screen.getByRole('button', { name: 'Remove annotation 2' }), 364, 740);
+    expect(draft.getSnapshot()).toHaveLength(1);
+    at(row(1), 40, 300);
+    at(screen.getByRole('button', { name: 'Done' }), 340, 680);
+    fireEvent.keyDown(row(1), { key: 'Tab' });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove annotation 1' }), { detail: 0 });
+    expect(draft.getSnapshot()).toHaveLength(0);
+  });
+
+  it('emphasizes the focused row, the edited note, and the passage just jumped to until the chip loses focus', async () => {
+    const draft = setup();
+    draft.registerNavigator(() => true);
+    const emphasized = () => screen.getByTestId('emphasized');
+    expect(emphasized()).toHaveTextContent('none');
+    openSheet();
+    expect(emphasized()).toHaveTextContent('1');
+    act(() => row(2).focus());
+    expect(emphasized()).toHaveTextContent('2');
+    fireEvent.click(row(2));
+    expect(emphasized()).toHaveTextContent('2');
+    fireEvent.click(screen.getByRole('button', { name: /Show in conversation/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await frames();
+    expect(chip()).toHaveFocus();
+    expect(emphasized()).toHaveTextContent('2');
+    act(() => chip().blur());
+    expect(emphasized()).toHaveTextContent('none');
   });
 
   it('locks removal but not inspection when the composer is read-only', () => {
@@ -302,5 +393,71 @@ describe('compact annotation chip and sheet', () => {
     } finally {
       rect.mockRestore();
     }
+  });
+});
+
+describe('crossing the compact boundary', () => {
+  let compact = false;
+  const listeners = new Set<(event: MediaQueryListEvent) => void>();
+  beforeEach(() => {
+    vi.spyOn(window, 'matchMedia').mockImplementation(query => ({
+      get matches() { return query === '(max-width: 1024px)' && compact; },
+      media: query,
+      addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.delete(listener),
+    }) as unknown as MediaQueryList);
+  });
+  afterEach(() => vi.restoreAllMocks());
+  const start = (width: number) => { compact = width <= 1024; };
+  const cross = async (width: number) => {
+    start(width);
+    act(() => listeners.forEach(listener => listener({ matches: compact } as MediaQueryListEvent)));
+    await frames();
+  };
+
+  it.each([[390, 1440], [1440, 390]])('keeps the editor open with focus from %ipx to %ipx', async (from, to) => {
+    start(from);
+    const draft = setup();
+    if (from < 1025) openSheet();
+    fireEvent.click(row(2));
+    const editor = screen.getByRole('textbox', { name: 'Annotation 2 comment' });
+    await frames();
+    await cross(to);
+    expect(screen.getByRole('textbox', { name: 'Annotation 2 comment' })).toBe(editor);
+    expect(editor).toHaveFocus();
+    fireEvent.change(editor, { target: { value: 'Still editing' } });
+    expect(draft.getSnapshot()[1]!.body).toBe('Still editing');
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await frames();
+    expect(row(2)).toHaveFocus();
+    expect(screen.queryByRole('dialog') !== null).toBe(to < 1025);
+  });
+
+  it('moves focus from a sheet row to its strip', async () => {
+    start(390);
+    setup();
+    openSheet();
+    act(() => row(2).focus());
+    await cross(1440);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(row(2)).toHaveFocus();
+  });
+
+  it('moves focus between a strip and the chip', async () => {
+    start(1440);
+    setup();
+    act(() => row(2).focus());
+    await cross(390);
+    expect(chip()).toHaveFocus();
+    await cross(1440);
+    expect(row(2)).toHaveFocus();
+  });
+
+  it('does not take focus it did not have', async () => {
+    start(1440);
+    setup();
+    act(() => screen.getByRole('textbox', { name: 'Message' }).focus());
+    await cross(390);
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveFocus();
   });
 });

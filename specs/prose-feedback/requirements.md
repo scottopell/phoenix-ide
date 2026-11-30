@@ -505,23 +505,28 @@ AND SHALL distinguish the exact source passage and matching number while its she
 
 WHEN the user activates the compact chip
 THE SYSTEM SHALL open a modal bottom sheet listing the annotations in creation order
-AND SHALL give each row controls for editing, showing the passage in the conversation, and removing the annotation, each at least 44 CSS pixels in both dimensions
-AND SHALL indicate how many rows are hidden above or below when the list scrolls.
+AND SHALL give each row controls for opening it, showing the passage in the conversation, and removing the annotation, each at least 44 CSS pixels in both dimensions
+AND SHALL indicate how many rows are hidden above or below when the list scrolls
+AND SHALL keep the sheet open and every row in place until the sheet closes, leaving an inert placeholder where an annotation has been removed or its submission accepted.
+
+WHEN the user repeats a tap or click at the point that removed a sheet row, or that replaced the sheet and editor with each other
+THE SYSTEM SHALL NOT remove another annotation or submit a message as a result of that repetition.
 
 WHEN the user selects an annotation strip or sheet row
-THE SYSTEM SHALL open a modal showing the complete source quotation and an editable comment while keeping the source passage fixed
+THE SYSTEM SHALL open a modal showing the complete source quotation and the comment while keeping the source passage fixed
 AND SHALL replace the sheet with that modal on the compact layout, so that one modal is open at a time
-AND SHALL save comment edits to the draft as they are typed
-AND SHALL provide deletion and return to the exact source passage through transcript navigation.
+AND SHALL provide return to the exact source passage through transcript navigation
+AND SHALL, unless the annotation's submission is in flight or the draft is read-only, make the comment editable, save edits to the draft as they are typed, and provide deletion.
 
 WHEN the annotation editor is dismissed
 THE SYSTEM SHALL retain comment edits and, without scrolling the conversation, return keyboard focus to its strip, or on the compact layout reopen the sheet with focus on its row.
 
 WHEN the compact sheet is dismissed
-THE SYSTEM SHALL return keyboard focus to the chip without scrolling the conversation.
+THE SYSTEM SHALL return keyboard focus to the chip, or to the ordinary composer when no annotations remain, without scrolling the conversation.
 
 WHEN the user deletes an annotation from the editor or its sheet row
-THE SYSTEM SHALL close the editor, if open, and return focus to an adjacent annotation strip or sheet row, or to the ordinary composer when no annotations remain
+THE SYSTEM SHALL close the editor, if open, and return focus to an adjacent annotation strip or sheet row
+AND SHALL, when no annotations remain, return focus to the ordinary composer, first waiting for the user to dismiss the sheet if it is open
 AND SHALL return focus to the compact chip when annotations remain but neither the editor nor the sheet stays open.
 
 WHEN the user requests a return to a source passage from the editor or the compact sheet
@@ -530,7 +535,11 @@ AND SHALL otherwise retain the annotation and the modal and explain that the pas
 
 WHILE an annotation's submission is in flight
 THE SYSTEM SHALL prevent editing and removing it
-AND SHALL, in the compact sheet, show that it is sending, leave its edit and remove controls inert, and keep return to its source passage available.
+AND SHALL, in the compact sheet, show that it is sending, leave its remove control inert, and keep opening it for read-only inspection and return to its source passage available.
+
+WHEN the viewport crosses 1024 CSS pixels
+THE SYSTEM SHALL keep an open annotation editor open with its focus and comment unchanged
+AND SHALL otherwise move focus held by the sheet, the chip, or a strip to the corresponding strip or chip, and SHALL NOT move it to the ordinary composer while annotations remain.
 
 WHEN an annotation card is removed
 THE SYSTEM SHALL remove that annotation and its source highlight together without changing unrelated draft text or annotations.

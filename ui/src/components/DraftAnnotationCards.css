@@ -80,13 +80,13 @@
 
 .annotation-source-marker.is-listed {
   flex-direction: column;
-  height: auto;
+  justify-content: flex-start;
   overflow: hidden;
 }
 
 .annotation-source-number {
+  flex-shrink: 0;
   width: 100%;
-  line-height: 18px;
   text-align: center;
 }
 
@@ -316,8 +316,9 @@
 
 .annotation-sheet-row {
   display: flex;
+  box-sizing: border-box;
   align-items: stretch;
-  min-height: 60px;
+  height: 60px;
   padding-right: 4px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -351,26 +352,27 @@
 .annotation-sheet-edit:hover,
 .annotation-sheet-action:hover { background: var(--bg-hover); }
 
-.annotation-sheet-edit[aria-disabled="true"],
-.annotation-sheet-action[aria-disabled="true"] {
-  background: transparent;
+.annotation-sheet-row.is-gone {
+  align-items: center;
+  gap: 8px;
+  padding-left: 16px;
   color: var(--text-secondary);
-  cursor: not-allowed;
+  font-size: 13px;
 }
 
-.annotation-sheet-action[aria-disabled="true"] { opacity: 0.45; }
+.annotation-sheet-row.is-gone .draft-annotation-number { margin-top: 0; }
+
+.annotation-sheet-action[aria-disabled="true"] {
+  background: transparent;
+  cursor: not-allowed;
+  opacity: 0.45;
+}
 
 .draft-annotation-chip:focus-visible,
 .annotation-sheet-edit:focus-visible,
 .annotation-sheet-action:focus-visible {
   outline: 2px solid var(--accent-blue);
   outline-offset: -3px;
-}
-
-.annotation-sheet-state {
-  color: var(--text-secondary);
-  font-size: 11px;
-  line-height: 18px;
 }
 
 .annotation-sheet .selection-dialog__footer {
@@ -380,6 +382,10 @@
 
 .annotation-sheet-status {
   flex: 1;
+
+  /* A notice must not resize the sheet under the pointer. */
+  min-height: 54px;
+  line-height: 18px;
   margin: 0;
   color: var(--text-secondary);
   font-size: 12px;

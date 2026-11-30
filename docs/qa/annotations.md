@@ -28,7 +28,9 @@ show only the note chip with the right count and a 44px target. The editing and
 focused-card states open the chip's sheet first on those layouts, and the
 many-annotation state opens it to check row targets and hidden-row counts, so
 its compact screenshots show the sheet. After its compact screenshot, the editing
-state checks native focus return to the row, chip, and composer. On the tablet layout the reaction pill
+state checks native focus return to the row, chip, and composer; the
+many-annotation state repeats taps on Remove at 0–400ms for every row, checking
+that each deletes one note and rows do not move. On the tablet layout the reaction pill
 floats; only mobile docks it.
 The focused-card state checks exact source-range correspondence, the matching
 number marker, and desktop alignment with the transcript. The many-annotation
