@@ -2838,7 +2838,7 @@ mod tests {
             let product = root.product_conversation_id.as_str();
             first_page.push(message_page_vm_steps(&db, product, None, None).await);
             let ceilings: Vec<_> = full_message_page_rows(
-                &mut *db.pool.acquire().await.unwrap(),
+                &mut db.pool.acquire().await.unwrap(),
                 ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
                 product,
                 None,
