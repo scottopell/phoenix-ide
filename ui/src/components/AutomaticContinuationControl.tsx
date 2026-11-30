@@ -18,7 +18,8 @@ export type AutomaticContinuationScope =
 
 interface AutomaticContinuationControlProps {
   scope: AutomaticContinuationScope;
-  onStatusChange?: (status: string, requiresAttention: boolean) => void;
+  /** `attention` identifies the failure that needs the user; a different failure has a different value. */
+  onStatusChange?: (status: string, attention: string | null) => void;
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -161,14 +162,18 @@ export function AutomaticContinuationControl({ scope, onStatusChange }: Automati
     ? '…'
     : `${enabled ? 'On' : 'Off'}${phaseLabel ? ` · ${phaseLabel}` : ''}`;
 
+  const attention = failedAdmission
+    ? `admission-failed:${failedAdmission.predecessor_transcript_row_id}`
+    : loadFailed ? 'load-failed' : null;
+
   useEffect(() => {
-    onStatusChange?.(compactStatus, failedAdmission !== null || loadFailed);
-  }, [compactStatus, failedAdmission, loadFailed, onStatusChange]);
+    onStatusChange?.(compactStatus, attention);
+  }, [attention, compactStatus, onStatusChange]);
   const detailsRef = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
-    if (failedAdmission?.actionable_failure) detailsRef.current?.setAttribute('open', '');
-  }, [failedAdmission?.actionable_failure]);
+    if (attention !== null) detailsRef.current?.setAttribute('open', '');
+  }, [attention]);
 
   return (
     <details ref={detailsRef} className="automatic-continuation" data-testid="automatic-continuation-control">

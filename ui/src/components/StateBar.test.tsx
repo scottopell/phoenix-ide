@@ -197,7 +197,7 @@ describe('StateBar conversation extension', () => {
       conversationExtension: {
         summary: <span>Auto On · Failed</span>,
         details: <div>Retry automatic continuation</div>,
-        requiresAttention: true,
+        attention: 'admission-failed:row',
       },
     });
 
@@ -1366,7 +1366,7 @@ describe('StateBar status line priorities', () => {
   it('opens desktop details when the extension requires attention', () => {
     renderStateBar({
       ...working,
-      conversationExtension: { summary: <span>Auto On · Failed</span>, details: <div>Retry</div>, requiresAttention: true },
+      conversationExtension: { summary: <span>Auto On · Failed</span>, details: <div>Retry</div>, attention: 'admission-failed:row' },
     });
     expect(screen.getByText('Retry')).toBeVisible();
     expect(toggle()).toHaveAttribute('aria-expanded', 'true');

@@ -60,7 +60,8 @@ describe('AutomaticContinuationControl', () => {
     render(<AutomaticContinuationControl scope={{ kind: 'coordinator' }} onStatusChange={onStatusChange} />);
 
     expect(await screen.findByText('offline')).toBeInTheDocument();
-    await waitFor(() => expect(onStatusChange).toHaveBeenLastCalledWith('…', true));
+    await waitFor(() => expect(onStatusChange).toHaveBeenLastCalledWith('…', 'load-failed'));
+    expect(screen.getByText('offline')).toBeVisible();
     const summary = screen.getByText(/Auto-continue/).closest('summary');
     expect(summary).toHaveTextContent('Auto-continue …');
     expect(summary).not.toHaveTextContent('Off');

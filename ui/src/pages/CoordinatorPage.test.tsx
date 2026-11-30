@@ -175,6 +175,46 @@ describe('CoordinatorPage', () => {
       await waitFor(() => expect(failure).toBeVisible());
       expect(screen.getByRole('button', { name: /^Details/ })).toHaveAttribute('aria-expanded', 'true');
     });
+
+    describe('after the user closes it', () => {
+      const failed = (row: string, message: string) => ({
+        aggregate: { kind: 'coordinator', product_conversation_id: 'coordinator-product' },
+        auto_continue_on_context_exhaustion: true,
+        admission: {
+          predecessor_transcript_row_id: row, phase: 'failed', no_progress_attempts: 5,
+          actionable_failure: {
+            message, first_message_id: `message-${row}`,
+            accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+          },
+        },
+      });
+      const loadFailure = () => Promise.reject(new Error('offline'));
+      const settle = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const toggle = () => screen.getByRole('button', { name: /^Details/ });
+
+      beforeEach(() => { vi.useFakeTimers(); });
+      afterEach(() => { vi.useRealTimers(); });
+
+      it.each([
+        ['reopens when a load failure becomes a failed admission', loadFailure, 'offline', failed('row-1', 'First failure'), 'First failure', true],
+        ['reopens when a different admission fails', async () => failed('row-1', 'First failure'), 'First failure', failed('row-2', 'Second failure'), 'Second failure', true],
+        ['stays closed while polls repeat the same failure', async () => failed('row-1', 'First failure'), 'First failure', failed('row-1', 'First failure'), 'First failure', false],
+      ])('%s', async (_, initial, initialText, next, nextText, reopened) => {
+        apiMock.getCoordinatorAutomaticContinuation.mockImplementationOnce(initial).mockResolvedValue(next);
+        renderPage();
+        await settle(100);
+        expect(screen.getByText(initialText)).toBeVisible();
+        fireEvent.click(toggle());
+        expect(screen.getByText(initialText)).not.toBeVisible();
+
+        await settle(5_200);
+        expect(apiMock.getCoordinatorAutomaticContinuation.mock.calls.length).toBeGreaterThan(1);
+        expect(toggle()).toHaveAttribute('aria-expanded', String(reopened));
+        const text = screen.getByText(nextText);
+        if (reopened) expect(text).toBeVisible();
+        else expect(text).not.toBeVisible();
+      });
+    });
   });
 
   it('shows the current server-backed watch inventory with readable names and secondary IDs', async () => {
