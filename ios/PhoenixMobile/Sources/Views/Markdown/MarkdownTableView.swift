@@ -14,19 +14,23 @@ extension EnvironmentValues {
     }
 }
 
-/// Offers its content the proposed width and the height `height` gives for it.
-private struct HeightForWidth: Layout {
+/// As wide as offered and as tall as `height` gives for that width. A view and
+/// not a `Layout`, which SwiftUI may call off the main actor.
+private struct HeightForWidth: UIViewRepresentable {
     let height: @MainActor (CGFloat) -> CGFloat
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width.map { $0.isFinite ? $0 : 0 } ?? 0
-        return CGSize(width: width, height: MainActor.assumeIsolated { height(width) })
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
     }
 
-    func placeSubviews(
-        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
-    ) {
-        for view in subviews { view.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size)) }
+    func updateUIView(_ view: UIView, context: Context) {}
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
+        let width = proposal.width.map { $0.isFinite ? $0 : 0 } ?? 0
+        return CGSize(width: width, height: height(width))
     }
 }
 
@@ -35,16 +39,26 @@ struct MarkdownTableView: View {
     let table: MarkdownTable
     let metrics: MarkdownMetrics
     let label: String?
+    /// Inside a quote, whose text is muted.
+    var muted = false
 
     @Environment(\.markdownViewport) private var viewport
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
+        let part = table.bounded(metrics)
+        let shown = part ?? table
         VStack(alignment: .leading, spacing: 0) {
-            HeightForWidth(height: { layout($0).height }) {
-                GeometryReader { geometry in
-                    scroller(layout(geometry.size.width))
+            HeightForWidth(height: { layout(shown, $0).height })
+                .accessibilityHidden(true)
+                .overlay {
+                    GeometryReader { geometry in
+                        scroller(shown, layout(shown, geometry.size.width))
+                    }
                 }
+            if part != nil {
+                MarkdownShowAllButton(
+                    text: MarkdownText(string: table.plainText), role: MarkdownRole(kind: .code))
             }
             CopyTableButton(table: table)
         }
@@ -56,7 +70,7 @@ struct MarkdownTableView: View {
         .accessibilityIdentifier("markdown.table")
     }
 
-    private func layout(_ available: CGFloat) -> MarkdownTableLayout {
+    private func layout(_ table: MarkdownTable, _ available: CGFloat) -> MarkdownTableLayout {
         MarkdownTableCache.layout(
             table, metrics, available: available,
             viewport: viewport ?? Self.windowWidth ?? available)
@@ -67,78 +81,60 @@ struct MarkdownTableView: View {
             .first?.windows.first?.bounds.width
     }
 
-    private func scroller(_ layout: MarkdownTableLayout) -> some View {
-        ScrollView(.horizontal) {
+    private func scroller(_ table: MarkdownTable, _ layout: MarkdownTableLayout) -> some View {
+        let line = 1 / max(displayScale, 1)
+        let color = Color(uiColor: .separator)
+        return ScrollView(.horizontal) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(table.rows.indices, id: \.self) { row in
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(table.alignments.indices, id: \.self) { column in
-                            cell(row, column, layout)
+                            cell(table, row, column, layout)
+                                .overlay(alignment: .trailing) { color.frame(width: line) }
                         }
                     }
+                    .overlay(alignment: .leading) { color.frame(width: line) }
+                    .overlay(alignment: .bottom) { color.frame(height: line) }
+                    .overlay(alignment: .top) { if row == 0 { color.frame(height: line) } }
+                    // By row, so that no layer is as large as the table.
+                    .background(MarkdownTableLayout.fill(row: row).map { Color(uiColor: $0) } ?? .clear)
                 }
             }
-            .background(decoration(layout))
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 
-    private func cell(_ row: Int, _ column: Int, _ layout: MarkdownTableLayout) -> some View {
+    private func cell(
+        _ table: MarkdownTable, _ row: Int, _ column: Int, _ layout: MarkdownTableLayout
+    ) -> some View {
         let padding = MarkdownTableLayout.padding(metrics)
         let width = layout.widths[column] - 2 * padding.width
         let text = table.rows[row][column]
         let role = MarkdownTableLayout.role(row: row)
+        var shown = role
+        shown.muted = muted && row > 0
         let height = MarkdownTextCache.size(text, role, metrics, width: width).height
         return SelectableTextBlock(
             text: text,
-            role: role,
+            role: shown,
             sizing: .fixed(CGSize(width: width, height: height)),
-            alignment: alignment(column),
+            alignment: alignment(table.alignments[column]),
             label: table.label(row: row, column: column))
             .frame(width: layout.widths[column], height: layout.heights[row])
     }
 
-    private func alignment(_ column: Int) -> NSTextAlignment {
-        switch table.alignments[column] {
+    private func alignment(_ alignment: MarkdownAlignment) -> NSTextAlignment {
+        switch alignment {
         case .unspecified: .natural
         case .left: .left
         case .center: .center
         case .right: .right
         }
     }
+}
 
-    /// Header, stripes and lines, in one drawing.
-    private func decoration(_ layout: MarkdownTableLayout) -> some View {
-        let line = 1 / max(displayScale, 1)
-        return Canvas { context, _ in
-            var top: CGFloat = 0
-            for (row, height) in layout.heights.enumerated() {
-                // The second, fourth, ... body row, as `tr:nth-child(even)`.
-                let fill: UIColor? = row == 0
-                    ? .tertiarySystemFill : row.isMultiple(of: 2) ? .quaternarySystemFill : nil
-                if let fill {
-                    context.fill(
-                        Path(CGRect(x: 0, y: top, width: layout.width, height: height)),
-                        with: .color(Color(uiColor: fill)))
-                }
-                top += height
-            }
-            let color = GraphicsContext.Shading.color(Color(uiColor: .separator))
-            func draw(_ rect: CGRect) { context.fill(Path(rect), with: color) }
-            top = 0
-            for height in [0] + layout.heights {
-                top += height
-                draw(CGRect(
-                    x: 0, y: min(top, layout.height - line), width: layout.width, height: line))
-            }
-            var left: CGFloat = 0
-            for width in [0] + layout.widths {
-                left += width
-                draw(CGRect(
-                    x: min(left, layout.width - line), y: 0, width: line, height: layout.height))
-            }
-        }
-    }
+extension MarkdownTable {
+    @MainActor func copy() { UIPasteboard.general.string = plainText }
 }
 
 /// Selection stays within a cell, so the whole table has its own copy control.
@@ -148,7 +144,7 @@ private struct CopyTableButton: View {
 
     var body: some View {
         Button {
-            UIPasteboard.general.string = table.plainText
+            table.copy()
             copied = true
         } label: {
             Label(copied ? "Copied" : "Copy table", systemImage: copied ? "checkmark" : "doc.on.doc")
@@ -196,7 +192,7 @@ enum MarkdownTableCache {
             guard let other = object as? Key else { return false }
             return hashed == other.hashed && metrics == other.metrics
                 && available == other.available && viewport == other.viewport
-                && table.alignments == other.table.alignments
+                && table.alignments.count == other.table.alignments.count
                 && table.rows.count == other.table.rows.count
                 && zip(table.rows.joined(), other.table.rows.joined()).allSatisfy { $0.isSame(as: $1) }
         }

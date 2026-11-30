@@ -230,7 +230,7 @@ struct MarkdownRowView: View, Equatable {
         case .code(_, let text):
             MarkdownCodeBlock(text: text, metrics: metrics, label: label)
         case .table(let table):
-            MarkdownTableView(table: table, metrics: metrics, label: label)
+            MarkdownTableView(table: table, metrics: metrics, label: label, muted: muted)
         case .rule:
             Rectangle()
                 .fill(Color(uiColor: .separator))

@@ -1,5 +1,46 @@
 import UIKit
 
+/// Where a line may end: after spaces and hyphens, between Chinese and Japanese
+/// characters, between Thai words.
+enum MarkdownLineBreaks {
+    /// The runs between the places where a line may end, without the spaces
+    /// after them.
+    static func pieces(_ string: String) -> [NSRange] {
+        let text = string as NSString
+        let whole = CFRange(location: 0, length: text.length)
+        guard whole.length > 0, let tokenizer = CFStringTokenizerCreate(
+            nil, string as CFString, whole, kCFStringTokenizerUnitLineBreak, nil)
+        else { return [] }
+        var runs: [NSRange] = []
+        while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
+            let token = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+            let range = NSRange(location: token.location, length: token.length)
+            // The web does not end a line after a slash.
+            if let last = runs.last, NSMaxRange(last) == range.location,
+               text.character(at: NSMaxRange(last) - 1) == 0x2F {
+                runs[runs.count - 1] = NSUnionRange(last, range)
+            } else {
+                runs.append(range)
+            }
+        }
+        return runs.compactMap { run in
+            var length = run.length
+            while length > 0, isBreakingSpace(text.character(at: run.location + length - 1)) {
+                length -= 1
+            }
+            return length > 0 ? NSRange(location: run.location, length: length) : nil
+        }
+    }
+
+    private static func isBreakingSpace(_ unit: UInt16) -> Bool {
+        switch unit {
+        case 0xA0, 0x2007, 0x202F, 0xFEFF: false
+        case 0x200B: true
+        default: Unicode.Scalar(unit).map(MarkdownColumnKind.isSpace) ?? false
+        }
+    }
+}
+
 /// What a column holds, as `classifyTableColumn` on the web decides it.
 enum MarkdownColumnKind: String, Equatable, Sendable, Decodable {
     case numeric, atomic, compact, prose, label
@@ -55,8 +96,9 @@ enum MarkdownColumnKind: String, Equatable, Sendable, Decodable {
     }
 
     private static let numericPattern = try? NSRegularExpression(
-        pattern: "\\A[+\u{2212}-]?(?:[0-9][0-9,.]*)(?:\\s*[\u{2013}\u{2014}-]\\s*[0-9][0-9,.]*)?\\s*(?:%|ms|s|KiB|MiB|GiB|rows?)?\\z",
-        options: .caseInsensitive)
+        // JavaScript's `\s` and its ASCII case folding, which ICU's are not.
+        pattern: "\\A[+\u{2212}-]?(?:[0-9][0-9,.]*)(?:_*[\u{2013}\u{2014}-]_*[0-9][0-9,.]*)?_*(?:%|[mM]?[sS]|[kKmMgG][iI][bB]|[rR][oO][wW][sS]?)?\\z"
+            .replacingOccurrences(of: "_", with: "[\\s\\x0B\\uFEFF]"))
 
     private static func isNumeric(_ value: String) -> Bool {
         let range = NSRange(location: 0, length: value.utf16.count)
@@ -87,6 +129,18 @@ struct MarkdownTableLayout {
         var least: CGFloat
         var most: CGFloat
         var stretches: Bool
+    }
+
+    /// On the web, every kind but label and prose has `width: 1%`, so automatic
+    /// layout keeps it at its least width.
+    static func column(
+        _ kind: MarkdownColumnKind, natural: CGFloat, word: CGFloat,
+        limits: (min: CGFloat, max: CGFloat)
+    ) -> Column {
+        guard kind.wraps else { return Column(least: natural, most: natural, stretches: false) }
+        let least = max(limits.min, word)
+        let most = kind.stretches ? max(least, min(natural, limits.max)) : least
+        return Column(least: least, most: most, stretches: kind.stretches)
     }
 
     /// Shares `available` out as the web's automatic table layout does: never
@@ -129,21 +183,28 @@ struct MarkdownTableLayout {
             }
             // A fraction more than measured, so that rounding never wraps.
             let full = natural + 2 * padding.width + 1
-            guard kind.wraps else { return Column(least: full, most: full, stretches: false) }
-            let least = max(limits.min, word + 2 * padding.width + 1)
-            return Column(
-                least: least, most: max(least, min(full, limits.max)), stretches: kind.stretches)
+            return column(
+                kind, natural: full, word: word + 2 * padding.width + 1, limits: limits)
         }
         let widths = share(available, among: columns)
+        // A row whose cells are all empty is as tall as one with text.
+        let lines = [0, 1].map {
+            MarkdownTextCache.size(
+                MarkdownText(string: "x"), role(row: $0), metrics, width: unwrapped).height
+        }
         let heights = table.rows.enumerated().map { row, cells in
             let text = zip(cells, widths).map { cell, width in
                 MarkdownTextCache.size(
                     cell, role(row: row), metrics, width: width - 2 * padding.width).height
             }.max() ?? 0
-            let line = ceil(role(row: row).font(metrics).lineHeight)
-            return max(text, line) + 2 * padding.height
+            return max(text, lines[min(row, 1)]) + 2 * padding.height
         }
         return MarkdownTableLayout(kinds: kinds, widths: widths, heights: heights)
+    }
+
+    /// The header, and the second, fourth, ... body row, as `tr:nth-child(even)`.
+    static func fill(row: Int) -> UIColor? {
+        row == 0 ? .tertiarySystemFill : row.isMultiple(of: 2) ? .quaternarySystemFill : nil
     }
 
     /// Wide enough for any one line.
@@ -156,7 +217,7 @@ extension MarkdownTable {
         func line(_ cells: [String]) -> String { "| " + cells.joined(separator: " | ") + " |" }
         func escaped(_ text: MarkdownText) -> String {
             text.string.replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "|", with: "\\|")
+                .components(separatedBy: " ").map(Self.escaped).joined(separator: " ")
         }
         let delimiter = alignments.map { alignment in
             switch alignment {
@@ -169,6 +230,41 @@ extension MarkdownTable {
         var lines = rows.map { line($0.map(escaped)) }
         lines.insert(line(delimiter), at: min(1, lines.count))
         return lines.joined(separator: "\n")
+    }
+
+    /// A word so that Markdown reads it as that word. An address is read as one
+    /// with its punctuation, and would be changed by escapes.
+    private static func escaped(_ word: String) -> String {
+        let isAddress = word.contains("://") || word.hasPrefix("www.") || word.contains("@")
+        let special: Set<Character> = isAddress ? ["|"] : ["\\", "`", "*", "_", "[", "]", "<", "&", "~", "!", "|"]
+        return String(word.flatMap { special.contains($0) ? ["\\", $0] : [$0] })
+    }
+
+    /// The part of the table drawn in the transcript, or nil for all of it. Every
+    /// cell is a text view, and none is made only when it is scrolled to.
+    func bounded(_ metrics: MarkdownMetrics) -> MarkdownTable? {
+        let columns = min(alignments.count, 40)
+        guard columns > 0 else { return nil }
+        let limit = min(rows.count, 101, max(2, 400 / columns))
+        let scale = 14 / MarkdownRole(kind: .cell).fontSize(metrics)
+        let perCell = max(100, Int(2_000 * scale * scale))
+        var units = 0
+        var isCut = limit < rows.count || columns < alignments.count
+        var kept: [[MarkdownText]] = []
+        for row in rows.prefix(limit) {
+            if kept.count > 1, units > 20_000 {
+                isCut = true
+                break
+            }
+            kept.append(row.prefix(columns).map { cell in
+                let part = MarkdownBounds.prefix(cell, units: perCell)
+                isCut = isCut || part != nil
+                units += (part ?? cell).string.utf16.count
+                return part ?? cell
+            })
+        }
+        return isCut
+            ? MarkdownTable(alignments: Array(alignments.prefix(columns)), rows: kept) : nil
     }
 
     /// What VoiceOver says before a body cell: its column's and its row's header.

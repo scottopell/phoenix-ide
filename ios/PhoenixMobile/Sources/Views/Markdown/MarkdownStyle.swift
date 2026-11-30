@@ -192,16 +192,15 @@ enum MarkdownTextCache {
     ) -> CGFloat {
         let string = text.string as NSString
         let breakable = text.spans.filter { span in
+            let isCode = span.style.contains(.code)
+            if isCode, isShortAtomic(string.substring(with: span.range)) { return false }
             if case .link = span.target { return true }
-            return span.style.contains(.code)
-                && !isShortAtomic(string.substring(with: span.range))
+            return isCode
         }
         let attributed = attributed(text, role, metrics)
         var widest: CGFloat = 0
-        var start = 0
-        func measure(_ range: NSRange) {
-            guard range.length > 0 else { return }
-            var kept = [range]
+        for piece in MarkdownLineBreaks.pieces(text.string) {
+            var kept = [piece]
             for span in breakable {
                 kept = kept.flatMap { part -> [NSRange] in
                     let cut = NSIntersectionRange(part, span.range)
@@ -216,13 +215,6 @@ enum MarkdownTextCache {
                 widest = max(widest, ceil(attributed.attributedSubstring(from: part).size().width))
             }
         }
-        for index in 0..<string.length {
-            guard let scalar = Unicode.Scalar(string.character(at: index)),
-                  MarkdownColumnKind.isSpace(scalar) else { continue }
-            measure(NSRange(location: start, length: index - start))
-            start = index + 1
-        }
-        measure(NSRange(location: start, length: string.length - start))
         return widest
     }
 
