@@ -71,19 +71,18 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     }
 
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
-        defer { XCUIDevice.shared.appearance = .light }
-        for (name, appearance, size) in [
-            ("light", XCUIDevice.Appearance.light, nil),
-            ("dark", .dark, nil),
-            ("XXXL", .light, Self.largestSize),
-        ] as [(String, XCUIDevice.Appearance, String?)] {
+        for (name, dark, size) in [
+            ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),
+        ] as [(String, Bool, String?)] {
             app.terminate()
-            XCUIDevice.shared.appearance = appearance
-            launchFixture(.list, contentSize: size)
+            launchFixture(.list, contentSize: size, dark: dark)
             let row = element("fixture.list.needs-you")
             XCTAssertTrue(row.waitForExistence(timeout: 10))
             XCTAssertEqual(row.label, "Needs you, Approve the migration plan")
             attachScreenshot(named: "fixture-list-\(name)")
+            // A capture that ignored the appearance would prove nothing.
+            let brightness = try averageBrightness(XCUIScreen.main.screenshot().image)
+            XCTAssertEqual(brightness < 0.5, dark, "\(name) brightness \(brightness)")
             if size == nil {
                 let gray = element("fixture.listGray.working")
                 for _ in 0..<4 where !gray.exists { app.swipeUp() }
@@ -91,6 +90,18 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
                 attachScreenshot(named: "fixture-list-\(name)-grayscale")
             }
         }
+    }
+
+    private func averageBrightness(_ image: UIImage) throws -> Double {
+        let source = try XCTUnwrap(image.cgImage)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = try XCTUnwrap(CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.interpolationQuality = .high
+        context.draw(source, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return (Double(pixel[0]) + Double(pixel[1]) + Double(pixel[2])) / (3 * 255)
     }
 
     func testBoundedCardKeepsAnswersWhileAvailableHeightChanges() throws {
@@ -138,8 +149,9 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     private static let largestSize = "UICTContentSizeCategoryAccessibilityXXXL"
 
-    private func launchFixture(_ fixture: FixtureID, contentSize: String? = nil) {
+    private func launchFixture(_ fixture: FixtureID, contentSize: String? = nil, dark: Bool = false) {
         app.launchArguments = ["-fixture", fixture.rawValue]
+        if dark { app.launchArguments.append("-fixture-dark") }
         if let contentSize {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", contentSize]
         }

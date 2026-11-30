@@ -90,6 +90,8 @@ struct StateDot: View {
     var requiresAction = false
     var stateType: String?
 
+    @ScaledMetric(relativeTo: .caption) private var width: CGFloat = 18
+
     private var state: ConversationListState {
         .resolve(
             presentationMode: presentationMode,
@@ -99,6 +101,8 @@ struct StateDot: View {
 
     var body: some View {
         StateSymbol(state: state)
+            // One width for every shape, so titles line up.
+            .frame(width: width)
             .foregroundStyle(Color(uiColor: state.color))
             .accessibilityElement()
             .accessibilityLabel(state.words)

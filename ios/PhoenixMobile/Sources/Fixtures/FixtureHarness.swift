@@ -4,6 +4,10 @@ import SwiftUI
 enum FixtureAppLaunch {
     static let flag = "-fixture"
 
+    static func isDark(in arguments: [String]) -> Bool {
+        arguments.contains("-fixture-dark")
+    }
+
     static func isRequested(in arguments: [String]) -> Bool {
         arguments.contains(flag)
     }
@@ -155,6 +159,8 @@ struct FixtureRootView: View {
         NavigationStack {
             FixtureScenarioView(scenario: FixtureScenario.scenario(for: selection))
         }
+        .preferredColorScheme(
+            FixtureAppLaunch.isDark(in: ProcessInfo.processInfo.arguments) ? .dark : .light)
         .accessibilityIdentifier("fixture.root.\(selection.rawValue)")
     }
 }
