@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ServerFailureDisposition::ExitFatalLocalAuthority => {
                         exit_after_fatal_record(phoenix_ide::finish_fatal_record, |code| {
                             std::process::exit(code)
-                        })
+                        });
                     }
                     ServerFailureDisposition::RecordDiagnostic => {
                         phoenix_ide::record_fatal_diagnostic(error);
