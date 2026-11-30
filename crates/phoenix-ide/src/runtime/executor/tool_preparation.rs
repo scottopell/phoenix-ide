@@ -172,7 +172,10 @@ enum PreparationFailureBoundary {
 
 enum PreparationPhase<P> {
     Reading(PreparationRead<P>),
-    /// Produced before cancellation was selected; `None` once observed.
+    /// Produced before cancellation was selected, held until that cancellation
+    /// commits: a rejected checkpoint must not advance the round.
+    Parked(P),
+    /// Owed to the committed cancellation; `None` once observed.
     Finished(Option<P>),
     Interrupted,
     NoRead,
@@ -209,13 +212,20 @@ impl<P: Send + 'static> ToolPreparation<P> {
     /// Interrupt an unfinished read and return the outcome of a finished one. A
     /// failed read is no outcome: it is interrupted like an unfinished one.
     fn interrupt(&mut self) -> Option<P> {
-        let finished = match &mut self.phase {
-            PreparationPhase::Reading(read) => read.take_finished(),
-            PreparationPhase::Finished(prepared) => prepared.take().map(Ok),
+        match std::mem::replace(&mut self.phase, PreparationPhase::Interrupted) {
+            PreparationPhase::Reading(mut read) => read.take_finished().and_then(Result::ok),
+            PreparationPhase::Parked(prepared) => Some(prepared),
+            PreparationPhase::Finished(prepared) => prepared,
             PreparationPhase::Interrupted | PreparationPhase::NoRead => None,
+        }
+    }
+
+    /// The cancellation that parked this result is committed; let it be observed.
+    fn release_parked(&mut self) {
+        self.phase = match std::mem::replace(&mut self.phase, PreparationPhase::Interrupted) {
+            PreparationPhase::Parked(prepared) => PreparationPhase::Finished(Some(prepared)),
+            phase => phase,
         };
-        self.phase = PreparationPhase::Interrupted;
-        finished.and_then(Result::ok)
     }
 
     pub(super) async fn observe(&mut self) -> PreparationObservation<P> {
@@ -226,7 +236,7 @@ impl<P: Send + 'static> ToolPreparation<P> {
                 None => std::future::pending().await,
             },
             PreparationPhase::Interrupted => PreparationDisposition::Interrupted,
-            PreparationPhase::NoRead => std::future::pending().await,
+            PreparationPhase::Parked(_) | PreparationPhase::NoRead => std::future::pending().await,
         };
         PreparationObservation {
             selection: Arc::clone(&self.selection),
@@ -239,9 +249,12 @@ impl ToolPreparation {
     /// Cancellation keeps a typed result that already exists; a call that was
     /// only cleared to run, or whose effect is still owed, is interrupted.
     fn interrupt_keeping_result(&mut self) {
+        if matches!(self.phase, PreparationPhase::Finished(_)) {
+            return;
+        }
         if let Some(PreparedTool::Result(event)) = self.interrupt() {
             if matches!(*event, Event::ToolComplete { .. }) {
-                self.phase = PreparationPhase::Finished(Some(PreparedTool::Result(event)));
+                self.phase = PreparationPhase::Parked(PreparedTool::Result(event));
             }
         }
     }

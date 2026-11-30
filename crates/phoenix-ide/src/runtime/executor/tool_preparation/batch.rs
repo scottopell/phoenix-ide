@@ -846,6 +846,11 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
 
     pub(in super::super) fn commit_foreground_membership(&mut self) {
         if let ForegroundDispatch::Serial(serial) = &mut self.foreground_dispatch {
+            if matches!(self.state, ConvState::CancellingTool { .. }) {
+                if let Some(preparation) = &mut serial.preparation {
+                    preparation.release_parked();
+                }
+            }
             if serial.running.as_ref().is_some_and(|selection| {
                 !selection.owns(self.tool_preparation_runtime, &self.state)
             }) {

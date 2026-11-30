@@ -764,6 +764,129 @@ async fn cancelling_after_a_serial_preparation_finished_keeps_its_result() {
     }
 }
 
+/// A Stop whose checkpoint is rejected parks the finished denial: nothing in the
+/// round runs or reaches the model until a Stop commits, and that one keeps it.
+#[allow(clippy::too_many_lines)]
+async fn rejected_stop_parks_a_finished_denial(queued_second_call: bool) {
+    let first = bash("denied", "git add -A");
+    let second = bash("queued", "git status --short");
+    let mut runtime = runtime_for(first.clone()).await;
+    selected(&mut runtime, "original", &first);
+    if queued_second_call {
+        let ConvState::ToolExecuting {
+            remaining_tools,
+            assistant_message,
+            ..
+        } = &mut runtime.state
+        else {
+            panic!("executing fixture")
+        };
+        remaining_tools.push(second.clone());
+        assistant_message.content.push(ContentBlock::tool_use(
+            &second.id,
+            second.name(),
+            second.input.to_value(),
+        ));
+        // A lifecycle-owned call keeps the whole round serial.
+        assistant_message.content.push(ContentBlock::tool_use(
+            "settled",
+            "spawn_agents",
+            serde_json::json!({"tasks": []}),
+        ));
+        let ConvState::ToolExecuting {
+            completed_results, ..
+        } = &mut runtime.state
+        else {
+            panic!("executing fixture")
+        };
+        completed_results.push(ToolResult::success("settled".into(), "done".into()).into());
+    }
+    runtime
+        .execute_effect(Effect::ExecuteTool { tool: first })
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime.foreground_dispatch,
+        ForegroundDispatch::Serial(_)
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !runtime.foreground_dispatch.every_preparation_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let stop = || Event::UserCancel {
+        reason: None,
+        cause: crate::state_machine::event::CancelCause::UserRequested,
+    };
+    runtime.storage.set_fail_state_update(true);
+    assert!(runtime
+        .process_event(stop())
+        .await
+        .unwrap_err()
+        .contains("injected state update failure"));
+    runtime.storage.set_fail_state_update(false);
+
+    // The runtime loop's foreground branch, for as long as it yields anything.
+    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let observation = runtime.foreground_dispatch.observe().await;
+            if let Some(event) = runtime.accept_foreground_observation(observation).unwrap() {
+                runtime.process_event(event).await.unwrap();
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err());
+    assert_eq!(
+        runtime.tool_executor.recorded_executions().len(),
+        0,
+        "a call ran after the rejected Stop"
+    );
+    assert_eq!(
+        runtime.llm_client.recorded_requests().len(),
+        0,
+        "the model was asked after the rejected Stop"
+    );
+    assert!(
+        matches!(
+            &runtime.state,
+            ConvState::ToolExecuting { current_tool, .. } if current_tool.id == "denied"
+        ),
+        "the round advanced after the rejected Stop: {:?}",
+        runtime.state.variant_name()
+    );
+
+    runtime.process_event(stop()).await.unwrap();
+    let event = tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.observe_tool_preparation_for_test(),
+    )
+    .await
+    .expect("the committed Stop delivers the parked result")
+    .unwrap()
+    .expect("a result, not silence");
+    assert!(
+        matches!(&event, Event::ToolComplete { tool_use_id, result }
+            if tool_use_id == "denied" && result.is_error()),
+        "{event:?}"
+    );
+    runtime.process_event(event).await.unwrap();
+    assert!(runtime.tool_executor.recorded_executions().is_empty());
+    assert!(runtime.llm_client.recorded_requests().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_stop_parks_a_finished_denial_ahead_of_a_queued_call() {
+    Box::pin(rejected_stop_parks_a_finished_denial(true)).await;
+}
+
+#[tokio::test]
+async fn rejected_stop_parks_a_finished_denial_of_the_last_call() {
+    Box::pin(rejected_stop_parks_a_finished_denial(false)).await;
+}
+
 /// Tool-server waits hold no admission: a permit's worth of preparations hung in
 /// `definitions()` must not delay another conversation's read.
 #[tokio::test]
