@@ -1293,7 +1293,10 @@ async fn native_create_test_fixture() -> NativeCreateTestFixture {
     }
 }
 
-async fn run_native_create_case(fixture: &NativeCreateTestFixture, case: &'static str) {
+async fn run_native_create_case(
+    fixture: &NativeCreateTestFixture,
+    case: &'static str,
+) -> std::net::TcpListener {
     let destination = InstanceId::new();
     let request = NativeCreateRequest {
         caller_instance_id: fixture.caller,
@@ -1389,11 +1392,14 @@ async fn run_native_create_case(fixture: &NativeCreateTestFixture, case: &'stati
         ),
         "unexpected extra connection or listener error for {case}"
     );
+    listener
 }
 
 #[tokio::test]
 async fn native_create_reconciles_only_uncertain_dispatch_failures_without_retrying_create() {
     let fixture = native_create_test_fixture().await;
+    // Saved peers are unique by host and port; a closed ephemeral port can be reassigned.
+    let mut held_listeners = Vec::new();
     for case in [
         "malformed",
         "oversized",
@@ -1412,7 +1418,7 @@ async fn native_create_reconciles_only_uncertain_dispatch_failures_without_retry
         "disconnect",
         "disconnect_after_rotation",
     ] {
-        run_native_create_case(&fixture, case).await;
+        held_listeners.push(run_native_create_case(&fixture, case).await);
     }
 }
 
