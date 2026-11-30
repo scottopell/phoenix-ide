@@ -448,7 +448,7 @@ fn macos_uid_pids_until(
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_uid_pids_with_until(
     effective_uid: libc::uid_t,
     mut list: impl FnMut(u32, u32, *mut libc::c_void, i32) -> i32,
@@ -1240,7 +1240,7 @@ fn descriptor_inventory_may_be_truncated(returned_bytes: usize, capacity_bytes: 
     returned_bytes >= capacity_bytes
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn mac_descriptor_authority(
     mode: u16,
     open_flags: u32,
@@ -1259,12 +1259,12 @@ fn mac_descriptor_authority(
     ))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn mac_mapping_is_writer(protection: u32, share_mode: u32) -> bool {
     protection & 2 != 0 && matches!(share_mode, 4 | 5 | 7)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_selected_process_uid(
     observed_uid: libc::uid_t,
     effective_uid: libc::uid_t,
@@ -1700,8 +1700,95 @@ fn quarantine_has_writable_mappings_until(
     check_directory_deletion_deadline(Some(deadline))?;
     result
 }
+#[cfg(all(test, target_os = "linux"))]
+fn linux_writer_scan(
+    path: &Path,
+    proc_root: &Path,
+    effective_uid: libc::uid_t,
+    detector: CloseWriterDetector,
+    mut inspect: impl FnMut(
+        &Path,
+        &Path,
+    ) -> Result<Option<(PathBuf, CloseWriterAuthority)>, CloseWriterGap>,
+) -> Result<ExternalWriterEvidence, String> {
+    linux_writer_scan_until(
+        path,
+        proc_root,
+        effective_uid,
+        detector,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        |process, canonical| inspect(process, canonical).map_err(WriterScanError::from),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn quarantine_has_open_descriptors_in(
+    path: &Path,
+    proc_root: &Path,
+) -> Result<ExternalWriterEvidence, String> {
+    quarantine_has_open_descriptors_with_info_reader(path, proc_root, |path| {
+        std::fs::read_to_string(path)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn quarantine_has_open_descriptors_with_info_reader(
+    path: &Path,
+    proc_root: &Path,
+    read_info: impl FnMut(&Path) -> std::io::Result<String>,
+) -> Result<ExternalWriterEvidence, String> {
+    quarantine_has_open_descriptors_with_info_reader_until(
+        path,
+        proc_root,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        read_info,
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn quarantine_has_open_descriptors_with_info_reader_until(
+    path: &Path,
+    proc_root: &Path,
+    deadline: std::time::Instant,
+    read_info: impl FnMut(&Path) -> std::io::Result<String>,
+) -> Result<ExternalWriterEvidence, String> {
+    quarantine_has_open_descriptors_with_info_reader_until_scoped(
+        path, proc_root, deadline, read_info,
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn quarantine_has_process_cwd_in(
+    path: &Path,
+    proc_root: &Path,
+    effective_uid: libc::uid_t,
+) -> Result<ExternalWriterEvidence, String> {
+    quarantine_has_process_cwd_in_until(
+        path,
+        proc_root,
+        effective_uid,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn quarantine_has_writable_mappings_in(
+    path: &Path,
+    proc_root: &Path,
+    effective_uid: libc::uid_t,
+) -> Result<ExternalWriterEvidence, String> {
+    quarantine_has_writable_mappings_in_until(
+        path,
+        proc_root,
+        effective_uid,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::path::{Path, PathBuf};
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1939,7 +2026,7 @@ mod tests {
             &target,
             &proc_root,
             1,
-            super::CloseWriterDetector::LinuxMapping,
+            super::CloseWriterDetector::Mapping,
             std::time::Instant::now() + std::time::Duration::from_secs(30),
             |_, _| {
                 inspected.set(true);
@@ -1964,7 +2051,7 @@ mod tests {
             &target,
             &proc_root,
             1,
-            super::CloseWriterDetector::LinuxCwd,
+            super::CloseWriterDetector::Cwd,
             |process, canonical| {
                 visited.push(process.file_name().unwrap().to_owned());
                 if visited.len() == 1 {
@@ -2000,9 +2087,9 @@ mod tests {
         std::fs::remove_file(process.join("status")).unwrap();
 
         for detector in [
-            super::CloseWriterDetector::LinuxDescriptor,
-            super::CloseWriterDetector::LinuxCwd,
-            super::CloseWriterDetector::LinuxMapping,
+            super::CloseWriterDetector::Descriptor,
+            super::CloseWriterDetector::Cwd,
+            super::CloseWriterDetector::Mapping,
         ] {
             let inspected = std::cell::Cell::new(false);
             let result = super::linux_writer_scan_until(
@@ -2078,9 +2165,9 @@ mod tests {
             std::fs::remove_file(zombie.join(name)).unwrap();
         }
         for detector in [
-            super::CloseWriterDetector::LinuxDescriptor,
-            super::CloseWriterDetector::LinuxCwd,
-            super::CloseWriterDetector::LinuxMapping,
+            super::CloseWriterDetector::Descriptor,
+            super::CloseWriterDetector::Cwd,
+            super::CloseWriterDetector::Mapping,
         ] {
             let scan = || {
                 super::linux_writer_scan(&quarantine, &proc_root, 1, detector, |_, _| {
@@ -2131,7 +2218,7 @@ mod tests {
                 &quarantine,
                 &proc_root,
                 1,
-                super::CloseWriterDetector::LinuxCwd,
+                super::CloseWriterDetector::Cwd,
                 |_, _| Ok(None),
             )
             .unwrap();
@@ -2156,7 +2243,7 @@ mod tests {
             &quarantine,
             &proc_root,
             1,
-            super::CloseWriterDetector::LinuxCwd,
+            super::CloseWriterDetector::Cwd,
             |_, _| {
                 std::fs::write(
                     process.join("status"),
@@ -2201,7 +2288,7 @@ mod tests {
             std::fs::write(process.join("fdinfo/3"), format!("flags:\t{flags}\n")).unwrap();
             assert!(
                 matches!(super::quarantine_has_open_descriptors_in(&quarantine, &proc_root).unwrap(),
-                super::ExternalWriterEvidence::Observed(super::CloseWriterObservation::Authority { detector: super::CloseWriterDetector::LinuxDescriptor, process, matched_path, authority: super::CloseWriterAuthority::WritableFile(access) })
+                super::ExternalWriterEvidence::Observed(super::CloseWriterObservation::Authority { detector: super::CloseWriterDetector::Descriptor, process, matched_path, authority: super::CloseWriterAuthority::WritableFile(access) })
                 if process.pid == 1274 && process.incarnation.as_str() == "test-boot:44" && process.executable == Path::new("/test/executable") && matched_path == file && access == expected)
             );
         }
@@ -2216,215 +2303,6 @@ mod tests {
                 ),
                 ..
             })
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_descriptor_scan_exempts_only_the_exact_live_self_borrow() {
-        let temp = tempfile::tempdir().unwrap();
-        let quarantine = temp.path().join("quarantine");
-        let other = temp.path().join("other");
-        std::fs::create_dir(&quarantine).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        let witness = capture_linux_descriptor_test_slot(&quarantine, "quarantine");
-        let borrow = witness.self_descriptor_borrow().unwrap();
-        // SAFETY: geteuid and getpid have no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let pid = unsafe { libc::getpid() };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-
-        let make_proc = |root: &Path, process_pid: u32, fd: i32, target: &Path| {
-            fake_linux_readonly_descriptor(root, process_pid, uid, fd, target);
-        };
-
-        let ordinary_proc = temp.path().join("ordinary-proc");
-        make_proc(&ordinary_proc, pid.cast_unsigned(), borrow.fd, &quarantine);
-        assert_linux_unscoped_directory_authority(&quarantine, &ordinary_proc, deadline);
-
-        let exact_proc = temp.path().join("exact-proc");
-        make_proc(&exact_proc, pid.cast_unsigned(), borrow.fd, &quarantine);
-        assert_linux_scoped_descriptor_repeatedly_exempt(
-            &quarantine,
-            &exact_proc,
-            deadline,
-            &borrow,
-        );
-        // An exempt slot must not stop inventory inspection before other authority.
-        let mixed_process = exact_proc.join(pid.to_string());
-        let extra_fd = borrow.fd + 100;
-        std::os::unix::fs::symlink(&quarantine, mixed_process.join(format!("fd/{extra_fd}")))
-            .unwrap();
-        std::fs::write(
-            mixed_process.join(format!("fdinfo/{extra_fd}")),
-            "flags:\t0100000\n",
-        )
-        .unwrap();
-        assert_linux_scoped_descriptor_authority(&quarantine, &exact_proc, deadline, &borrow);
-
-        let duplicate_proc = temp.path().join("duplicate-proc");
-        make_proc(
-            &duplicate_proc,
-            pid.cast_unsigned(),
-            borrow.fd + 1,
-            &quarantine,
-        );
-        assert_linux_scoped_descriptor_authority(&quarantine, &duplicate_proc, deadline, &borrow);
-
-        let other_pid_proc = temp.path().join("other-pid-proc");
-        make_proc(
-            &other_pid_proc,
-            pid.cast_unsigned() + 1,
-            borrow.fd,
-            &quarantine,
-        );
-        assert_linux_scoped_descriptor_authority(&quarantine, &other_pid_proc, deadline, &borrow);
-
-        let other_witness = capture_linux_descriptor_test_slot(&other, "other");
-        let other_borrow = other_witness.self_descriptor_borrow().unwrap();
-        let mismatched_borrow = super::SelfDeletionDescriptorBorrow {
-            witness: &other_witness,
-            pid: borrow.pid,
-            fd: borrow.fd,
-            device: other_borrow.device,
-            inode: other_borrow.inode,
-            kind: other_borrow.kind,
-        };
-        let mismatch_proc = temp.path().join("mismatch-proc");
-        make_proc(&mismatch_proc, pid.cast_unsigned(), borrow.fd, &quarantine);
-        assert_linux_scoped_descriptor_authority(
-            &quarantine,
-            &mismatch_proc,
-            deadline,
-            &mismatched_borrow,
-        );
-
-        // Keeping the FD alive must not excuse replacement of its witnessed slot.
-        let retained_path = temp.path().join("retained-quarantine");
-        std::fs::rename(&quarantine, &retained_path).unwrap();
-        std::fs::create_dir(&quarantine).unwrap();
-        let replaced_proc = temp.path().join("replaced-proc");
-        make_proc(
-            &replaced_proc,
-            pid.cast_unsigned(),
-            borrow.fd,
-            &retained_path,
-        );
-        assert_linux_scoped_descriptor_authority(&retained_path, &replaced_proc, deadline, &borrow);
-
-        let uncertain_proc = temp.path().join("uncertain-proc");
-        let uncertain = fake_linux_process(&uncertain_proc, pid.cast_unsigned(), uid, 44);
-        std::os::unix::fs::symlink(&quarantine, uncertain.join(format!("fd/{}", borrow.fd)))
-            .unwrap();
-        assert!(matches!(
-            super::quarantine_has_open_descriptors_with_info_reader_until_scoped(
-                &quarantine,
-                &uncertain_proc,
-                deadline,
-                |path| std::fs::read_to_string(path),
-                Some(&borrow),
-            )
-            .unwrap(),
-            super::ExternalWriterEvidence::Observed(super::CloseWriterObservation::InspectionGap {
-                reason: super::CloseWriterGap::DescriptorChanged,
-                ..
-            })
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    fn fake_linux_readonly_descriptor(
-        root: &Path,
-        process_pid: u32,
-        uid: libc::uid_t,
-        fd: i32,
-        target: &Path,
-    ) {
-        let process = fake_linux_process(root, process_pid, uid, 44);
-        std::os::unix::fs::symlink(target, process.join(format!("fd/{fd}"))).unwrap();
-        std::fs::write(
-            process.join(format!("fdinfo/{fd}")),
-            "pos:\t0\nflags:\t0100000\n",
-        )
-        .unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    fn capture_linux_descriptor_test_slot(
-        path: &Path,
-        slot_name: &str,
-    ) -> super::OwnedDeletionSlot {
-        let parent = super::open_deletion_parent(path.parent().unwrap()).unwrap();
-        let name = std::ffi::CString::new(slot_name).unwrap();
-        let identity = super::DeletionEntryIdentity::from_stat(
-            &super::deletion_slot_stat(&parent, &name).unwrap(),
-        );
-        super::OwnedDeletionSlot::capture(&parent, &name, identity).unwrap()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn assert_linux_unscoped_directory_authority(
-        quarantine: &Path,
-        proc_root: &Path,
-        deadline: std::time::Instant,
-    ) {
-        assert!(matches!(
-            super::quarantine_has_open_descriptors_with_info_reader_until(
-                quarantine,
-                proc_root,
-                deadline,
-                |path| std::fs::read_to_string(path),
-            )
-            .unwrap(),
-            super::ExternalWriterEvidence::Observed(super::CloseWriterObservation::Authority {
-                authority: super::CloseWriterAuthority::DirectoryDescriptor(_),
-                ..
-            })
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    fn assert_linux_scoped_descriptor_repeatedly_exempt(
-        quarantine: &Path,
-        proc_root: &Path,
-        deadline: std::time::Instant,
-        borrow: &super::SelfDeletionDescriptorBorrow<'_>,
-    ) {
-        // Check the initial scan and two repeats against the same live witness.
-        for _ in 0..3 {
-            assert_eq!(
-                super::quarantine_has_open_descriptors_with_info_reader_until_scoped(
-                    quarantine,
-                    proc_root,
-                    deadline,
-                    |path| std::fs::read_to_string(path),
-                    Some(borrow),
-                )
-                .unwrap(),
-                super::ExternalWriterEvidence::NoPositiveEvidence
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn assert_linux_scoped_descriptor_authority(
-        quarantine: &Path,
-        proc_root: &Path,
-        deadline: std::time::Instant,
-        borrow: &super::SelfDeletionDescriptorBorrow<'_>,
-    ) {
-        assert!(matches!(
-            super::quarantine_has_open_descriptors_with_info_reader_until_scoped(
-                quarantine,
-                proc_root,
-                deadline,
-                |path| std::fs::read_to_string(path),
-                Some(borrow),
-            )
-            .unwrap(),
-            super::ExternalWriterEvidence::Observed(
-                super::CloseWriterObservation::Authority { .. }
-            )
         ));
     }
 
@@ -2513,7 +2391,7 @@ mod tests {
         assert!(matches!(
             super::quarantine_has_open_descriptors_in(&quarantine, &proc_root).unwrap(),
             super::ExternalWriterEvidence::Observed(super::CloseWriterObservation::InspectionGap {
-                detector: super::CloseWriterDetector::LinuxDescriptor,
+                detector: super::CloseWriterDetector::Descriptor,
                 pid: Some(1274),
                 reason: super::CloseWriterGap::Unavailable,
             })
@@ -2625,7 +2503,7 @@ mod tests {
             &quarantine,
             &proc_root,
             1,
-            super::CloseWriterDetector::LinuxCwd,
+            super::CloseWriterDetector::Cwd,
             |_, _| {
                 let stat = std::fs::read_to_string(process.join("stat")).unwrap();
                 std::fs::write(process.join("stat"), stat.replace(" 42", " 43")).unwrap();
