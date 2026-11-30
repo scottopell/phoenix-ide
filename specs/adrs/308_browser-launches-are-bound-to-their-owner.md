@@ -1,4 +1,4 @@
-# ADR-307: Browser launches are bound to their owner
+# ADR-308: Browser launches are bound to their owner
 
 - **Status:** Accepted
 - **Date:** 2026-11-29
