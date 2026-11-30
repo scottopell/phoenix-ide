@@ -5756,7 +5756,7 @@ unsafe fn errno_location() -> *mut libc::c_int {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn renameat_exclusive(
+pub(super) unsafe fn renameat_exclusive(
     directory: libc::c_int,
     source: *const libc::c_char,
     destination_directory: libc::c_int,
@@ -5781,7 +5781,7 @@ unsafe fn renameat_exclusive(
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn renameat_exclusive(
+pub(super) unsafe fn renameat_exclusive(
     directory: libc::c_int,
     source: *const libc::c_char,
     destination_directory: libc::c_int,
@@ -5800,7 +5800,7 @@ unsafe fn renameat_exclusive(
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-unsafe fn renameat_exclusive(
+pub(super) unsafe fn renameat_exclusive(
     _directory: libc::c_int,
     _source: *const libc::c_char,
     _destination_directory: libc::c_int,
