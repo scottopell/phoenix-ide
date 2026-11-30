@@ -163,8 +163,10 @@ final class ConversationListStore {
         in fresh: [Conversation]
     ) -> [String: Conversation] {
         let freshAggregates = Set(fresh.map(\.aggregateIdentity))
+        let placed = rowsPlaced(by: fresh)
         return preserved.filter { aggregateIdentity, conversation in
             !freshAggregates.contains(aggregateIdentity)
+                && (conversation.serverIdentity != nil || placed[conversation.id] == nil)
                 && ConversationState.parse(conversation.state).isProvisioningCreationShell
         }
     }
@@ -177,10 +179,35 @@ final class ConversationListStore {
         var byId = Dictionary(uniqueKeysWithValues: fresh
             .filter { !exclusions.contains($0.aggregateIdentity) }
             .map { ($0.aggregateIdentity, $0) })
+        let placed = rowsPlaced(by: fresh)
         for (id, conversation) in upserts where !exclusions.contains(id) {
-            byId[id] = conversation
+            if conversation.serverIdentity == nil, let identity = placed[conversation.id] {
+                // The list names this row's conversation, so a stand-in must
+                // not add it a second time.
+                guard identity == id else { continue }
+                byId[id] = conversation.adopting(identity, source: byId[id]?.identity_source)
+            } else {
+                byId[id] = conversation
+            }
         }
         return byId.values.map(Self.terminalizingHistory)
+    }
+
+    /// Rows a list names, with the ProductConversation it places them in.
+    nonisolated static func rowsPlaced(by fresh: [Conversation]) -> [String: String] {
+        var placed: [String: String] = [:]
+        for conversation in fresh {
+            guard let identity = conversation.serverIdentity else { continue }
+            placed[conversation.id] = identity
+            if let root = conversation.chain_root_id { placed[root] = identity }
+        }
+        return placed
+    }
+
+    /// The ProductConversation a server response placed this row in.
+    func serverAggregateId(forTranscriptRowId transcriptRowId: String) -> String? {
+        guard let aggregateId = transcriptToAggregate[transcriptRowId] else { return nil }
+        return conversations.first { $0.aggregateIdentity == aggregateId }?.serverIdentity
     }
 
     private func rebuildIndexes(from cache: Cache) {
@@ -196,6 +223,11 @@ final class ConversationListStore {
     private func rebuildIndexesFromConversations() {
         transcriptToAggregate.removeAll(keepingCapacity: true)
         aggregateToCachedTranscript.removeAll(keepingCapacity: true)
+        for conversation in conversations {
+            if conversation.identity_source != nil, let root = conversation.chain_root_id {
+                transcriptToAggregate[root] = conversation.aggregateIdentity
+            }
+        }
         for conversation in conversations {
             transcriptToAggregate[conversation.transcriptRowIdentity] = conversation.aggregateIdentity
             aggregateToCachedTranscript[conversation.aggregateIdentity] = conversation.transcriptRowIdentity
@@ -254,7 +286,8 @@ final class ConversationListStore {
                 presentation_mode: incoming.presentation_mode,
                 requires_action: incoming.requires_action,
                 transcript_generation: incoming.transcript_generation,
-                runtime_role: incoming.runtime_role))
+                runtime_role: incoming.runtime_role,
+                identity_source: incoming.identity_source))
         }
     }
 
@@ -337,7 +370,15 @@ final class ConversationListStore {
     /// Merge a single updated conversation (e.g. after creation or an SSE
     /// update in an open session) without waiting for a full refresh.
     func upsert(_ conversation: Conversation) {
-        let conversation = Self.terminalizingHistory(conversation)
+        var conversation = Self.terminalizingHistory(conversation)
+        if conversation.serverIdentity == nil,
+           let identity = serverAggregateId(forTranscriptRowId: conversation.id)
+        {
+            let existing = conversations.first { $0.aggregateIdentity == identity }
+            // An earlier row of a continued conversation; the list's row is newer.
+            if let existing, existing.chain_root_id == conversation.id { return }
+            conversation = conversation.adopting(identity, source: existing?.identity_source)
+        }
         if lastRefreshed == nil { lastRefreshed = Date() }
         externalMutationGeneration += 1
         let aggregateIdentity = conversation.aggregateIdentity
@@ -394,7 +435,8 @@ final class ConversationListStore {
             presentation_mode: "done",
             requires_action: false,
             transcript_generation: existing.transcript_generation,
-            runtime_role: existing.runtime_role))
+            runtime_role: existing.runtime_role,
+            identity_source: existing.identity_source))
     }
 
     func remove(aggregateId: String) {

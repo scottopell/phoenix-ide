@@ -400,7 +400,8 @@ struct PhoenixAPI: Sendable {
             presentation_mode: presentationMode,
             requires_action: requiresAction,
             transcript_generation: nil,
-            runtime_role: nil)
+            runtime_role: nil,
+            identity_source: Conversation.listIdentitySource)
     }
 
     /// Idempotent by `messageId`: the server returns success without a

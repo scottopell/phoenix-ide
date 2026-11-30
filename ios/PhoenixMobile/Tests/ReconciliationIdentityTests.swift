@@ -1,0 +1,282 @@
+import Network
+import XCTest
+
+@testable import PhoenixMobile
+
+/// Aggregate reconciliation against a local HTTP server (REQ-IOS-005): a row
+/// id standing in for a missing ProductConversation identity is never read as
+/// a removed ProductConversation.
+@MainActor
+final class ReconciliationIdentityTests: XCTestCase {
+    private var server: StubServer!
+
+    override func setUp() async throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-reconciliation-identity-\(UUID().uuidString)")
+        UserDefaults.standard.removeObject(forKey: "phoenix.coordinatorConversationId")
+        // Another suite may have left a server behind.
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+        server = try await StubServer.start()
+    }
+
+    override func tearDown() async throws {
+        server.stop()
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+    }
+
+    private func row(
+        _ id: String, product: String? = nil, state: String? = nil
+    ) throws -> Conversation {
+        var conversation = try JSONDecoder().decode(
+            Conversation.self, from: Data(#"{"id":"\#(id)"}"#.utf8))
+        conversation.product_conversation_id = product
+        conversation.state = state.map { .object(["type": .string($0)]) }
+        return conversation
+    }
+
+    private func queue(_ text: String, in model: AppModel, row: String) async throws {
+        // A session needs a client; this one never reaches a server.
+        if model.serverURLString.isEmpty { model.installAPIForTesting() }
+        let session = try XCTUnwrap(model.session(for: row))
+        _ = await session.outbox.enqueue(text: text)
+        XCTAssertEqual(Outbox.storedContents(conversationId: row), .hasVisibleEntries)
+    }
+
+    /// Runs the production reconciliation once the list names `products`.
+    private func reconcile(_ model: AppModel, products: [(id: String, row: String, root: String)]) async {
+        server.products = products
+        model.serverURLString = server.url
+        let before = server.listRequests
+        for _ in 0..<200 where server.listRequests == before {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertGreaterThan(server.listRequests, before, "reconciliation never fetched the list")
+        try? await Task.sleep(for: .milliseconds(500))
+        model.backgrounded()
+    }
+
+    private func assertKept(
+        _ model: AppModel, row: String, product: String, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(
+            Outbox.storedContents(conversationId: row), .hasVisibleEntries, file: file, line: line)
+        XCTAssertFalse(model.deletedProductHistoryIds.contains(row), file: file, line: line)
+        XCTAssertFalse(model.deletedProductHistoryIds.contains(product), file: file, line: line)
+        XCTAssertEqual(model.session(for: row)?.isHardDeleted, false, file: file, line: line)
+        XCTAssertEqual(
+            model.listStore.conversations.map(\.aggregateIdentity), [product], file: file, line: line)
+    }
+
+    func testCreatedIdleRowKeepsItsQueue() async throws {
+        let model = AppModel()
+        model.listStore.upsert(try row("X", state: "idle"))
+        try await queue("queued words", in: model, row: "X")
+        await reconcile(model, products: [("product-X", "X", "X")])
+        assertKept(model, row: "X", product: "product-X")
+    }
+
+    func testRowThatLeftProvisioningKeepsItsQueue() async throws {
+        let model = AppModel()
+        model.listStore.upsert(try row("X", state: "provisioning"))
+        model.listStore.upsert(try row("X", state: "idle"))
+        try await queue("queued words", in: model, row: "X")
+        await reconcile(model, products: [("product-X", "X", "X")])
+        assertKept(model, row: "X", product: "product-X")
+    }
+
+    func testProvisioningRowThatTheListNamesIsListedOnceAndKeepsItsQueue() async throws {
+        let model = AppModel()
+        model.listStore.upsert(try row("X", state: "provisioning"))
+        try await queue("queued words", in: model, row: "X")
+        await reconcile(model, products: [("product-X", "X", "X")])
+        assertKept(model, row: "X", product: "product-X")
+    }
+
+    func testStampedStandInKeepsItsQueue() async throws {
+        let model = AppModel()
+        model.listStore.upsert(try row("X", product: "X", state: "idle"))
+        try await queue("queued words", in: model, row: "X")
+        await reconcile(model, products: [("product-X", "X", "X")])
+        assertKept(model, row: "X", product: "product-X")
+    }
+
+    func testLiveUpdateDoesNotStampAStandIn() async throws {
+        let model = AppModel()
+        model.installAPIForTesting()
+        let created = try row("X", state: "idle")
+        model.listStore.upsert(created)
+        let merged = model.integrateBackgroundConversationUpdate(existing: created, update: created)
+        XCTAssertNil(merged.product_conversation_id)
+        let session = try XCTUnwrap(model.session(for: "X"))
+        session.receive(.initSnapshot(.init(
+            conversation: created, messages: [], agentWorking: false, presentationMode: "idle",
+            lastSequenceId: 1, pendingAnchorSequenceId: 1, pendingEvents: [],
+            pendingTruncated: false)))
+        XCTAssertNil(model.listStore.conversations.first?.product_conversation_id)
+    }
+
+    func testStandInFromRelaunchedCacheKeepsItsQueue() async throws {
+        for product in [nil, "X"] as [String?] {
+            DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("phoenix-reconciliation-relaunch-\(UUID().uuidString)")
+            let first = AppModel()
+            first.listStore.upsert(try row("X", product: product, state: "idle"))
+            first.installAPIForTesting()
+            try await queue("queued words", in: first, row: "X")
+            try await Task.sleep(for: .milliseconds(300))
+
+            UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+            let model = AppModel()
+            XCTAssertEqual(model.listStore.conversations.map(\.id), ["X"])
+            await reconcile(model, products: [("product-X", "X", "X")])
+            assertKept(model, row: "X", product: "product-X")
+        }
+    }
+
+    func testStandInThatContinuedIntoAnotherRowKeepsItsQueue() async throws {
+        let model = AppModel()
+        model.listStore.upsert(try row("X", state: "idle"))
+        try await queue("queued words", in: model, row: "X")
+        await reconcile(model, products: [("product-X", "Y", "X")])
+        assertKept(model, row: "X", product: "product-X")
+    }
+
+    func testStandInTheServerDoesNotNameKeepsItsQueue() async throws {
+        let model = AppModel()
+        model.listStore.upsert(try row("X", state: "idle"))
+        try await queue("queued words", in: model, row: "X")
+        await reconcile(model, products: [])
+        XCTAssertEqual(Outbox.storedContents(conversationId: "X"), .hasVisibleEntries)
+        XCTAssertFalse(model.deletedProductHistoryIds.contains("X"))
+    }
+
+    func testMigratedRootWhoseIdentityEqualsItsRowIsKeptWhileListed() async throws {
+        let model = AppModel()
+        await reconcile(model, products: [("R", "R", "R")])
+        model.foregrounded()
+        try await queue("queued words", in: model, row: "R")
+        await reconcile(model, products: [("R", "R", "R")])
+        assertKept(model, row: "R", product: "R")
+    }
+
+    func testMigratedRootIsRemovedOnceTheServerDeletesIt() async throws {
+        let model = AppModel()
+        await reconcile(model, products: [("R", "R", "R")])
+        model.foregrounded()
+        try await queue("queued words", in: model, row: "R")
+        await reconcile(model, products: [])
+        XCTAssertEqual(Outbox.storedContents(conversationId: "R"), .empty)
+        XCTAssertTrue(model.deletedProductHistoryIds.contains("R"))
+    }
+
+    func testMigratedRootDeletedWhileTheAppWasClosedIsRemovedAfterRelaunch() async throws {
+        let first = AppModel()
+        await reconcile(first, products: [("R", "R", "R")])
+        try await queue("queued words", in: first, row: "R")
+        try await Task.sleep(for: .milliseconds(300))
+
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+        let model = AppModel()
+        await reconcile(model, products: [])
+        XCTAssertEqual(Outbox.storedContents(conversationId: "R"), .empty)
+    }
+
+    func testRowUpsertedAfterTheListNamedItJoinsThatConversation() async throws {
+        let model = AppModel()
+        await reconcile(model, products: [("product-X", "X", "X")])
+        model.listStore.upsert(try row("X", state: "idle"))
+        XCTAssertEqual(model.listStore.conversations.map(\.aggregateIdentity), ["product-X"])
+        await reconcileContinued(model)
+        model.listStore.upsert(try row("X", state: "idle"))
+        XCTAssertEqual(model.listStore.conversations.map(\.id), ["Y"])
+    }
+
+    private func reconcileContinued(_ model: AppModel) async {
+        model.foregrounded()
+        await reconcile(model, products: [("product-X", "Y", "X")])
+    }
+
+    func testOrdinaryDeletedConversationIsStillRemoved() async throws {
+        let model = AppModel()
+        await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
+        model.foregrounded()
+        try await queue("deleted", in: model, row: "A")
+        try await queue("kept", in: model, row: "B")
+        await reconcile(model, products: [("product-B", "B", "B")])
+        XCTAssertEqual(Outbox.storedContents(conversationId: "A"), .empty)
+        assertKept(model, row: "B", product: "product-B")
+    }
+}
+
+/// Answers the product list; every other request fails as unavailable.
+private final class StubServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "stub-server")
+    private let lock = NSLock()
+    private var storedProducts: [(id: String, row: String, root: String)] = []
+    private var storedRequests = 0
+
+    var products: [(id: String, row: String, root: String)] {
+        get { lock.withLock { storedProducts } }
+        set { lock.withLock { storedProducts = newValue } }
+    }
+
+    var listRequests: Int { lock.withLock { storedRequests } }
+    /// A changing path prefix would alter routing, so each read differs only
+    /// in host spelling: setting it always rebuilds the client.
+    var url: String {
+        lock.withLock { urlReads += 1 }
+        return "http://\(urlReads.isMultiple(of: 2) ? "127.0.0.1" : "localhost"):\(listener.port!.rawValue)"
+    }
+    private var urlReads = 0
+
+    private init(listener: NWListener) { self.listener = listener }
+
+    static func start() async throws -> StubServer {
+        let server = StubServer(listener: try NWListener(using: .tcp, on: .any))
+        server.listener.newConnectionHandler = { [weak server] in server?.serve($0) }
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            server.listener.stateUpdateHandler = { state in
+                if case .ready = state {
+                    server.listener.stateUpdateHandler = nil
+                    ready.resume()
+                }
+            }
+            server.listener.start(queue: server.queue)
+        }
+        return server
+    }
+
+    func stop() { listener.cancel() }
+
+    private func serve(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
+            guard let self, let data else { return connection.cancel() }
+            let line = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n")[0]
+            let isList = line.hasPrefix("GET /api/product-conversations HTTP")
+            let body = isList ? self.listBody() : "{}"
+            let status = isList ? "200 OK" : "503 Service Unavailable"
+            let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
+                + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                if isList { self.lock.withLock { self.storedRequests += 1 } }
+                connection.cancel()
+            })
+        }
+    }
+
+    private func listBody() -> String {
+        let rows = products.map { product in
+            """
+            {"product_conversation_id":"\(product.id)","canonical_route":"/product-conversations/\(product.id)",\
+            "canonical_root":{"transcript_row_id":"\(product.root)","slug":null,"title":"T"},\
+            "lifecycle":{"state":"open","close_action":{"availability":"available"}},\
+            "latest_transcript_row_id":"\(product.row)","updated_at":"2025-01-02T03:04:05Z",\
+            "presentation":{"kind":"state","display_name":"T","presentation_mode":"idle"},\
+            "read_state":{"state":"read"},"cached_pr":null}
+            """
+        }
+        return "{\"product_conversations\":[\(rows.joined(separator: ","))],\"coordinator\":null}"
+    }
+}
