@@ -13,6 +13,55 @@
 
 .conversation-panes[data-nav-surface="rail"] > .chat-main-area {
   min-width: 0;
+
+  /* The scroller runs under the rail, so a selection dragged or released there
+     resolves to its own line; its padding keeps the text where it was. */
+  margin-inline-start: calc(-1 * var(--conversation-inset-start));
+}
+
+.conversation-panes[data-nav-surface="rail"] > .chat-main-area > .viewer-find-bar {
+  margin-inline-start: var(--conversation-inset-start);
+}
+
+.conversation-panes[data-nav-surface="rail"] #chat-view.view.active {
+  position: relative;
+  padding-inline-start: 0;
+}
+
+.conversation-panes[data-nav-surface="rail"] #chat-view > [role="alert"] {
+  margin-inline-start: calc(12px + var(--conversation-inset-start));
+}
+
+.conversation-panes[data-nav-surface="rail"] .message-virtual-transcript {
+  padding-inline-start: calc(12px + var(--conversation-inset-start));
+
+  /* Keeps the reading column on the composer's center line whatever width the
+     platform gives the scrollbar. */
+  scrollbar-gutter: stable both-edges;
+}
+
+/* The focus ring stays around the visible transcript, not the area under the rail. */
+.conversation-panes[data-nav-surface="rail"] .message-virtual-transcript:focus-visible {
+  outline: none;
+}
+
+.conversation-panes[data-nav-surface="rail"] #chat-view:has(> .message-virtual-transcript:focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset: 12px 12px 12px calc(12px + var(--conversation-inset-start));
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+  pointer-events: none;
+}
+
+.conversation-panes[data-press="transcript"] > .conversation-rail {
+  pointer-events: none;
+}
+
+.conversation-panes[data-press="rail"] > .chat-main-area {
+  /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .conversation-panes[data-nav-surface="rail"] .virtual-transcript__inner {
@@ -21,7 +70,7 @@
 }
 
 .conversation-panes[data-nav-surface="rail"] .jump-to-newest {
-  left: calc((100% - var(--conversation-inset-end)) / 2);
+  left: calc((100% + var(--conversation-inset-start) - var(--conversation-inset-end)) / 2);
 }
 
 /* Passive gaps must not swallow selection or scrolling over the transcript. */
@@ -35,12 +84,6 @@
 
 .conversation-margin-slot > * {
   pointer-events: auto;
-}
-
-/* Keeps the reading column on the composer's center line whatever width the
-   platform gives the scrollbar. */
-.conversation-panes[data-nav-surface="rail"] .message-virtual-transcript {
-  scrollbar-gutter: stable both-edges;
 }
 
 @media (width > 1024px) {

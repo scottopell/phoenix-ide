@@ -10,6 +10,7 @@ import { resolveConversationPaneLayout } from '../conversation/conversationPaneL
 import { usePublishConversationMarginSlot } from '../contexts/ConversationMarginSlotContext';
 import { useIsDesktop, useIsWideDesktop } from '../hooks/useMediaQuery';
 import { useScopedState } from '../hooks/useScopedState';
+import { usePanePress } from '../hooks/usePanePress';
 import { usePaneWidth } from '../hooks/usePaneWidth';
 import './ConversationNavStack.css';
 import type { ConversationHistoryBoundaryView } from '../generated/ConversationHistoryBoundaryView';
@@ -42,6 +43,7 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
     try { sourceCallTarget = { messageId: decodeURIComponent(location.hash.slice(9)), toolUseId: sourceToolId }; } catch { /* Invalid external locator is not a navigation target. */ }
   }
   const [pane, setPane] = useState<HTMLElement | null>(null);
+  usePanePress(pane);
   const isDesktop = useIsDesktop();
   const isWideDesktop = useIsWideDesktop();
   const layout = resolveConversationPaneLayout(

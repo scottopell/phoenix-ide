@@ -42,6 +42,8 @@ The layout itself has two columns, rail and transcript. The margin is not a layo
 
 Message content is centered in the remaining column. The rail and margin widths are published on the page as `--conversation-inset-start` and `--conversation-inset-end`, and the composer (with the pending annotations inside it) and the jump-to-newest control apply them, so annotations stay aligned with the reading column (REQ-PF-019). A symmetric scrollbar gutter keeps that alignment on platforms with classic scrollbars. StateBar keeps the full pane width: its presentation must not depend on the rail.
 
+The transcript's hit area runs under the rail, so a selection dragged or released there is the start of its own line and can still be annotated. Beside the rail, browsers resolve such a point to the start of the mounted rows, and no styling of the rail alone changes that. The scroller therefore spans the pane and reserves the rail's width as padding, the rail lies above it, and the rail is transparent to the pointer while a press that began in the transcript lasts. `usePanePress` ends that press on every sign of release, including the first move with no button held. Code that hit-tests the transcript starts from its content, not from the scroller's edge.
+
 The pane is measured before first paint and then observed. The measured box contains both surfaces, so its width does not depend on the choice.
 
 The readiness probe inspects the active chapter, then the row after an active count row, before its bounded scan. Both surfaces keep that chapter in view, so a long rail scrolled to its end is ready although its first 64 items are not visible.
@@ -54,13 +56,13 @@ For the rail's appearance, three forms were considered. A bordered column with f
 
 - **Positive:** Prompts are recognizable, spare width is used, and opening a viewer or sidebar falls back predictably. Margin content scrolls natively with its passage. Compact layouts are unchanged.
 - **Negative:** Opening a pane can swap the navigation surface, which loses focus held by a navigation item and reflows rows. The card column is reserved while it is empty. A rail with many chapters adds many tab stops before the transcript, as the strip already does. An operator who scrolls the rail away from the current chapter before readiness can delay the ready mark when the first 64 items are also out of view.
-- **Negative:** Replies and count rows use `--text-muted` at rest, which is 4.12:1 in the dark theme and 3.04:1 in the light theme; hovering or keyboard focus raises them. The count row has no caret, so sighted users see its state only from the rows below it. While the card is open, the first Escape dismisses it instead of reaching the app. A selection dragged from the transcript onto the rail takes no rail, card or status text, but while the pointer is there it extends to the start of the mounted rows, as it does over anything that precedes the transcript. Crossing 1140px still narrows the reading column, from the 800px cap to 680px, for a card margin that is empty.
+- **Negative:** Replies and count rows use `--text-muted` at rest, which is 4.12:1 in the dark theme and 3.04:1 in the light theme; hovering or keyboard focus raises them. The count row has no caret, so sighted users see its state only from the rows below it. While the card is open, the first Escape dismisses it instead of reaching the app. Crossing 1140px still narrows the reading column, from the 800px cap to 680px, for a card margin that is empty.
 - **Negative:** A folded chapter needs one more activation to reach, and a reply to a tracking update or reminder can hide the answer before it.
 - **Neutral:** A pane that is hidden keeps its last measured width. A conversation with no chapters keeps an empty rail column, so its first chapter does not shift the transcript.
 
 ## References
 
 - `resolveConversationPaneLayout`, `usePaneWidth`, `ConversationNavStack`, `ConversationRail`, `buildRailRows`, `useConversationNavItems`
-- `ConversationMarginSlotProvider`, `useConversationMarginSlot`, `VirtualTranscript`
+- `ConversationMarginSlotProvider`, `useConversationMarginSlot`, `VirtualTranscript`, `usePanePress`
 - `ViewJourneyLifecycle::inspect`
 - `specs/conversation-ui/requirements.md`, `specs/conversation-view-telemetry/requirements.md`

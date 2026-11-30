@@ -679,7 +679,17 @@ AND associate the card with its row as a description while it is shown, and leav
 AND keep the card while the pointer is over it, and dismiss it on Escape, on rail scrolling, when the pointer leaves both row and card, on press and on blur
 AND dismiss it when its row leaves the rail and when the window is resized
 AND consume only the Escape that dismisses it, ahead of every other Escape action, and not show the card for touch input
-AND neither open nor keep the card while a pointer button is held, nor let a transcript selection include card or rail text
+AND neither open nor keep the card while a pointer button is held
+
+WHEN a transcript selection is dragged or released over the rail
+THE SYSTEM SHALL resolve it to the line at the pointer's height, as over the transcript's own margin, so that it never includes card, rail or status text and can still be annotated (REQ-PF-019)
+AND leave the rail responsive to the pointer once the press is over, however it ends
+
+WHEN a drag begins on the rail or its card
+THE SYSTEM SHALL select no transcript text
+
+WHEN the pointer wheel turns over the rail
+THE SYSTEM SHALL scroll only the rail, and scroll nothing once the rail has reached its end
 AND scroll the rail independently of the transcript while keeping the current chapter, or the count row standing in for it, in view as chapters or the rail's size change; expanding or collapsing a group does not scroll the rail to it
 AND make every loaded chapter operable from the keyboard, directly or after expanding its group
 AND take the first measurement before the first paint

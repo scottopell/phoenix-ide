@@ -525,6 +525,90 @@ async function assertCollapsedSystemInput(page, messageId, viewport, expectedSum
   trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
 }
 
+// A selection dragged left and released over the rail is the start of its own
+// line, at any height and any point of the rail; in the reactions story it
+// still offers the annotate pill (REQ-CONV-023).
+async function assertSelectionOverRail(page, id, width, theme, pill) {
+  const fail = (what, detail) => { throw new Error(`${id}/${width}/${theme}: ${what}: ${JSON.stringify(detail)}`); };
+  const away = () => page.mouse.move(width - 40, 20);
+  await away();
+  await page.waitForTimeout(250);
+  const rail = await page.locator('.conversation-rail').boundingBox();
+  const lines = await page.evaluate(() => {
+    const view = document.querySelector('#messages').getBoundingClientRect();
+    const found = [];
+    // Closer to an edge than this, browsers scroll to extend any selection.
+    for (const paragraph of document.querySelectorAll('#messages .agent-text-block p')) {
+      const node = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT).nextNode();
+      if (!node || node.data.length < 12) continue;
+      const range = document.createRange();
+      const at = index => { range.setStart(node, index); range.setEnd(node, index + 1); return range.getBoundingClientRect(); };
+      for (const start of [0, ...Array.from(node.data, (_, index) => index).filter(index => index > 0 && at(index).left < at(index - 1).left)]) {
+        const end = start + 9;
+        if (end >= node.data.length) continue;
+        const box = at(end);
+        if (Math.abs(box.top - at(start + 1).top) > 2 || box.top < view.top + 24 || box.bottom > view.bottom - 24) continue;
+        found.push({ x: box.left, y: box.top + box.height / 2, text: node.data.slice(start, end) });
+      }
+    }
+    return found;
+  });
+  if (lines.length < 2) fail('too few lines to select', lines);
+  const sample = lines.length <= 4 ? lines : [0, 1, 2, 3].map(index => lines[Math.round(index * (lines.length - 1) / 3)]);
+  for (const line of sample) {
+    for (const x of [rail.x + rail.width - 3, rail.x + rail.width / 2, rail.x + 2]) {
+      await page.evaluate(() => getSelection().removeAllRanges());
+      await page.mouse.move(line.x, line.y);
+      await page.mouse.down();
+      await page.mouse.move(line.x - 30, line.y, { steps: 3 });
+      await page.mouse.move(x, line.y, { steps: 8 });
+      await page.waitForTimeout(pill ? 60 : 420);
+      const held = await page.evaluate(() => ({ text: getSelection().toString(), card: document.querySelectorAll('.conversation-rail-card').length }));
+      await page.mouse.up();
+      const released = await page.evaluate(() => getSelection().toString());
+      if (held.card || held.text.trim() !== line.text.trim() || released.trim() !== line.text.trim()) fail('selection over the rail', { x, line, held: { ...held, text: held.text.slice(0, 80) }, released: released.slice(0, 80) });
+      const inert = await page.evaluate(() => getComputedStyle(document.querySelector('.conversation-rail')).pointerEvents);
+      if (inert !== 'auto') fail('the rail stayed inert', inert);
+      if (pill) {
+        await page.locator('.reaction-pill').waitFor({ state: 'visible', timeout: 3000 });
+        await page.locator('.reaction-pill').getByRole('button', { name: 'Dismiss reaction' }).click();
+        await page.locator('.reaction-pill').waitFor({ state: 'detached', timeout: 3000 });
+      }
+    }
+  }
+  await page.evaluate(() => getSelection().removeAllRanges());
+  // A drag that starts on the rail selects nothing.
+  await page.mouse.move(rail.x + 40, sample[0].y);
+  await page.mouse.down();
+  await page.mouse.move(sample[0].x + 60, sample[0].y, { steps: 8 });
+  const started = await page.evaluate(() => getSelection().toString());
+  await page.mouse.up();
+  if (started.trim()) fail('a drag from the rail selected text', started.slice(0, 80));
+  await away();
+  // The wheel over the rail never moves the transcript, at either end included.
+  const scroll = () => page.evaluate(() => [document.querySelector('#messages').scrollTop, document.querySelector('#conversation-nav-trail').scrollTop]);
+  await page.locator('#conversation-nav-trail').evaluate(element => { element.scrollTop = 0; });
+  await page.mouse.move(rail.x + 40, rail.y + rail.height / 2);
+  const [top] = await scroll();
+  for (const delta of [-400, 200, 100000, 400]) {
+    await page.mouse.wheel(0, delta);
+    await page.waitForTimeout(120);
+    const [now] = await scroll();
+    if (now !== top) fail('the wheel over the rail moved the transcript', { delta, top, now });
+  }
+  await away();
+}
+
+async function assertReactionsOverRail(page, id, theme) {
+  for (const [width, height] of [[1100, 800], [1600, 1000]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, width >= 1280 ? 'cards' : 'gutter');
+    await page.waitForTimeout(300);
+    await assertSelectionOverRail(page, id, width, theme, true);
+  }
+  journeys.push(`${id}: selections released over the rail keep their own line and offer the annotate pill at 1100 and 1600`);
+}
+
 // Faint-text rail: no chrome, contrast, and the supplementary card (REQ-CONV-023).
 async function assertRailPresentation(page, id, outDir, theme, width, height) {
   const fail = (what, detail) => { throw new Error(`${id}/${width}/${theme}: ${what}: ${JSON.stringify(detail)}`); };
@@ -609,46 +693,14 @@ async function assertRailPresentation(page, id, outDir, theme, width, height) {
   await page.locator('#conversation-nav-trail').evaluate(element => { element.scrollTop += element.scrollTop > 20 ? -20 : 20; });
   await pause(150);
   if (await card.count()) fail('card outlived a rail scroll', key);
-  // Dragging a transcript selection over the rail opens no card and takes no
-  // rail, card or status text; coming back leaves the transcript text alone.
-  await away();
-  await pause(250);
-  const text = await page.evaluate(() => {
-    const view = document.querySelector('#messages').getBoundingClientRect();
-    const paragraph = [...document.querySelectorAll('#messages p')].find(candidate => { const box = candidate.getBoundingClientRect(); return box.top > view.top + 150 && box.bottom < view.bottom - 40; });
-    const box = paragraph.getBoundingClientRect();
-    return { x: box.left + 150, left: box.left + 2, y: box.top + 8, line: paragraph.textContent };
-  });
-  const selection = () => page.evaluate(() => {
-    const current = getSelection();
-    const holds = selector => [...document.querySelectorAll(selector)].some(element => current.containsNode(element, false));
-    return {
-      text: current.toString(), rail: holds('#conversation-nav-trail > *'), status: holds('#state-bar'), card: document.querySelectorAll('.conversation-rail-card').length,
-      focusInCard: !!(current.focusNode?.parentElement ?? current.focusNode)?.closest?.('.conversation-rail-card'),
-      railText: [...document.querySelectorAll('.conversation-rail__earlier')].some(row => current.toString().includes(row.textContent)),
-    };
-  });
-  const railRow = (await visibleRows()).reduce((near, row) => Math.abs(row.y - text.y) < Math.abs(near.y - text.y) ? row : near);
-  await page.mouse.move(text.x, text.y);
-  await page.mouse.down();
-  await page.mouse.move(text.x - 40, text.y, { steps: 4 });
-  await page.mouse.move(railX, railRow.y, { steps: 10 });
-  await pause(700);
-  const onRail = await selection();
-  if (onRail.card || onRail.status || onRail.focusInCard || onRail.railText) fail('selection over the rail', { ...onRail, text: onRail.text.length });
-  await page.mouse.move(text.left, text.y, { steps: 10 });
-  await pause(100);
-  const back = await selection();
-  await page.mouse.up();
-  if (back.card || back.text.length < 5 || !text.line.startsWith(back.text.trim())) fail('selection after returning', back);
-  await page.evaluate(() => getSelection().removeAllRanges());
+  await assertSelectionOverRail(page, id, width, theme, false);
   // One Escape dismisses only the card, with find open behind it.
   await away();
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
   const find = page.locator('[data-viewer-find-input]');
   await find.waitFor();
   await page.evaluate(() => document.activeElement?.blur());
-  await open(railRow.key);
+  await open((await visibleRows())[1].key);
   await page.keyboard.press('Escape');
   await card.waitFor({ state: 'detached' });
   if (await find.count() !== 1) fail('one Escape dismissed the card and find', null);
@@ -1012,6 +1064,7 @@ runSurfaceCapture({
       return false;
     }
     if (id === 'source-call-global' || id === 'source-call-ordinary') { await assertSourceCall(page, id, viewport, outDir); return false; }
+    if (id === 'inline-message-reactions' && !viewport.isMobile) await assertReactionsOverRail(page, id, theme);
     if (id === 'rail-grouping') { await assertRailGrouping(page, id, viewport, outDir, theme); return false; }
     if (id === 'rail-navigation' || id === 'rail-navigation-narrow-pane') { await assertNavigationSurface(page, id, viewport, outDir, theme); return false; }
     if (id === 'sub-agent-opening') { await assertTranscriptGeometry(page, id, viewport, theme); await assertSubAgentOpening(page, viewport, outDir, theme); return false; }

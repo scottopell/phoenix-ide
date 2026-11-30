@@ -172,13 +172,17 @@ describe('VirtualTranscript', () => {
       };
       // The hit lands in the row gutter, not on the paragraph. The first text
       // block is clipped; the next block is image-only.
-      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => row });
+      viewport.style.paddingLeft = '212px';
+      const hitX: number[] = [];
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: (x: number) => { hitX.push(x); return row; } });
       act(() => {
         viewport.scrollTop = 600;
         fireEvent.scroll(viewport);
         ref.current?.setTailFollowAllowed(false);
       });
       act(() => vi.advanceTimersByTime(SCROLL_SETTLE_MS + 2));
+      // Never inside the scroller's padding, where another surface may lie on top.
+      expect(new Set(hitX)).toEqual(new Set([212 + 24]));
       expect(setup.getBoundingClientRect().top).toBe(-15);
       expect(image.getBoundingClientRect().top).toBe(15);
       expect(paragraph.getBoundingClientRect().top).toBe(60);

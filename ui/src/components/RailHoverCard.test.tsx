@@ -132,6 +132,13 @@ describe('rail hover card', () => {
     expect(card()).toBeNull();
   });
 
+  it('closes when the card itself is pressed', () => {
+    render(<Harness />);
+    show('r2');
+    fireEvent.pointerDown(card()!, { pointerType: 'mouse', buttons: 1 });
+    expect(card()).toBeNull();
+  });
+
   it('closes when the window is resized', () => {
     render(<Harness />);
     show('r2');
