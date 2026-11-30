@@ -5,16 +5,6 @@ permissions:
 
 on:
   workflow_dispatch:
-    inputs:
-      backup_verification_scale:
-        description: "Run disposable 13.4 GB SQLite backup qualification"
-        type: boolean
-        default: false
-      backup_verification_shape:
-        description: "Target one fixture or the full qualification matrix"
-        type: choice
-        options: [all, baseline, wide, dense]
-        default: all
   pull_request:
   push:
     branches:
@@ -1201,67 +1191,3 @@ jobs:
             gh issue comment "$number" --repo "$REPO" --body "Green again at \`$SHA\`. Closing."
             gh issue close "$number" --repo "$REPO"
           fi
-  backup-verification-scale:
-    if: github.event_name == 'workflow_dispatch' && inputs.backup_verification_scale
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ inputs.backup_verification_shape == 'dense' && fromJSON('[{"shape":"dense","payload":128,"columns":0}]') || inputs.backup_verification_shape == 'wide' && fromJSON('[{"shape":"wide","payload":1100,"columns":24}]') || inputs.backup_verification_shape == 'baseline' && fromJSON('[{"shape":"baseline","payload":1100,"columns":0}]') || fromJSON('[{"shape":"baseline","payload":1100,"columns":0},{"shape":"wide","payload":1100,"columns":24},{"shape":"dense","payload":128,"columns":0}]') }}
-    runs-on: macos-latest
-    timeout-minutes: 45
-    env:
-      PYTHONUNBUFFERED: "1"
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v7
-      - name: Assert runtime
-        run: >-
-          uv run --no-project --python 3.13.1 python -c
-          'import sys,sqlite3,platform; print(sys.version,sqlite3.sqlite_version,platform.platform());
-          assert sys.version_info[:3] == (3,13,1); assert sqlite3.sqlite_version == "3.47.1";
-          assert platform.machine() == "arm64"'
-      - name: Focused backup helper regressions
-        run: >-
-          uv run --no-project --managed-python --python 3.13.1 python -m unittest
-          tests.devpy.test_simple_launchd_helper tests.devpy.test_backup_comparator
-      - name: Qualify populated large-database backup verification
-        timeout-minutes: 40
-        run: >-
-          uv run --no-project --managed-python --python 3.13.1 python
-          tests/integration/backup_verification_scale.py
-          --minimum-source-bytes 13437792256
-          --text-bytes ${{ matrix.payload }} --blob-bytes ${{ matrix.payload }}
-          --extra-columns ${{ matrix.columns }}
-          --work-dir "$RUNNER_TEMP/backup-verification-scale"
-          --result "$GITHUB_WORKSPACE/backup-verification-result.json"
-      - name: Record runner identity and commit if qualification failed early
-        if: always()
-        run: |
-          if [ ! -f backup-verification-result.json ]; then
-            uv run --no-project --managed-python --python 3.13.1 python - <<'PY'
-          import json, os, platform, sqlite3, sys
-          from pathlib import Path
-          Path("backup-verification-result.json").write_text(json.dumps({
-              "qualification": "large populated SQLite backup verification",
-              "status": "failed before result was written",
-              "commit": os.environ.get("GITHUB_SHA"),
-              "runner": {"os": platform.platform(), "machine": platform.machine(),
-                         "python": sys.version, "sqlite": sqlite3.sqlite_version},
-          }, indent=2) + "\n")
-          PY
-          fi
-          cat backup-verification-result.json
-      - name: Upload failure-safe qualification result
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: backup-verification-${{ matrix.shape }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: backup-verification-result.json
-          if-no-files-found: error
-          retention-days: 30
-      - name: Assert exact checked-out commit
-        if: always()
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"

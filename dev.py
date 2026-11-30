@@ -12465,7 +12465,7 @@ def _report_launchd_handoff(transaction_id: str, identity: RuntimeIdentity) -> N
         print(f"  Transaction: {transaction_id}")
         print(f"  Candidate: {identity.version} ({identity.git_sha})")
         print("  The Phoenix connection may close while the service is replaced.")
-        print("  The independent helper verifies and retains a native SQLite backup before migrations.")
+        print("  The independent helper clones the stopped database before migrations.")
         print("  After reconnecting, run: ./dev.py prod status")
     except BrokenPipeError:
         pass
@@ -12979,11 +12979,10 @@ def _print_launchd_deploy_status() -> None:
         if proof:
             print(f"    Boundary: {proof.get('boundary', 'unknown')} (phase {proof.get('phase', 'unknown')})")
         elif deploy.get("state") == "failed":
-            print("    Proof: unavailable; migration boundary and backup verification are unknown.")
+            print("    Proof: unavailable; migration boundary and backup are unknown.")
         backup = proof.get("backup")
-        if isinstance(backup, dict) and backup.get("backup_path") and backup.get("backup_sha256"):
-            print(f"    Verified backup: {backup['backup_path']} ({backup.get('backup_bytes', 'unknown')} bytes, "
-                  f"SHA-256 {backup['backup_sha256']})")
+        if isinstance(backup, dict) and backup.get("backup_path"):
+            print(f"    Database backup: {backup['backup_path']} ({backup.get('backup_bytes', 'unknown')} bytes)")
         if proof.get("recovery_outcome") == "predecessor_recovered_verified" and proof.get("predecessor_verified") is True:
             print("    Recovery: captured predecessor privately bootstrapped and health/PID verified; canonical plist published.")
         elif deploy.get("state") == "failed":

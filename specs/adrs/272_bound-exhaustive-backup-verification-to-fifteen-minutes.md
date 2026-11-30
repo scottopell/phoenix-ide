@@ -1,6 +1,6 @@
 # ADR-272: Bound exhaustive backup verification to fifteen minutes
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-307](307_clone-the-stopped-database-before-macos-migration.md)
 - **Date:** 2026-11-22
 - **Affects:** REQ-LDD-029, REQ-LDD-031
 - **Qualifies:** [ADR-263](263_verify-native-backup-and-bound-predecessor-recovery-for-macos-deploy.md)

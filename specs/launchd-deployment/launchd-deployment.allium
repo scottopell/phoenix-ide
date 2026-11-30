@@ -102,24 +102,22 @@ value TargetService {
 --   shared latest-status proof is only a projection and later transactions
 --   cannot replace earlier transaction proofs. Authenticated predecessors retain
 --   their exact saved executable and identity/hash/path proof binding.
--- verified_backup_retained(transaction) -> Boolean
---   Native SQLite backup of the stopped source passed integrity and lockstep
---   metadata/stored-row comparison, including FTS5 shadow rows and row identity,
---   was fsynced and remains available as transaction evidence. Unsupported
---   virtual-table modules and all-rowid-alias-shadow tables fail closed. Backup,
---   integrity, comparison, fsync and proof hashing share a 1200-second deadline.
+-- database_clone_retained(transaction) -> Boolean
+--   A same-volume clone of the stopped, WAL-empty database file was fsynced and
+--   remains available as transaction evidence. A blocked checkpoint or failed
+--   clone prevents the candidate boundary; no full-copy fallback exists.
 -- first_install_absence_proven(transaction) -> Boolean
 --   Transaction-matched private proof records database_source absent and backup
 --   null only when the database path is absent and no managed predecessor,
 --   installed binary/plist or loaded service exists. The path is rechecked
---   before the candidate boundary; an existing database requires a backup.
+--   before the candidate boundary; an existing database requires a clone.
 -- existing_database_source(transaction) -> Boolean
 --   The configured database path exists; the absence exception does not apply.
 -- maintenance_exclusivity(transaction) -> Boolean
 --   No external database clients write during the update, including after
 --   handoff to the candidate when the helper no longer holds its writer slot.
 -- writer_reservation_held(transaction) -> Boolean
---   A bounded SQLite BEGIN IMMEDIATE reservation spans backup verification and
+--   A bounded SQLite BEGIN IMMEDIATE reservation spans the clone and
 --   durable candidate boundary recording for an existing database.
 -- requested_reserve_available(transaction) -> Boolean
 --   Protocol-4 manifest requires a nonnegative integer additional_reserve_bytes.
@@ -134,7 +132,7 @@ value TargetService {
 --   and a new stable PID serves the exact predecessor identity after durable
 --   canonical publication and bootstrap from that same canonical path.
 -- deployment_without_schema_controller(transaction) -> Boolean
---   Backup verification is permitted; migration registry parsing, schema-specific
+--   Cloning the database is permitted; migration registry parsing, schema-specific
 --   upgrade admission and rehearsal are not. No automatic database restore.
 -- FailureText(phase, error, stop_error) -> String
 --   One human-readable failed phase/error plus any failed teardown observation.
@@ -214,26 +212,21 @@ rule ActivateCandidate {
         -- plist into previous.plist before observed bootout. Never replay activation.
 }
 
-rule VerifyStoppedDatabaseBackup {
+rule CloneStoppedDatabase {
     when: PredecessorStopped(transaction)
     requires: transaction.state = stopping
     requires: existing_database_source(transaction)
     requires: maintenance_exclusivity(transaction)
     requires: writer_reservation_held(transaction)
-    ensures: NativeBackupIntegrityAndLogicalContentsVerified(transaction)
-    ensures: verified_backup_retained(transaction)
+    ensures: database_clone_retained(transaction)
     ensures: TransactionBackupProofWritten(transaction)
     ensures: DatabaseSourceValidated(transaction)
 
     @guidance
-        -- Hold a bounded SQLite BEGIN IMMEDIATE writer reservation across
-        -- backup verification, proof and durable candidate boundary recording.
-        -- Compare source and backup metadata and stored rows in lockstep, retaining
-        -- storage classes and rowid/primary-key identity; verify FTS5 through its
-        -- persisted shadow rows, and reject unsupported modules or unidentifiable
-        -- rowid tables. Backup, integrity check, comparison, fsync and proof hash
-        -- share the 1200-second backup-verification deadline. Retain the native
-        -- backup after success or failure.
+        -- Truncate the WAL, hold a bounded SQLite BEGIN IMMEDIATE writer
+        -- reservation, confirm the WAL is empty, then clonefile. Hold the
+        -- reservation through proof and durable candidate boundary recording.
+        -- Record path and size. Retain the clone after success or failure.
 }
 
 rule VerifyFirstInstallAbsence {
@@ -249,7 +242,7 @@ rule BeginCandidateMigration {
     -- REQ-LDD-033
     requires: requested_reserve_available(transaction)
     requires: transaction.state = stopping
-    requires: verified_backup_retained(transaction) or first_install_absence_proven(transaction)
+    requires: database_clone_retained(transaction) or first_install_absence_proven(transaction)
     requires: maintenance_exclusivity(transaction)
     ensures: OperationalReserveRechecked(transaction)
     ensures: CandidateBoundaryAttemptRecorded(transaction)
@@ -261,7 +254,7 @@ rule BeginCandidateMigration {
     @guidance
         -- Record boundary attempted before binary replacement; migration_started
         -- precedes exact candidate --migrate-only. Use staged environment and log.
-        -- Freshly check baseline plus additional_reserve_bytes after backup,
+        -- Freshly check baseline plus additional_reserve_bytes after the clone,
         -- under the existing DB writer reservation. Durably record request,
         -- required bytes and minimum observed filesystem availability before
         -- boundary attempt. First install checks its database filesystem.
@@ -320,7 +313,7 @@ rule CleanCommittedCopies {
         -- Warning or success-report output failure cannot fail activation.
         -- Retain the private plist/helper/manifest/log as transaction evidence.
         -- Retain the authenticated predecessor executable and its proof binding
-        -- with the same transaction's verified database backup after success or
+        -- with the same transaction's database clone after success or
         -- failure. Restart and rejected helper replay do not mutate this pair.
         -- First install and unauthenticated predecessors claim no such pair.
 }

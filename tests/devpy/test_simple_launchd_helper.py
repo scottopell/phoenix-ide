@@ -7,6 +7,7 @@ import io
 import json
 import os
 import plistlib
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -61,6 +62,14 @@ class ReleaseProofQualificationTests(unittest.TestCase):
         self.assertFalse(result.wasSuccessful())
 
 
+def use_portable_clone(test):
+    """clonefile(2) is macOS-only; elsewhere a plain copy stands in for it."""
+    if sys.platform != "darwin":
+        patcher = mock.patch.object(helper, "_clonefile", side_effect=shutil.copyfile)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class FakeLaunchctl:
     def __init__(self, manifest):
         self.manifest = manifest
@@ -104,6 +113,7 @@ class FakeLaunchctl:
 class SQLiteUriPathTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="phoenix-sqlite-uri-")
+        use_portable_clone(self)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.parent = self.root / "parent # ? % \x01"
@@ -129,14 +139,15 @@ class SQLiteUriPathTests(unittest.TestCase):
                 helper._database_size_bytes(str(self.database))
         connection.close.assert_called_once_with()
 
-    def test_capacity_and_verified_backup_use_actual_special_character_source(self):
+    def test_capacity_and_clone_use_actual_special_character_source(self):
         before = set(self.parent.iterdir())
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
             expected_size = connection.execute("PRAGMA page_count").fetchone()[0] * connection.execute("PRAGMA page_size").fetchone()[0]
         self.assertEqual(helper._database_size_bytes(str(self.database)), expected_size)
         with mock.patch.object(helper.shutil, "disk_usage", return_value=type("Usage", (), {"free": 1 << 30})()):
             self.assertEqual(helper._preflight_backup_capacity(str(self.database), self.root), expected_size + 16 * 1024 * 1024)
-        backup = helper.create_verified_database_backup(str(self.database), self.root)
+        with helper.sqlite_writer_guard(str(self.database)):
+            backup = helper.clone_database(str(self.database), self.root, "tx")
         with contextlib.closing(sqlite3.connect(backup)) as connection:
             self.assertEqual(connection.execute("SELECT value FROM entries ORDER BY rowid").fetchall(), self.expected)
         self.assertGreater(backup.stat().st_size, 0)
@@ -163,158 +174,14 @@ class SQLiteUriPathTests(unittest.TestCase):
             with helper.sqlite_writer_guard(str(missing), timeout=0.05):
                 self.fail("missing source acquired a writer slot")
         with self.assertRaises(helper.ActivationError):
-            helper.create_verified_database_backup(str(missing), self.root)
+            helper.clone_database(str(missing), self.root, "tx")
         self.assertEqual(set(self.parent.iterdir()), before)
         self.assertEqual(set(self.root.iterdir()), {self.parent})
 
 
-class SQLiteLogicalEquivalenceTests(unittest.TestCase):
-    def compare(self, source_sql, backup_sql, *, expect_difference=False):
-        source = sqlite3.connect(":memory:")
-        backup = sqlite3.connect(":memory:")
-        self.addCleanup(source.close)
-        self.addCleanup(backup.close)
-        source.executescript(source_sql)
-        backup.executescript(backup_sql)
-        if expect_difference:
-            with self.assertRaises(helper.ActivationError):
-                helper._verify_logical_equivalence(source, backup, helper.time.monotonic() + 10)
-        else:
-            helper._verify_logical_equivalence(source, backup, helper.time.monotonic() + 10)
-
-    def test_compares_all_sqlite_storage_classes_and_preserves_text_factories(self):
-        source = sqlite3.connect(":memory:")
-        backup = sqlite3.connect(":memory:")
-        self.addCleanup(source.close)
-        self.addCleanup(backup.close)
-        for database in (source, backup):
-            database.execute("CREATE TABLE values_table (id INTEGER PRIMARY KEY, value)")
-        source.executemany("INSERT INTO values_table(value) VALUES (?)", [(1,), (1.25,), ("same",), (b"same",), (None,)])
-        backup.executemany("INSERT INTO values_table(value) VALUES (?)", [(1,), (1.25,), ("same",), (b"same",), (None,)])
-        factories = source.text_factory, backup.text_factory
-        helper._verify_logical_equivalence(source, backup, helper.time.monotonic() + 10)
-        self.assertEqual((source.text_factory, backup.text_factory), factories)
-        backup.execute("UPDATE values_table SET value=1.0 WHERE id=1")
-        with self.assertRaisesRegex(helper.ActivationError, "row differs"):
-            helper._verify_logical_equivalence(source, backup, helper.time.monotonic() + 10)
-
-    def test_compares_rowid_and_without_rowid_primary_key_identity(self):
-        self.compare("CREATE TABLE t (value TEXT); INSERT INTO t(rowid,value) VALUES (8,'x');",
-                     "CREATE TABLE t (value TEXT); INSERT INTO t(rowid,value) VALUES (9,'x');",
-                     expect_difference=True)
-        self.compare("CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (b,a)) WITHOUT ROWID; INSERT INTO t VALUES ('x',1);",
-                     "CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (b,a)) WITHOUT ROWID; INSERT INTO t VALUES ('x',1);")
-        self.compare("CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (b,a)) WITHOUT ROWID; INSERT INTO t VALUES ('x',1);",
-                     "CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (b,a)) WITHOUT ROWID; INSERT INTO t VALUES ('x',2);",
-                     expect_difference=True)
-
-    def test_compares_schema_and_database_metadata(self):
-        self.compare("CREATE TABLE t (value); PRAGMA user_version=4;",
-                     "CREATE TABLE t (value); PRAGMA user_version=5;", expect_difference=True)
-        self.compare("CREATE TABLE t (value); PRAGMA application_id=41;",
-                     "CREATE TABLE t (value); PRAGMA application_id=42;", expect_difference=True)
-        self.compare("CREATE TABLE t (value); CREATE INDEX i ON t(value);",
-                     "CREATE TABLE t (value); CREATE INDEX i ON t(value);")
-        self.compare("CREATE TABLE t (value); CREATE INDEX i ON t(value);",
-                     "CREATE TABLE t (value); CREATE INDEX i ON t(value COLLATE NOCASE);", expect_difference=True)
-
-    def test_fts5_virtual_contents_are_verified_through_persisted_shadow_tables(self):
-        try:
-            self.compare("CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('source token');",
-                         "CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('backup token');",
-                         expect_difference=True)
-        except sqlite3.OperationalError as exc:
-            if "fts5" in str(exc).lower():
-                self.skipTest("SQLite was built without FTS5")
-            raise
-        self.compare("CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('same token');",
-                     "CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('same token');")
-
-    def test_rtree_module_is_not_spoofed_by_quoted_table_name(self):
-        statements = (
-            'CREATE VIRTUAL TABLE "USING fts5" USING rtree(id, min_x, max_x);',
-            'CREATE VIRTUAL TABLE spatial /* USING fts5 */ USING rtree(id, min_x, max_x);',
-            'CREATE VIRTUAL TABLE spatial USING rtree(id, min_x, max_x);',
-        )
-        try:
-            for sql in statements:
-                with self.subTest(sql=sql):
-                    self.compare(sql, sql, expect_difference=True)
-        except sqlite3.OperationalError as exc:
-            if "no such module" in str(exc).lower():
-                self.skipTest("SQLite was built without RTree")
-            raise
-
-    def test_fts5_module_parsing_ignores_names_and_comments_and_accepts_quotes(self):
-        sql = ('ATTACH DATABASE \':memory:\' AS "odd schema"; '
-               'CREATE VIRTUAL TABLE "odd schema"."USING rtree" '
-               '/* misleading USING rtree */ USING "fts5"(body); '
-               "INSERT INTO \"odd schema\".\"USING rtree\" VALUES ('same token');")
-        try:
-            self.compare(sql, sql)
-        except sqlite3.OperationalError as exc:
-            if "fts5" in str(exc).lower():
-                self.skipTest("SQLite was built without FTS5")
-            raise
-
-    def test_single_quoted_fts5_identifiers_are_supported(self):
-        for sql in ("CREATE VIRTUAL TABLE docs USING 'fts5'(body);",
-                    "CREATE VIRTUAL TABLE 'do''cs' USING fts5(body);"):
-            with self.subTest(sql=sql):
-                self.compare(sql, sql)
-
-    def test_without_rowid_uses_primary_key_collation_and_direction_without_sort(self):
-        for key in ('a DESC,b ASC', 'a COLLATE NOCASE,b'):
-            with self.subTest(key=key):
-                source, backup = sqlite3.connect(':memory:'), sqlite3.connect(':memory:')
-                self.addCleanup(source.close)
-                self.addCleanup(backup.close)
-                for database in (source, backup):
-                    database.executescript(f'CREATE TABLE t(a TEXT,b INTEGER,p BLOB, PRIMARY KEY({key})) WITHOUT ROWID;'
-                                           "INSERT INTO t VALUES ('Z',1,X'00'),('a',2,X'01');")
-                queries = []
-                source.set_trace_callback(queries.append)
-                helper._verify_logical_equivalence(source, backup, helper.time.monotonic() + 10)
-                query = next(sql for sql in queries if sql.startswith('SELECT ') and 'FROM "main"."t"' in sql)
-                plan = source.execute('EXPLAIN QUERY PLAN ' + query).fetchall()
-                self.assertFalse(any('TEMP B-TREE' in row[3] for row in plan), plan)
-                backup.execute("UPDATE t SET p=X'02' WHERE a='Z'")
-                with self.assertRaisesRegex(helper.ActivationError, 'row differs'):
-                    helper._verify_logical_equivalence(source, backup, helper.time.monotonic() + 10)
-
-    def test_fails_closed_for_unrecognized_virtual_table_modules(self):
-        source = sqlite3.connect(":memory:")
-        backup = sqlite3.connect(":memory:")
-        self.addCleanup(source.close)
-        self.addCleanup(backup.close)
-        try:
-            for database in (source, backup):
-                database.execute("CREATE VIRTUAL TABLE spatial USING rtree(id, min_x, max_x)")
-        except sqlite3.OperationalError as exc:
-            if "no such module" in str(exc).lower():
-                self.skipTest("SQLite was built without RTree")
-            raise
-        with self.assertRaisesRegex(helper.ActivationError, "unsupported SQLite virtual table module"):
-            helper._verify_logical_equivalence(source, backup, helper.time.monotonic() + 10)
-
-    def test_virtual_generated_columns_still_shadow_rowid_aliases(self):
-        for alias in ("rowid", "RoWiD", "_rowid_", "OID"):
-            actual = "oid" if alias.lower() != "oid" else "_rowid_"
-            schema = f'CREATE TABLE t (value TEXT, "{alias}" GENERATED ALWAYS AS (42) VIRTUAL);'
-            self.compare(schema + f"INSERT INTO t({actual},value) VALUES (8,'x');",
-                         schema + f"INSERT INTO t({actual},value) VALUES (9,'x');",
-                         expect_difference=True)
-        schema = ('CREATE TABLE t (value TEXT, rowid AS (1), '
-                  '_rowid_ AS (2), oid AS (3));')
-        self.compare(schema, schema, expect_difference=True)
-
-    def test_fails_closed_when_all_rowid_aliases_are_shadowed(self):
-        self.compare("CREATE TABLE t (ROWID, _RowId_, OID);",
-                     "CREATE TABLE t (ROWID, _RowId_, OID);", expect_difference=True)
-
-
 class SimpleLaunchdHelperTests(unittest.TestCase):
     def setUp(self):
+        use_portable_clone(self)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
@@ -346,7 +213,6 @@ if os.environ.get("TEST_PROOF_PATH"):
     assert backup_path.is_file()
     assert backup_path.resolve().parent == Path(os.environ["TEST_PROOF_PATH"]).resolve().parent
     assert backup["backup_bytes"] == backup_path.stat().st_size > 0
-    assert backup["backup_sha256"] == hashlib.sha256(backup_path.read_bytes()).hexdigest()
     with contextlib.closing(sqlite3.connect(backup_path)) as backup_db:
         backup_contents = backup_db.execute("SELECT phase FROM changes ORDER BY rowid").fetchall()
     with contextlib.closing(sqlite3.connect(os.environ["PHOENIX_DB_PATH"])) as source_db:
@@ -628,287 +494,72 @@ if sys.argv[1:] == ["--build-identity"]:
         self.assertIsNone(proof["backup"])
         self.assertEqual(proof["boundary"], "attempted")
 
-    def test_native_backup_includes_committed_wal_and_matches_logical_contents(self):
-        database = sqlite3.connect(self.database)
-        self.addCleanup(database.close)
-        with database:
-            database.execute("PRAGMA journal_mode=WAL")
-            database.execute("INSERT INTO changes VALUES ('committed-in-wal')")
-        wal = Path(str(self.database) + "-wal")
-        self.assertTrue(wal.exists())
-        backup = helper.create_verified_database_backup(str(self.database), self.root)
+    def test_clone_includes_rows_committed_only_to_the_wal(self):
+        writer = sqlite3.connect(self.database)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        with writer:
+            writer.execute("INSERT INTO changes VALUES ('committed-in-wal')")
+        self.assertGreater(Path(f"{self.database}-wal").stat().st_size, 0)
+        with helper.sqlite_writer_guard(str(self.database)):
+            backup = helper.clone_database(str(self.database), self.root, "tx")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         with contextlib.closing(sqlite3.connect(backup)) as database:
             self.assertEqual(database.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertEqual(database.execute("SELECT phase FROM changes").fetchall(), [("committed-in-wal",)])
 
-    def test_verifier_diagnostics_are_bounded_content_free_and_cover_all_stages(self):
-        diagnostics = {}
-        backup = helper.create_verified_database_backup(
-            str(self.database), self.root, diagnostics=diagnostics,
-        )
-        deadline = helper.time.monotonic() + 10
-        proof = helper._backup_proof(backup, deadline, diagnostics)
-        captured = io.StringIO()
-        with mock.patch.object(helper.sys, "stderr", captured):
-            helper._emit_verifier_diagnostics(diagnostics, "verified")
-        record = json.loads(captured.getvalue())
-        self.assertEqual(record["outcome"], "verified")
-        self.assertEqual(set(record["stage_ms"]), {
-            "native_backup", "integrity_check", "metadata", "table_comparisons", "fsync", "proof_hash",
-        })
-        self.assertGreater(record["rows_compared"], 0)
-        self.assertGreater(record["cells_compared"], 0)
-        self.assertGreater(record["table_ordinal"], 0)
-        self.assertNotIn("entries", captured.getvalue())
-        self.assertNotIn("one", captured.getvalue())
-        self.assertNotIn(str(backup), captured.getvalue())
-        self.assertEqual(proof["backup_bytes"], backup.stat().st_size)
-
-    def test_failed_row_comparison_diagnostics_report_only_ordinal_and_progress(self):
-        source, backup = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
-        self.addCleanup(source.close)
-        self.addCleanup(backup.close)
-        for database, value in ((source, "secret-source"), (backup, "secret-backup")):
-            database.execute('CREATE TABLE "private table name" (payload TEXT)')
-            database.execute('INSERT INTO "private table name" VALUES (?)', (value,))
-        diagnostics = {}
-        with self.assertRaises(helper.ActivationError):
-            helper._verify_logical_equivalence(
-                source, backup, helper.time.monotonic() + 10, diagnostics,
-            )
-        captured = io.StringIO()
-        with mock.patch.object(helper.sys, "stderr", captured):
-            helper._emit_verifier_diagnostics(diagnostics, "ActivationError")
-        record = json.loads(captured.getvalue())
-        self.assertEqual(record["table_ordinal"], 1)
-        self.assertEqual((record["rows_compared"], record["cells_compared"]), (0, 1))
-        for secret in ("private table name", "secret-source", "secret-backup", "payload"):
-            self.assertNotIn(secret, captured.getvalue())
-
-    def test_diagnostic_output_failure_does_not_replace_verifier_failure(self):
-        captured = io.StringIO()
-        captured.write = mock.Mock(side_effect=OSError("stderr unavailable"))
-        with mock.patch.object(helper.sys, "stderr", captured):
-            helper._emit_verifier_diagnostics({}, "ActivationError")
-
-    def test_integrity_error_does_not_expose_database_names(self):
-        with contextlib.closing(sqlite3.connect(self.database)) as connection, connection:
-            connection.execute('CREATE TABLE "SECRET_TABLE" (value CHECK(value > 0))')
-            connection.execute('PRAGMA ignore_check_constraints=ON')
-            connection.execute('INSERT INTO "SECRET_TABLE" VALUES (-1)')
-        diagnostics = {}
-        (self.database.parent / "integrity").mkdir()
-        with self.assertRaises(helper.ActivationError) as caught:
-            helper.create_verified_database_backup(str(self.database), self.database.parent / "integrity", diagnostics=diagnostics)
-        self.assertEqual(str(caught.exception), "SQLite backup integrity check failed")
-        self.assertNotIn("SECRET", json.dumps(diagnostics))
-        self.assertEqual(diagnostics["current_stage"], "integrity_check")
-
-    def test_verifier_counts_attempted_cells(self):
-        with contextlib.closing(sqlite3.connect(":memory:")) as left, left, contextlib.closing(sqlite3.connect(":memory:")) as right, right:
-            for connection in (left, right):
-                connection.execute("CREATE TABLE a (x, y, z)")
-                connection.execute("INSERT INTO a VALUES (1, 2, 3)")
-            right.execute("UPDATE a SET z=4")
-            diagnostics = {}
-            with self.assertRaises(helper.ActivationError):
-                helper._verify_logical_equivalence(left, right, time.monotonic() + 10, diagnostics)
-            self.assertEqual(diagnostics["cells_compared"], 3)
-            self.assertEqual(diagnostics["rows_compared"], 0)
-            self.assertEqual(diagnostics["tables_completed"], 0)
-
-    def test_verifier_timeout_records_stage_without_resetting_deadline(self):
-        with contextlib.closing(sqlite3.connect(":memory:")) as left, left, contextlib.closing(sqlite3.connect(":memory:")) as right, right:
-            deadline = time.monotonic() - 1
-            diagnostics = {}
-            with self.assertRaisesRegex(helper.ActivationError, "deadline exceeded"):
-                helper._verify_logical_equivalence(left, right, deadline, diagnostics)
-            self.assertEqual(diagnostics["deadline"], deadline)
-            self.assertEqual(diagnostics["current_stage"], "metadata")
-            self.assertEqual(diagnostics["stage_budget_ms"], 0)
-            self.assertIn("metadata", diagnostics["stage_ms"])
-
-    def test_large_database_backup_uses_streaming_logical_verification(self):
-        payload = b"z" * (8 * 1024 * 1024)
+    def test_clone_is_unaffected_by_later_source_writes(self):
+        with helper.sqlite_writer_guard(str(self.database)):
+            backup = helper.clone_database(str(self.database), self.root, "tx")
         with contextlib.closing(sqlite3.connect(self.database)) as database, database:
-            database.execute("CREATE TABLE large_payloads (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-            database.executemany("INSERT INTO large_payloads(data) VALUES (?)", [(payload,) for _ in range(4)])
-        backup = helper.create_verified_database_backup(str(self.database), self.root, timeout=30)
+            database.execute("INSERT INTO changes VALUES ('after clone')")
         with contextlib.closing(sqlite3.connect(backup)) as database:
-            self.assertEqual(database.execute("SELECT count(*) FROM large_payloads").fetchone(), (4,))
-            self.assertEqual(database.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(database.execute("SELECT phase FROM changes").fetchall(), [])
 
-    def test_capacity_reserve_is_db_sized_not_an_arbitrary_large_floor(self):
-        size = helper._database_size_bytes(str(self.database))
-        available = 17 * 1024 * 1024
-        usage = type("Usage", (), {"free": available})()
-        with mock.patch.object(helper.shutil, "disk_usage", return_value=usage):
-            required = helper._preflight_backup_capacity(str(self.database), self.root)
-        self.assertEqual(required, size + 16 * 1024 * 1024)
-        self.assertLess(required, 1024 * 1024 * 1024)
+    def test_reader_pinning_the_wal_prevents_the_clone(self):
+        writer = sqlite3.connect(self.database)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        reader = sqlite3.connect(self.database)
+        self.addCleanup(reader.close)
+        with writer:
+            writer.execute("INSERT INTO changes VALUES ('one')")
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM changes").fetchall()
+        with writer:
+            writer.execute("INSERT INTO changes VALUES ('two')")
+        with self.assertRaisesRegex(helper.ActivationError, "checkpoint is blocked"):
+            with helper.sqlite_writer_guard(str(self.database), timeout=0.05):
+                self.fail("guard admitted a database with rows only in the WAL")
 
-    def test_backup_and_verification_share_a_bounded_deadline(self):
-        with contextlib.closing(sqlite3.connect(self.database)) as database, database:
-            database.execute("INSERT INTO changes VALUES (?)", ("x" * 2_000_000,))
-        started = helper.time.monotonic()
-        with self.assertRaisesRegex(helper.ActivationError, "deadline"):
-            helper.create_verified_database_backup(str(self.database), self.root, timeout=0.000001)
-        self.assertLess(helper.time.monotonic() - started, 1.0)
-        self.assertEqual(list(self.root.glob("database-backup-*.sqlite")), [])
-
-    def test_backup_busy_wait_obeys_deadline_and_leaves_no_partial_copy(self):
-        blocker = sqlite3.connect(self.database, timeout=0.1)
-        self.addCleanup(blocker.close)
-        blocker.execute("BEGIN EXCLUSIVE")
-        started = helper.time.monotonic()
-        try:
-            with self.assertRaises((helper.ActivationError, sqlite3.OperationalError)):
-                helper.create_verified_database_backup(str(self.database), self.root, timeout=0.15)
-        finally:
-            blocker.rollback()
-        self.assertLess(helper.time.monotonic() - started, 0.75)
-        self.assertEqual(list(self.root.glob("database-backup-*.sqlite")), [])
-
-    def test_backup_proof_hashing_obeys_the_backup_deadline(self):
-        backup = self.root / "large-backup.sqlite"
-        backup.write_bytes(b"z" * (4 * 1024 * 1024))
-        real_clock = helper.time.monotonic
-        ticks = iter((real_clock(), real_clock(), real_clock() + 10))
-        with mock.patch.object(helper.time, "monotonic", side_effect=lambda: next(ticks)):
-            with self.assertRaisesRegex(helper.ActivationError, "deadline exceeded during proof hashing"):
-                helper._backup_proof(backup, real_clock() + 1)
-
-    def test_backup_default_deadline_uses_named_budget(self):
-        self.assertEqual(helper.BACKUP_VERIFICATION_TIMEOUT_SECS, 1200.0)
-        diagnostics = {}
-        with mock.patch.object(helper.time, "monotonic", return_value=123.0):
-            backup = helper.create_verified_database_backup(
-                str(self.database), self.root, diagnostics=diagnostics,
-            )
-        self.assertEqual(diagnostics["deadline"], 123.0 + 1200.0)
-        self.assertTrue(backup.exists())
-
-    def test_activation_backup_and_proof_share_one_deterministic_deadline(self):
-        clock = [321.0]
-        captured = {}
-        real_proof = helper._backup_proof
-        real_backup = helper.create_verified_database_backup
-
-        def capture_backup(database_path, directory, *, timeout, diagnostics=None):
-            captured["backup_timeout"] = timeout
-            backup = real_backup(database_path, directory, timeout=timeout, diagnostics=diagnostics)
-            clock[0] += 100.0
-            return backup
-
-        def capture_proof(backup, deadline, diagnostics=None):
-            captured["deadline"] = deadline
-            return real_proof(backup, deadline, diagnostics)
-
-        with mock.patch.object(helper.time, "monotonic", side_effect=lambda: clock[0]), \
-             mock.patch.object(helper, "create_verified_database_backup", side_effect=capture_backup), \
-             mock.patch.object(helper, "_backup_proof", side_effect=capture_proof):
-            self.assertEqual(self.activate(), "committed")
-        self.assertEqual(captured["deadline"], 321.0 + helper.BACKUP_VERIFICATION_TIMEOUT_SECS)
-        self.assertEqual(captured["backup_timeout"], helper.BACKUP_VERIFICATION_TIMEOUT_SECS)
-        self.assertEqual(clock[0], captured["deadline"] - helper.BACKUP_VERIFICATION_TIMEOUT_SECS + 100.0)
-
-    def test_activation_proof_expiry_after_backup_recovers_and_retains_backup(self):
-        clock = [321.0]
-        real_backup = helper.create_verified_database_backup
-        real_proof = helper._backup_proof
-        captured = {}
-        database_path = self.database
-        writer_succeeded = []
-
-        def backup_then_expire(database_path_arg, directory, *, timeout, diagnostics=None):
-            backup = real_backup(database_path_arg, directory, timeout=timeout, diagnostics=diagnostics)
-            captured["backup"] = backup
-            captured["deadline"] = clock[0] + helper.BACKUP_VERIFICATION_TIMEOUT_SECS
-            clock[0] = captured["deadline"]
-            return backup
-
-        def actual_proof_at_expiry(backup, deadline, diagnostics=None):
-            captured["proof_deadline"] = deadline
-            return real_proof(backup, deadline, diagnostics)
-
-        with mock.patch.object(helper.time, "monotonic", side_effect=lambda: clock[0]), \
-             mock.patch.object(helper, "create_verified_database_backup", side_effect=backup_then_expire), \
-             mock.patch.object(helper, "_backup_proof", side_effect=actual_proof_at_expiry):
+    def test_clone_failure_recovers_predecessor_without_migrating(self):
+        with mock.patch.object(helper, "_clonefile", side_effect=OSError("unsupported")):
             self.assertEqual(self.activate(), "failed")
-
-        self.assertEqual(captured["proof_deadline"], captured["deadline"])
-        self.assertTrue(captured["backup"].exists())
-        self.assertIn(captured["backup"], list(self.root.glob("database-backup-*.sqlite")))
-        with contextlib.closing(sqlite3.connect(database_path, timeout=0.05)) as writer, writer:
-            writer.execute("INSERT INTO changes VALUES ('guard released')")
-            writer_succeeded.append(True)
-        self.assertEqual(writer_succeeded, [True])
+        self.assertEqual(self.changes(), [])
         self.assertEqual(self.launch.starts, [self.manifest.target_plist])
-        self.assertNotIn("migrate", (self.root / "events").read_text())
-        self.assertEqual(Path(self.manifest.target_binary).read_bytes(), self.previous_binary)
-        proof = json.loads((self.root / "status.proof.json").read_text())
-        self.assertEqual(proof["boundary"], "not_crossed")
-        self.assertEqual(proof["recovery_outcome"], "predecessor_recovered_verified")
-
-    def test_backup_timeout_before_boundary_recovers_unchanged_predecessor(self):
-        clock = [100.0]
-        real_restore = helper.restore_predecessor
-        recovery_writer_succeeded = []
-
-        def monotonic():
-            return clock[0]
-
-        def timeout_backup(database_path, directory, *, timeout, diagnostics=None):
-            self.assertEqual(timeout, helper.BACKUP_VERIFICATION_TIMEOUT_SECS)
-            self.assertEqual(clock[0], 100.0)
-            with contextlib.closing(sqlite3.connect(database_path, timeout=0.05)) as writer, writer:
-                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
-                    writer.execute("INSERT INTO changes VALUES ('competing writer')")
-            clock[0] += helper.BACKUP_VERIFICATION_TIMEOUT_SECS + 0.001
-            raise helper.ActivationError("SQLite backup and verification deadline exceeded")
-
-        def restore_after_release(manifest, launchctl, captured, previous_plist):
-            with contextlib.closing(sqlite3.connect(self.database, timeout=0.05)) as writer, writer:
-                writer.execute("INSERT INTO changes VALUES ('recovery writer')")
-            recovery_writer_succeeded.append(True)
-            return real_restore(manifest, launchctl, captured, previous_plist)
-
-        before_binary = Path(self.manifest.target_binary).read_bytes()
-        before_plist = Path(self.manifest.target_plist).read_bytes()
-        with mock.patch.object(helper.time, "monotonic", side_effect=monotonic), \
-             mock.patch.object(helper, "create_verified_database_backup", side_effect=timeout_backup), \
-             mock.patch.object(helper, "restore_predecessor", side_effect=restore_after_release):
-            self.assertEqual(self.activate(), "failed")
-        self.assertEqual(recovery_writer_succeeded, [True])
-        self.assertEqual(Path(self.manifest.target_binary).read_bytes(), before_binary)
-        self.assertEqual(Path(self.manifest.target_plist).read_bytes(), before_plist)
-        self.assertEqual(self.changes(), [("recovery writer",)])
-        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"])
+        self.assertIn("unchanged predecessor restored", self.status()["failure"])
         self.assertFalse(list(self.root.glob("database-backup-*.sqlite")))
-        self.assertNotIn("migrate", (self.root / "events").read_text())
-        self.assertIn("unchanged predecessor restored and exact identity verified", self.status()["failure"])
-        proof = json.loads((self.root / "status.proof.json").read_text())
-        self.assertEqual(proof["boundary"], "not_crossed")
-        self.assertEqual(proof["recovery_outcome"], "predecessor_recovered_verified")
-        self.assertEqual(proof["outcome"], "failed")
-        self.assertEqual(helper.MIGRATION_TIMEOUT_SECS, 600)
 
-    def test_writer_guard_blocks_competing_writer_until_migration_handoff(self):
-        original = helper._backup_proof
+    def test_writer_slot_is_held_during_the_clone(self):
+        original = helper._clonefile
         attempted = []
 
-        def compete(backup, deadline, diagnostics=None):
-            with contextlib.closing(sqlite3.connect(self.database, timeout=0.05)) as writer, writer:
-                writer.execute("PRAGMA busy_timeout=50")
+        def compete(source, target):
+            with contextlib.closing(sqlite3.connect(self.database, timeout=0.05)) as writer:
                 with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
                     writer.execute("INSERT INTO changes VALUES ('competing writer')")
             attempted.append(True)
-            return original(backup, deadline, diagnostics)
+            return original(source, target)
 
-        with mock.patch.object(helper, "_backup_proof", side_effect=compete):
+        with mock.patch.object(helper, "_clonefile", side_effect=compete):
             self.assertEqual(self.activate(), "committed")
         self.assertEqual(attempted, [True])
         self.assertEqual(self.changes(), [("migration_started",)])
+
+    def test_capacity_does_not_require_a_full_size_copy(self):
+        with mock.patch.object(helper, "_database_size_bytes", return_value=15 << 30), \
+             mock.patch.object(helper.shutil, "disk_usage", return_value=mock.Mock(free=1 << 30)):
+            self.assertEqual(helper._preflight_backup_capacity(str(self.database), self.root), 80 * 1024 * 1024)
 
     def test_writer_guard_acquisition_is_bounded_before_boundary(self):
         blocker = sqlite3.connect(self.database, timeout=0.05)
@@ -935,7 +586,7 @@ if sys.argv[1:] == ["--build-identity"]:
                 writer.execute("INSERT INTO changes VALUES ('after guard release')")
             return 99
 
-        with mock.patch.object(helper, "create_verified_database_backup", side_effect=failed_backup), \
+        with mock.patch.object(helper, "clone_database", side_effect=failed_backup), \
              mock.patch.object(helper, "restore_predecessor", side_effect=recover):
             self.assertEqual(self.activate(), "failed")
         self.assertEqual(self.changes(), [("after guard release",)])
@@ -967,7 +618,6 @@ if sys.argv[1:] == ["--build-identity"]:
         self.assertEqual(proof_a["predecessor"]["binary_sha256"], helper.sha256(self.saved_previous))
         backup_a = Path(proof_a["backup"]["backup_path"])
         self.assertTrue(backup_a.is_file())
-        self.assertEqual(proof_a["backup"]["backup_sha256"], helper.sha256(backup_a))
         self.assertEqual(proof_a["predecessor"]["saved_binary_path"], str(self.saved_previous))
 
         transaction_b_dir = self.root / "transaction-b"
@@ -1000,7 +650,6 @@ if sys.argv[1:] == ["--build-identity"]:
         self.assertEqual(proof_a_after["backup"], proof_a["backup"])
         self.assertEqual(self.saved_previous.read_bytes(), self.previous_binary)
         self.assertEqual(helper.sha256(self.saved_previous), proof_a_after["predecessor"]["binary_sha256"])
-        self.assertEqual(helper.sha256(backup_a), proof_a_after["backup"]["backup_sha256"])
 
         current = json.loads(Path(manifest_b.status_path).with_suffix(".proof.json").read_text())
         self.assertEqual(current["transaction_id"], manifest_b.transaction_id)
@@ -1062,7 +711,6 @@ if sys.argv[1:] == ["--build-identity"]:
         backup_path = Path(backup["backup_path"])
         self.assertTrue(backup_path.is_file())
         self.assertEqual(backup["backup_bytes"], backup_path.stat().st_size)
-        self.assertEqual(backup["backup_sha256"], helper.sha256(backup_path))
         with contextlib.closing(sqlite3.connect(backup_path)) as database:
             self.assertEqual(database.execute("SELECT phase FROM changes ORDER BY rowid").fetchall(),
                              [("pre-migration",)])
@@ -1082,7 +730,7 @@ if sys.argv[1:] == ["--build-identity"]:
         self.assertEqual(self.changes(), [])
         self.assertFalse(Path(self.environment["TEST_PROOF_OBSERVED"]).exists())
         proof = json.loads(Path(self.environment["TEST_PROOF_PATH"]).read_text())
-        self.assertIn("proof-check:backup_verified", (self.root / "events").read_text().splitlines())
+        self.assertIn("proof-check:backup_retained", (self.root / "events").read_text().splitlines())
         self.assertIn("candidate migration exited 1", self.status()["failure"])
         self.assertEqual(proof["phase"], "migration_started")
         self.assertEqual(proof["outcome"], "failed")
@@ -1100,7 +748,6 @@ if sys.argv[1:] == ["--build-identity"]:
         self.assertEqual(proof["predecessor"]["binary_sha256"], helper.sha256(self.saved_previous))
         self.assertEqual(self.saved_previous.read_bytes(), self.previous_binary)
         self.assertEqual(Path(proof["backup"]["backup_path"]).parent, self.saved_previous.parent)
-        self.assertEqual(proof["backup"]["backup_sha256"], helper.sha256(Path(proof["backup"]["backup_path"])))
         self.assertEqual(proof["boundary"], "crossed")
 
     def test_unhealthy_predecessor_without_captured_identity_does_not_block_forward_repair(self):
@@ -1534,7 +1181,6 @@ if sys.argv[1:] == ["--build-identity"]:
         self.assertEqual(proof["predecessor"]["binary_sha256"], helper.sha256(self.saved_previous))
         self.assertEqual(self.saved_previous.read_bytes(), self.previous_binary)
         backup = Path(proof["backup"]["backup_path"])
-        self.assertEqual(helper.sha256(backup), proof["backup"]["backup_sha256"])
         with contextlib.closing(sqlite3.connect(backup)) as database:
             self.assertEqual(database.execute("SELECT phase FROM changes").fetchall(), [])
         paths = [self.saved_previous, backup, proof_path, self.root / "previous.plist",

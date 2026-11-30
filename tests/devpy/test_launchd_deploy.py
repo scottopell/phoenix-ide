@@ -1318,13 +1318,13 @@ class PreparationTests(unittest.TestCase):
         status.with_suffix(".proof.json").write_text(json.dumps({
             "transaction_id": "failed", "recovery_outcome": "predecessor_recovered_verified",
             "predecessor_verified": True, "boundary": "not_crossed",
-            "backup": {"backup_path": "/retained/db.sqlite", "backup_bytes": 4096, "backup_sha256": "abc"},
+            "backup": {"backup_path": "/retained/db.sqlite", "backup_bytes": 4096},
         }))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.dev._print_launchd_deploy_status()
         self.assertIn("privately bootstrapped and health/PID verified", output.getvalue())
-        self.assertIn("Verified backup: /retained/db.sqlite", output.getvalue())
+        self.assertIn("Database backup: /retained/db.sqlite", output.getvalue())
         self.assertNotIn("Manual recovery required", output.getvalue())
 
     def test_failed_status_reports_full_diagnostic_and_manual_recovery(self):
