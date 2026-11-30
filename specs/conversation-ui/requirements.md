@@ -411,7 +411,9 @@ AND center the constrained content within the column that remains after the navi
 WHEN viewport is desktop-sized (> 1024px) and the conversation pane is wide enough for the navigation rail
 THE SYSTEM SHALL spend the additional width on the rail and the right margin rather than on a wider message column
 AND place the right margin inside the transcript's scroll container, so it scrolls with message rows
-AND size the margin as an icon gutter in the desktop-narrow arrangement and as a card column in the desktop-wide arrangement
+AND size the margin as a 36px icon gutter in the desktop-narrow arrangement and as a 240px card column in the desktop-wide arrangement
+AND reserve the margin by insetting row content horizontally, so the margin adds no height to the transcript and an empty margin receives no pointer input
+AND align the composer, its pending annotations and the jump-to-newest control with the message column's center
 AND omit the margin whenever the navigation strip is shown
 AND keep the StateBar at full pane width, outside the rail, message column and margin
 
@@ -655,19 +657,21 @@ AND extend the surface as older history becomes available
 AND assign the surface a single fixed role that does not change between cold load and streaming, across tiers, or when the surface switches
 AND give both surfaces the same chapters, filters, ordering, accessible stops, scroll-spy index and positioning command
 
-WHEN the viewport is compact (<= 1024px), or the conversation pane is too narrow to hold the rail beside a readable message column, or the pane has not yet been measured
+WHEN the viewport is compact (<= 1024px), or the conversation pane is narrower than 756px, or no measurement of the pane exists
 THE SYSTEM SHALL show the strip
 
-WHEN the viewport is desktop-sized (> 1024px) and the conversation pane's own measured width holds the rail
+WHEN the viewport is desktop-sized (> 1024px) and the conversation pane's own measured width is at least 756px
 THE SYSTEM SHALL show the rail in place of the strip
-AND use the desktop-narrow arrangement (one-line labels) on a 1025-1279px viewport, or on a wider viewport whose pane cannot hold the desktop-wide arrangement
-AND use the desktop-wide arrangement (labels up to two lines) on a viewport of at least 1280px whose pane can hold it
+AND use the desktop-narrow arrangement (one-line labels) on a 1025-1279px viewport, or on a wider viewport whose pane is narrower than 1140px
+AND use the desktop-wide arrangement (labels up to two lines) on a viewport of at least 1280px whose pane is at least 1140px
 AND present user prompts as primary, with assistant prose indented and muted and context boundaries set apart
 AND scroll the rail independently of the transcript while keeping the current chapter in view
 AND make every chapter operable from the keyboard
+AND take the first measurement before the first paint
 
 WHEN the conversation pane changes width, such as when the sidebar, file explorer or a split-pane viewer opens or closes
 THE SYSTEM SHALL choose the surface again from the new pane width without remounting the transcript
+AND preserve the reader's position, or keep following the tail when the reader is at the tail
 
 THE SYSTEM SHALL treat as a chapter every prompt except machine-generated inputs, and every assistant text block at or above the significance threshold (REQ-CONV-022)
 AND SHALL treat as machine-generated exactly the inputs whose stored provenance is system-generated (including sub-agent results and saved tracking observations), a scheduled-reminder delivery, or a subscription event

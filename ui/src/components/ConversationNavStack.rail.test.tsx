@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { useState } from 'react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Chapter } from '../conversation/conversationChapters';
@@ -91,6 +92,46 @@ describe('navigation surface selection', () => {
       expect(screen.getByTestId('slot')).toHaveTextContent(slot);
     }
     expect(list.mounts).toBe(1);
+  });
+});
+
+describe('page insets', () => {
+  it('publishes rail and margin widths on the page and withdraws them for the strip', () => {
+    env.width = 1600;
+    const page = () => <div data-conversation-layout-root="" data-testid="page">{stack(vi.fn())}</div>;
+    const { rerender } = render(page());
+    const style = screen.getByTestId('page').style;
+    const insets = () => [style.getPropertyValue('--conversation-inset-start'), style.getPropertyValue('--conversation-inset-end')];
+    expect(insets()).toEqual(['260px', '240px']);
+    env.width = 1000;
+    rerender(page());
+    expect(insets()).toEqual(['200px', '36px']);
+    env.width = 700;
+    rerender(page());
+    expect(insets()).toEqual(['', '']);
+  });
+});
+
+describe('usePaneWidth', () => {
+  it('has a width on the first committed frame and ignores hidden zero-width measurements', async () => {
+    const { usePaneWidth } = await vi.importActual<typeof import('../hooks/usePaneWidth')>('../hooks/usePaneWidth');
+    let resize: ((entries: { contentRect: { width: number } }[]) => void) | undefined;
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: typeof resize) { resize = callback; } observe() {} disconnect() {} });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 10));
+    function Probe() {
+      const [element, setElement] = useState<HTMLElement | null>(null);
+      return <div ref={setElement} data-testid="probe">{String(usePaneWidth(element))}</div>;
+    }
+    try {
+      render(<Probe />);
+      expect(screen.getByTestId('probe')).toHaveTextContent('900');
+      act(() => resize!([{ contentRect: { width: 0 } }]));
+      expect(screen.getByTestId('probe')).toHaveTextContent('900');
+      act(() => resize!([{ contentRect: { width: 1200 } }]));
+      expect(screen.getByTestId('probe')).toHaveTextContent('1200');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

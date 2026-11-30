@@ -362,6 +362,22 @@ describe('VirtualTranscript', () => {
       expect(scrollTopOf(scroller)).toBe(395);
     } finally { vi.useRealTimers(); }
   });
+  it('renders the margin slot inside the fixed-height content without changing its extent or rows', () => {
+    const view = (marginSlot: React.ReactNode) => (
+      <VirtualTranscript ariaLabel="Transcript" items={makeItems(100)} getKey={(item) => item.id}
+        estimatedExtent={20} overscan={20} initialTail={false} renderItem={renderRow} marginSlot={marginSlot} />
+    );
+    const { rerender } = render(view(null));
+    const inner = document.querySelector<HTMLElement>('.virtual-transcript__inner')!;
+    const row = inner.querySelector('.virtual-transcript__row');
+    const extent = inner.style.height;
+    rerender(view(<div data-testid="margin" />));
+    expect(document.querySelector('[data-testid="margin"]')!.parentElement).toBe(inner);
+    expect(inner.style.height).toBe(extent);
+    expect(inner.querySelector('.virtual-transcript__row')).toBe(row);
+    expect(rowIndexes()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
   it('renders a bounded contiguous range with top and bottom spacers', () => {
     const ranges: VirtualTranscriptPhysicalSnapshot[] = [];
 

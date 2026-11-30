@@ -17,11 +17,11 @@
 
 .conversation-panes[data-nav-surface="rail"] .virtual-transcript__inner {
   position: relative;
-  padding-inline-end: var(--conversation-margin-width);
+  padding-inline-end: var(--conversation-inset-end);
 }
 
 .conversation-panes[data-nav-surface="rail"] .jump-to-newest {
-  left: calc((100% - var(--conversation-margin-width)) / 2);
+  left: calc((100% - var(--conversation-inset-end)) / 2);
 }
 
 /* Passive gaps must not swallow selection or scrolling over the transcript. */
@@ -29,10 +29,23 @@
   position: absolute;
   inset-block: 0;
   inset-inline-end: 0;
-  width: var(--conversation-margin-width);
+  width: var(--conversation-inset-end);
   pointer-events: none;
 }
 
 .conversation-margin-slot > * {
   pointer-events: auto;
+}
+
+/* Keeps the reading column on the composer's center line whatever width the
+   platform gives the scrollbar. */
+.conversation-panes[data-nav-surface="rail"] .message-virtual-transcript {
+  scrollbar-gutter: stable both-edges;
+}
+
+@media (width > 1024px) {
+  [data-conversation-layout-root] #input-area {
+    padding-right: calc(12px + var(--conversation-inset-end, 0px));
+    padding-left: calc(12px + var(--conversation-inset-start, 0px));
+  }
 }

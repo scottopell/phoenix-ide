@@ -1,6 +1,6 @@
 #conversation-nav.conversation-rail {
-  flex: 0 0 var(--conversation-rail-width);
-  width: var(--conversation-rail-width);
+  flex: 0 0 var(--conversation-inset-start);
+  width: var(--conversation-inset-start);
   height: auto;
   min-height: 0;
   padding: 0;
@@ -89,4 +89,8 @@
   display: block;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.conversation-rail-placeholder {
+  flex: 0 0 var(--conversation-inset-start);
 }

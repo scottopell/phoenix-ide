@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-29
-- **Affects:** REQ-CONV-007, REQ-CONV-014, REQ-CONV-023, REQ-CVT-002
+- **Affects:** REQ-PF-019, REQ-CONV-007, REQ-CONV-014, REQ-CONV-023, REQ-CVT-002
 
 ## Context
 
@@ -34,9 +34,11 @@ Option 5. `resolveConversationPaneLayout` is a pure function of viewport tier an
 
 Strip and rail render the same item model. Chapters carry untruncated text and each surface truncates it. In the rail, text precedes the origin label so a truncated item still shows the prompt.
 
-The margin is an absolutely positioned column inside the virtual transcript's scroll content. Rows reserve its width. `ConversationMarginSlotProvider` wraps the page, so the composer subtree can reach the slot as well as the transcript. `useConversationMarginSlot()` yields `{ kind: 'gutter' | 'cards', element }`, or `null` when consumers must use their compact presentation.
+The layout itself has two columns, rail and transcript. The margin is not a layout track: it is an absolutely positioned, zero-flow layer inside the virtual transcript's scroll content, whose explicit height is the virtualizer's total extent. An in-flow child there would corrupt those extents. A horizontal inset on the content reserves its width. `ConversationMarginSlotProvider` wraps the page, so the composer subtree can reach the slot as well as the transcript. `useConversationMarginSlot()` yields `{ kind: 'gutter' | 'cards', element }`, or `null` when consumers must use their compact presentation.
 
-Message content is centered in the remaining column. The composer and StateBar keep the full pane width: they are controls for the conversation, not transcript content, and StateBar presentation must not depend on the rail.
+Message content is centered in the remaining column. The rail and margin widths are published on the page as `--conversation-inset-start` and `--conversation-inset-end`, and the composer (with the pending annotations inside it) and the jump-to-newest control apply them, so annotations stay aligned with the reading column (REQ-PF-019). A symmetric scrollbar gutter keeps that alignment on platforms with classic scrollbars. StateBar keeps the full pane width: its presentation must not depend on the rail.
+
+The pane is measured before first paint and then observed. The measured box contains both surfaces, so its width does not depend on the choice.
 
 The readiness probe inspects the active chapter before its bounded scan. Both surfaces keep that chapter in view, so a long rail scrolled to its end is ready although its first 64 items are not visible.
 
@@ -44,7 +46,7 @@ The readiness probe inspects the active chapter before its bounded scan. Both su
 
 - **Positive:** Prompts are recognizable, spare width is used, and opening a viewer or sidebar falls back predictably. Margin content scrolls natively with its passage. Compact layouts are unchanged.
 - **Negative:** Opening a pane can swap the navigation surface, which loses focus held by a navigation item and reflows rows. The card column is reserved while it is empty. A rail with many chapters adds many tab stops before the transcript, as the strip already does. An operator who scrolls the rail away from the current chapter before readiness can delay the ready mark when the first 64 items are also out of view.
-- **Neutral:** A pane that is hidden keeps its last measured width. A conversation with no chapters shows no rail.
+- **Neutral:** A pane that is hidden keeps its last measured width. A conversation with no chapters keeps an empty rail column, so its first chapter does not shift the transcript.
 
 ## References
 

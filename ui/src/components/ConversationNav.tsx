@@ -27,7 +27,8 @@ export function ConversationNav({ onChaptersReady, layout = STRIP_LAYOUT, ...sou
   useEffect(() => { onChaptersReady?.(items.length); }, [items.length, onChaptersReady]);
 
   if (items.length === 0) {
-    return null;
+    // Holds the rail's column so the first chapter does not shift the transcript.
+    return layout.nav === 'rail' ? <div className="conversation-rail-placeholder" /> : null;
   }
 
   return layout.nav === 'rail'

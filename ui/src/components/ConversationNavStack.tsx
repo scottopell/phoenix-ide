@@ -1,6 +1,5 @@
 import { useLocation, useNavigate } from 'react-router-dom';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { VirtualTranscriptRange } from './VirtualTranscript';
 import { MessageList, type MessageListHandle } from './MessageList';
 import { ConversationNav } from './ConversationNav';
@@ -57,10 +56,18 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
     () => margin ? <div ref={setMarginElement} className="conversation-margin-slot" data-conversation-margin={margin} /> : null,
     [margin],
   );
-  const paneStyle = useMemo(() => layout.nav === 'rail' ? {
-    '--conversation-rail-width': `${layout.railWidth}px`,
-    '--conversation-margin-width': `${layout.marginWidth}px`,
-  } as CSSProperties : undefined, [layout]);
+  // Published on the page so the composer, which is not a descendant of the
+  // pane, shares the reading column's insets.
+  useLayoutEffect(() => {
+    const host = pane?.closest<HTMLElement>('[data-conversation-layout-root]') ?? pane;
+    if (!host || layout.nav !== 'rail') return undefined;
+    host.style.setProperty('--conversation-inset-start', `${layout.railWidth}px`);
+    host.style.setProperty('--conversation-inset-end', `${layout.marginWidth}px`);
+    return () => {
+      host.style.removeProperty('--conversation-inset-start');
+      host.style.removeProperty('--conversation-inset-end');
+    };
+  }, [pane, layout]);
   const listRef = useRef<MessageListHandle>(null);
   const [publishedChapters, setChapters] = useState<Chapter[] | null>(null);
   const chapters = publishedChapters ?? [];
@@ -108,7 +115,7 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
   }, [onLoadOlderMessages]);
 
   return (
-    <div ref={setPane} className="conversation-panes" data-nav-surface={layout.nav} style={paneStyle}>
+    <div ref={setPane} className="conversation-panes" data-nav-surface={layout.nav}>
       <ConversationNav
         layout={layout}
         chapters={chapters}

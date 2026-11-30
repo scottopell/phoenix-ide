@@ -552,18 +552,44 @@ async function assertNavigationSurface(page, id, viewport, outDir, theme) {
         margin: slot?.dataset.conversationMargin ?? null, slotInScroller: !!slot?.closest('#messages'),
         rowMax: Math.max(...rows.map(row => row.width)),
         overlap: !!slotBox && rows.some(row => row.right > slotBox.left + 0.5),
+        columnOffset: (() => {
+          const center = value => (value.left + value.right) / 2;
+          return Math.abs(center(rows.at(-1)) - center(box(document.querySelector('#input-area form'))));
+        })(),
         statusFullWidth: Math.abs(box(document.querySelector('#state-bar'))?.width - box(document.querySelector('.product-conversation-page')).width) < 1,
         overflow: document.documentElement.scrollWidth > window.innerWidth,
       };
     });
     if (observed.trails !== 1 || observed.rail !== (expected.surface === 'rail') || observed.margin !== expected.margin
       || observed.items <= 64 || !observed.activeInside || observed.rowMax > 800.5 || observed.overlap || observed.overflow
-      || !observed.statusFullWidth || (observed.margin !== null && !observed.slotInScroller)) {
+      || !observed.statusFullWidth || observed.columnOffset > 1 || (observed.margin !== null && !observed.slotInScroller)) {
       throw new Error(`${id}/${width}: navigation surface assertion failed: ${JSON.stringify(observed)}`);
     }
     await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}.png` });
   }
   if (id === 'rail-navigation' && !viewport.isMobile) {
+    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    const position = () => page.evaluate(() => {
+      const view = document.querySelector('#messages');
+      const top = view.getBoundingClientRect().top;
+      const row = [...view.querySelectorAll('[data-render-unit-key]')].find(candidate => candidate.getBoundingClientRect().bottom > top + 1);
+      return { key: row.dataset.renderUnitKey, sameScroller: view.dataset.railProbe === '1', tailGap: view.scrollHeight - view.scrollTop - view.clientHeight };
+    });
+    await page.locator('#messages').evaluate(element => { element.dataset.railProbe = '1'; });
+    for (const reader of ['tail', 'middle']) {
+      if (reader === 'middle') await page.locator('#messages').evaluate(element => { element.scrollTop = element.scrollHeight / 3; });
+      await settle();
+      const before = await position();
+      for (const [width, surface] of [[1000, 'strip'], [1600, 'rail'], [1000, 'strip'], [1600, 'rail']]) {
+        await page.setViewportSize({ width, height: 1000 });
+        await page.waitForFunction(expected => document.querySelector('.conversation-panes')?.dataset.navSurface === expected, surface);
+        await settle();
+        const after = await position();
+        if (!after.sameScroller || (reader === 'tail' ? after.tailGap > 2 : after.key !== before.key)) {
+          throw new Error(`${id}: ${reader} reader moved crossing to ${surface}: ${JSON.stringify({ before, after })}`);
+        }
+      }
+    }
     const target = page.locator('#conversation-nav').getByRole('button', { name: /: 6\. Write the regression/ });
     await target.focus();
     await target.press('Enter');

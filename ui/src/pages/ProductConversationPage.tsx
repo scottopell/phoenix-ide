@@ -1665,6 +1665,7 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
     <main
       className={`product-conversation-page${showSplitPaneViewer ? ' product-conversation-page--split-pane' : ''}`}
       data-testid="product-conversation-page"
+      data-conversation-layout-root=""
       ref={setPageElement}
     >
       {snapshot.latest_opening.status === 'pending' && <PendingContinuationOpening

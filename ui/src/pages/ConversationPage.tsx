@@ -2259,7 +2259,7 @@ function ConversationPageContent({
       onError={showError}
     >
     <div
-      {...(embeddedShell ? {} : { id: 'app' })}
+      {...(embeddedShell ? {} : { id: 'app', 'data-conversation-layout-root': '' })}
       ref={setAppElement}
       className={[
         embeddedShell ? 'embedded-conversation-shell' : '',
