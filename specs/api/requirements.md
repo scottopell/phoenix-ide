@@ -364,10 +364,11 @@ Public literal-chat guidance SHALL require complete HTTP-200 `GET /api/version` 
 WHEN an owner requests `GET /api/global/coordinator/history/:reference`
 THE SYSTEM SHALL resolve the reference only within Coordinator aggregate membership
 AND SHALL read reference resolution, ordered topology, message-page contents, and cursor watermarks from one database snapshot
-AND SHALL reuse the aggregate cursor's message limits, deterministic ordering, ceiling fencing, and generation validation
+AND SHALL reuse the aggregate cursor's message limits, deterministic ordering, and position validation under REQ-API-034
 AND SHALL return original continuation message records with their exact identity and transcript-local coordinates
-AND SHALL return content-free boundary navigation metadata for the boundaries of the acquired page, under REQ-API-034
-AND SHALL identify the exact accepted successor opening already represented by each original boundary, or explicitly report no represented opening, so live hydration cannot restore a duplicate summary
+AND SHALL return content-free boundary navigation metadata for the aggregate, including boundaries outside the acquired page, under REQ-API-034
+AND SHALL identify the exact accepted successor opening already represented by each original boundary whose accepted opening is in the acquired page, and by the newest boundary, or explicitly report no represented opening, so live hydration cannot restore a duplicate summary
+AND SHALL report representation as unresolved for every other boundary, distinctly from no represented opening
 AND SHALL suppress a represented opening only when persisted opening authority identifies generated predecessor context
 AND SHALL retain every user-authorized accepted opening, including unchanged summary text, and messages with distinct identities even when their text matches a boundary summary
 AND SHALL identify the newest writable Coordinator member independently of the requested historical member
@@ -428,24 +429,21 @@ WHEN an existing durable continuation opening owns a reserved identity
 THE SYSTEM SHALL retain its original winning identity and allow its opening to finish only through the existing validated intent, owner, source and payload policy
 AND SHALL NOT substitute a losing retry's requested identity or treat an arbitrary new chat input as that owned opening.
 
-### REQ-API-034: Opening Work Is Independent of History Size
+### REQ-API-034: Opening Work Is Bounded by the Page and the Members
 
 WHEN a conversation history page is requested
-THE SYSTEM SHALL visit a number of message rows bounded by the page limit, independent of how many messages the aggregate holds
-AND SHALL visit a number of members bounded by the members the page draws from, independent of how many members the aggregate holds
-AND SHALL read message content only for messages the response represents
-AND SHALL issue a continuation cursor whose size is independent of how many messages and members the aggregate holds.
+THE SYSTEM SHALL visit a number of message rows bounded by the page limit and the number of members, independent of how many messages those members hold
+AND SHALL read message content only for messages the response represents and for the boundaries whose representation it resolves
+AND SHALL read only content-free metadata for members outside the page
+AND SHALL issue a page cursor whose size is independent of how many messages and members the aggregate holds.
 
-WHEN a caller requests boundary navigation for members outside its acquired pages
-THE SYSTEM SHALL return content-free boundaries in bounded pages, newest first
-AND SHALL read no message content to produce them.
-
-WHEN a member's transcript changes incompatibly after a cursor positioned in that member was issued
-THE SYSTEM SHALL reject that cursor as stale
-AND SHALL NOT reject it for a change in another member or for a new continuation.
+THE SYSTEM SHALL validate a page cursor against the aggregate, the member it is positioned in, and that member's transcript generation
+AND SHALL reject it as stale when that member's transcript has changed generation
+AND SHALL NOT reject it for a change in another member or for a new successor
+AND SHALL NOT omit or repeat a message across pages read with successive cursors when messages are only appended between them.
 
 Work is observed as database steps and rows visited, compared between history sizes. Elapsed time is not evidence of this requirement.
 
-The `handoff_metadata` projection SHALL be exempt for the summaries it returns.
+The `handoff_metadata` projection reads the summaries it returns and is exempt from the content rule for them.
 
-**Rationale:** History only grows, so a read whose cost follows history gets slower for the people who use it most. Bounding the response does not prevent this, because a bounded response can come from an unbounded read.
+**Rationale:** History only grows, so a read whose cost follows its messages gets slower for the people who use it most. Bounding the response does not prevent this, because a bounded response can come from an unbounded read. A member costs a small fixed row, which keeps every boundary selectable without a second read.
