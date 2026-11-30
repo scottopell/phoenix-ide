@@ -6,6 +6,8 @@ Satisfy `REQ-IOS-020` and `REQ-IOS-021` with a focused Markdown/prose reading su
 
 ## Dependencies
 
+Deferred by ADR-309: the user rated the file-review journey rare on the phone. Needs a product decision to schedule.
+
 Blocked by ProductConversation migration, Markdown rendering, grounding/files, and the rendering fixture harness.
 
 ## Scope

@@ -6,7 +6,7 @@ Give every current Phoenix tool invocation and result an intentional, legible na
 
 ## Dependencies
 
-Blocked by ProductConversation migration and the rendering fixture harness.
+None. The fixture harness is done, and renderers do not depend on the migration. The `patch` renderer comes first, after task 42005 (audit Phase 3).
 
 ## Scope
 

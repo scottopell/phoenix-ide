@@ -266,6 +266,24 @@ AND stream in-flight agent text from token events
 AND fall back to a compact JSON rendering for unrecognized content shapes
 rather than omitting them
 
+WHEN rendering agent text, streaming or finalized
+THE SYSTEM SHALL present headings, ordered, unordered, task and nested lists,
+fenced and indented code, block quotes, tables, thematic breaks, links,
+emphasis, strikethrough and inline code as native block and inline structures
+AND present `<details>` and `<summary>` as a native disclosure according to
+REQ-CONV-025
+AND keep code and tables readable at any width by scrolling them horizontally
+without scrolling the transcript horizontally
+AND show the source text of unsupported, malformed or unterminated markup
+rather than omit it
+AND use the same block presentation for streaming and finalized text, so that
+finalizing a message does not change how its text is laid out
+AND SHALL NOT run scripts, load remote images, or render raw HTML
+
+WHEN agent text is finalized
+THE SYSTEM SHALL make the text of every block selectable with native selection
+handles, to any sub-range within that block, and copyable
+
 WHEN rendering a tool invocation or result
 THE SYSTEM SHALL dispatch on the tool name to a native renderer when one
 exists
@@ -323,6 +341,12 @@ detail area between transcript and composer:
   dismiss action
 - any unhandled state whose presentation mode is error renders a visible
   error card rather than disappearing
+
+WHEN rendering the state detail area
+THE SYSTEM SHALL describe the state in words meant for a person rather than in
+protocol identifiers
+AND SHALL NOT repeat in an inline status line what a visible needs-action or
+error card already states
 
 WHEN the server state permits cancellation
 THE SYSTEM SHALL expose the cancel control, including while provisioning, or awaiting recovery
@@ -456,7 +480,8 @@ silent double-apply.
 
 ### REQ-IOS-014: Versioned Persistence
 
-WHEN a durable store (outbox, conversation snapshot, conversation list)
+WHEN a durable store (outbox, composer draft, conversation snapshot,
+conversation list)
 is written
 THE SYSTEM SHALL wrap the payload in an envelope carrying a schema version
 
@@ -843,8 +868,212 @@ WHEN the native conversation list renders a conversation
 THE SYSTEM SHALL present its state indicator, title, unread indicator, and cached pull request badge on a single line
 AND SHALL NOT show the slug, branch, or relative date in the row
 
+THE SYSTEM SHALL distinguish working, needs-you, error, idle, done and unknown
+in the state indicator by shape as well as color, so that each is identifiable
+in grayscale
+AND SHALL expose the state in words to accessibility
+AND SHALL scale the indicator with Dynamic Type
+
+WHEN a conversation needs the user
+THE SYSTEM SHALL show a short reason when the list data identifies one:
+question, plan approval, or context full
+AND SHALL otherwise show the needs-you state without a guessed reason
+
 WHEN the title and pull request badge cannot fit on one line
 THE SYSTEM SHALL truncate the title first and move the badge to a second line rather than hide it
 
 The pull request badge SHALL show the number and, when not open, its state, and SHALL expose the number, state, and review feedback status to accessibility.
 
+---
+
+### REQ-IOS-025: Annotate Agent Messages
+
+WHEN the user selects non-empty text wholly within one text block of a finalized
+agent message
+AND the conversation accepts chat
+THE SYSTEM SHALL offer Add note in the native edit menu beside the system
+selection actions
+AND leave native selection, handles, copying and scrolling unchanged
+AND SHALL NOT offer it for streaming text, tool interfaces, user or queued
+messages, state cards, or editable fields
+
+WHEN accessibility navigation focuses an eligible text block
+THE SYSTEM SHALL offer Add note for the whole block as an accessibility action,
+without requiring a selection gesture
+
+WHEN the user chooses Add note
+THE SYSTEM SHALL show a dock directly above the composer with a short source
+preview, a note field, Add to message and dismiss
+AND retain the exact selected text and source identity after native selection
+clears
+AND SHALL NOT open the software keyboard until the user activates the note field
+AND keep the dock within the visible area above the keyboard
+
+WHILE the dock holds note text
+THE SYSTEM SHALL require Add to message or explicit discard before another
+passage replaces it
+
+WHEN the user activates Add to message with a non-blank note
+THE SYSTEM SHALL add one annotation owning the complete quotation, its source
+identity and the note to that conversation's draft exactly once
+AND preserve draft text and the transcript reading position
+AND SHALL NOT submit a message or focus the composer
+
+THE SYSTEM SHALL give each annotation a stable number in creation order
+AND SHALL NOT renumber the others or reuse a number while the draft or its
+unresolved submission holds any annotation
+AND highlight each annotated passage and show its number beside it without
+changing the message text, restoring both when the passage's row is rebuilt
+AND expose every number where several annotations begin on the same line
+
+WHILE the draft or its unresolved submission holds annotations
+THE SYSTEM SHALL show one chip above the composer, with a touch target of at
+least 44 by 44 points, that states how many notes are attached and offers no
+bulk removal
+AND keep the chip, draft field and send control usable at 390 points wide with
+the keyboard shown and at every Dynamic Type size
+
+WHEN the user activates the chip
+THE SYSTEM SHALL open one modal sheet listing the annotations in creation order
+with number, quotation excerpt and note preview
+AND give each row controls to open it, jump to its passage, and remove it, each
+at least 44 by 44 points
+AND keep the sheet open and every row in place until the user closes it, leaving
+an inert placeholder where an annotation was removed or its submission resolved
+
+WHEN the user opens an annotation from the sheet
+THE SYSTEM SHALL show its complete quotation and editable note within the same
+sheet, saving edits as they are typed, with removal and jump to passage
+AND on return place accessibility focus on the row it came from
+
+WHEN the user repeats a tap at the point that removed a row, or that moved
+between the list and the annotation
+THE SYSTEM SHALL NOT remove another annotation or send a message as a result of
+that repetition
+
+WHEN an annotation is removed
+THE SYSTEM SHALL remove its highlight and number together without changing
+unrelated draft text or annotations
+AND move accessibility focus to an adjacent row, or when none remains to the
+sheet's close control
+
+WHEN the sheet closes
+THE SYSTEM SHALL move accessibility focus to the chip, or to the composer when
+no annotations remain, without scrolling the transcript
+
+WHEN the user requests a jump to a passage
+THE SYSTEM SHALL close the sheet only if the passage is found
+AND otherwise keep it open and explain that the passage is unavailable
+
+WHEN an annotation's quotation no longer matches the text at its anchor, or its
+message is not present
+THE SYSTEM SHALL keep the annotation editable and sendable with its stored
+quotation
+AND SHALL NOT highlight any other passage in its place
+
+WHILE an annotation's submission is unresolved
+THE SYSTEM SHALL show that it is sending, prevent editing and removing it, and
+keep it available to open read-only and to jump to its passage
+
+WHILE the conversation does not accept chat
+THE SYSTEM SHALL keep existing annotations readable and removable but SHALL NOT
+add or send annotations
+
+WHEN the user sends a message with annotations
+THE SYSTEM SHALL produce the same message text as the web client for the same
+draft text, quotation, source message identity and note, isolating the quotation
+from surrounding Markdown
+AND send it through one ordinary queue entry together with any staged images,
+whether the conversation is idle, offline, or mid-turn
+AND accept annotations without draft text as a non-empty message
+
+**Rationale:** Reacting to specific passages of a reply is a core feedback
+journey, at a desk or on the move. The presentation follows the compact web
+layout in `specs/prose-feedback/requirements.md` (REQ-PF-018, REQ-PF-019) so the
+two clients behave alike; ownership differs as REQ-IOS-026 requires.
+
+---
+
+### REQ-IOS-026: Durable Composer Draft
+
+THE SYSTEM SHALL own one composer draft per ProductConversation holding its
+text, staged images, annotations, and an unfinished note in the dock
+AND keep that draft across navigation, continuation to another transcript row,
+backgrounding, process termination and relaunch
+AND SHALL NOT show or send it in another conversation
+
+WHEN the draft changes
+THE SYSTEM SHALL save it without waiting for the user to leave the conversation
+AND request the pending save when the app leaves the foreground
+
+WHEN a draft cannot be saved
+THE SYSTEM SHALL keep it usable in memory
+AND state that it may not survive a restart
+AND retry on later changes
+
+WHEN the draft store is unreadable or written by a newer app version
+THE SYSTEM SHALL leave the stored file unmodified, start from an empty in-memory
+draft, and state that drafts in this conversation cannot be saved
+
+WHEN the user sends a draft
+THE SYSTEM SHALL durably record the sent contents in the draft as a submission
+under the identity of the queue entry that will carry them, before that entry is
+created
+AND, when the submission cannot be recorded, create no queue entry, return the
+contents to editing, and explain the failure
+AND, when the draft store is unreadable or newer, record the submission in
+memory only
+
+WHEN the submission is recorded
+THE SYSTEM SHALL create its queue entry according to REQ-IOS-002 with the chat
+text, staged images and annotations formatted as REQ-IOS-025 requires
+AND show the contents as that queue entry and as sending notes rather than as
+editable text
+
+WHEN the queue entry is durably persisted
+THE SYSTEM SHALL remove the submission from the draft
+AND keep text, images and annotations added after the send
+AND SHALL NOT attempt delivery of the entry until that removal is durable, or
+the submission was recorded in memory only
+
+WHILE a submission is unresolved
+THE SYSTEM SHALL accept further editing
+AND SHALL NOT start another send from that draft
+AND retry the failed write on the delivery triggers of REQ-IOS-004
+
+WHEN a draft holding a submission is loaded
+THE SYSTEM SHALL remove the submission if a queue entry with its identity is in
+the persisted outbox
+AND otherwise return its text, images and annotations to the draft ahead of
+anything added later, keeping annotation numbers
+AND make no change while the outbox is unreadable or written by a newer app
+version
+
+WHEN a delivered entry is rejected, or fails in transport
+THE SYSTEM SHALL leave it to REQ-IOS-002 and SHALL NOT restore its contents to
+the draft
+
+WHEN the draft has no content, no submission and no unfinished note
+THE SYSTEM SHALL remove its stored file
+
+WHEN the conversation moves to History
+THE SYSTEM SHALL keep its draft
+
+WHEN the ProductConversation is permanently deleted, or the user signs out or
+clears local data
+THE SYSTEM SHALL remove the draft and its submission
+AND reject any earlier or in-flight save that would recreate them
+
+WHEN a transcript has no known ProductConversation identity
+THE SYSTEM SHALL own its draft by transcript row
+AND move that draft to the ProductConversation when its identity becomes known,
+appending its content to any draft already there without losing either
+
+Photos being loaded but not yet staged are not part of the draft.
+
+**Rationale:** The client's promise is that it does not lose the user's words.
+That includes words not yet sent. The recorded submission makes the handoff to
+the outbox recoverable at every point: the same contents are never both editable
+and queued after a relaunch, and never neither. The precise lifecycle is
+specified in `ios_draft.allium`. Review contributions from the prose reader keep
+their own binding and persistence rules in REQ-IOS-021.
