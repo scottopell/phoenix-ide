@@ -109,6 +109,8 @@ export interface VirtualTranscriptProps<T> {
   initialTail?: boolean;
   estimatedExtent: number | ((item: T, index: number) => number);
   className?: string;
+  /** Out-of-flow column rendered in the scroll content, after the rows. */
+  marginSlot?: ReactNode;
   scrollerId?: string;
   /** Names the scroll region. Required: it is a landmark and a focus stop, and
    *  an unnamed one is an anonymous stop (REQ-VT-013). */
@@ -579,7 +581,8 @@ function acquireContentWitness<T>(store: PhysicalStore<T>): void {
   const viewportTop = rect.top;
   const viewportBottom = viewportTop + store.viewportExtent;
   const hit = typeof document.elementFromPoint === 'function'
-    ? document.elementFromPoint(rect.left + Math.min(rect.width / 2, 24), viewportTop + Math.min(store.viewportExtent / 2, 16))
+    // Padding may lie under another surface, which would be hit instead of the row.
+    ? document.elementFromPoint(rect.left + (Number.parseFloat(getComputedStyle(scroller).paddingLeft) || 0) + Math.min(rect.width / 2, 24), viewportTop + Math.min(store.viewportExtent / 2, 16))
     : null;
   const start = hit && row.contains(hit) ? hit : row;
   const block = start instanceof HTMLElement ? start.closest<HTMLElement>(WITNESS_BLOCK) : null;
@@ -839,6 +842,7 @@ function VirtualTranscriptInner<T>(
     overscan = 0,
     estimatedExtent,
     className,
+    marginSlot,
     scrollerId,
     ariaLabel,
     scrollerRef,
@@ -1375,6 +1379,7 @@ function VirtualTranscriptInner<T>(
             <div className="virtual-transcript__spacer" style={{ height: bottomSpacer }} />
           </>
         )}
+        {marginSlot}
       </div>
     </div>
   );

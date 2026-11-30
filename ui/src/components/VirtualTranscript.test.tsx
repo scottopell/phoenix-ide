@@ -172,13 +172,17 @@ describe('VirtualTranscript', () => {
       };
       // The hit lands in the row gutter, not on the paragraph. The first text
       // block is clipped; the next block is image-only.
-      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => row });
+      viewport.style.paddingLeft = '212px';
+      const hitX: number[] = [];
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: (x: number) => { hitX.push(x); return row; } });
       act(() => {
         viewport.scrollTop = 600;
         fireEvent.scroll(viewport);
         ref.current?.setTailFollowAllowed(false);
       });
       act(() => vi.advanceTimersByTime(SCROLL_SETTLE_MS + 2));
+      // Never inside the scroller's padding, where another surface may lie on top.
+      expect(new Set(hitX)).toEqual(new Set([212 + 24]));
       expect(setup.getBoundingClientRect().top).toBe(-15);
       expect(image.getBoundingClientRect().top).toBe(15);
       expect(paragraph.getBoundingClientRect().top).toBe(60);
@@ -362,6 +366,22 @@ describe('VirtualTranscript', () => {
       expect(scrollTopOf(scroller)).toBe(395);
     } finally { vi.useRealTimers(); }
   });
+  it('renders the margin slot inside the fixed-height content without changing its extent or rows', () => {
+    const view = (marginSlot: React.ReactNode) => (
+      <VirtualTranscript ariaLabel="Transcript" items={makeItems(100)} getKey={(item) => item.id}
+        estimatedExtent={20} overscan={20} initialTail={false} renderItem={renderRow} marginSlot={marginSlot} />
+    );
+    const { rerender } = render(view(null));
+    const inner = document.querySelector<HTMLElement>('.virtual-transcript__inner')!;
+    const row = inner.querySelector('.virtual-transcript__row');
+    const extent = inner.style.height;
+    rerender(view(<div data-testid="margin" />));
+    expect(document.querySelector('[data-testid="margin"]')!.parentElement).toBe(inner);
+    expect(inner.style.height).toBe(extent);
+    expect(inner.querySelector('.virtual-transcript__row')).toBe(row);
+    expect(rowIndexes()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
   it('renders a bounded contiguous range with top and bottom spacers', () => {
     const ranges: VirtualTranscriptPhysicalSnapshot[] = [];
 

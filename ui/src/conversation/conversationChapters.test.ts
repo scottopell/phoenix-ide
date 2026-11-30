@@ -193,7 +193,7 @@ describe('buildConversationChapters', () => {
     ];
     const chapters = buildConversationChapters(units);
     expect(chapters).toHaveLength(1);
-    expect(chapters[0]?.label).toBe(truncateLabel(LONG_PROSE));
+    expect(chapters[0]?.label).toBe(LONG_PROSE);
   });
 
   it('keeps unitIndex aligned across non-chapter units (skill, system, short prose)', () => {
@@ -396,7 +396,7 @@ describe('chapter provenance classification', () => {
     const quoting = userUnit('quote', 'System input · Ember tracking · 39 active — what is this?', 1);
     if (quoting.kind === 'user') quoting.message.origin = { kind: 'user_api' };
     expect(buildConversationChapters([quoting]).map((c) => c.label)).toEqual([
-      truncateLabel('System input · Ember tracking · 39 active — what is this?'),
+      'System input · Ember tracking · 39 active — what is this?',
     ]);
   });
 

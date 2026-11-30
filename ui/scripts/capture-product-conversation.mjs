@@ -525,6 +525,368 @@ async function assertCollapsedSystemInput(page, messageId, viewport, expectedSum
   trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
 }
 
+// A selection dragged left and released over the rail is the start of its own
+// line, at any height and any point of the rail; in the reactions story it
+// still offers the annotate pill (REQ-CONV-023).
+async function assertSelectionOverRail(page, id, width, theme, pill) {
+  const fail = (what, detail) => { throw new Error(`${id}/${width}/${theme}: ${what}: ${JSON.stringify(detail)}`); };
+  const away = () => page.mouse.move(width - 40, 20);
+  await away();
+  await page.waitForTimeout(250);
+  const rail = await page.locator('.conversation-rail').boundingBox();
+  const lines = await page.evaluate(() => {
+    const view = document.querySelector('#messages').getBoundingClientRect();
+    const found = [];
+    // Closer to an edge than this, browsers scroll to extend any selection.
+    for (const paragraph of document.querySelectorAll('#messages .agent-text-block p')) {
+      const node = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT).nextNode();
+      if (!node || node.data.length < 12) continue;
+      const range = document.createRange();
+      const at = index => { range.setStart(node, index); range.setEnd(node, index + 1); return range.getBoundingClientRect(); };
+      for (const start of [0, ...Array.from(node.data, (_, index) => index).filter(index => index > 0 && at(index).left < at(index - 1).left)]) {
+        const end = start + 9;
+        if (end >= node.data.length) continue;
+        const box = at(end);
+        if (Math.abs(box.top - at(start + 1).top) > 2 || box.top < view.top + 24 || box.bottom > view.bottom - 24) continue;
+        found.push({ x: box.left, y: box.top + box.height / 2, text: node.data.slice(start, end) });
+      }
+    }
+    return found;
+  });
+  if (lines.length < 2) fail('too few lines to select', lines);
+  const sample = lines.length <= 4 ? lines : [0, 1, 2, 3].map(index => lines[Math.round(index * (lines.length - 1) / 3)]);
+  for (const line of sample) {
+    for (const x of [rail.x + rail.width - 3, rail.x + rail.width / 2, rail.x + 2]) {
+      await page.evaluate(() => getSelection().removeAllRanges());
+      await page.mouse.move(line.x, line.y);
+      await page.mouse.down();
+      await page.mouse.move(line.x - 30, line.y, { steps: 3 });
+      await page.mouse.move(x, line.y, { steps: 8 });
+      await page.waitForTimeout(pill ? 60 : 420);
+      const held = await page.evaluate(() => ({ text: getSelection().toString(), card: document.querySelectorAll('.conversation-rail-card').length }));
+      await page.mouse.up();
+      const released = await page.evaluate(() => getSelection().toString());
+      if (held.card || held.text.trim() !== line.text.trim() || released.trim() !== line.text.trim()) fail('selection over the rail', { x, line, held: { ...held, text: held.text.slice(0, 80) }, released: released.slice(0, 80) });
+      const inert = await page.evaluate(() => getComputedStyle(document.querySelector('.conversation-rail')).pointerEvents);
+      if (inert !== 'auto') fail('the rail stayed inert', inert);
+      if (pill) {
+        await page.locator('.reaction-pill').waitFor({ state: 'visible', timeout: 3000 });
+        await page.locator('.reaction-pill').getByRole('button', { name: 'Dismiss reaction' }).click();
+        await page.locator('.reaction-pill').waitFor({ state: 'detached', timeout: 3000 });
+      }
+    }
+  }
+  await page.evaluate(() => getSelection().removeAllRanges());
+  // A drag that starts on the rail selects nothing.
+  await page.mouse.move(rail.x + 40, sample[0].y);
+  await page.mouse.down();
+  await page.mouse.move(sample[0].x + 60, sample[0].y, { steps: 8 });
+  const started = await page.evaluate(() => getSelection().toString());
+  await page.mouse.up();
+  if (started.trim()) fail('a drag from the rail selected text', started.slice(0, 80));
+  await away();
+  // The wheel over the rail never moves the transcript, at either end included.
+  const scroll = () => page.evaluate(() => [document.querySelector('#messages').scrollTop, document.querySelector('#conversation-nav-trail').scrollTop]);
+  await page.locator('#conversation-nav-trail').evaluate(element => { element.scrollTop = 0; });
+  await page.mouse.move(rail.x + 40, rail.y + rail.height / 2);
+  const [top] = await scroll();
+  for (const delta of [-400, 200, 100000, 400]) {
+    await page.mouse.wheel(0, delta);
+    await page.waitForTimeout(120);
+    const [now] = await scroll();
+    if (now !== top) fail('the wheel over the rail moved the transcript', { delta, top, now });
+  }
+  await away();
+}
+
+async function assertReactionsOverRail(page, id, theme) {
+  for (const [width, height] of [[1100, 800], [1600, 1000]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, width >= 1280 ? 'cards' : 'gutter');
+    await page.waitForTimeout(300);
+    await assertSelectionOverRail(page, id, width, theme, true);
+  }
+  journeys.push(`${id}: selections released over the rail keep their own line and offer the annotate pill at 1100 and 1600`);
+}
+
+// Faint-text rail: no chrome, contrast, and the supplementary card (REQ-CONV-023).
+async function assertRailPresentation(page, id, outDir, theme, width, height) {
+  const fail = (what, detail) => { throw new Error(`${id}/${width}/${theme}: ${what}: ${JSON.stringify(detail)}`); };
+  const away = () => page.mouse.move(width - 40, 20);
+  const pause = ms => page.waitForTimeout(ms);
+  const card = page.locator('.conversation-rail-card');
+  const geometry = () => page.evaluate(() => JSON.stringify([...document.querySelectorAll('#conversation-nav-trail > *, #messages, .virtual-transcript-row, #input-area')].map(element => {
+    const box = element.getBoundingClientRect(); return [box.left, box.top, box.width, box.height].map(value => Math.round(value * 10) / 10);
+  })));
+  await page.evaluate(() => document.activeElement?.blur());
+  await away();
+  await pause(500);
+  const rest = await page.evaluate(() => {
+    const style = element => getComputedStyle(element);
+    const clear = color => /transparent|, 0\)$/.test(color);
+    const background = element => { for (let node = element; node; node = node.parentElement) if (!clear(style(node).backgroundColor)) return style(node).backgroundColor; return 'rgb(255, 255, 255)'; };
+    const luminance = color => color.match(/[\d.]+/g).slice(0, 3).map(value => { const channel = value / 255; return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4; }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+    const nav = document.querySelector('.conversation-rail');
+    const base = background(nav);
+    const contrast = element => { const [high, low] = [luminance(style(element).color), luminance(base)].sort((a, b) => b - a); return (high + 0.05) / (low + 0.05); };
+    const rows = [...document.querySelectorAll('#conversation-nav-trail > *')];
+    const sides = ['Top', 'Right', 'Bottom', 'Left'];
+    return {
+      sharedBackground: base === background(document.querySelector('#messages')),
+      navBorders: sides.map(side => parseFloat(style(nav)[`border${side}Width`])).reduce((a, b) => a + b, 0) + (style(nav).boxShadow === 'none' ? 0 : 1),
+      badges: rows.filter(row => !clear(style(row).backgroundColor) || style(row).boxShadow !== 'none' || style(row).opacity !== '1'
+        || sides.some(side => parseFloat(style(row)[`border${side}Width`]) > 0)).length,
+      wrapped: rows.filter(row => row.offsetHeight > 19).length,
+      weights: [...new Set(rows.map(row => style(row).fontWeight))],
+      width: nav.offsetWidth,
+      prompt: contrast(nav.querySelector('.user, .meta')), active: contrast(nav.querySelector('.active')),
+      promptColor: style(nav.querySelector('.user, .meta')).color,
+    };
+  });
+  if (!rest.sharedBackground || rest.navBorders || rest.badges || rest.wrapped || rest.weights.join() !== '400'
+    || rest.width !== (width >= 1280 ? 180 : 150) || rest.prompt < 4.5 || rest.active < 4.5) fail('rest presentation', rest);
+  await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--rest.png` });
+
+  const visibleRows = () => page.evaluate(() => {
+    const view = document.querySelector('#conversation-nav-trail').getBoundingClientRect();
+    return [...document.querySelectorAll('#conversation-nav-trail > *')].filter(row => {
+      const box = row.getBoundingClientRect(); return box.top >= view.top && box.bottom <= view.bottom;
+    }).map(row => ({ key: row.dataset.rowKey, y: row.getBoundingClientRect().top + 8 }));
+  });
+  const railX = await page.evaluate(() => document.querySelector('#conversation-nav-trail').getBoundingClientRect().left + 40);
+  const point = async key => { const found = (await visibleRows()).find(row => row.key === key); await page.mouse.move(railX, found.y); };
+  const open = async key => { await away(); await pause(250); await point(key); await card.waitFor({ state: 'visible', timeout: 3000 }); };
+  const before = await geometry();
+  const rows = await visibleRows();
+  // The first and last visible rows put the card at the viewport's edges.
+  for (const { key } of [rows[0], rows[Math.floor(rows.length / 2)], rows.at(-1)]) {
+    await open(key);
+    await page.waitForFunction(color => getComputedStyle(document.querySelector('.conversation-rail .user, .conversation-rail .meta')).color !== color, rest.promptColor);
+    const shown = await page.evaluate(() => {
+      const box = document.querySelector('.conversation-rail-card').getBoundingClientRect();
+      const rail = document.querySelector('.conversation-rail');
+      return {
+        box: [box.left, box.top, box.right, box.bottom], rightOfRail: box.left >= rail.getBoundingClientRect().right,
+        inside: box.left >= 0 && box.top >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight,
+        focusInside: document.querySelector('.conversation-rail-card').contains(document.activeElement),
+        described: document.querySelector(`[aria-describedby="${CSS.escape(document.querySelector('.conversation-rail-card').id)}"]`)?.dataset.rowKey,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    if (!shown.inside || !shown.rightOfRail || shown.focusInside || shown.described !== key || shown.overflow) fail('card placement', { key, shown });
+    if (await geometry() !== before) fail('hover moved the layout', key);
+  }
+  await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--card.png` });
+  const key = rows[Math.floor(rows.length / 2)].key;
+  await open(key);
+  const box = await card.boundingBox();
+  await page.mouse.move(box.x + 20, box.y + 12, { steps: 8 });
+  await pause(500);
+  if (await card.count() !== 1) fail('card vanished under the pointer', key);
+  await page.keyboard.press('Escape');
+  if (await card.count()) fail('Escape left the card', key);
+  await open(key);
+  await away();
+  await pause(500);
+  if (await card.count()) fail('card outlived the pointer', key);
+  await open(key);
+  await page.locator('#conversation-nav-trail').evaluate(element => { element.scrollTop += element.scrollTop > 20 ? -20 : 20; });
+  await pause(150);
+  if (await card.count()) fail('card outlived a rail scroll', key);
+  await assertSelectionOverRail(page, id, width, theme, false);
+  // One Escape dismisses only the card, with find open behind it.
+  await away();
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
+  const find = page.locator('[data-viewer-find-input]');
+  await find.waitFor();
+  await page.evaluate(() => document.activeElement?.blur());
+  await open((await visibleRows())[1].key);
+  await page.keyboard.press('Escape');
+  await card.waitFor({ state: 'detached' });
+  if (await find.count() !== 1) fail('one Escape dismissed the card and find', null);
+  await page.keyboard.press('Escape');
+  await find.waitFor({ state: 'detached' });
+  // A row other than the described one is clickable while the card shows.
+  await away();
+  await pause(250);
+  const current = await visibleRows();
+  await open(current[2].key);
+  const prompt = current.find(row => row.key.startsWith('rail-prompt') && row.key !== current[2].key);
+  await page.mouse.click(railX, prompt.y);
+  await page.waitForFunction(key => {
+    const view = document.querySelector('#messages').getBoundingClientRect();
+    const box = document.querySelector(`#message-${key}`)?.getBoundingClientRect();
+    return box && Math.abs(box.top - view.top) < 60;
+  }, prompt.key);
+  // Keyboard-visible focus opens the card and keeps focus on the row.
+  await away();
+  await page.keyboard.press(process.env.PLAYWRIGHT_BROWSER === 'webkit' ? 'Alt+Tab' : 'Tab');
+  await card.waitFor({ state: 'visible', timeout: 3000 });
+  if (!await page.evaluate(() => document.querySelector('#conversation-nav-trail').contains(document.activeElement))) fail('keyboard card moved focus', null);
+  await page.evaluate(() => document.activeElement.blur());
+  if (await card.count()) fail('card outlived blur', null);
+  await away();
+  await pause(500);
+  await page.waitForFunction(color => getComputedStyle(document.querySelector('.conversation-rail .user, .conversation-rail .meta')).color === color, rest.promptColor);
+}
+
+// Folded replies in the rail; the strip keeps one pill per chapter (REQ-CONV-023).
+async function assertRailGrouping(page, id, viewport, outDir, theme) {
+  if (viewport.isMobile) {
+    if (await page.locator('.conversation-rail__earlier').count()) throw new Error(`${id}: the strip folded replies`);
+    await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length > 64);
+    return;
+  }
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  const state = () => page.evaluate(() => {
+    const trail = document.querySelector('#conversation-nav-trail');
+    const messages = document.querySelector('#messages');
+    const top = messages.getBoundingClientRect().top;
+    const row = [...messages.querySelectorAll('[data-render-unit-key]')].find(candidate => candidate.getBoundingClientRect().bottom > top + 1);
+    const view = trail.getBoundingClientRect();
+    const active = [...trail.querySelectorAll('[data-active="true"]')];
+    const inside = element => { const box = element.getBoundingClientRect(); return box.top >= view.top - 1 && box.bottom <= view.bottom + 1; };
+    return {
+      transcriptRow: row.dataset.renderUnitKey, transcriptTop: row.getBoundingClientRect().top, url: location.href,
+      counts: trail.querySelectorAll('.conversation-rail__earlier').length, active: active.length,
+      activeIsCount: !!active[0]?.matches('.conversation-rail__earlier'),
+      activePairInside: active.length === 1 && inside(active[0]) && inside(active[0].nextElementSibling ?? active[0]),
+      maxScroll: trail.scrollHeight - trail.clientHeight,
+    };
+  });
+  for (const [width, height] of [[1100, 800], [1600, 1000]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(expected => document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin === expected, width >= 1280 ? 'cards' : 'gutter');
+    // Put a folded reply at the top of the transcript.
+    await page.locator('#messages').evaluate(element => { element.scrollTop = element.scrollHeight * 0.62; });
+    await settle();
+    // Row heights are measured as they mount, so step until a folded reply is current.
+    for (let step = 0; step < 12 && !(await state()).activeIsCount; step += 1) {
+      await page.locator('#messages').evaluate(element => { element.scrollTop += 150; });
+      await settle();
+    }
+    const before = await state();
+    if (before.counts !== 16 || before.active !== 1 || !before.activeIsCount || !before.activePairInside) {
+      throw new Error(`${id}/${width}: folded rail assertion failed: ${JSON.stringify(before)}`);
+    }
+    await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--collapsed.png` });
+    const toggle = page.locator('.conversation-rail__earlier[data-active="true"]');
+    const key = await toggle.getAttribute('data-row-key');
+    const row = page.locator(`[data-row-key="${key}"]`);
+    // Partially scrolled out at the top: the case where scroll anchoring could move it.
+    for (const partial of [false, true]) {
+      if (partial) await row.evaluate(element => { element.parentElement.scrollTop = element.offsetTop + 4; });
+      await settle();
+      for (const expanded of ['true', 'false']) {
+        const held = await state();
+        const offset = await row.evaluate(element => element.getBoundingClientRect().top);
+        await row.evaluate(element => element.click());
+        await page.waitForFunction(([selector, value]) => document.querySelector(selector)?.getAttribute('aria-expanded') === value, [`[data-row-key="${key}"]`, expanded]);
+        await settle();
+        const now = await state();
+        const moved = await row.evaluate(element => element.getBoundingClientRect().top) - offset;
+        const clamped = await row.evaluate(element => { const trail = element.parentElement; return Math.abs(trail.scrollTop - (trail.scrollHeight - trail.clientHeight)) < 1.5; });
+        if ((Math.abs(moved) > 1 && !clamped) || now.transcriptRow !== held.transcriptRow || Math.abs(now.transcriptTop - held.transcriptTop) > 1 || now.url !== held.url || now.active !== 1) {
+          throw new Error(`${id}/${width}: toggle moved something (partial=${partial}, expanded=${expanded}): ${JSON.stringify({ moved, held, now })}`);
+        }
+        if (!partial && expanded === 'true') await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--expanded.png` });
+      }
+    }
+    await row.focus();
+    await row.press('Enter');
+    await page.keyboard.press('Tab');
+    const next = await page.evaluate(() => document.activeElement?.textContent ?? '');
+    if (!/^Step \d+\.1 /.test(next)) throw new Error(`${id}/${width}: Tab from the count row reached ${JSON.stringify(next)}`);
+    await row.evaluate(element => element.click());
+    await settle();
+    if (!await row.evaluate(element => element === document.activeElement)) throw new Error(`${id}/${width}: collapsing lost keyboard focus`);
+    await assertRailPresentation(page, id, outDir, theme, width, height);
+  }
+  journeys.push(`${id}/${viewport.name}: folded replies, current count row with its latest reply in view, toggles move neither rail row nor transcript, keyboard order, focus after collapse`);
+}
+
+// Every navigation tier, independent of the matrix viewport (REQ-CONV-023).
+async function assertNavigationSurface(page, id, viewport, outDir, theme) {
+  if (viewport.isMobile && viewport.width !== 390) return;
+  const sizes = viewport.isMobile ? [[390, 844]] : [[1024, 768], [1100, 800], [1600, 1000]];
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    const expected = width <= 1024 || id === 'rail-navigation-narrow-pane'
+      ? { surface: 'strip', margin: null }
+      : { surface: 'rail', margin: width >= 1280 ? 'cards' : 'gutter' };
+    await page.waitForFunction(({ surface, margin }) => document.querySelector('.conversation-panes')?.dataset.navSurface === surface
+      && (document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin ?? null) === margin, expected);
+    await page.waitForFunction(() => document.querySelector('#conversation-nav-trail [data-active="true"]'));
+    // WebKit's classic scrollbar (8px, themed) takes width from the strip's
+    // column only; the rail reserves a symmetric gutter.
+    const offsetLimit = expected.surface === 'strip' && process.env.PLAYWRIGHT_BROWSER === 'webkit' ? 4.5 : 1;
+    const observed = await page.evaluate(() => {
+      const trail = document.querySelectorAll('#conversation-nav-trail');
+      const box = element => element?.getBoundingClientRect();
+      const active = box(trail[0].querySelector('[data-active="true"]'));
+      const nav = box(document.querySelector('#conversation-nav'));
+      const slot = document.querySelector('.conversation-margin-slot');
+      const slotBox = box(slot);
+      const rows = [...document.querySelectorAll('.virtual-transcript-row')].map(box);
+      return {
+        trails: trail.length, rail: !!document.querySelector('#conversation-nav.conversation-rail'),
+        items: trail[0].querySelectorAll('.conversation-nav-item').length,
+        activeInside: active.top >= nav.top - 1 && active.bottom <= nav.bottom + 1,
+        margin: slot?.dataset.conversationMargin ?? null, slotInScroller: !!slot?.closest('#messages'),
+        rowMax: Math.max(...rows.map(row => row.width)),
+        overlap: !!slotBox && rows.some(row => row.right > slotBox.left + 0.5),
+        columnOffset: (() => {
+          const center = value => (value.left + value.right) / 2;
+          return Math.abs(center(rows.at(-1)) - center(box(document.querySelector('#input-area form'))));
+        })(),
+        statusFullWidth: Math.abs(box(document.querySelector('#state-bar'))?.width - box(document.querySelector('.product-conversation-page')).width) < 1,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    if (observed.trails !== 1 || observed.rail !== (expected.surface === 'rail') || observed.margin !== expected.margin
+      || observed.items <= 64 || !observed.activeInside || observed.rowMax > 800.5 || observed.overlap || observed.overflow
+      || !observed.statusFullWidth || observed.columnOffset > offsetLimit || (observed.margin !== null && !observed.slotInScroller)) {
+      throw new Error(`${id}/${width}: navigation surface assertion failed: ${JSON.stringify(observed)}`);
+    }
+    await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}.png` });
+  }
+  if (id === 'rail-navigation' && !viewport.isMobile) {
+    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    const position = () => page.evaluate(() => {
+      const view = document.querySelector('#messages');
+      const top = view.getBoundingClientRect().top;
+      const row = [...view.querySelectorAll('[data-render-unit-key]')].find(candidate => candidate.getBoundingClientRect().bottom > top + 1);
+      return { key: row.dataset.renderUnitKey, sameScroller: view.dataset.railProbe === '1', tailGap: view.scrollHeight - view.scrollTop - view.clientHeight };
+    });
+    await page.locator('#messages').evaluate(element => { element.dataset.railProbe = '1'; });
+    for (const reader of ['tail', 'middle']) {
+      if (reader === 'middle') await page.locator('#messages').evaluate(element => { element.scrollTop = element.scrollHeight / 3; });
+      await settle();
+      const before = await position();
+      for (const [width, surface] of [[1000, 'strip'], [1600, 'rail'], [1000, 'strip'], [1600, 'rail']]) {
+        await page.setViewportSize({ width, height: 1000 });
+        await page.waitForFunction(expected => document.querySelector('.conversation-panes')?.dataset.navSurface === expected, surface);
+        await settle();
+        const after = await position();
+        if (!after.sameScroller || (reader === 'tail' ? after.tailGap > 2 : after.key !== before.key)) {
+          throw new Error(`${id}: ${reader} reader moved crossing to ${surface}: ${JSON.stringify({ before, after })}`);
+        }
+      }
+    }
+    const target = page.locator('#conversation-nav').getByRole('button', { name: /: 6\. Write the regression/ });
+    await target.focus();
+    await target.press('Enter');
+    await page.waitForFunction(() => {
+      const row = document.querySelector('#message-rail-prompt-5')?.getBoundingClientRect();
+      const view = document.querySelector('#messages').getBoundingClientRect();
+      return row && row.bottom > view.top && row.top < view.bottom;
+    });
+    await page.waitForFunction(() => document.querySelector('#conversation-nav [data-active="true"]')?.textContent.startsWith('6. '));
+    await page.screenshot({ path: `${outDir}/${id}--1600x1000--${theme}--jumped.png` });
+    journeys.push(`${id}/${viewport.name}: strip/rail tiers, one trail, StateBar width, margin slot in scroller, and keyboard jump from the rail`);
+  }
+}
+
 async function assertSubAgentOpening(page, viewport, outDir, theme) {
   const nav = page.locator('#conversation-nav');
   await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 1);
@@ -702,6 +1064,9 @@ runSurfaceCapture({
       return false;
     }
     if (id === 'source-call-global' || id === 'source-call-ordinary') { await assertSourceCall(page, id, viewport, outDir); return false; }
+    if (id === 'inline-message-reactions' && !viewport.isMobile) await assertReactionsOverRail(page, id, theme);
+    if (id === 'rail-grouping') { await assertRailGrouping(page, id, viewport, outDir, theme); return false; }
+    if (id === 'rail-navigation' || id === 'rail-navigation-narrow-pane') { await assertNavigationSurface(page, id, viewport, outDir, theme); return false; }
     if (id === 'sub-agent-opening') { await assertTranscriptGeometry(page, id, viewport, theme); await assertSubAgentOpening(page, viewport, outDir, theme); return false; }
     if (!['loading', 'error'].includes(id)) await assertTranscriptGeometry(page, id, viewport, theme);
     await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--${theme}--initial.png`, fullPage: true });

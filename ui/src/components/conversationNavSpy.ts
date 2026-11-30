@@ -1,4 +1,4 @@
-// Scroll-spy rule for the conversation nav strip.
+// Scroll-spy rule for the conversation navigation surface.
 //
 // Pure mapping from virtual transcript's visible item range to the active
 // chapter's `unitIndex`. Kept in its own module so the component file only

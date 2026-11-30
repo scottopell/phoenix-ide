@@ -60,6 +60,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [301](301_deliver-direct-google-tool-images-in-a-user-message.md) | Deliver direct Google tool-result images in a user message | Accepted; amends ADR-277 | REQ-LLM-004, REQ-BT-003, REQ-BT-006 |
 | [302](302_machine-generated-inputs-are-not-navigation-stops.md) | Machine-generated inputs are not navigation stops | Accepted | REQ-CONV-022, REQ-CONV-023, REQ-CONV-023a, REQ-TRACK-005, REQ-GR-014, REQ-BED-020, REQ-SA-001 |
 | [303](303_compact-system-input-summary-may-wrap.md) | A collapsed system input's summary may wrap to two lines on narrow screens | Accepted; amends ADR-302 | REQ-CONV-023a |
+| [304](304_three-slot-desktop-conversation-layout.md) | Three-slot desktop conversation layout | Accepted | REQ-PF-019, REQ-CONV-007, REQ-CONV-014, REQ-CONV-023, REQ-CVT-002 |
 | [305](305_compact-annotations-use-a-chip-and-sheet.md) | Compact annotations use a chip and sheet | Accepted; partially supersedes 255 | REQ-PF-019 |
 | [310](310_bash-and-mcp-children-get-an-explicit-environment.md) | Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant | Proposed | REQ-BASH-019, REQ-MCP-021 |
 | [290](290_compact-model-visible-tool-output.md) | Compact model-visible tool output, separate from typed displays | Accepted | REQ-BASH-002, REQ-BASH-004, REQ-BASH-017, REQ-RQD-010 |

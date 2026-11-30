@@ -1,0 +1,194 @@
+/* Inherited and animatable, so raising the rail's contrast eases while the
+   current chapter's color still changes at once. */
+@property --rail-prompt-color {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: gray;
+}
+
+@property --rail-reply-color {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: gray;
+}
+
+#conversation-nav.conversation-rail {
+  --rail-prompt-color: var(--text-secondary);
+  --rail-reply-color: var(--text-muted);
+  --rail-scrollbar: transparent;
+
+  flex: 0 0 var(--conversation-inset-start);
+  width: var(--conversation-inset-start);
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  white-space: normal;
+  background: none;
+  border: 0;
+
+  /* A selection dragged here from the transcript must not extend into it. */
+  /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
+  -webkit-user-select: none;
+  user-select: none;
+  transition: --rail-prompt-color 200ms ease, --rail-reply-color 200ms ease;
+}
+
+#conversation-nav.conversation-rail:hover,
+#conversation-nav.conversation-rail:has(:focus-visible) {
+  --rail-prompt-color: var(--text-primary);
+  --rail-reply-color: var(--text-secondary);
+}
+
+#conversation-nav.conversation-rail:hover {
+  --rail-scrollbar: var(--border-color);
+}
+
+.conversation-rail #conversation-nav-trail {
+  --rail-fade: 20px;
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  align-items: stretch;
+  height: 100%;
+
+  /* The fade covers only this padding until the content overflows. */
+  padding: var(--rail-fade) 0 var(--rail-fade) 8px;
+  overflow: hidden scroll;
+  overscroll-behavior: contain;
+  mask-image: linear-gradient(to bottom, transparent, #000 var(--rail-fade), #000 calc(100% - var(--rail-fade)), transparent);
+
+  /* Anchoring would move a toggled count row to hold its neighbours still. */
+  overflow-anchor: none;
+}
+
+/* Always present, so showing it never changes the layout. */
+.conversation-rail #conversation-nav-trail::-webkit-scrollbar {
+  width: 4px;
+}
+
+.conversation-rail #conversation-nav-trail::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.conversation-rail #conversation-nav-trail::-webkit-scrollbar-thumb {
+  background: var(--rail-scrollbar);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .conversation-rail #conversation-nav-trail {
+    scrollbar-width: thin;
+    scrollbar-color: var(--rail-scrollbar) transparent;
+  }
+}
+
+.conversation-rail .conversation-nav-item,
+.conversation-rail__earlier {
+  display: block;
+  flex: none;
+  max-width: none;
+  padding: 1px 4px;
+  color: var(--rail-reply-color);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 16px;
+  text-align: start;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+  transition: none;
+}
+
+.conversation-rail .conversation-nav-item:hover {
+  background: none;
+}
+
+.conversation-rail .conversation-nav-item.user,
+.conversation-rail .conversation-nav-item.meta {
+  color: var(--rail-prompt-color);
+  border: 0;
+}
+
+.conversation-rail .conversation-nav-item.assistant,
+.conversation-rail__earlier {
+  padding-inline-start: 16px;
+  color: var(--rail-reply-color);
+}
+
+.conversation-rail .conversation-nav-item.boundary {
+  color: var(--rail-reply-color);
+  font-size: 11px;
+  border: 0;
+}
+
+/* Space, not a rule, separates turns. */
+.conversation-rail .conversation-nav-item:not(.assistant, :first-child) {
+  margin-block-start: 10px;
+}
+
+.conversation-rail .conversation-nav-item.active,
+.conversation-rail__earlier.active {
+  color: var(--accent-blue);
+  background: none;
+}
+
+.conversation-rail .conversation-nav-item:focus-visible,
+.conversation-rail__earlier:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -1px;
+}
+
+.conversation-rail__label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-rail-placeholder {
+  flex: 0 0 var(--conversation-inset-start);
+}
+
+.conversation-rail-card {
+  position: fixed;
+  z-index: 20;
+  /* stylelint-disable-next-line property-no-vendor-prefix -- Safari honors only the prefixed form */
+  -webkit-user-select: none;
+  user-select: none;
+  box-sizing: border-box;
+  width: min(340px, calc(100vw - 24px));
+  padding: 10px 12px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
+}
+
+.conversation-rail-card__prompt,
+.conversation-rail-card__text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.conversation-rail-card__prompt {
+  margin-block-end: 4px;
+  color: var(--text-primary);
+  font-weight: 500;
+  -webkit-line-clamp: 2;
+}
+
+.conversation-rail-card__origin {
+  margin-block-start: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}

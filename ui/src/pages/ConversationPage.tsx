@@ -110,6 +110,7 @@ import {
   VIEWER_PANE_MAX,
   VIEWER_PANE_MIN,
 } from '../components/viewer/ConversationViewerHost';
+import { ConversationMarginSlotProvider } from '../contexts/ConversationMarginSlotContext';
 import { EnsureReviewNotesProvider } from '../contexts/ReviewNotesContext';
 import { useViewerRestorationSettled, useViewerSlot } from '../contexts/ViewerSlotContext';
 import { useConversationReadiness } from '../contexts/useConversationReadiness';
@@ -253,23 +254,25 @@ export function EmbeddedConversationPage({
           ConversationPageContent's viewer early-returns so draft persistence
           survives composer unmounts. */}
       <DraftLifecycle slug={composerScopeKey ?? slug} productScope={composerScopeKey ? { legacyTranscriptSlug: slug } : undefined} />
-      <ConversationPageContent
-        slug={slug}
-        composerScopeKey={composerScopeKey}
-        routePrefix={routePrefix}
-        composerQuickAction={composerQuickAction}
-        stateBarExtension={stateBarExtension}
-        showTranscript={showTranscript}
-        embeddedShell={embeddedShell}
-        mutationEnabled={mutationEnabled}
-        aggregateLifecycleOpen={aggregateLifecycleOpen}
-        suppressCanonicalization={suppressCanonicalization}
-        suppressMessageViewerOwner={suppressMessageViewerOwner}
-        suppressTaskApprovalOwner={suppressTaskApprovalOwner}
-        onStreamAttempt={onStreamAttempt}
-        {...(onProjectionChange ? { onProjectionChange } : {})}
-        {...(onCloseCompleted ? { onCloseCompleted } : {})}
-      />
+      <ConversationMarginSlotProvider>
+        <ConversationPageContent
+          slug={slug}
+          composerScopeKey={composerScopeKey}
+          routePrefix={routePrefix}
+          composerQuickAction={composerQuickAction}
+          stateBarExtension={stateBarExtension}
+          showTranscript={showTranscript}
+          embeddedShell={embeddedShell}
+          mutationEnabled={mutationEnabled}
+          aggregateLifecycleOpen={aggregateLifecycleOpen}
+          suppressCanonicalization={suppressCanonicalization}
+          suppressMessageViewerOwner={suppressMessageViewerOwner}
+          suppressTaskApprovalOwner={suppressTaskApprovalOwner}
+          onStreamAttempt={onStreamAttempt}
+          {...(onProjectionChange ? { onProjectionChange } : {})}
+          {...(onCloseCompleted ? { onCloseCompleted } : {})}
+        />
+      </ConversationMarginSlotProvider>
     </EnsureReviewNotesProvider>
   );
 }
@@ -2256,7 +2259,7 @@ function ConversationPageContent({
       onError={showError}
     >
     <div
-      {...(embeddedShell ? {} : { id: 'app' })}
+      {...(embeddedShell ? {} : { id: 'app', 'data-conversation-layout-root': '' })}
       ref={setAppElement}
       className={[
         embeddedShell ? 'embedded-conversation-shell' : '',

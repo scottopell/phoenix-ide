@@ -181,6 +181,8 @@ const MessageSquareIcon = () => (
 );
 
 interface MessageListProps {
+  /** Positioned column rendered inside the transcript's scroll content. */
+  marginSlot?: React.ReactNode;
   sourceCallTarget?: { messageId: string; toolUseId: string } | null;
   messages: Message[];
   streamingRequestId: string | null;
@@ -552,6 +554,7 @@ function OpenFindStreamingBuffer({ slug, onChange }: { slug: string; onChange: (
 }
 
 function MessageListImpl({
+  marginSlot,
   sourceCallTarget,
   messages,
   streamingRequestId,
@@ -2010,6 +2013,7 @@ function MessageListImpl({
                 activeHighlight={activeSystemPromptHighlight}
               />
             ) : null}
+            marginSlot={marginSlot}
             empty={<EmptyTranscriptState />}
             className="message-virtual-transcript"
           />

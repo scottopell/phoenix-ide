@@ -9,6 +9,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import './topmostEscape';
 
 interface FocusScopeCommands {
   pushScope(id: string): void;

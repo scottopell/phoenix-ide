@@ -33,6 +33,15 @@ function anyVisible(root: Element, selector: string, clip: Element, measurement:
   return false;
 }
 
+/** The active chapter, or the count row standing in for it and the reply row
+ *  after that, is kept in view, so a long scrolled navigation surface presents
+ *  it even when none of the first 64 items is visible. */
+function anyChapterVisible(nav: Element, selector: string, measurement: ConversationViewJourney): boolean {
+  return isCommitVisible(nav.querySelector(`${selector}[data-active="true"]`), nav)
+    || isCommitVisible(nav.querySelector(`[data-active="true"] + ${selector}`), nav)
+    || anyVisible(nav, selector, nav, measurement);
+}
+
 export class ViewJourneyLifecycle {
   private attempt: SampledViewJourney | null | undefined;
   private finished = false;
@@ -245,9 +254,9 @@ export class ViewJourneyLifecycle {
     const nav = root.querySelector('#conversation-nav-trail');
     const navigationEmpty = this.chapterCount === 0 && nav === null;
     const breadcrumbVisible = navigationEmpty || (isCommitVisible(nav) && nav !== null
-      && anyVisible(nav, '.conversation-nav-item', nav, attempt.measurement));
+      && anyChapterVisible(nav, '.conversation-nav-item', attempt.measurement));
     const breadcrumbEnabled = navigationEmpty || (breadcrumbVisible && nav !== null
-      && anyVisible(nav, '.conversation-nav-item[role="button"]:not([aria-disabled="true"]):not([disabled])', nav, attempt.measurement));
+      && anyChapterVisible(nav, '.conversation-nav-item[role="button"]:not([aria-disabled="true"]):not([disabled])', attempt.measurement));
     if (breadcrumbVisible && !this.breadcrumbSeen) {
       attempt.measurement.mark('breadcrumb_presented');
       this.breadcrumbSeen = true;
