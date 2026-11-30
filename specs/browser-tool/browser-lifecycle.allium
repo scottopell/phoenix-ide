@@ -36,8 +36,9 @@ actor LlmAgent {
 
 -- The Chrome / Chromium process the manager spawns. Phoenix owns the
 -- process lifetime: launched on first get_session per scope, dropped on
--- kill_session or idle cleanup. Phoenix does not crash-recover Chrome
--- across Phoenix restarts — sessions are in-memory only.
+-- kill_session, idle cleanup or the owner's death (REQ-BROWSER-001). Phoenix
+-- does not crash-recover Chrome across Phoenix restarts — sessions are
+-- in-memory only.
 external entity ChromeProcess {
     user_data_dir: String
 }

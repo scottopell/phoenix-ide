@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const EXEC_ENV: &str = "PHOENIX_INTERNAL_CHROME_EXEC";
+const OWNER_ENV: &str = "PHOENIX_INTERNAL_CHROME_OWNER";
 static SHIM: OnceLock<ChromeExecShim> = OnceLock::new();
 
 /// Capability installed only by an executable implementing `enter_chrome_exec`.
@@ -63,6 +64,14 @@ impl ChromeExecShim {
     pub(crate) fn environment_key() -> &'static str {
         EXEC_ENV
     }
+
+    /// The exact process whose death must end the launch.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn owner_environment() -> io::Result<(&'static str, String)> {
+        phoenix_core::process_identity::current_process_identity(std::process::id())
+            .map(|owner| (OWNER_ENV, crate::owner_guard::encode(owner)))
+            .ok_or_else(|| io::Error::other("Chrome owner identity is not observable"))
+    }
 }
 
 /// Dispatch before parsing application arguments or creating a runtime.
@@ -70,6 +79,8 @@ impl ChromeExecShim {
 /// # Errors
 /// A present shim request never falls through to application startup on failure.
 pub fn enter_chrome_exec() -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::owner_guard::enter_guard()?;
     let Some(target) = std::env::var_os(EXEC_ENV) else {
         return Ok(());
     };
@@ -95,9 +106,20 @@ pub fn enter_chrome_exec() -> io::Result<()> {
         if unsafe { libc::setpgid(0, 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let owner = std::env::var(OWNER_ENV)
+                .ok()
+                .and_then(|owner| crate::owner_guard::decode(&owner))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "missing Chrome launch owner")
+                })?;
+            crate::owner_guard::spawn_from_shim(owner)?;
+        }
         let error = std::process::Command::new(target)
             .args(std::env::args_os().skip(1))
             .env_remove(EXEC_ENV)
+            .env_remove(OWNER_ENV)
             .exec();
         Err(error)
     }

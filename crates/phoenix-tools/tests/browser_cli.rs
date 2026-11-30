@@ -46,6 +46,7 @@ impl BrowserCli {
         command
             .env("PHOENIX_BROWSER_RUNTIME_DIR", self.directory.path())
             .env("PHOENIX_TMP_DIR", self.directory.path().join("scratch"))
+            .env("PHOENIX_STATE_DIR", self.directory.path().join("state"))
             .env_remove("PHOENIX_BROWSER_SESSION")
             .env_remove("PHOENIX_BROWSER_IDLE_TIMEOUT")
             .arg("--json")
@@ -2300,8 +2301,11 @@ fn native_chrome_exec_shim_preserves_arguments_and_clears_internal_request() {
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     let target = std::fs::canonicalize("/bin/sh").expect("shell executable");
     let encoded = base64::engine::general_purpose::STANDARD.encode(target.as_os_str().as_bytes());
+    let owner = current_process_identity(std::process::id()).unwrap();
+    let owner = format!("{}:{}", owner.pid, owner.start_time);
     let output = Command::new(env!("CARGO_BIN_EXE_phoenix-browser"))
         .env("PHOENIX_INTERNAL_CHROME_EXEC", encoded)
+        .env("PHOENIX_INTERNAL_CHROME_OWNER", owner)
         .args(["-c", r#"printf '%s\n' "$$"; ps -o pgid= -p "$$"; printf '%s\000' "${PHOENIX_INTERNAL_CHROME_EXEC-unset}" "$@""#, "shim", "space value", "--chrome-argument", "line\nbreak"])
         .arg(std::ffi::OsString::from_vec(vec![b'x', 0xff, b'y']))
         .output().expect("native shim process");
@@ -2872,4 +2876,250 @@ fn active_work_outlives_idle_budget_then_session_expires() {
     assert_ne!(restarted["lifetime"], opened["lifetime"]);
     assert_ne!(restarted["browser_lifetime"], opened["browser_lifetime"]);
     cli.ok(&["close"]);
+}
+
+/// Live processes of exactly this launch: its group members, plus its guardian.
+fn launch_processes(root: ProcessIdentity) -> (Vec<ProcessIdentity>, Vec<ProcessIdentity>) {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,pgid=,args="])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let guard = format!("phoenix-chrome-guard {}", root.pid);
+    let (mut members, mut guards) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(group)) = (
+            fields.next().and_then(|pid| pid.parse().ok()),
+            fields.next().and_then(|group| group.parse::<u32>().ok()),
+        ) else {
+            continue;
+        };
+        let Some(identity) = current_process_identity(pid) else {
+            continue;
+        };
+        let arguments = fields.collect::<Vec<_>>().join(" ");
+        if group == root.pid {
+            members.push(identity);
+        } else if arguments == guard {
+            guards.push(identity);
+        }
+    }
+    (members, guards)
+}
+
+#[test]
+fn chrome_does_not_survive_a_hard_killed_owner() {
+    if !chrome_enabled() {
+        return;
+    }
+    let cli = BrowserCli::new();
+    let opened = cli.ok(&["open", &fixture()]);
+    assert_eq!(opened["status"], "success");
+    let (_, chrome) = live_resources(&cli);
+    let _cleanup = OrphanCleanup(chrome);
+    let (members, guards) = launch_processes(chrome);
+    assert!(members.contains(&chrome));
+    assert_eq!(guards.len(), 1, "exactly one guardian watches the launch");
+    signal_owned(daemon_process(&cli), libc::SIGKILL);
+    for process in members.into_iter().chain(guards) {
+        await_process_exit(process);
+    }
+    let (members, guards) = launch_processes(chrome);
+    let live: Vec<_> = members
+        .into_iter()
+        .chain(guards)
+        .filter(|process| !process_exited_or_is_zombie(*process))
+        .collect();
+    assert!(live.is_empty(), "survived the owner: {live:?}");
+}
+
+fn daemon_process(cli: &BrowserCli) -> ProcessIdentity {
+    let status = cli.ok(&["status"]);
+    let pid = status["result"]["daemon_pid"].as_u64().expect("daemon pid");
+    current_process_identity(u32::try_from(pid).unwrap()).expect("daemon is live")
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_clones() -> std::collections::BTreeSet<PathBuf> {
+    let temp = Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .unwrap();
+    let temp = PathBuf::from(String::from_utf8(temp.stdout).unwrap().trim());
+    let Ok(groups) = std::fs::read_dir(temp.join("../X")) else {
+        return std::collections::BTreeSet::new();
+    };
+    groups
+        .flatten()
+        .filter(|group| {
+            group
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".code_sign_clone")
+        })
+        .filter_map(|group| std::fs::read_dir(group.path()).ok())
+        .flat_map(|clones| clones.flatten().map(|clone| clone.path()))
+        .collect()
+}
+
+/// Clone names carry no owner, so a Chrome started elsewhere on the host during
+/// one attempt looks like a leak. A real leak recurs on every attempt.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_session_leaves_no_bundle_clone_and_no_profile() {
+    if !chrome_enabled() {
+        return;
+    }
+    let mut appeared = Vec::new();
+    for _ in 0..3 {
+        let before = bundle_clones();
+        let cli = BrowserCli::new();
+        cli.ok(&["open", &fixture()]);
+        let resources = live_resources(&cli);
+        let during = bundle_clones();
+        cli.ok(&["close"]);
+        assert_resources_removed(&resources);
+        assert_launch_residue_removed(&cli);
+        let after = bundle_clones();
+        appeared = during.union(&after).cloned().collect();
+        appeared.retain(|clone| !before.contains(clone));
+        if appeared.is_empty() {
+            return;
+        }
+    }
+    panic!("every session left a bundle clone: {appeared:?}");
+}
+
+#[cfg(target_os = "macos")]
+fn assert_launch_residue_removed(cli: &BrowserCli) {
+    let profiles: Vec<_> = std::fs::read_dir(cli.directory.path().join("scratch"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("phoenix-chrome-") || name.starts_with("phoenix-browser-cli-")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    assert!(profiles.is_empty(), "profiles left: {profiles:?}");
+    assert!(launch_records(cli).is_empty(), "launch record left");
+}
+
+fn launch_records(cli: &BrowserCli) -> Vec<PathBuf> {
+    std::fs::read_dir(cli.directory.path().join("state/browser-launches"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect()
+}
+
+/// Ends this test's own deliberately orphaned launch if an assertion fails.
+struct OrphanCleanup(ProcessIdentity);
+
+impl Drop for OrphanCleanup {
+    fn drop(&mut self) {
+        if process_identity_matches(self.0) {
+            let pid = libc::pid_t::try_from(self.0.pid).unwrap();
+            // SAFETY: the birth identity this test captured was just matched.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// A headless Chrome this test starts outside Phoenix.
+struct UnrelatedChrome(std::process::Child, PathBuf);
+
+impl UnrelatedChrome {
+    fn start(profile: PathBuf) -> Self {
+        let executable = std::env::var_os("PHOENIX_CHROME_EXECUTABLE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                chromiumoxide::detection::default_executable(
+                    chromiumoxide::detection::DetectionOptions::default(),
+                )
+                .ok()
+            })
+            .expect("installed Chrome");
+        let child = Command::new(executable)
+            .args([
+                "--headless=new",
+                "--no-sandbox",
+                "--no-first-run",
+                "--use-mock-keychain",
+                "--disable-gpu",
+                "--disable-features=MacAppCodeSignClone",
+                "--remote-debugging-port=0",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let chrome = Self(child, profile);
+        wait_for_observation("unrelated Chrome is listening", || {
+            chrome.1.join("DevToolsActivePort").exists().then_some(())
+        });
+        chrome
+    }
+}
+
+impl Drop for UnrelatedChrome {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn startup_reclaims_only_a_dead_owners_launch() {
+    if !chrome_enabled() {
+        return;
+    }
+    let cli = BrowserCli::new();
+    cli.ok(&["open", &fixture()]);
+    let (abandoned_profile, abandoned) = live_resources(&cli);
+    let _cleanup = OrphanCleanup(abandoned);
+    cli.named("live", &["open", &fixture()]);
+    let live = cli.named("live", &["status"]);
+    let live_profile = PathBuf::from(live["result"]["profile_path"].as_str().unwrap());
+    let live_pid = u32::try_from(live["result"]["chrome_pid"].as_u64().unwrap()).unwrap();
+    let live_chrome = current_process_identity(live_pid).unwrap();
+    // Same scratch root and name shape as Phoenix's own, but no launch record.
+    let mut unrelated = UnrelatedChrome::start(
+        cli.directory
+            .path()
+            .join("scratch/phoenix-chrome-00000000deadbeef"),
+    );
+
+    // Losing the guardian as well is what leaves work for reclamation.
+    let (_, guards) = launch_processes(abandoned);
+    let daemon = daemon_process(&cli);
+    for guard in guards {
+        signal_owned(guard, libc::SIGKILL);
+        await_process_exit(guard);
+    }
+    signal_owned(daemon, libc::SIGKILL);
+    await_process_exit(daemon);
+    assert!(
+        !process_exited_or_is_zombie(abandoned),
+        "the launch must be orphaned for this test to mean anything"
+    );
+
+    cli.named("sweeper", &["open", &fixture()]);
+    await_process_exit(abandoned);
+    wait_for_observation("abandoned profile is removed", || {
+        (!abandoned_profile.exists()).then_some(())
+    });
+    wait_for_observation("only live launches stay recorded", || {
+        (launch_records(&cli).len() == 2).then_some(())
+    });
+    assert!(process_identity_matches(live_chrome) && live_profile.is_dir());
+    assert!(unrelated.0.try_wait().unwrap().is_none() && unrelated.1.is_dir());
 }

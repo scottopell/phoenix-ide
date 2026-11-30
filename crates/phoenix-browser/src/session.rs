@@ -108,6 +108,16 @@ fn read_profile_marker(profile: &Path) -> Result<Option<BrowserProfileMarker>, B
     }
 }
 
+/// Whether the profile's marker names `launch_uuid` or is absent. The marker
+/// may be absent because the system temp cleaner removes it.
+pub(crate) fn profile_marker_permits(profile: &Path, launch_uuid: &str) -> bool {
+    match read_profile_marker(profile) {
+        Ok(Some(marker)) => marker.launch_uuid == launch_uuid,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 fn write_profile_marker_atomic(
     profile: &Path,
     marker: &BrowserProfileMarker,
@@ -295,7 +305,10 @@ fn delete_profile_if_owned_and_stopped(
 }
 
 /// Filesystem prefix shared by every per-scope Chrome user-data directory.
-const USER_DATA_DIR_PREFIX: &str = "phoenix-chrome-";
+pub(crate) const USER_DATA_DIR_PREFIX: &str = "phoenix-chrome-";
+
+/// Filesystem prefix of the standalone CLI's transient profiles.
+pub(crate) const CLI_PROFILE_PREFIX: &str = "phoenix-browser-cli-";
 
 /// Glob matching every per-scope Chrome user-data directory. Exposed so the
 /// About-this-deployment endpoint can report this (known-large, unsized)
@@ -839,6 +852,9 @@ impl BrowserSession {
             .no_sandbox()
             .arg("--disable-gpu")
             .arg("--disable-software-rasterizer")
+            // Chrome on macOS otherwise clones its bundle on every launch and
+            // removes the clone only on a prompt Browser.close.
+            .arg(("disable-features", "MacAppCodeSignClone"))
             .user_data_dir(user_data_dir)
             .viewport(chromiumoxide::handler::viewport::Viewport {
                 width: DEFAULT_VIEWPORT_WIDTH,
@@ -860,10 +876,15 @@ impl BrowserSession {
             };
             let target = std::fs::canonicalize(target)
                 .map_err(|error| BrowserError::LaunchFailed(error.to_string()))?;
-            builder = builder.chrome_executable(shim.executable()).env(
-                crate::process_group::ChromeExecShim::environment_key(),
-                crate::process_group::ChromeExecShim::encoded_target(&target),
-            );
+            let (owner_key, owner) = crate::process_group::ChromeExecShim::owner_environment()
+                .map_err(|error| BrowserError::LaunchFailed(error.to_string()))?;
+            builder = builder
+                .chrome_executable(shim.executable())
+                .env(
+                    crate::process_group::ChromeExecShim::environment_key(),
+                    crate::process_group::ChromeExecShim::encoded_target(&target),
+                )
+                .env(owner_key, owner);
         } else if let Some(path) = executable {
             builder = builder.chrome_executable(path);
         }
@@ -1971,6 +1992,8 @@ pub struct BrowserSessionManager {
     #[cfg(test)]
     reopen_permit_test_hook: Option<Arc<ReopenPermitTestHook>>,
     tmp_root: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    launch_records: Arc<crate::launch_records::LaunchRecords>,
     profile_policy: ProfilePolicy,
     #[cfg(test)]
     launch_fault: Option<Arc<launch_slot::tests::LaunchFault>>,
@@ -2022,6 +2045,8 @@ impl BrowserSessionManager {
             #[cfg(test)]
             reopen_permit_test_hook: None,
             tmp_root: runtime_env.tmp_root().to_path_buf(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            launch_records: Arc::new(crate::launch_records::LaunchRecords::new(runtime_env)),
             profile_policy,
             #[cfg(test)]
             launch_fault: None,
@@ -2043,6 +2068,33 @@ impl BrowserSessionManager {
         });
 
         manager
+    }
+
+    fn reserve_launch_slot(&self, key: &str) -> Arc<LaunchSlot> {
+        LaunchSlot::reserve(
+            &self.tmp_root,
+            key,
+            self.profile_policy,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.launch_records.clone(),
+        )
+    }
+
+    /// End Chromes and remove profiles left by a dead Phoenix process that used
+    /// the same scratch root. Launches whose owner cannot be proven dead are
+    /// left alone (REQ-BROWSER-001).
+    pub async fn reclaim_abandoned_launches(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let records = self.launch_records.clone();
+            match tokio::task::spawn_blocking(move || records.reclaim_abandoned()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "abandoned browser launches were not inspected");
+                }
+                Err(error) => tracing::warn!(%error, "browser reclamation task failed"),
+            }
+        }
     }
 
     /// Promote a restricted actor's existing session to the shared `WorkScope` key.
@@ -2574,7 +2626,7 @@ impl BrowserSessionManager {
                 }
                 break entry.session.clone();
             }
-            let slot = LaunchSlot::reserve(&self.tmp_root, &key, self.profile_policy);
+            let slot = self.reserve_launch_slot(&key);
             let destination_retirement_generation =
                 Self::destination_generation(&state, work_scope);
             state.sessions.insert(
@@ -3906,7 +3958,10 @@ impl Drop for BrowserSession {
 
 impl Default for BrowserSessionManager {
     fn default() -> Self {
+        let runtime_env = PhoenixRuntimeEnvironment::detect();
         Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            launch_records: Arc::new(crate::launch_records::LaunchRecords::new(&runtime_env)),
             state: Arc::new(RwLock::new(BrowserSessionRegistryState::default())),
             retirement_issuer: uuid::Uuid::new_v4(),
             lifecycle_sink: None,
@@ -3914,7 +3969,7 @@ impl Default for BrowserSessionManager {
             shutting_down: AtomicBool::new(false),
             #[cfg(test)]
             reopen_permit_test_hook: None,
-            tmp_root: PhoenixRuntimeEnvironment::detect().tmp_root().to_path_buf(),
+            tmp_root: runtime_env.tmp_root().to_path_buf(),
             profile_policy: ProfilePolicy::StableScope,
             #[cfg(test)]
             launch_fault: None,

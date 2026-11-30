@@ -94,6 +94,7 @@ Retained exact **v13** qualification: only two device-test assertions changed to
 |-------------|--------|-------|
 | **REQ-BROWSER-WS-001:** Sessions Keyed by WorkScope | ✅ Complete | `BrowserSessionManager` map keyed by `WorkScope::stable_key()`; user_data_dir derived from same key |
 | **REQ-BROWSER-WS-002:** Continuation Inheritance and Lifecycle Fan-Out | ✅ Complete | `get_session` returns existing `Arc` on scope match; SSE bridge fans `BrowserSessionState` to every runtime resolving to the scope |
+| **REQ-BROWSER-001:** Launch does not outlive its owner | ✅ Complete (macOS); Linux by CI only | `owner_guard.rs`, `launch_records.rs`; `browser_cli.rs` hard-kill, reclamation and clone tests |
 | **REQ-BROWSER-WS-003:** Cascade Integration | ✅ Complete | `cascade_browser_on_delete` invoked from `run_resource_cleanup_cascade`; scope-equality preservation |
 | **REQ-BROWSER-WS-004:** Capability-Gap Logging | ✅ Complete | `debug`-level logs on `get_existing` miss, cascade-skip, and sink-drop |
 

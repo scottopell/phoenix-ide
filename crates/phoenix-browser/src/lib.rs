@@ -13,7 +13,11 @@ mod throttle;
 pub mod touch;
 
 mod cdp;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod launch_records;
 mod navigation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod owner_guard;
 pub mod process_group;
 pub mod react;
 pub mod screencast;
