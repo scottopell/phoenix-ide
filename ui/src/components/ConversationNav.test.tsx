@@ -1,6 +1,8 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
-import { ConversationNav } from './ConversationNav';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ConversationNav as ConversationNavSurface } from './ConversationNav';
+import { resolveConversationPaneLayout } from '../conversation/conversationPaneLayout';
+import * as displayText from './chapterDisplayText';
 import type { Chapter } from '../conversation/conversationChapters';
 import { buildConversationChapters } from '../conversation/conversationChapters';
 import type { HistoricalUnit } from '../conversation/renderUnits';
@@ -23,6 +25,19 @@ const chapters: Chapter[] = [
     kind: 'remote_coordinator', instance_id: 'peer-2', product_conversation_id: 'coordinator-product', transcript_id: 'coordinator-row', source_call: null,
   } },
 ];
+
+const surfaces = {
+  strip: resolveConversationPaneLayout('compact', 390),
+  rail: resolveConversationPaneLayout('desktop-wide', 1600),
+};
+let surface: keyof typeof surfaces = 'strip';
+const ConversationNav = (props: Omit<React.ComponentProps<typeof ConversationNavSurface>, 'layout'>) =>
+  <ConversationNavSurface {...props} layout={surfaces[surface]} />;
+/** The strip leads with the origin label; the rail leads with the text. */
+const labelled = (origin: string, text: string) => surface === 'strip' ? `${origin} · ${text}` : `${text} · ${origin}`;
+
+describe.each(['strip', 'rail'] as const)('on the %s', (mounted) => {
+beforeEach(() => { surface = mounted; });
 
 describe('ConversationNav input provenance', () => {
   it('keeps the latest real prompt navigable across event bursts and reload', () => {
@@ -48,7 +63,7 @@ describe('ConversationNav input provenance', () => {
   it('identifies persisted reminder inputs in chapter navigation', () => {
     render(<ConversationNav chapters={[{ unitIndex: 3, sequenceId: 4, kind: 'prompt', target: { kind: 'persisted', messageId: 'reminder-input', transcriptId: 'c' }, label: 'Inspect Safari', origin: { kind: 'scheduled_reminder', reminder_id: 'saved-id' } }]} activeUnitIndex={3} onJump={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Saved reminder saved-id: Inspect Safari' })).toHaveClass('meta');
-    expect(screen.getByText('Scheduled reminder · Inspect Safari')).toBeInTheDocument();
+    expect(screen.getByRole('button')).toHaveTextContent(labelled('Scheduled reminder', 'Inspect Safari'));
   });
 
   it('distinguishes channels visually and accessibly without shifting the unit jump target', () => {
@@ -58,7 +73,7 @@ describe('ConversationNav input provenance', () => {
     const forwarded = screen.getByRole('button', { name: 'From conversation ID source-product · transcript ID source-row: Forwarded prompt' });
     expect(api).toHaveClass('user');
     expect(forwarded).toHaveClass('meta', 'active');
-    expect(forwarded).toHaveTextContent('From conversation · Forwarded prompt');
+    expect(forwarded).toHaveTextContent(labelled('From conversation', 'Forwarded prompt'));
     expect(screen.getByRole('button', { name: 'Conversation event: Event prompt' })).toHaveClass('meta');
     expect(screen.getByRole('button', { name: 'System input: Automatic prompt' })).toHaveClass('meta');
     expect(screen.getByRole('button', { name: 'Unknown input: Old prompt' })).toHaveClass('meta');
@@ -68,6 +83,28 @@ describe('ConversationNav input provenance', () => {
     expect(screen.getByRole('button', { name: 'Assistant: Response' })).toHaveClass('assistant');
     fireEvent.keyDown(forwarded, { key: 'Enter' });
     expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ unitIndex: 2 }));
+  });
+});
+
+describe('label text', () => {
+  it('shows chapter text without Markdown syntax', () => {
+    const source = '### Verifying **interrupted** tools';
+    render(<ConversationNav chapters={[
+      { kind: 'prose', label: source, unitIndex: 0, sequenceId: 1, target: { kind: 'persisted', messageId: 'a', transcriptId: 't' } },
+    ]} activeUnitIndex={null} onJump={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Assistant: Verifying interrupted tools' })).toHaveTextContent(/^Verifying interrupted tools$/);
+  });
+
+  it('does not derive chapter text again when only the active chapter changes', () => {
+    const derive = vi.spyOn(displayText, 'chapterDisplayText');
+    const props = { chapters, onJump: vi.fn() };
+    const { rerender } = render(<ConversationNav {...props} activeUnitIndex={0} />);
+    const calls = derive.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    rerender(<ConversationNav {...props} activeUnitIndex={1} />);
+    rerender(<ConversationNav {...props} chapters={[...chapters]} activeUnitIndex={1} />);
+    expect(derive).toHaveBeenCalledTimes(calls);
+    derive.mockRestore();
   });
 });
 
@@ -84,7 +121,7 @@ describe('aggregate boundary navigation', () => {
       { kind: 'prompt', label: 'Tail C', unitIndex: 3, sequenceId: 20, target: { kind: 'persisted', messageId: 'prompt-c', transcriptId: 'c' } },
     ];
     render(<ConversationNav chapters={chapters} historyBoundaries={boundaries} activeUnitIndex={null} onJump={vi.fn()} />);
-    expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Unknown input · Prefix A', 'Boundary A', 'Unknown input · Prefix B', 'Context 2 · load', 'Unknown input · Tail C']);
+    expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual([labelled('Unknown input', 'Prefix A'), 'Boundary A', labelled('Unknown input', 'Prefix B'), 'Context 2 · load', labelled('Unknown input', 'Tail C')]);
   });
 
   it('uses one exact boundary identity before and after its chronological unit loads', () => {
@@ -108,4 +145,5 @@ describe('aggregate boundary navigation', () => {
     expect(boundaryJump).toHaveBeenLastCalledWith('exact-continuation');
     expect(jump).not.toHaveBeenCalled();
   });
+});
 });

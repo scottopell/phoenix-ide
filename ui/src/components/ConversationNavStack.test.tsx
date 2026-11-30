@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { Chapter } from '../conversation/conversationChapters';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationNavStack } from './ConversationNavStack';
 import { coordinatorConversationLinkState } from './conversationReturnOrigin';
 const scrollToUnitIndex = vi.hoisted(() => vi.fn());
@@ -24,7 +24,13 @@ vi.mock('./ConversationNav', () => ({ ConversationNav: ({ onJump, onJumpBoundary
   </>;
 } }));
 vi.mock('../hooks/useFloatingNavStack', () => ({ useFloatingNavStack: () => {} }));
-describe('source locator decoding', () => {
+const pane = vi.hoisted(() => ({ width: null as number | null }));
+vi.mock('../hooks/usePaneWidth', () => ({ usePaneWidth: () => pane.width }));
+vi.mock('../hooks/useMediaQuery', () => ({ useIsDesktop: () => true, useIsWideDesktop: () => true }));
+
+describe.each([['strip', null], ['rail', 1600]] as const)('source locator decoding on the %s', (_surface, width) => {
+  beforeEach(() => { pane.width = width; });
+
   it.each(['Loaded chapter', 'Pending chapter', 'Unloaded member boundary'])('preserves Coordinator return origin and unrelated state through %s, then clears pending-only state', button => {
     const origin = coordinatorConversationLinkState('/global/coordinator?viewer=inspect#message-origin', '/c/fixture')!;
     render(<MemoryRouter initialEntries={[{ pathname: '/c/fixture', state: { ...origin, unrelated: 'keep', chapterSelection: 'pending' } }]}><ConversationNavStack

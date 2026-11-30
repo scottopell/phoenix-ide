@@ -77,10 +77,10 @@ An inherited downstream limitation remains unresolved: both the native control a
 | **REQ-CONV-009:** New Conversation | ⚠️ Deprecated | Replaced by REQ-CONV-015, 017, 018 |
 | **REQ-CONV-010:** Responsive Layout | ✅ Complete | Viewport-specific layouts; mobile terminal status/launcher lives in the expanded state drawer; existing-conversation model, effort, and supported request speed are staged atomically in a top-layer selection dialog, with visible lock guidance while work is in flight (`StateBar`, `SelectionDialog`, `StateBar.test.tsx`, `mobileMultiPrConversation`) |
 | **REQ-CONV-011:** Local Storage Schema | ✅ Complete | Namespaced keys |
-| **REQ-CONV-012:** Conversation State Indicators | ✅ Complete | 800px cap centered in the column left by the rail and margin; desktop margin slot (`ConversationMarginSlotContext`) is a zero-flow layer inside the transcript scroller, empty pending annotation cards; composer, pending annotations and jump-to-newest share the column's insets |
+| **REQ-CONV-012:** Conversation State Indicators | ✅ Complete | Part of task 561 |
 | **REQ-CONV-013:** Per-Conversation Scroll Position | ⚠️ Deprecated | Removed wholesale; returning lands pinned to bottom |
-| **REQ-CONV-014:** Desktop Message Readability | ✅ Complete | 800px cap centered in the column left by the rail and margin; desktop margin slot (`ConversationMarginSlotContext`) is inside the transcript scroller and empty pending annotation cards |
-| **REQ-CONV-015:** Mobile New Conversation Bottom Sheet | ✅ Complete | 800px cap centered in the column left by the rail and margin; desktop margin slot (`ConversationMarginSlotContext`) is inside the transcript scroller and empty pending annotation cards |
+| **REQ-CONV-014:** Desktop Message Readability | ✅ Complete | 800px cap centered in the column left by the rail and margin; desktop margin slot (`ConversationMarginSlotContext`) is a zero-flow layer inside the transcript scroller, empty pending annotation cards; composer, pending annotations and jump-to-newest share the column's insets |
+| **REQ-CONV-015:** Mobile New Conversation Bottom Sheet | ✅ Complete | Part of task 561 |
 | **REQ-CONV-016:** Desktop Sidebar Layout | ✅ Complete | Task 563 |
 | **REQ-CONV-017:** Desktop New Conversation - Full Page Mode | ✅ Complete | Task 563 |
 | **REQ-CONV-018:** Desktop New Conversation - Inline Sidebar Mode | ✅ Complete | Task 563 |

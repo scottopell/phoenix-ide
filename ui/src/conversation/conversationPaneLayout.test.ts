@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { RAIL_MIN_PANE_WIDTH, WIDE_MIN_PANE_WIDTH, resolveConversationPaneLayout } from './conversationPaneLayout';
 
+it('pins the specified pane thresholds (REQ-CONV-023)', () => {
+  expect(RAIL_MIN_PANE_WIDTH).toBe(756);
+  expect(WIDE_MIN_PANE_WIDTH).toBe(1140);
+});
+
 describe('resolveConversationPaneLayout', () => {
   it.each([
     ['compact', 4000, 'strip'],

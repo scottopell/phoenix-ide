@@ -28,11 +28,11 @@ For the composer and StateBar: inside the three columns or across the full pane.
 
 Option 5. `resolveConversationPaneLayout` is a pure function of viewport tier and measured pane width. Its result is a sum type in which a margin cannot exist without a rail:
 
-- **Strip:** compact viewport (<=1024px), unmeasured pane, or a pane narrower than 756px (200px rail, 520px column, 36px gutter). No margin.
+- **Strip:** compact viewport (<=1024px), unmeasured pane, or a pane narrower than 756px (200px rail, 520px column, 36px gutter). No margin. The 520px includes 24px of pane padding and the two symmetric scrollbar gutters, so with the app's 8px scrollbar the narrowest message content is 480px.
 - **Desktop-narrow:** 200px rail with one-line labels and a 36px icon gutter.
-- **Desktop-wide:** viewport of at least 1280px and a pane of at least 1140px. 260px rail with two-line labels, at least 640px of column, and a 240px card margin. A wide viewport with a smaller pane uses the narrow arrangement.
+- **Desktop-wide:** viewport of at least 1280px and a pane of at least 1140px. 260px rail with two-line labels, at least 640px of column, and a 240px card margin. The 640px includes the same padding and gutters, so message content is at least 600px wide. A wide viewport with a smaller pane uses the narrow arrangement.
 
-Strip and rail render the same item model. Chapters carry untruncated text and each surface truncates it. In the rail, text precedes the origin label so a truncated item still shows the prompt.
+Strip and rail render the same item model. Chapters carry untruncated text. The item model bounds it, removes Markdown syntax once per chapter, and each surface truncates the result. In the rail, text precedes the origin label so a truncated item still shows the prompt.
 
 The layout itself has two columns, rail and transcript. The margin is not a layout track: it is an absolutely positioned, zero-flow layer inside the virtual transcript's scroll content, whose explicit height is the virtualizer's total extent. An in-flow child there would corrupt those extents. A horizontal inset on the content reserves its width. `ConversationMarginSlotProvider` wraps the page, so the composer subtree can reach the slot as well as the transcript. `useConversationMarginSlot()` yields `{ kind: 'gutter' | 'cards', element }`, or `null` when consumers must use their compact presentation.
 

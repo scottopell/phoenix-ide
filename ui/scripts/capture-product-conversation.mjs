@@ -537,6 +537,9 @@ async function assertNavigationSurface(page, id, viewport, outDir, theme) {
     await page.waitForFunction(({ surface, margin }) => document.querySelector('.conversation-panes')?.dataset.navSurface === surface
       && (document.querySelector('.conversation-margin-slot')?.dataset.conversationMargin ?? null) === margin, expected);
     await page.waitForFunction(() => document.querySelector('#conversation-nav-trail [data-active="true"]'));
+    // WebKit's classic scrollbar (8px, themed) takes width from the strip's
+    // column only; the rail reserves a symmetric gutter.
+    const offsetLimit = expected.surface === 'strip' && process.env.PLAYWRIGHT_BROWSER === 'webkit' ? 4.5 : 1;
     const observed = await page.evaluate(() => {
       const trail = document.querySelectorAll('#conversation-nav-trail');
       const box = element => element?.getBoundingClientRect();
@@ -562,7 +565,7 @@ async function assertNavigationSurface(page, id, viewport, outDir, theme) {
     });
     if (observed.trails !== 1 || observed.rail !== (expected.surface === 'rail') || observed.margin !== expected.margin
       || observed.items <= 64 || !observed.activeInside || observed.rowMax > 800.5 || observed.overlap || observed.overflow
-      || !observed.statusFullWidth || observed.columnOffset > 1 || (observed.margin !== null && !observed.slotInScroller)) {
+      || !observed.statusFullWidth || observed.columnOffset > offsetLimit || (observed.margin !== null && !observed.slotInScroller)) {
       throw new Error(`${id}/${width}: navigation surface assertion failed: ${JSON.stringify(observed)}`);
     }
     await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}.png` });

@@ -21,7 +21,6 @@
   padding: 8px 6px;
   overflow: hidden auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
 }
 
 .conversation-rail .conversation-nav-item {
@@ -36,6 +35,10 @@
   border: 0;
   border-inline-start: 2px solid transparent;
   border-radius: 4px;
+
+  /* The global theme transition fades backgrounds but not text, which leaves
+     two rows looking half-selected while the current chapter changes. */
+  transition: none;
 }
 
 .conversation-rail .conversation-nav-item:hover {

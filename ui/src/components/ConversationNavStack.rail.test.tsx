@@ -1,5 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Chapter } from '../conversation/conversationChapters';
@@ -113,7 +115,7 @@ describe('page insets', () => {
 });
 
 describe('usePaneWidth', () => {
-  it('has a width on the first committed frame and ignores hidden zero-width measurements', async () => {
+  it('measures synchronously before passive effects and ignores hidden zero-width measurements', async () => {
     const { usePaneWidth } = await vi.importActual<typeof import('../hooks/usePaneWidth')>('../hooks/usePaneWidth');
     let resize: ((entries: { contentRect: { width: number } }[]) => void) | undefined;
     vi.stubGlobal('ResizeObserver', class { constructor(callback: typeof resize) { resize = callback; } observe() {} disconnect() {} });
@@ -123,8 +125,22 @@ describe('usePaneWidth', () => {
       return <div ref={setElement} data-testid="probe">{String(usePaneWidth(element))}</div>;
     }
     try {
+      // Outside act, flushSync returns right after the synchronous commit, so a
+      // measurement made in a passive effect would not be visible here yet.
+      const host = document.createElement('div');
+      document.body.append(host);
+      const root = createRoot(host);
+      const globals = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+      globals.IS_REACT_ACT_ENVIRONMENT = false;
+      try {
+        flushSync(() => root.render(<Probe />));
+        expect(host).toHaveTextContent('900');
+      } finally {
+        globals.IS_REACT_ACT_ENVIRONMENT = true;
+        act(() => root.unmount());
+        host.remove();
+      }
       render(<Probe />);
-      expect(screen.getByTestId('probe')).toHaveTextContent('900');
       act(() => resize!([{ contentRect: { width: 0 } }]));
       expect(screen.getByTestId('probe')).toHaveTextContent('900');
       act(() => resize!([{ contentRect: { width: 1200 } }]));

@@ -1,4 +1,5 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
+import { chapterDisplayText } from './chapterDisplayText';
 import type { Chapter, ChapterKind } from '../conversation/conversationChapters';
 import type { ConversationHistoryBoundaryView } from '../generated/ConversationHistoryBoundaryView';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
@@ -18,11 +19,11 @@ export interface ConversationNavSource {
   onJump: (chapter: Chapter) => void;
 }
 
-/** One navigation stop. Text is untruncated; each surface truncates it. */
+/** One navigation stop. Text is display-ready; each surface truncates it. */
 export interface ConversationNavItem {
   key: string;
   kind: ChapterKind;
-  /** Untruncated chapter text. */
+  /** Chapter text without Markdown syntax, bounded but not surface-truncated. */
   text: string;
   /** Visible provenance shown before the text, when the origin warrants one. */
   originLabel: string | undefined;
@@ -34,6 +35,25 @@ export interface ConversationNavItem {
   className: string | undefined;
   active: boolean;
   onSelect: () => void;
+}
+
+/** Chapters are rebuilt while a turn streams; text already derived for the
+ *  previous list is reused, and text no longer listed is released. */
+function useDisplayTexts(chapters: Chapter[]): Map<Chapter, string> {
+  const previous = useRef(new Map<string, string>());
+  return useMemo(() => {
+    const bySource = new Map<string, string>();
+    const byChapter = new Map<Chapter, string>();
+    for (const chapter of chapters) {
+      const text = chapter.kind === 'boundary'
+        ? chapter.label
+        : bySource.get(chapter.label) ?? previous.current.get(chapter.label) ?? chapterDisplayText(chapter.label);
+      bySource.set(chapter.label, text);
+      byChapter.set(chapter, text);
+    }
+    previous.current = bySource;
+    return byChapter;
+  }, [chapters]);
 }
 
 /** The single item model shared by the strip and the rail. */
@@ -53,6 +73,8 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
     }
     return order;
   }, [chapters, historyBoundaries]);
+  // Independent of the active chapter, so scrolling never re-derives text.
+  const textByChapter = useDisplayTexts(chapters);
   // Memoized so the list is referentially stable across the parent's unrelated
   // re-renders (streaming token churn, heartbeat).
   return useMemo(
@@ -72,7 +94,7 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
         return {
           key: chapter.kind === 'boundary' ? chapter.messageId : chapter.target.kind === 'persisted' ? chapter.target.messageId : `pending-${chapter.unitIndex}`,
           kind: chapter.kind,
-          text: chapter.label,
+          text: textByChapter.get(chapter)!,
           originLabel: origin && origin.className === 'meta' ? origin.label : undefined,
           accessible: chapter.kind === 'boundary'
             ? { kind: 'name', name: `Context boundary ${(historyBoundaries?.find(boundary => boundary.message_id === chapter.messageId)?.segment_ordinal ?? chapters.filter(candidate => candidate.kind === 'boundary' && candidate.unitIndex < chapter.unitIndex).length) + 1}` }
@@ -84,7 +106,7 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
         };
       }),
     ].sort((left, right) => (orderByKey.get(left.key) ?? Number.MAX_SAFE_INTEGER) - (orderByKey.get(right.key) ?? Number.MAX_SAFE_INTEGER)),
-    [chapters, activeUnitIndex, onJump, historyBoundaries, onJumpBoundary, orderByKey],
+    [chapters, activeUnitIndex, onJump, historyBoundaries, onJumpBoundary, orderByKey, textByChapter],
   );
 }
 

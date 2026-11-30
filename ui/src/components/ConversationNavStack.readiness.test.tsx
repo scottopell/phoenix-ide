@@ -1,6 +1,6 @@
 import { act, render } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Chapter } from '../conversation/conversationChapters';
 import { ConversationNavStack } from './ConversationNavStack';
 
@@ -14,7 +14,13 @@ vi.mock('./MessageList', async () => {
 });
 vi.mock('../hooks/useFloatingNavStack', () => ({ useFloatingNavStack: () => {} }));
 
-describe('rendered chapter readiness', () => {
+const pane = vi.hoisted(() => ({ width: null as number | null }));
+vi.mock('../hooks/usePaneWidth', () => ({ usePaneWidth: () => pane.width }));
+vi.mock('../hooks/useMediaQuery', () => ({ useIsDesktop: () => true, useIsWideDesktop: () => true }));
+
+describe.each([['strip', null], ['rail', 1600]] as const)('rendered chapter readiness on the %s', (_surface, width) => {
+  beforeEach(() => { pane.width = width; });
+
   it('publishes the deduplicated rendered union only after chapter authority arrives, including boundary-only and callback changes', () => {
     const first = vi.fn();
     const replacement = vi.fn();
