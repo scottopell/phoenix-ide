@@ -26,7 +26,12 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-export function AutomaticContinuationControl({ scope, onStatusChange }: AutomaticContinuationControlProps) {
+export function AutomaticContinuationControl(props: AutomaticContinuationControlProps) {
+  // Remounts on a change of kind: a failure loaded under one opening rule is never judged by the other.
+  return <ScopedAutomaticContinuationControl key={props.scope.kind} {...props} />;
+}
+
+function ScopedAutomaticContinuationControl({ scope, onStatusChange }: AutomaticContinuationControlProps) {
   const [view, setView] = useState<AutomaticContinuationView | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
