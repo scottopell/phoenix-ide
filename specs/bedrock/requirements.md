@@ -76,7 +76,7 @@ AND present **Continue**, **Compact and continue**, and **Request changes / disc
 WHEN the user sends annotation feedback
 THE SYSTEM SHALL close the prose reader
 AND deliver the annotations to the agent as a user message
-AND return the conversation to its prior Open planning state
+AND resume the conversation in its prior execution authority
 AND the agent MAY revise the plan and call `propose_task` again
 
 WHEN the user approves the task and chooses **Continue**
@@ -1107,9 +1107,9 @@ inventing a parallel Git-backed lifecycle taxonomy.
 
 WHEN the LLM response contains a `propose_task` tool call (which must be the only tool
   call in the response, and references a markdown file the agent already wrote inside the
-  worktree — a taskmd file under the project's tasks directory, or any other `.md` accepted
+  working directory — a taskmd file under the project's tasks directory, or any other `.md` accepted
   as a plain brief at its own path, classified by `TaskSource` per REQ-PROJ-006)
-  WHILE the conversation has read-only planning authority
+  WHILE the conversation is eligible under REQ-PROJ-036
 THE SYSTEM SHALL intercept it at the LlmResponse handler (same pattern as submit_result)
 AND NOT route it through the tool executor
 AND read the referenced file and persist the assistant message and a synthetic tool

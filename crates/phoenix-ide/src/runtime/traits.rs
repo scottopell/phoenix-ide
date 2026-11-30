@@ -3766,8 +3766,7 @@ mod tool_registry_executor_tests {
             Arc::new(NamedMarker("send_conversation_message")),
         )
         .unwrap();
-        let registry = ToolRegistry::direct(Vec::new())
-            .try_with_writing_conversation_tools(writing)
+        let registry = ToolRegistry::writing_parent(Vec::new(), writing)
             .unwrap()
             .try_with_host_bound_tool(Arc::new(NamedMarker("previous_transcripts")))
             .unwrap();

@@ -1872,7 +1872,7 @@ rule UserApprovesTaskCurrentConversation {
         -- the lifetime approved objective never owns later requests.
         --
         -- ApprovalRereadSnapshot / ApprovalMatchesReviewedSnapshot bind approval to
-        -- the reviewed repo-relative path, task kind, and content digest. The
+        -- the reviewed workspace-relative path, task kind, and content digest. The
         -- reread body may only be approved when all three still match the reviewed
         -- snapshot identity; otherwise ApprovalSnapshotMismatchRequiresRequestChanges
         -- wins and approval is blocked until a fresh review snapshot is captured.
