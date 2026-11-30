@@ -350,3 +350,73 @@ async fn conversation_still_being_created_blocks_close() {
             .archived
     );
 }
+
+/// Leave `id` owning a live accepted Runtime turn.
+pub(crate) async fn accept_live_turn(db: &crate::db::Database, id: &str) {
+    let payload = phoenix_core::domain::sm_event::PreparedDirectTurnPayload::from_parts(
+        phoenix_core::domain::sm_event::SubmittedDirectTurnIdentity {
+            origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
+            text: "go".to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            message_id: "stranded".to_string(),
+            user_agent: None,
+            skill_invocation: None,
+            expansion_policy:
+                phoenix_core::domain::sm_event::SubmittedDirectTurnExpansionPolicy::LiteralText,
+        },
+        phoenix_core::domain::sm_event::PreparedDirectTurnDelivery {
+            text: "go".to_string(),
+            llm_text: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            user_agent: None,
+            skill_invocation: None,
+        },
+    );
+    let conversation = phoenix_workflow::ConversationAuthority(id.to_string());
+    db.workflow_repository()
+        .accept_authoritative_turn(&phoenix_db::workflow::AcceptAuthoritativeTurn {
+            client_key: phoenix_workflow::ClientTurnKey::new("stranded").unwrap(),
+            prepared: phoenix_workflow::PreparedTurn::from_exact_payload(
+                &conversation,
+                payload.to_exact_bytes().unwrap(),
+            ),
+            disposition: phoenix_workflow::AcceptedDisposition::Runtime,
+            accepted_at: phoenix_workflow::Timestamp(1),
+        })
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn live_turn_blocks_close_until_its_conversation_is_terminal() {
+    let h = harness("host-stranded").await;
+    accept_live_turn(h.manager.db(), "host-stranded").await;
+    let result = h
+        .manager
+        .close_product_conversation("coordinator", &h.product)
+        .await
+        .unwrap();
+    let CloseResult::Blocked { blockers, .. } = result else {
+        panic!("expected blocked, got {result:?}");
+    };
+    assert_eq!(blockers[0].kind, BlockerKind::ConversationWorking);
+
+    h.manager
+        .db()
+        .update_conversation_state("host-stranded", &ConvState::Terminal)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.manager
+            .close_product_conversation("coordinator", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::Closed {
+            deleted_worktrees: 1
+        }
+    );
+}
