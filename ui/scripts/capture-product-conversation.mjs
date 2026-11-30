@@ -525,6 +525,114 @@ async function assertCollapsedSystemInput(page, messageId, viewport, expectedSum
   trackingMeasurements.push({ id: messageId, viewport: viewport.name, collapsedToggleHeight: height, collapsedRowHeight: rowHeight });
 }
 
+// Faint-text rail: no chrome, contrast, and the supplementary card (REQ-CONV-023).
+async function assertRailPresentation(page, id, outDir, theme, width, height) {
+  const fail = (what, detail) => { throw new Error(`${id}/${width}/${theme}: ${what}: ${JSON.stringify(detail)}`); };
+  const away = () => page.mouse.move(width - 40, 20);
+  const pause = ms => page.waitForTimeout(ms);
+  const card = page.locator('.conversation-rail-card');
+  const geometry = () => page.evaluate(() => JSON.stringify([...document.querySelectorAll('#conversation-nav-trail > *, #messages, .virtual-transcript-row, #input-area')].map(element => {
+    const box = element.getBoundingClientRect(); return [box.left, box.top, box.width, box.height].map(value => Math.round(value * 10) / 10);
+  })));
+  await page.evaluate(() => document.activeElement?.blur());
+  await away();
+  await pause(500);
+  const rest = await page.evaluate(() => {
+    const style = element => getComputedStyle(element);
+    const clear = color => /transparent|, 0\)$/.test(color);
+    const background = element => { for (let node = element; node; node = node.parentElement) if (!clear(style(node).backgroundColor)) return style(node).backgroundColor; return 'rgb(255, 255, 255)'; };
+    const luminance = color => color.match(/[\d.]+/g).slice(0, 3).map(value => { const channel = value / 255; return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4; }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+    const nav = document.querySelector('.conversation-rail');
+    const base = background(nav);
+    const contrast = element => { const [high, low] = [luminance(style(element).color), luminance(base)].sort((a, b) => b - a); return (high + 0.05) / (low + 0.05); };
+    const rows = [...document.querySelectorAll('#conversation-nav-trail > *')];
+    const sides = ['Top', 'Right', 'Bottom', 'Left'];
+    return {
+      sharedBackground: base === background(document.querySelector('#messages')),
+      navBorders: sides.map(side => parseFloat(style(nav)[`border${side}Width`])).reduce((a, b) => a + b, 0) + (style(nav).boxShadow === 'none' ? 0 : 1),
+      badges: rows.filter(row => !clear(style(row).backgroundColor) || style(row).boxShadow !== 'none' || style(row).opacity !== '1'
+        || sides.some(side => parseFloat(style(row)[`border${side}Width`]) > 0)).length,
+      wrapped: rows.filter(row => row.offsetHeight > 19).length,
+      weights: [...new Set(rows.map(row => style(row).fontWeight))],
+      width: nav.offsetWidth,
+      prompt: contrast(nav.querySelector('.user, .meta')), active: contrast(nav.querySelector('.active')),
+      promptColor: style(nav.querySelector('.user, .meta')).color,
+    };
+  });
+  if (!rest.sharedBackground || rest.navBorders || rest.badges || rest.wrapped || rest.weights.join() !== '400'
+    || rest.width !== (width >= 1280 ? 180 : 150) || rest.prompt < 4.5 || rest.active < 4.5) fail('rest presentation', rest);
+  await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--rest.png` });
+
+  const visibleRows = () => page.evaluate(() => {
+    const view = document.querySelector('#conversation-nav-trail').getBoundingClientRect();
+    return [...document.querySelectorAll('#conversation-nav-trail > *')].filter(row => {
+      const box = row.getBoundingClientRect(); return box.top >= view.top && box.bottom <= view.bottom;
+    }).map(row => ({ key: row.dataset.rowKey, y: row.getBoundingClientRect().top + 8 }));
+  });
+  const railX = await page.evaluate(() => document.querySelector('#conversation-nav-trail').getBoundingClientRect().left + 40);
+  const point = async key => { const found = (await visibleRows()).find(row => row.key === key); await page.mouse.move(railX, found.y); };
+  const open = async key => { await away(); await pause(250); await point(key); await card.waitFor({ state: 'visible', timeout: 3000 }); };
+  const before = await geometry();
+  const rows = await visibleRows();
+  // The first and last visible rows put the card at the viewport's edges.
+  for (const { key } of [rows[0], rows[Math.floor(rows.length / 2)], rows.at(-1)]) {
+    await open(key);
+    await page.waitForFunction(color => getComputedStyle(document.querySelector('.conversation-rail .user, .conversation-rail .meta')).color !== color, rest.promptColor);
+    const shown = await page.evaluate(() => {
+      const box = document.querySelector('.conversation-rail-card').getBoundingClientRect();
+      const rail = document.querySelector('.conversation-rail');
+      return {
+        box: [box.left, box.top, box.right, box.bottom], rightOfRail: box.left >= rail.getBoundingClientRect().right,
+        inside: box.left >= 0 && box.top >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight,
+        focusInside: document.querySelector('.conversation-rail-card').contains(document.activeElement),
+        described: document.querySelector(`[aria-describedby="${CSS.escape(document.querySelector('.conversation-rail-card').id)}"]`)?.dataset.rowKey,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    if (!shown.inside || !shown.rightOfRail || shown.focusInside || shown.described !== key || shown.overflow) fail('card placement', { key, shown });
+    if (await geometry() !== before) fail('hover moved the layout', key);
+  }
+  await page.screenshot({ path: `${outDir}/${id}--${width}x${height}--${theme}--card.png` });
+  const key = rows[Math.floor(rows.length / 2)].key;
+  await open(key);
+  const box = await card.boundingBox();
+  await page.mouse.move(box.x + 20, box.y + 12, { steps: 8 });
+  await pause(500);
+  if (await card.count() !== 1) fail('card vanished under the pointer', key);
+  await page.keyboard.press('Escape');
+  if (await card.count()) fail('Escape left the card', key);
+  await open(key);
+  await away();
+  await pause(500);
+  if (await card.count()) fail('card outlived the pointer', key);
+  await open(key);
+  await page.locator('#conversation-nav-trail').evaluate(element => { element.scrollTop += element.scrollTop > 20 ? -20 : 20; });
+  await pause(150);
+  if (await card.count()) fail('card outlived a rail scroll', key);
+  // A row other than the described one is clickable while the card shows.
+  await away();
+  await pause(250);
+  const current = await visibleRows();
+  await open(current[2].key);
+  const prompt = current.find(row => row.key.startsWith('rail-prompt') && row.key !== current[2].key);
+  await page.mouse.click(railX, prompt.y);
+  await page.waitForFunction(key => {
+    const view = document.querySelector('#messages').getBoundingClientRect();
+    const box = document.querySelector(`#message-${key}`)?.getBoundingClientRect();
+    return box && Math.abs(box.top - view.top) < 60;
+  }, prompt.key);
+  // Keyboard-visible focus opens the card and keeps focus on the row.
+  await away();
+  await page.keyboard.press(process.env.PLAYWRIGHT_BROWSER === 'webkit' ? 'Alt+Tab' : 'Tab');
+  await card.waitFor({ state: 'visible', timeout: 3000 });
+  if (!await page.evaluate(() => document.querySelector('#conversation-nav-trail').contains(document.activeElement))) fail('keyboard card moved focus', null);
+  await page.evaluate(() => document.activeElement.blur());
+  if (await card.count()) fail('card outlived blur', null);
+  await away();
+  await pause(500);
+  await page.waitForFunction(color => getComputedStyle(document.querySelector('.conversation-rail .user, .conversation-rail .meta')).color === color, rest.promptColor);
+}
+
 // Folded replies in the rail; the strip keeps one pill per chapter (REQ-CONV-023).
 async function assertRailGrouping(page, id, viewport, outDir, theme) {
   if (viewport.isMobile) {
@@ -595,6 +703,7 @@ async function assertRailGrouping(page, id, viewport, outDir, theme) {
     await row.evaluate(element => element.click());
     await settle();
     if (!await row.evaluate(element => element === document.activeElement)) throw new Error(`${id}/${width}: collapsing lost keyboard focus`);
+    await assertRailPresentation(page, id, outDir, theme, width, height);
   }
   journeys.push(`${id}/${viewport.name}: folded replies, current count row with its latest reply in view, toggles move neither rail row nor transcript, keyboard order, focus after collapse`);
 }

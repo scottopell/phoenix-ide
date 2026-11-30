@@ -406,7 +406,8 @@ load and streaming:
 
 - **Navigation surface → Conversation Navigation, always (REQ-CONV-023).**
   Occupied by `ConversationNav`: a top strip, or a left rail when the measured
-  desktop pane is wide enough (ADR-304). Its role is
+  desktop pane is wide enough (ADR-304): faint one-line text without chrome, with
+  a supplementary `RailHoverCard`. Its role is
   identical on cold load and while streaming; an in-flight turn simply appears as
   the newest chapter once its prose crosses the significance threshold. This slot
   is never a live-activity trail and never a per-turn step trail.

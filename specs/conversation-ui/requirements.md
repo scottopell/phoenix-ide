@@ -662,9 +662,22 @@ THE SYSTEM SHALL show the strip
 
 WHEN the viewport is desktop-sized (> 1024px) and the conversation pane's own measured width is at least 756px
 THE SYSTEM SHALL show the rail in place of the strip
-AND use the desktop-narrow arrangement (one-line labels) on a 1025-1279px viewport, or on a wider viewport whose pane is narrower than 1140px
-AND use the desktop-wide arrangement (labels up to two lines) on a viewport of at least 1280px whose pane is at least 1140px
-AND present user prompts as primary, with assistant prose indented and muted and context boundaries set apart
+AND use the desktop-narrow arrangement (150px rail) on a 1025-1279px viewport, or on a wider viewport whose pane is narrower than 1140px
+AND use the desktop-wide arrangement (180px rail) on a viewport of at least 1280px whose pane is at least 1140px
+AND show one line of recognizable text per row at rest, in both arrangements, small and at regular weight
+AND make prompts the most legible text in the rail, with replies and count rows indented and more muted, and context boundaries set apart by space
+AND draw no border, divider, background, shadow or box around the rail, and no fill, box, bar or kind marker on any row in any state, so the rail shares the transcript's background
+AND distinguish the current row by accent-colored text alone, and keep a visible ring on a keyboard-focused row
+AND keep prompts and the current row at a contrast of at least 4.5:1 in both themes, without dimming any row by opacity
+AND fade content that overflows the rail at its top and bottom edges, and keep its scrollbar hidden unless the rail is hovered, without the scrollbar changing the layout
+AND raise the rail's text one step of contrast while the pointer is over it or a row has keyboard-visible focus, moving and reflowing nothing
+
+WHEN a pointer rests on a rail row or a rail row receives keyboard-visible focus
+THE SYSTEM SHALL, after a short delay, show a supplementary card to the right of the rail with up to two lines of the row's prompt, up to three lines of the row's text, and its origin without opaque identifiers
+AND float the card over the transcript within the viewport, without moving the transcript or the rail, taking focus, or covering rail rows
+AND associate the card with its row as a description while it is shown, and leave every row fully operable without it
+AND keep the card while the pointer is over it, and dismiss it on Escape, on rail scrolling, when the pointer leaves both row and card, on press and on blur
+AND consume only that Escape, and not show the card for touch input
 AND scroll the rail independently of the transcript while keeping the current chapter, or the count row standing in for it, in view as chapters or the rail's size change; expanding or collapsing a group does not scroll the rail to it
 AND make every loaded chapter operable from the keyboard, directly or after expanding its group
 AND take the first measurement before the first paint
@@ -679,7 +692,7 @@ AND count loaded chapters only, so loading older history can grow a group at its
 AND collapse every group by default and expand or collapse it only when the user activates its count row, never because of scrolling, find or a jump
 AND keep a group expanded while replies are appended or older replies are prepended, and after a split keep expanded only the part that was expanded by the user's activation
 AND reset expansion when the conversation changes, on unmount and on reload, but not when the surface switches
-AND present the count row as a disclosure that neither selects a chapter nor moves the transcript, with the prompt, count row, earlier replies when expanded, and latest reply in that focus order
+AND present the count row as a disclosure, its state exposed to assistive technology, that neither selects a chapter nor moves the transcript, with the prompt, count row, earlier replies when expanded, and latest reply in that focus order
 AND keep keyboard focus on the row that stands for the focused chapter when folding removes the focused row
 
 WHEN the conversation pane changes width, such as when the sidebar, file explorer or a split-pane viewer opens or closes
@@ -692,7 +705,7 @@ AND SHALL keep every other provenance navigable, including inputs sent by anothe
 AND SHALL determine this classification solely from typed provenance, not from message text, so a user prompt quoting a system-input label remains navigable
 AND SHALL require every provenance kind to be explicitly classified, so a new kind cannot become a navigation stop or be excluded by default
 AND SHALL exclude machine-generated inputs from navigation stops without removing them from the chronological transcript or changing message anchors
-AND render each chapter that is not folded as a type-styled item distinguishing a user prompt, assistant prose, and a continuation boundary
+AND render each chapter that is not folded as an item distinguishing a user prompt, assistant prose, and a continuation boundary: by type styling in the strip, and by indentation, text color and spacing in the rail
 AND label prompt and prose items with human-meaningful conversation text — the opening of the prompt or prose, truncated by each surface when it renders rather than in the chapter itself
 AND on both surfaces show assistant prose as the transcript displays it, without its Markdown syntax but keeping list ordinals, and show prompt text as typed, changing only whitespace and length
 AND label continuation items as context boundaries in aggregate chronological order
@@ -741,7 +754,9 @@ forces each new provenance kind to be decided rather than defaulted ([ADR-302](.
 A rail shows enough of a prompt to recognize it and uses side space that the
 reading maximum leaves empty; the strip remains wherever that space does not
 exist. The pane's measured width decides, because the sidebar, file explorer
-and split-pane viewers consume viewport width. A tool-heavy turn yields many
+and split-pane viewers consume viewport width. The rail must not read as one
+more pane beside the sidebar and file explorer, so it is text without chrome;
+recognizable text at rest is what makes it worth its width. A tool-heavy turn yields many
 prose chapters, so the rail folds all but the latest to keep prompts close
 together; the strip has no room for a count row and keeps them all ([ADR-304](../adrs/304_three-slot-desktop-conversation-layout.md)).
 
