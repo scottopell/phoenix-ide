@@ -114,11 +114,7 @@ function useRepeatedTapGuard(surface: string) {
     return () => { window.removeEventListener('pointerdown', down, true); window.removeEventListener('keydown', key, true); };
   }, []);
   useLayoutEffect(() => { guarded.current = lastTap.current; }, [surface]);
-  return (event: MouseEvent) => {
-    if (event.detail === 0 || !guarded.current || !isNear(guarded.current, event)) return false;
-    if (event.detail === 1) guarded.current = null;
-    return true;
-  };
+  return (event: MouseEvent) => event.detail > 0 && guarded.current !== null && isNear(guarded.current, event);
 }
 
 function AnnotationSheet({ draft, annotations, disabled, initialId, onClose, onFound, onEdit, onFocusRow, isRepeatedTap, restoreFocusRef }: {

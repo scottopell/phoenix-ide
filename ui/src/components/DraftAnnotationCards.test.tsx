@@ -295,22 +295,20 @@ describe('compact annotation chip and sheet', () => {
     expect(draft.getSnapshot().map(item => item.number)).toEqual([1, 2, 3].filter(item => item !== number));
   });
 
-  it.each([[1, 1, 1], [2, 1, 0], [1, 2, 0]])('guards Delete against a tap repeated from the row (detail %i, then %i)', (first, second, remaining) => {
+  it.each([1, 2])('guards Delete against taps repeated from the row (click detail %i)', detail => {
     const draft = new AnnotationDraftStore().forScope('a');
     draft.add({ source, body: 'Only comment' });
     render(<Harness draft={draft} />);
-    openSheet();
-    const tap = (element: Element, detail: number) => {
-      fireEvent.pointerDown(element, { clientX: 40, clientY: 600 });
-      fireEvent.click(element, { clientX: 40, clientY: 600, detail });
+    const tap = (element: Element, clientX: number) => {
+      fireEvent.pointerDown(element, { clientX, clientY: 600 });
+      fireEvent.click(element, { clientX, clientY: 600, detail });
     };
-    tap(row(1), first);
-    tap(screen.getByRole('button', { name: 'Delete annotation' }), second);
+    const remove = () => screen.getByRole('button', { name: 'Delete annotation' });
+    openSheet();
+    tap(row(1), 40);
+    for (let repeat = 0; repeat < 3; repeat++) tap(remove(), 40);
     expect(draft.getSnapshot()).toHaveLength(1);
-    if (remaining === 0 && second === 2) tap(screen.getByRole('button', { name: 'Delete annotation' }), 3);
-    expect(draft.getSnapshot()).toHaveLength(1);
-    if (second === 2) return;
-    tap(screen.getByRole('button', { name: 'Delete annotation' }), 1);
+    tap(remove(), 120);
     expect(draft.getSnapshot()).toHaveLength(0);
   });
 

@@ -22,7 +22,7 @@ Option 2 at widths up to 1024px, the existing compact-layout boundary. The compo
 
 Focus follows the note being worked on: Done and Escape return to its row, and deletion moves to an adjacent row. The chip receives focus when the sheet closes, or when the annotation being edited leaves the draft while others remain. The composer receives focus when no notes remain, after the sheet is dismissed. A jump closes the open modal only when the passage is found.
 
-The sheet is bottom-anchored and sized by its content, so dropping a row would slide another row's Remove under the pointer, and a repeated tap would delete a note the user never read. Two alternatives were rejected. Ignoring clicks with `event.detail > 1` misses slow double taps. Ignoring clicks for an interval only guesses how slow a tap can be. Instead, rows hold their place until the sheet closes, and a departed row leaves an inert placeholder. For the same reason the sheet stays open when its last note goes: closing would expose the composer's Send control at the same point. Replacing the sheet and the editor with each other cannot hold positions, so there a destructive control ignores one activation within 24px of the tap that caused the replacement. That guard is positional, and is released by any pointer press elsewhere or by the keyboard.
+The sheet is bottom-anchored and sized by its content, so dropping a row would slide another row's Remove under the pointer, and a repeated tap would delete a note the user never read. Two alternatives were rejected. Ignoring clicks with `event.detail > 1` misses slow double taps. Ignoring clicks for an interval only guesses how slow a tap can be. Instead, rows hold their place until the sheet closes, and a departed row leaves an inert placeholder. For the same reason the sheet stays open when its last note goes: closing would expose the composer's Send control at the same point. Replacing the sheet and the editor with each other cannot hold positions, so there a destructive control ignores activations within 24px of the tap that caused the replacement. That guard is positional, and lasts until a pointer press elsewhere or a key press; ignoring only one activation would let a third tap through.
 
 Grouped markers list every number vertically in the gutter instead of showing the first number and "+". With no strips on screen, the marker is the only visible identity of a note. Neighbouring groups shift vertically rather than overlap, so a marker can sit a few lines from its passage when notes are dense.
 
@@ -37,7 +37,7 @@ For the compact layout only, this supersedes ADR-255's strip stack and its rules
 ## Consequences
 
 - **Positive:** Composer height no longer grows with the number of notes. Every number in a group is visible beside its passage.
-- **Negative:** Opening a note takes one extra tap. Removing the last note in the sheet leaves an empty sheet to dismiss. A deliberate first tap on Delete or Remove at the point that just swapped dialogs is ignored once. Crossing the boundary closes an open sheet.
+- **Negative:** Opening a note takes one extra tap. Removing the last note in the sheet leaves an empty sheet to dismiss. A deliberate first tap on Delete or Remove at the point that just swapped dialogs is ignored until the user presses elsewhere or uses the keyboard. Crossing the boundary closes an open sheet.
 - **Neutral:** Desktop presentation is unchanged; the editor staying open across the boundary is shared by both tiers. No backend, persistence or message-delivery change.
 
 ## References
