@@ -1,0 +1,98 @@
+use phoenix_markdown_ffi::{encode, parse_bytes, phx_md_free, phx_md_parse, Buffer, MAX_LENGTH};
+use proptest::prelude::*;
+
+fn call(source: *const u8, len: usize) -> i32 {
+    let mut out = std::mem::MaybeUninit::<Buffer>::uninit();
+    // SAFETY: callers pass a valid slice's parts or null with length 0.
+    unsafe {
+        let code = phx_md_parse(source, len, 0, out.as_mut_ptr());
+        phx_md_free(out.assume_init());
+        code
+    }
+}
+
+#[test]
+fn codes_match_the_header() {
+    assert_eq!(call(b"# a".as_ptr(), 3), 0);
+    assert_eq!(call(std::ptr::null(), 0), 0);
+    assert_eq!(call([0xff].as_ptr(), 1), 1);
+    assert_eq!(parse_bytes(&vec![b'a'; MAX_LENGTH + 1], 0), Err(3));
+    assert!(parse_bytes(&vec![b'a'; MAX_LENGTH], 0).is_ok());
+    // SAFETY: both calls fail before reading `source` or writing `out`.
+    unsafe {
+        assert_eq!(phx_md_parse(b"a".as_ptr(), 1, 0, std::ptr::null_mut()), 4);
+        let mut out = std::mem::MaybeUninit::<Buffer>::uninit();
+        assert_eq!(phx_md_parse(std::ptr::null(), 1, 0, out.as_mut_ptr()), 4);
+    }
+}
+
+#[test]
+fn deep_nesting_crosses_the_boundary_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            for unit in ["> ", "- ", "> - "] {
+                let source = unit.repeat(10_000);
+                assert_eq!(call(source.as_ptr(), source.len()), 0);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn encoding_starts_with_its_version() {
+    let encoded = parse_bytes(b"a", 7).unwrap();
+    assert_eq!(encoded[0], encode::VERSION);
+    assert_eq!(encoded[1..5], 8u32.to_le_bytes());
+}
+
+/// Runs of text inside a long link carry an index, not the URL.
+#[test]
+fn a_long_url_is_encoded_once() {
+    let url = format!("https://x.y/{}", "z".repeat(75_000));
+    let source = format!("[{}]({url})", "`a` b ".repeat(12_500));
+    let encoded = parse_bytes(source.as_bytes(), 0).unwrap();
+    assert!(encoded.len() < 600_000, "{}", encoded.len());
+}
+
+/// The licenses of what the app links are shown in its settings.
+#[test]
+fn every_linked_crate_has_a_notice() {
+    let tree = std::process::Command::new(env!("CARGO"))
+        .args(["tree", "--offline", "--locked", "--edges", "normal"])
+        .args(["--package", "phoenix-markdown-ffi", "--prefix", "none"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(tree.status.success(), "{tree:?}");
+    let notices =
+        include_str!("../../../ios/PhoenixMobile/Sources/Resources/ThirdPartyNotices.txt");
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let linked: Vec<&str> = tree
+        .lines()
+        .filter(|line| !line.starts_with("phoenix-markdown"))
+        .filter_map(|line| line.split_once(" v"))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(linked.contains(&"pulldown-cmark"), "{linked:?}");
+    for name in linked {
+        let heading = format!("\n{name} ");
+        assert!(notices.contains(&heading), "no notice for {name}");
+    }
+}
+
+proptest! {
+    #[test]
+    fn any_bytes_return(source in prop::collection::vec(any::<u8>(), 0..400)) {
+        let code = call(source.as_ptr(), source.len());
+        prop_assert!(code == 0 || code == 1);
+        prop_assert_eq!(code == 0, std::str::from_utf8(&source).is_ok());
+    }
+
+    #[test]
+    fn any_markup_returns(source in "([-#>*_`~|\\[\\]()!<&:.\\\\ \\n1a^@]|https://){0,200}") {
+        prop_assert_eq!(call(source.as_ptr(), source.len()), 0);
+    }
+}

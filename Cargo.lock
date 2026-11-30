@@ -3029,6 +3029,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "phoenix-markdown-ffi"
+version = "0.1.0"
+dependencies = [
+ "phoenix-markdown",
+ "proptest",
+]
+
+[[package]]
 name = "phoenix-mcp"
 version = "0.1.0"
 dependencies = [

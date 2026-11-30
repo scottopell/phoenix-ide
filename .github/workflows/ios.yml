@@ -13,12 +13,24 @@ on:
     paths:
       - "ios/**"
       - ".github/workflows/ios.yml"
+      - "crates/phoenix-markdown/**"
+      - "crates/phoenix-markdown-ffi/**"
+      - "scripts/build-ios-markdown.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
   push:
     branches:
       - main
     paths:
       - "ios/**"
       - ".github/workflows/ios.yml"
+      - "crates/phoenix-markdown/**"
+      - "crates/phoenix-markdown-ffi/**"
+      - "scripts/build-ios-markdown.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
 
 concurrency:
   group: ios-${{ github.ref }}
@@ -38,6 +50,16 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Build the Markdown parser
+        working-directory: .
+        run: |
+          CHANNEL=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CHANNEL" --profile minimal \
+            --target aarch64-apple-ios --target aarch64-apple-ios-sim
+          scripts/build-ios-markdown.sh
+          scripts/build-ios-markdown.sh --check
+          ls -l ios/PhoenixMobile/Frameworks/PhoenixMarkdown.xcframework/*/*.a
+
       - name: Generate Xcode project
         run: xcodegen generate
 
@@ -53,6 +75,16 @@ jobs:
           fi
           echo "Using simulator: $DEVICE"
           echo "device=$DEVICE" >> "$GITHUB_OUTPUT"
+
+      - name: Build for a device
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project PhoenixMobile.xcodeproj \
+            -scheme PhoenixMobile \
+            -destination "generic/platform=iOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY=""
 
       - name: Build and test unit scheme
         run: |
