@@ -8,6 +8,6 @@ Every row shows the same 8pt circle with color as the only signal, and the conve
 - List order and sections stay as they are.
 
 ## Done when
-- A fixture list scenario shows every state; a grayscale capture keeps them distinct; VoiceOver labels are asserted.
+- A fixture list scenario shows every state, including `context_exhausted` both as needs-action (reason "context full") and as done; a grayscale capture keeps them distinct; VoiceOver labels are asserted.
 - Fixture captures show one readable status line per state and none duplicating a card.
-- Opening a needs-you row lands with its card in view.
+- Opening a needs-you row (REQ-IOS-011) lands with its card in view.

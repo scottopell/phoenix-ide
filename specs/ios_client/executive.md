@@ -89,7 +89,7 @@ do not block that migration.
 | ProductConversation migration | List, cache and navigation identity shipped; open-conversation composition is in an open pull request | `tasks/04004-p1-in-progress--ios-vnext-productconversation-migration.md` |
 | Deterministic rendering fixture harness | Complete | `tasks/04005-p1-done--ios-vnext-rendering-fixture-harness.md` |
 | Conversation status and actions | Blocked by ProductConversation migration | `tasks/04006-p2-blocked--ios-vnext-conversation-status-actions.md` |
-| Tool-output rendering | Ready | `tasks/04007-p2-ready--ios-vnext-tool-output-rendering.md` |
+| Tool-output rendering | Blocked by message annotations | `tasks/04007-p2-blocked--ios-vnext-tool-output-rendering.md` |
 | Durable composer draft | Ready | `tasks/42003-p1-ready--ios-durable-composer-draft.md` |
 | Status indicator and state row | Ready | `tasks/42004-p1-ready--ios-status-indicator-and-state-row.md` |
 | Message annotations | Blocked by durable draft and Markdown rendering | `tasks/42005-p1-blocked--ios-message-annotations.md` |

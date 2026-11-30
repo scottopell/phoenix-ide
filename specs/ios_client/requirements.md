@@ -348,6 +348,9 @@ protocol identifiers
 AND SHALL NOT repeat in an inline status line what a visible needs-action or
 error card already states
 
+WHEN the user opens a conversation whose state requires them
+THE SYSTEM SHALL show its needs-action or error card in view
+
 WHEN the server state permits cancellation
 THE SYSTEM SHALL expose the cancel control, including while provisioning, or awaiting recovery
 
@@ -917,6 +920,7 @@ WHEN the user activates Add to message with a non-blank note
 THE SYSTEM SHALL add one annotation owning the complete quotation, its source
 identity and the note to that conversation's draft exactly once
 AND preserve draft text and the transcript reading position
+AND dismiss the dock and acknowledge the addition accessibly
 AND SHALL NOT submit a message or focus the composer
 
 THE SYSTEM SHALL give each annotation a stable number in creation order
@@ -925,6 +929,14 @@ unresolved submission holds any annotation
 AND highlight each annotated passage and show its number beside it without
 changing the message text, restoring both when the passage's row is rebuilt
 AND expose every number where several annotations begin on the same line
+
+WHEN a draft is moved to its ProductConversation according to REQ-IOS-026
+THE SYSTEM SHALL give the moved annotations new numbers following those already
+there, as the only case in which an annotation is renumbered
+
+WHILE an annotation's sheet row has focus, it is open, or it was the target of a
+successful jump and the chip still has focus
+THE SYSTEM SHALL distinguish its passage and number from the others
 
 WHILE the draft or its unresolved submission holds annotations
 THE SYSTEM SHALL show one chip above the composer, with a touch target of at
@@ -936,6 +948,7 @@ the keyboard shown and at every Dynamic Type size
 WHEN the user activates the chip
 THE SYSTEM SHALL open one modal sheet listing the annotations in creation order
 with number, quotation excerpt and note preview
+AND show how many rows are hidden above or below when the list scrolls
 AND give each row controls to open it, jump to its passage, and remove it, each
 at least 44 by 44 points
 AND keep the sheet open and every row in place until the user closes it, leaving
@@ -976,16 +989,25 @@ THE SYSTEM SHALL show that it is sending, prevent editing and removing it, and
 keep it available to open read-only and to jump to its passage
 
 WHILE the conversation does not accept chat
-THE SYSTEM SHALL keep existing annotations readable and removable but SHALL NOT
-add or send annotations
+THE SYSTEM SHALL keep the draft, its annotations and its unfinished note
+readable and their passages reachable
+AND SHALL NOT add, edit, remove or send any of them
 
 WHEN the user sends a message with annotations
 THE SYSTEM SHALL produce the same message text as the web client for the same
 draft text, quotation, source message identity and note, isolating the quotation
 from surrounding Markdown
+AND trim surrounding whitespace from the draft text only, before formatting
 AND send it through one ordinary queue entry together with any staged images,
 whether the conversation is idle, offline, or mid-turn
 AND accept annotations without draft text as a non-empty message
+
+An annotation's anchor is its message, block index, UTF-16 range within that
+block's rendered text, and quotation. The block index counts the message's
+selectable text blocks from zero in reading order, across all of its agent text
+content. Each paragraph, heading, list item's own text, code block, table cell
+and disclosure summary is one block; a list item's nested blocks and a
+disclosure's contents follow it and count whether or not they are shown.
 
 **Rationale:** Reacting to specific passages of a reply is a core feedback
 journey, at a desk or on the move. The presentation follows the compact web
@@ -1003,8 +1025,19 @@ backgrounding, process termination and relaunch
 AND SHALL NOT show or send it in another conversation
 
 WHEN the draft changes
-THE SYSTEM SHALL save it without waiting for the user to leave the conversation
-AND request the pending save when the app leaves the foreground
+THE SYSTEM SHALL save it within one second, coalescing changes made meanwhile
+AND save pending changes at once when the conversation closes, the app leaves
+the foreground, or the user sends
+
+WHEN a save, a recorded submission, a removal or a queue entry is treated as
+durable
+THE SYSTEM SHALL require evidence that its revision, or a newer revision with
+the same effect, was actually written
+AND SHALL NOT treat a superseded or failed write as that evidence
+
+THE SYSTEM SHALL exclude stored drafts from device backup
+AND protect them so that they are readable after the first unlock following a
+restart
 
 WHEN a draft cannot be saved
 THE SYSTEM SHALL keep it usable in memory
@@ -1014,6 +1047,14 @@ AND retry on later changes
 WHEN the draft store is unreadable or written by a newer app version
 THE SYSTEM SHALL leave the stored file unmodified, start from an empty in-memory
 draft, and state that drafts in this conversation cannot be saved
+
+WHEN the conversation's stored outbox is unreadable or written by a newer app
+version
+THE SYSTEM SHALL refuse the send, record no submission, keep the draft editable,
+and explain why
+
+WHILE staged images exceed the attachment budget of REQ-IOS-015
+THE SYSTEM SHALL keep them all and refuse the send until the user removes some
 
 WHEN the user sends a draft
 THE SYSTEM SHALL durably record the sent contents in the draft as a submission
@@ -1025,35 +1066,57 @@ AND, when the draft store is unreadable or newer, record the submission in
 memory only
 
 WHEN the submission is recorded
-THE SYSTEM SHALL create its queue entry according to REQ-IOS-002 with the chat
+THE SYSTEM SHALL, if the conversation still accepts chat, create its queue entry
+according to REQ-IOS-002 with the chat
 text, staged images and annotations formatted as REQ-IOS-025 requires
+AND persist on that entry the identity of the draft it came from until the
+server accepts the entry, or none when the submission was recorded in memory
+only
 AND show the contents as that queue entry and as sending notes rather than as
 editable text
+AND, if the conversation no longer accepts chat, create no entry and return the
+contents to editing
 
 WHEN the queue entry is durably persisted
 THE SYSTEM SHALL remove the submission from the draft
 AND keep text, images and annotations added after the send
-AND SHALL NOT attempt delivery of the entry until that removal is durable, or
-the submission was recorded in memory only
+AND SHALL NOT attempt delivery of the entry until that removal is durable,
+unless the submission was recorded in memory only
+
+WHEN a queue entry that names a draft could be delivered, by an open conversation
+or by a persisted-queue sweep
+THE SYSTEM SHALL withhold it until that draft has been read and either holds no
+submission with the entry's identity or has durably removed it
+AND treat a missing draft as read and empty
+AND, while the draft is unreadable or written by a newer app version, keep the
+entry visible as queued with the reason
 
 WHILE a submission is unresolved
 THE SYSTEM SHALL accept further editing
 AND SHALL NOT start another send from that draft
 AND retry the failed write on the delivery triggers of REQ-IOS-004
 
-WHEN a draft holding a submission is loaded
+WHEN a draft holding a submission is first loaded after the process starts
 THE SYSTEM SHALL remove the submission if a queue entry with its identity is in
 the persisted outbox
-AND otherwise return its text, images and annotations to the draft ahead of
-anything added later, keeping annotation numbers
-AND make no change while the outbox is unreadable or written by a newer app
-version
+AND resume persisting that entry if it is only in memory
+AND return its text, images and annotations to the draft, ahead of anything
+added later and keeping annotation numbers, only when the entry is absent both
+in memory and on disk
+AND, while the outbox is unreadable or written by a newer app version, show the
+submission's text, images and notes read-only with the reason, allow copying the
+text, and decide when the outbox becomes readable
+
+WHILE a draft holds a submission
+THE SYSTEM SHALL block Close and archive of its ProductConversation, whichever of
+its transcripts the submission belongs to, and explain why
 
 WHEN a delivered entry is rejected, or fails in transport
 THE SYSTEM SHALL leave it to REQ-IOS-002 and SHALL NOT restore its contents to
 the draft
 
-WHEN the draft has no content, no submission and no unfinished note
+WHEN the draft has no content, no submission, no unfinished note and no
+unfinished move
 THE SYSTEM SHALL remove its stored file
 
 WHEN the conversation moves to History
@@ -1062,12 +1125,25 @@ THE SYSTEM SHALL keep its draft
 WHEN the ProductConversation is permanently deleted, or the user signs out or
 clears local data
 THE SYSTEM SHALL remove the draft and its submission
-AND reject any earlier or in-flight save that would recreate them
+AND reject any earlier or in-flight save that would recreate them, whether or not
+a draft existed
+AND name unsent drafts in the confirmation of signing out or clearing local data
 
 WHEN a transcript has no known ProductConversation identity
 THE SYSTEM SHALL own its draft by transcript row
-AND move that draft to the ProductConversation when its identity becomes known,
-appending its content to any draft already there without losing either
+AND move that draft to the ProductConversation when its identity becomes known
+
+WHEN a draft is moved to its ProductConversation
+THE SYSTEM SHALL wait until neither draft holds a submission and both stores are
+writable
+AND append its text, images and annotations to any draft already there, keeping
+that draft's numbers and giving the moved annotations the next ones
+AND keep every unfinished note, presenting the next once the one before it is
+added or discarded
+AND durably save the target together with the identity of the moved draft before
+removing the source
+AND on finding a source whose identity the target already holds, remove the
+source without appending it again
 
 Photos being loaded but not yet staged are not part of the draft.
 

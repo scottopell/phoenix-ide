@@ -6,7 +6,7 @@ Make the native client consume the stable ProductConversation aggregate instead 
 
 ## State
 
-Task 04005 is done. The API and list seam (task 36022) shipped: list, cache, navigation and drafts key on aggregate identity. Open-conversation composition with the live session is PR 745, open and behind `main`; landing or replacing it is what remains. Consume the shipped ProductConversation REST aggregate and existing ordinary transcript-row REST/SSE contracts. Permanent delete, follow-up/source retrieval, grounding, and comments are not prerequisites.
+Task 04005 is done. The API and list seam (task 36022) shipped: list, cache and navigation key on aggregate identity. Open-conversation composition with the live session is PR 745, open and behind `main`; landing or replacing it is what remains. Consume the shipped ProductConversation REST aggregate and existing ordinary transcript-row REST/SSE contracts. Permanent delete, follow-up/source retrieval, grounding, and comments are not prerequisites.
 
 ## Scope
 
