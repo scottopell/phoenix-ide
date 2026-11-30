@@ -109,6 +109,29 @@ final class MarkdownRowsTests: XCTestCase {
         ])
     }
 
+    func testAnEmptyQuoteKeepsTheMarkerAroundIt() {
+        check(">", ["> empty"])
+        check("- >", ["- > empty"])
+        check("- >\n\n  text", ["- > empty", "~ p 0:text"])
+        check("- a\n- >\n- b", ["- p 0:a", "- > empty", "- p 1:b"])
+        check("3. >\n4. b", ["3. > empty", "4. p 0:b"])
+        check("> >\n>\n> a", ["> > empty", "> p 0:a"])
+    }
+
+    /// The task box of an item whose only content is an empty quote, which the
+    /// rows take from the item and not from its text.
+    func testAnEmptyQuoteKeepsTheTaskBox() {
+        let rows = MarkdownContent(ordinal: 0, document: MarkdownDocument(
+            blocks: [.list(start: nil, items: [.init(task: true, blocks: [.quote([])])])],
+            nextBlockIndex: 0)).rows
+        XCTAssertEqual(dump(rows), ["-[x] > empty"])
+    }
+
+    func testTheCacheIsBounded() {
+        XCTAssertEqual(MarkdownMessage.cacheCostLimit, MarkdownMessage.cacheLimit)
+        XCTAssertEqual(MarkdownMessage.cacheLimit, 4 * 1024 * 1024)
+    }
+
     func testInlineStylesAndOffsetsAreUTF16() {
         let text = rows("👩‍👩‍👧 **b** _e_ `c` ~~s~~")[0].texts[0]
         XCTAssertEqual(text.string, "👩‍👩‍👧 b e c s")

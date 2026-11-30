@@ -25,7 +25,7 @@ struct MarkdownRow: Equatable, Identifiable, Sendable {
         case source(MarkdownText)
         case table(MarkdownTable)
         case rule
-        /// An item with no content, which still shows its marker.
+        /// An item or quote with no content, which still shows its marker.
         case empty
     }
 
@@ -70,6 +70,8 @@ struct MarkdownContent: Equatable, Sendable {
         case .table(let table): add(.table(table), containers)
         case .rule: add(.rule, containers)
         case .quote(let blocks):
+            // An empty quote still carries the marker of the item around it.
+            if blocks.isEmpty { add(.empty, containers + [.quote]) }
             for (index, block) in blocks.enumerated() {
                 append(block, in: (index == 0 ? containers : continued(containers)) + [.quote])
             }
@@ -146,9 +148,13 @@ enum MarkdownMessage {
         init(_ content: MarkdownContent) { self.content = content }
     }
 
+    static let cacheLimit = 4 * 1024 * 1024
+    /// What the cache was given, for the tests.
+    static var cacheCostLimit: Int { cache.totalCostLimit }
+
     private static let cache: NSCache<Key, Value> = {
         let cache = NSCache<Key, Value>()
-        cache.totalCostLimit = 4 * 1024 * 1024
+        cache.totalCostLimit = cacheLimit
         return cache
     }()
 
