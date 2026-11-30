@@ -32,6 +32,7 @@ not establish concurrent-round acceptance or production behavior.
 | **REQ-API-004:** User Actions | POST chat, cancel endpoints | Implemented |
 | **REQ-API-032:** Reminder visibility and management | Owner reminder list, cancel/reschedule and global recent-due feed | Implemented; three focused API tests pass; integrated browser QA pending |
 | **REQ-API-033:** Reserved reminder input identities | Shared fresh input admission; public chat conflict response | Implemented; exact accepted replay retains its existing contract |
+| **REQ-API-034:** Opening work is independent of history size | Shared aggregate history read | Draft; not implemented. ADR-331 is Proposed |
 | **REQ-API-031:** Explicit Public Literal Chat | `/chat` opt-in, closed policy, known receiver, policy-proven replay | Authored; offline qualification only, Rust/E2E execution pending |
 | **REQ-API-005:** Real-time Streaming | Existing SSE and assistant-scoped live/reconnect tool projection | Implemented serial paths; concurrent accepted-sibling output qualification pending |
 | **REQ-API-011:** Granular State Change Events | Existing representative/unresolved/accepted fields plus genuine per-call starts | Concurrent activity semantics specified; final integration qualification pending |
