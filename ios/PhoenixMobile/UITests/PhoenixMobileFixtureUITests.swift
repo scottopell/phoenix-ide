@@ -204,9 +204,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         launchFixture(.boundedCard, contentSize: Self.largestSize)
         XCTAssertTrue(element("fixture.card.plan").waitForExistence(timeout: 10))
         element("fixture.card.plan").tap()
-        let before = cardHeights().content
         let expand = app.buttons["Show full plan"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 5))
+        // Otherwise these may still be the previous card's heights.
+        XCTAssertTrue(eventually { self.cardHeights().content > 131 })
         XCTAssertTrue(reveal(expand, in: "state.taskApprovalCard"))
+        let before = cardHeights().content
         expand.tap()
         XCTAssertTrue(eventually { self.cardHeights().content > before })
         shrink()
