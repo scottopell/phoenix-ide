@@ -1008,7 +1008,7 @@ async function assertAskNavigation(page, viewport, outDir, theme) {
 async function assertQueuedAskNavigation(page, viewport, outDir, theme) {
   if (viewport.isMobile && viewport.width !== 390) return;
   const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
-  for (const [width, height] of viewport.isMobile ? [[390, 844]] : [[1024, 768], [700, 800], [1100, 800], [1600, 1000]]) {
+  for (const [width, height] of viewport.isMobile ? [[390, 844], [320, 700]] : [[1024, 768], [700, 800], [1100, 800], [1600, 1000]]) {
     await page.setViewportSize({ width, height });
     const surface = width <= 1024 ? 'strip' : 'rail';
     await page.waitForFunction(expected => document.querySelector('.conversation-panes')?.dataset.navSurface === expected, surface);

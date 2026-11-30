@@ -38,13 +38,17 @@ interface PillStripProps {
 function revealPill(bar: HTMLElement, pill: HTMLElement): void {
   const pinned = bar.querySelector<HTMLElement>('.pill-pinned');
   if (pinned?.contains(pill)) return;
-  let { left, right } = bar.getBoundingClientRect();
+  const style = getComputedStyle(bar);
+  const edge = bar.getBoundingClientRect();
+  // The strip's padding carries the safe-area insets.
+  let left = edge.left + (parseFloat(style.paddingLeft) || 0);
+  let right = edge.right - (parseFloat(style.paddingRight) || 0);
   if (pinned) {
     const width = pinned.getBoundingClientRect().width;
     const precedes = (pinned.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
-    const rightToLeft = getComputedStyle(bar).direction === 'rtl';
-    if (precedes !== rightToLeft) left += width;
-    else right -= width;
+    const rightToLeft = style.direction === 'rtl';
+    if (precedes !== rightToLeft) left = Math.max(left, edge.left + width);
+    else right = Math.min(right, edge.right - width);
   }
   const rect = pill.getBoundingClientRect();
   if (rect.left < left) bar.scrollLeft += rect.left - left;
@@ -63,6 +67,7 @@ export function PillStrip({
   const barRef = useRef<HTMLElement>(null);
 
   const activeItemKey = useMemo(() => items.find((item) => item.active)?.key ?? null, [items]);
+  const pinnedItemKey = useMemo(() => items.find((item) => item.pinned)?.key ?? null, [items]);
 
   useEffect(() => {
     if (autoScrollToEnd && barRef.current) {
@@ -74,7 +79,8 @@ export function PillStrip({
     const bar = barRef.current;
     const activePill = activeItemKey === null ? null : bar?.querySelector<HTMLElement>('[data-active="true"]');
     if (bar && activePill) revealPill(bar, activePill);
-  }, [activeItemKey]);
+    // Pinning and unpinning move and uncover pills under an unchanged current one.
+  }, [activeItemKey, pinnedItemKey]);
 
 
   return (

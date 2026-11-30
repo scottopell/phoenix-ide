@@ -5,12 +5,13 @@ import { PillStrip } from './PillStrip';
 // A 390px strip; each pill is 100px wide and laid out at 110px steps.
 const WIDTH = 390;
 let scrolled = 0;
-afterEach(() => { vi.restoreAllMocks(); scrolled = 0; document.documentElement.dir = ''; });
+let padding = 0;
+afterEach(() => { vi.restoreAllMocks(); scrolled = 0; padding = 0; document.documentElement.dir = ''; });
 
 function mount(pinnedIndex: number | null, activeIndex: number, direction: 'ltr' | 'rtl' = 'ltr') {
   const computed = window.getComputedStyle.bind(window);
   vi.spyOn(window, 'getComputedStyle').mockImplementation((element) =>
-    element.id === 'bar' ? { direction } as CSSStyleDeclaration : computed(element));
+    element.id === 'bar' ? { direction, paddingLeft: `${padding}px`, paddingRight: `${padding}px` } as CSSStyleDeclaration : computed(element));
   vi.spyOn(HTMLElement.prototype, 'scrollLeft', 'get').mockImplementation(() => scrolled);
   vi.spyOn(HTMLElement.prototype, 'scrollLeft', 'set').mockImplementation((value: number) => { scrolled = value; });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
@@ -21,10 +22,11 @@ function mount(pinnedIndex: number | null, activeIndex: number, direction: 'ltr'
   });
   // The pinned pill is its own offset parent, so its offset says nothing.
   vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockReturnValue(8);
-  const items = Array.from({ length: 20 }, (_, index) => ({
-    key: `p${index}`, label: `p${index}`, active: index === activeIndex, pinned: index === pinnedIndex, onClick: vi.fn(),
-  }));
-  render(<PillStrip items={items} navId="bar" />);
+  const strip = (pinnedAt: number | null) => <PillStrip navId="bar" items={Array.from({ length: 20 }, (_, index) => ({
+    key: `p${index}`, label: `p${index}`, active: index === activeIndex, pinned: index === pinnedAt, onClick: vi.fn(),
+  }))} />;
+  const { rerender } = render(strip(pinnedIndex));
+  return (pinnedAt: number | null) => rerender(strip(pinnedAt));
 }
 
 describe('PillStrip reveal', () => {
@@ -59,6 +61,34 @@ describe('PillStrip reveal', () => {
     scrolled = -1300;
     mount(5, 10, 'rtl');
     expect(scrolled).toBe(WIDTH - 1100 - (WIDTH - 140));
+  });
+
+  it('reveals the current pill when it stops being pinned', () => {
+    scrolled = 24;
+    const pin = mount(10, 10);
+    expect(scrolled).toBe(24);
+    pin(null);
+    expect(scrolled).toBe(1100 + 100 - WIDTH);
+  });
+
+  it('clears the current pill when another becomes pinned', () => {
+    const pin = mount(null, 10);
+    expect(scrolled).toBe(1100 + 100 - WIDTH);
+    pin(15);
+    expect(scrolled).toBe(1100 + 100 - (WIDTH - 140));
+  });
+
+  it('does not scroll for an unrelated update', () => {
+    const pin = mount(15, 10);
+    scrolled = 0;
+    pin(15);
+    expect(scrolled).toBe(0);
+  });
+
+  it('keeps the current pill inside the strip padding, which carries safe areas', () => {
+    padding = 44;
+    mount(null, 10);
+    expect(scrolled).toBe(1100 + 100 - (WIDTH - 44));
   });
 
   it.each([[true, 1100 + 100 - (WIDTH - 140)], [false, 0]])('clears the pinned pill only for keyboard focus (%s)', (visible, expected) => {
