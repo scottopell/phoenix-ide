@@ -54,6 +54,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
 | [295](295_unpadded-read-file-line-numbers.md) | Number read_file lines without padding | Accepted | read_file output |
+| [316](316_testflight-builds-sign-after-building-with-their-own-key.md) | TestFlight builds sign after building, with their own key | Accepted | REQ-IOS-027 |
 | [298](298_preserve-worktrees-during-reconciliation.md) | Preserve worktrees during reconciliation | Accepted | REQ-PROJ-015 |
 | [299](299_keep-disk-worktree-inventory-read-only.md) | Keep Disk worktree inventory read-only | Accepted | REQ-DEPLOY-001, REQ-DEPLOY-004, REQ-DEPLOY-008 |
 | [300](300_close-is-a-rerunnable-inspect-then-retire-loop.md) | Close is a re-runnable inspect-then-retire loop | Proposed; would supersede ADR-286, branch-local ADR-288's retained-operation idempotence, and ADR-241 | REQ-WL-001–004, REQ-PROJ-028a; REQ-BED-029 |

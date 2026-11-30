@@ -848,3 +848,26 @@ THE SYSTEM SHALL truncate the title first and move the badge to a second line ra
 
 The pull request badge SHALL show the number and, when not open, its state, and SHALL expose the number, state, and review feedback status to accessibility.
 
+---
+
+### REQ-IOS-027: TestFlight Distribution
+
+WHEN a TestFlight build is uploaded by the hosted workflow
+THE SYSTEM SHALL require the build commit to be on `main`
+AND require the newest completed, uncancelled iOS CI run on `main` covering the same iOS sources to have passed
+
+WHEN the workflow signs or uploads
+THE SYSTEM SHALL expose signing credentials only in a protected environment, to a step that runs after the app is built
+AND remove credential files when that step ends, including on failure
+
+WHEN a build is prepared for upload
+THE SYSTEM SHALL give it a build number greater than every earlier build's
+AND SHALL refuse it when its version, bundle identifier, SDK, export-compliance declaration or signature is not the intended one, when its binary contains Debug-only code, or when it uses a required-reason API that its privacy manifest does not declare
+
+THE SYSTEM SHALL offer a validate mode that archives, signs and exports without uploading
+
+Uploaded builds SHALL be restricted to internal testing.
+
+**Rationale:** The app holds the server password and messages that exist nowhere
+else until delivered, so a build must be traceable to reviewed sources and must
+install over the previous one.

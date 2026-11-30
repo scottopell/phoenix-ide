@@ -1,0 +1,87 @@
+name: iOS TestFlight
+
+# Builds the commit it is dispatched on (main only) and, in upload mode, sends it
+# to internal TestFlight. Setup and use: ios/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: validate archives, signs and exports without uploading; upload also sends it to TestFlight
+        required: true
+        default: validate
+        type: choice
+        options:
+          - validate
+          - upload
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: commit is on main and its iOS CI passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          [[ "$REF" == refs/heads/main ]] || { echo "Dispatch this workflow on main, not $REF" >&2; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require passing iOS CI for these sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: python3 scripts/ios_release.py gate "$SHA"
+
+  ship:
+    name: ${{ inputs.mode }}
+    needs: gate
+    runs-on: macos-26
+    environment: ios-testflight
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Install the Rust targets
+        if: hashFiles('scripts/build-ios-markdown.sh') != ''
+        run: |
+          CHANNEL=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CHANNEL" --profile minimal \
+            --target aarch64-apple-ios --target aarch64-apple-ios-sim
+      - name: Archive unsigned
+        run: python3 scripts/ios_release.py archive "$RUNNER_TEMP/PhoenixMobile.xcarchive"
+      # The only step that sees the secrets, and it runs no build script.
+      - name: Sign and ship
+        env:
+          MODE: ${{ inputs.mode }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/signing"
+          RUNNER_TEMP="$RUNNER_TEMP/signing" \
+            python3 scripts/ios_release.py "$MODE" "$RUNNER_TEMP/PhoenixMobile.xcarchive"
+      - name: Remove signing files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"

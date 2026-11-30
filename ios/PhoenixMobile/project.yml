@@ -32,6 +32,13 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: Phoenix
+        # Without these XcodeGen writes a literal 1.0 (1). The settings above hold the
+        # version; scripts/ios_release.py supplies the build number of an upload.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Export compliance: HTTPS comes from iOS, and CryptoKit only hashes (SHA-256 of
+        # the server certificate). See ios/README.md before adding any encryption.
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

@@ -55,6 +55,109 @@ personal-tool posture; the pin governs what is actually trusted.
 For reaching your server away from home (the actual subway case), put the
 server on a tailnet/VPN and use its tailnet hostname.
 
+## TestFlight
+
+Internal testing only: up to 100 App Store Connect users, no beta review. A build
+**expires 90 days after upload**; ship a new one before then.
+
+### One-time setup (account owner)
+
+1. [Identifiers](https://developer.apple.com/account/resources/identifiers/list):
+   register the App ID `com.scottopell.phoenix-ide` (explicit, no capabilities),
+   unless a development install already registered it.
+2. [Apps](https://appstoreconnect.apple.com/apps) → **+** → New App: iOS, that
+   bundle ID, any SKU, and a name nobody else uses in the App Store. The phone
+   shows "Phoenix" whatever the name is.
+3. That app → TestFlight → **+** next to Internal Testing: make a group, enable
+   automatic distribution, add yourself.
+4. Confirm the export-compliance answer. `project.yml` declares
+   `ITSAppUsesNonExemptEncryption: false` because the app's only encryption is
+   HTTPS from iOS (URLSession) and its only other cryptography is a SHA-256 hash of
+   the server certificate; the Rust parser has none. Apple's
+   [overview](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance)
+   makes this your decision. This is the reasoning, not legal advice.
+5. Install [TestFlight](https://apps.apple.com/app/testflight/id899247664) on the
+   phone and accept the emailed invitation. It comes after the first build.
+
+Only for the hosted workflow:
+
+6. [Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations/api):
+   make a **new** team key with the **Admin** role. Lower roles are reported not to
+   reach cloud-managed signing. The role cannot be edited and the key downloads once.
+7. [Repository → Settings → Environments](https://github.com/scottopell/phoenix-ide/settings/environments):
+   create `ios-testflight` **before the first dispatch** (GitHub otherwise creates it
+   unprotected). Deployment branches: `main` only. Required reviewer: yourself.
+8. In that environment add `APPLE_TEAM_ID`, `APP_STORE_CONNECT_KEY_ID`,
+   `APP_STORE_CONNECT_ISSUER_ID` and `APP_STORE_CONNECT_API_KEY` (the `.p8` text). Do
+   not copy the macOS release key: see
+   [ADR-316](../specs/adrs/316_testflight-builds-sign-after-building-with-their-own-key.md).
+
+### Shipping a build
+
+**Hosted:** [Actions → iOS TestFlight](https://github.com/scottopell/phoenix-ide/actions/workflows/ios-testflight.yml)
+→ Run workflow on `main`. Start with `validate`: it archives, signs, exports and
+checks, and uploads nothing. It does reach Apple, which may create the certificate
+and profile. Then run `upload`. Allow about 10 minutes of work plus the wait for a
+macOS runner, which has recently ranged from seconds to 20 minutes, plus Apple's
+processing.
+
+The commit must be on `main` with a passing iOS CI run for the same iOS sources. If
+the gate says there is none, the newest one failed or was cancelled: re-run it.
+
+**Local**, with the Apple account signed in under Xcode → Settings → Accounts, and no
+key at all. From a clean checkout of `main`:
+
+```bash
+python3 scripts/ios_release.py archive /tmp/PhoenixMobile.xcarchive
+```
+
+```bash
+APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py validate /tmp/PhoenixMobile.xcarchive
+```
+
+```bash
+APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py upload /tmp/PhoenixMobile.xcarchive
+```
+
+The local route does not check CI or `main`; that is on you.
+
+The build number is the UTC minute of the archive (`202612011530`), so it rises
+across both routes. `MARKETING_VERSION` in `project.yml` is the version; raise it
+when you want a new one. Uploads need Xcode 26 or later with the iOS 26 SDK
+([requirements](https://developer.apple.com/news/upcoming-requirements/)); Apple has
+announced the iOS 27 SDK for April 2027, when `DEVELOPER_DIR` in the workflow must move.
+
+### Replacing a development install
+
+iOS upgrades an app in place, keeping its data, when the bundle ID and the team are
+the same.
+
+- A development build from before 2026-09-07 is `com.phoenix.mobile`, **a different
+  app**. TestFlight installs beside it and nothing carries over. Open the old app
+  and send everything that is queued before you delete it.
+- A development build of `com.scottopell.phoenix-ide` signed by the same team should
+  be upgraded in place, with its queue, cache, password and pin. Nobody has tried it
+  on a device, so send queued messages first anyway.
+- The same bundle ID from another team cannot be upgraded: delete it first, which
+  deletes its queue.
+
+Never delete the app, clear its cache or sign out while messages are queued. All
+three discard them.
+
+### Reaching prod from the phone
+
+- Install Tailscale on the phone and sign in to the same tailnet. Server URL:
+  `https://<host>.<tailnet>.ts.net:8031`. The password needs `https`.
+- Prod's certificate must name that host (`PHOENIX_TLS_HOSTS`). The app accepts a
+  self-signed chain but still checks the host name and dates.
+- The first connection pins the certificate. A renewed or reissued one is refused
+  until Settings → Security → Forget pin. Do the first connection on a network you
+  trust.
+- There is no push. Nudges come from background refresh, which iOS runs when it
+  chooses, at most every 15 minutes and often much less, and not after you
+  force-quit the app or in Low Power Mode. Queued messages are sent when the app is
+  open, not in the background.
+
 ## Testing
 
 ```bash
