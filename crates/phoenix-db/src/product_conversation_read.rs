@@ -5,7 +5,6 @@ use phoenix_core::domain::product_conversation::{
     ProductConversationId, ProductConversationKind,
 };
 use phoenix_core::work_scope::RuntimeRole;
-use serde::Serialize;
 use sqlx::{sqlite::SqliteRow, Connection, Row, SqliteConnection};
 use tracing::Instrument;
 
