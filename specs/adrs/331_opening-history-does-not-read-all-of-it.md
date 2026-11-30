@@ -1,6 +1,6 @@
 # ADR-331: Opening history does not read all of it
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-30
 - **Affects:** REQ-API-030, REQ-API-034, REQ-CONV-023
 
@@ -25,13 +25,19 @@ A content-free roster of every member takes 12 to 19 ms on that clone for chains
 
 ## Decision
 
-Not made. The requirements on this branch state option 1, so that its cost can be reviewed against options 2 and 3 before one is accepted.
+Option 2. A page costs its own messages plus a small fixed row per member, and the cursor names one position: the member, its transcript generation, and the sequence and identity of the last message returned.
+
+Paging boundaries would save the 12 to 19 ms of roster, at the cost of numbering that does not come from walking the chain, consistency across two reads, and a partially loaded rail. That is a different kind of system for a small gain. Moving today's cursor into the body alone would leave every member's change invalidating every reader's cursor.
+
+Pages run from newest to oldest, so a message appended after a page was read sorts above that page's position. Per-member ceilings and generations are therefore expected to be unnecessary for members the reader has not reached. An adversarial test of that expectation is part of implementing this decision; if it fails, the fence it needs is decided before the ceilings are removed.
+
+The duplicate-opening text comparison stays. All 833 generated openings on the clone match their summary, so trusting the stored authority would have given the same answers there, but it would hide an opening the user edited. The comparison runs only for boundaries whose opening is in the page and for the newest boundary. Others are reported as unresolved. A link to an older opening loads older pages until the page that holds it, which resolves its boundary.
 
 ## Consequences
 
-- **Positive:** history cost becomes a checkable property of the read, as SQLite steps and rows rather than milliseconds.
-- **Negative:** option 1 changes the web rail, deep links, live opening reconciliation and the shared ordinary read together.
-- **Neutral:** the default `handoff_metadata` projection used by Swift keeps its summaries.
+- **Positive:** history cost becomes a checkable property of the read, as SQLite steps and rows rather than milliseconds. Long chains can be read to their start. No migration is expected.
+- **Negative:** work still grows with members. The boundary wire type gains an unresolved state that the web must merge as pages arrive. A cursor issued before this change is rejected once.
+- **Neutral:** the default `handoff_metadata` projection used by Swift keeps its summaries. It uses the same cursor, which is opaque to its callers.
 
 ## References
 
