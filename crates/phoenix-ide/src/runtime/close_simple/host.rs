@@ -161,6 +161,8 @@ impl RuntimeManager {
     }
 
     /// A participant other than the caller with a running or accepted durable turn.
+    /// A `Terminal` participant can run nothing: a turn row it still owns was
+    /// left behind when it was terminalized.
     async fn working_participants(
         &self,
         participants: &[Conversation],
@@ -169,6 +171,9 @@ impl RuntimeManager {
         let repository = self.db().workflow_repository();
         let mut blockers = Vec::new();
         for participant in participants.iter().filter(|p| p.id != caller) {
+            if matches!(participant.state, crate::state_machine::ConvState::Terminal) {
+                continue;
+            }
             let active_turn = repository
                 .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
                     participant.id.clone(),
@@ -538,4 +543,4 @@ impl WriterProbe for HostWriterProbe {
 
 #[cfg(test)]
 #[path = "host_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -1301,10 +1301,7 @@ where
             "Marking orphaned worktree conversation as Terminal"
         );
 
-        if let Err(e) = db
-            .update_conversation_state(&conv.id, &db::ConvState::Terminal)
-            .await
-        {
+        if let Err(e) = mark_orphan_terminal(db, &conv.id).await {
             tracing::error!(conv_id = %conv.id, error = %e, "Failed to mark orphan as Terminal");
             continue;
         }
@@ -1323,6 +1320,38 @@ where
     }
 
     terminalized
+}
+
+/// Terminal conversations never resume, so a durable turn the orphan still owns
+/// is failed in the same transaction that makes it Terminal.
+async fn mark_orphan_terminal(db: &Database, conversation_id: &str) -> db::DbResult<()> {
+    let repository = db.workflow_repository();
+    let Some(turn) = repository
+        .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+            conversation_id.to_string(),
+        ))
+        .await?
+    else {
+        return db
+            .update_conversation_state(conversation_id, &db::ConvState::Terminal)
+            .await;
+    };
+    repository
+        .terminalize_authoritative_turn(&phoenix_db::workflow::TerminalizeAuthoritativeTurnInput {
+            command: phoenix_workflow::TurnCommand::Fail {
+                turn_id: turn.id,
+                expected_generation: turn.generation,
+                reason: "worktree directory missing at startup".to_string(),
+            },
+            projection: Some(phoenix_db::workflow::PersistedConversationProjection {
+                state: db::ConvState::Terminal,
+                state_updated_at: chrono::Utc::now(),
+            }),
+            provider_replay_settlement:
+                phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
+        })
+        .await
+        .map(|_| ())
 }
 
 /// REQ-PROJ-034a: backfill projects whose `main_ref` is the legacy literal
@@ -1878,6 +1907,33 @@ mod reconcile_worktrees_tests {
             "worktree_path must be preserved untouched"
         );
         assert_eq!(after.cwd, wt_path, "cwd must NOT be reset to project root");
+    }
+
+    #[tokio::test]
+    async fn terminalizing_an_orphan_settles_its_live_turn() {
+        let (_git_tmp, repo_root) = init_repo();
+        let db = fresh_db().await;
+        let project = db
+            .find_or_create_project(repo_root.to_str().unwrap())
+            .await
+            .unwrap();
+        let conv_id = "orphan-with-turn";
+        let (wt_path, mode) = work_mode_at(&repo_root, conv_id, "task-orphan-turn");
+        seed_work_conv(&db, conv_id, conv_id, &wt_path, &mode, &project.id).await;
+        crate::runtime::close_simple::accept_live_turn(&db, conv_id).await;
+
+        reconcile_worktrees(&db).await;
+
+        assert!(matches!(
+            db.get_conversation(conv_id).await.unwrap().state,
+            ConvState::Terminal
+        ));
+        let owner = db
+            .workflow_repository()
+            .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(conv_id.into()))
+            .await
+            .unwrap();
+        assert!(owner.is_none(), "{owner:?}");
     }
 
     #[tokio::test]
