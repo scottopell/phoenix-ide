@@ -631,6 +631,7 @@ struct TaskApprovalCardBody: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("state.taskApprovalCard")
         .confirmationDialog(
             "Reject this task plan?",

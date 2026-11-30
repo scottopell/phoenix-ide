@@ -114,6 +114,7 @@ struct QuestionCardBody: View {
                 onDismiss()
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("state.questionCard")
     }
 
