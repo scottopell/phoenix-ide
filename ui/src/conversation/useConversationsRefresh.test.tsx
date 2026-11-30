@@ -116,6 +116,7 @@ describe('aggregate deletion event subscription', () => {
   });
 
   it('reports the Coordinator as authoritative and reads the list once when the stream opens', async () => {
+    vi.useFakeTimers();
     const instances: Array<{ onopen: (() => void) | null }> = [];
     class FakeEventSource {
       onerror: (() => void) | null = null;
@@ -135,8 +136,8 @@ describe('aggregate deletion event subscription', () => {
     const revision = getProductConversationListRevision();
     const unsubscribe = subscribeToAggregateDeletionEvents();
     instances[0]!.onopen!();
-    await waitFor(() => expect(reconciled).toHaveBeenCalledOnce());
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(reconciled).toHaveBeenCalledOnce();
     expect([...reconciled.mock.calls[0]![0] as Set<string>]).toEqual(['ember']);
     expect(getProductConversationListRevision()).toBe(revision);
     expect(list).toHaveBeenCalledOnce();
