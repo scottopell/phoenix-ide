@@ -42,7 +42,7 @@ server: "Phoenix server host" {
   direction: right
   runtime: "Rust runtime" {
     actor: "Conversation actor / tool executor\nStarts tools at resolved cwd"
-    resources: "WorkScope-owned runtime resources\nBash, terminal/tmux, browser actors"
+    resources: "WorkScope-owned runtime resources\nBash (explicit env), terminal/tmux, owner-bound browser"
     git: "Git status / diff / PR observations\nCallers select one checkout today"
   }
   database: "SQLite · persisted identity and authority" {
@@ -59,7 +59,7 @@ server: "Phoenix server host" {
     repository: "Common Git anchor <repo>/ · main-checkout example" {
       source: "Source main-checkout files · user-owned\nSelected source may instead be linked elsewhere\nNot the conversation's execution cwd"
       admin: ".git/worktrees/<entry>/\nGit administrative directory\nCreation owner-token marker" {class: owned}
-      managed: ".phoenix/worktrees/<product-id>/\nPhoenix-allocated worktree" {
+      managed: ".phoenix/worktrees/<product-id>/\nPhoenix-allocated worktree · re-runnable Close moves aside before delete" {
         class: owned
         cwd: "Conversation execution cwd = this worktree\nChecked-out files, tasks, uncommitted edits\nOne repository; no outer scope container today"
         pointer: ".git file → administrative directory"
