@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { ConversationStore } from './ConversationStore';
 
 // Defer-resolving mocks so the test can interleave a second `refreshOnce`
@@ -43,6 +43,7 @@ vi.mock('../cache', () => ({
 }));
 
 // Imported after mocks are registered.
+import { cacheDB } from '../cache';
 import { __testing } from './useConversationsRefresh';
 
 async function flushMicrotasks() {
@@ -157,5 +158,80 @@ describe('refreshOnce coalescing (REQ-SIDEBAR-CREATE-TRAILING)', () => {
     activePromises[1]!.resolve([]);
     await Promise.all([pokeA, pokeB, pokeC]);
     expect(listConversations).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('archived rows between polls', () => {
+  const row = (id: string) => ({ id, slug: id, updated_at: '2026-11-01T00:00:00Z', archived: false });
+  const gone = { ...row('old'), archived: true };
+  const serve = (active: unknown[], archived: unknown[] = [gone]) => {
+    listConversations.mockImplementation(() => Promise.resolve(active));
+    listArchivedConversations.mockImplementation(() => Promise.resolve(archived));
+  };
+  const reads = () => listArchivedConversations.mock.calls.length;
+  let store: ConversationStore;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    store = new ConversationStore();
+    serve([row('a'), row('b')]);
+    listArchivedConversations.mockClear();
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(1);
+    vi.mocked(cacheDB.syncConversations).mockClear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    listConversations.mockImplementation(() => {
+      const d = makeDeferred();
+      activePromises.push({ resolve: d.resolve, reject: d.reject });
+      return d.promise;
+    });
+    listArchivedConversations.mockImplementation(() => Promise.resolve([]));
+  });
+
+  it('reuses them for a minute of polls and keeps them in the cache', async () => {
+    for (let poll = 0; poll < 11; poll += 1) {
+      vi.advanceTimersByTime(5_000);
+      await __testing.refreshOnce(store, 'poll');
+    }
+    expect(reads()).toBe(1);
+    expect(vi.mocked(cacheDB.syncConversations).mock.lastCall![0].map((c) => c.id)).toEqual(['a', 'b', 'old']);
+    vi.advanceTimersByTime(5_000);
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(2);
+  });
+
+  it('rereads them when an active row disappears', async () => {
+    serve([row('a')], [gone, { ...row('b'), archived: true, updated_at: '2026-11-02T00:00:00Z' }]);
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(2);
+    expect(store.getSnapshot('b').conversation?.archived).toBe(true);
+  });
+
+  it('retries on the next poll when that reread fails', async () => {
+    serve([row('a')]);
+    listArchivedConversations.mockImplementation(() => Promise.reject(new Error('offline')));
+    await __testing.refreshOnce(store, 'poll');
+    serve([row('a')]);
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(3);
+  });
+
+  it('does not keep a row archived once it is active again', async () => {
+    serve([row('a'), row('b'), row('old')]);
+    await __testing.refreshOnce(store, 'poll');
+    expect(vi.mocked(cacheDB.syncConversations).mock.lastCall![0].map((c) => [c.id, c.archived])).toEqual([
+      ['a', false], ['b', false], ['old', false],
+    ]);
+  });
+
+  it('rereads them for every other refresh, including one queued behind a poll', async () => {
+    await __testing.refreshOnce(store);
+    expect(reads()).toBe(2);
+    const poll = __testing.refreshOnce(store, 'poll');
+    const queued = [__testing.refreshOnce(store, 'poll'), __testing.refreshOnce(store), __testing.refreshOnce(store, 'poll')];
+    await Promise.all([poll, ...queued]);
+    expect(reads()).toBe(3);
   });
 });
