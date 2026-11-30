@@ -203,8 +203,8 @@ struct StateDetailBody: View {
                 onApproveHere: {
                     onAction(.approveTask(handoff: .continueInCurrentConversation))
                 },
-                onApproveFresh: {
-                    onAction(.approveTask(handoff: .startFreshWorkConversation))
+                onApproveCompact: {
+                    onAction(.approveTask(handoff: .compactAndContinue))
                 })
 
         case .awaitingRecovery(let message):
@@ -394,8 +394,8 @@ struct TaskApprovalCard: View {
             onApproveHere: {
                 session.perform(.approveTask(handoff: .continueInCurrentConversation))
             },
-            onApproveFresh: {
-                session.perform(.approveTask(handoff: .startFreshWorkConversation))
+            onApproveCompact: {
+                session.perform(.approveTask(handoff: .compactAndContinue))
             })
     }
 }
@@ -410,7 +410,7 @@ struct TaskApprovalCardBody: View {
     let onReject: () -> Void
     let onFeedback: (TaskFeedback) -> Void
     let onApproveHere: () -> Void
-    let onApproveFresh: () -> Void
+    let onApproveCompact: () -> Void
 
     @State private var planExpanded = false
     @State private var showFeedbackField = false
@@ -490,8 +490,8 @@ struct TaskApprovalCardBody: View {
                 Spacer()
 
                 Menu {
-                    Button("Start here", action: onApproveHere)
-                    Button("New chat", action: onApproveFresh)
+                    Button("Continue", action: onApproveHere)
+                    Button("Compact and continue", action: onApproveCompact)
                 } label: {
                     Label("Approve…", systemImage: "checkmark")
                 }

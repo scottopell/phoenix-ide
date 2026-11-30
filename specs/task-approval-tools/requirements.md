@@ -27,7 +27,7 @@ A stopped target's pending proposal SHALL remain inspectable; Stop is not a refu
 
 WHEN new native approval effects are requested
 THE SYSTEM SHALL require explicit consequential approval, explicit `ContinueHere` placement, and the exact inspected target, occurrence and snapshot identity
-AND SHALL return a typed unsupported refusal for `StartFresh`, without substitution; HTTP fresh-start behavior SHALL remain unchanged.
+AND SHALL return a typed unsupported refusal for any other placement, without substitution.
 
 THE SYSTEM SHALL preserve existing mutation, owner, WorkScope, task lifecycle, Close and history admission
 AND SHALL re-read only the reviewed path for the reviewed kind and compare body and digest before effects

@@ -613,6 +613,14 @@ pub trait StateStore: Send + Sync {
         state_updated_at: DateTime<Utc>,
     ) -> Result<crate::db::LocalAuthorityResult<()>, String>;
 
+    /// The approved task, when `operation_id` is the compaction the user chose
+    /// while approving it.
+    async fn approved_task_for_continuation(
+        &self,
+        conv_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>, String>;
+
     async fn get_approved_task_objective(
         &self,
         conv_id: &str,
@@ -1488,6 +1496,16 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 state,
                 state_updated_at,
             )
+            .await
+    }
+
+    async fn approved_task_for_continuation(
+        &self,
+        conv_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>, String> {
+        (**self)
+            .approved_task_for_continuation(conv_id, operation_id)
             .await
     }
 
@@ -3055,6 +3073,17 @@ impl StateStore for DatabaseStorage {
             )
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn approved_task_for_continuation(
+        &self,
+        conv_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>, String> {
+        self.db
+            .approved_task_for_continuation(conv_id, operation_id)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn get_approved_task_objective(

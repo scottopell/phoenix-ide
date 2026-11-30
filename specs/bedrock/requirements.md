@@ -71,7 +71,7 @@ THE SYSTEM SHALL reject the call because task-management authority belongs to th
 
 WHEN a conversation enters AwaitingTaskApproval state
 THE SYSTEM SHALL open the prose reader with the plan content from the state
-AND present **Continue here**, **Start in new conversation**, and **Request changes / discard** actions alongside the standard annotation feedback
+AND present **Continue**, **Compact and continue**, and **Request changes / discard** actions alongside the standard annotation feedback
 
 WHEN the user sends annotation feedback
 THE SYSTEM SHALL close the prose reader
@@ -79,7 +79,7 @@ AND deliver the annotations to the agent as a user message
 AND return the conversation to its prior Open planning state
 AND the agent MAY revise the plan and call `propose_task` again
 
-WHEN the user approves the task and chooses **Continue here**
+WHEN the user approves the task and chooses **Continue**
 THE SYSTEM SHALL persist the approved task artifact according to REQ-PROJ-006
 AND SHALL approve only the same reviewed snapshot identity rather than whatever file currently exists at approval time
 AND SHALL persist one typed approved-task objective that references the normalized approved-task source record
@@ -88,26 +88,19 @@ AND keep the same Open conversation and the same `WorkScope`
 AND resume execution in that conversation without changing its mode
 AND SHALL NOT stage, commit, or write ignore configuration, and SHALL NOT create, rename, select, or delete a branch as an approval side effect
 
-WHEN the user approves the task and chooses **Start in new conversation**
-THE SYSTEM SHALL create a separate Open conversation derived from the source conversation
-AND SHALL approve only the same reviewed snapshot identity rather than whatever file currently exists at approval time
-AND provision a fresh detached-default-branch disposable worktree for the spawned conversation
-AND SHALL treat that spawned conversation as an independent ProductConversation with its own fresh `WorkScope`, not as a sub-agent attachment to the source conversation's worktree
-AND seed only the exact approved task as the spawned conversation's starting context
-AND preserve the approved task artifact independently of the source worktree's eventual closure by storing one normalized approved-task source record and by materializing the approved artifact in the spawned worktree
-AND SHALL complete that materialization before dispatching the spawned conversation's first LLM request
-AND record exactly one source relation of kind `approved_task` on the spawned conversation that points to the source conversation
-AND dispatch execution in the spawned conversation only after successful durable typed provisioning completion for that spawned ProductConversation, concrete spawned transcript conversation, attached `WorkScope`/worktree, and approved-artifact materialization
-AND leave the source conversation Open and no longer blocked in task-approval state
-AND SHALL NOT create, rename, select, or delete a branch as an approval side effect
-AND SHALL NOT copy, summarize, or inject the source conversation transcript into the spawned conversation as part of approval placement
-AND SHALL NOT dispatch the spawned conversation when provisioning finishes in an unresolved failure result
+WHEN the user approves the task and chooses **Compact and continue**
+THE SYSTEM SHALL record the approval exactly as for **Continue**
+AND SHALL durably record the chosen compaction in the same transaction, before any model request
+AND SHALL compact the conversation through the ordinary continuation and start the successor automatically, regardless of the aggregate's automatic-continuation setting
+AND SHALL keep the same ProductConversation, `WorkScope`, files, and scope-owned resources
+AND SHALL name the approved task and its task file in the committed handoff
+AND SHALL preserve the chosen compaction across retry and restart
 
 WHEN the user rejects or discards the task
 THE SYSTEM SHALL return a rejection result to the agent
 AND SHALL NOT perform any Git side effects
 
-**Rationale:** Approval is a user decision about placement and authority, not a hidden transition into branch-backed lifecycle modes. The system offers two deliberate placements — continue in the same conversation or start in a new conversation — while keeping branch ownership out of the approval contract.
+**Rationale:** Approval is a user decision about placement and authority, not a hidden transition into branch-backed lifecycle modes. Both choices stay in the same conversation and environment; they differ only in how much context the agent keeps.
 
 ---
 
@@ -121,10 +114,10 @@ AND the body SHALL be free-form markdown
 
 WHEN the user approves a taskmd task
 THE SYSTEM SHALL parse the task ID, priority, status, and slug from the filename
-AND persist the approved content so the chosen conversation placement can continue to use the exact approved task
+AND persist the approved content so continued work can use the exact approved task
 AND SHALL persist the exact approved body together with the reviewed snapshot identity that justified that approval
 
-WHEN **Continue here** approval of a taskmd task is durably recorded
+WHEN approval of a taskmd task is durably recorded
 THE SYSTEM SHALL then attempt to rename the file to `...-in-progress--{slug}.md` if its status is not already `in-progress`, with a bounded number of attempts and without overwriting another file
 AND IF the rename still fails, SHALL report it in the conversation, keep the approval valid, and continue the approved work
 
@@ -135,7 +128,7 @@ AND the agent MAY rename it to `...-done--{slug}.md` or `...-wont-do--{slug}.md`
 WHEN the task file is not taskmd-named
 THE SYSTEM SHALL treat it as a plain task brief: the display title is the body's first `# H1` (falling back to a title-cased file stem), the display priority defaults to `p2`, and there is no structured id/status/slug contract
 
-**Rationale:** The task artifact is the durable handoff, regardless of whether the user continues in the same conversation or starts a new one. taskmd metadata remains filename-based, but task approval no longer depends on creating or owning a dedicated Phoenix branch lifecycle.
+**Rationale:** The task artifact is the durable record of the plan. taskmd metadata remains filename-based, but task approval no longer depends on creating or owning a dedicated Phoenix branch lifecycle.
 
 ---
 
@@ -902,7 +895,7 @@ AND subordinate conversations, sub-agents, legacy row-only routes, and aggregate
 
 WHEN a continuation summary is committed and its latest parent transcript row enters context exhausted state
 THE SYSTEM SHALL sample the aggregate's setting exactly once in the same atomic commit
-AND SHALL durably admit automatic successor work only when the sampled setting is ON and the aggregate remains eligible for continuation
+AND SHALL durably admit automatic successor work only when the aggregate remains eligible for continuation and either the sampled setting is ON or the committed operation is the compaction the user chose while approving a task
 AND SHALL bind admitted work by identity and provenance to that exact exhausted predecessor, its persisted continuation-summary message, and one idempotent successor-opening message identity
 AND SHALL NOT copy the handoff text into the admission because the predecessor's persisted `continuation_summary` is the sole exact-text authority
 AND SHALL NOT treat a later setting change as admission for an already context-exhausted row
@@ -965,8 +958,6 @@ AND SHALL keep the user on the handoff surface when dispatch remains unsuccessfu
 AND SHALL NOT replace the original intent with later request text
 AND SHALL NOT create a second manual-send path for the same handoff
 AND SHALL NOT duplicate an opening message when an idempotent dispatch is retried
-AND SHALL require Start in new conversation provisioning to derive any Git-backed starting pin under `specs/conversation-creation/` rather than from approval state alone
-AND SHALL NOT let approval metadata publish a target conversation, target `WorkScope`, or target starting pin before creation publication commits atomically
 
 WHEN the opening handoff is persisted as the successor's message or steering entry
 THE SYSTEM SHALL atomically consume the pending dispatch intent
@@ -1145,7 +1136,7 @@ THE HandedOff state SHALL reject further user messages;
   `continued_in_conv_id`.
 
 WHEN the user approves the task while in AwaitingTaskApproval with the
-Continue here policy
+Continue policy
 THE SYSTEM SHALL record the approved task as the conversation's next objective through a typed approved-task objective value
 AND SHALL NOT stage or commit the approved task artifact
 AND SHALL durably persist typed Git-backed write authority referencing that approved-task objective against the existing attached `WorkScope` before resuming execution
@@ -1196,23 +1187,10 @@ WHILE an Explore-origin conversation has not received approved `WorkScope` autho
 THE SYSTEM SHALL retain its Restricted tool surface, sandboxed Bash policy, and prohibition on Work sub-agents
 
 WHEN the user approves the task while in AwaitingTaskApproval with the
-Start in new conversation policy
-THE SYSTEM SHALL perform the same task-approval artifact persistence
-AND create a fresh Open conversation with a fresh attached `WorkScope`
-  and worktree
-AND record exactly one visible typed source relation of kind `approved_task` on the new conversation that points to the source conversation
-AND SHALL treat that typed source relation as the sole current authority for visible provenance, deleted-source status, and source breadcrumb derivation for the spawned conversation
-AND SHALL NOT treat any legacy raw source-conversation-id field as current writer or reader authority for approved-task provenance
-AND keep the source conversation Open rather than linking it through `continued_in_conv_id`
-AND SHALL exit the source conversation from AwaitingTaskApproval once the start-fresh approval is accepted
-AND dispatch the next LLM request only in the spawned conversation
-AND SHALL gate that dispatch on successful durable typed provisioning completion for the spawned ProductConversation and its attached `WorkScope`/worktree
-AND SHALL materialize the exact approved artifact in the spawned worktree before that first dispatch
-AND seed that conversation's first LLM-visible context from the approved task brief
-  and approval metadata, excluding the source transcript
-AND SHALL treat the spawned conversation as a separate Open conversation derived from the source conversation rather than as an in-place continuation of the predecessor's runtime environment
-AND SHALL carry only the exact approved task as the derived starting context
-AND SHALL NOT dispatch the spawned conversation when provisioning ends in an unresolved failure result
+Compact and continue policy
+THE SYSTEM SHALL adopt the approval as for Continue, with the continuation request state in place of `LlmRequesting`
+AND SHALL NOT persist an approval-request obligation
+AND SHALL NOT dispatch an ordinary model request before the compaction
 
 WHEN the user provides annotation feedback while in AwaitingTaskApproval
 THE SYSTEM SHALL close the prose reader

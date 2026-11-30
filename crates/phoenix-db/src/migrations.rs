@@ -1020,6 +1020,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "question_resolutions",
         sql: include_str!("migrations/question_resolutions.sql"),
     },
+    Migration {
+        version: 195,
+        name: "approval_continuation_requests",
+        sql: include_str!("migrations/approval_continuation_requests.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17490,6 +17495,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (195, "approval_continuation_requests"),
             (194, "question_resolutions"),
             (193, "sub_agent_task_origin"),
             (192, "native_close_captured_retry_writer_observations"),
@@ -25140,7 +25146,7 @@ mod close_completion_allowance_tests {
             2
         );
 
-        assert_eq!(run_pending_migrations(&pool).await.unwrap(), 19);
+        assert_eq!(run_pending_migrations(&pool).await.unwrap(), 20);
         let migrated: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM close_original_retirement_anchors WHERE attempt_id = ?1),
                     (SELECT COUNT(*) FROM close_retirement_anchor_exclusions WHERE attempt_id = ?1)"
