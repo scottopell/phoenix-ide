@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { prepareMarkdown, usesGfmSyntax } from './prepareMarkdown';
@@ -43,5 +44,16 @@ describe('prepareMarkdown conditional GFM and disclosure-free fast path', () => 
     expect(result.stats.documentBytes).toBe(0);
     expect(result.definitions).toHaveLength(1);
     expect(result.tree).toEqual(fromMarkdown(source));
+  });
+});
+
+describe('GFM pre-filter scans', () => {
+  it('matches the backtracking definitions it replaces', () => {
+    const line = fc.array(fc.constantFrom('|', '-', 'a', '\n', '\r', '@', '%', '.', 'co', '+', '_', ' ', '1'), { maxLength: 14 }).map((parts) => parts.join(''));
+    fc.assert(fc.property(line, (text) => {
+      const expected = /(^|\n)[^\n]*\|[^\n]*\n[^\n]*-/.test(text)
+        || /(^|[^\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(text);
+      expect(usesGfmSyntax(text)).toBe(expected);
+    }), { numRuns: 5000 });
   });
 });

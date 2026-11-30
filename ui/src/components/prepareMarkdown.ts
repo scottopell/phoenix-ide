@@ -8,14 +8,26 @@ export type MarkdownMode = 'conversation' | 'standard';
 const standardBasicParser = unified().use(remarkParse);
 const standardGfmParser = unified().use(remarkParse).use(remarkGfm);
 
+/** Visits each line once; the equivalent backtracking regex is quadratic in pipes. */
+function pipeLineBeforeDashLine(text: string): boolean {
+  for (let pipe = text.indexOf('|'); pipe !== -1;) {
+    const end = text.indexOf('\n', pipe);
+    if (end === -1) return false;
+    const nextEnd = text.indexOf('\n', end + 1);
+    if (text.slice(end + 1, nextEnd === -1 ? undefined : nextEnd).includes('-')) return true;
+    pipe = text.indexOf('|', end + 1);
+  }
+  return false;
+}
+
 /** Cheap pre-filter so plain prose/code skips micromark-extension-gfm overhead. */
 export function usesGfmSyntax(text: string): boolean {
   if (text.includes('http://') || text.includes('https://') || text.includes('www.') || text.includes('mailto:') || text.includes('xmpp:')) return true;
   if (text.includes('[^')) return true;
   if (text.includes('[') && /\[[ xX]\]/.test(text)) return true;
-  if (text.includes('|') && /(^|\n)[^\n]*\|[^\n]*\n[^\n]*-/.test(text)) return true;
+  if (pipeLineBeforeDashLine(text)) return true;
   if (text.includes('~') && (/(?:^|[^~])~[^\s~](?:[^\n~]*[^\s~])?~(?:[^~]|$)/.test(text) || /~~[^\n]+~~/.test(text))) return true;
-  if (text.includes('@') && /(^|[^\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(text)) return true;
+  if (text.includes('@') && /[A-Za-z0-9._%+-]@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(text)) return true;
   return false;
 }
 
