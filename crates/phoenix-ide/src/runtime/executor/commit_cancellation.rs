@@ -199,9 +199,6 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
             .expect("retained cancellation receipt");
         let (event, receipt) = input.into_parts();
         self.cancellation_custody = CancellationCustody::Applying(cutoff);
-        // The commit has returned, but a Close leaf may still hold source custody.
-        // Keep the original cutoff serviceable until the leaf drains; only then
-        // can semantic Stop apply or publish its durable source fence.
         if self
             .cancellation_custody
             .pending_cutoff()
