@@ -728,6 +728,7 @@ pub enum ToolRoundPersistenceFault {
 /// In-memory storage for testing
 #[allow(dead_code)]
 pub struct InMemoryStorage {
+    tool_preparation_admission: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     tracking_observation_gate: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<i64>,
@@ -869,6 +870,10 @@ impl InMemoryStorage {
             .insert(conversation_id.to_owned(), policy);
     }
 
+    pub fn set_tool_preparation_admission(&self, admission: Arc<tokio::sync::Semaphore>) {
+        *self.tool_preparation_admission.lock().unwrap() = Some(admission);
+    }
+
     pub fn hold_next_tool_policy_read(
         &self,
     ) -> (
@@ -937,6 +942,7 @@ impl InMemoryStorage {
             handoff_candidates: Mutex::new(Vec::new()),
             svg_artifacts: Mutex::new(HashMap::new()),
             tool_admission_policies: Mutex::new(HashMap::new()),
+            tool_preparation_admission: Mutex::default(),
             tool_policy_read_gate: PreparationReadBarrier::default(),
             tool_scope_read_gate: PreparationReadBarrier::default(),
             self_goal_read_gate: PreparationReadBarrier::default(),
@@ -2923,7 +2929,7 @@ impl StateStore for InMemoryStorage {
         Err("local tool discovery requires the durable SQLite test store".into())
     }
     fn tool_preparation_admission(&self) -> Option<Arc<tokio::sync::Semaphore>> {
-        None
+        self.tool_preparation_admission.lock().unwrap().clone()
     }
 
     async fn load_tool_admission_policy(

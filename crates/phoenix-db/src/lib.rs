@@ -1778,8 +1778,9 @@ impl SteeringCapacityTestControl {
     }
 }
 
-/// Tool-preparation reads that may own a pool connection at once. Below the pool
-/// size, so batches queue here and leave connections for settlement.
+/// Tool-preparation reads admitted at once. A finished read's connection reaches
+/// the pool slightly after its admission, so briefly more than this many
+/// connections can be out; the rest of the pool stays available to settlement.
 pub const TOOL_PREPARATION_READS: usize = 4;
 
 pub struct Database {

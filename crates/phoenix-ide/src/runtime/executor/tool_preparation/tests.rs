@@ -715,4 +715,101 @@ async fn later_scope_read_failure_preserves_required_completion_fail_stop() {
     required_read_failure_stops_the_owning_actor(RequiredRead::Scope).await;
 }
 
+/// Serial counterpart: EUNAVAIL and deny are typed results before the cancel.
+#[tokio::test]
+async fn cancelling_after_a_serial_preparation_finished_keeps_its_result() {
+    for (command, declared, expected) in [
+        ("git status --short", false, "EUNAVAIL"),
+        ("git add -A", true, ""),
+    ] {
+        let call = bash("finished", command);
+        let mut runtime = runtime_for(call.clone()).await;
+        selected(&mut runtime, "original", &call);
+        if !declared {
+            runtime
+                .storage
+                .seed_tool_admission_policy("conv-tool-gen", ToolAvailability::all(vec![]));
+        }
+        runtime
+            .execute_effect(Effect::ExecuteTool { tool: call })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !runtime.foreground_dispatch.every_preparation_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        runtime
+            .process_event(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::UserRequested,
+            })
+            .await
+            .unwrap();
+        let event = runtime
+            .observe_tool_preparation_for_test()
+            .await
+            .unwrap()
+            .expect("the finished result is still delivered");
+        let Event::ToolComplete { result, .. } = &event else {
+            panic!("{command}: a finished result became {event:?}")
+        };
+        assert!(result.output().starts_with(expected), "{}", result.output());
+        assert!(result.is_error());
+        runtime.process_event(event).await.unwrap();
+        assert!(matches!(runtime.state, ConvState::Idle));
+        assert!(runtime.tool_executor.recorded_executions().is_empty());
+    }
+}
+
+/// Tool-server waits hold no admission: a permit's worth of preparations hung in
+/// `definitions()` must not delay another conversation's read.
+#[tokio::test]
+async fn preparations_waiting_on_tool_servers_leave_admission_to_other_batches() {
+    let admission = Arc::new(tokio::sync::Semaphore::new(
+        phoenix_db::TOOL_PREPARATION_READS,
+    ));
+    let mut hung = Vec::new();
+    for _ in 0..phoenix_db::TOOL_PREPARATION_READS {
+        let call = ToolCall::new(
+            "native",
+            ToolInput::from_name_and_value("spawn_agents", serde_json::json!({"tasks": []})),
+        );
+        let mut runtime = runtime_for(call.clone()).await;
+        selected(&mut runtime, "original", &call);
+        runtime
+            .storage
+            .set_tool_preparation_admission(Arc::clone(&admission));
+        let (entered, release) = runtime.tool_executor.hold_next_definitions();
+        runtime
+            .execute_effect(Effect::ExecuteTool { tool: call })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the preparation reaches its tool-server wait")
+            .unwrap();
+        hung.push((runtime, release));
+    }
+    let call = bash("idle", "git add -A");
+    let mut idle = runtime_for(call.clone()).await;
+    selected(&mut idle, "original", &call);
+    idle.storage
+        .set_tool_preparation_admission(Arc::clone(&admission));
+    idle.execute_effect(Effect::ExecuteTool { tool: call })
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(
+        Duration::from_secs(10),
+        idle.observe_tool_preparation_for_test(),
+    )
+    .await
+    .expect("other conversations' tool-server waits must not block this read")
+    .unwrap();
+    assert!(matches!(event, Some(Event::ToolComplete { .. })));
+    drop(hung);
+}
+
 mod read_task;

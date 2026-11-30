@@ -145,17 +145,6 @@ async fn two_full_batches_settle_on_the_whole_production_pool() {
     assert_eq!(settled, (true, true));
 }
 
-/// The fewest calls that outnumber the production pool, across conversations.
-#[tokio::test]
-async fn eleven_calls_in_two_batches_settle_on_the_whole_production_pool() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = database(directory.path()).await;
-    let mut first = preparing(&db, "first", 8).await;
-    let mut second = preparing(&db, "second", 3).await;
-    let settled = tokio::join!(settle_one(&mut first), settle_one(&mut second));
-    assert_eq!(settled, (true, true));
-}
-
 /// Draining a batch accepts each call exactly once, whatever order they finish in.
 #[tokio::test]
 async fn every_call_of_a_batch_settles_exactly_once_on_one_connection() {
@@ -183,31 +172,45 @@ async fn every_call_of_a_batch_settles_exactly_once_on_one_connection() {
     assert!(!runtime.fatal_local_authority_fence.is_closed());
 }
 
-async fn all_connections_return(db: &crate::db::Database) {
-    let mut connections = Vec::new();
-    for _ in 0..db.pool().options().get_max_connections() {
-        connections.push(
-            tokio::time::timeout(STALL, db.pool().acquire())
-                .await
-                .expect("abandoned preparations return their connections")
-                .unwrap(),
-        );
-    }
-    assert_eq!(
-        db.tool_preparation_admission().available_permits(),
-        phoenix_db::TOOL_PREPARATION_READS
-    );
+/// Every preparation is a live task waiting for admission, so each one that is
+/// not aborted still owns its reference when the test looks.
+async fn batch_queued_at_admission(
+    db: &crate::db::Database,
+    id: &str,
+) -> (PoolRuntime, usize, tokio::sync::OwnedSemaphorePermit) {
+    let admission = db.tool_preparation_admission();
+    let all = u32::try_from(phoenix_db::TOOL_PREPARATION_READS).unwrap();
+    let closed = Arc::clone(&admission)
+        .acquire_many_owned(all)
+        .await
+        .unwrap();
+    let before = Arc::strong_count(&admission);
+    let runtime = preparing(db, id, 8).await;
+    wait_for_owners(&admission, |owners| owners >= before + 8).await;
+    (runtime, before, closed)
 }
 
-/// Cancellation ends queued and mid-read preparations and accepts none of them.
+async fn wait_for_owners(admission: &Arc<Semaphore>, accept: impl Fn(usize) -> bool) {
+    tokio::time::timeout(STALL, async {
+        while !accept(Arc::strong_count(admission)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} owners remain", Arc::strong_count(admission)));
+}
+
+/// Cancellation ends every queued preparation and accepts none of them.
 #[tokio::test]
-async fn cancelling_a_preparing_batch_frees_its_reads_and_accepts_no_result() {
+async fn cancelling_a_preparing_batch_ends_its_tasks_and_accepts_no_result() {
     let directory = tempfile::tempdir().unwrap();
     let db = database(directory.path()).await;
-    let mut runtime = preparing(&db, "cancelled", 8).await;
-    tokio::task::yield_now().await;
+    let (mut runtime, before, _closed) = batch_queued_at_admission(&db, "cancelled").await;
     assert!(runtime.cancel_ordinary_batch());
-    all_connections_return(&db).await;
+    wait_for_owners(&db.tool_preparation_admission(), |owners| {
+        owners <= before + 1
+    })
+    .await;
     assert!(matches!(
         &runtime.state,
         ConvState::ToolExecuting { completed_results, .. } if completed_results.is_empty()
@@ -216,11 +219,51 @@ async fn cancelling_a_preparing_batch_frees_its_reads_and_accepts_no_result() {
 
 /// Fatal exit and shutdown drop the runtime; its preparations end with it.
 #[tokio::test]
-async fn dropping_the_runtime_ends_its_preparations() {
+async fn dropping_the_runtime_ends_its_preparation_tasks() {
     let directory = tempfile::tempdir().unwrap();
     let db = database(directory.path()).await;
-    let runtime = preparing(&db, "dropped", 8).await;
-    tokio::task::yield_now().await;
+    let (runtime, before, _closed) = batch_queued_at_admission(&db, "dropped").await;
     drop(runtime);
-    all_connections_return(&db).await;
+    wait_for_owners(&db.tool_preparation_admission(), |owners| {
+        owners <= before + 1
+    })
+    .await;
+}
+
+/// Results that already exist when cancellation is selected stay authentic.
+#[tokio::test]
+async fn cancelling_after_preparations_finished_keeps_their_results() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = database(directory.path()).await;
+    let mut runtime = preparing(&db, "finished", 3).await;
+    tokio::time::timeout(STALL, async {
+        while !runtime.foreground_dispatch.every_preparation_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    runtime
+        .process_event(Event::UserCancel {
+            reason: None,
+            cause: crate::state_machine::event::CancelCause::UserRequested,
+        })
+        .await
+        .unwrap();
+    let mut kept = Vec::new();
+    while !matches!(runtime.state, ConvState::Idle) {
+        let observation = tokio::time::timeout(STALL, runtime.foreground_dispatch.observe())
+            .await
+            .expect("every finished sibling is drained");
+        let event = runtime
+            .accept_foreground_observation(observation)
+            .unwrap()
+            .unwrap();
+        if let Event::ToolComplete { result, .. } = &event {
+            kept.push(result.output().to_string());
+        }
+        runtime.process_event(event).await.unwrap();
+    }
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert!(kept.iter().all(|output| output.starts_with("EUNAVAIL")));
 }

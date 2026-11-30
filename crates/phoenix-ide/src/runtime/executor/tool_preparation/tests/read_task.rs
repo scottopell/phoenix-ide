@@ -1,5 +1,5 @@
 //! The preparation read's own task: abort, panic, admission and pool hygiene.
-use super::super::PreparationRead;
+use super::super::{admitted_read, PreparationRead};
 use futures::FutureExt as _;
 use sqlx::Connection as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,11 +58,14 @@ async fn dropping_a_read_mid_transaction_rolls_back_and_returns_its_connection()
     let db = database(directory.path()).await;
     let (entered, reached) = oneshot::channel();
     let source = db.clone();
-    let read = PreparationRead::<()>::spawn(Some(db.tool_preparation_admission()), async move {
-        let _tx = half_written(&source).await;
-        entered.send(()).unwrap();
-        std::future::pending().await
-    });
+    let read = PreparationRead::<()>::spawn(admitted_read(
+        Some(db.tool_preparation_admission()),
+        async move {
+            let _tx = half_written(&source).await;
+            entered.send(()).unwrap();
+            std::future::pending::<Result<(), String>>().await
+        },
+    ));
     reached.await.unwrap();
     drop(read);
     assert_pool_is_clean(&db).await;
@@ -73,14 +76,18 @@ async fn a_panicking_read_reaches_its_owner_and_leaves_the_pool_clean() {
     let directory = tempfile::tempdir().unwrap();
     let db = database(directory.path()).await;
     let source = db.clone();
-    let mut read =
-        PreparationRead::<()>::spawn(Some(db.tool_preparation_admission()), async move {
+    let mut read = PreparationRead::<()>::spawn(admitted_read(
+        Some(db.tool_preparation_admission()),
+        async move {
             let _tx = half_written(&source).await;
-            panic!("preparation defect");
-        });
-    let panic = std::panic::AssertUnwindSafe(read.finish())
-        .catch_unwind()
+            assert!(std::hint::black_box(false), "preparation defect");
+            Ok::<(), String>(())
+        },
+    ));
+    let finished = std::panic::AssertUnwindSafe(read.finish()).catch_unwind();
+    let panic = tokio::time::timeout(BOUND, finished)
         .await
+        .expect("a panicked read must not leave its owner waiting")
         .expect_err("a preparation panic stays a panic of its owner");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"preparation defect"));
     assert_pool_is_clean(&db).await;
@@ -93,7 +100,7 @@ async fn a_dropped_read_runs_nothing_after_its_owner() {
     let (alive, dropped) = oneshot::channel::<()>();
     let (entered, reached) = oneshot::channel();
     let observed = Arc::clone(&after);
-    let read = PreparationRead::<()>::spawn(None, async move {
+    let read = PreparationRead::<()>::spawn(async move {
         let _alive = alive;
         entered.send(()).unwrap();
         let _ = gate.await;
@@ -114,11 +121,12 @@ async fn a_read_dropped_while_queued_never_starts_and_leaves_no_permit_behind() 
     let started = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&started);
     let (alive, dropped) = oneshot::channel::<()>();
-    let read = PreparationRead::<()>::spawn(Some(Arc::clone(&admission)), async move {
-        let _alive = alive;
-        observed.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    });
+    let read =
+        PreparationRead::<()>::spawn(admitted_read(Some(Arc::clone(&admission)), async move {
+            let _alive = alive;
+            observed.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), String>(())
+        }));
     tokio::task::yield_now().await;
     drop(read);
     assert!(tokio::time::timeout(BOUND, dropped).await.unwrap().is_err());
@@ -136,12 +144,15 @@ async fn parked_reads_queue_at_the_bound_and_leave_connections_for_everyone_else
     let mut reads: Vec<_> = (0..24)
         .map(|_| {
             let (source, holding, gate) = (db.clone(), Arc::clone(&holding), Arc::clone(&gate));
-            PreparationRead::spawn(Some(db.tool_preparation_admission()), async move {
-                let _connection = source.pool().acquire().await.unwrap();
-                holding.fetch_add(1, Ordering::SeqCst);
-                let _open = gate.acquire().await.unwrap();
-                Ok(holding.fetch_sub(1, Ordering::SeqCst))
-            })
+            PreparationRead::spawn(admitted_read(
+                Some(db.tool_preparation_admission()),
+                async move {
+                    let _connection = source.pool().acquire().await.unwrap();
+                    holding.fetch_add(1, Ordering::SeqCst);
+                    let _open = gate.acquire().await.unwrap();
+                    Ok::<_, String>(holding.fetch_sub(1, Ordering::SeqCst))
+                },
+            ))
         })
         .collect();
     tokio::time::timeout(BOUND, async {
