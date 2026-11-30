@@ -159,17 +159,10 @@ pub(super) async fn finalize(
         .ok_or(GoalDbError::Integrity("self-goal execution owner"))?;
     let state: ConvState = serde_json::from_str(&row.try_get::<String, _>("state")?)
         .map_err(|_| GoalDbError::Integrity("self-goal persisted state"))?;
-    let pending_close: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM close_obligations
-        WHERE product_conversation_id=? AND phase<>'completed')",
-    )
-    .bind(pending.owner.as_str())
-    .fetch_one(&mut **tx)
-    .await?;
     let control_current: bool = row.try_get("control_current")?;
     let refusal = if row.try_get::<String, _>("kind")? != "ordinary" {
         Some("ordinary_role_required")
-    } else if row.try_get::<String, _>("ordinary_lifecycle")? != "open" || pending_close {
+    } else if row.try_get::<String, _>("ordinary_lifecycle")? != "open" {
         Some("conversation_closed_or_closing")
     } else if !control_current || !matches!(state, ConvState::ToolExecuting { .. }) {
         Some("conversation_stopped_or_paused")

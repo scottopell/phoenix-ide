@@ -14502,7 +14502,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 .create_conversation(&id, &id, "/tmp", true, None, None)
                 .await
                 .expect("create target");
-            sqlx::query("DROP TABLE close_obligations")
+            sqlx::query("ALTER TABLE product_conversations RENAME TO broken_product_conversations")
                 .execute(state.db.pool())
                 .await
                 .expect("break admission storage");
@@ -14602,6 +14602,43 @@ pub(crate) mod hard_delete_cascade_tests {
         assert!(response.ok);
         assert!(response.no_op);
         assert!(matches!(*handle.state_rx.borrow(), ConvState::Idle));
+    }
+
+    #[tokio::test]
+    async fn cancel_endpoint_rejects_history_targets_without_side_effects() {
+        for (id, expected_error) in [("cancel-history", "target_unavailable")] {
+            let state = make_test_state().await;
+            state
+                .db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .expect("create");
+            let conversation = state.db.get_conversation(id).await.expect("load");
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(state.db.pool())
+            .await
+            .expect("mark history");
+
+            let error = cancel_conversation(State(state.clone()), Path(id.to_string()))
+                .await
+                .expect_err("lifecycle admission rejects cancellation");
+            assert!(matches!(
+                error,
+                AppError::Conflict(detail) if detail.error_type == expected_error
+            ));
+            assert!(matches!(
+                state
+                    .db
+                    .get_conversation(id)
+                    .await
+                    .expect("still present")
+                    .state,
+                ConvState::Idle
+            ));
+        }
     }
 
     #[tokio::test]
@@ -15934,6 +15971,44 @@ pub(crate) mod hard_delete_cascade_tests {
         .expect_err("decode failure must not become idempotent success");
 
         assert!(matches!(error, AppError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn chain_delete_rejects_open_aggregates_without_cleanup() {
+        for (prefix, expected_error) in [("open-chain", "target_unavailable")] {
+            let state = make_test_state().await;
+            let root_id = format!("{prefix}-a");
+            let leaf_id = format!("{prefix}-b");
+            build_chain_for_test(&state, &[&root_id, &leaf_id]).await;
+            let root_scope = conversation_scope(&state, &root_id).await;
+            let _ = state
+                .runtime
+                .bash_handles()
+                .get_or_create(&root_scope)
+                .await;
+
+            let error = crate::api::chains::delete_chain_handler(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(root_id.clone()),
+            )
+            .await
+            .expect_err("chain admission must reject delete");
+            assert!(matches!(
+                error,
+                AppError::Conflict(detail) if detail.error_type == expected_error
+            ));
+            assert!(state.db.get_conversation(&root_id).await.is_ok());
+            assert!(state.db.get_conversation(&leaf_id).await.is_ok());
+            assert!(
+                state
+                    .runtime
+                    .bash_handles()
+                    .reserve_spawn(&root_scope)
+                    .await
+                    .is_ok(),
+                "rejected chain delete must not start resource cleanup"
+            );
+        }
     }
 
     #[tokio::test]
@@ -19601,6 +19676,38 @@ mod chat_authority_tests {
     /// `POST /chat` must queue the message as a steering directive, not reject it
     /// with `AgentBusy` after a spurious `200 OK`.
     #[tokio::test]
+    async fn public_literal_chat_keeps_history_admission() {
+        for (id, expected) in [("literal-history", "target_unavailable")] {
+            let state = make_state().await;
+            state
+                .db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            let conversation = state.db.get_conversation(id).await.unwrap();
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+            let body = serde_json::json!({"text": "/spears @Cargo.toml", "message_id": "m", "expansion_policy": "literal_text"});
+            let response = public_chat_post(&state, id, &body).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(literal_chat_body(response).await["error_type"], expected);
+            assert!(state.db.get_steering_queue(id).await.unwrap().is_empty());
+            assert!(state
+                .db
+                .workflow_repository()
+                .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(id.to_string()))
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn live_llm_requesting_routes_to_steering_despite_idle_db_row() {
         let state = make_state().await;
 
@@ -21720,6 +21827,73 @@ mod handoff_capacity_api_tests {
             .unwrap()
             .continued_in_conv_id
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn continuation_admission_preserves_history_conflict_type() {
+        for (id, error_type, error) in [(
+            "continue-history",
+            "target_unavailable",
+            "Conversation is unavailable for continuation admission",
+        )] {
+            let state = make_test_state().await;
+            state
+                .db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            state
+                .db
+                .update_conversation_state(
+                    id,
+                    &ConvState::ContextExhausted {
+                        summary: "retained boundary".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            let conversation = state.db.get_conversation(id).await.unwrap();
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+            let before = state.db.get_conversation(id).await.unwrap();
+            let messages = serde_json::to_value(state.db.get_messages(id).await.unwrap()).unwrap();
+            let (status, body) = post(
+                &state,
+                id,
+                "continue",
+                serde_json::json!({
+                    "handoff": "explicit manual handoff",
+                    "message_id": "opening",
+                    "source": { "kind": "manual" },
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error_type"], error_type);
+            assert_eq!(body["error"], error);
+            let after = state.db.get_conversation(id).await.unwrap();
+            assert!(after.continued_in_conv_id.is_none());
+            assert_eq!(
+                serde_json::to_value(after.state).unwrap(),
+                serde_json::to_value(before.state).unwrap(),
+            );
+            assert_eq!(after.state_updated_at, before.state_updated_at);
+            assert_eq!(
+                serde_json::to_value(state.db.get_messages(id).await.unwrap()).unwrap(),
+                messages,
+            );
+            assert!(state
+                .db
+                .continuation_dispatch_intent(id)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[tokio::test]

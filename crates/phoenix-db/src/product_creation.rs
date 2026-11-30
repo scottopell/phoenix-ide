@@ -2373,11 +2373,6 @@ impl Database {
                  WHERE product.id = product_creation_jobs.published_product_id
                    AND product.kind = 'ordinary'
                    AND product.ordinary_lifecycle = 'open'
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM close_obligations obligation
-                 WHERE obligation.product_conversation_id = product_creation_jobs.published_product_id
-                   AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
                )",
         )
         .bind(now)
@@ -2397,10 +2392,6 @@ impl Database {
                WHERE product.id = j.published_product_id
                  AND product.kind = 'ordinary'
                  AND product.ordinary_lifecycle = 'open'
-             ) AND NOT EXISTS (
-               SELECT 1 FROM close_obligations obligation
-               WHERE obligation.product_conversation_id = j.published_product_id
-                 AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
              ) THEN 1 ELSE 0 END
              FROM product_creation_jobs j
              WHERE j.request_id = ?1",
@@ -2423,10 +2414,6 @@ impl Database {
                       WHERE product.id = j.published_product_id
                         AND product.kind = 'ordinary'
                         AND product.ordinary_lifecycle = 'open'
-                    ) AND NOT EXISTS (
-                      SELECT 1 FROM close_obligations obligation
-                      WHERE obligation.product_conversation_id = j.published_product_id
-                        AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
                     ) THEN 1 ELSE 0 END AS delivery_retryable,
                     COALESCE((SELECT json_group_array(json_object('ordinal', ordered.ordinal, 'media_type', ordered.media_type, 'data', ordered.data))
                               FROM (SELECT ordinal, media_type, data FROM product_creation_job_images
@@ -8370,11 +8357,6 @@ mod product_creation_tests {
     #[tokio::test]
     async fn delivery_completion_preserves_archived_cleanup_attention_history() {
         assert_delivery_completion_admission(Some("archived_cleanup_attention")).await;
-    }
-
-    #[tokio::test]
-    async fn delivery_completion_respects_open_close_incomplete_fence() {
-        assert_delivery_completion_admission(Some("close_incomplete")).await;
     }
 
     #[allow(clippy::too_many_lines)]

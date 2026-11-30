@@ -732,11 +732,6 @@ async fn admit_automatic_continuation_tx(
                product.kind = 'coordinator'
                OR (product.kind = 'ordinary' AND product.ordinary_lifecycle = 'open')
            )
-           AND NOT EXISTS (
-               SELECT 1 FROM close_obligations obligation
-               WHERE obligation.product_conversation_id = product.id
-                 AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
-           )
          ON CONFLICT(predecessor_conversation_id) DO NOTHING",
     )
     .bind(conversation_id)
@@ -3434,17 +3429,7 @@ impl Database {
                    AND lifecycle = 'active'
                    AND environment_kind = 'allocated_worktree'
                    AND worktree_path = ?2
-                   AND (?3 IS NULL OR NOT (worktree_id IS NOT NULL AND worktree_fingerprint = ?3))
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM close_attempt_scopes captured
-                       JOIN close_obligations obligation
-                         ON obligation.attempt_id = captured.attempt_id
-                       WHERE captured.scope = work_scopes.id
-                         AND (obligation.phase <> 'completed'
-                              OR obligation.close_outcome IN ('archived_cleanup_attention', 'close_incomplete'))
-                         AND obligation.topology_sealed = 1
-                   )",
+                   AND (?3 IS NULL OR NOT (worktree_id IS NOT NULL AND worktree_fingerprint = ?3))",
             )
             .bind(scope_id)
             .bind(path)
@@ -3475,16 +3460,6 @@ impl Database {
                    AND NOT EXISTS (
                        SELECT 1 FROM work_scopes owner
                        WHERE owner.worktree_fingerprint = ?2 AND owner.id <> ?3
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM close_attempt_scopes captured
-                       JOIN close_obligations obligation
-                         ON obligation.attempt_id = captured.attempt_id
-                       WHERE captured.scope = work_scopes.id
-                         AND (obligation.phase <> 'completed'
-                              OR obligation.close_outcome IN ('archived_cleanup_attention', 'close_incomplete'))
-                         AND obligation.topology_sealed = 1
                    )",
             )
             .bind(uuid::Uuid::new_v4().to_string())
@@ -3511,17 +3486,7 @@ impl Database {
                  WHERE id = ?1
                    AND lifecycle = 'active'
                    AND environment_kind = 'allocated_worktree'
-                   AND worktree_path = ?2
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM close_attempt_scopes captured
-                       JOIN close_obligations obligation
-                         ON obligation.attempt_id = captured.attempt_id
-                       WHERE captured.scope = work_scopes.id
-                         AND (obligation.phase <> 'completed'
-                              OR obligation.close_outcome IN ('archived_cleanup_attention', 'close_incomplete'))
-                         AND obligation.topology_sealed = 1
-                   )",
+                   AND worktree_path = ?2",
             )
             .bind(scope_id)
             .bind(path)
@@ -6088,24 +6053,6 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         };
-        let active_close: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-               SELECT 1 FROM conversations conversation
-               JOIN close_obligations obligation
-                 ON obligation.product_conversation_id = conversation.product_conversation_id
-               WHERE conversation.id = ?1
-                 AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
-             )",
-        )
-        .bind(conversation_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if active_close {
-            tx.rollback().await?;
-            return Err(DbError::CloseFoundationConflict(
-                "active Close rejects conversation deletion".to_string(),
-            ));
-        }
         let result = sqlx::query(
             "UPDATE conversation_creation_jobs
              SET status = 'deletion_pending', generation = generation + 1,
@@ -22616,6 +22563,74 @@ mod tests {
             admission.opening_authority,
             ContinuationOpeningAuthority::GeneratedPredecessorContext
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_continuation_admission_obeys_history() {
+        for conversation_id in ["auto-history"] {
+            let db = Database::open_in_memory().await.unwrap();
+            db.create_conversation(conversation_id, conversation_id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            let conversation = db.get_conversation(conversation_id).await.unwrap();
+            db.set_auto_continue_on_context_exhaustion(
+                &conversation.product_conversation_id,
+                AutoContinueOnContextExhaustion::Enabled,
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+                     WHERE id = ?1",
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let operation_id = format!("operation-{conversation_id}");
+            db.update_conversation_state(
+                conversation_id,
+                &ConvState::AwaitingContinuation {
+                    request: phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                        operation_id: operation_id.clone(),
+                        rejected_tool_calls: Vec::new(),
+                        attempt: 1,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let summary = format!("summary-{conversation_id}");
+            let content = MessageContent::continuation(&summary);
+            let message = Message {
+                origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
+                message_id: format!("summary-{conversation_id}"),
+                conversation_id: conversation_id.to_string(),
+                sequence_id: 1,
+                message_type: content.message_type(),
+                content,
+                display_data: None,
+                usage_data: None,
+                created_at: Utc::now(),
+            };
+            assert_eq!(
+                db.commit_continuation(
+                    conversation_id,
+                    &operation_id,
+                    &message,
+                    &ConvState::ContextExhausted { summary },
+                    Utc::now(),
+                )
+                .await
+                .unwrap(),
+                ContinuationCommitOutcome::Applied
+            );
+            assert!(db
+                .automatic_continuation_admission(conversation_id)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[tokio::test]
