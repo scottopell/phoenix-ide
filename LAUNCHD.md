@@ -45,6 +45,10 @@ After an attempted or uncertain candidate boundary, the candidate may have commi
 
 Restart uses a separate independent protocol-2 helper and the shared operation fence. It preserves installed binary, plist, environment, listener and deployed SHA, sends SIGHUP without unloading the socket-activated job, and verifies a new PID with the same complete identity. It does not build or read `.phoenix-ide.env`. Restart status is retained under `~/.phoenix-ide/restart/` and shown by `prod status`.
 
+## Child process environment
+
+The plist environment is the server's. Agent bash and stdio MCP servers receive only an allow-listed part of it, so a variable your tools need may be missing even though the plist has it. Add names with `PHOENIX_CHILD_ENV_PASSTHROUGH` in `.phoenix-ide.env` of the checkout you deploy from, then run an ordinary `./dev.py prod deploy`; `prod restart` keeps the installed plist. Rules and the allow-list are in the README, "Child process environment".
+
 ## Socket activation and logs
 
 The plist's `Listeners` socket uses `SockFamily=IPv4v6`, `SockProtocol=TCP`, `SockServiceName=8031`, and `SockType=stream`. Phoenix adopts the launchd socket; the startup log contains `Using launchd-provided TCP listener`. This dual-stack listener supports both loopback families and `.local` hostnames. SIGHUP begins bounded request draining, tracing flush and live Bash cleanup; launchd preserves the listener during replacement.
