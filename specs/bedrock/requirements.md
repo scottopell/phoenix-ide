@@ -740,7 +740,7 @@ Direct mode is the chat-only / non-worktree conversation shape.
 WHEN a conversation is created in Direct mode
 THE SYSTEM SHALL provide full tool access (bash, patch, all tools)
 AND set the working directory to the target directory (not a Phoenix-owned worktree)
-AND SHALL NOT include `propose_task`
+AND SHALL include `propose_task` for the parent conversation while it has an attached active `WorkScope`, without requiring a plan review before work
 AND NOT create worktrees, branches, or task files for the Direct conversation itself
 
 WHEN a database upgrade encounters a Direct conversation whose attached `WorkScope` has Restricted Explore authority
@@ -1070,7 +1070,7 @@ until a later approval or creation path attaches write capability to a
 WHEN a conversation is created for a non-git directory
 THE SYSTEM SHALL initialize the conversation as chat-only with full local
 write capability in its chosen working directory
-AND SHALL NOT provide `propose_task`
+AND SHALL provide `propose_task` under REQ-PROJ-036
 
 WHILE a conversation has read-only planning authority
 THE SYSTEM SHALL configure the tool registry with read-only settings
@@ -1086,7 +1086,7 @@ WHILE a conversation is chat-only
 THE SYSTEM SHALL configure the tool registry with full local write access
 AND that chat-only authority SHALL NOT change into Git-backed lifecycle
 ownership for the lifetime of the conversation
-AND SHALL NOT provide `propose_task`, even if the working directory happens to be inside a git
+AND SHALL provide `propose_task` under REQ-PROJ-036, whether or not the working directory is inside a git
   repository
 
 WHEN conversation execution authority changes after an approval or spawn decision
@@ -1443,7 +1443,7 @@ THE SYSTEM SHALL treat the operation as idempotent success rather than recreatin
 
 ### REQ-PROJ-033: Propose a Derived Task from an Already-Active Conversation
 
-WHILE a Git-backed conversation already has write authority
+WHILE a parent conversation already has write authority on an attached active `WorkScope`
 THE SYSTEM SHALL provide `propose_task` as the same blocking approval tool used in planning/read-only conversations
 
 WHEN the agent calls `propose_task` with a markdown file inside its allowed workspace
@@ -1456,13 +1456,10 @@ AND transition the conversation to AwaitingTaskApproval rather than leaving it r
 WHEN `propose_task` is called from a planning/read-only phase
 THE SYSTEM SHALL keep the same blocking review behavior
 
-WHEN `propose_task` is called in Direct mode
-THE SYSTEM SHALL NOT provide the tool
-
 WHEN `propose_task` is called by a sub-agent
 THE SYSTEM SHALL reject the call
 
-**Rationale:** Approved product behavior uses one blocking human-review checkpoint for all Git-backed `propose_task` calls. Write authority changes what approval can grant or preserve; it does not create a second nonblocking proposal meaning.
+**Rationale:** Approved product behavior uses one blocking human-review checkpoint for all `propose_task` calls. Write authority changes what approval can grant or preserve; it does not create a second nonblocking proposal meaning.
 
 ---
 
@@ -1474,10 +1471,12 @@ THE `propose_task` tool SHALL be available as follows:
 |-------------------------------|-------------------------|
 | Git-backed planning/read-only conversation | Blocking review path (REQ-PROJ-003 / REQ-PROJ-004) |
 | Git-backed conversation with write authority | Blocking review path (REQ-PROJ-003 / REQ-PROJ-004) |
-| Any Direct conversation | Not provided |
+| Direct parent conversation with an attached active `WorkScope` | Blocking review path (REQ-PROJ-003 / REQ-PROJ-004) |
+| Conversation without an attached `WorkScope` or workspace | Rejected |
+| Coordinator | Not provided |
 | Any sub-agent | Not provided |
 
-**Rationale:** Availability depends on whether the host conversation itself is Git-backed and therefore eligible for the one blocking approval flow. Chat-only/direct conversations and sub-agents remain excluded, even if a chat-only working directory happens to sit inside a repository.
+**Rationale:** Availability depends on whether the host parent conversation has a `WorkScope` and workspace that approval can act on. Approval performs no Git operation, so a repository is not required. The Coordinator and sub-agents remain excluded.
 
 ---
 

@@ -1454,9 +1454,9 @@ rule ParentLlmRespondsTextOnly {
     ensures: AgentDone(conversation)
 }
 
--- REQ-BED-028, REQ-PROJ-003/012: propose_task interception for every Git-backed
+-- REQ-BED-028, REQ-PROJ-003/012: propose_task interception for every
 -- parent conversation whose declared proposal-eligibility boundary says approved work
--- can land into a Git-backed target. Review is always blocking: proposal authority does
+-- can land in its attached WorkScope. Review is always blocking: proposal authority does
 -- not split by mode, and writing-capable parents do not get a parallel non-blocking path.
 rule ProposeTaskIntercepted {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
@@ -1475,8 +1475,8 @@ rule ProposeTaskIntercepted {
 
     @guidance
         -- There is exactly one blocking proposal-review authority: a sole propose_task
-        -- from a Git-backed parent that can land work through a managed worktree or an
-        -- attached WorkScope always parks in AwaitingTaskApproval.
+        -- from a parent that can land work in its attached
+        -- WorkScope always parks in AwaitingTaskApproval.
         -- At the continuation threshold ContextThresholdReachedParent still wins first,
         -- parking into awaiting_continuation with the propose_task call in
         -- rejected_tool_calls for replay after continuation.
@@ -1499,7 +1499,7 @@ rule ApprovalSnapshotMismatchRequiresRequestChanges {
 }
 
 -- REQ-PROJ-003/012: an invalid propose_task is rejected before the blocking review
--- state is entered. The same validation boundary applies to every eligible Git-backed
+-- state is entered. The same validation boundary applies to every eligible
 -- parent, so there is no competing validity authority parallel to the declared
 -- proposal-eligibility predicate.
 rule ProposeTaskInvalid {
@@ -1844,7 +1844,7 @@ rule UserApprovesTaskCurrentConversation {
     @guidance
         -- Continue resolves the blocking approval inside the same
         -- conversation. It durably establishes typed approved-task objective and
-        -- write authority on the existing Git-backed scope before resume, but does
+        -- write authority on the existing scope before resume, but does
         -- not transition product lifecycle, product mode, work-scope attachment,
         -- continuation topology, provenance, or branch/worktree state beyond the
         -- approval checkpoint itself.

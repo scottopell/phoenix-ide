@@ -10254,7 +10254,7 @@ mod tests {
     //
     // Explore parks in the blocking review path, including when an approved
     // objective has already granted write authority. Work/Branch take the fork
-    // path below; Direct is rejected even if a stale call is replayed.
+    // path below; Direct parks like Explore when it has a WorkScope.
     // ========================================================================
     mod fork_proposal {
         use super::*;
@@ -10454,26 +10454,21 @@ mod tests {
         }
 
         #[test]
-        fn direct_parks_for_approval_with_or_without_a_repository() {
-            for repository in [false, true] {
-                let (tmp, rel) = worktree_with_task();
-                if repository {
-                    std::fs::create_dir(tmp.path().join(".git")).unwrap();
-                }
-                let ctx = ctx_for(&tmp, ModeKind::Direct, Some(ModeContext::Direct));
+        fn direct_parks_for_approval() {
+            let (tmp, rel) = worktree_with_task();
+            let ctx = ctx_for(&tmp, ModeKind::Direct, Some(ModeContext::Direct));
 
-                let result = transition(
-                    &ConvState::LlmRequesting { attempt: 1 },
-                    &ctx,
-                    propose_event(&rel),
-                )
-                .expect("transition must succeed");
+            let result = transition(
+                &ConvState::LlmRequesting { attempt: 1 },
+                &ctx,
+                propose_event(&rel),
+            )
+            .expect("transition must succeed");
 
-                assert!(matches!(
-                    result.new_state,
-                    ConvState::AwaitingTaskApproval { .. }
-                ));
-            }
+            assert!(matches!(
+                result.new_state,
+                ConvState::AwaitingTaskApproval { .. }
+            ));
         }
 
         #[test]

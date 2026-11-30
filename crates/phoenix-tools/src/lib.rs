@@ -1146,14 +1146,14 @@ impl ToolRegistry {
         Ok(self)
     }
 
-    /// Create the full-write registry for a Git-backed parent conversation,
+    /// Create the full-write registry for a parent conversation,
     /// including the `propose_task` capability (REQ-PROJ-033/036).
     ///
     /// # Errors
     ///
     /// Returns an error if the supplied conversation tools conflict with a
     /// built-in tool name.
-    pub fn git_backed_writing_parent(
+    pub fn writing_parent(
         agents: Vec<phoenix_agents::AgentDefinition>,
         tools: WritingConversationTools,
     ) -> Result<Self, String> {
@@ -1162,8 +1162,8 @@ impl ToolRegistry {
             .try_with_writing_conversation_tools(tools)
     }
 
-    /// Add `propose_task` to a Git-backed parent registry. The full-write
-    /// constructor uses this to retain the blocking task-review capability
+    /// Add `propose_task` to a parent registry. Full-write constructors
+    /// use this to retain the blocking task-review capability
     /// alongside unrestricted writing tools (REQ-PROJ-033/036).
     #[must_use]
     pub fn with_propose_task(mut self) -> Self {
@@ -1696,7 +1696,7 @@ mod tests {
         // Git-backed parents with write authority retain the full suite and
         // the same blocking proposal gateway used by read-only Explore.
         let git_backed_writing =
-            names(&ToolRegistry::git_backed_writing_parent(Vec::new(), writing_tools()).unwrap());
+            names(&ToolRegistry::writing_parent(Vec::new(), writing_tools()).unwrap());
         assert!(git_backed_writing.contains("propose_task"));
         assert!(git_backed_writing.contains("search_conversations"));
         assert!(git_backed_writing.contains("send_conversation_message"));

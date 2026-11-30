@@ -95,7 +95,7 @@ disclosure: essentials visible by default, details on demand.
 | spawn_agents | Parallel task delegation to child agents | [spec](specs/subagents/executive.md) |
 | ask_user_question | Ask the user a structured multiple-choice question mid-run | [spec](specs/ask-user-question/executive.md) |
 | skill | Invoke a user-defined skill (SKILL.md instruction set) | [spec](specs/skills/executive.md) |
-| propose_task | Propose a task file (task-authoring conversations only) | — |
+| propose_task | Propose a task file for the user to review and approve | — |
 | MCP tools | Tools exposed by configured MCP servers, registered dynamically at startup | — |
 
 Use the browser from another coding harness with the standalone [phoenix-browser CLI](docs/phoenix-browser.md).

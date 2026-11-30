@@ -3708,10 +3708,8 @@ impl ToolExecutor for ToolRegistryExecutor {
 
     fn upgrade_to_work_mode(&self) {
         let registry = match self.writing_tools.clone() {
-            Some(tools) => {
-                ToolRegistry::git_backed_writing_parent(self.agent_catalog.to_vec(), tools)
-                    .expect("fresh Git-backed writing registry has no global writing capabilities")
-            }
+            Some(tools) => ToolRegistry::writing_parent(self.agent_catalog.to_vec(), tools)
+                .expect("fresh Git-backed writing registry has no global writing capabilities"),
             None => ToolRegistry::direct(self.agent_catalog.to_vec()).with_propose_task(),
         };
         let registry = self

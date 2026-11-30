@@ -2483,7 +2483,7 @@ fn approved_managed_registry(
     {
         return Ok(None);
     }
-    ToolRegistry::git_backed_writing_parent(agents, writing_tools).map(Some)
+    ToolRegistry::writing_parent(agents, writing_tools).map(Some)
 }
 
 fn sub_agent_registry_for_authority(
@@ -6502,22 +6502,14 @@ impl RuntimeManager {
                             "Attached Work child requires sub-agent runtime role".to_string()
                         );
                     }
-                    (None, ConvMode::Direct) => (
-                        ToolRegistry::direct(agent_catalog.to_vec())
-                            .with_propose_task()
-                            .try_with_writing_conversation_tools(writing_tools)?,
-                        None,
-                    ),
                     (
                         None,
-                        ConvMode::Work { .. }
+                        ConvMode::Direct
+                        | ConvMode::Work { .. }
                         | ConvMode::Branch { .. }
                         | ConvMode::DetachedApprovedTask { .. },
                     ) => (
-                        ToolRegistry::git_backed_writing_parent(
-                            agent_catalog.to_vec(),
-                            writing_tools,
-                        )?,
+                        ToolRegistry::writing_parent(agent_catalog.to_vec(), writing_tools)?,
                         None,
                     ),
                 };
