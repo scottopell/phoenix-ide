@@ -119,6 +119,12 @@
   color: var(--rail-reply-color);
 }
 
+.conversation-rail .conversation-nav-item.ask {
+  padding-inline-start: 20px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .conversation-rail .conversation-nav-item.boundary {
   color: var(--rail-reply-color);
   font-size: 11px;

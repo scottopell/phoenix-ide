@@ -9,6 +9,8 @@ export interface PillItem {
   className?: string | undefined;
   /** When true, the `active` class is applied. */
   active?: boolean | undefined;
+  /** When true, the pill stays at the strip's end edge instead of scrolling out of view. */
+  pinned?: boolean | undefined;
   /** Accessible label for the pill element. */
   ariaLabel?: string | undefined;
   /** Click handler for the pill. */
@@ -62,14 +64,16 @@ export function PillStrip({
     }
 
     const visibleLeft = bar.scrollLeft;
-    const visibleRight = visibleLeft + bar.clientWidth;
+    const pinned = bar.querySelector<HTMLElement>('.pill-pinned');
+    const covered = pinned && !pinned.contains(activePill) ? pinned.offsetWidth : 0;
+    const visibleRight = visibleLeft + bar.clientWidth - covered;
     const pillLeft = activePill.offsetLeft;
     const pillRight = pillLeft + activePill.offsetWidth;
 
     if (pillLeft < visibleLeft) {
       bar.scrollLeft = pillLeft;
     } else if (pillRight > visibleRight) {
-      bar.scrollLeft = pillRight - bar.clientWidth;
+      bar.scrollLeft = pillRight - bar.clientWidth + covered;
     }
   }, [activeItemKey]);
 
@@ -92,7 +96,7 @@ export function PillStrip({
             const onClick = item.onClick;
 
             return (
-              <span key={item.key}>
+              <span key={item.key} className={item.pinned ? 'pill-pinned' : undefined}>
                 <span
                   className={classes}
                   data-index={i}

@@ -45,6 +45,7 @@ function ConversationStrip({ items }: { items: ConversationNavItem[] }) {
       label: item.originLabel === undefined ? text : `${item.originLabel} · ${text}`,
       className: item.className,
       active: item.active,
+      pinned: item.pinned,
       ariaLabel: navItemAccessibleName(item, text),
       onClick: item.onSelect,
     };

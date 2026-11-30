@@ -52,25 +52,25 @@ describe('ConversationNav input provenance', () => {
       },
     }));
     const onJump = vi.fn();
-    const { rerender } = render(<ConversationNav chapters={buildConversationChapters(units)} activeUnitIndex={0} onJump={onJump} />);
+    const { rerender } = render(<ConversationNav chapters={buildConversationChapters(units)} activeChapterKey="human" onJump={onJump} />);
     expect(screen.getAllByRole('button')).toHaveLength(1);
     expect(screen.queryByText('Watch notification')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /User · API: Conversation event/ }));
     expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ unitIndex: 0 }));
-    rerender(<ConversationNav chapters={buildConversationChapters(JSON.parse(JSON.stringify(units)))} activeUnitIndex={0} onJump={onJump} />);
+    rerender(<ConversationNav chapters={buildConversationChapters(JSON.parse(JSON.stringify(units)))} activeChapterKey="human" onJump={onJump} />);
     expect(screen.getAllByRole('button')).toHaveLength(1);
     expect(units).toHaveLength(3);
   });
 
   it('identifies persisted reminder inputs in chapter navigation', () => {
-    render(<ConversationNav chapters={[{ unitIndex: 3, sequenceId: 4, kind: 'prompt', target: { kind: 'persisted', messageId: 'reminder-input', transcriptId: 'c' }, label: 'Inspect Safari', origin: { kind: 'scheduled_reminder', reminder_id: 'saved-id' } }]} activeUnitIndex={3} onJump={vi.fn()} />);
+    render(<ConversationNav chapters={[{ unitIndex: 3, sequenceId: 4, kind: 'prompt', target: { kind: 'persisted', messageId: 'reminder-input', transcriptId: 'c' }, label: 'Inspect Safari', origin: { kind: 'scheduled_reminder', reminder_id: 'saved-id' } }]} activeChapterKey="reminder-input" onJump={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Saved reminder saved-id: Inspect Safari' })).toHaveClass('meta');
     expect(screen.getByRole('button')).toHaveTextContent(labelled('Scheduled reminder', 'Inspect Safari'));
   });
 
   it('distinguishes channels visually and accessibly without shifting the unit jump target', () => {
     const onJump = vi.fn();
-    render(<ConversationNav chapters={chapters} activeUnitIndex={2} onJump={onJump} />);
+    render(<ConversationNav chapters={chapters} activeChapterKey="chapter-2" onJump={onJump} />);
     const api = screen.getByRole('button', { name: 'User · API: API prompt' });
     const forwarded = screen.getByRole('button', { name: 'From conversation ID source-product · transcript ID source-row: Forwarded prompt' });
     expect(api).toHaveClass('user');
@@ -129,7 +129,7 @@ describe('aggregate boundary navigation', () => {
       { kind: 'prompt', label: 'Prefix B', unitIndex: 2, sequenceId: 1, target: { kind: 'persisted', messageId: 'prompt-b', transcriptId: 'b' } },
       { kind: 'prompt', label: 'Tail C', unitIndex: 3, sequenceId: 20, target: { kind: 'persisted', messageId: 'prompt-c', transcriptId: 'c' } },
     ];
-    render(<ConversationNav chapters={chapters} historyBoundaries={boundaries} activeUnitIndex={null} onJump={vi.fn()} />);
+    render(<ConversationNav chapters={chapters} historyBoundaries={boundaries} activeChapterKey={null} onJump={vi.fn()} />);
     expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual([labelled('Unknown input', 'Prefix A'), 'Boundary A', labelled('Unknown input', 'Prefix B'), 'Context 2 · load', labelled('Unknown input', 'Tail C')]);
   });
 
@@ -137,14 +137,14 @@ describe('aggregate boundary navigation', () => {
     const boundary = { represented_successor_opening_message_id: null, message_id: 'exact-continuation', predecessor_transcript_row_id: 'predecessor', successor_transcript_row_id: 'successor', segment_ordinal: 0 };
     const jump = vi.fn();
     const boundaryJump = vi.fn();
-    const { rerender } = render(<ConversationNav chapters={[]} activeUnitIndex={null} onJump={jump} historyBoundaries={[boundary]} onJumpBoundary={boundaryJump} />);
+    const { rerender } = render(<ConversationNav chapters={[]} activeChapterKey={null} onJump={jump} historyBoundaries={[boundary]} onJumpBoundary={boundaryJump} />);
     fireEvent.keyDown(screen.getByRole('button', { name: /Load context boundary/ }), { key: 'Enter' });
     expect(boundaryJump).toHaveBeenLastCalledWith('exact-continuation');
     const loaded = buildConversationChapters([{ kind: 'continuation', key: 'exact-continuation', message: {
       message_id: 'exact-continuation', conversation_id: 'predecessor', sequence_id: 42,
       message_type: 'continuation', content: { summary: 'summary stays in the transcript disclosure' }, created_at: '', event_presentation: null,
     } }]);
-    rerender(<ConversationNav chapters={loaded} activeUnitIndex={0} onJump={jump} historyBoundaries={[boundary]} onJumpBoundary={boundaryJump} />);
+    rerender(<ConversationNav chapters={loaded} activeChapterKey={loaded[0]!.kind === 'boundary' ? loaded[0]!.messageId : null} onJump={jump} historyBoundaries={[boundary]} onJumpBoundary={boundaryJump} />);
     expect(screen.getAllByRole('button')).toHaveLength(1);
     const marker = screen.getByRole('button', { name: /Context boundary 1/ });
     expect(marker).toHaveClass('boundary', 'active');
@@ -155,4 +155,45 @@ describe('aggregate boundary navigation', () => {
     expect(jump).not.toHaveBeenCalled();
   });
 });
+});
+
+describe('ask navigation', () => {
+  const target = { kind: 'persisted' as const, messageId: 'shared', transcriptId: 'c' };
+  const prose: Chapter = { unitIndex: 1, kind: 'prose', followsUnlistedInput: false, target, label: 'Findings', sequenceId: 1 };
+  const ask = (state: 'pending' | 'answered' | 'dismissed' | 'closed'): Chapter =>
+    ({ unitIndex: 1, kind: 'ask', state, target, label: 'Which way?', sequenceId: 1 });
+
+  it.each([
+    ['pending', 'Question, waiting for an answer: Which way?'],
+    ['answered', 'Question, answered: Which way?'],
+    ['dismissed', 'Question, dismissed: Which way?'],
+    ['closed', 'Question, closed: Which way?'],
+  ] as const)('names and styles a %s ask', (state, name) => {
+    render(<ConversationNav chapters={[ask(state)]} activeChapterKey={null} onJump={vi.fn()} />);
+    const pill = screen.getByRole('button', { name });
+    expect(pill).toHaveClass('ask', `ask-${state}`);
+    expect(pill.closest('.pill-pinned') !== null).toBe(state === 'pending');
+  });
+
+  it('keeps an ask and prose of one message as two stops with one active', () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onJump = vi.fn();
+    render(<ConversationNav chapters={[prose, ask('answered')]} activeChapterKey="ask:shared" onJump={onJump} />);
+    const pills = screen.getAllByRole('button');
+    expect(pills.map((pill) => pill.classList.contains('active'))).toEqual([false, true]);
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+    fireEvent.click(pills[1]!);
+    expect(onJump).toHaveBeenCalledWith(ask('answered'));
+  });
+
+  it('orders a loaded ask with its segment, before later boundaries', () => {
+    const boundaries = [
+      { represented_successor_opening_message_id: null, message_id: 'boundary', predecessor_transcript_row_id: 'c', successor_transcript_row_id: 'd', segment_ordinal: 0 },
+    ];
+    render(<ConversationNav chapters={[ask('answered')]} historyBoundaries={boundaries} activeChapterKey={null} onJump={vi.fn()} />);
+    expect(screen.getAllByRole('button').map((pill) => pill.getAttribute('aria-label'))).toEqual([
+      'Question, answered: Which way?', 'Load context boundary 1',
+    ]);
+  });
 });

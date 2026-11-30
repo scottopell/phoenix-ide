@@ -79,6 +79,7 @@ export const productConversationScenarioDefinitions = [
   { id: 'rail-navigation', title: 'Desktop rail over 64 chapters', viewport: 'desktop', state: 'ready' },
   { id: 'rail-navigation-narrow-pane', title: 'Desktop viewport with a pane too narrow for the rail', viewport: 'desktop', state: 'ready' },
   { id: 'rail-grouping', title: 'Tool-heavy turns grouped in the rail', viewport: 'desktop', state: 'ready' },
+  { id: 'ask-navigation', title: 'Agent questions as navigation stops', viewport: 'desktop', state: 'ready' },
   { id: 'composer-focus', title: 'Composer focus ownership', viewport: 'desktop', state: 'ready' },
   { id: 'reminders-compact-due', title: 'Compact due reminder disclosure', viewport: 'mobile', state: 'ready' },
   { id: 'reminders-compact-scheduled', title: 'Compact scheduled reminder disclosure', viewport: 'mobile', state: 'ready' },

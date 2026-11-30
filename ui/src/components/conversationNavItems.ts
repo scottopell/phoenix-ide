@@ -1,10 +1,26 @@
 import { useMemo, useRef } from 'react';
 import { literalDisplayText, proseDisplayText } from './chapterDisplayText';
-import type { Chapter, ChapterKind } from '../conversation/conversationChapters';
+import { chapterKey } from '../conversation/conversationChapters';
+import type { AskState, Chapter, ChapterKind } from '../conversation/conversationChapters';
 import type { ConversationHistoryBoundaryView } from '../generated/ConversationHistoryBoundaryView';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
 
 const PROSE_TITLE = 'Assistant';
+const ASK_TITLE: Record<AskState, string> = {
+  pending: 'Question, waiting for an answer',
+  answered: 'Question, answered',
+  dismissed: 'Question, dismissed',
+  closed: 'Question, closed',
+};
+
+function chapterClassName(chapter: Chapter): string | undefined {
+  switch (chapter.kind) {
+    case 'boundary': return 'boundary';
+    case 'prose': return 'assistant';
+    case 'ask': return `ask ask-${chapter.state}`;
+    case 'prompt': return inputOriginPresentation(chapter.origin).className;
+  }
+}
 
 export interface ConversationNavSource {
   /** Whole-conversation chapters (prompts + significant prose), in render
@@ -13,9 +29,9 @@ export interface ConversationNavSource {
   chapters: Chapter[];
   historyBoundaries?: ConversationHistoryBoundaryView[] | undefined;
   onJumpBoundary?: ((messageId: string) => void) | undefined;
-  /** `unitIndex` of the chapter currently in view (scroll-spy), or null when
+  /** `chapterKey` of the chapter currently in view (scroll-spy), or null when
    *  none is resolved. Applies the active styling. */
-  activeUnitIndex: number | null;
+  activeChapterKey: string | null;
   onJump: (chapter: Chapter) => void;
 }
 
@@ -32,10 +48,10 @@ interface NavItemBase {
     | { kind: 'prefix'; prefix: string }
     /** Complete name that replaces the text (context boundaries). */
     | { kind: 'name'; name: string };
+  /** Kept in view by the strip wherever it is scrolled. */
+  pinned: boolean;
   className: string | undefined;
   active: boolean;
-  /** Virtual transcript index; undefined for a boundary that is not loaded. */
-  unitIndex: number | undefined;
   onSelect: () => void;
 }
 
@@ -68,7 +84,7 @@ function useDisplayTexts(chapters: Chapter[]): Map<Chapter, string> {
 }
 
 /** The single item model shared by the strip and the rail. */
-export function useConversationNavItems({ chapters, activeUnitIndex, onJump, historyBoundaries, onJumpBoundary }: ConversationNavSource): ConversationNavItem[] {
+export function useConversationNavItems({ chapters, activeChapterKey, onJump, historyBoundaries, onJumpBoundary }: ConversationNavSource): ConversationNavItem[] {
   const orderByKey = useMemo(() => {
     const ordinals = new Map<string, number>();
     const order = new Map<string, number>();
@@ -80,7 +96,7 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
     for (const chapter of chapters) {
       if (chapter.kind === 'boundary' || chapter.target.kind === 'pending') continue;
       const ordinal = chapter.target.transcriptId ? ordinals.get(chapter.target.transcriptId) : undefined;
-      if (ordinal !== undefined) order.set(chapter.target.messageId, ordinal * 2);
+      if (ordinal !== undefined) order.set(chapterKey(chapter), ordinal * 2);
     }
     return order;
   }, [chapters, historyBoundaries]);
@@ -97,25 +113,25 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
         originLabel: undefined,
         origin: undefined,
         accessible: { kind: 'name', name: `Load context boundary ${boundary.segment_ordinal + 1}` },
+        pinned: false,
         className: 'boundary',
         active: false,
-        unitIndex: undefined,
         onSelect: () => onJumpBoundary?.(boundary.message_id),
       })),
       ...chapters.map((chapter): ConversationNavItem => {
         const origin = chapter.kind === 'prompt' ? inputOriginPresentation(chapter.origin) : null;
         return {
-          key: chapter.kind === 'boundary' ? chapter.messageId : chapter.target.kind === 'persisted' ? chapter.target.messageId : `pending-${chapter.unitIndex}`,
+          key: chapterKey(chapter),
           ...(chapter.kind === 'prose' ? { kind: chapter.kind, followsUnlistedInput: chapter.followsUnlistedInput } : { kind: chapter.kind }),
           text: textByChapter.get(chapter)!,
           origin: chapter.kind === 'boundary' ? undefined : origin?.label ?? PROSE_TITLE,
           originLabel: origin && origin.className === 'meta' ? origin.label : undefined,
           accessible: chapter.kind === 'boundary'
             ? { kind: 'name', name: `Context boundary ${(historyBoundaries?.find(boundary => boundary.message_id === chapter.messageId)?.segment_ordinal ?? chapters.filter(candidate => candidate.kind === 'boundary' && candidate.unitIndex < chapter.unitIndex).length) + 1}` }
-            : { kind: 'prefix', prefix: origin?.title ?? PROSE_TITLE },
-          className: chapter.kind === 'boundary' ? 'boundary' : chapter.kind === 'prose' ? 'assistant' : origin?.className,
+            : { kind: 'prefix', prefix: chapter.kind === 'ask' ? ASK_TITLE[chapter.state] : origin?.title ?? PROSE_TITLE },
+          pinned: chapter.kind === 'ask' && chapter.state === 'pending',
+          className: chapterClassName(chapter),
           active: false,
-          unitIndex: chapter.unitIndex,
           onSelect: () => chapter.kind === 'boundary' && chapter.messageId && onJumpBoundary
             ? onJumpBoundary(chapter.messageId) : onJump(chapter),
         };
@@ -125,8 +141,8 @@ export function useConversationNavItems({ chapters, activeUnitIndex, onJump, his
   );
   // Only the active item gets a new identity.
   return useMemo(
-    () => activeUnitIndex === null ? inactive : inactive.map((item) => item.unitIndex === activeUnitIndex ? { ...item, active: true } : item),
-    [inactive, activeUnitIndex],
+    () => activeChapterKey === null ? inactive : inactive.map((item) => item.key === activeChapterKey ? { ...item, active: true } : item),
+    [inactive, activeChapterKey],
   );
 }
 

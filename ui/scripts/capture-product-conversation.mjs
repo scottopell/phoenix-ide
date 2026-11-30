@@ -926,6 +926,42 @@ async function assertStatusLineLayers(page, id, outDir) {
   journeys.push(`${id}: process inspector covers the status line at 1100px; Escape from the body closes details and reaches no window shortcut`);
 }
 
+async function assertAskNavigation(page, viewport, outDir, theme) {
+  if (viewport.isMobile && viewport.width !== 390) return;
+  for (const [width, height] of viewport.isMobile ? [[390, 844]] : [[1024, 768], [1100, 800], [1600, 1000]]) {
+    await page.setViewportSize({ width, height });
+    const surface = width <= 1024 ? 'strip' : 'rail';
+    await page.waitForFunction(expected => document.querySelector('.conversation-panes')?.dataset.navSurface === expected, surface);
+    await page.waitForFunction(() => document.querySelector('#conversation-nav [data-active="true"]') && document.querySelector('.ask-pending'));
+    const observed = await page.evaluate(() => {
+      const nav = document.querySelector('#conversation-nav').getBoundingClientRect();
+      const pending = document.querySelector('.ask-pending').getBoundingClientRect();
+      return {
+        asks: [...document.querySelectorAll('.conversation-nav-item.ask')].map(item => item.className.match(/ask-(\w+)/)[1]),
+        active: document.querySelectorAll('#conversation-nav [data-active="true"]').length,
+        pendingInside: pending.left >= nav.left - 1 && pending.right <= nav.right + 1 && pending.top >= nav.top - 1 && pending.bottom <= nav.bottom + 1,
+        rejected: document.querySelector('#conversation-nav').textContent.includes('must not be a stop'),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    if (observed.asks.join() !== 'closed,dismissed,answered,pending' || observed.active !== 1 || !observed.pendingInside || observed.rejected || observed.overflow) {
+      throw new Error(`ask-navigation/${width}: ${JSON.stringify(observed)}`);
+    }
+    // The active stop changed with the viewport; its colour transition is not the settled style.
+    await page.evaluate(() => Promise.all(document.getAnimations().filter(item => item instanceof CSSTransition).map(item => item.finished.catch(() => {}))));
+    await page.screenshot({ path: `${outDir}/ask-navigation--${width}x${height}--${theme}.png` });
+    if (surface === 'strip') {
+      const stays = await page.locator('#conversation-nav').evaluate(nav => {
+        nav.scrollLeft = 0;
+        return document.querySelector('.ask-pending').getBoundingClientRect().right <= nav.getBoundingClientRect().right + 1;
+      });
+      if (!stays) throw new Error(`ask-navigation/${width}: pending question scrolled out of the strip`);
+      await page.screenshot({ path: `${outDir}/ask-navigation--${width}x${height}--${theme}--strip-start.png` });
+    }
+  }
+  journeys.push(`ask-navigation/${viewport.name}: four ask states, one active stop, rejected ask absent, pending ask visible on load`);
+}
+
 async function assertSubAgentOpening(page, viewport, outDir, theme) {
   const nav = page.locator('#conversation-nav');
   await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 1);
@@ -1106,6 +1142,7 @@ runSurfaceCapture({
     if (id === 'inline-message-reactions' && !viewport.isMobile) await assertReactionsOverRail(page, id, theme);
     if (id === 'rail-grouping') { await assertRailGrouping(page, id, viewport, outDir, theme); return false; }
     if (id === 'rail-navigation' || id === 'rail-navigation-narrow-pane') { await assertNavigationSurface(page, id, viewport, outDir, theme); return false; }
+    if (id === 'ask-navigation') { await assertAskNavigation(page, viewport, outDir, theme); return false; }
     if (id === 'sub-agent-opening') { await assertTranscriptGeometry(page, id, viewport, theme); await assertSubAgentOpening(page, viewport, outDir, theme); return false; }
     if (!['loading', 'error'].includes(id)) await assertTranscriptGeometry(page, id, viewport, theme);
     await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--${theme}--initial.png`, fullPage: true });
