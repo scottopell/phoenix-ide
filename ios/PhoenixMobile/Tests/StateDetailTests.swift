@@ -258,6 +258,21 @@ final class StateDetailTests: XCTestCase {
         }
     }
 
+    /// The card knows its height before it has been laid out or shown, so a
+    /// card that replaces another is never at zero height.
+    func testACardHasItsHeightBeforeItsFirstLayout() {
+        for (content, available, expected) in [
+            (100, 400, 100), (900, 400, 200), (900, 200, 120), (900, .infinity, 900),
+        ] as [(CGFloat, CGFloat, CGFloat)] {
+            let card = BoundedStateCard(availableHeight: available) {
+                Color.gray.frame(height: content)
+            }
+            let size = UIHostingController(rootView: card)
+                .sizeThatFits(in: CGSize(width: 320, height: 10_000))
+            XCTAssertEqual(size.height, expected, accuracy: 1, "\(content) in \(available)")
+        }
+    }
+
     /// Nothing but the reveal moves this card: it holds no text field.
     func testTheFocusedFieldIsRevealedAndStaysRevealedWhenTheCardShrinks() throws {
         struct Content: View {

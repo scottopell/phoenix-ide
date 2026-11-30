@@ -202,8 +202,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     func testExpandedPlanAtTheLargestSizeScrollsToItsControls() {
         launchFixture(.boundedCard, contentSize: Self.largestSize)
-        XCTAssertTrue(element("fixture.card.plan").waitForExistence(timeout: 10))
-        element("fixture.card.plan").tap()
+        showCard("plan")
         let expand = app.buttons["Show full plan"]
         XCTAssertTrue(expand.waitForExistence(timeout: 5))
         // Otherwise these may still be the previous card's heights.
@@ -221,11 +220,23 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     // MARK: - Bounded card steps
 
+    /// Tells a tap that did not land from a card that is not shown.
+    private func showCard(_ name: String) {
+        let button = element("fixture.card.\(name)")
+        XCTAssertTrue(button.waitForExistence(timeout: 10))
+        button.tap()
+        let label = element("fixture.cardHeights")
+        XCTAssertTrue(
+            eventually { label.label.hasPrefix(name + " ") },
+            "the tap on \(name) did not select it: \(label.label)")
+    }
+
     private func enterQuestionAnswers() {
-        XCTAssertTrue(element("fixture.card.question").waitForExistence(timeout: 10))
-        element("fixture.card.question").tap()
+        showCard("question")
         let option = app.buttons["Only, The only choice"]
-        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            option.waitForExistence(timeout: 5),
+            "\(element("fixture.cardHeights").label)\n\(app.debugDescription)")
         option.tap()
         app.buttons["Other…"].tap()
         let field = element("state.questionOther")
@@ -244,8 +255,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     }
 
     private func enterFeedback() {
-        XCTAssertTrue(element("fixture.card.shortPlan").waitForExistence(timeout: 10))
-        element("fixture.card.shortPlan").tap()
+        showCard("shortPlan")
         XCTAssertTrue(app.buttons["Request changes"].waitForExistence(timeout: 5))
         app.buttons["Request changes"].tap()
         let field = element("state.taskFeedback")
@@ -277,7 +287,9 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     }
 
     private func cardHeights() -> (shown: Int, content: Int) {
-        let parts = element("fixture.cardHeights").label.split(separator: "/").compactMap { Int($0) }
+        let shown = element("fixture.cardHeights").label
+        let parts = (shown.split(separator: " ").last ?? "").split(separator: "/").compactMap { Int($0) }
+        XCTAssertEqual(parts.count, 2, "unreadable heights: \(shown)")
         return parts.count == 2 ? (parts[0], parts[1]) : (0, 0)
     }
 

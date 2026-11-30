@@ -105,15 +105,14 @@ extension EnvironmentValues {
 struct BoundedStateCard<Content: View>: View {
     let availableHeight: CGFloat
     @ViewBuilder let content: () -> Content
-    @State private var contentHeight: CGFloat = 0
     @State private var focusedField: AnyHashable?
 
-    static func height(content: CGFloat, available: CGFloat) -> CGFloat {
-        min(content, max(120, available * 0.5))
+    static func limit(available: CGFloat) -> CGFloat {
+        max(120, available * 0.5)
     }
 
-    private var height: CGFloat {
-        Self.height(content: contentHeight, available: availableHeight)
+    static func height(content: CGFloat, available: CGFloat) -> CGFloat {
+        min(content, limit(available: available))
     }
 
     var body: some View {
@@ -126,11 +125,15 @@ struct BoundedStateCard<Content: View>: View {
                             key: StateCardHeightKey.self, value: geometry.size.height)
                     })
             }
-            .frame(height: height)
             .scrollBounceBehavior(.basedOnSize)
-            .onPreferenceChange(StateCardHeightKey.self) { contentHeight = $0 }
+            // A ScrollView's ideal height is its content's, so the card has its
+            // height in the first layout pass, without measuring itself.
+            .frame(maxHeight: Self.limit(available: availableHeight))
+            .fixedSize(horizontal: false, vertical: true)
+            .background(GeometryReader { geometry in
+                Color.clear.onChange(of: geometry.size.height) { reveal(proxy) }
+            })
             .onChange(of: focusedField) { reveal(proxy) }
-            .onChange(of: height) { reveal(proxy) }
         }
     }
 

@@ -415,7 +415,9 @@ struct FixtureBoundedCardScreen: View {
                         #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
                 .accessibilityIdentifier("fixture.hideKeyboard")
-                Text("\(Int(cardHeight.rounded()))/\(Int(contentHeight.rounded()))")
+                // Verbatim: a localized number has a separator from 1,000 on.
+                Text(verbatim:
+                    "\(card.rawValue) \(Int(cardHeight.rounded()))/\(Int(contentHeight.rounded()))")
                     .accessibilityIdentifier("fixture.cardHeights")
             }
             .font(.system(size: 12))
