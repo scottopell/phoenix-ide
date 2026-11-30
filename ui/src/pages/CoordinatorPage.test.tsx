@@ -170,7 +170,9 @@ describe('CoordinatorPage', () => {
         },
       });
       renderPage();
-      expect(await screen.findByText('Successor dispatch could not be accepted.')).toBeVisible();
+      const failure = await screen.findByText('Successor dispatch could not be accepted.');
+      // The disclosures open in effects that run after the text commits.
+      await waitFor(() => expect(failure).toBeVisible());
       expect(screen.getByRole('button', { name: /^Details/ })).toHaveAttribute('aria-expanded', 'true');
     });
   });
