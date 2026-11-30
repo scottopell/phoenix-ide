@@ -151,6 +151,8 @@ enum MarkdownTextCache {
     static let limit: Void = {
         strings.totalCostLimit = 8 * 1024 * 1024
         sizes.countLimit = 8_192
+        // A key keeps its text.
+        sizes.totalCostLimit = 8 * 1024 * 1024
     }()
 
     static func removeAll() {
@@ -179,7 +181,7 @@ enum MarkdownTextCache {
         if let hit = sizes.object(forKey: key) { return hit.cgSizeValue }
         measureCount += 1
         let size = MarkdownLayout.measure(attributed(text, role, metrics), width: width)
-        sizes.setObject(NSValue(cgSize: size), forKey: key)
+        sizes.setObject(NSValue(cgSize: size), forKey: key, cost: text.string.utf16.count * 2)
         return size
     }
 
@@ -259,6 +261,16 @@ enum MarkdownCodeSize {
 
     @MainActor
     static func size(_ text: String, _ metrics: MarkdownMetrics) -> CGSize {
+        // TextKit ends a line at more than a line feed. Such text is rare, and
+        // what is drawn of it is bounded, so it is measured.
+        if text.utf16.contains(where: { MarkdownBounds.isLineEnd($0) && $0 != 0x0A }) {
+            let measured = MarkdownLayout.measure(
+                MarkdownTextCache.attributed(
+                    MarkdownText(string: text), MarkdownRole(kind: .code), metrics),
+                width: 1_000_000)
+            return CGSize(
+                width: measured.width + 1, height: max(measured.height, lineHeight(metrics)))
+        }
         let font = font(metrics)
         let advance = advance(metrics)
         var lines = 1

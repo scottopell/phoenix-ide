@@ -1,8 +1,28 @@
 import SwiftUI
 import UIKit
 
-/// Draws inline code in a rounded box.
-final class MarkdownLayoutManager: NSLayoutManager {
+/// Draws inline code in a rounded box, and all text in its one container.
+final class MarkdownLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
+    override init() {
+        super.init()
+        delegate = self
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        delegate = self
+    }
+
+    func layoutManager(
+        _ layoutManager: NSLayoutManager,
+        shouldUse action: NSLayoutManager.ControlCharacterAction,
+        forControlCharacterAt index: Int
+    ) -> NSLayoutManager.ControlCharacterAction {
+        // A form feed would move what follows to the next container, and there
+        // is none.
+        action.contains(.containerBreak) ? .zeroAdvancement : action
+    }
+
     override func drawBackground(forGlyphRange glyphs: NSRange, at origin: CGPoint) {
         super.drawBackground(forGlyphRange: glyphs, at: origin)
         guard let storage = textStorage, let container = textContainers.first else { return }
@@ -43,9 +63,16 @@ enum MarkdownLayout {
         container.size = CGSize(width: width, height: .greatestFiniteMagnitude)
         storage.setAttributedString(text)
         layout.ensureLayout(for: container)
-        let used = layout.usedRect(for: container)
+        let height = layout.usedRect(for: container).height
+        // Right-to-left lines lie at the far edge of the container, so what the
+        // lines cover together can be as wide as it is.
+        var width: CGFloat = 0
+        let glyphs = layout.glyphRange(for: container)
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in
+            width = max(width, used.width)
+        }
         storage.setAttributedString(NSAttributedString())
-        return CGSize(width: ceil(used.maxX), height: ceil(used.height))
+        return CGSize(width: ceil(width), height: ceil(height))
     }
 }
 
@@ -81,6 +108,14 @@ extension EnvironmentValues {
 
 /// A text view that only shows, selects and copies plain text.
 final class MarkdownTextView: UITextView {
+    /// Added to the traits the text view computes, which change over time.
+    var isHeading = false
+
+    override var accessibilityTraits: UIAccessibilityTraits {
+        get { isHeading ? super.accessibilityTraits.union(.header) : super.accessibilityTraits }
+        set { super.accessibilityTraits = newValue }
+    }
+
     override func copy(_ sender: Any?) {
         guard selectedRange.length > 0 else { return }
         UIPasteboard.general.string = (text as NSString).substring(with: selectedRange)
@@ -104,6 +139,9 @@ struct SelectableTextBlock: UIViewRepresentable {
         case fill
         /// Exactly this size, for text that does not wrap to the screen.
         case fixed(CGSize)
+        /// As large as offered; the text scrolls in it, and only what is seen is
+        /// laid out.
+        case scrolls
     }
 
     let text: MarkdownText
@@ -130,7 +168,8 @@ struct SelectableTextBlock: UIViewRepresentable {
         let view = MarkdownTextView(frame: .zero, textContainer: container)
         view.isEditable = false
         view.isSelectable = true
-        view.isScrollEnabled = false
+        view.isScrollEnabled = sizing == .scrolls
+        view.layoutManager.allowsNonContiguousLayout = sizing == .scrolls
         view.backgroundColor = .clear
         view.textContainerInset = .zero
         view.dataDetectorTypes = []
@@ -153,13 +192,10 @@ struct SelectableTextBlock: UIViewRepresentable {
         if coordinator.content?.isSame(as: content) != true {
             coordinator.content = content
             coordinator.assignments += 1
-            view.attributedText = content.attributed
+            view.attributedText = sizing == .scrolls ? content.wrapped : content.attributed
         }
         view.accessibilityLabel = label
-        switch role.kind {
-        case .heading, .headerCell: view.accessibilityTraits.insert(.header)
-        case .body, .code, .cell: view.accessibilityTraits.remove(.header)
-        }
+        if case .heading = role.kind { view.isHeading = true } else { view.isHeading = false }
     }
 
     func sizeThatFits(
@@ -168,6 +204,8 @@ struct SelectableTextBlock: UIViewRepresentable {
         switch sizing {
         case .fixed(let size):
             return size
+        case .scrolls:
+            return proposal.replacingUnspecifiedDimensions()
         case .fill:
             guard let width = proposal.width, width > 0, width.isFinite else { return nil }
             return CGSize(
@@ -187,6 +225,22 @@ struct SelectableTextBlock: UIViewRepresentable {
             func isSame(as other: Content) -> Bool {
                 role == other.role && metrics == other.metrics && alignment == other.alignment
                     && text.isSame(as: other.text)
+            }
+
+            /// For a view that scrolls, in which a line of code wraps too.
+            @MainActor var wrapped: NSAttributedString {
+                let shared = attributed
+                guard role.kind == .code, shared.length > 0,
+                      let base = shared.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
+                        as? NSParagraphStyle,
+                      let style = base.mutableCopy() as? NSMutableParagraphStyle
+                else { return shared }
+                style.lineBreakMode = .byCharWrapping
+                let wrapped = NSMutableAttributedString(attributedString: shared)
+                wrapped.addAttribute(
+                    .paragraphStyle, value: style,
+                    range: NSRange(location: 0, length: wrapped.length))
+                return wrapped
             }
 
             @MainActor var attributed: NSAttributedString {
@@ -217,7 +271,13 @@ struct SelectableTextBlock: UIViewRepresentable {
         func textView(
             _ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction
         ) -> UIAction? {
-            guard case .link(let url) = textItem.content, isLink(url) else { return nil }
+            guard case .link(let url) = textItem.content else { return nil }
+            return action(for: url)
+        }
+
+        /// Opens `url` if this text links to it.
+        func action(for url: URL) -> UIAction? {
+            guard isLink(url) else { return nil }
             return UIAction { [weak self] _ in self?.open(url) }
         }
 

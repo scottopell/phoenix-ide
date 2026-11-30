@@ -115,7 +115,10 @@ struct MarkdownRowView: View, Equatable {
     static let indentedDepth = 6
 
     static func == (a: Self, b: Self) -> Bool {
-        a.row == b.row && a.previous?.kind == b.previous?.kind
+        a.row == b.row
+            // `==` takes canonically equivalent strings for equal.
+            && zip(a.row.texts, b.row.texts).allSatisfy { $0.isSame(as: $1) }
+            && a.previous?.kind == b.previous?.kind
             && a.previous?.containers == b.previous?.containers
             && a.next?.containers == b.next?.containers
             && a.startsNotes == b.startsNotes
@@ -195,15 +198,27 @@ struct MarkdownRowView: View, Equatable {
         return spoken.isEmpty ? nil : spoken.joined(separator: ", ")
     }
 
+    @ViewBuilder
+    private func prose(_ text: MarkdownText, _ kind: MarkdownRole.Kind) -> some View {
+        let role = MarkdownRole(kind: kind, muted: muted)
+        if let shown = MarkdownBounds.prefix(text, role, metrics) {
+            VStack(alignment: .leading, spacing: 0) {
+                SelectableTextBlock(text: shown, role: role, label: label)
+                MarkdownShowAllButton(text: text, role: role)
+            }
+        } else {
+            SelectableTextBlock(text: text, role: role, label: label)
+        }
+    }
+
     @ViewBuilder private var leaf: some View {
         switch row.kind {
         case .paragraph(let text):
-            SelectableTextBlock(text: text, role: MarkdownRole(kind: .body, muted: muted), label: label)
+            prose(text, .body)
         case .heading(let level, let text):
-            SelectableTextBlock(
-                text: text, role: MarkdownRole(kind: .heading(level), muted: muted), label: label)
+            prose(text, .heading(level))
         case .source(let text):
-            SelectableTextBlock(text: text, role: MarkdownRole(kind: .body, muted: muted), label: label)
+            prose(text, .body)
         case .code(_, let text):
             MarkdownCodeBlock(text: text, metrics: metrics, label: label)
         case .table(let table):
@@ -249,9 +264,11 @@ struct MarkdownItemLayout<Content: View>: View {
                     .fixedSize()
                     .padding(.trailing, metrics.space(6))
                     .frame(minWidth: indents ? metrics.space(24) : 0, alignment: .trailing)
+                    .accessibilityHidden(true)
                 if let task = marker.task {
                     Image(systemName: task ? "checkmark.square.fill" : "square")
                         .padding(.trailing, metrics.space(6))
+                        .accessibilityHidden(true)
                 }
             } else {
                 Color.clear.frame(width: indents ? metrics.space(24) : 0, height: 1)
@@ -297,8 +314,20 @@ struct MarkdownCodeBlock: View {
     let label: String?
 
     var body: some View {
+        let role = MarkdownRole(kind: .code)
+        if let shown = MarkdownBounds.prefix(text, role, metrics) {
+            VStack(alignment: .leading, spacing: 0) {
+                box(shown)
+                MarkdownShowAllButton(text: text, role: role)
+            }
+        } else {
+            box(text)
+        }
+    }
+
+    private func box(_ text: MarkdownText) -> some View {
         let size = MarkdownCodeSize.size(text.string, metrics)
-        ScrollView(.horizontal) {
+        return ScrollView(.horizontal) {
             SelectableTextBlock(
                 text: text, role: MarkdownRole(kind: .code), sizing: .fixed(size), label: label)
                 .padding(metrics.space(12))

@@ -123,7 +123,15 @@ final class MarkdownRowsTests: XCTestCase {
         check("- >\n\n  text", ["- > empty", "~ p 0:text"])
         check("- a\n- >\n- b", ["- p 0:a", "- > empty", "- p 1:b"])
         check("3. >\n4. b", ["3. > empty", "4. p 0:b"])
-        check("> >\n>\n> a", ["> > empty", "> p 0:a"])
+        check("> >\n>\n> a", ["> > empty", ". p 0:a"])
+    }
+
+    func testAnEmptyQuoteKeepsItsListOpen() {
+        let opens = rows("- >\n- b").map { row -> Bool in
+            guard case .item(_, _, _, let opens)? = row.containers.first else { return false }
+            return opens
+        }
+        XCTAssertEqual(opens, [true, false])
     }
 
     /// The task box of an item whose only content is an empty quote, which the

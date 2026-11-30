@@ -87,7 +87,7 @@ struct MarkdownContent: Equatable, Sendable {
         case .rule: add(.rule, containers)
         case .quote(let blocks):
             // An empty quote still carries the marker of the item around it.
-            if blocks.isEmpty { add(.empty, containers + [.quote]) }
+            if blocks.isEmpty { add(.empty, containers + [.quote(starts: true)]) }
             for (index, block) in blocks.enumerated() {
                 append(
                     block,

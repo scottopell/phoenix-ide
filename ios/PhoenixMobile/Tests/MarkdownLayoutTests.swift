@@ -143,7 +143,10 @@ final class MarkdownLayoutTests: XCTestCase {
         let host = Host(MarkdownView(content: content("```\n\(line)\n```")), width: 320)
         let scroll = try XCTUnwrap(host.scrollViews.first)
         XCTAssertLessThanOrEqual(scroll.bounds.width, 320)
-        XCTAssertGreaterThan(scroll.contentSize.width, 20_000)
+        XCTAssertGreaterThan(scroll.contentSize.width, 1_000)
+        let shown = try XCTUnwrap(host.textViews.first)
+        XCTAssertLessThanOrEqual(shown.bounds.width, MarkdownBounds.size + 20)
+        XCTAssertTrue(line.hasPrefix(shown.text))
         XCTAssertEqual(
             host.controller.sizeThatFits(in: CGSize(width: 320, height: 1_000_000)).width, 320,
             accuracy: 1)
@@ -164,6 +167,102 @@ final class MarkdownLayoutTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Every line end TextKit knows, in a view of the claimed size.
+    func testNoLineEndOrFormFeedHidesText() throws {
+        for end in ["\n", "\u{B}", "\u{C}", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let string = "one\(end)two\(end)three"
+            for kind in [MarkdownRole.Kind.code, .body] {
+                let text = MarkdownText(string: string, spans: [], blockIndex: 0)
+                let metrics = MarkdownMetrics(.large, legibility: nil)
+                let role = MarkdownRole(kind: kind)
+                let size = kind == .code
+                    ? MarkdownCodeSize.size(string, metrics)
+                    : MarkdownTextCache.size(text, role, metrics, width: 300)
+                let host = Host(
+                    SelectableTextBlock(text: text, role: role, sizing: .fixed(size)), width: 320)
+                let view = try XCTUnwrap(host.textViews.first)
+                let name = "\(kind) \(string.unicodeScalars.map { String($0.value, radix: 16) })"
+                let layout = view.layoutManager
+                layout.ensureLayout(for: view.textContainer)
+                XCTAssertEqual(
+                    NSMaxRange(layout.glyphRange(for: view.textContainer)), layout.numberOfGlyphs, name)
+                let last = layout.glyphIndexForCharacter(at: string.utf16.count - 1)
+                let rect = layout.boundingRect(
+                    forGlyphRange: NSRange(location: last, length: 1), in: view.textContainer)
+                XCTAssertGreaterThan(rect.width, 1, name)
+                XCTAssertLessThanOrEqual(rect.maxY, view.bounds.height + 1, name)
+                XCTAssertLessThanOrEqual(rect.maxX, view.bounds.width + 1, name)
+            }
+        }
+    }
+
+    func testMeasuredWidthIsTheLinesAndNotTheContainer() {
+        let metrics = MarkdownMetrics(.large, legibility: nil)
+        for string in ["שלום עולם", "مرحبا", "abc", "abc\nשלום"] {
+            let size = MarkdownTextCache.size(
+                MarkdownText(string: string), MarkdownRole(kind: .cell), metrics, width: 1_000_000)
+            XCTAssertGreaterThan(size.width, 10, string)
+            XCTAssertLessThan(size.width, 200, string)
+        }
+    }
+
+    // MARK: - Bounds
+
+    func testLongTextsAreDrawnUpToABoundAndShownWhole() throws {
+        let words = String(repeating: "word and more ", count: 4_000)
+        let lines = (0..<3_000).map { "line \($0)" }.joined(separator: "\n")
+        let wide = String(repeating: "日本語", count: 5_000)
+        let unbroken = String(repeating: "x", count: 20_000)
+        for size in sizes {
+            let metrics = MarkdownMetrics(size, legibility: nil)
+            for kind in [MarkdownRole.Kind.body, .heading(1), .code] {
+                let role = MarkdownRole(kind: kind)
+                for string in [words, lines, wide, unbroken] {
+                    let text = MarkdownText(string: string, spans: [], blockIndex: 7)
+                    let name = "\(kind) \(size) \(string.prefix(6))"
+                    let shown = try XCTUnwrap(MarkdownBounds.prefix(text, role, metrics), name)
+                    XCTAssertEqual(shown.blockIndex, 7)
+                    XCTAssertTrue(string.hasPrefix(shown.string), name)
+                    let drawn = kind == .code
+                        ? MarkdownCodeSize.size(shown.string, metrics)
+                        : MarkdownTextCache.size(shown, role, metrics, width: 276)
+                    XCTAssertLessThanOrEqual(max(drawn.width, drawn.height) * 3, 16_384, name)
+                    XCTAssertGreaterThan(shown.string.utf16.count, 50, name)
+                }
+            }
+        }
+        let host = Host(
+            SelectableTextBlock(
+                text: MarkdownText(string: lines), role: MarkdownRole(kind: .code), sizing: .scrolls)
+                .frame(height: 600),
+            width: 390)
+        let view = try XCTUnwrap(host.textViews.first)
+        XCTAssertEqual(view.text, lines)
+        XCTAssertTrue(view.isScrollEnabled)
+        XCTAssertEqual(view.bounds.height, 600, accuracy: 1)
+        XCTAssertGreaterThan(view.contentSize.height, 600)
+    }
+
+    func testABoundedTextKeepsItsSpansAndWholeCharacters() throws {
+        let metrics = MarkdownMetrics(.large, legibility: nil)
+        let role = MarkdownRole(kind: .code)
+        let family = "👩‍👩‍👧"
+        let string = String(repeating: family, count: 2_000)
+        let length = string.utf16.count
+        let shown = try XCTUnwrap(MarkdownBounds.prefix(
+            MarkdownText(string: string, spans: [
+                .init(range: NSRange(location: 0, length: length), style: .strong, target: nil),
+                .init(range: NSRange(location: length - 1, length: 1), style: .code, target: nil),
+            ]),
+            role, metrics))
+        XCTAssertEqual(shown.string.utf16.count % family.utf16.count, 0)
+        XCTAssertEqual(shown.spans.map(\.style), [.strong])
+        XCTAssertEqual(shown.spans[0].range, NSRange(location: 0, length: shown.string.utf16.count))
+        XCTAssertNil(MarkdownBounds.prefix(MarkdownText(string: "short"), role, metrics))
+        let fits = String(repeating: "let a = 1\n", count: 20)
+        XCTAssertNil(MarkdownBounds.prefix(MarkdownText(string: fits), role, metrics))
     }
 
     func testDeepNestingKeepsTextVisible() throws {
@@ -191,14 +290,17 @@ final class MarkdownLayoutTests: XCTestCase {
         XCTAssertEqual(MarkdownTextCache.measureCount, before.2)
     }
 
-    func testALongCodeBlockIsNeverMeasured() {
+    func testALongCodeBlockIsNeverMeasured() throws {
         let code = (0..<1_000).map { "let value\($0) = compute(\($0), with: \"fifty characters\")" }
             .joined(separator: "\n")
         XCTAssertGreaterThan(code.count, 50_000)
         let content = content("```swift\n\(code)\n```")
         let before = MarkdownTextCache.measureCount
-        _ = Host(MarkdownView(content: content), width: 390)
+        let host = Host(MarkdownView(content: content), width: 390)
         XCTAssertEqual(MarkdownTextCache.measureCount, before)
+        let limit = 3_500 / MarkdownCodeSize.lineHeight(MarkdownMetrics(.large, legibility: nil))
+        XCTAssertEqual(try XCTUnwrap(host.textViews.first).text.split(separator: "\n").count, Int(limit))
+        XCTAssertTrue(code.hasPrefix(try XCTUnwrap(host.textViews.first).text))
     }
 
     func testCachedHeightsFollowWidthSizeAndLegibility() {
@@ -258,6 +360,8 @@ final class MarkdownLayoutTests: XCTestCase {
         XCTAssertTrue(coordinator.isLink(try XCTUnwrap(URL(string: "https://x.y"))))
         XCTAssertFalse(coordinator.isLink(try XCTUnwrap(URL(string: "javascript:alert"))))
         XCTAssertFalse(coordinator.isLink(try XCTUnwrap(URL(string: "https://other.example"))))
+        XCTAssertNotNil(coordinator.action(for: try XCTUnwrap(URL(string: "https://x.y"))))
+        XCTAssertNil(coordinator.action(for: try XCTUnwrap(URL(string: "https://other.example"))))
         var links = 0
         let all = NSRange(location: 0, length: view.attributedText.length)
         view.attributedText.enumerateAttribute(.link, in: all) { value, range, _ in
@@ -268,6 +372,28 @@ final class MarkdownLayoutTests: XCTestCase {
             XCTAssertEqual(style, NSUnderlineStyle.single.rawValue, "not by color alone")
         }
         XCTAssertEqual(links, 1)
+    }
+
+    func testCopyIsPlainTextAndPasteIsNotOffered() throws {
+        let (_, view) = try textView("plain **bold** [link](https://x.y)")
+        view.selectedRange = NSRange(location: 6, length: 9)
+        UIPasteboard.general.items = []
+        view.copy(nil)
+        XCTAssertEqual(UIPasteboard.general.string, "bold link")
+        for type in UIPasteboard.general.types {
+            XCTAssertFalse(type.contains("rtf") || type.contains("html"), type)
+        }
+        view.isEditable = true
+        XCTAssertFalse(view.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+    }
+
+    func testCanonicallyEquivalentRowsAreRedrawn() {
+        func row(_ string: String) -> MarkdownRowView {
+            MarkdownRowView(
+                row: content(string).rows[0], previous: nil, next: nil, startsNotes: false)
+        }
+        XCTAssertTrue(row("caf\u{E9}") == row("caf\u{E9}"))
+        XCTAssertFalse(row("caf\u{E9}") == row("cafe\u{301}"))
     }
 
     func testVoiceOverHearsMarkersAndHeadings() throws {

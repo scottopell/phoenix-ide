@@ -342,6 +342,25 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         attachScreenshot(named: "fixture-markdown-selection")
     }
 
+    /// A marker is drawn beside the text that speaks it, and is no element itself.
+    func testMarkersAreSpokenOnceWithTheirText() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let spoken = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == 'Bullet'")).firstMatch
+        XCTAssertTrue(spoken.waitForExistence(timeout: 5))
+        let boxes = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == 'Completed'")).firstMatch
+        for _ in 0..<4 where !boxes.exists { app.swipeUp() }
+        XCTAssertTrue(boxes.exists)
+        let markers = ["\u{2022}", "\u{25E6}", "\u{25AA}", "1.", "3.", "4."]
+        XCTAssertEqual(
+            app.staticTexts.matching(NSPredicate(format: "label IN %@", markers)).count, 0)
+        let images = ["square", "checkmark.square.fill"]
+        XCTAssertEqual(
+            app.images.matching(NSPredicate(format: "identifier IN %@", images)).count, 0)
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {

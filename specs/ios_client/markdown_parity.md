@@ -217,6 +217,12 @@ Other:
   the note, at the first line that is not indented. Natively that line stays in the
   note (`table-like-lines-in-referenced-note`), so when nothing refers to the note
   **the line is not shown** (`table-like-lines-in-note`).
+- Text is bounded in the transcript: at most about 3,500 points of one paragraph,
+  heading, code block or source block are drawn, and a line of code at most as wide.
+  "Show all" opens the whole text, where it scrolls and can be selected and copied.
+  The web draws everything.
+- A form feed takes no space natively.
+- VoiceOver hears a marker with its text and not as an element of its own.
 - Text: a vertical tab or form feed at the end of a line is space natively, and is
   dropped (`vertical-tab-in-text`).
 - **Text is lost** natively: a line like a link definition with a vertical tab or
