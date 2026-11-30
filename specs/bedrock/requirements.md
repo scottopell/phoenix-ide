@@ -57,8 +57,8 @@ AND, on approval, the executor SHALL re-read the file from disk only for that sa
 AND SHALL compare the re-read body, path, and task kind against the reviewed snapshot identity before approving
 AND SHALL require the user to request changes and capture a new reviewed snapshot before a changed path, changed task kind, or changed body can be approved
 
-WHEN `propose_task` is called in a non-Git Direct conversation
-THE SYSTEM SHALL NOT provide the tool at all
+WHEN a Direct conversation has a filesystem workspace and an attached active `WorkScope`
+THE SYSTEM SHALL provide `propose_task` through the same blocking review path, whether or not that workspace is a Git repository
 
 WHEN `propose_task` is called by a sub-agent
 THE SYSTEM SHALL reject the call because task-management authority belongs to the parent conversation
@@ -83,7 +83,7 @@ WHEN the user approves the task and chooses **Continue**
 THE SYSTEM SHALL persist the approved task artifact according to REQ-PROJ-006
 AND SHALL approve only the same reviewed snapshot identity rather than whatever file currently exists at approval time
 AND SHALL persist one typed approved-task objective that references the normalized approved-task source record
-AND SHALL persist Git-backed write authority by referencing that approved-task objective on the same Open conversation and the same attached `WorkScope`
+AND SHALL persist write authority by referencing that approved-task objective on the same Open conversation and the same attached `WorkScope`
 AND keep the same Open conversation and the same `WorkScope`
 AND resume execution in that conversation without changing its mode
 AND SHALL NOT stage, commit, or write ignore configuration, and SHALL NOT create, rename, select, or delete a branch as an approval side effect
@@ -159,12 +159,13 @@ WHICH accepts `task_file` (required string): a path, relative to the agent's wor
 WHEN `propose_task` is called from a planning/read-only phase
 THE SYSTEM SHALL treat it as the blocking review path defined by REQ-PROJ-003 and REQ-PROJ-004
 
-WHEN `propose_task` is called from a Git-backed conversation that already has write authority
+WHEN `propose_task` is called from a conversation that already has write authority
 THE SYSTEM SHALL treat it as the same blocking review path used for planning/read-only conversations
 AND SHALL NOT reinterpret that call as a nonblocking derived-conversation proposal
 
-WHEN `propose_task` is called in a chat-only Direct conversation
-THE SYSTEM SHALL NOT provide the tool, even if its working directory happens to be inside a Git repository
+WHEN a parent conversation has no attached active `WorkScope` or no filesystem workspace
+THE SYSTEM SHALL NOT admit `propose_task` or task approval for it
+AND SHALL NOT use the presence of a Git repository to decide eligibility
 
 WHEN `propose_task` is called by a sub-agent
 THE SYSTEM SHALL reject the call
@@ -1116,14 +1117,14 @@ AND read the referenced file and persist the assistant message and a synthetic t
 AND transition the conversation to AwaitingTaskApproval state (the blocking planning-to-approved-work checkpoint)
 
 WHEN the same `propose_task` call occurs while the conversation already has write capability
-  via an attached `WorkScope` in a Git-backed environment
+  via an attached `WorkScope`
 THE SYSTEM SHALL treat it as the same blocking approval path rather than as a nonblocking derived-conversation review
 AND SHALL intercept it at the LlmResponse handler
 AND SHALL NOT route it through the tool executor
 AND SHALL read the referenced file and persist the assistant message and a synthetic tool
   result as a CheckpointData::ToolRound
 AND SHALL transition the conversation to AwaitingTaskApproval state
-AND SHALL scope that behavior only to Git-backed write authority; chat-only execution remains ineligible for `propose_task`
+AND SHALL scope that behavior to conversations with an attached active `WorkScope` and a filesystem workspace
 
 THE AwaitingTaskApproval state SHALL carry: `task_file` (the path), plus a display copy
   of the title, priority, and body — all serializable; on approval the executor re-reads
@@ -1139,7 +1140,7 @@ WHEN the user approves the task while in AwaitingTaskApproval with the
 Continue policy
 THE SYSTEM SHALL record the approved task as the conversation's next objective through a typed approved-task objective value
 AND SHALL NOT stage or commit the approved task artifact
-AND SHALL durably persist typed Git-backed write authority referencing that approved-task objective against the existing attached `WorkScope` before resuming execution
+AND SHALL durably persist typed write authority referencing that approved-task objective against the existing attached `WorkScope` before resuming execution
 AND SHALL continue the same product conversation as the current live writable conversation
 AND SHALL treat the approval as a checkpoint only
 AND SHALL NOT create a fresh conversation row

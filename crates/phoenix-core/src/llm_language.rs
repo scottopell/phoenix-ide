@@ -658,10 +658,11 @@ pub fn mode_direct(lang: LlmLanguage) -> &'static str {
     match lang {
         LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
             "\n\nYou have full tool access. You are working directly in this directory with no \
-                plan/approve workflow or branch isolation. Changes happen on the current branch."
+                branch isolation. Changes happen on the current branch. Start work without a plan \
+                review; use `propose_task` only when the user wants to review a task file first."
         }
         LlmLanguage::Caveman => {
-            "\n\nAll tool yours. Work here. No plan dance. Change land on current branch."
+            "\n\nAll tool yours. Work here. No plan dance unless user ask: then `propose_task`. Change land on current branch."
         }
     }
 }

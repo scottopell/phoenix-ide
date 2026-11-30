@@ -6505,6 +6505,7 @@ impl RuntimeManager {
                     }
                     (None, ConvMode::Direct) => (
                         ToolRegistry::direct(agent_catalog.to_vec())
+                            .with_propose_task()
                             .try_with_writing_conversation_tools(writing_tools)?,
                         None,
                     ),

@@ -601,10 +601,9 @@ entity Conversation {
     has_connected_clients: Boolean
 
     -- Declared proposal eligibility boundary for `propose_task`. Eligibility is
-    -- structural: the conversation must target a Git-backed product environment
-    -- and the working directory must resolve to a repository. Whether a
-    -- chat-only conversation may still carry a WorkScope is intentionally left
-    -- unspecified here; attached WorkScope does not make chat-only eligible.
+    -- structural: the conversation's ProductConversation must have an attached
+    -- active WorkScope with a filesystem workspace. Whether that workspace is a
+    -- Git repository does not matter.
     task_proposal_eligible: Boolean
 
     -- Relationships
@@ -615,8 +614,7 @@ entity Conversation {
     is_busy: core_status in { llm_requesting, server_overload_retrying,
                               executing_tools, awaiting_sub_agents,
                               cancelling_tool, cancelling_sub_agents }
-    task_proposal_eligible: environment_kind = git_backed
-        and is_git_repository(working_dir)
+    task_proposal_eligible: active_filesystem_work_scope_id(product_conversation) != absent
     context_warning: context_usage_ratio >= config.context_warning_threshold
     context_at_threshold: context_usage_ratio >= config.context_continuation_threshold
 
@@ -4311,12 +4309,12 @@ rule ModeChangeNotification {
 --       first-H1-or-title-cased-file-stem display title used by the reviewed
 --       proposal snapshot. It never invents taskmd fields for a plain brief.
 --
---   attached_git_work_scope_id(
+--   active_filesystem_work_scope_id(
 --       product_conversation: ProductConversation
 --   ) -> String?
---       The opaque persisted identity of the exact Git-backed WorkScope selected
---       from the authoritative ProductConversation-to-WorkScope attachments owned
---       by work-lifecycle, or absent unless exactly one eligible Git-backed source
+--       The opaque persisted identity of the exact active WorkScope with a filesystem
+--       workspace selected from the authoritative ProductConversation-to-WorkScope
+--       attachments owned by work-lifecycle, or absent unless exactly one eligible
 --       scope is proven. It does not assume one scope globally and never derives
 --       identity from mode, cwd, worktree path, transcript-row identity, transcript
 --       conversation id, or ProductConversation identity.
