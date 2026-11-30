@@ -14915,6 +14915,27 @@ pub(crate) fn promote_task_status_to_in_progress(
 /// Global mutex serializing fork-resolution Git work.
 pub(crate) static TASK_APPROVAL_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn rename_without_replacing(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let target = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    let result = unsafe {
+        super::close_retirement::renameat_exclusive(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 const APPROVED_TASK_STATUS_ATTEMPTS: usize = 3;
 
 /// Rename an approved taskmd file to `in-progress`. Plain-markdown briefs have
@@ -14941,29 +14962,12 @@ fn promote_approved_task_file(cwd: &Path, task_file: &str) -> Result<(), String>
     ));
     let mut last_error = String::new();
     for _ in 0..APPROVED_TASK_STATUS_ATTEMPTS {
-        // Linking fails when any entry, even a dangling symlink, has the name;
-        // `rename` would replace it.
-        match std::fs::hard_link(&source, &target) {
-            Ok(()) => {}
+        match rename_without_replacing(&source, &target) {
+            Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(format!("'{}' already exists", target.display()));
             }
-            Err(error) => {
-                last_error = error.to_string();
-                continue;
-            }
-        }
-        match std::fs::remove_file(&source) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last_error = error.to_string();
-                if let Err(undo) = std::fs::remove_file(&target) {
-                    return Err(format!(
-                        "{last_error}; '{}' also remains: {undo}",
-                        target.display()
-                    ));
-                }
-            }
+            Err(error) => last_error = error.to_string(),
         }
     }
     Err(last_error)
