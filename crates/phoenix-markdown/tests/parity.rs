@@ -1,5 +1,5 @@
 //! The web conversation renderer's output, as `ui/src/markdownParity.ts`
-//! states it, against this crate's. `ui/src/markdownParity.test.ts` checks the
+//! states it, against this crate's. `ui/src/markdownParity.test.tsx` checks the
 //! same file against the web parser.
 
 use phoenix_markdown::{allowed_link, parse, Alignment, Block, SpanTarget, Style, Text};
@@ -13,13 +13,44 @@ struct Vector {
     blocks: Vec<Value>,
 }
 
-/// Vectors whose disclosures this crate shows as source.
-const DISCLOSURES_AS_SOURCE: &[&str] = &["details"];
+/// Vectors whose disclosures this crate shows as source. Each must still differ.
+const DISCLOSURES_AS_SOURCE: &[&str] = &[
+    "details-same",
+    "details-ml",
+    "details-2",
+    "details-3",
+    "details-5",
+    "details-6",
+    "details-7",
+    "details-10",
+    "details-11",
+    "details-12",
+    "details-13",
+    "details-14",
+    "details-15",
+    "details-16",
+];
 
-/// Vectors on which the parsers differ. Each must still differ, so that one
-/// that starts to match is noticed. A pipe-less delimiter row that is also a
-/// list marker is a list on the web and a table here.
-const KNOWN_DIFFERENCES: &[&str] = &["pipe-less-delimiter-that-starts-a-list"];
+/// Vectors on which the parsers differ, as `specs/ios_client/markdown_parity.md`
+/// lists. Each must still differ, so that one that starts to match is noticed.
+const KNOWN_DIFFERENCES: &[&str] = &[
+    "pipe-less-delimiter-that-starts-a-list",
+    "url-against-emphasis",
+    "url-against-code",
+    "url-against-underscores",
+    "url-against-entity",
+    "strikethrough-over-lines-alone",
+    "lone-cr-pipe-less-table",
+    "footnote-label-with-space",
+    "footnote-in-link",
+    "footnote-in-image-alt",
+    "task-on-a-later-line",
+    "email-underscore-domain",
+    "email-one-letter-domain-prefiltered",
+    "footnote-label-sharp-s",
+    "url-upper-alone",
+    "www-upper-alone",
+];
 
 fn text(text: &Text) -> Value {
     let spans: Vec<Value> = text
@@ -36,8 +67,8 @@ fn text(text: &Text) -> Value {
             .filter(|(style, _)| span.style.contains(*style))
             .map(|(_, letter)| letter)
             .collect();
-            let target = match &span.target {
-                Some(SpanTarget::Link(url)) => json!(url),
+            let target = match span.target {
+                Some(SpanTarget::Link(_)) => json!(text.link(span)),
                 Some(SpanTarget::Footnote(number)) => json!(format!("note:{number}")),
                 None => Value::Null,
             };
@@ -154,15 +185,13 @@ fn every_vector_matches_the_web() {
     let mismatches: Vec<String> = vectors
         .iter()
         .filter(|vector| {
-            !DISCLOSURES_AS_SOURCE
-                .iter()
-                .any(|prefix| vector.name.starts_with(prefix))
+            let name = vector.name.as_str();
+            !DISCLOSURES_AS_SOURCE.contains(&name) && !KNOWN_DIFFERENCES.contains(&name)
         })
-        .filter(|vector| !KNOWN_DIFFERENCES.contains(&vector.name.as_str()))
         .filter_map(mismatch)
         .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
-    for name in KNOWN_DIFFERENCES {
+    for name in DISCLOSURES_AS_SOURCE.iter().chain(KNOWN_DIFFERENCES) {
         let vector = vectors.iter().find(|vector| vector.name == *name).unwrap();
         assert!(mismatch(vector).is_some(), "{name} now matches the web");
     }

@@ -1,5 +1,8 @@
-//! Literal autolinks over text, as the web's `mdast-util-gfm-autolink-literal`
-//! transform finds them. Every scan is a single pass over the text.
+//! Literal autolinks over text, as the web finds them: first with micromark's
+//! tokenizer, then with `mdast-util-gfm-autolink-literal`'s transform over the
+//! text the tokenizer left. Each scan is linear in the text.
+
+use crate::punctuation::is_punctuation;
 
 /// A byte range of the text and the URL it links to.
 #[derive(Debug, PartialEq, Eq)]
@@ -9,23 +12,192 @@ pub(crate) struct Found {
     pub url: String,
 }
 
-pub(crate) fn find(text: &str) -> Vec<Found> {
-    let mut found = urls(text);
-    let mut merged = Vec::new();
+/// `brackets` counts the `[` still open before this text in its block, and is
+/// moved past it: the tokenizer links nothing inside one.
+pub(crate) fn find(text: &str, brackets: &mut usize) -> Vec<Found> {
+    let mut found = Vec::new();
     let mut cursor = 0;
-    for link in found.drain(..) {
-        merged.extend(emails(text, cursor, link.start));
+    for link in tokenized(text, brackets) {
+        transformed(text, cursor, link.start, &mut found);
         cursor = link.end;
-        merged.push(link);
+        found.push(link);
     }
-    merged.extend(emails(text, cursor, text.len()));
-    merged
+    transformed(text, cursor, text.len(), &mut found);
+    found
 }
 
-fn urls(text: &str) -> Vec<Found> {
+fn transformed(text: &str, from: usize, to: usize, found: &mut Vec<Found>) {
+    let mut cursor = from;
+    for link in urls(text, from, to) {
+        found.extend(emails(text, cursor, link.start));
+        cursor = link.end;
+        found.push(link);
+    }
+    found.extend(emails(text, cursor, to));
+}
+
+fn tokenized(text: &str, brackets: &mut usize) -> Vec<Found> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
+    let mut trails = None;
     let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let rest = bytes.get(at..).unwrap_or_default();
+        let candidate = match byte {
+            b'h' | b'H' => [&b"https://"[..], b"http://"]
+                .into_iter()
+                .find(|p| starts_with_ignore_case(rest, p))
+                .map(|p| (at + p.len(), false)),
+            b'w' | b'W' if rest.len() > 4 && starts_with_ignore_case(rest, b"www.") => {
+                Some((at, true))
+            }
+            b'[' => {
+                *brackets += 1;
+                None
+            }
+            b']' => {
+                *brackets = brackets.saturating_sub(1);
+                None
+            }
+            _ => None,
+        };
+        let Some((domain, www)) = candidate else {
+            at += 1;
+            continue;
+        };
+        if *brackets > 0 || !token_may_start(text, at, domain, www) {
+            at += 1;
+            continue;
+        }
+        let trails = trails.get_or_insert_with(|| Trails::new(text));
+        let (domain_end, underscore) = token_domain(text, domain, trails);
+        if let Some(underscore) = underscore {
+            // Any other `www.` before it has the same domain end and underscore.
+            at = underscore + 1;
+            continue;
+        }
+        let end = token_path(text, domain_end, trails);
+        let shown = text.get(at..end).unwrap_or_default();
+        found.push(Found {
+            start: at,
+            end,
+            url: if www {
+                format!("http://{shown}")
+            } else {
+                shown.to_owned()
+            },
+        });
+        at = end;
+    }
+    found
+}
+
+fn token_may_start(text: &str, at: usize, domain: usize, www: bool) -> bool {
+    let previous = previous_char(text, at);
+    if www {
+        return previous
+            .is_none_or(|c| matches!(c, '(' | '*' | '_' | '[' | ']' | '~' | ' ' | '\t' | '\n'));
+    }
+    let first = text.get(domain..).and_then(|rest| rest.chars().next());
+    !previous.is_some_and(|c| c.is_ascii_alphabetic())
+        && first.is_some_and(|c| !c.is_ascii_control() && !is_space(c) && !is_punctuation(c))
+}
+
+/// The end of the domain, and the last underscore of its last two segments:
+/// a domain with one there is refused.
+fn token_domain(text: &str, from: usize, trails: &Trails) -> (usize, Option<usize>) {
+    let mut last_two = [None, None];
+    for (at, c) in text.get(from..).unwrap_or_default().char_indices() {
+        let at = from + at;
+        match c {
+            '.' | '_' if trails.start_at(at) => return (at, last_two[1].or(last_two[0])),
+            '_' => last_two[1] = Some(at),
+            '.' => last_two = [last_two[1], None],
+            '-' => {}
+            c if is_space(c) || is_punctuation(c) => return (at, last_two[1].or(last_two[0])),
+            _ => {}
+        }
+    }
+    (text.len(), last_two[1].or(last_two[0]))
+}
+
+fn token_path(text: &str, from: usize, trails: &Trails) -> usize {
+    let mut open = 0;
+    let mut close = 0;
+    for (at, c) in text.get(from..).unwrap_or_default().char_indices() {
+        let at = from + at;
+        match c {
+            '(' => open += 1,
+            ')' if close < open => close += 1,
+            '!' | '"' | '&' | '\'' | ')' | '*' | ',' | '.' | ':' | ';' | '<' | '?' | ']' | '_'
+            | '~' => {
+                if trails.start_at(at) {
+                    return at;
+                }
+                close += usize::from(c == ')');
+            }
+            c if is_space(c) => return at,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Where trailing punctuation runs to the end of a URL.
+struct Trails(Vec<bool>);
+
+impl Trails {
+    fn new(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut ends = vec![false; bytes.len() + 1];
+        let mut after_letters = bytes.len();
+        if let Some(last) = ends.last_mut() {
+            *last = true;
+        }
+        for (at, c) in text.char_indices().rev() {
+            let next = bytes.get(at + 1).copied();
+            let after = |at: usize| ends.get(at).copied().unwrap_or(true);
+            let end = match c {
+                '!' | '"' | '\'' | ')' | '*' | ',' | '.' | ':' | ';' | '?' | '_' | '~' => {
+                    after(at + 1)
+                }
+                '&' => {
+                    next.is_some_and(|b| b.is_ascii_alphabetic())
+                        && bytes.get(after_letters) == Some(&b';')
+                        && after(after_letters + 1)
+                }
+                ']' => {
+                    let bracket = next.is_none_or(|b| matches!(b, b'(' | b'['));
+                    bracket || after(at + 1)
+                }
+                '<' => true,
+                c => is_space(c),
+            };
+            if !c.is_ascii_alphabetic() {
+                after_letters = at;
+            }
+            if let Some(slot) = ends.get_mut(at) {
+                *slot = end;
+            }
+        }
+        Self(ends)
+    }
+
+    fn start_at(&self, at: usize) -> bool {
+        self.0.get(at).copied().unwrap_or(true)
+    }
+}
+
+/// JavaScript's `\s`.
+fn is_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+fn urls(text: &str, from: usize, to: usize) -> Vec<Found> {
+    let bytes = text.as_bytes().get(..to).unwrap_or_default();
+    let mut found = Vec::new();
+    let mut domain_end = from;
+    let mut at = from;
     while at < bytes.len() {
         let rest = bytes.get(at..).unwrap_or_default();
         let protocol = [&b"https://"[..], b"http://"]
@@ -37,24 +209,30 @@ fn urls(text: &str) -> Vec<Found> {
             continue;
         }
         let domain_start = at + protocol.map_or(0, <[u8]>::len);
-        let domain_end = scan(bytes, domain_start, |b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
-        });
+        // A `www.` inside a domain already scanned ends where that one does.
+        if domain_start >= domain_end {
+            domain_end = scan(bytes, domain_start, |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
+            });
+        }
+        let starts = at == from || boundary_before(text, at);
+        if domain_end <= domain_start || !starts {
+            at += 1;
+            continue;
+        }
+        let domain = text.get(domain_start..domain_end).unwrap_or_default();
+        if let Some(refused) = refused_part(domain) {
+            // Any `www.` before the refused part is refused for it too.
+            at = (domain_start + refused).max(at + 1);
+            continue;
+        }
         let end = scan(bytes, domain_end, |b| {
             !matches!(b, b' ' | b'\t' | b'\r' | b'\n')
         });
-        let domain = text.get(domain_start..domain_end).unwrap_or_default();
-        if domain.is_empty() || !boundary_before(text, at) || !is_correct_domain(domain) {
-            at = if domain.is_empty() {
-                at + 1
-            } else {
-                end.max(at + 1)
-            };
-            continue;
-        }
         let kept = split_trailing(text.get(domain_start..end).unwrap_or_default());
         if kept == 0 {
-            at = end.max(at + 1);
+            // Only trailing punctuation is left before the space.
+            at = end;
             continue;
         }
         let end = domain_start + kept;
@@ -146,23 +324,26 @@ fn previous_char(text: &str, at: usize) -> Option<char> {
 }
 
 fn boundary_before(text: &str, at: usize) -> bool {
-    previous_char(text, at)
-        .is_none_or(|c| c.is_whitespace() || (!c.is_alphanumeric() && !c.is_control()))
+    // The web reads one UTF-16 unit, which no pair's half satisfies.
+    previous_char(text, at).is_none_or(|c| c.len_utf16() == 1 && (is_space(c) || is_punctuation(c)))
 }
 
 fn email_boundary_before(text: &str, at: usize) -> bool {
     boundary_before(text, at) && previous_char(text, at) != Some('/')
 }
 
-fn is_correct_domain(domain: &str) -> bool {
-    let mut parts = domain.rsplit('.');
-    let last = parts.next();
-    let Some(second) = parts.next() else {
-        return false;
+/// Where the second to last part of a domain begins, when one of the last two
+/// is refused. A domain without a dot always is.
+fn refused_part(domain: &str) -> Option<usize> {
+    let Some((head, last)) = domain.rsplit_once('.') else {
+        return Some(0);
     };
-    [last, Some(second)].into_iter().flatten().all(|part| {
+    let start = head.rfind('.').map_or(0, |dot| dot + 1);
+    let correct = |part: &str| {
         part.is_empty() || (!part.contains('_') && part.bytes().any(|b| b.is_ascii_alphanumeric()))
-    })
+    };
+    let second = head.get(start..).unwrap_or_default();
+    (!correct(last) || !correct(second)).then_some(start)
 }
 
 /// Length of the URL without trailing punctuation, keeping closing parens that
@@ -189,7 +370,7 @@ mod tests {
     use super::*;
 
     fn links(text: &str) -> Vec<(String, String)> {
-        find(text)
+        find(text, &mut 0)
             .into_iter()
             .map(|f| (text.get(f.start..f.end).unwrap().to_owned(), f.url))
             .collect()
@@ -218,7 +399,9 @@ mod tests {
         for text in [
             "xhttps://x.y",
             "https://",
-            "https://nodot",
+            "http://!",
+            "http:///",
+            "[http://localhost",
             "http://a_b.c_d",
             "wwwx.y",
             "a@b",
@@ -227,6 +410,28 @@ mod tests {
             "b@c.d",
         ] {
             assert!(links(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn protocol_urls_follow_the_tokenizer() {
+        for (text, shown) in [
+            ("https://nodot", "https://nodot"),
+            ("at http://localhost:8031.", "http://localhost:8031"),
+            ("http://localhost:80/a_b", "http://localhost:80/a_b"),
+            ("éhttp://a.b", "http://a.b"),
+            ("http://🙂.co", "http://🙂.co"),
+            ("1http://a", "http://a"),
+            ("http://x.y<z", "http://x.y"),
+            ("http://點看/a", "http://點看/a"),
+            ("[a] http://localhost", "http://localhost"),
+            ("[see http://a.b]", "http://a.b"),
+            ("http://a/b&amp;", "http://a/b"),
+            ("http://a/b&amp;c", "http://a/b&amp;c"),
+            ("http://a/b].", "http://a/b"),
+            ("http://a/(b).", "http://a/(b)"),
+        ] {
+            assert_eq!(links(text), one(shown, shown), "{text}");
         }
     }
 
@@ -240,10 +445,30 @@ mod tests {
 
     #[test]
     fn scanning_is_linear() {
-        for unit in ["http://", "www.", "a@", "a@b.", "a.b@c.", "https://a."] {
+        for unit in [
+            "http://",
+            "http://!",
+            "http:///",
+            "https://(",
+            "http://a!",
+            "http://a&b",
+            "http://a_",
+            "www.",
+            "_www.",
+            "-www.",
+            "xwww.",
+            "[-www.",
+            "_www._",
+            "[www.a_b.",
+            "a@",
+            "a@b.",
+            "a.b@c.",
+            "https://a.",
+            "[https://a",
+        ] {
             let text = unit.repeat(200_000 / unit.len());
             let started = std::time::Instant::now();
-            let _ = find(&text);
+            let _ = find(&text, &mut 0);
             assert!(started.elapsed().as_secs() < 5, "{unit}");
         }
     }

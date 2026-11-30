@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::autolink;
 use crate::model::{
@@ -20,7 +20,10 @@ const OPTIONS: Options = Options::ENABLE_TABLES
 #[must_use]
 pub fn parse(source: &str, first_block_index: u32) -> Document {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    let source = source
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\0', "\u{fffd}");
     let events: Vec<_> = Parser::new_ext(&source, OPTIONS)
         .into_offset_iter()
         .collect();
@@ -55,26 +58,36 @@ pub fn parse(source: &str, first_block_index: u32) -> Document {
 }
 
 /// Numbers footnotes in order of first reference: the body first, then the
-/// referenced notes in turn.
+/// referenced notes in turn. Text past `MAX_DEPTH` is source, so nothing in it
+/// refers to a note or defines one.
 fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32> {
     let mut references: HashMap<Option<String>, Vec<String>> = HashMap::new();
     let mut open: Vec<String> = Vec::new();
     let mut defined: HashSet<String> = HashSet::new();
+    // Open containers, the document included.
+    let mut depth = 1;
     for (event, _) in events {
         match event {
             Event::Start(Tag::FootnoteDefinition(label)) => {
+                depth += 1;
                 let key = note_key(label);
-                defined.insert(key.clone());
+                if depth <= MAX_DEPTH + 1 {
+                    defined.insert(key.clone());
+                }
                 open.push(key);
             }
             Event::End(TagEnd::FootnoteDefinition) => {
+                depth -= 1;
                 open.pop();
             }
-            Event::FootnoteReference(label) => references
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => depth -= 1,
+            Event::FootnoteReference(label) if depth <= MAX_DEPTH + 1 => references
                 .entry(open.last().cloned())
                 .or_default()
                 .push(note_key(label)),
-            Event::Start(_)
+            Event::FootnoteReference(_)
+            | Event::Start(_)
             | Event::End(_)
             | Event::Text(_)
             | Event::Code(_)
@@ -266,6 +279,11 @@ impl Builder<'_> {
             Tag::Emphasis => self.text().open(Style::EMPHASIS),
             Tag::Strong => self.text().open(Style::STRONG),
             Tag::Strikethrough => self.text().open(Style::STRIKETHROUGH),
+            Tag::Link {
+                link_type: LinkType::Email,
+                dest_url,
+                ..
+            } => self.text().open_link(&format!("mailto:{dest_url}")),
             Tag::Link { dest_url, .. } => self.text().open_link(&dest_url),
             Tag::Image { dest_url, .. } => self.text().open_image(&dest_url),
             Tag::TableHead
@@ -343,7 +361,7 @@ impl Builder<'_> {
         };
         match kind {
             LeafKind::Paragraph => {
-                let mut text = text.finish(true);
+                let mut text = text.finish();
                 self.take_task_marker(&mut text, start);
                 if !text.string.is_empty() {
                     self.push(Block::Paragraph(text));
@@ -352,7 +370,7 @@ impl Builder<'_> {
             LeafKind::Heading(level) => {
                 self.push(Block::Heading {
                     level,
-                    text: text.finish(true),
+                    text: text.finish(),
                 });
             }
             LeafKind::Code(language) => {
@@ -363,7 +381,7 @@ impl Builder<'_> {
             }
             LeafKind::Html => self.push(Block::Source(text.finish_verbatim())),
             LeafKind::Cell => {
-                let text = text.finish(true);
+                let text = text.finish();
                 if let Some(table) = &mut self.table {
                     let columns = table.alignments.len();
                     let row = table.rows.last_mut().unwrap_or(&mut table.header);
@@ -507,11 +525,54 @@ enum Piece {
     Other,
 }
 
+#[derive(Clone, Copy)]
 struct Run {
-    bytes: Range<usize>,
+    start: usize,
+    end: usize,
     style: Style,
     target: Option<SpanTarget>,
     linkable: bool,
+}
+
+/// The allowed URLs of one text, each stored once.
+#[derive(Default)]
+struct Targets {
+    ids: HashMap<String, u32>,
+}
+
+impl Targets {
+    /// `None` when the URL is not allowed.
+    fn intern(&mut self, url: &str) -> Option<SpanTarget> {
+        let url = crate::allowed_link(url)?;
+        let next = u32::try_from(self.ids.len()).ok()?;
+        let id = match self.ids.get(url) {
+            Some(id) => *id,
+            None => *self.ids.entry(url.to_owned()).or_insert(next),
+        };
+        Some(SpanTarget::Link(id))
+    }
+
+    /// The URLs the spans use, in order of first use, with the spans renumbered.
+    fn finish(self, spans: &mut [Span]) -> Vec<String> {
+        let mut urls: Vec<(u32, String)> = self.ids.into_iter().map(|(u, id)| (id, u)).collect();
+        urls.sort_unstable_by_key(|(id, _)| *id);
+        let mut urls: Vec<(Option<u32>, String)> =
+            urls.into_iter().map(|(_, url)| (None, url)).collect();
+        let mut used = Vec::new();
+        for span in spans {
+            let Some(SpanTarget::Link(id)) = &mut span.target else {
+                continue;
+            };
+            let Some((renumbered, url)) = urls.get_mut(*id as usize) else {
+                continue;
+            };
+            *id = *renumbered.get_or_insert_with(|| {
+                used.push(std::mem::take(url));
+                u32::try_from(used.len() - 1).unwrap_or(u32::MAX)
+            });
+        }
+        used
+    }
 }
 
 #[derive(Default)]
@@ -519,10 +580,14 @@ struct TextBuilder {
     string: String,
     runs: Vec<Run>,
     styles: Vec<Style>,
+    targets: Targets,
     /// One entry per open link; `None` when its URL is not allowed.
-    links: Vec<Option<String>>,
-    /// Open images, with the length of the string where each began.
-    images: Vec<(usize, Option<String>)>,
+    links: Vec<Option<SpanTarget>>,
+    /// The length of the string where each open image began.
+    images: Vec<usize>,
+    /// What text in the open images links to: the link around the outermost
+    /// one, or else that image.
+    image_target: Option<SpanTarget>,
 }
 
 impl TextBuilder {
@@ -537,7 +602,8 @@ impl TextBuilder {
     }
 
     fn open_link(&mut self, url: &str) {
-        self.links.push(crate::allowed_link(url).map(str::to_owned));
+        let target = self.targets.intern(url);
+        self.links.push(target);
     }
 
     fn close_link(&mut self) {
@@ -545,12 +611,17 @@ impl TextBuilder {
     }
 
     fn open_image(&mut self, url: &str) {
-        let url = crate::allowed_link(url).map(str::to_owned);
-        self.images.push((self.string.len(), url));
+        if self.images.is_empty() {
+            self.image_target = match self.links.last() {
+                Some(link) => *link,
+                None => self.targets.intern(url),
+            };
+        }
+        self.images.push(self.string.len());
     }
 
     fn close_image(&mut self) {
-        let Some((start, _)) = self.images.last() else {
+        let Some(start) = self.images.last() else {
             return;
         };
         if self.string.len() == *start {
@@ -560,17 +631,14 @@ impl TextBuilder {
     }
 
     fn target(&self) -> Option<SpanTarget> {
-        let url = match (self.links.last(), self.images.last()) {
-            (Some(link), _) => link.clone(),
-            (None, Some((_, image))) => image.clone(),
-            (None, None) => None,
-        };
-        url.map(SpanTarget::Link)
+        if self.images.is_empty() {
+            self.links.last().copied().flatten()
+        } else {
+            self.image_target
+        }
     }
 
     fn push(&mut self, text: &str, piece: Piece) {
-        let start = self.string.len();
-        self.string.push_str(text);
         // An image's alternative text is plain.
         let style = if self.images.is_empty() {
             self.styles
@@ -579,23 +647,34 @@ impl TextBuilder {
         } else {
             Style::default()
         };
-        self.runs.push(Run {
-            bytes: start..self.string.len(),
-            style,
-            target: self.target(),
-            linkable: piece == Piece::Text && self.links.is_empty() && self.images.is_empty(),
-        });
+        let target = self.target();
+        let linkable = piece == Piece::Text && self.links.is_empty() && self.images.is_empty();
+        self.push_run(text, style, target, linkable);
     }
 
     fn push_note(&mut self, number: u32) {
+        let target = Some(SpanTarget::Footnote(number));
+        self.push_run(&number.to_string(), Style::default(), target, false);
+    }
+
+    fn push_run(&mut self, text: &str, style: Style, target: Option<SpanTarget>, linkable: bool) {
         let start = self.string.len();
-        self.string.push_str(&number.to_string());
-        self.runs.push(Run {
-            bytes: start..self.string.len(),
-            style: Style::default(),
-            target: Some(SpanTarget::Footnote(number)),
-            linkable: false,
-        });
+        self.string.push_str(text);
+        let run = Run {
+            start,
+            end: self.string.len(),
+            style,
+            target,
+            linkable,
+        };
+        match self.runs.last_mut() {
+            Some(last)
+                if last.style == style && last.target == target && last.linkable == linkable =>
+            {
+                last.end = run.end;
+            }
+            Some(_) | None => self.runs.push(run),
+        }
     }
 
     /// Code and raw HTML: the text as it is, without its one trailing newline.
@@ -610,33 +689,32 @@ impl TextBuilder {
         }
     }
 
-    fn finish(self, autolinks: bool) -> Text {
+    fn finish(self) -> Text {
+        let mut targets = self.targets;
         let mut spans = Spans::default();
-        let mut runs = self.runs.into_iter().peekable();
-        while let Some(mut run) = runs.next() {
-            if !(run.linkable && autolinks) {
-                spans.add(&self.string, run.bytes, run.style, run.target);
+        let mut brackets = 0;
+        for run in self.runs {
+            if !run.linkable {
+                spans.add(&self.string, run.start..run.end, run.style, run.target);
                 continue;
             }
-            while let Some(next) = runs.next_if(|next| next.linkable && next.style == run.style) {
-                run.bytes.end = next.bytes.end;
-            }
-            let text = self.string.get(run.bytes.clone()).unwrap_or_default();
-            let mut cursor = run.bytes.start;
-            for link in autolink::find(text) {
-                let start = run.bytes.start + link.start;
-                let end = run.bytes.start + link.end;
+            let text = self.string.get(run.start..run.end).unwrap_or_default();
+            let mut cursor = run.start;
+            for link in autolink::find(text, &mut brackets) {
+                let (start, end) = (run.start + link.start, run.start + link.end);
                 spans.add(&self.string, cursor..start, run.style, None);
-                let target =
-                    crate::allowed_link(&link.url).map(|url| SpanTarget::Link(url.to_owned()));
+                let target = targets.intern(&link.url);
                 spans.add(&self.string, start..end, run.style, target);
                 cursor = end;
             }
-            spans.add(&self.string, cursor..run.bytes.end, run.style, None);
+            spans.add(&self.string, cursor..run.end, run.style, None);
         }
+        let mut spans = spans.spans;
+        let targets = targets.finish(&mut spans);
         Text {
             string: self.string,
-            spans: spans.spans,
+            targets,
+            spans,
             block_index: None,
         }
     }

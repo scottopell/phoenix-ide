@@ -63,13 +63,25 @@ pub struct Footnote {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Text {
     pub string: String,
+    /// The URLs its spans link to, each once. Every one passed `allowed_link`.
+    pub targets: Vec<String>,
     pub spans: Vec<Span>,
     /// `None` when the text is empty.
     pub block_index: Option<u32>,
 }
 
+impl Text {
+    #[must_use]
+    pub fn link(&self, span: &Span) -> Option<&str> {
+        match span.target? {
+            SpanTarget::Link(id) => self.targets.get(id as usize).map(String::as_str),
+            SpanTarget::Footnote(_) => None,
+        }
+    }
+}
+
 /// A styled run, in UTF-16 units of `Text::string`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: u32,
     pub end: u32,
@@ -77,10 +89,10 @@ pub struct Span {
     pub target: Option<SpanTarget>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanTarget {
-    /// A URL that passed `allowed_link`.
-    Link(String),
+    /// An index into `Text::targets`.
+    Link(u32),
     Footnote(u32),
 }
 

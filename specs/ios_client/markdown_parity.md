@@ -35,7 +35,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | External link | new tab, noopener | CM "opens external destinations in a separate safe browsing context"; MC "opens finalized agent Markdown links in a new tab with safe rel attributes" | opens in the browser on tap, no preview | delegate |
 | Unsafe schemes | no destination: javascript, data, file, tel, sms | CM "keeps unsafe or malformed transcript href sanitized: %s" (javascript, data); MD "retains default URL sanitation for links, images and global references"; rendered for file, tel, sms | no link | scheme table |
 | Other destinations | irc, xmpp, relative and protocol-relative stay links | rendered; CM "preserves browser-link behavior for non-app destination %s" | http(s) and mailto only: stricter, for privacy | scheme table |
-| Bare URL, www, email | linked; trailing dot excluded | PM (https, www, email); MC strikethrough/email test, "keeps finalized agent plain URL auto-links opening in a new tab"; rendered | linked | shared vectors |
+| Bare URL, www, email | linked, a host without a dot too; trailing punctuation excluded | PM (https, www, email); MC strikethrough/email test, "keeps finalized agent plain URL auto-links opening in a new tab"; rendered | linked | shared vectors |
 | `@conv:` link | routes to the conversation | CM "routes the actual typed conversation citation through the Markdown sanitizer and router" | text | - |
 | `@transcript:` link | routes with exact pinning | CM "routes the literal transcript citation with exact pinning and return state (%s)" | text | - |
 | In-app paths | routed before file detection | CM "routes supported path %s before local file detection, including same-origin absolute URLs" | text | - |
@@ -95,20 +95,53 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 
 ## Known parser differences
 
-The native parser is pulldown-cmark; the web's is micromark. They differ on:
+The native parser is pulldown-cmark; the web's is micromark. Names in parentheses
+are vectors that pin a difference. "Text" means the rendered text differs, so
+annotation offsets and quotations can differ from the web's for that message.
 
-- A pipe-less delimiter row that is also a list marker: a list on the web, a table
-  natively.
-- A bare URL with markup or escapes directly against it: the web takes them into
-  the URL, the native client ends the URL at the markup.
-- A single-tilde strikethrough directly against a word character: struck on the
-  web, literal natively.
-- Emphasis delimiters directly against an emoji sequence.
+Links and addresses:
+
+- Text: a bare URL with markup, escapes or an entity directly against it. The web
+  takes them into the URL as written; the native client ends the URL at the markup
+  or decodes the entity, and the link opens that other URL
+  (`url-against-emphasis`, `url-against-code`, `url-against-underscores`,
+  `url-against-entity`).
+- The web runs its GFM syntax only on a message that looks as if it has some, and
+  the native client always does. So an uppercase `HTTPS://` or `WWW.` URL alone is
+  text on the web and a link natively (`url-upper-alone`, `www-upper-alone`), as is
+  an email whose domain has an underscore (`email-underscore-domain`).
+- An email address with a one-letter top-level domain is text natively. The web
+  links it only in a message that has other GFM syntax
+  (`email-one-letter-domain-prefiltered`).
+- An email directly after a non-ASCII letter, directly after a bare URL, or whose
+  local part is only punctuation, may link on one side only.
+- A bare URL after an escaped or markup-hidden `[` may link on one side only.
+
+Footnotes:
+
+- Text: a footnote label with spaces is a note natively, not on the web
+  (`footnote-label-with-space`).
+- Text: a footnote reference inside link text or image alternative text makes the
+  outer markup literal natively (`footnote-in-link`, `footnote-in-image-alt`).
+- Text: labels that match only under full case folding, such as `ß` and `SS`, match
+  on the web only (`footnote-label-sharp-s`).
+
+Other:
+
+- Text: a strikethrough over a line break, in a message with no other GFM syntax,
+  shows its tildes on the web (`strikethrough-over-lines-alone`).
+- Text: a single-tilde strikethrough directly against a word character or
+  punctuation is struck on the web, literal natively.
+- Text: emphasis delimiters directly against an emoji sequence or other character
+  past U+FFFF.
+- Text: a pipe-less delimiter row that is also a list marker is a list on the web, a
+  table natively (`pipe-less-delimiter-that-starts-a-list`), with lone carriage
+  returns too (`lone-cr-pipe-less-table`).
+- Text: a task marker on the line after its list marker is a task natively
+  (`task-on-a-later-line`).
+- A list item whose task marker is followed by a table: a paragraph on the web.
 - Indented code directly after a table or quote, where the web may split it at
   blank lines.
-- A fence left open inside a list item: the native text keeps a trailing newline.
-- A list item whose task marker is followed by a table: a paragraph on the web.
-- An email address with a one-letter top-level domain: text natively. The web links
-  it only in a message that has other GFM syntax.
+- Text: a fence left open inside a list item keeps a trailing newline natively.
 
 Disclosures are shown as source where the native recognizer does not accept them.

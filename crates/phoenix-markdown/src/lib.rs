@@ -6,6 +6,7 @@
 mod autolink;
 mod build;
 mod model;
+mod punctuation;
 
 pub use build::{parse, MAX_DEPTH};
 pub use model::{Alignment, Block, Document, Footnote, Item, Span, SpanTarget, Style, Table, Text};

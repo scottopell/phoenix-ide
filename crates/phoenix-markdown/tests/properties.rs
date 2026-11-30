@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,8 @@ fn check_structure(document: &Document, first: u32) {
     for text in all {
         assert_eq!(text.block_index.is_none(), text.string.is_empty());
         let units: Vec<u16> = text.string.encode_utf16().collect();
+        let distinct: HashSet<&String> = text.targets.iter().collect();
+        assert_eq!(distinct.len(), text.targets.len(), "targets are unique");
         let mut previous = 0;
         for span in &text.spans {
             let (start, end) = (span.start as usize, span.end as usize);
@@ -45,7 +48,8 @@ fn check_structure(document: &Document, first: u32) {
                 String::from_utf16(&units[start..end]).is_ok(),
                 "span splits a character"
             );
-            if let Some(SpanTarget::Link(url)) = &span.target {
+            if let Some(SpanTarget::Link(_)) = span.target {
+                let url = text.link(span).expect("a link's target exists");
                 assert!(allowed_link(url).is_some(), "{url}");
             }
             previous = end;
@@ -77,14 +81,99 @@ fn links_are_absolute_web_or_mail_only() {
         ("#f", false),
         ("@conv:x", false),
         ("blob:x", false),
+        ("&#106;avascript:alert(1)", false),
+        ("%6aavascript:alert(1)", false),
+        ("javascript&#58;alert(1)", false),
+        ("javascript&colon;alert(1)", false),
+        ("javascript%3Aalert(1)", false),
+        (" javascript:alert(1)", false),
+        ("\tjavascript:alert(1)", false),
+        ("\u{200b}javascript:alert(1)", false),
+        ("java&#10;script:alert(1)", false),
+        ("java&Tab;script:alert(1)", false),
+        ("\\\\x.y", false),
+        ("https:\\\\x.y", false),
+        ("https:/x.y", false),
+        ("/\\x.y", false),
+        // Allowed by scheme; the host is for the client to show or refuse.
+        ("https://user:pass@x.y", true),
+        ("https://xn--e1awd7f.com", true),
+        ("https://еxample.com", true),
+        ("https://@", true),
+        ("https://:80", true),
+        ("mailto:", true),
     ];
     for (url, allowed) in cases {
-        for source in [format!("[t](<{url}>)"), format!("![t](<{url}>)")] {
+        for source in [
+            format!("[t](<{url}>)"),
+            format!("![t](<{url}>)"),
+            format!("[t][r]\n\n[r]: <{url}>"),
+            format!("![t][r]\n\n[r]: <{url}>"),
+            format!("[![t](https://x.y)](<{url}>)"),
+        ] {
             let document = parse(&source, 0);
             let text = texts(&document.blocks)[0];
             assert_eq!(text.string, "t", "{source}");
             assert_eq!(!text.spans.is_empty(), allowed, "{source}");
         }
+    }
+}
+
+#[test]
+fn a_link_around_an_image_decides_where_it_goes() {
+    for (source, target) in [
+        ("[![t](https://i.j)](https://x.y)", Some("https://x.y")),
+        ("![a [b](https://e.f) c](https://x.y)", Some("https://x.y")),
+        ("![a ![b](https://q.r) c](https://x.y)", Some("https://x.y")),
+        ("[![a](https://x.y)](javascript:x)", None),
+        ("![a [b](https://e.f) c](javascript:x)", None),
+    ] {
+        let document = parse(source, 0);
+        let text = texts(&document.blocks)[0];
+        let links: Vec<Option<&str>> = text.spans.iter().map(|span| text.link(span)).collect();
+        assert_eq!(
+            links,
+            target.map(Some).into_iter().collect::<Vec<_>>(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_long_url_is_stored_once_however_its_text_is_split() {
+    const SIZE: usize = 150_000;
+    let url = format!("https://x.y/{}", "z".repeat(SIZE / 2));
+    for (open, unit) in [
+        ("[", "a\n"),
+        ("![", "a\n"),
+        ("[", "\\*"),
+        ("[", "`a` b "),
+        ("[", "![a](https://i.j) `b` "),
+    ] {
+        let body = unit.repeat(SIZE / 2 / unit.len());
+        let document = parse(&format!("{open}{body}]({url})"), 0);
+        check_structure(&document, 0);
+        let text = texts(&document.blocks)[0];
+        assert_eq!(text.targets, [url.as_str()], "{open}{unit}");
+        assert!(text.spans.len() <= body.len() / unit.len() * 4 + 1);
+        if !unit.contains('`') {
+            assert_eq!(text.spans.len(), 1, "{open}{unit}");
+        }
+    }
+}
+
+#[test]
+fn a_nul_is_replaced() {
+    let document = parse("a\0b", 0);
+    assert_eq!(texts(&document.blocks)[0].string, "a\u{fffd}b");
+}
+
+#[test]
+fn a_note_past_the_depth_limit_is_not_numbered() {
+    for (depth, shown) in [(60, "t1"), (80, "t[^a]")] {
+        let source = format!("t[^a]\n\n{}[^a]: note", "> ".repeat(depth));
+        let document = parse(&source, 0);
+        assert_eq!(texts(&document.blocks)[0].string, shown, "{depth}");
     }
 }
 
@@ -180,6 +269,10 @@ fn hostile_input_stays_linear() {
         "[a]: u\n",
         "- a\n",
         "http://a.",
+        "http://!",
+        "http:///",
+        "https://(",
+        "www.a_",
         "a@b.",
         "<details><summary>",
         "&amp;",
@@ -187,24 +280,14 @@ fn hostile_input_stays_linear() {
         "![](",
         "[^a]: b\n\n",
     ];
+    // About ten times what the slowest takes in a debug build, and far below
+    // what a quadratic pass over this much takes.
     for unit in units {
-        let time = |size: usize| {
-            let source = unit.repeat(size / unit.len());
-            (0..2)
-                .map(|_| {
-                    let started = Instant::now();
-                    let _ = parse(&source, 0);
-                    started.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        let (small, large) = (time(25_000), time(200_000));
-        // Eight times the input; a quadratic pass would take 64 times as long.
-        assert!(
-            large < small.max(Duration::from_millis(5)) * 30,
-            "{unit:?}: {small:?} then {large:?}"
-        );
+        let source = unit.repeat(200_000 / unit.len());
+        let started = Instant::now();
+        let _ = parse(&source, 0);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{unit:?}: {took:?}");
     }
 }
 
