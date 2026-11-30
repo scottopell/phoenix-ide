@@ -574,6 +574,8 @@ entity Conversation {
     forced_tool_retirement_observed: Boolean when core_status = cancelling_sub_agents
     rejected_tool_calls: List<ToolCall> when core_status = awaiting_continuation | recoverable_continuation_failure
     continuation_operation_id: String when core_status = awaiting_continuation | recoverable_continuation_failure
+    -- The continuation operation chosen by Compact and continue, if any.
+    approved_continuation_operation_id: String?
     continuation_error_message: String when core_status = recoverable_continuation_failure
     continuation_error_class: ErrorClass when core_status = recoverable_continuation_failure
     error_message: String when core_status = error
@@ -1931,7 +1933,7 @@ rule UserApprovesTaskCompactAndContinue {
     ensures: conversation.core_status = awaiting_continuation
     ensures: conversation.retry_attempt = 1
     ensures: conversation.rejected_tool_calls = {}
-    ensures: ApprovedContinuationRecorded(conversation, conversation.continuation_operation_id)
+    ensures: conversation.approved_continuation_operation_id = conversation.continuation_operation_id
     ensures: ContinuationRequested(conversation, conversation.rejected_tool_calls)
 
     @guidance
@@ -2078,14 +2080,16 @@ rule ContinuationSummaryReceived {
 }
 
 -- REQ-BED-021: automatic continuation is admitted only at the atomic edge into
--- context_exhausted. The stable aggregate setting is sampled in that commit;
--- changing it later cannot create or revoke this admission.
+-- context_exhausted, when the stable aggregate setting sampled in that commit is
+-- on or the user chose this operation while approving a task. Changing the
+-- setting later cannot create or revoke this admission.
 rule ContextExhaustionAdmitsAutomaticContinuation {
     when: ContinuationSummaryReady(conversation, operation_id, summary)
     requires: conversation.core_status = awaiting_continuation
     requires: conversation.continuation_operation_id = operation_id
     requires: conversation.kind = Parent
     requires: conversation.product_conversation.auto_continue_on_context_exhaustion = true
+        or conversation.approved_continuation_operation_id = operation_id
     requires: conversation.product_conversation.kind = coordinator
         or conversation.product_lifecycle = open
     ensures: exists AutoContinuationAdmission{
@@ -2109,6 +2113,7 @@ rule ContextExhaustionDoesNotAdmitAutomaticContinuation {
     requires: conversation.continuation_operation_id = operation_id
     requires: conversation.kind = Parent
     requires: conversation.product_conversation.auto_continue_on_context_exhaustion = false
+    requires: conversation.approved_continuation_operation_id != operation_id
     ensures: not exists AutoContinuationAdmission{predecessor: conversation}
 }
 

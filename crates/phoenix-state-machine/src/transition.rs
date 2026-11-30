@@ -7802,7 +7802,6 @@ mod tests {
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: phoenix_core::work_scope::ResourceScopeKey::Work(
                 phoenix_core::work_scope::WorkScopeId::new(),
@@ -7884,7 +7883,6 @@ mod tests {
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: phoenix_core::work_scope::ResourceScopeKey::Work(
                 phoenix_core::work_scope::WorkScopeId::new(),
@@ -8233,7 +8231,6 @@ mod tests {
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: phoenix_core::work_scope::ResourceScopeKey::Work(
                 phoenix_core::work_scope::WorkScopeId::new(),
@@ -8446,7 +8443,6 @@ mod tests {
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: phoenix_core::work_scope::ResourceScopeKey::Work(
                 phoenix_core::work_scope::WorkScopeId::new(),
@@ -8513,7 +8509,6 @@ mod tests {
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: phoenix_core::work_scope::ResourceScopeKey::Work(
                 phoenix_core::work_scope::WorkScopeId::new(),
@@ -8588,7 +8583,6 @@ mod tests {
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
             max_turns: 0,
-            desired_base_branch: None,
             mode: ModeKind::Managed,
             resource_scope: phoenix_core::work_scope::ResourceScopeKey::Work(
                 phoenix_core::work_scope::WorkScopeId::new(),

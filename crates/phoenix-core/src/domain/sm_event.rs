@@ -1553,7 +1553,7 @@ mod spec_runtime_name_alignment_tests {
     use crate::domain::sm_state::TaskApprovalOutcome;
 
     /// Lock the event variant name to the spec trigger name. The four
-    /// `UserApprovesTaskCurrentConversation` / `UserApprovesTaskFreshWorkConversation`
+    /// `UserApprovesTaskCurrentConversation` / `UserApprovesTaskCompactAndContinue`
     /// / `UserProvidesFeedback` / `UserRejectsTask` rules in
     /// `specs/bedrock/bedrock.allium` subscribe to
     /// `TaskApprovalDecided(conversation, decision)`; the bedrock + auth

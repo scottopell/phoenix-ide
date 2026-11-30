@@ -510,15 +510,15 @@ pub fn mode_explore(
                 in the worktree (e.g. point `propose_task` at an existing `docs/plan.md`).\n2. \
                 Call `propose_task` with `task_file` set to the path (e.g. \
                 `{tasks_dir_name}/12345-p2-ready--my-slug.md`). The user will review and can \
-                approve, request revisions, or reject. On approval, an isolated worktree is \
-                created and you gain full write access.\n\nThe `patch` tool is restricted to \
+                approve, request revisions, or reject. On approval, you gain full write \
+                access in this same working directory.\n\nThe `patch` tool is restricted to \
                 `{tasks_dir_name}/` in this mode. {bash_guidance} If the user asks you to change \
                 code directly, explain that you must propose a task first."
         ),
         LlmLanguage::Caveman => format!(
             "\n\nYou in look-only cave. Look at code. No change code. To do work: write plan in \
                 `{tasks_dir_name}/` (file like `12345-p2-ready--slug.md`), then call propose_task \
-                with that file. Big caveman say yes? You get new cave with write power. \
+                with that file. Big caveman say yes? You get write power in same cave. \
                 {bash_guidance} patch only in `{tasks_dir_name}/`."
         ),
     }
