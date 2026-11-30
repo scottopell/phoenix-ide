@@ -26,6 +26,7 @@
     "qa:coordinator": "playwright install chromium && PHOENIX_LADLE=1 node scripts/capture-coordinator.mjs",
     "qa:mobile-multi-pr-conversation": "playwright install chromium && PHOENIX_LADLE=1 node scripts/capture-mobile-multi-pr-conversation.mjs",
     "qa:desktop-multi-pr-conversation": "playwright install chromium && PHOENIX_LADLE=1 node scripts/capture-desktop-multi-pr-conversation.mjs",
+    "qa:status-line": "playwright install chromium && PHOENIX_LADLE=1 node scripts/capture-status-line.mjs",
     "qa:new-conversation": "playwright install chromium && PHOENIX_LADLE=1 node scripts/capture-new-conversation.mjs",
     "qa:product-conversation": "PHOENIX_LADLE=1 node scripts/capture-product-conversation.mjs",
     "qa:annotations": "PHOENIX_LADLE=1 node scripts/capture-annotations.mjs",

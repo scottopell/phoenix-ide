@@ -393,10 +393,7 @@ body.app-viewport-active #root {
 #state-text {
   font-size: 13px;
   color: var(--text-secondary);
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: clamp(180px, 17vw, 360px);
 }
 
 /* (conv-slug replaced by .statebar-slug in state bar layout section) */

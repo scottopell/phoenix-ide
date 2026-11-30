@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { CoordinatorPage } from './CoordinatorPage';
 import { COORDINATOR_BRIEFING_PROMPT } from './coordinatorBriefing';
+import { StateBar, type StateBarConversationExtension } from '../components/StateBar';
 import type { Conversation } from '../api';
 import { ViewJourneyLifecycle } from '../hooks/conversationViewLifecycle';
 
@@ -13,7 +14,8 @@ vi.mock('../hooks/conversationViewTelemetry', async importOriginal => {
   } };
 });
 
-const { apiMock } = vi.hoisted(() => ({
+const { apiMock, statusBarMode } = vi.hoisted(() => ({
+  statusBarMode: { real: false },
   apiMock: {
     ensureGlobalCoordinator: vi.fn(),
     getCoordinatorLanguage: vi.fn(),
@@ -40,9 +42,20 @@ vi.mock('./ProductConversationPage', () => ({
     productId?: string;
     globalShell?: {
       composerQuickAction?: { label: string; compactLabel: string; prompt: string };
-      stateBarExtension?: { summary: React.ReactNode; details: React.ReactNode };
+      stateBarExtension?: StateBarConversationExtension;
     };
-  }) => (
+  }) => statusBarMode.real ? (
+    <StateBar
+      conversation={null}
+      convState={{ type: 'idle' }}
+      connectionState="connected"
+      connectionAttempt={0}
+      nextRetryIn={null}
+      contextWindowUsed={0}
+      modelContextWindow={200_000}
+      conversationExtension={globalShell?.stateBarExtension}
+    />
+  ) : (
     <div>
       Shared conversation runtime /global <span data-testid="history-reference">{productId}</span>
       <div data-testid="mock-statebar">
@@ -92,6 +105,7 @@ describe('CoordinatorPage', () => {
   beforeEach(() => {
     vi.useRealTimers();
     vi.clearAllMocks();
+    statusBarMode.real = false;
     apiMock.ensureGlobalCoordinator.mockResolvedValue({ conversation: coordinatorConversation() });
     apiMock.getCoordinatorLanguage.mockResolvedValue({ language: 'phoenix-native', available: ['phoenix-native'], languages: [{ id: 'phoenix-native', label: 'Phoenix', description: 'Default style' }] });
     apiMock.resolveCoordinatorRoute.mockResolvedValue({ coordinator_id: 'conv-coordinator' });
@@ -108,6 +122,56 @@ describe('CoordinatorPage', () => {
       aggregate: { kind: 'coordinator', product_conversation_id: 'coordinator-product' },
       auto_continue_on_context_exhaustion: true,
       admission: null,
+    });
+  });
+
+  describe('in the status bar details', () => {
+    beforeEach(() => {
+      statusBarMode.real = true;
+      vi.spyOn(window, 'matchMedia').mockImplementation((media) => ({
+        matches: false, media, onchange: null,
+        addEventListener: vi.fn(), removeEventListener: vi.fn(),
+        addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+      }));
+      apiMock.listActiveCoordinatorWatches.mockResolvedValue([{
+        product_conversation_id: 'product-1', transcript_id: 'transcript-1', transcript_slug: 'slug-1',
+        display_name: 'Watched work', project_path: null, state: 'working',
+      }]);
+      apiMock.listLiveCoordinatorBashHandles.mockResolvedValue([{
+        handle_id: 'h1', label: null, command: 'pnpm test', started_at_ms: 1,
+      }]);
+    });
+
+    afterEach(() => { vi.mocked(window.matchMedia).mockRestore(); });
+
+    it('holds automatic continuation, watches and live commands behind one closed control', async () => {
+      const { container } = renderPage();
+      const toggle = await screen.findByRole('button', { name: 'Details' });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(toggle);
+      const details = container.querySelector<HTMLElement>('#statebar-conversation-extension-details')!;
+      await within(details).findByRole('region', { name: 'Active watches' });
+      await within(details).findByRole('region', { name: 'Running commands' });
+      expect(details.querySelector('.automatic-continuation > summary')).toBeVisible();
+      expect(details).toHaveTextContent('Watching 1');
+      expect(details).toHaveTextContent('Running 1');
+    });
+
+    it('opens itself when automatic continuation needs attention', async () => {
+      apiMock.getCoordinatorAutomaticContinuation.mockResolvedValue({
+        aggregate: { kind: 'coordinator', product_conversation_id: 'coordinator-product' },
+        auto_continue_on_context_exhaustion: true,
+        admission: {
+          predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5,
+          actionable_failure: {
+            message: 'Successor dispatch could not be accepted.', first_message_id: 'm',
+            accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+          },
+        },
+      });
+      renderPage();
+      expect(await screen.findByText('Successor dispatch could not be accepted.')).toBeVisible();
+      expect(screen.getByRole('button', { name: /^Details/ })).toHaveAttribute('aria-expanded', 'true');
     });
   });
 

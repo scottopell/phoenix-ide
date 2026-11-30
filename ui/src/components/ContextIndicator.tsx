@@ -25,6 +25,32 @@ const formatTokens = (n: number): string => {
   return n.toString();
 };
 
+function contextLevel(used: number, max: number): { percent: number; levelClass: string } {
+  const percent = Math.min((used / max) * 100, 100);
+  const fraction = percent / 100;
+  const levelClass = fraction >= CONTINUATION_THRESHOLD ? ' critical'
+    : fraction >= WARNING_THRESHOLD ? ' warning'
+      : '';
+  return { percent, levelClass };
+}
+
+function contextUsageText(used: number, max: number, percent: number): string {
+  return `Context window usage: ${formatTokens(used)} / ${formatTokens(max)} tokens (${percent.toFixed(1)}%).`;
+}
+
+/** Non-interactive context usage for surfaces that are themselves one control. */
+export function ContextReadout({ used, max }: { used: number; max: number }) {
+  const { percent, levelClass } = contextLevel(used, max);
+  return (
+    <span className={`context-readout${levelClass}`} title={contextUsageText(used, max, percent)}>
+      <span className="context-readout__label">{Math.floor(percent)}%</span>
+      <span className="context-readout__bar" aria-hidden="true">
+        <span className="context-readout__fill" style={{ width: `${percent}%` }} />
+      </span>
+    </span>
+  );
+}
+
 function UsageStatsSection({ label, totals }: { label: string; totals: UsageTotals }) {
   return (
     <div className="usage-stats-section">
@@ -79,17 +105,10 @@ export function ContextIndicator({ used, max, conversationId, onTriggerContinuat
       .catch(() => setUsageLoading(false));
   }, [panelOpen, conversationId]);
 
-  const percent = Math.min((used / max) * 100, 100);
-  const fraction = percent / 100;
-  const warning = fraction >= WARNING_THRESHOLD;
-  const critical = fraction >= CONTINUATION_THRESHOLD;
+  const { percent, levelClass } = contextLevel(used, max);
   const canTrigger = !!onTriggerContinuation;
 
-  let className = 'context-indicator';
-  if (critical) className += ' critical';
-  else if (warning) className += ' warning';
-
-  const usageText = `Context window usage: ${formatTokens(used)} / ${formatTokens(max)} tokens (${percent.toFixed(1)}%).`;
+  const usageText = contextUsageText(used, max, percent);
   const tooltipText = canTrigger
     ? `${usageText} Phoenix can prepare a handoff summary for a continuation conversation.`
     : usageText;
@@ -100,7 +119,7 @@ export function ContextIndicator({ used, max, conversationId, onTriggerContinuat
   };
 
   return (
-    <div className={className} title={tooltipText} ref={menuRef}>
+    <div className={`context-indicator${levelClass}`} title={tooltipText} ref={menuRef}>
       <div
         className="context-bar-wrapper"
         onClick={() => setPanelOpen(!panelOpen)}
@@ -109,7 +128,7 @@ export function ContextIndicator({ used, max, conversationId, onTriggerContinuat
         <div className="context-bar">
           <div className="context-fill" style={{ width: `${percent}%` }} />
         </div>
-        <span className="context-label">{formatTokens(used)}</span>
+        <span className="context-label">{formatTokens(used)} / {formatTokens(max)}</span>
         <span className="context-menu-indicator">&#9660;</span>
       </div>
       {panelOpen && (

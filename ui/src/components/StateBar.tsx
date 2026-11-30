@@ -1,5 +1,6 @@
 import {
   useState,
+  useMemo,
   useRef,
   useEffect,
   useLayoutEffect,
@@ -28,7 +29,7 @@ import { getStateDescription, isAgentWorking } from "../utils";
 import {
   getConversationIdentity,
 } from '../utils/conversationIdentity';
-import { ContextIndicator } from "./ContextIndicator";
+import { ContextIndicator, ContextReadout } from "./ContextIndicator";
 import { useConversationReminders } from "../reminders/useConversationReminders";
 import {
   ReminderAnnouncement,
@@ -187,15 +188,6 @@ function formatContextWindow(n: number): string {
   return n.toString();
 }
 
-/** Abbreviate model ID: "claude-sonnet-4-6" -> "sonnet-4.6", "claude-sonnet-5" -> "sonnet-5". */
-function abbreviateModel(model: string): string {
-  if (!model.startsWith("claude-")) return model;
-  const inner = model.slice(7); // strip "claude-"
-  const versionMatch = inner.match(/^(.*-\d+)-(\d+)$/);
-  if (versionMatch) return `${versionMatch[1]}.${versionMatch[2]}`;
-  return inner;
-}
-
 const EFFORT_LABELS: Record<ModelEffort, string> = {
   none: 'None',
   minimal: 'Minimal',
@@ -270,6 +262,28 @@ function formatElapsed(seconds: number): string {
   return s > 0 ? `${m}m ${s}s` : `${m}m`;
 }
 
+/** The status label split by truncation policy: `reason` and `modifier` may be
+ *  ellipsized, `elapsed` never is. */
+interface StatusLabel {
+  reason: string;
+  elapsed?: string | undefined;
+  modifier?: string | undefined;
+}
+
+function statusLabelText({ reason, elapsed, modifier }: StatusLabel): string {
+  return [reason, elapsed, modifier].filter(Boolean).join(' ');
+}
+
+function StatusLabelText({ id, label }: { id?: string; label: StatusLabel }) {
+  return (
+    <span id={id} className="state-text" title={statusLabelText(label)}>
+      <span className="state-text__reason">{label.reason}</span>
+      {label.elapsed && <>{' '}<span className="state-text__elapsed">{label.elapsed}</span></>}
+      {label.modifier && <>{' '}<span className="state-text__modifier">{label.modifier}</span></>}
+    </span>
+  );
+}
+
 /** Heartbeat watchdog threshold (REQ-WPV-004). 35 s is ~2.3x the 15 s
  *  server keep-alive interval, so a single missed keep-alive does not
  *  trigger the watchdog. Defined here (rather than imported from a
@@ -327,7 +341,8 @@ export function StateBar({
     drawer: <ReminderDrawerSection handle={reminderHandle} readOnly={remindersReadOnly} />,
   } : null;
   const [mobileExpanded, setMobileExpanded] = useState(false);
-  const [conversationExtensionExpanded, setConversationExtensionExpanded] = useState(false);
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const hasDetailsControl = Boolean(conversation || conversationExtension);
   const [composerClearance, setComposerClearance] = useState(64);
   // Collapse the mobile-expanded section when the viewport widens past
   // mobile — otherwise a user who expanded on phone, rotated to landscape,
@@ -341,12 +356,14 @@ export function StateBar({
     if (usesCompactLayout) {
       setMobileExpanded(true);
     } else {
-      setConversationExtensionExpanded(true);
+      setDetailsExpanded(true);
     }
   }, [conversationExtension?.requiresAttention, usesCompactLayout]);
 
   useLayoutEffect(() => {
-    if (!conversationExtension || usesCompactLayout) return;
+    if (!hasDetailsControl || usesCompactLayout) return;
+    // `detailsExpanded` is a dependency so a composer that mounted or was
+    // replaced since the last measurement is picked up before the popover paints.
     const inputArea = document.getElementById("input-area");
     if (!inputArea) return;
     const update = () => setComposerClearance(inputArea.getBoundingClientRect().height + 16);
@@ -354,8 +371,45 @@ export function StateBar({
     const observer = new ResizeObserver(update);
     observer.observe(inputArea);
     return () => observer.disconnect();
-  }, [conversationExtension, usesCompactLayout]);
+  }, [detailsExpanded, hasDetailsControl, usesCompactLayout]);
   const pickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  /** The control that reveals the model control: details toggle or mobile chevron. */
+  const detailsToggleRef = useRef<HTMLButtonElement>(null);
+  const modelDialogRestoreRef = useMemo(() => ({
+    get current(): HTMLElement | null {
+      return pickerTriggerRef.current ?? detailsToggleRef.current;
+    },
+  }), []);
+  const hasConversationExtension = conversationExtension !== undefined;
+  useEffect(() => {
+    // The Coordinator's activity disclosure stays open until toggled; the
+    // ordinary model popover dismisses like the other StateBar popovers.
+    if (!detailsExpanded || hasConversationExtension || pickerOpen) return;
+    const onPointer = (event: PointerEvent) => {
+      if (!detailsRef.current?.contains(event.target as Node)) setDetailsExpanded(false);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    return () => document.removeEventListener("pointerdown", onPointer);
+  }, [detailsExpanded, hasConversationExtension, pickerOpen]);
+  useEffect(() => {
+    if (!detailsExpanded || usesCompactLayout || pickerOpen) return;
+    // Focus may be on the body: WebKit does not focus a clicked button, and
+    // neither engine focuses plain text inside the popover.
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      const target = event.target instanceof Element ? event.target : document.body;
+      const ownsFocus = target === document.body || Boolean(detailsRef.current?.contains(target));
+      if (!ownsFocus && (hasConversationExtension || target.closest('[role="dialog"], [role="menu"]'))) return;
+      event.preventDefault();
+      // Keeps the window-level Escape-to-list shortcut from leaving the conversation.
+      event.stopPropagation();
+      setDetailsExpanded(false);
+      if (ownsFocus) detailsToggleRef.current?.focus();
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [detailsExpanded, hasConversationExtension, pickerOpen, usesCompactLayout]);
   const conversationIdentityRef = useRef(conversation?.id);
   const modelMutationGenerationRef = useRef(0);
   useEffect(() => {
@@ -371,6 +425,10 @@ export function StateBar({
     setPendingModelSelection(null);
     setModelMutationError(null);
   }, [conversation?.id]);
+  useEffect(() => {
+    // Only the Coordinator keeps its disclosure across transcript changes.
+    if (!hasConversationExtension) setDetailsExpanded(false);
+  }, [conversation?.id, hasConversationExtension]);
 
   // Live elapsed-time counter, generalized for every working phase
   // (REQ-WPV-001 / REQ-WPV-003). The source of truth is the server-
@@ -501,70 +559,64 @@ export function StateBar({
   ]);
 
   let dotClass = "dot";
-  let stateText = "";
+  let status: StatusLabel = { reason: "" };
 
   // REQ-WPV-003 / REQ-LRV-001: when a retry has fired this turn, append
-  // "(retry K/N after <reason>)" to the base reason. Returns "" when no
-  // retry context exists. Leading space so the suffix concatenates
-  // cleanly onto either the live or the frozen-last-known reason.
+  // "(retry K/N after <reason>)" to the base reason.
   const retrySuffix =
     turnRetryContext != null
-      ? ` (retry ${turnRetryContext.attempt}/${turnRetryContext.maxAttempts} after ${turnRetryContext.reasonText})`
-      : "";
-  const retrySuffixForPhase = (phase: ConversationState): string =>
-    retrySuffix || (phase.type === 'server_overload_retrying'
-      ? ` (retry ${phase.attempt}/${phase.maxAttempts} after model overloaded)`
-      : "");
+      ? `(retry ${turnRetryContext.attempt}/${turnRetryContext.maxAttempts} after ${turnRetryContext.reasonText})`
+      : undefined;
+  const retrySuffixForPhase = (phase: ConversationState): string | undefined =>
+    retrySuffix ?? (phase.type === 'server_overload_retrying'
+      ? `(retry ${phase.attempt}/${phase.maxAttempts} after model overloaded)`
+      : undefined);
   const effectiveRetrySuffix = retrySuffixForPhase(convState);
 
-  // Format the working-phase reason as "<base> Ns <retry?>" (e.g.
-  // "awaiting LLM response 4s (retry 2/3 after rate limit)",
-  // "running bash 12s") for use in both the live and the frozen-last-
-  // known-activity paths below.
-  const formatWorkingReason = (
+  const workingStatus = (
     phase: ConversationState,
     elapsedSeconds: number,
     streaming = false,
-  ): string => {
-    // REQ-WPV-007: mirror the live path — if the first byte had landed,
-    // the label is `streaming` (no elapsed counter), with the retry suffix
-    // carried through. Used for the frozen last-known-activity display so a
-    // mid-stream disconnect doesn't regress to "awaiting LLM response Ns".
-    if (streaming) {
-      return `streaming${retrySuffixForPhase(phase)}`;
-    }
-    // Strip a trailing `...` from the base label: descriptions for
-    // working phases (`llm_requesting` → "awaiting LLM response...")
-    // already end in an ellipsis. Appending `... <elapsed>` directly
-    // would produce "awaiting LLM response... ... 7s".
-    const base = getStateDescription(phase).replace(/\.{3}$/, "");
-    const withElapsed =
-      elapsedSeconds > 0
-        ? `${base} ... ${formatElapsed(elapsedSeconds)}`
-        : base;
-    return `${withElapsed}${retrySuffixForPhase(phase)}`;
+  ): StatusLabel => {
+    const modifier = retrySuffixForPhase(phase);
+    // REQ-WPV-007: no counter once the first byte has landed, including in
+    // the frozen last-known-activity display.
+    if (streaming) return { reason: 'streaming', modifier };
+    return {
+      // Working-phase descriptions end in an ellipsis the counter replaces.
+      reason: getStateDescription(phase).replace(/\.{3}$/, ""),
+      elapsed: elapsedSeconds > 0 ? formatElapsed(elapsedSeconds) : undefined,
+      modifier,
+    };
+  };
+  const lastKnownStatus = (
+    connectionLabel: string,
+    snap: NonNullable<typeof lastKnownActivityRef.current>,
+  ): StatusLabel => {
+    const activity = workingStatus(snap.phase, snap.elapsedSecondsAtDisconnect, snap.wasStreaming);
+    return { ...activity, reason: `${connectionLabel} — last: ${activity.reason}` };
   };
 
   if (!conversation) {
     dotClass += " hidden";
-    stateText = "";
+    status = { reason: "" };
   } else if (watchdogStale) {
     // REQ-WPV-004: degraded-signal indicator overrides every working-
     // state message. The user needs to know the channel is suspect
     // before they trust further detail.
     dotClass += " degraded";
-    stateText = `no signal from server for ${formatElapsed(watchdogSeconds)}`;
+    status = { reason: "no signal from server for", elapsed: formatElapsed(watchdogSeconds) };
   } else {
     // Determine dot and text based on connection state first.
     switch (connectionState) {
       case "disconnected":
         dotClass += " connecting";
-        stateText = "connecting...";
+        status = { reason: "connecting..." };
         break;
 
       case "connecting":
         dotClass += " connecting";
-        stateText = "connecting...";
+        status = { reason: "connecting..." };
         break;
 
       case "reconnecting": {
@@ -576,13 +628,9 @@ export function StateBar({
         dotClass += " reconnecting";
         const snap = lastKnownActivityRef.current;
         if (snap) {
-          stateText = `reconnecting (${connectionAttempt}) — last: ${formatWorkingReason(
-            snap.phase,
-            snap.elapsedSecondsAtDisconnect,
-            snap.wasStreaming,
-          )}`;
+          status = lastKnownStatus(`reconnecting (${connectionAttempt})`, snap);
         } else {
-          stateText = `reconnecting (${connectionAttempt})...`;
+          status = { reason: `reconnecting (${connectionAttempt})...` };
         }
         break;
       }
@@ -594,20 +642,16 @@ export function StateBar({
         dotClass += " offline";
         const snap = lastKnownActivityRef.current;
         if (snap) {
-          stateText = `offline — last: ${formatWorkingReason(
-            snap.phase,
-            snap.elapsedSecondsAtDisconnect,
-            snap.wasStreaming,
-          )}`;
+          status = lastKnownStatus("offline", snap);
         } else {
-          stateText = "offline";
+          status = { reason: "offline" };
         }
         break;
       }
 
       case "reconnected":
         dotClass += " reconnected";
-        stateText = "reconnected";
+        status = { reason: "reconnected" };
         break;
 
       case "connected": {
@@ -615,21 +659,21 @@ export function StateBar({
         switch (convState.type) {
           case "idle":
             dotClass += " idle";
-            stateText = "ready";
+            status = { reason: "ready" };
             break;
           case "terminal":
           case "handed_off":
           case "creation_cancelled":
             dotClass += " terminal";
-            stateText = convState.type === "handed_off"
+            status = { reason: convState.type === "handed_off"
               ? "handed off"
               : convState.type === "creation_cancelled"
                 ? "creation cancelled"
-                : "completed";
+                : "completed" };
             break;
           case 'awaiting_task_approval':
                   dotClass += ' approval';
-            stateText = 'awaiting approval';
+            status = { reason: 'awaiting approval' };
             break;
           case "awaiting_user_response":
             dotClass += " approval";
@@ -637,27 +681,27 @@ export function StateBar({
             // (the llm_requesting label). Both surface in the same
             // StateBar slot; the prose has to make clear who the user
             // is waiting on.
-            stateText = "awaiting your reply";
+            status = { reason: "awaiting your reply" };
             break;
           case "client_decode_error":
             dotClass += " error";
-            stateText = "unreadable state";
+            status = { reason: "unreadable state" };
             break;
           case "error":
             dotClass += " error";
-            stateText = "error";
+            status = { reason: "error" };
             break;
           case "recoverable_continuation_failure":
             dotClass += " error";
-            stateText = "continuation failed";
+            status = { reason: "continuation failed" };
             break;
           case "creation_failed":
             dotClass += " error";
-            stateText = "creation failed";
+            status = { reason: "creation failed" };
             break;
           case "context_exhausted":
             dotClass += " error";
-            stateText = "context full";
+            status = { reason: "context full" };
             break;
           case "awaiting_llm":
           case "llm_requesting":
@@ -696,11 +740,11 @@ export function StateBar({
               // is now streaming should still surface "(retry 2/3 …)"
               // so the user has the full context for "why has this
               // taken so long?".
-              stateText = `streaming${effectiveRetrySuffix}`;
+              status = { reason: "streaming", modifier: effectiveRetrySuffix };
             } else if (convState.type === 'server_overload_retrying' && overloadRetrySeconds != null) {
-              stateText = `model overloaded — retrying in ${overloadRetrySeconds}s${effectiveRetrySuffix}`;
+              status = { reason: "model overloaded — retrying in", elapsed: `${overloadRetrySeconds}s`, modifier: effectiveRetrySuffix };
             } else {
-              stateText = formatWorkingReason(convState, phaseElapsedSeconds);
+              status = workingStatus(convState, phaseElapsedSeconds);
             }
             break;
           default:
@@ -711,7 +755,7 @@ export function StateBar({
 
       default:
         dotClass += " connecting";
-        stateText = "connecting...";
+        status = { reason: "connecting..." };
     }
   }
 
@@ -746,10 +790,6 @@ export function StateBar({
   const isBranchMode = mode === "branch";
   const modeLabel = identity?.mode.label ?? null;
   const modeClass = `statebar-mode statebar-mode--${mode}`;
-  const modelAbbrev = identity
-    ? abbreviateModel(identity.modelLabel ?? "")
-    : "";
-
   // Model picker: available when no operation is in flight (idle or error)
   // and we have models and a callback. Error-state switch lets the user
   // recover from overload/quota by picking another model, then retrying.
@@ -979,7 +1019,7 @@ export function StateBar({
         description="Choose the model, reasoning effort, and request speed for the next turn. Changes apply together."
         onClose={closeModelDialog}
         dismissible={!modelMutationPending}
-        restoreFocusRef={pickerTriggerRef}
+        restoreFocusRef={modelDialogRestoreRef}
         ariaBusy={modelMutationPending}
         className="model-selection-dialog"
         footer={
@@ -1104,8 +1144,8 @@ export function StateBar({
       </SelectionDialog>
   ) : null;
 
-  const renderModelControl = (variant: "desktop" | "mobile" = "desktop") => (
-    <span className={`conv-model-wrapper${variant === "mobile" ? " conv-model-wrapper--mobile" : ""}`}>
+  const renderModelControl = () => (
+    <span className="conv-model-wrapper">
       {canPickModel ? (
         <button
           ref={pickerTriggerRef}
@@ -1120,7 +1160,7 @@ export function StateBar({
           aria-expanded={pickerOpen}
         >
           <span className="conv-model-value">
-            {variant === "mobile" ? (conversation?.model ?? "default") : modelAbbrev}
+            {conversation?.model ?? "default"}
             {(currentEffortCapabilities?.support !== 'unsupported' || effortIsStale) && (
               <span className="conv-model-effort"> · {currentEffort ? `${effortLabel(currentEffort)}${effortIsStale ? ' (unsupported)' : ''}` : effortTriggerLabel(null, currentEffortCapabilities).replace('Effort: ', '')}</span>
             )}
@@ -1131,13 +1171,13 @@ export function StateBar({
       ) : (
         <span className="conv-model-readonly">
           <span className="conv-model" title={`Model: ${conversation?.model ?? "default"}`}>
-            {variant === "mobile" ? (conversation?.model ?? "default") : modelAbbrev}
+            {conversation?.model ?? "default"}
             {(currentEffortCapabilities?.support !== 'unsupported' || effortIsStale) && (
               <span className="conv-model-effort"> · {currentEffort ? `${effortLabel(currentEffort)}${effortIsStale ? ' (unsupported)' : ''}` : effortTriggerLabel(null, currentEffortCapabilities).replace('Effort: ', '')}</span>
             )}
             {currentServiceTier === 'fast' && <span className="conv-model-effort"> · Fast</span>}
           </span>
-          {variant === "mobile" && onUpgradeModel && availableModels && availableModels.length > 0 && currentModelLockReason && (
+          {onUpgradeModel && availableModels && availableModels.length > 0 && currentModelLockReason && (
             <span className="conv-model-lock-reason">{currentModelLockReason}</span>
           )}
         </span>
@@ -1213,17 +1253,21 @@ export function StateBar({
             )}
             <div
               className={`statebar-mobile-status${conversationExtension ? " statebar-mobile-status--conversation" : ""}`}
-              title={stateText}
+              title={statusLabelText(status)}
             >
               <span className={dotClass}></span>
               {(!mobileExpanded || conversationExtension) && (
-                <span className="state-text">{stateText}</span>
+                <StatusLabelText label={status} />
               )}
             </div>
+            {!mobileExpanded && contextWindowUsed > 0 && (
+              <ContextReadout used={contextWindowUsed} max={maxTokens} />
+            )}
             {!mobileExpanded && reminderItems?.glyph}
             <div className="statebar-mobile-actions">
               {renderFilesButton()}
               <button
+                ref={detailsToggleRef}
                 type="button"
                 className="statebar-chevron"
                 onClick={(e) => {
@@ -1296,7 +1340,7 @@ export function StateBar({
                 )}
                 <div className="statebar-mobile-row">
                   <span className="statebar-mobile-label">Model</span>
-                  {renderModelControl("mobile")}
+                  {renderModelControl()}
                 </div>
                 {taskTitle && (
                   <div className="statebar-mobile-row">
@@ -1370,7 +1414,7 @@ export function StateBar({
               >
                 <div className="statebar-mobile-runtime">
                   <span className={dotClass}></span>
-                  <span className="state-text">{stateText}</span>
+                  <StatusLabelText label={status} />
                 </div>
                 {contextWindowUsed > 0 && (
                   <ContextIndicator
@@ -1399,7 +1443,7 @@ export function StateBar({
         <div id="state-bar-left">
           {conversation ? (
             <>
-              {/* Line 1: nav slug + mode + model */}
+              {/* Line 1: nav slug + mode + title */}
               <div className="statebar-line1">
                 <Link
                   to="/"
@@ -1426,7 +1470,6 @@ export function StateBar({
                   </span>
                 )}
                 <span className="statebar-desktop-mode-detail" title={modeHelp}>{modeDetail}</span>
-                {renderModelControl("desktop")}
               </div>
 
               {(taskTitle || branchName || hasPrContent) && (
@@ -1462,7 +1505,7 @@ export function StateBar({
         <div id="state-bar-right">
           <div id="state-indicator">
             <span id="state-dot" className={dotClass}></span>
-            <span id="state-text">{stateText}</span>
+            <StatusLabelText id="state-text" label={status} />
           </div>
           {conversation && contextWindowUsed > 0 && (
             <ContextIndicator
@@ -1497,24 +1540,40 @@ export function StateBar({
             </button>
           )}
         </div>
-        {conversationExtension && (
-          <div className="statebar-conversation-extension">
+        {hasDetailsControl && (
+          <div
+            ref={detailsRef}
+            className="statebar-conversation-extension"
+          >
             <button
+              ref={detailsToggleRef}
               type="button"
               className="statebar-conversation-extension-toggle"
-              aria-expanded={conversationExtensionExpanded}
+              aria-expanded={detailsExpanded}
               aria-controls="statebar-conversation-extension-details"
-              onClick={() => setConversationExtensionExpanded((expanded) => !expanded)}
+              onClick={() => setDetailsExpanded((expanded) => !expanded)}
             >
-              {conversationExtension.summary}
+              Details
+              {conversationExtension?.requiresAttention && (
+                <span className="statebar-details-attention" title="Automatic continuation needs attention" aria-label="needs attention"> !</span>
+              )}
             </button>
             <div
               id="statebar-conversation-extension-details"
-              className="statebar-conversation-extension-details"
+              className={`statebar-conversation-extension-details${conversationExtension ? "" : " statebar-conversation-extension-details--model-only"}`}
               style={{ bottom: `calc(100% + ${composerClearance}px)` }}
-              hidden={!conversationExtensionExpanded}
+              hidden={!detailsExpanded}
             >
-              {conversationExtension.details}
+              {conversation && detailsExpanded && (
+                <section className="statebar-details-model" aria-label="Model, effort, and speed">
+                  <span className="statebar-details-label">Model</span>
+                  {renderModelControl()}
+                </section>
+              )}
+              {conversationExtension && (
+                <div className="statebar-conversation-extension-summary">{conversationExtension.summary}</div>
+              )}
+              {conversationExtension?.details}
             </div>
           </div>
         )}

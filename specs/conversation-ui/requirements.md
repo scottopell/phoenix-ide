@@ -280,6 +280,15 @@ THE SYSTEM SHALL show sub-agent progress: "sub-agents (2/3 done)"
 WHEN state is `cancelling`, `cancelling_tool`, or `cancelling_sub_agents`
 THE SYSTEM SHALL show "cancelling..."
 
+WHEN the desktop StateBar is displayed
+THE SYSTEM SHALL order its status items as run state, context used and limit, then next reminder wake
+AND SHALL keep PR identity and the active-PR selector on the primary lines
+AND SHALL place model, effort, and speed, and on the Coordinator the watch, running-command, and automatic-continuation activity, behind one details control
+
+WHEN the compact StateBar is collapsed
+THE SYSTEM SHALL show run state, a non-interactive context usage readout, and the next reminder wake on the collapsed row
+AND SHALL treat a tap on any of those as expanding the StateBar
+
 WHEN a new backend state variant is added
 THE SYSTEM SHALL require an explicit display label before it can be rendered
 

@@ -8,6 +8,7 @@ import type { Reminder } from '../generated/Reminder';
 import { formatReminderWakeTime } from '../reminders/reminderTime';
 import { useGlobalKeyboardShortcuts } from '../hooks/useKeyboardNav';
 import { FocusScopeProvider } from '../hooks/useFocusScope';
+import { claimTopmostEscape } from '../hooks/topmostEscape';
 import { api, type AssociatedPrStatusEnvelope, type Conversation, type ConversationState, type ModelInfo, type PrStatusResponse } from '../api';
 
 vi.mock('../api', async (importOriginal) => {
@@ -496,6 +497,24 @@ describe('StateBar next-wake reminder item', () => {
     fireEvent.keyDown(document.body, { key: 'Escape' });
     expect(screen.getByTestId('path')).toHaveTextContent('/');
     expect(screen.getByTestId('path').textContent).toBe('/');
+  });
+
+  it('gives a claimed Escape to the rail hover card before the details popover', () => {
+    renderStateBar({});
+    const toggle = screen.getByRole('button', { name: 'Details' });
+    fireEvent.click(toggle);
+    const dismissCard = vi.fn();
+    const release = claimTopmostEscape(dismissCard);
+    try {
+      fireEvent.keyDown(toggle, { key: 'Escape' });
+      expect(dismissCard).toHaveBeenCalledTimes(1);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    } finally {
+      release();
+    }
+    fireEvent.keyDown(toggle, { key: 'Escape' });
+    expect(dismissCard).toHaveBeenCalledTimes(1);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('keeps the mobile glyph visible while only an action outcome is pending', async () => {
@@ -1073,6 +1092,10 @@ describe('StateBar model picker enablement (task 02713)', () => {
     { id: 'claude-opus-4-7', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true },
   ];
 
+  function openDetails() {
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+  }
+
   function renderWithState(convState: ConversationState) {
     return render(
       <MemoryRouter>
@@ -1093,16 +1116,19 @@ describe('StateBar model picker enablement (task 02713)', () => {
 
   it('renders the model picker as an interactive button in error state', () => {
     const { container } = renderWithState({ type: 'error', message: 'overloaded', error_kind: 'server_overloaded' });
+    openDetails();
     expect(container.querySelector('button.conv-model--button')).not.toBeNull();
   });
 
   it('renders the model picker as an interactive button when idle', () => {
     const { container } = renderWithState({ type: 'idle' });
+    openDetails();
     expect(container.querySelector('button.conv-model--button')).not.toBeNull();
   });
 
   it('disables the model picker (read-only span) while an LLM request is in flight', () => {
     const { container } = renderWithState({ type: 'llm_requesting', attempt: 1 });
+    openDetails();
     expect(container.querySelector('button.conv-model--button')).toBeNull();
     expect(container.querySelector('span.conv-model')).not.toBeNull();
   });
@@ -1205,6 +1231,8 @@ describe('StateBar model picker enablement (task 02713)', () => {
       current_tool: { id: 't', name: 'bash', input: {} },
       remaining_tools: [],
     });
+    openDetails();
+    expect(container.querySelector('span.conv-model')).not.toBeNull();
     expect(container.querySelector('button.conv-model--button')).toBeNull();
   });
 });
@@ -1218,7 +1246,7 @@ describe('StateBar manual continuation action', () => {
       continuation: { phase: 'idle', onTrigger: onTriggerContinuation },
     });
 
-    fireEvent.click(screen.getByText('100k'));
+    fireEvent.click(screen.getByText('100k / 1M'));
 
     const action = await screen.findByRole('button', { name: /summarize & continue/i });
     expect(screen.getByText(/continue in a new conversation/i)).toBeInTheDocument();
@@ -1236,7 +1264,7 @@ describe('StateBar manual continuation action', () => {
       continuation: { phase: 'unavailable' },
     });
 
-    fireEvent.click(screen.getByText('100k'));
+    fireEvent.click(screen.getByText('100k / 1M'));
 
     expect(screen.queryByRole('button', { name: /summarize & continue/i })).not.toBeInTheDocument();
   });
@@ -1246,6 +1274,297 @@ describe('StateBar manual continuation action', () => {
 // math driving these is unit-tested above; these tests pin the StateBar's
 // composition function — which combinations of (connectionState, convState,
 // phaseStateUpdatedAt, lastSseEventAt) produce which text + dot class.
+describe('StateBar status line priorities', () => {
+  const NOW = Date.parse('2030-01-01T12:00:00Z');
+  const wake: Reminder = {
+    id: 'rem-1', product_conversation_id: 'product-1', text: 'Check the deploy',
+    due_at_us: Date.parse('2030-01-01T19:30:00Z') * 1000, timezone: 'UTC',
+    revision: 1, created_at_us: 1, state: { kind: 'scheduled' },
+  };
+  const working = {
+    convState: { type: 'llm_requesting', attempt: 1 } as const,
+    phaseStateUpdatedAt: NOW - 12_000,
+    contextWindowUsed: 48_000,
+    reminders: { conversationId: 'conv-1', readOnly: false },
+    availableModels: pickerModels,
+    onUpgradeModel: vi.fn(),
+  };
+  const toggle = () => screen.getByRole('button', { name: /^Details/ });
+  const modelControl = () => document.querySelector('.conv-model');
+
+  beforeEach(() => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue([wake]);
+  });
+  afterEach(() => { vi.mocked(Date.now).mockRestore(); });
+
+  it('puts state, context, next wake and PR identity on the desktop primary lines, model behind details', async () => {
+    renderStateBar({
+      ...working,
+      prStatus: mockPrStatus({
+        found: true, number: 12, title: 'Fix CI', url: 'https://github.com/o/r/pull/12',
+        state: 'OPEN', display_state: 'open', check_state: 'passing',
+        selection: makeSelection(),
+      }),
+    });
+    const right = document.querySelector<HTMLElement>('#state-bar-right')!;
+    const wakeItem = await within(right).findByRole('button', { name: /next wake/ });
+    const state = right.querySelector('#state-text')!;
+    const context = within(right).getByText('48k / 200k');
+    expect(state).toHaveTextContent('awaiting LLM response 12s');
+    expect(state.querySelector('.state-text__elapsed')).toHaveTextContent(/^12s$/);
+    expect(state.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(context.compareDocumentPosition(wakeItem) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const left = document.querySelector<HTMLElement>('#state-bar-left')!;
+    expect(within(left).getByRole('link', { name: /#12 checks ✓/ })).toBeVisible();
+    expect(left.querySelector('.active-pr-selector-trigger')).toBeVisible();
+
+    expect(modelControl()).toBeNull();
+    fireEvent.click(toggle());
+    expect(modelControl()).toBeVisible();
+    expect(left).not.toContainElement(modelControl() as HTMLElement);
+    expect(right).not.toContainElement(modelControl() as HTMLElement);
+    expect(screen.getByText(/locked until the current operation settles/)).toBeVisible();
+  });
+
+  it('keeps state, context readout and reminder glyph on the collapsed row and expands when the readout is tapped', async () => {
+    setMobileViewport(true);
+    renderStateBar(working);
+    const row = document.querySelector<HTMLElement>('.statebar-mobile-primary')!;
+    await waitFor(() => expect(row.querySelector('.statebar-reminder--glyph')).toBeVisible());
+    expect(row.querySelector('.state-text__elapsed')).toHaveTextContent(/^12s$/);
+    const readout = row.querySelector<HTMLElement>('.context-readout')!;
+    expect(readout).toHaveTextContent('24%');
+    expect(row.querySelector('.context-indicator')).toBeNull();
+
+    fireEvent.click(readout);
+
+    expect(document.querySelector('#state-bar')).toHaveClass('statebar-mobile-expanded');
+    expect(document.querySelector('.context-menu')).toBeNull();
+    expect(api.getConversationUsage).not.toHaveBeenCalled();
+    expect(document.querySelector('.statebar-mobile-section--runtime .context-indicator')).toBeVisible();
+  });
+
+  it('uses one Coordinator details control that absorbs the summary and the model control', () => {
+    renderStateBar({
+      ...working,
+      conversationExtension: { summary: <span>Watching 3 Running 1 Auto On</span>, details: <div>Extension details</div> },
+    });
+    expect(document.querySelectorAll('.statebar-conversation-extension-toggle')).toHaveLength(1);
+    expect(screen.getByText('Watching 3 Running 1 Auto On')).not.toBeVisible();
+    // Extension details stay mounted while closed: they own the summary's polling.
+    expect(screen.getByText('Extension details')).not.toBeVisible();
+    fireEvent.click(toggle());
+    expect(screen.getByText('Watching 3 Running 1 Auto On')).toBeVisible();
+    expect(screen.getByText('Extension details')).toBeVisible();
+    expect(modelControl()).toBeVisible();
+    fireEvent.pointerDown(document.body);
+    expect(screen.getByText('Extension details')).toBeVisible();
+  });
+
+  it('opens desktop details when the extension requires attention', () => {
+    renderStateBar({
+      ...working,
+      conversationExtension: { summary: <span>Auto On · Failed</span>, details: <div>Retry</div>, requiresAttention: true },
+    });
+    expect(screen.getByText('Retry')).toBeVisible();
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    expect(toggle()).toHaveAccessibleName(/needs attention/);
+  });
+
+  it('keeps the ordinary details popover above a tall composer', () => {
+    const composer = document.createElement('div');
+    composer.id = 'input-area';
+    composer.getBoundingClientRect = () => new DOMRect(0, 0, 800, 240);
+    document.body.appendChild(composer);
+    try {
+      renderStateBar(working);
+      fireEvent.click(toggle());
+      expect(document.querySelector('#statebar-conversation-extension-details')).toHaveStyle({ bottom: 'calc(100% + 256px)' });
+    } finally {
+      composer.remove();
+    }
+  });
+
+  it('closes ordinary details on an outside press and on Escape, returning focus to the toggle', () => {
+    renderStateBar({ ...working, convState: { type: 'idle' } });
+    fireEvent.click(toggle());
+    fireEvent.pointerDown(document.body);
+    expect(modelControl()).toBeNull();
+
+    fireEvent.click(toggle());
+    fireEvent.keyDown(modelControl()!, { key: 'Escape' });
+    expect(modelControl()).toBeNull();
+    expect(toggle()).toHaveFocus();
+  });
+
+  describe('Escape with the real global shortcut', () => {
+    const extension = { summary: <span>Watching 3</span>, details: <div>Extension details</div> };
+    const path = () => screen.getByTestId('path').textContent;
+    function Path() { return <output data-testid="path">{useLocation().pathname}</output>; }
+    function Shortcuts() { useGlobalKeyboardShortcuts(); return null; }
+    const bar = (props: Partial<ComponentProps<typeof StateBar>>) => (
+      <StateBar conversation={makeConversation()} connectionState="connected" connectionAttempt={0} nextRetryIn={null}
+        modelContextWindow={200_000} {...working} convState={{ type: 'idle' }} {...props} />
+    );
+    const renderApp = (props: Partial<ComponentProps<typeof StateBar>> = {}) => render(
+      <FocusScopeProvider><MemoryRouter initialEntries={['/product-conversations/p1']}>
+        <Shortcuts /><Path /><input aria-label="composer" />{bar(props)}
+      </MemoryRouter></FocusScopeProvider>,
+    );
+    const blur = () => act(() => { (document.activeElement as HTMLElement | null)?.blur(); });
+
+    it.each([
+      ['ordinary', {}],
+      ['Coordinator', { conversationExtension: extension }],
+    ])('closes %s details and keeps the route with focus on body', (_, props) => {
+      renderApp(props);
+      fireEvent.click(toggle());
+      blur();
+      expect(document.body).toHaveFocus();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(path()).toBe('/product-conversations/p1');
+      expect(toggle()).toHaveFocus();
+      blur();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(path()).toBe('/');
+    });
+
+    it.each([
+      ['the Model label', {}, () => screen.getByText('Model')],
+      ['the lock reason', { convState: working.convState }, () => screen.getByText(/locked until the current operation settles/)],
+    ])('closes and keeps the route after pressing %s', (_, props, target) => {
+      renderApp(props);
+      fireEvent.click(toggle());
+      fireEvent.pointerDown(target());
+      fireEvent.click(target());
+      blur();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    it('keeps the route when Escape is pressed on the toggle', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      act(() => { toggle().focus(); });
+      fireEvent.keyDown(toggle(), { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    it('closes ordinary details from the composer without taking its focus', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      const composer = screen.getByLabelText('composer');
+      act(() => { composer.focus(); });
+      fireEvent.keyDown(composer, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+      expect(composer).toHaveFocus();
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    it('leaves Coordinator details open when Escape belongs to the composer', () => {
+      renderApp({ conversationExtension: extension });
+      fireEvent.click(toggle());
+      const composer = screen.getByLabelText('composer');
+      act(() => { composer.focus(); });
+      fireEvent.keyDown(composer, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('gives Escape inside the reminder popover to that popover', async () => {
+      renderApp({ conversationExtension: extension });
+      const item = await screen.findByRole('button', { name: /next wake/ });
+      fireEvent.click(toggle());
+      fireEvent.click(item);
+      const dialog = screen.getByRole('dialog', { name: 'Reminders' });
+      await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+      expect(item).toHaveAttribute('aria-expanded', 'false');
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('leaves Escape to an open model dialog', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      fireEvent.click(modelControl()!);
+      fireEvent.keyDown(screen.getByRole('dialog', { name: /model, effort, and speed/i }), { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+      expect(path()).toBe('/product-conversations/p1');
+    });
+
+    // happy-dom does not match `dialog:modal`, so only details are asserted here.
+    it('does not close details behind an open model dialog', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      fireEvent.click(modelControl()!);
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('ignores Escape while composing text', () => {
+      renderApp();
+      fireEvent.click(toggle());
+      fireEvent.keyDown(screen.getByLabelText('composer'), { key: 'Escape', isComposing: true });
+      expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    });
+  });
+
+  it.each([
+    ['closes ordinary details', undefined, 'false'],
+    ['keeps Coordinator details open', { summary: <span>Watching 3</span>, details: <div>Extension details</div> }, 'true'],
+  ])('%s when the conversation changes', (_, conversationExtension, expanded) => {
+    const view = (id: string) => (
+      <MemoryRouter><StateBar conversation={makeConversation({ id })} convState={{ type: 'idle' }} connectionState="connected" connectionAttempt={0}
+        nextRetryIn={null} contextWindowUsed={0} modelContextWindow={200_000} conversationExtension={conversationExtension} /></MemoryRouter>
+    );
+    const { rerender } = render(view('conv-1'));
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    rerender(view('conv-2'));
+    expect(toggle()).toHaveAttribute('aria-expanded', expanded);
+  });
+
+  it('shows the context readout only on the collapsed row', () => {
+    setMobileViewport(true);
+    renderStateBar({ ...working, convState: { type: 'idle' } });
+    const row = document.querySelector<HTMLElement>('.statebar-mobile-primary')!;
+    const chevron = document.querySelector('.statebar-chevron')!;
+    expect(row.querySelector('.context-readout')).toBeVisible();
+    fireEvent.click(chevron);
+    expect(document.querySelector('.context-readout')).toBeNull();
+    expect(document.querySelectorAll('.context-indicator')).toHaveLength(1);
+    fireEvent.click(chevron);
+    expect(row.querySelector('.context-readout')).toBeVisible();
+  });
+
+  it('keeps details open under the model dialog and restores focus to the model control', async () => {
+    renderStateBar({ ...working, convState: { type: 'idle' } });
+    fireEvent.click(toggle());
+    fireEvent.click(modelControl()!);
+    const dialog = screen.getByRole('dialog', { name: /model, effort, and speed/i });
+    fireEvent.pointerDown(dialog);
+    expect(modelControl()).not.toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(modelControl()).toHaveFocus());
+  });
+
+  it('restores focus to the details toggle when the model control is gone', async () => {
+    const props = { conversation: makeConversation(), connectionState: 'connected' as const, connectionAttempt: 0, nextRetryIn: null, contextWindowUsed: 0, modelContextWindow: 200_000, availableModels: pickerModels, onUpgradeModel: vi.fn() };
+    const view = (convState: ConversationState) => <MemoryRouter><StateBar {...props} convState={convState} /></MemoryRouter>;
+    const { rerender } = render(view({ type: 'idle' }));
+    fireEvent.click(toggle());
+    fireEvent.click(modelControl()!);
+    rerender(view({ type: 'llm_requesting', attempt: 1 }));
+    await waitFor(() => expect(toggle()).toHaveFocus());
+  });
+});
+
+const statusText = () => document.querySelector('.state-text')?.textContent ?? '';
+
 describe('StateBar working-phase indicators', () => {
   const T_NOW = 1_700_000_000_000; // any stable wall-clock anchor
 
@@ -1265,7 +1584,7 @@ describe('StateBar working-phase indicators', () => {
       phaseStateUpdatedAt: T_NOW - 7_000,
       lastSseEventAt: T_NOW - 1_000,
     });
-    expect(screen.getByText(/awaiting LLM response.*7s/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/awaiting LLM response.*7s/i);
     const dot = document.querySelector('.dot');
     expect(dot?.className).toMatch(/working/);
   });
@@ -1281,9 +1600,7 @@ describe('StateBar working-phase indicators', () => {
       lastSseEventAt: T_NOW - 1_000,
       turnRetryContext: { attempt: 2, maxAttempts: 3, reasonText: 'rate limit' },
     });
-    expect(
-      screen.getByText(/awaiting LLM response.*5s.*\(retry 2\/3 after rate limit\)/i)
-    ).toBeInTheDocument();
+    expect(statusText()).toMatch(/awaiting LLM response.*5s.*\(retry 2\/3 after rate limit\)/i);
   });
 
   it('appends the retry suffix even when first byte has arrived ("streaming (retry…)")', () => {
@@ -1294,7 +1611,7 @@ describe('StateBar working-phase indicators', () => {
       firstByteRequestId: 'req-xyz',
       turnRetryContext: { attempt: 3, maxAttempts: 3, reasonText: 'server error' },
     });
-    expect(screen.getByText(/^streaming \(retry 3\/3 after server error\)$/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/^streaming \(retry 3\/3 after server error\)$/i);
   });
 
   it('shows streaming for an in-flight overload retry after first byte', () => {
@@ -1305,8 +1622,8 @@ describe('StateBar working-phase indicators', () => {
       firstByteRequestId: 'overload-req-3',
       turnRetryContext: { attempt: 3, maxAttempts: 5, reasonText: 'server overloaded' },
     });
-    expect(screen.getByText(/^streaming \(retry 3\/5 after server overloaded\)$/i)).toBeInTheDocument();
-    expect(screen.queryByText(/model overloaded/i)).not.toBeInTheDocument();
+    expect(statusText()).toMatch(/^streaming \(retry 3\/5 after server overloaded\)$/i);
+    expect(statusText()).not.toMatch(/model overloaded/i);
   });
 
   it('appends the retry suffix on tool_executing too (carries across intra-turn transitions)', () => {
@@ -1320,9 +1637,7 @@ describe('StateBar working-phase indicators', () => {
       lastSseEventAt: T_NOW - 1_000,
       turnRetryContext: { attempt: 2, maxAttempts: 3, reasonText: 'network error' },
     });
-    expect(
-      screen.getByText(/\b12s.*\(retry 2\/3 after network error\)/i)
-    ).toBeInTheDocument();
+    expect(statusText()).toMatch(/\b12s.*\(retry 2\/3 after network error\)/i);
   });
 
   it('omits the retry suffix when turnRetryContext is null', () => {
@@ -1332,7 +1647,7 @@ describe('StateBar working-phase indicators', () => {
       lastSseEventAt: T_NOW - 1_000,
       turnRetryContext: null,
     });
-    expect(screen.queryByText(/\(retry/i)).not.toBeInTheDocument();
+    expect(statusText()).not.toMatch(/\(retry/i);
   });
 
   it('renders the live counter for non-llm working phases too (REQ-WPV-001)', () => {
@@ -1348,7 +1663,7 @@ describe('StateBar working-phase indicators', () => {
     });
     // The state-description helper produces "running bash" or similar;
     // we just assert the elapsed suffix is present.
-    expect(screen.getByText(/\b12s\b/)).toBeInTheDocument();
+    expect(statusText()).toMatch(/\b12s\b/);
   });
 
   it('overrides working text with "no signal from server" when watchdog stale (REQ-WPV-004)', () => {
@@ -1359,7 +1674,7 @@ describe('StateBar working-phase indicators', () => {
       phaseStateUpdatedAt: T_NOW - 50_000,
       lastSseEventAt: T_NOW - 40_000,
     });
-    expect(screen.getByText(/no signal from server for 40s/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/no signal from server for 40s/i);
     const dot = document.querySelector('.dot');
     expect(dot?.className).toMatch(/degraded/);
   });
@@ -1380,13 +1695,16 @@ describe('StateBar working-phase indicators', () => {
 
     expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
     act(() => vi.advanceTimersByTime(36_000));
-    expect(screen.getByText(/no signal from server for 36s/i)).toBeVisible();
+    const degraded = document.querySelector('.statebar-mobile-status .state-text');
+    expect(degraded).toBeVisible();
+    expect(degraded).toHaveTextContent(/no signal from server for 36s/i);
+    expect(degraded!.querySelector('.state-text__elapsed')).toBeVisible();
     expect(document.querySelector('.statebar-mobile-status .dot')).toHaveClass('degraded');
 
     lastEventRef.current = Date.now();
     act(() => vi.advanceTimersByTime(1_000));
     expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
-    expect(screen.queryByText(/no signal from server/i)).not.toBeInTheDocument();
+    expect(statusText()).not.toMatch(/no signal from server/i);
   });
 
   it('does NOT trip the watchdog when not in a working phase', () => {
@@ -1396,8 +1714,8 @@ describe('StateBar working-phase indicators', () => {
       phaseStateUpdatedAt: T_NOW - 60_000,
       lastSseEventAt: T_NOW - 60_000,
     });
-    expect(screen.queryByText(/no signal from server/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/ready/i)).toBeInTheDocument();
+    expect(statusText()).not.toMatch(/no signal from server/i);
+    expect(statusText()).toMatch(/ready/i);
   });
 
   it('does NOT trip the watchdog when the connection has already degraded', () => {
@@ -1410,7 +1728,7 @@ describe('StateBar working-phase indicators', () => {
       phaseStateUpdatedAt: T_NOW - 10_000,
       lastSseEventAt: T_NOW - 60_000, // > 35s but connection isn't healthy
     });
-    expect(screen.queryByText(/no signal from server/i)).not.toBeInTheDocument();
+    expect(statusText()).not.toMatch(/no signal from server/i);
   });
 
   it('shows BOTH connection + last-known activity during reconnecting (REQ-WPV-005)', () => {
@@ -1433,7 +1751,7 @@ describe('StateBar working-phase indicators', () => {
       </MemoryRouter>,
     );
     // First render — connected, working: shows "awaiting LLM response ... 12s".
-    expect(screen.getByText(/awaiting LLM response.*12s/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/awaiting LLM response.*12s/i);
     // Connection drops mid-working — capture snapshot, freeze elapsed.
     rerender(
       <MemoryRouter>
@@ -1451,7 +1769,7 @@ describe('StateBar working-phase indicators', () => {
       </MemoryRouter>,
     );
     // Now we should see "reconnecting (2) — last: awaiting LLM response ... 12s".
-    expect(screen.getByText(/reconnecting \(2\).*last.*awaiting LLM response.*12s/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/reconnecting \(2\).*last.*awaiting LLM response.*12s/i);
     const dot = document.querySelector('.dot');
     expect(dot?.className).toMatch(/reconnecting/);
   });
@@ -1471,7 +1789,7 @@ describe('StateBar working-phase indicators', () => {
     const { rerender } = render(
       <MemoryRouter><StateBar {...props} connectionState="connected" /></MemoryRouter>,
     );
-    expect(screen.getByText(/^streaming \(retry 2\/5 after model overloaded\)$/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/^streaming \(retry 2\/5 after model overloaded\)$/i);
 
     rerender(
       <MemoryRouter>
@@ -1483,8 +1801,8 @@ describe('StateBar working-phase indicators', () => {
         <StateBar {...props} connectionState="reconnecting" connectionAttempt={3} />
       </MemoryRouter>,
     );
-    expect(screen.getByText(/reconnecting \(3\).*last: streaming/i)).toBeInTheDocument();
-    expect(screen.queryByText(/last: model overloaded/i)).not.toBeInTheDocument();
+    expect(statusText()).toMatch(/reconnecting \(3\).*last: streaming/i);
+    expect(statusText()).not.toMatch(/last: model overloaded/i);
   });
 
   it('renders and decrements the persisted overload countdown after reconnect (REQ-LRV-008)', () => {
@@ -1495,10 +1813,10 @@ describe('StateBar working-phase indicators', () => {
       lastSseEventAt: T_NOW,
       turnRetryContext: { attempt: 2, maxAttempts: 5, reasonText: 'server overloaded' },
     });
-    expect(screen.getByText(/model overloaded — retrying in 10s.*retry 2\/5/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/model overloaded — retrying in 10s.*retry 2\/5/i);
 
     act(() => vi.advanceTimersByTime(3_000));
-    expect(screen.getByText(/model overloaded — retrying in 7s.*retry 2\/5/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/model overloaded — retrying in 7s.*retry 2\/5/i);
 
     rerender(
       <MemoryRouter>
@@ -1516,7 +1834,7 @@ describe('StateBar working-phase indicators', () => {
         />
       </MemoryRouter>,
     );
-    expect(screen.getByText(/model overloaded — retrying in 7s.*retry 2\/5/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/model overloaded — retrying in 7s.*retry 2\/5/i);
   });
 
   it('renders persisted overload attempt bounds before retry context is reconstructed', () => {
@@ -1526,7 +1844,7 @@ describe('StateBar working-phase indicators', () => {
       lastSseEventAt: T_NOW,
       turnRetryContext: null,
     });
-    expect(screen.getByText(/model overloaded — retrying in 8s.*retry 4\/5 after model overloaded/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/model overloaded — retrying in 8s.*retry 4\/5 after model overloaded/i);
   });
 
   // Disambiguation: llm_requesting and awaiting_user_response both
@@ -1540,10 +1858,10 @@ describe('StateBar working-phase indicators', () => {
       phaseStateUpdatedAt: T_NOW - 4_000,
       lastSseEventAt: T_NOW - 1_000,
     });
-    expect(screen.getByText(/awaiting LLM response.*4s/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/awaiting LLM response.*4s/i);
     // Negative-case the ambiguous prose to make sure the old label
     // can't sneak back in.
-    expect(screen.queryByText(/^awaiting response\b/i)).not.toBeInTheDocument();
+    expect(statusText()).not.toMatch(/^awaiting response\b/i);
   });
 
   it('renders "awaiting your reply" for awaiting_user_response', () => {
@@ -1562,9 +1880,9 @@ describe('StateBar working-phase indicators', () => {
       // awaiting_user_response is not a working phase — no counter,
       // and the prose must not mention "LLM response".
     });
-    expect(screen.getByText(/awaiting your reply/i)).toBeInTheDocument();
-    expect(screen.queryByText(/awaiting LLM response/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/^awaiting response\b/i)).not.toBeInTheDocument();
+    expect(statusText()).toMatch(/awaiting your reply/i);
+    expect(statusText()).not.toMatch(/awaiting LLM response/i);
+    expect(statusText()).not.toMatch(/^awaiting response\b/i);
     const dot = document.querySelector('.dot');
     expect(dot?.className).toMatch(/approval/);
   });
@@ -1576,10 +1894,10 @@ describe('StateBar working-phase indicators', () => {
       lastSseEventAt: T_NOW - 1_000,
       firstByteRequestId: 'req-abc',
     });
-    expect(screen.getByText(/^streaming$/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/^streaming$/i);
     // The pre-first-byte "awaiting LLM response Ns" form must NOT be present once
     // the first byte has arrived.
-    expect(screen.queryByText(/awaiting LLM response.*4s/i)).not.toBeInTheDocument();
+    expect(statusText()).not.toMatch(/awaiting LLM response.*4s/i);
     const dot = document.querySelector('.dot');
     expect(dot?.className).toMatch(/working/);
   });
@@ -1594,8 +1912,8 @@ describe('StateBar working-phase indicators', () => {
       lastSseEventAt: T_NOW - 1_000,
       firstByteRequestId: 'req-prior',
     });
-    expect(screen.queryByText(/^streaming$/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/\b9s\b/)).toBeInTheDocument();
+    expect(statusText()).not.toMatch(/^streaming$/i);
+    expect(statusText()).toMatch(/\b9s\b/);
   });
 
   it('shows BOTH offline chip + last-known activity during offline (REQ-WPV-005)', () => {
@@ -1629,7 +1947,7 @@ describe('StateBar working-phase indicators', () => {
         />
       </MemoryRouter>,
     );
-    expect(screen.getByText(/^offline.*last.*8s/i)).toBeInTheDocument();
+    expect(statusText()).toMatch(/^offline.*last.*8s/i);
     const dot = document.querySelector('.dot');
     expect(dot?.className).toMatch(/offline/);
   });
@@ -1679,6 +1997,7 @@ describe('StateBar desktop identity layout', () => {
 
     expect(screen.getAllByText('Branch')).toHaveLength(2);
     expect(screen.getByText('Existing branch')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
     expect(screen.getByText('Claude-Sonnet-5')).toBeInTheDocument();
     expect(screen.getByText('feature/existing-branch')).toBeInTheDocument();
     expect(screen.getByText('develop')).toBeInTheDocument();
@@ -1786,7 +2105,7 @@ describe('StateBar mobile layout', () => {
     expect(screen.getByText('Track PR status')).toBeInTheDocument();
     expect(screen.getByText('task-123-pr-status')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /#12 checks ✓/i })).toBeInTheDocument();
-    expect(screen.getByText('170k')).toBeInTheDocument();
+    expect(screen.getByText('170k / 200k')).toBeInTheDocument();
     expect(screen.getByText('claude-sonnet-5')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /copy full working directory/i })).toBeInTheDocument();
     expect(screen.queryByText('main')).not.toBeInTheDocument();
@@ -1992,7 +2311,7 @@ describe('StateBar mobile layout', () => {
     expect(modelRadios[modelRadios.indexOf(selectedModel) + 1]).toHaveAttribute('tabindex', '0');
   });
 
-  it('keeps staged configuration open and restores the replacement trigger across compact-layout changes', async () => {
+  it('keeps staged configuration open and restores focus to the details toggle across compact-layout changes', async () => {
     const updateCompactLayout = setMobileViewport(true);
     renderStateBar({
       availableModels: pickerModels,
@@ -2008,13 +2327,13 @@ describe('StateBar mobile layout', () => {
 
     act(() => updateCompactLayout(false));
 
-    const desktopTrigger = screen.getByTitle(/Model: gpt-5.6-sol/i);
-    expect(desktopTrigger).not.toBe(compactTrigger);
+    expect(compactTrigger).not.toBeInTheDocument();
+    const detailsToggle = screen.getByText('Details');
     expect(screen.getByRole('dialog', { name: /model, effort, and speed/i })).toBe(dialog);
     expect(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i })).toHaveAttribute('aria-checked', 'true');
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    await waitFor(() => expect(desktopTrigger).toHaveFocus());
+    await waitFor(() => expect(detailsToggle).toHaveFocus());
   });
 
   it('sends explicit effort changes from the state bar', () => {

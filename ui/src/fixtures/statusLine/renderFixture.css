@@ -1,0 +1,34 @@
+.status-line-fixture {
+  display: flex;
+  height: 100vh;
+}
+
+.status-line-fixture__sidebar {
+  flex: 0 0 280px;
+  border-right: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+}
+
+.status-line-fixture__pane {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  background: var(--bg-primary);
+}
+
+.status-line-fixture__transcript {
+  flex: 1;
+  padding: 16px;
+}
+
+.status-line-fixture__input {
+  padding: 24px 16px;
+  border-top: 1px solid var(--border-color);
+}
+
+@media (width <= 1024px) {
+  .status-line-fixture__sidebar {
+    display: none;
+  }
+}

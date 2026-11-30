@@ -3535,6 +3535,16 @@ def cmd_qa_coordinator() -> None:
     )
 
 
+def cmd_qa_status_line() -> None:
+    """Capture conversation status-line screenshots across layout tiers and themes."""
+    subprocess.run(
+        ["pnpm", "qa:status-line"],
+        cwd=ROOT / "ui",
+        check=True,
+        env=node_env(),
+    )
+
+
 def cmd_qa_mobile_multi_pr_conversation() -> None:
     """Capture the mobile multi-PR conversation fixture."""
     subprocess.run(
@@ -13416,6 +13426,7 @@ def main():
     qa_sub.add_parser("ember-watch-recovery", help="Qualify isolated local-watch tool recovery")
     qa_sub.add_parser("ember-event-eval", help="Compare bounded completion-event context on synthetic data")
     qa_sub.add_parser("ember-foreground-memory", help="Qualify isolated admitted-runtime memory behavior")
+    qa_sub.add_parser("status-line", help="Capture conversation status line across layout tiers and themes")
     qa_sub.add_parser("coordinator", help="Capture Coordinator screenshots across responsive viewports")
     qa_sub.add_parser("mobile-multi-pr-conversation", help="Capture a mobile conversation with two open PRs")
     qa_sub.add_parser("desktop-multi-pr-conversation", help="Capture a desktop conversation with multiple open PRs")
@@ -13647,6 +13658,8 @@ def main():
             cmd_qa_ember_event_eval()
         elif args.qa_command == "ember-foreground-memory":
             cmd_qa_ember_foreground_memory()
+        elif args.qa_command == "status-line":
+            cmd_qa_status_line()
         elif args.qa_command == "coordinator":
             cmd_qa_coordinator()
         elif args.qa_command == "mobile-multi-pr-conversation":

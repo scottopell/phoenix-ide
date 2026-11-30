@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { buildLadleStoryUrl, runSurfaceCapture } from './capture-ladle-surface.mjs';
+
+const sizes = [
+  { name: 'compact-390x844', width: 390, height: 844, hasTouch: true, isMobile: true },
+  { name: 'compact-1024x768', width: 1024, height: 768 },
+  { name: 'desktop-narrow-1100x800', width: 1100, height: 800 },
+  { name: 'desktop-wide-1600x1000', width: 1600, height: 1000 },
+];
+const base = process.env.LADLE_URL ?? `http://127.0.0.1:${process.env.LADLE_PORT ?? 61123}`;
+const COUNTERLESS = new Set(['idle-details', 'idle-details-tall-composer', 'coordinator-details']);
+
+runSurfaceCapture({
+  surface: 'status-line',
+  readyAttribute: 'data-status-line-fixture-ready',
+  outDir: process.env.STATUS_LINE_QA_OUT ?? 'qa-artifacts/status-line',
+  viewportMatrix: ['light', 'dark'].flatMap((theme) => sizes.map((size) => ({ ...size, name: `${size.name}-${theme}` }))),
+  urlForStory: ({ storyKey, viewport }) => buildLadleStoryUrl(base, storyKey, { theme: viewport.name.split('-').at(-1) }),
+  captureStory: async ({ page, id, outDir, viewport }) => {
+    const label = `${id}/${viewport.name}`;
+    await page.screenshot({ path: `${outDir}/${id}--${viewport.name}.png` });
+    const compact = viewport.width <= 1024;
+    const geometry = await page.evaluate(() => {
+      // Visible fraction after intersecting with every clipping ancestor.
+      const fullyVisible = (element) => {
+        if (!element) return null;
+        const rect = element.getBoundingClientRect();
+        const box = { left: 0, right: innerWidth, top: 0, bottom: innerHeight };
+        for (let node = element.parentElement; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.overflowX === 'visible') continue;
+          const clip = node.getBoundingClientRect();
+          box.left = Math.max(box.left, clip.left);
+          box.right = Math.min(box.right, clip.right);
+        }
+        return rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5;
+      };
+      const first = (selector) => document.querySelector(selector);
+      return {
+        elapsed: fullyVisible(first('.state-text__elapsed')),
+        elapsedText: first('.state-text__elapsed')?.textContent ?? null,
+        context: fullyVisible(first('.context-readout') ?? first('.context-indicator')),
+        reminder: fullyVisible(first('.statebar-reminder')),
+        badge: fullyVisible(first('#state-bar-left .pr-badge')),
+        selector: fullyVisible(first('#state-bar-left .active-pr-selector-trigger')),
+        details: fullyVisible(first('.statebar-conversation-extension-toggle')),
+        chevron: fullyVisible(first('.statebar-chevron')),
+        files: fullyVisible(first('.statebar-files-btn')),
+        popoverBottom: first('.statebar-conversation-extension-details:not([hidden])')?.getBoundingClientRect().bottom ?? null,
+        composerTop: first('#input-area')?.getBoundingClientRect().top ?? null,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    const message = `${label}: ${JSON.stringify(geometry)}`;
+    assert.ok(geometry.overflow <= 1, message);
+    if (!COUNTERLESS.has(id)) {
+      assert.match(geometry.elapsedText ?? '', /^1\ds$/, message);
+      assert.equal(geometry.elapsed, true, message);
+    }
+    const expanded = compact && COUNTERLESS.has(id);
+    if (!expanded) {
+      assert.equal(geometry.context, true, message);
+      assert.equal(geometry.reminder, true, message);
+    }
+    if (compact) {
+      assert.equal(geometry.chevron, true, message);
+      assert.equal(geometry.files, true, message);
+    } else {
+      assert.equal(geometry.details, true, message);
+      if (COUNTERLESS.has(id)) assert.ok(geometry.popoverBottom !== null && geometry.popoverBottom <= geometry.composerTop, message);
+      if (!id.startsWith('coordinator')) {
+        assert.equal(geometry.badge, true, message);
+        assert.equal(geometry.selector, true, message);
+      }
+    }
+    if (viewport.isMobile) {
+      // The widest row: long elapsed and a next-day wake.
+      for (const width of [320, 360, 390]) {
+        await page.setViewportSize({ width, height: viewport.height });
+        const row = await page.evaluate(() => {
+          const elapsed = document.querySelector('.statebar-mobile-status .state-text__elapsed');
+          if (elapsed) elapsed.textContent = '12m 34s';
+          const wake = document.querySelector('.statebar-mobile-primary .statebar-reminder--glyph > span');
+          if (wake) wake.textContent = 'Mon 00:33 UTC';
+          const primary = document.querySelector('.statebar-mobile-primary');
+          return {
+            width: innerWidth,
+            row: primary.scrollWidth - primary.clientWidth,
+            page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            chevronInside: document.querySelector('.statebar-chevron').getBoundingClientRect().right <= innerWidth,
+          };
+        });
+        assert.ok(row.row <= 0 && row.page <= 0 && row.chevronInside, `${label}: ${JSON.stringify(row)}`);
+        if (width < 390 && id === 'working') await page.screenshot({ path: `${outDir}/${id}--widest-row-${width}--${viewport.name.split('-').at(-1)}.png` });
+      }
+    }
+    if (!compact && viewport.width < 1280 && !id.startsWith('coordinator')) {
+      // A 745px pane: the narrowest desktop window beside a 280px sidebar.
+      await page.setViewportSize({ width: 1025, height: viewport.height });
+      const narrow = await page.evaluate(() => {
+        const box = (selector) => document.querySelector(selector)?.getBoundingClientRect() ?? null;
+        const left = box('#state-bar-left');
+        const selector = box('#state-bar-left .active-pr-selector-trigger');
+        return {
+          selectorInside: !!selector && selector.width > 0 && selector.right <= left.right + 0.5,
+          detailsInside: box('.statebar-conversation-extension-toggle').right <= innerWidth,
+          reason: box('#state-text .state-text__reason')?.width ?? 0,
+        };
+      });
+      assert.ok(narrow.selectorInside && narrow.detailsInside && narrow.reason > 30, `${label}: ${JSON.stringify(narrow)}`);
+      await page.screenshot({ path: `${outDir}/${id}--narrow-pane-745--${viewport.name.split('-').at(-1)}.png` });
+    }
+    return true;
+  },
+});
