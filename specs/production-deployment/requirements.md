@@ -198,4 +198,4 @@ Withdrawn; this ID is reserved and grants no deployment or recovery guarantee. S
 
 ### REQ-PD-031 — macOS manual-recovery contract
 
-Native macOS deployment shall follow REQ-LDD-029–032: verify and retain a backup for an existing database, or prove a true first install with no database or predecessor artifacts before omitting the backup; invoke candidate-owned migration once, retain failed ownership and diagnostics after disruption, require operator recovery, and provide no automatic database rollback or transaction resumption. This contract shall not alter Linux deployment, recovery or rollback.
+Native macOS deployment shall follow REQ-LDD-029–032: retain a clone of an existing database, or prove a true first install with no database or predecessor artifacts before omitting the backup; invoke candidate-owned migration once, retain failed ownership and diagnostics after disruption, require operator recovery, and provide no automatic database rollback or transaction resumption. This contract shall not alter Linux deployment, recovery or rollback.
