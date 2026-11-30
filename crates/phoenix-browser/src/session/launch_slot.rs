@@ -1027,12 +1027,10 @@ pub(super) mod tests {
         let sweep = manager.launch_records.hold_sweep().await;
         let launching = manager.clone();
         let launch = tokio::spawn(async move { launching.get_session(&scope).await.map(drop) });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            manager.launch_records.launch_is_waiting(),
-        )
-        .await
-        .expect("the launch waits for the sweep before judging its profile");
+        assert!(
+            manager.launch_records.launch_is_waiting().await,
+            "the launch waits for the sweep before judging its profile"
+        );
         std::fs::remove_dir(&profile).unwrap();
         drop(sweep);
         let error = launch.await.unwrap().unwrap_err().to_string();

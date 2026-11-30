@@ -187,8 +187,10 @@ impl LaunchRecords {
     }
 
     #[cfg(test)]
-    pub(crate) async fn launch_is_waiting(&self) {
-        self.waiting.notified().await;
+    pub(crate) async fn launch_is_waiting(&self) -> bool {
+        tokio::time::timeout(Duration::from_secs(20), self.waiting.notified())
+            .await
+            .is_ok()
     }
 
     pub(crate) async fn claim(
