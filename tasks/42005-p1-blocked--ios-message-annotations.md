@@ -3,7 +3,7 @@
 Implement REQ-IOS-025 and the annotation rules of `specs/ios_client/ios_draft.allium` (ADR-309). Matches the web compact layout shipped under ADR-305.
 
 ## Depends on
-The durable composer draft (42003) and the selectable Markdown layer (04008).
+The durable composer draft (42003) and the selectable Markdown layer (04008, all four leaves: tables and disclosures change `block_index`).
 
 ## Scope
 - Add note in the native edit menu, dock, highlight and number markers, chip, sheet with the annotation pushed inside it, Jump to passage.

@@ -1004,9 +1004,19 @@ AND accept annotations without draft text as a non-empty message
 An annotation's anchor is its message, block index, UTF-16 range within that
 block's rendered text, and quotation. The block index counts the message's
 selectable text blocks from zero in reading order, across all of its agent text
-content. Each paragraph, heading, list item's own text, code block, table cell
-and disclosure summary is one block; a list item's nested blocks and a
-disclosure's contents follow it and count whether or not they are shown.
+content, and never restarts within a message. Each paragraph, heading, list
+item's own text, code block, table cell (header first, then row by row),
+disclosure summary and source-fallback block is one block when its rendered text
+is non-empty. A list item's own text is its leading paragraph only; later
+paragraphs in the item are blocks of their own. A list item's nested blocks and a
+disclosure's contents follow it and count whether or not they are shown. A quote
+is a container, not a block, and its children count. Rules, list markers, task
+markers and empty text do not count.
+
+Rendered text is exactly the text view's string. Task boxes, bullets, ordinals and
+code info strings are drawn outside it; a soft break is one space and a hard break
+one newline; a code block drops its one trailing newline; an image is its alt
+text, or "Image" when that is empty.
 
 **Rationale:** Reacting to specific passages of a reply is a core feedback
 journey, at a desk or on the move. The presentation follows the compact web

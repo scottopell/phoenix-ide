@@ -20,6 +20,15 @@ Catalog the Markdown grammar Phoenix emits, then create numbered leaf tasks for 
 - Unsupported or malformed input degrades visibly without losing source text.
 - The queue is divided into independently reviewable renderer tasks.
 
+## Leaves (one PR each)
+
+- (a) Parser and block model: `MarkdownDocument`, golden `block_index` and structure tables, text-preservation property test, link schemes. No views.
+- (b) Blocks, lists, code and selection views. Waits for simulator access and the user's device scroll gate.
+- (c) Tables.
+- (d) Disclosures, REQ-CONV-025 in full. Waits for the user to keep that requirement or amend REQ-IOS-010. Until then every `<details>` shows as source and no anchor is stored.
+
+42005 is blocked on (a) to (d), because (c) and (d) change `block_index`.
+
 ## Out of scope
 
 File browsing and line-level prose comments.

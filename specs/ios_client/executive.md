@@ -94,7 +94,7 @@ do not block that migration.
 | Status indicator and state row | Ready | `tasks/42004-p1-ready--ios-status-indicator-and-state-row.md` |
 | Message annotations | Blocked by durable draft and Markdown rendering | `tasks/42005-p1-blocked--ios-message-annotations.md` |
 | Polish | Blocked by message annotations | `tasks/42006-p2-blocked--ios-companion-polish.md` |
-| Markdown rendering | Ready | `tasks/04008-p1-ready--ios-vnext-markdown-rendering.md` |
+| Markdown rendering | Parser built (`MarkdownDocument`), not yet used by any view; views, tables and disclosures not started | `tasks/04008-p1-ready--ios-vnext-markdown-rendering.md` |
 | Grounding and file browsing | Deferred (ADR-309) | `tasks/04009-p3-blocked--ios-vnext-grounding-files.md` |
 | Prose reader and comments | Deferred (ADR-309) | `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 
