@@ -96,11 +96,17 @@ fn a_blocked_runtime_is_recorded_while_it_is_blocked() {
     assert_eq!(parse(&text)["trigger"], "stalled_runtime");
 }
 
-/// The fatal thread is alone with its file, so nothing the watcher does or waits
-/// for can delay it: here the watcher's directory has been taken away mid-run.
+/// The watcher is stuck: its staging file is a pipe nobody reads, so opening it
+/// blocks that thread. The fatal record must be written all the same.
 #[test]
-fn a_fatal_stop_is_written_with_the_pool_exhausted_and_the_runtime_blocked() {
+fn a_fatal_stop_is_written_while_the_watcher_is_stuck_and_the_runtime_blocked() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let directory = tempfile::tempdir().unwrap();
+    let pipe = prepare(directory.path()).unwrap().join("record.0.tmp");
+    let raw = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `raw` is a nul-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -108,9 +114,10 @@ fn a_fatal_stop_is_written_with_the_pool_exhausted_and_the_runtime_blocked() {
     runtime.block_on(async {
         let db = database(directory.path()).await;
         let held = hold_every_connection(&db).await;
-        let watch = begin(&db, directory.path(), NEVER).unwrap();
-        // The watcher stuck writing a record: its staging path is a directory.
-        std::fs::create_dir(directory.path().join(DIRECTORY).join("record.0.tmp")).unwrap();
+        let watch = begin(&db, directory.path(), QUICK).unwrap();
+        // test-timing-allow: blocks the runtime past the stall threshold, so the
+        // watcher starts the write that never returns
+        std::thread::sleep(QUICK.stalled_runtime * 2);
         watch.fatal_stop("test_boundary");
         // Owners let go right after the fence closes; the record must not care.
         drop(held);
@@ -121,6 +128,14 @@ fn a_fatal_stop_is_written_with_the_pool_exhausted_and_the_runtime_blocked() {
     assert_eq!(record["boundary"], "test_boundary");
     assert_eq!(record["holders"].as_array().unwrap().len(), 10);
     assert_eq!(record["pool_idle"], 0);
+    assert!(!pipe.with_file_name("record.0.json").exists());
+    // Lets the watcher's open return, so its thread can end.
+    drop(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe),
+    );
 }
 
 #[tokio::test]

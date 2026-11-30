@@ -156,6 +156,29 @@ async fn closed_expired_and_cancelled_connections_free_their_slots() {
 }
 
 #[tokio::test]
+async fn closing_one_connection_leaves_the_older_and_newer_owners_listed() {
+    let (_directory, db) = database().await;
+    let older = operation("older", db.pool().acquire()).await.unwrap();
+    let mut closing = operation("closing", db.pool().acquire()).await.unwrap();
+    let newer = operation("newer", db.pool().acquire()).await.unwrap();
+    closing.close_on_drop();
+    drop(closing);
+    until("only the closed connection's slot is freed", || {
+        open_slots(db.pool_observer()) == 2
+    })
+    .await;
+    let mut owners: Vec<_> = db
+        .pool_observer()
+        .holders()
+        .iter()
+        .map(|holder| holder.operation)
+        .collect();
+    owners.sort_unstable();
+    assert_eq!(owners, ["newer", "older"]);
+    drop((older, newer));
+}
+
+#[tokio::test]
 async fn aborted_work_leaves_no_holder() {
     let (_directory, db) = database().await;
     let source = db.clone();
