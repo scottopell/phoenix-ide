@@ -1,6 +1,6 @@
 # ADR-305: Compact annotations use a chip and sheet
 
-- **Status:** Accepted
+- **Status:** Accepted; closing the sheet when the viewport crosses 1024px superseded by ADR-311
 - **Date:** 2026-11-29
 - **Affects:** REQ-PF-019
 
