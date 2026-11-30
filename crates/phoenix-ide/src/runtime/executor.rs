@@ -30625,6 +30625,52 @@ mod steer_drain_detector_tests {
         assert_eq!(messages[1].origin, InputOrigin::SystemGenerated);
     }
 
+    #[tokio::test]
+    async fn settling_effects_store_the_question_resolution_with_their_message() {
+        use phoenix_core::domain::db_schema::{
+            InputOrigin, MessageContent, QuestionOutcome, QuestionResolution,
+        };
+
+        let resolution = |ask: &str, outcome| QuestionResolution {
+            ask_message_id: ask.to_string(),
+            tool_use_id: "reused".to_string(),
+            outcome,
+        };
+        let (mut rt, storage) = build_runtime_with_state_and_queue(
+            "conv-question-resolution",
+            ConvState::LlmRequesting { attempt: 1 },
+            vec![],
+        );
+        rt.execute_effect(Effect::PersistUserInputMessage {
+            origin: InputOrigin::UserApi,
+            content: MessageContent::user("answer"),
+            message_id: "answer".to_string(),
+            resolves: Some(resolution("ask-1", QuestionOutcome::Answered)),
+        })
+        .await
+        .unwrap();
+        rt.execute_effect(Effect::PersistHiddenSystemMarker {
+            marker: crate::state_machine::transition::USER_QUESTION_DISMISSED_MARKER,
+            message_id: "marker".to_string(),
+            resolves: Some(resolution("ask-2", QuestionOutcome::Dismissed)),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *storage.question_resolutions.lock().unwrap(),
+            [
+                (
+                    "answer".to_string(),
+                    resolution("ask-1", QuestionOutcome::Answered)
+                ),
+                (
+                    "marker".to_string(),
+                    resolution("ask-2", QuestionOutcome::Dismissed)
+                ),
+            ]
+        );
+    }
+
     /// `PersistMessage` is idempotent on duplicate `message_id`. Models the
     /// crash-recovery re-drain path: a `SteerDrainedUserMessages` event re-fires
     /// after a partial drain, but messages already persisted are skipped without
