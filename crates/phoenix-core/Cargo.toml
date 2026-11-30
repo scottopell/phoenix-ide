@@ -41,6 +41,7 @@ x509-cert = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
 phoenix-tls = { workspace = true }
 rcgen = { workspace = true, features = ["pem", "aws_lc_rs"] }
 

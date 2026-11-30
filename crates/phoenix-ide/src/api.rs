@@ -59,6 +59,7 @@ use crate::terminal::ActiveTerminals;
 use crate::tools::mcp::McpClientManager;
 use phoenix_core::domain::instance_identity::OwnerPassword;
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
+use phoenix_core::startup_phases::StartupTimeline;
 use phoenix_llm::ModelRegistry;
 use std::sync::Arc;
 
@@ -226,6 +227,7 @@ impl AppState {
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
         suggest_token: String,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
+        startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Keep startup's state machine off every caller's future, not just the server entry point.
         Box::pin(Self::new_boxed_body(
@@ -239,6 +241,7 @@ impl AppState {
             runtime_env,
             suggest_token,
             federation_tls_trust,
+            startup,
         ))
         .await
     }
@@ -255,9 +258,11 @@ impl AppState {
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
         suggest_token: String,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
+        startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Conversation-retrieval index: bring it in line with `messages` once
         // at startup (REQ-RET-003) off the request path.
+        startup.enter("build_runtime");
         let retriever = Arc::new(db.fts_retriever());
         let message_retriever: Arc<dyn MessageRetriever> = retriever.clone();
         let runtime = Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(
@@ -269,34 +274,44 @@ impl AppState {
             credential_helper.clone(),
             &runtime_env,
         ));
+        startup.enter("restore_close_fences");
         runtime
             .restore_close_admission_fences()
             .await
             .map_err(std::io::Error::other)?;
-        observe_running_close_runs(&db, || {
+        startup.enter("classify_interrupted_close_runs");
+        let classified = observe_running_close_runs(&db, || {
             runtime.kick_direct_turn_worker();
         })
         .await?;
+        startup.count("close_runs", classified);
+        startup.enter("reconcile_continuations");
         // Close inspection and exact retirement must fence resources before any
         // resource-producing bridge or worker begins admitting new instances.
         reconcile_startup_continuations(&runtime).await?;
         runtime.require_startup_local_authority()?;
+        startup.enter("start_runtime_bridges");
         runtime.start_sub_agent_handler().await;
         runtime.start_browser_lifecycle_bridge().await;
         runtime.start_work_scope_bridge().await;
+        startup.enter("load_startup_obligations");
         runtime
             .set_startup_obligated_conversations(db.terminal_obligated_conversation_ids().await?)
             .await;
+        startup.enter("start_direct_turn_worker");
         runtime.start_direct_turn_worker().await?;
         runtime.require_startup_local_authority()?;
         tokio::spawn(crate::runtime::pr_status_poll::run(runtime.clone()));
+        startup.enter("start_creation_worker");
         runtime.start_creation_worker().await?;
         runtime.require_startup_local_authority()?;
+        startup.enter("settle_persisted_llm_requests");
         runtime
             .settle_persisted_llm_requests()
             .await
             .map_err(std::io::Error::other)?;
         runtime.require_startup_local_authority()?;
+        startup.enter("start_coordinator_scanner_and_index_reconcile");
         runtime.start_coordinator_scanner();
         handlers::start_attachment_cleanup_task(db.clone(), Arc::clone(&runtime));
         let terminals = runtime.terminals.clone();
@@ -334,6 +349,7 @@ impl AppState {
         // value — chain SSE handlers reach into it via
         // `state.chain_qa.runtime_registry()` so subscribers and publishers go
         // through one registry.
+        startup.enter("build_app_state");
         let chain_qa = ChainQa::new(db.clone(), llm_registry.clone(), message_retriever.clone());
         let codex_login = codex_login::CodexLoginManager::new();
         // Bind sessions to the configured password so rotating it invalidates

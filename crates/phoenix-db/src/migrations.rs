@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction};
 
+use phoenix_core::startup_phases::StartupObserver;
 use phoenix_core::work_scope::WorkScopeId;
 
 use super::{DbError, DbResult, ProjectSeedId};
@@ -12612,9 +12613,11 @@ async fn migration_149_backfill_image_replay_identity(
 async fn apply_migration_body(
     tx: &mut Transaction<'_, Sqlite>,
     migration: &Migration,
+    startup: &StartupObserver,
 ) -> DbResult<()> {
     if migration.version == 129 {
-        return crate::conversation_name::migrate_name_authority(tx).await;
+        let backfill = crate::conversation_name::migrate_name_authority(tx);
+        return startup.run("backfill_name_authority", backfill).await;
     }
     if migration.version == 120 {
         index_outbox_children_before_rebuild(tx).await?;
@@ -12625,7 +12628,10 @@ async fn apply_migration_body(
             .await?;
     }
     if migration.version == 113 {
-        settle_historical_continuation::run(tx).await?;
+        let backfill = settle_historical_continuation::run(tx);
+        startup
+            .run("backfill_historical_continuation", backfill)
+            .await?;
     } else {
         #[cfg(test)]
         {
@@ -12637,10 +12643,16 @@ async fn apply_migration_body(
         #[cfg(not(test))]
         sqlx::raw_sql(migration.sql).execute(&mut **tx).await?;
         if migration.version == 194 {
-            question_resolutions::run(tx).await?;
+            let backfill = question_resolutions::run(tx);
+            startup
+                .run("backfill_question_resolutions", backfill)
+                .await?;
         }
         if migration.version == 149 {
-            migration_149_backfill_image_replay_identity(tx).await?;
+            let backfill = migration_149_backfill_image_replay_identity(tx);
+            startup
+                .run("backfill_image_replay_identity", backfill)
+                .await?;
         }
         if migration.version == 114 {
             sqlx::query(
@@ -12837,14 +12849,38 @@ pub(crate) async fn setup_real_179_for_test(pool: &SqlitePool) {
 /// # Errors
 ///
 /// Returns a [`DbError`] if the underlying database operation fails.
-#[allow(clippy::too_many_lines)]
 pub async fn run_pending_migrations(pool: &SqlitePool) -> DbResult<u32> {
-    run_migration_list(pool, MIGRATIONS).await
+    Box::pin(run_pending_migrations_observed(
+        pool,
+        &StartupObserver::disabled(),
+    ))
+    .await
 }
 
-#[allow(clippy::too_many_lines)]
+/// [`run_pending_migrations`] with each migration and backfill timed as a startup step.
+///
+/// # Errors
+///
+/// Returns a [`DbError`] if the underlying database operation fails.
+pub async fn run_pending_migrations_observed(
+    pool: &SqlitePool,
+    startup: &StartupObserver,
+) -> DbResult<u32> {
+    run_migration_list_observed(pool, MIGRATIONS, startup).await
+}
+
+#[cfg(test)]
 async fn run_migration_list(pool: &SqlitePool, migrations: &[Migration]) -> DbResult<u32> {
-    super::lineage::preflight(pool, migration_identities()).await?;
+    run_migration_list_observed(pool, migrations, &StartupObserver::disabled()).await
+}
+
+async fn run_migration_list_observed(
+    pool: &SqlitePool,
+    migrations: &[Migration],
+    startup: &StartupObserver,
+) -> DbResult<u32> {
+    let preflight = super::lineage::preflight(pool, migration_identities());
+    startup.run("lineage_preflight", preflight).await?;
     // Ensure the tracking table exists
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS _migrations (\
@@ -12881,219 +12917,13 @@ async fn run_migration_list(pool: &SqlitePool, migrations: &[Migration]) -> DbRe
             "Applying database migration"
         );
 
-        if migration.version == 68 {
-            retire_commission_review::run(pool, migration.version, migration.name).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 69 {
-            retire_commission_review::backfill_settlements(pool, migration.version, migration.name)
-                .await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 119 {
-            run_migration_119(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 121 {
-            run_migration_121(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 181 {
-            native_close_retry_dispatch::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-        if migration.version == 182 {
-            native_close_retry_worktree_metadata::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 180 {
-            native_close_retry_failure::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 184 {
-            native_initial_completed_interruption::run(pool, migration).await?;
-            applied += 1;
-            tracing::info!(version = migration.version, "Migration complete");
-            continue;
-        }
-
-        if migration.version == 188 {
-            native_close_captured_loss_retry::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 189 {
-            native_close_retry_tmux_dispatch::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 190 {
-            native_close_retry_origin_gate::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 185 {
-            native_initial_completion_retry_admission::run(pool, migration).await?;
-            applied += 1;
-            tracing::info!(version = migration.version, "Migration complete");
-            continue;
-        }
-
-        if migration.version == 183 {
-            native_initial_source_fence::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 179 {
-            native_close_source_fence::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 158 {
-            federated_conversation_actions::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 133 {
-            federated_subscriptions::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 156 {
-            run_migration_156(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 162 {
-            slack_saved_capture::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 138 {
-            goal_execution::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 137 {
-            local_goal_watch::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 132 {
-            run_migration_132(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 171 {
-            run_migration_171(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 193 {
-            run_migration_193(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 127 {
-            coordinator_home::run(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 96 {
-            run_migration_096(pool, migration).await?;
-            applied += 1;
-            continue;
-        }
-
-        // Apply the migration body and its version record in one transaction so
-        // a crash mid-migration leaves the database all-or-nothing: a partially
-        // applied but unrecorded migration would fail to re-run (missing/duplicate
-        // column) and abort startup.
-        let mut tx = pool.begin().await?;
-
-        if migration.version == 76 {
-            migration_076_extend_close_retirement_resource_kinds(&mut tx).await?;
-        }
-
-        if migration.version == 65 {
-            migration_065_preflight(&mut tx).await?;
-        }
-
-        if migration.version == 80 && !migration_080_prepare(&mut tx).await? {
-            sqlx::query("INSERT INTO _migrations (version, name) VALUES (?, ?)")
-                .bind(migration.version)
-                .bind(migration.name)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            applied += 1;
-            continue;
-        }
-
-        if migration.version == 59 {
-            let state_kind_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                    SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'state_kind'
-                )",
+        let name = format!("migration_{:03}_{}", migration.version, migration.name);
+        startup
+            .run(
+                name,
+                Box::pin(apply_pending_migration(pool, migration, startup)),
             )
-            .fetch_one(&mut *tx)
             .await?;
-            if state_kind_exists {
-                sqlx::query(
-                    "CREATE INDEX IF NOT EXISTS idx_conversations_state_kind
-                     ON conversations(state_kind)",
-                )
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query("INSERT INTO _migrations (version, name) VALUES (?, ?)")
-                    .bind(migration.version)
-                    .bind(migration.name)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                applied += 1;
-                continue;
-            }
-        }
-
-        apply_migration_body(&mut tx, migration).await?;
-
-        sqlx::query("INSERT INTO _migrations (version, name) VALUES (?, ?)")
-            .bind(migration.version)
-            .bind(migration.name)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-
         applied += 1;
     }
 
@@ -13102,6 +12932,208 @@ async fn run_migration_list(pool: &SqlitePool, migrations: &[Migration]) -> DbRe
     }
 
     Ok(applied)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn apply_pending_migration(
+    pool: &SqlitePool,
+    migration: &Migration,
+    startup: &StartupObserver,
+) -> DbResult<()> {
+    if migration.version == 68 {
+        retire_commission_review::run(pool, migration.version, migration.name).await?;
+        return Ok(());
+    }
+
+    if migration.version == 69 {
+        startup
+            .run(
+                "backfill_settlements",
+                retire_commission_review::backfill_settlements(
+                    pool,
+                    migration.version,
+                    migration.name,
+                ),
+            )
+            .await?;
+        return Ok(());
+    }
+
+    if migration.version == 119 {
+        run_migration_119(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 121 {
+        run_migration_121(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 181 {
+        native_close_retry_dispatch::run(pool, migration).await?;
+        return Ok(());
+    }
+    if migration.version == 182 {
+        native_close_retry_worktree_metadata::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 180 {
+        native_close_retry_failure::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 184 {
+        native_initial_completed_interruption::run(pool, migration).await?;
+        tracing::info!(version = migration.version, "Migration complete");
+        return Ok(());
+    }
+
+    if migration.version == 188 {
+        native_close_captured_loss_retry::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 189 {
+        native_close_retry_tmux_dispatch::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 190 {
+        native_close_retry_origin_gate::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 185 {
+        native_initial_completion_retry_admission::run(pool, migration).await?;
+        tracing::info!(version = migration.version, "Migration complete");
+        return Ok(());
+    }
+
+    if migration.version == 183 {
+        native_initial_source_fence::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 179 {
+        native_close_source_fence::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 158 {
+        federated_conversation_actions::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 133 {
+        federated_subscriptions::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 156 {
+        run_migration_156(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 162 {
+        slack_saved_capture::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 138 {
+        goal_execution::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 137 {
+        local_goal_watch::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 132 {
+        run_migration_132(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 171 {
+        run_migration_171(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 193 {
+        run_migration_193(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 127 {
+        coordinator_home::run(pool, migration).await?;
+        return Ok(());
+    }
+
+    if migration.version == 96 {
+        run_migration_096(pool, migration).await?;
+        return Ok(());
+    }
+
+    // Apply the migration body and its version record in one transaction so
+    // a crash mid-migration leaves the database all-or-nothing: a partially
+    // applied but unrecorded migration would fail to re-run (missing/duplicate
+    // column) and abort startup.
+    let mut tx = pool.begin().await?;
+
+    if migration.version == 76 {
+        migration_076_extend_close_retirement_resource_kinds(&mut tx).await?;
+    }
+
+    if migration.version == 65 {
+        migration_065_preflight(&mut tx).await?;
+    }
+
+    if migration.version == 80 && !migration_080_prepare(&mut tx).await? {
+        sqlx::query("INSERT INTO _migrations (version, name) VALUES (?, ?)")
+            .bind(migration.version)
+            .bind(migration.name)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+
+    if migration.version == 59 {
+        let state_kind_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'state_kind'
+            )",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if state_kind_exists {
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_state_kind
+                 ON conversations(state_kind)",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO _migrations (version, name) VALUES (?, ?)")
+                .bind(migration.version)
+                .bind(migration.name)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+    }
+
+    apply_migration_body(&mut tx, migration, startup).await?;
+
+    sqlx::query("INSERT INTO _migrations (version, name) VALUES (?, ?)")
+        .bind(migration.version)
+        .bind(migration.name)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Persist first-byte timing metadata for token-bearing turns.
@@ -18196,7 +18228,9 @@ mod tests {
             sql: "PRAGMA defer_foreign_keys = ON; DROP TABLE coordinator_watch_events;",
         };
         let mut tx = pool.begin().await.unwrap();
-        apply_migration_body(&mut tx, &migration).await.unwrap();
+        apply_migration_body(&mut tx, &migration, &StartupObserver::disabled())
+            .await
+            .unwrap();
         let installed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_schema
              WHERE type = 'index' AND name IN (
