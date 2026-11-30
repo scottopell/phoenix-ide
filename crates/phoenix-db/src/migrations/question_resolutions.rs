@@ -8,7 +8,7 @@ const DISMISSED_MARKER: &str = "[ask-user-question-dismissed]";
 struct Ask {
     message_id: String,
     conversation_id: String,
-    sequence_id: i64,
+    sequence: i64,
     tool_use_id: String,
 }
 
@@ -77,7 +77,7 @@ async fn historical_asks(connection: &mut SqliteConnection) -> DbResult<Vec<Ask>
                         tool_use_id: tool_use_id.to_string(),
                         message_id,
                         conversation_id,
-                        sequence_id,
+                        sequence: sequence_id,
                     });
                 }
             }
@@ -88,7 +88,7 @@ async fn historical_asks(connection: &mut SqliteConnection) -> DbResult<Vec<Ask>
 
 async fn settlement(connection: &mut SqliteConnection, ask: &Ask) -> DbResult<Settlement> {
     let mut accepted = false;
-    let mut after = ask.sequence_id;
+    let mut after = ask.sequence;
     while let Some(row) = sqlx::query(
         "SELECT message_id, sequence_id, message_type, content, origin_kind FROM messages
          WHERE conversation_id = ?1 AND sequence_id > ?2 ORDER BY sequence_id LIMIT 1",

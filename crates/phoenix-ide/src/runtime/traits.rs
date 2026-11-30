@@ -218,18 +218,6 @@ pub trait MessageStore: Send + Sync {
     ) -> Result<Message, String>;
 
     #[allow(clippy::too_many_arguments)]
-    async fn add_message_with_seq_and_origin(
-        &self,
-        message_id: &str,
-        conv_id: &str,
-        sequence_id: i64,
-        content: &MessageContent,
-        display_data: Option<&Value>,
-        usage_data: Option<&UsageData>,
-        origin: &phoenix_core::domain::db_schema::InputOrigin,
-    ) -> Result<Message, String>;
-
-    #[allow(clippy::too_many_arguments)]
     async fn add_message_resolving_question(
         &self,
         message_id: &str,
@@ -1037,30 +1025,6 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
                 content,
                 display_data,
                 usage_data,
-            )
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn add_message_with_seq_and_origin(
-        &self,
-        message_id: &str,
-        conv_id: &str,
-        sequence_id: i64,
-        content: &MessageContent,
-        display_data: Option<&Value>,
-        usage_data: Option<&UsageData>,
-        origin: &phoenix_core::domain::db_schema::InputOrigin,
-    ) -> Result<Message, String> {
-        (**self)
-            .add_message_with_seq_and_origin(
-                message_id,
-                conv_id,
-                sequence_id,
-                content,
-                display_data,
-                usage_data,
-                origin,
             )
             .await
     }
@@ -2027,31 +1991,6 @@ impl MessageStore for DatabaseStorage {
                 content,
                 display_data,
                 usage_data,
-            )
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn add_message_with_seq_and_origin(
-        &self,
-        message_id: &str,
-        conv_id: &str,
-        sequence_id: i64,
-        content: &MessageContent,
-        display_data: Option<&Value>,
-        usage_data: Option<&UsageData>,
-        origin: &phoenix_core::domain::db_schema::InputOrigin,
-    ) -> Result<Message, String> {
-        self.db
-            .add_message_with_seq_and_origin(
-                message_id,
-                conv_id,
-                sequence_id,
-                content,
-                display_data,
-                usage_data,
-                origin,
             )
             .await
             .map_err(|e| e.to_string())

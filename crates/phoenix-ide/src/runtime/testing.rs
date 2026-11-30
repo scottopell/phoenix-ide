@@ -1678,7 +1678,7 @@ impl MessageStore for InMemoryStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
     ) -> Result<Message, String> {
-        self.add_message_with_seq_and_origin(
+        self.add_message_resolving_question(
             message_id,
             conv_id,
             sequence_id,
@@ -1686,12 +1686,13 @@ impl MessageStore for InMemoryStorage {
             display_data,
             usage_data,
             &phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn add_message_with_seq_and_origin(
+    async fn add_message_resolving_question(
         &self,
         message_id: &str,
         conv_id: &str,
@@ -1700,6 +1701,7 @@ impl MessageStore for InMemoryStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
+        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
     ) -> Result<Message, String> {
         if *self.fail_message_add.lock().unwrap() {
             return Err("injected message persistence failure".to_string());
@@ -1742,39 +1744,13 @@ impl MessageStore for InMemoryStorage {
             .or_default()
             .push(msg.clone());
 
-        Ok(msg)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn add_message_resolving_question(
-        &self,
-        message_id: &str,
-        conv_id: &str,
-        sequence_id: i64,
-        content: &MessageContent,
-        display_data: Option<&Value>,
-        usage_data: Option<&UsageData>,
-        origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
-    ) -> Result<Message, String> {
-        let message = self
-            .add_message_with_seq_and_origin(
-                message_id,
-                conv_id,
-                sequence_id,
-                content,
-                display_data,
-                usage_data,
-                origin,
-            )
-            .await?;
         if let Some(resolution) = resolves {
             self.question_resolutions
                 .lock()
                 .unwrap()
                 .push((message_id.to_string(), resolution.clone()));
         }
-        Ok(message)
+        Ok(msg)
     }
 
     async fn add_message_with_seq_and_terminal_obligation(

@@ -18569,7 +18569,7 @@ mod authoritative_user_message_effect_tests {
                     .unwrap();
             }
             storage
-                .add_message_with_seq_and_origin(
+                .add_message_resolving_question(
                     "correction",
                     &conv,
                     62,
@@ -18579,6 +18579,7 @@ mod authoritative_user_message_effect_tests {
                     None,
                     None,
                     &phoenix_core::domain::db_schema::InputOrigin::UserApi,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -18762,7 +18763,7 @@ mod authoritative_user_message_effect_tests {
                 vec![],
             ));
             storage
-                .add_message_with_seq_and_origin(
+                .add_message_resolving_question(
                     "accepted-readable",
                     &conv,
                     1,
@@ -18770,6 +18771,7 @@ mod authoritative_user_message_effect_tests {
                     None,
                     None,
                     &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -35763,7 +35765,7 @@ mod stale_tool_result_clearing_tests {
         )
         .await;
         storage
-            .add_message_with_seq_and_origin(
+            .add_message_resolving_question(
                 "correction",
                 conv,
                 6,
@@ -35771,6 +35773,7 @@ mod stale_tool_result_clearing_tests {
                 None,
                 None,
                 &phoenix_core::domain::db_schema::InputOrigin::UserApi,
+                None,
             )
             .await
             .unwrap();
