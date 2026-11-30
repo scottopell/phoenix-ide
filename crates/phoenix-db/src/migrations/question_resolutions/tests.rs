@@ -234,3 +234,40 @@ async fn an_undecodable_newest_agent_message_does_not_stop_startup() {
     assert!(t.migrate().await.is_empty());
     assert_eq!(t.state().await["ask_message_id"], Value::Null);
 }
+
+#[tokio::test]
+async fn blob_typed_rows_do_not_stop_startup_and_still_decode() {
+    for bytes in [None, Some(vec![0xff_u8, 0xfe])] {
+        let mut t = Transcript::at_193().await;
+        t.ask("ask", false).await;
+        t.user("reply", "Here are my answers:\nyes").await;
+        t.ask("pending", false).await;
+        t.set_state(
+            &json!({"type": "awaiting_user_response", "questions": [], "tool_use_id": "reused"}),
+        )
+        .await;
+        // Every row as a BLOB; optionally one undecodable, still found as an ask.
+        sqlx::query("UPDATE messages SET content = CAST(content AS BLOB)")
+            .execute(t.db.pool())
+            .await
+            .unwrap();
+        if let Some(mut bytes) = bytes.clone() {
+            bytes.extend_from_slice(b"ask_user_question");
+            sqlx::query(
+                "UPDATE messages SET content = ?1 WHERE message_id IN ('reply', 'pending')",
+            )
+            .bind(bytes)
+            .execute(t.db.pool())
+            .await
+            .unwrap();
+        }
+        let rows = t.migrate().await;
+        if bytes.is_none() {
+            assert_eq!(rows, [row("ask", "answered", "reply")]);
+            assert_eq!(t.state().await["ask_message_id"], json!("pending"));
+        } else {
+            assert!(rows.is_empty());
+            assert_eq!(t.state().await["ask_message_id"], Value::Null);
+        }
+    }
+}

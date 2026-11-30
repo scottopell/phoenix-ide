@@ -207,7 +207,8 @@ shared transcripts
 
 THE settlement transaction SHALL require the persisted conversation to wait on
 that asking message, tool-use identity and request identity, and SHALL otherwise
-write nothing and rebuild the runtime from persisted state
+write nothing, publish the persisted state to connected clients, and rebuild the
+runtime from it
 
 IF any part of a settlement fails
 THE SYSTEM SHALL commit none of it and SHALL leave the question pending
@@ -219,6 +220,7 @@ AND SHALL fail stop under REQ-BED-033 when that read is unavailable or incomplet
 
 WHEN a reply is accepted while an earlier dismissal's failed settlement is owed
 THE reply SHALL supersede that dismissal, which SHALL NOT be retried
+AND an answer SHALL retain the active exchange's private provider replay
 
 WHERE a wait has no recorded asking message
 THE SYSTEM SHALL identify it as the transcript's newest agent message when that

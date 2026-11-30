@@ -47,8 +47,8 @@ pub(super) async fn run(tx: &mut Transaction<'_, Sqlite>) -> DbResult<()> {
 
 /// Content this build cannot decode is no evidence either way, and must not
 /// stop the server from starting.
-fn decode(message_type: MessageType, message_id: &str, content: &str) -> Option<MessageContent> {
-    serde_json::from_str(content)
+fn decode(message_type: MessageType, message_id: &str, content: &[u8]) -> Option<MessageContent> {
+    serde_json::from_slice(content)
         .map_err(|error| error.to_string())
         .and_then(|value| MessageContent::from_stored_json(message_type, value))
         .map_err(|error| {
@@ -58,8 +58,8 @@ fn decode(message_type: MessageType, message_id: &str, content: &str) -> Option<
 }
 
 async fn historical_asks(connection: &mut SqliteConnection) -> DbResult<Vec<Ask>> {
-    let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
-        "SELECT message_id, conversation_id, sequence_id, content FROM messages
+    let rows: Vec<(String, String, i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT message_id, conversation_id, sequence_id, CAST(content AS BLOB) FROM messages
          WHERE message_type = 'agent' AND instr(content, 'ask_user_question') > 0",
     )
     .fetch_all(connection)
@@ -86,7 +86,7 @@ async fn resolution(
     let mut accepted = false;
     let mut after = ask.sequence;
     while let Some(row) = sqlx::query(
-        "SELECT message_id, sequence_id, message_type, content FROM messages
+        "SELECT message_id, sequence_id, message_type, CAST(content AS BLOB) AS content FROM messages
          WHERE conversation_id = ?1 AND sequence_id > ?2 ORDER BY sequence_id LIMIT 1",
     )
     .bind(&ask.conversation)
@@ -103,7 +103,7 @@ async fn resolution(
             "error" => MessageType::Error,
             _ => return Ok(None),
         };
-        match decode(message_type, &message_id, row.try_get("content")?) {
+        match decode(message_type, &message_id, &row.try_get::<Vec<u8>, _>("content")?) {
             Some(MessageContent::Tool(result)) if result.tool_use_id == ask.tool_use_id => {
                 accepted = !result.is_error && result.content() == ACCEPTED_RESULT;
                 if !accepted {
@@ -137,8 +137,8 @@ async fn resolution(
 /// Give each wait that predates ask identities the message that asked it, so
 /// clients reading persisted state can show it as pending.
 async fn identify_pending_waits(connection: &mut SqliteConnection) -> DbResult<()> {
-    let waits: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, state FROM conversations WHERE state_kind = 'awaiting_user_response'",
+    let waits: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, CAST(state AS BLOB) FROM conversations WHERE state_kind = 'awaiting_user_response'",
     )
     .fetch_all(&mut *connection)
     .await?;
@@ -148,7 +148,7 @@ async fn identify_pending_waits(connection: &mut SqliteConnection) -> DbResult<(
             tool_use_id,
             ask_message_id: None,
             request_authority,
-        }) = serde_json::from_str(&state)
+        }) = serde_json::from_slice(&state)
         else {
             continue;
         };

@@ -6508,11 +6508,20 @@ where
                 QuestionOutcome::Dismissed,
             ),
         };
-        let terminal = self
-            .active_direct_turn
-            .as_deref()
-            .cloned()
-            .zip(self.pending_direct_turn_terminal.as_deref().cloned());
+        // What this settlement writes follows from its own outcome. Nothing is
+        // read from fields an earlier, failed settlement may have left behind,
+        // and what it leaves behind is discarded here.
+        self.pending_provider_replay_update = None;
+        let (replay_update, terminal) = match outcome {
+            QuestionOutcome::Answered => (None, None),
+            QuestionOutcome::Dismissed => (
+                Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear),
+                self.active_direct_turn
+                    .as_deref()
+                    .cloned()
+                    .zip(self.pending_direct_turn_terminal.as_deref().cloned()),
+            ),
+        };
         let ends_turn = terminal.is_some();
         let write = crate::runtime::traits::QuestionSettlementWrite {
             message: crate::db::Message {
@@ -6530,7 +6539,7 @@ where
             outcome,
             state: self.state.clone(),
             state_updated_at: self.state_updated_at,
-            replay_update: self.pending_provider_replay_update.clone(),
+            replay_update,
             terminal,
         };
         match self.storage.settle_question(&write).await {
@@ -6542,6 +6551,30 @@ where
                 // Memory waits on a question the database does not: rebuild from it.
                 self.pending_direct_turn_terminal = None;
                 self.recovery_disposition = RuntimeRecoveryDisposition::RecreateFromDatabase;
+                // The rebuilt runtime announces nothing, so clients learn here
+                // that the question they show is no longer pending.
+                match self
+                    .storage
+                    .get_state_snapshot(&self.context.conversation_id)
+                    .await
+                {
+                    Ok(snapshot) => {
+                        let presentation_mode = snapshot.state.presentation_mode().to_string();
+                        let _ = self
+                            .broadcast_tx
+                            .admitted_publication(admitted)
+                            .state_change(
+                                snapshot.state,
+                                presentation_mode,
+                                snapshot.state_updated_at,
+                            );
+                    }
+                    Err(error) => tracing::warn!(
+                        conv_id = %self.context.conversation_id,
+                        %error,
+                        "could not publish the persisted state of a refused settlement"
+                    ),
+                }
                 return Err("the conversation no longer waits on this question".to_string());
             }
             LocalAuthorityResult::DurableFactUnclassified => {
@@ -6549,7 +6582,6 @@ where
                 return Err("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED:question_settlement".to_string());
             }
         }
-        self.pending_provider_replay_update = None;
         if ends_turn {
             self.active_direct_turn = None;
             self.pending_direct_turn_terminal = None;
@@ -20492,6 +20524,10 @@ mod authoritative_user_message_effect_tests {
         let writes = storage.question_settlements.lock().unwrap();
         assert_eq!(writes.len(), 1);
         assert_eq!(
+            writes[0].replay_update,
+            Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear)
+        );
+        assert_eq!(
             writes[0].terminal,
             Some((
                 turn,
@@ -20509,7 +20545,9 @@ mod authoritative_user_message_effect_tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_answer_supersedes_a_dismissal_whose_settlement_failed() {
-        for answer_fails_first in [false, true] {
+        for (has_turn, answer_fails_first) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
             let (mut rt, storage, _rx) = runtime(
                 DirectTurnMaterializationEligibility::StaleAuthority,
                 AuthoritativeUserMessageMaterialization::StaleAuthority,
@@ -20518,8 +20556,10 @@ mod authoritative_user_message_effect_tests {
                 turn_id: phoenix_workflow::TurnAuthorityId(27),
                 generation: 0,
             };
-            storage.set_active_direct_turn(Some(turn.clone()));
-            rt.active_direct_turn = Some(Box::new(turn));
+            if has_turn {
+                storage.set_active_direct_turn(Some(turn.clone()));
+                rt.active_direct_turn = Some(Box::new(turn));
+            }
             let (state, request_id) = pending_question();
             rt.state = state.clone();
             settle_next(&storage, not_committed());
@@ -20529,7 +20569,7 @@ mod authoritative_user_message_effect_tests {
                 })
                 .await
                 .is_err());
-            assert!(rt.terminal_transition_retry.is_some());
+            assert_eq!(rt.terminal_transition_retry.is_some(), has_turn);
 
             if answer_fails_first {
                 settle_next(&storage, not_committed());
@@ -20543,10 +20583,8 @@ mod authoritative_user_message_effect_tests {
             tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
             rt.retry_terminal_transition().await;
             assert!(!matches!(rt.state, ConvState::Idle), "{:?}", rt.state);
-            assert!(
-                rt.active_direct_turn.is_some(),
-                "the answered turn continues"
-            );
+            assert_eq!(rt.active_direct_turn.is_some(), has_turn);
+            assert_eq!(rt.pending_provider_replay_update, None);
             let writes = storage.question_settlements.lock().unwrap();
             assert_eq!(writes.len(), 1);
             assert_eq!(
@@ -20554,6 +20592,10 @@ mod authoritative_user_message_effect_tests {
                 phoenix_core::domain::db_schema::QuestionOutcome::Answered
             );
             assert_eq!(writes[0].terminal, None);
+            assert_eq!(
+                writes[0].replay_update, None,
+                "{has_turn} {answer_fails_first}"
+            );
         }
     }
 
@@ -20624,6 +20666,14 @@ mod authoritative_user_message_effect_tests {
             }
             let (state, request_id) = pending_question();
             rt.state = state;
+            storage
+                .update_state(
+                    &rt.context.conversation_id,
+                    &ConvState::LlmRequesting { attempt: 3 },
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
             settle_next(
                 &storage,
                 Settled::DurableFactEstablished(phoenix_db::QuestionSettlementOutcome::NotWaiting),
@@ -20639,7 +20689,14 @@ mod authoritative_user_message_effect_tests {
                 Some(RuntimeExitDisposition::RecreateFromDatabase)
             );
             assert!(rt.terminal_transition_retry.is_none());
-            assert!(published_message_or_state(&mut rx).is_empty());
+            let published: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    SseEvent::StateChange { state, .. } => Some(state),
+                    SseEvent::Message { .. } => panic!("a refused settlement has no message"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(published, [ConvState::LlmRequesting { attempt: 3 }]);
         }
     }
 

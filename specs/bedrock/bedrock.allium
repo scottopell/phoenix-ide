@@ -1987,7 +1987,9 @@ rule UserAnswersQuestion {
         -- a dismissal whose settlement failed: the turn completion that
         -- dismissal owed and its retry are dropped before the answer settles,
         -- and stay dropped if the answer then fails to commit, leaving the
-        -- question pending. A stale answer drops nothing.
+        -- question pending. A stale answer drops nothing. What a settlement
+        -- writes is derived from its own outcome: an answer never ends the turn
+        -- and never clears private provider replay; a dismissal does both.
 }
 
 -- The user dismisses a pending question instead of answering it, settling the

@@ -51,13 +51,13 @@ struct PersistedWait {
     ask_message_id: Option<String>,
 }
 
-fn waits_on(persisted: &str, ask: &AskReference) -> Option<PersistedWait> {
+fn waits_on(persisted: &[u8], ask: &AskReference) -> Option<PersistedWait> {
     let Ok(ConvState::AwaitingUserResponse {
         tool_use_id,
         ask_message_id,
         request_authority,
         ..
-    }) = serde_json::from_str(persisted)
+    }) = serde_json::from_slice(persisted)
     else {
         return None;
     };
@@ -73,9 +73,9 @@ fn waits_on(persisted: &str, ask: &AskReference) -> Option<PersistedWait> {
 async fn persisted_state(
     connection: &mut SqliteConnection,
     conversation_id: &str,
-) -> DbResult<Option<String>> {
+) -> DbResult<Option<Vec<u8>>> {
     Ok(
-        sqlx::query_scalar("SELECT state FROM conversations WHERE id = ?1")
+        sqlx::query_scalar("SELECT CAST(state AS BLOB) FROM conversations WHERE id = ?1")
             .bind(conversation_id)
             .fetch_optional(connection)
             .await?,
@@ -172,8 +172,8 @@ pub(crate) async fn newest_ask_message_id(
     conversation_id: &str,
     tool_use_id: &str,
 ) -> DbResult<Option<String>> {
-    let newest: Option<(String, String)> = sqlx::query_as(
-        "SELECT message_id, content FROM messages
+    let newest: Option<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT message_id, CAST(content AS BLOB) FROM messages
          WHERE conversation_id = ?1 AND message_type = 'agent'
          ORDER BY sequence_id DESC LIMIT 1",
     )
@@ -183,7 +183,7 @@ pub(crate) async fn newest_ask_message_id(
     let Some((message_id, content)) = newest else {
         return Ok(None);
     };
-    let content = serde_json::from_str(&content)
+    let content = serde_json::from_slice(&content)
         .map_err(|error| error.to_string())
         .and_then(|content| MessageContent::from_stored_json(MessageType::Agent, content));
     let content = match content {
@@ -290,7 +290,8 @@ impl Database {
             // No ask could be identified, so only the state can prove it.
             (true, None)
                 if state.as_deref().is_some_and(|state| {
-                    serde_json::from_str::<ConvState>(state).is_ok_and(|state| state == input.state)
+                    serde_json::from_slice::<ConvState>(state)
+                        .is_ok_and(|state| state == input.state)
                 }) =>
             {
                 Some(QuestionSettlementOutcome::Committed)
