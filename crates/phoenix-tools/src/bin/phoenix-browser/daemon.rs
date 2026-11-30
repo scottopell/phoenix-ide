@@ -1315,10 +1315,7 @@ pub async fn run_from_args(args: &[String]) -> Result<(), String> {
     let image_directory = runtime_env.tmp_root().join("browser-cli-images");
     let manager = BrowserSessionManager::for_cli(&runtime_env);
     manager.set_scope_liveness_hook(Arc::new(|_, _| Box::pin(async { true })));
-    tokio::spawn({
-        let manager = manager.clone();
-        async move { manager.reclaim_abandoned_launches().await }
-    });
+    manager.start_reclaiming_abandoned_launches();
     let lifetime = uuid::Uuid::new_v4().to_string();
     let state = Arc::new(State {
         manager: manager.clone(),

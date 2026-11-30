@@ -307,25 +307,18 @@ impl LaunchSlot {
     async fn claim_profile(&self) -> Result<(), BrowserError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let records = self.records.clone();
-            let profile = self.profile.clone();
-            let launch_uuid = self.identity.launch_uuid.clone();
-            tokio::task::spawn_blocking(move || {
-                let lock = records.lock()?;
-                records.publish(
-                    &lock,
-                    &launch_uuid,
-                    &profile,
-                    None,
+            self.records
+                .claim(
+                    self.identity.launch_uuid.clone(),
+                    self.profile.clone(),
                     crate::process_group::ChromeExecShim::registered().is_some(),
-                )?;
-                std::fs::create_dir_all(&profile)
-            })
-            .await
-            .map_err(|error| BrowserError::LaunchFailed(error.to_string()))?
-            .map_err(|error| {
-                BrowserError::LaunchFailed(format!("browser launch could not be recorded: {error}"))
-            })
+                )
+                .await
+                .map_err(|error| {
+                    BrowserError::LaunchFailed(format!(
+                        "browser launch could not be recorded: {error}"
+                    ))
+                })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         std::fs::create_dir_all(&self.profile)
@@ -336,26 +329,17 @@ impl LaunchSlot {
     /// grants no authority to end a process, only to delete an unused profile.
     async fn record_chrome(&self, identity: &BrowserLaunchIdentity) -> Result<(), BrowserError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let records = self.records.clone();
-            let profile = self.profile.clone();
-            let identity = identity.clone();
-            tokio::task::spawn_blocking(move || {
-                let lock = records.lock()?;
-                records.publish(
-                    &lock,
-                    &identity.launch_uuid,
-                    &profile,
-                    identity.chrome_process,
-                    crate::process_group::ChromeExecShim::registered().is_some(),
-                )
-            })
+        self.records
+            .identify(
+                identity.launch_uuid.clone(),
+                self.profile.clone(),
+                identity.chrome_process,
+                crate::process_group::ChromeExecShim::registered().is_some(),
+            )
             .await
-            .map_err(|error| BrowserError::LaunchFailed(error.to_string()))?
             .map_err(|error| {
                 BrowserError::LaunchFailed(format!("browser launch could not be recorded: {error}"))
             })?;
-        }
         let _ = identity;
         Ok(())
     }

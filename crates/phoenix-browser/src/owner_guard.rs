@@ -42,12 +42,141 @@ pub(crate) fn presence(expected: ProcessIdentity) -> Presence {
     }
 }
 
-fn missing_errno() -> Observed {
-    if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+/// Only ESRCH says a process does not exist. Every other failure, denial
+/// included, says nothing about it.
+fn observation_failure(errno: Option<i32>) -> Observed {
+    if errno == Some(libc::ESRCH) {
         Observed::Gone
     } else {
         Observed::Unknown
     }
+}
+
+fn missing_errno() -> Observed {
+    observation_failure(io::Error::last_os_error().raw_os_error())
+}
+
+/// Whether `pid` is another user's process, or no process at all. False when
+/// neither is established.
+#[cfg(target_os = "linux")]
+pub(crate) fn beyond_reach(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Unlike file ownership under /proc, permission to signal also identifies
+    // this user's processes when they are not dumpable.
+    // SAFETY: signal 0 only checks permission and existence.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return false;
+    }
+    matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM | libc::ESRCH)
+    )
+}
+
+/// Whether `pid` is another user's process, or no process at all. False when
+/// neither is established.
+#[cfg(target_os = "macos")]
+pub(crate) fn beyond_reach(pid: u32) -> bool {
+    /// `struct proc_bsdshortinfo` and its flavor, from libproc. Unlike the full
+    /// record it is readable for every user's processes.
+    #[repr(C)]
+    struct ShortInfo {
+        ids: [u32; 4],
+        name: [u8; 16],
+        flags: u32,
+        uid: libc::uid_t,
+        rest: [u32; 6],
+    }
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    let mut info = ShortInfo {
+        ids: [0; 4],
+        name: [0; 16],
+        flags: 0,
+        uid: 0,
+        rest: [0; 6],
+    };
+    let Ok(size) = libc::c_int::try_from(std::mem::size_of::<ShortInfo>()) else {
+        return false;
+    };
+    // SAFETY: the buffer is writable and its exact size is supplied.
+    let read = unsafe {
+        *libc::__error() = 0;
+        libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size)
+    };
+    if read == size {
+        // SAFETY: geteuid has no preconditions.
+        return info.uid != unsafe { libc::geteuid() };
+    }
+    missing_errno() == Observed::Gone
+}
+
+/// Where a process identity means anything: one boot of one host and, on Linux,
+/// one PID namespace.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HostScope {
+    host: String,
+    boot: String,
+    pid_namespace: String,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_scope() -> Option<HostScope> {
+    let line = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    };
+    Some(HostScope {
+        host: line("/etc/machine-id")?,
+        boot: line("/proc/sys/kernel/random/boot_id")?,
+        pid_namespace: std::fs::read_link("/proc/self/ns/pid")
+            .ok()?
+            .to_str()?
+            .to_owned(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn host_scope() -> Option<HostScope> {
+    let mut host = [0_u8; 16];
+    let wait = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let mut boot = [0_u8; 64];
+    let mut length = boot.len();
+    // SAFETY: both buffers are writable and their sizes are exact.
+    let failed = unsafe {
+        libc::gethostuuid(host.as_mut_ptr(), &raw const wait) != 0
+            || libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                boot.as_mut_ptr().cast(),
+                &raw mut length,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+    };
+    if failed {
+        return None;
+    }
+    let boot = std::str::from_utf8(boot.get(..length)?)
+        .ok()?
+        .trim_end_matches('\0');
+    if boot.is_empty() {
+        return None;
+    }
+    Some(HostScope {
+        host: uuid::Uuid::from_bytes(host).to_string(),
+        boot: boot.to_owned(),
+        // macOS has no PID namespaces.
+        pid_namespace: "host".to_owned(),
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -306,32 +435,39 @@ pub(crate) fn terminate(root: ProcessIdentity, group: bool) -> bool {
     let member_group = group.then_some(root_group);
     let started = Instant::now();
     let mut members: Vec<ProcessIdentity> = Vec::new();
-    signal(root, member_group, libc::SIGTERM);
+    let mut asked = false;
     loop {
-        if group && presence(root) == Presence::Present {
+        // Members are learned before the root is asked to exit: afterwards
+        // nothing would show that the group number is still this launch's.
+        let mut group_empty = true;
+        if group {
+            let listing = all_pids();
+            group_empty = listing.is_ok();
             let mut seen = Vec::new();
-            for pid in all_pids().unwrap_or_default() {
+            for pid in listing.unwrap_or_default() {
                 if let Observed::Live {
                     start_time,
                     group: observed,
                     ..
                 } = observe(pid)
                 {
-                    let identity = ProcessIdentity { pid, start_time };
-                    if observed == root_group && !members.contains(&identity) {
-                        seen.push(identity);
+                    if observed == root_group {
+                        group_empty = false;
+                        seen.push(ProcessIdentity { pid, start_time });
                     }
                 }
             }
             if presence(root) == Presence::Present {
+                seen.retain(|identity| !members.contains(identity));
                 members.extend(seen);
             }
         }
-        if presence(root) == Presence::Gone
-            && members
-                .iter()
-                .all(|member| presence(*member) == Presence::Gone)
-        {
+        if !asked {
+            signal(root, member_group, libc::SIGTERM);
+            asked = true;
+        }
+        let gone = |process: &ProcessIdentity| presence(*process) == Presence::Gone;
+        if gone(&root) && members.iter().all(gone) && group_empty {
             return true;
         }
         if started.elapsed() >= TERMINATE_LIMIT {
@@ -517,18 +653,27 @@ pub(crate) fn fork_guard(root: ProcessIdentity) -> io::Result<()> {
         // SAFETY: as above; the intermediate exits so the guardian is not a
         // child this process would have to reap.
         unsafe {
-            if libc::fork() == 0 {
-                detach(false);
-                watch(root, owner, false);
+            match libc::fork() {
+                0 => {
+                    detach(false);
+                    watch(root, owner, false);
+                    libc::_exit(0)
+                }
+                -1 => libc::_exit(1),
+                _ => libc::_exit(0),
             }
-            libc::_exit(0);
         }
     }
     loop {
+        let mut status = 0;
         // SAFETY: waits for the exact child forked above.
-        let waited = unsafe { libc::waitpid(intermediate, std::ptr::null_mut(), 0) };
+        let waited = unsafe { libc::waitpid(intermediate, &raw mut status, 0) };
         if waited == intermediate {
-            return Ok(());
+            return if status == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other("Chrome guardian could not be forked"))
+            };
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -555,6 +700,65 @@ mod tests {
             ..own
         };
         assert_eq!(presence(reused), Presence::Gone);
+    }
+
+    #[test]
+    fn only_esrch_proves_absence() {
+        assert_eq!(
+            super::observation_failure(Some(libc::ESRCH)),
+            Observed::Gone
+        );
+        for errno in [
+            Some(libc::EPERM),
+            Some(libc::EACCES),
+            Some(libc::EIO),
+            Some(0),
+            None,
+        ] {
+            assert_eq!(super::observation_failure(errno), Observed::Unknown);
+        }
+    }
+
+    /// PID 1 exists, and an unprivileged observer may be denied sight of it.
+    #[test]
+    fn a_process_of_another_user_is_never_gone() {
+        assert_ne!(observe(1), Observed::Gone);
+    }
+
+    #[test]
+    fn the_host_scope_is_stable_and_complete() {
+        let scope = super::host_scope();
+        assert_eq!(scope, super::host_scope());
+        #[cfg(target_os = "macos")]
+        assert!(scope.is_some());
+    }
+
+    /// The group's member ignores SIGTERM, so only the escalation can end it.
+    #[test]
+    fn termination_kills_group_members_that_ignore_sigterm() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        let mut leader = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "(trap '' TERM; exec /bin/sleep 300) & echo $!; exec /bin/sleep 300",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let root = current_process_identity(leader.id()).unwrap();
+        let member = current_process_identity(line.trim().parse().unwrap()).unwrap();
+        let ended = super::terminate(root, true);
+        let survived = presence(member) == Presence::Present;
+        super::signal(member, None, libc::SIGKILL);
+        leader.wait().unwrap();
+        assert!(!survived, "a group member outlived the launch");
+        assert!(ended);
     }
 
     #[test]

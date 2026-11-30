@@ -1078,15 +1078,10 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let mut fatal_local_authority_rx = state.runtime.fatal_local_authority_receiver();
     let runtime_for_fatal = state.runtime.clone();
 
-    // REQ-BROWSER-001. Reclamation continues in the background past the bound.
-    let browsers = runtime_for_fatal.browser_sessions().clone();
-    let reclamation = tokio::spawn(async move { browsers.reclaim_abandoned_launches().await });
-    if tokio::time::timeout(std::time::Duration::from_secs(5), reclamation)
-        .await
-        .is_err()
-    {
-        tracing::warn!("browser launch reclamation is still running after startup");
-    }
+    // REQ-BROWSER-001.
+    runtime_for_fatal
+        .browser_sessions()
+        .start_reclaiming_abandoned_launches();
 
     let app = create_router(state).layer(cors).layer(compression);
 

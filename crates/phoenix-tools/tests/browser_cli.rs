@@ -3021,6 +3021,30 @@ fn launch_records(cli: &BrowserCli) -> Vec<PathBuf> {
         .collect()
 }
 
+/// What a failed reclamation left, for hosts that cannot be inspected later.
+fn reclamation_state(cli: &BrowserCli, profile: &Path) -> String {
+    let show = |program: &str, arguments: &[&str]| {
+        Command::new(program).args(arguments).output().map_or_else(
+            |error| error.to_string(),
+            |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    let name = profile.file_name().unwrap().to_string_lossy();
+    let processes: Vec<_> = show("ps", &["-axo", "pid=,ppid=,pgid=,sess=,stat=,args="])
+        .lines()
+        .filter(|line| line.contains(&*name) || line.contains("chrome"))
+        .map(|line| line.chars().take(400).collect::<String>())
+        .collect();
+    let records: Vec<_> = launch_records(cli)
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap_or_else(|error| error.to_string()))
+        .collect();
+    format!(
+        "records: {records:#?}\nprocesses: {processes:#?}\nfiles:\n{}",
+        show("find", &[profile.to_str().unwrap(), "-type", "f"])
+    )
+}
+
 /// Ends this test's own deliberately orphaned launch if an assertion fails.
 struct OrphanCleanup(ProcessIdentity);
 
@@ -3116,9 +3140,17 @@ fn startup_reclaims_only_a_dead_owners_launch() {
 
     cli.named("sweeper", &["open", &fixture()]);
     await_process_exit(abandoned);
-    wait_for_observation("abandoned profile is removed", || {
-        (!abandoned_profile.exists()).then_some(())
-    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while abandoned_profile.exists() {
+        if Instant::now() >= deadline {
+            panic!(
+                "abandoned profile was not removed\n{}",
+                reclamation_state(&cli, &abandoned_profile)
+            );
+        }
+        // test-timing-allow: poll an external deletion under a liveness deadline.
+        std::thread::sleep(Duration::from_millis(20));
+    }
     wait_for_observation("only live launches stay recorded", || {
         (launch_records(&cli).len() == 2).then_some(())
     });

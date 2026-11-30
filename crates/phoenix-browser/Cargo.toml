@@ -8,6 +8,11 @@ description = "Headless-browser engine for Phoenix IDE: the chromiumoxide/CDP dr
 [lib]
 path = "src/lib.rs"
 
+[features]
+# Managers built without an explicit environment use private test state.
+# Dev-only: production builds never enable it.
+test-support = ["phoenix-core/test-support"]
+
 [dependencies]
 # WorkScope (session keying) and PhoenixRuntimeEnvironment (Chrome cache dir).
 phoenix-core = { workspace = true }

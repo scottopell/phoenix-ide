@@ -4,15 +4,24 @@
 //! cannot establish ownership for this purpose: profiles sit under the system
 //! temp directory, whose periodic cleaner deletes files unread for days.
 
-use crate::owner_guard::{self, Observed, Presence};
+use crate::owner_guard::{self, HostScope, Observed, Presence};
 use phoenix_core::process_identity::{current_process_identity, ProcessIdentity};
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const RECORD_VERSION: u32 = 1;
+const LOCK_LIMIT: Duration = Duration::from_secs(5);
+/// How long one process may keep its arguments unreadable.
+const ARGUMENTS_LIMIT: Duration = Duration::from_millis(500);
+/// No further record is begun after this long.
+const SWEEP_LIMIT: Duration = Duration::from_secs(30);
+/// How long a launch waits for a running sweep before proceeding without it.
+const SWEEP_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct RecordedProcess {
@@ -43,6 +52,9 @@ struct LaunchRecord {
     version: u32,
     launch_uuid: String,
     profile: PathBuf,
+    /// Where the process identities hold. Null when the host would not say,
+    /// which makes the launch unreclaimable.
+    host: Option<HostScope>,
     owner: RecordedProcess,
     /// Null until the spawned root has been identified.
     chrome: Option<RecordedProcess>,
@@ -58,10 +70,52 @@ pub(crate) enum Verdict {
     Spared(&'static str),
 }
 
+/// What reclamation asks of the host.
+#[derive(Debug, Clone, Copy)]
+struct Probes {
+    presence: fn(ProcessIdentity) -> Presence,
+    arguments: fn(u32) -> Option<Vec<Vec<u8>>>,
+    host: fn() -> Option<HostScope>,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self {
+            presence: owner_guard::presence,
+            arguments: owner_guard::arguments,
+            host: owner_guard::host_scope,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LaunchRecords {
     directory: PathBuf,
     tmp_root: PathBuf,
+    lock_limit: Duration,
+    probes: Probes,
+    sweep: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct Loaded {
+    records: Vec<LaunchRecord>,
+    /// Records this build cannot interpret, with the profile when it is legible.
+    unrecognized: Vec<Option<PathBuf>>,
+}
+
+/// Run blocking work that process exit does not wait for.
+async fn detached<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("browser-launches".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })?;
+    receiver
+        .await
+        .map_err(|_| io::Error::other("browser launch record worker panicked"))?
 }
 
 /// Holds the registry lock. Publishing a launch and deleting a profile are
@@ -80,7 +134,61 @@ impl LaunchRecords {
         Self {
             directory: environment.phoenix_home().join("browser-launches"),
             tmp_root: environment.tmp_root().to_path_buf(),
+            lock_limit: LOCK_LIMIT,
+            probes: Probes::default(),
+            sweep: Arc::default(),
         }
+    }
+
+    /// Begin a sweep. Launches through these records wait for it, for a bounded
+    /// time, from the moment this returns.
+    pub(crate) fn start_sweep(self: &Arc<Self>) {
+        let Ok(running) = self.sweep.clone().try_lock_owned() else {
+            return;
+        };
+        let records = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = detached(move || records.reclaim_abandoned()).await {
+                tracing::warn!(%error, "abandoned browser launches were not inspected");
+            }
+            drop(running);
+        });
+    }
+
+    pub(crate) async fn claim(
+        self: &Arc<Self>,
+        launch_uuid: String,
+        profile: PathBuf,
+        launch_group: bool,
+    ) -> io::Result<()> {
+        if tokio::time::timeout(SWEEP_WAIT, self.sweep.lock())
+            .await
+            .is_err()
+        {
+            tracing::warn!("browser launch proceeds while the startup sweep is still running");
+        }
+        let records = self.clone();
+        detached(move || {
+            let lock = records.lock()?;
+            records.publish(&lock, &launch_uuid, &profile, None, launch_group)?;
+            std::fs::create_dir_all(&profile)
+        })
+        .await
+    }
+
+    pub(crate) async fn identify(
+        self: &Arc<Self>,
+        launch_uuid: String,
+        profile: PathBuf,
+        chrome: Option<ProcessIdentity>,
+        launch_group: bool,
+    ) -> io::Result<()> {
+        let records = self.clone();
+        detached(move || {
+            let lock = records.lock()?;
+            records.publish(&lock, &launch_uuid, &profile, chrome, launch_group)
+        })
+        .await
     }
 
     pub(crate) fn lock(&self) -> io::Result<RegistryLock> {
@@ -94,15 +202,26 @@ impl LaunchRecords {
             .write(true)
             .mode(0o600)
             .open(self.directory.join("lock"))?;
+        let deadline = Instant::now() + self.lock_limit;
         loop {
             // SAFETY: the descriptor is owned by `file` for the whole call.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(RegistryLock(file));
             }
             let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
                 return Err(error);
             }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "browser launch lock is held elsewhere",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -126,6 +245,7 @@ impl LaunchRecords {
             version: RECORD_VERSION,
             launch_uuid: launch_uuid.to_owned(),
             profile: profile.to_path_buf(),
+            host: (self.probes.host)(),
             owner: owner.into(),
             chrome: chrome.map(Into::into),
             launch_group,
@@ -145,66 +265,98 @@ impl LaunchRecords {
         }
     }
 
-    fn load(&self) -> io::Result<Vec<LaunchRecord>> {
+    fn load(&self) -> io::Result<Loaded> {
+        let mut loaded = Loaded {
+            records: Vec::new(),
+            unrecognized: Vec::new(),
+        };
         let entries = match std::fs::read_dir(&self.directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(loaded),
             Err(error) => return Err(error),
         };
-        let mut records = Vec::new();
         for entry in entries {
             let path = entry?.path();
             if path.extension().is_none_or(|extension| extension != "json") {
                 continue;
             }
-            let parsed = match std::fs::read(&path) {
-                Ok(bytes) => serde_json::from_slice::<LaunchRecord>(&bytes),
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            match parsed {
+            match serde_json::from_slice::<LaunchRecord>(&bytes) {
                 Ok(record)
                     if record.version == RECORD_VERSION
                         && self.path(&record.launch_uuid) == path =>
                 {
-                    records.push(record);
+                    loaded.records.push(record);
                 }
                 Ok(_) | Err(_) => {
                     tracing::warn!(record = %path.display(), "unrecognized browser launch record left alone");
+                    loaded.unrecognized.push(
+                        serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .ok()
+                            .and_then(|value| Some(value.get("profile")?.as_str()?.into())),
+                    );
                 }
             }
         }
-        Ok(records)
+        Ok(loaded)
     }
 
     /// End every Chrome, and remove every profile, whose recorded owner is
-    /// proven dead. Blocking.
+    /// proven dead. Blocking, and bounded except for file deletion.
     pub(crate) fn reclaim_abandoned(&self) -> io::Result<Vec<(String, Verdict)>> {
+        let deadline = Instant::now() + SWEEP_LIMIT;
         let mut verdicts = Vec::new();
-        for record in self.load()? {
-            let verdict = self
-                .reclaim(&record)
-                .unwrap_or(Verdict::Spared("host inspection failed"));
+        for record in self.load()?.records {
+            let launch_uuid = record.launch_uuid.clone();
+            let profile = record.profile.display().to_string();
+            let verdict = if Instant::now() < deadline {
+                self.reclaim(&record).unwrap_or_else(|error| {
+                    tracing::warn!(%error, %launch_uuid, %profile, "browser launch inspection failed");
+                    Verdict::Spared("host inspection failed")
+                })
+            } else {
+                Verdict::Spared("the sweep ran out of time")
+            };
             match &verdict {
-                Verdict::Reclaimed => tracing::info!(
-                    launch_uuid = %record.launch_uuid,
-                    profile = %record.profile.display(),
-                    "reclaimed browser launch abandoned by a dead owner"
-                ),
-                Verdict::Spared(reason) => tracing::info!(
-                    launch_uuid = %record.launch_uuid,
-                    profile = %record.profile.display(),
-                    reason,
-                    "browser launch left alone"
-                ),
+                Verdict::Reclaimed => {
+                    tracing::info!(%launch_uuid, %profile, "reclaimed browser launch abandoned by a dead owner");
+                }
+                Verdict::Spared("owner is alive") => {
+                    tracing::debug!(%launch_uuid, %profile, "browser launch has a live owner");
+                }
+                Verdict::Spared(reason) => {
+                    tracing::warn!(%launch_uuid, %profile, reason, "browser launch left alone");
+                }
             }
-            verdicts.push((record.launch_uuid, verdict));
+            verdicts.push((launch_uuid, verdict));
         }
         Ok(verdicts)
     }
 
+    /// Whether an identity in `record` is still the process it was recorded as.
+    /// Outside the record's own host, boot and PID namespace nothing observed
+    /// here says anything about it.
+    fn presence(&self, record: &LaunchRecord, process: RecordedProcess) -> Presence {
+        match (&record.host, (self.probes.host)()) {
+            (Some(recorded), Some(current)) if *recorded == current => {
+                (self.probes.presence)(process.into())
+            }
+            _ => Presence::Unknown,
+        }
+    }
+
+    /// Where a profile is moved, under the lock, before its slow deletion.
+    fn tombstone(&self, record: &LaunchRecord) -> PathBuf {
+        self.tmp_root
+            .join(format!(".phoenix-reclaimed-{}", record.launch_uuid))
+    }
+
     fn reclaim(&self, record: &LaunchRecord) -> io::Result<Verdict> {
-        match owner_guard::presence(record.owner.into()) {
+        match self.presence(record, record.owner) {
             Presence::Present => return Ok(Verdict::Spared("owner is alive")),
             Presence::Unknown => return Ok(Verdict::Spared("owner state is unknown")),
             Presence::Gone => {}
@@ -221,7 +373,7 @@ impl LaunchRecords {
         if !in_scope {
             let chrome_gone = record
                 .chrome
-                .is_none_or(|chrome| owner_guard::presence(chrome.into()) == Presence::Gone);
+                .is_none_or(|chrome| self.presence(record, chrome) == Presence::Gone);
             let profile_gone = std::fs::symlink_metadata(&record.profile)
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
             if chrome_gone && profile_gone {
@@ -231,11 +383,11 @@ impl LaunchRecords {
             return Ok(Verdict::Spared("profile is outside this scratch root"));
         }
         if let Some(chrome) = record.chrome {
-            let chrome = ProcessIdentity::from(chrome);
-            match owner_guard::presence(chrome) {
+            match self.presence(record, chrome) {
                 Presence::Unknown => return Ok(Verdict::Spared("Chrome state is unknown")),
                 Presence::Present => {
-                    if !is_recorded_chrome(chrome, record) {
+                    let chrome = ProcessIdentity::from(chrome);
+                    if !self.is_recorded_chrome(chrome, record) {
                         return Ok(Verdict::Spared("process is not the recorded Chrome"));
                     }
                     if !owner_guard::terminate(chrome, record.launch_group) {
@@ -245,36 +397,139 @@ impl LaunchRecords {
                 Presence::Gone => {}
             }
         }
-        let _lock = self.lock()?;
-        // A later launch may have taken the same profile path meanwhile.
-        let taken = self.load()?.iter().any(|other| {
-            other.profile == record.profile
-                && other.launch_uuid != record.launch_uuid
-                && owner_guard::presence(other.owner.into()) != Presence::Gone
-        });
-        if taken {
-            return Ok(Verdict::Spared("profile belongs to another live owner"));
+        if let Some(verdict) = self.detach_profile(record)? {
+            return Ok(verdict);
         }
-        if profile_in_use(&record.profile)? {
-            return Ok(Verdict::Spared("a process still uses the profile"));
-        }
-        match std::fs::symlink_metadata(&record.profile) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-            Ok(metadata) => {
-                // SAFETY: geteuid has no preconditions.
-                if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
-                    return Ok(Verdict::Spared("profile is not an owned directory"));
-                }
-                if !crate::session::profile_marker_permits(&record.profile, &record.launch_uuid) {
-                    return Ok(Verdict::Spared("profile is marked by another launch"));
-                }
-                std::fs::remove_dir_all(&record.profile)?;
-            }
+        match std::fs::remove_dir_all(self.tombstone(record)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Ok(()) | Err(_) => {}
         }
         self.forget(&record.launch_uuid);
         Ok(Verdict::Reclaimed)
     }
+
+    /// Move an unused profile out of every launch's way, or say why not.
+    fn detach_profile(&self, record: &LaunchRecord) -> io::Result<Option<Verdict>> {
+        let _lock = self.lock()?;
+        // A later launch may have taken the same profile path meanwhile.
+        let loaded = self.load()?;
+        let taken = loaded.records.iter().any(|other| {
+            other.profile == record.profile
+                && other.launch_uuid != record.launch_uuid
+                && self.presence(other, other.owner) != Presence::Gone
+        });
+        if taken {
+            return Ok(Some(Verdict::Spared(
+                "profile belongs to another live owner",
+            )));
+        }
+        let illegible = loaded.unrecognized.iter().any(|profile| {
+            profile
+                .as_ref()
+                .is_none_or(|profile| *profile == record.profile)
+        });
+        if illegible {
+            return Ok(Some(Verdict::Spared(
+                "an unrecognized record may claim the profile",
+            )));
+        }
+        match self.profile_use(&record.profile)? {
+            ProfileUse::Unused => {}
+            ProfileUse::Used => {
+                return Ok(Some(Verdict::Spared("a process still uses the profile")));
+            }
+            ProfileUse::Unknown(pid) => {
+                tracing::warn!(pid, "process arguments are unreadable");
+                return Ok(Some(Verdict::Spared("a process hides its arguments")));
+            }
+        }
+        match std::fs::symlink_metadata(&record.profile) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+            Ok(metadata) => {
+                // SAFETY: geteuid has no preconditions.
+                if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+                    return Ok(Some(Verdict::Spared("profile is not an owned directory")));
+                }
+                if !crate::session::profile_marker_permits(&record.profile, &record.launch_uuid) {
+                    return Ok(Some(Verdict::Spared("profile is marked by another launch")));
+                }
+                std::fs::rename(&record.profile, self.tombstone(record))?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The live process matches the record by birth, user, arguments and, for a
+    /// launch group, group leadership.
+    fn is_recorded_chrome(&self, chrome: ProcessIdentity, record: &LaunchRecord) -> bool {
+        let Observed::Live {
+            start_time,
+            group,
+            uid,
+        } = owner_guard::observe(chrome.pid)
+        else {
+            return false;
+        };
+        let expected = profile_argument(&record.profile);
+        start_time == chrome.start_time
+            // SAFETY: geteuid has no preconditions.
+            && uid == unsafe { libc::geteuid() }
+            && (!record.launch_group || u32::try_from(group) == Ok(chrome.pid))
+            && (self.probes.arguments)(chrome.pid)
+                .is_some_and(|arguments| arguments.contains(&expected))
+    }
+
+    /// A process briefly has no readable arguments while it execs or exits, so
+    /// hiding them counts only once it persists.
+    fn settled_arguments(&self, pid: u32) -> Settled {
+        let deadline = Instant::now() + ARGUMENTS_LIMIT;
+        loop {
+            // Another user's process cannot be using an owned profile.
+            if owner_guard::beyond_reach(pid) || owner_guard::observe(pid) == Observed::Gone {
+                return Settled::NotOurs;
+            }
+            if let Some(arguments) = (self.probes.arguments)(pid) {
+                return Settled::Arguments(arguments);
+            }
+            if Instant::now() >= deadline {
+                return Settled::Hidden;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn profile_use(&self, profile: &Path) -> io::Result<ProfileUse> {
+        let expected = profile_argument(profile);
+        for pid in owner_guard::all_pids()? {
+            match (self.probes.arguments)(pid) {
+                Some(arguments) if arguments.contains(&expected) => return Ok(ProfileUse::Used),
+                Some(_) => {}
+                None => match self.settled_arguments(pid) {
+                    Settled::Arguments(arguments) if arguments.contains(&expected) => {
+                        return Ok(ProfileUse::Used);
+                    }
+                    Settled::Hidden => return Ok(ProfileUse::Unknown(pid)),
+                    Settled::NotOurs | Settled::Arguments(_) => {}
+                },
+            }
+        }
+        Ok(ProfileUse::Unused)
+    }
+}
+
+enum Settled {
+    NotOurs,
+    Arguments(Vec<Vec<u8>>),
+    Hidden,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProfileUse {
+    Unused,
+    Used,
+    /// This user's process will not show its arguments.
+    Unknown(u32),
 }
 
 fn profile_argument(profile: &Path) -> Vec<u8> {
@@ -282,33 +537,6 @@ fn profile_argument(profile: &Path) -> Vec<u8> {
     let mut argument = b"--user-data-dir=".to_vec();
     argument.extend_from_slice(profile.as_os_str().as_bytes());
     argument
-}
-
-/// The live process matches the record by birth, user, arguments and, for a
-/// launch group, group leadership.
-fn is_recorded_chrome(chrome: ProcessIdentity, record: &LaunchRecord) -> bool {
-    let Observed::Live {
-        start_time,
-        group,
-        uid,
-    } = owner_guard::observe(chrome.pid)
-    else {
-        return false;
-    };
-    let expected = profile_argument(&record.profile);
-    start_time == chrome.start_time
-        // SAFETY: geteuid has no preconditions.
-        && uid == unsafe { libc::geteuid() }
-        && (!record.launch_group || u32::try_from(group) == Ok(chrome.pid))
-        && owner_guard::arguments(chrome.pid)
-            .is_some_and(|arguments| arguments.contains(&expected))
-}
-
-fn profile_in_use(profile: &Path) -> io::Result<bool> {
-    let expected = profile_argument(profile);
-    Ok(owner_guard::all_pids()?.into_iter().any(|pid| {
-        owner_guard::arguments(pid).is_some_and(|arguments| arguments.contains(&expected))
-    }))
 }
 
 #[cfg(test)]

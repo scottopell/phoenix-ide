@@ -1,9 +1,17 @@
-use super::{LaunchRecord, LaunchRecords, Verdict, RECORD_VERSION};
+use super::{LaunchRecord, LaunchRecords, Probes, Verdict, RECORD_VERSION};
+use crate::owner_guard::{HostScope, Presence};
 use phoenix_core::process_identity::{current_process_identity, ProcessIdentity};
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+
+fn scope(boot: &str) -> HostScope {
+    serde_json::from_value(serde_json::json!({
+        "host": "host", "boot": boot, "pid_namespace": "pid:[1]",
+    }))
+    .unwrap()
+}
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -17,14 +25,19 @@ struct Process(Child);
 
 impl Process {
     fn using(profile: &std::path::Path) -> Self {
-        let child = Command::new("/bin/sh")
+        Self::spawn(profile, true)
+    }
+
+    fn spawn(profile: &std::path::Path, leads_group: bool) -> Self {
+        let mut command = Command::new("/bin/sh");
+        command
             .args(["-c", "read line; exit 0", "sh"])
             .arg(format!("--user-data-dir={}", profile.display()))
-            .stdin(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        Self(child)
+            .stdin(Stdio::piped());
+        if leads_group {
+            command.process_group(0);
+        }
+        Self(command.spawn().unwrap())
     }
 
     fn identity(&self) -> ProcessIdentity {
@@ -48,7 +61,9 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let environment = PhoenixRuntimeEnvironment::with_root(root.path());
         std::fs::create_dir_all(environment.tmp_root()).unwrap();
-        let records = LaunchRecords::new(&environment);
+        let mut records = LaunchRecords::new(&environment);
+        // Independent of what the test host exposes about itself.
+        records.probes.host = || Some(scope("this boot"));
         Self {
             _root: root,
             records,
@@ -74,6 +89,7 @@ impl Fixture {
             version: RECORD_VERSION,
             launch_uuid: uuid.into(),
             profile: profile.into(),
+            host: Some(scope("this boot")),
             owner: owner.into(),
             chrome: chrome.map(Into::into),
             launch_group: true,
@@ -235,4 +251,163 @@ fn an_unreadable_record_grants_nothing() {
     std::fs::write(fixture.records.path("a"), "not json").unwrap();
     assert_eq!(fixture.records.reclaim_abandoned().unwrap(), []);
     assert!(profile.exists() && fixture.records.path("a").exists());
+}
+
+#[test]
+fn an_owner_that_cannot_be_observed_is_not_dead() {
+    let mut fixture = Fixture::new();
+    fixture.records.probes.presence = |_| Presence::Unknown;
+    let profile = fixture.profile("phoenix-chrome-a");
+    let mut chrome = Process::using(&profile);
+    fixture.record("a", &profile, dead(), Some(chrome.identity()));
+    assert_eq!(fixture.verdict(), Verdict::Spared("owner state is unknown"));
+    assert!(chrome.is_running() && profile.exists());
+}
+
+#[test]
+fn identities_from_another_scope_prove_nothing() {
+    for host in [None, Some(scope("another boot"))] {
+        let fixture = Fixture::new();
+        let profile = fixture.profile("phoenix-chrome-a");
+        fixture.record("a", &profile, dead(), Some(dead()));
+        let path = fixture.records.path("a");
+        let mut record: LaunchRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record.host = host;
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(fixture.verdict(), Verdict::Spared("owner state is unknown"));
+        assert!(profile.exists());
+    }
+}
+
+#[test]
+fn every_part_of_the_scope_must_match() {
+    for part in ["host", "boot", "pid_namespace"] {
+        let fixture = Fixture::new();
+        let profile = fixture.profile("phoenix-chrome-a");
+        fixture.record("a", &profile, dead(), None);
+        let path = fixture.records.path("a");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["host"][part] = "elsewhere".into();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(fixture.verdict(), Verdict::Spared("owner state is unknown"));
+        assert!(profile.exists(), "{part} was not compared");
+    }
+}
+
+#[test]
+fn an_unidentifiable_host_reclaims_nothing() {
+    let mut fixture = Fixture::new();
+    fixture.records.probes.host = || None;
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), None);
+    assert_eq!(fixture.verdict(), Verdict::Spared("owner state is unknown"));
+    assert!(profile.exists());
+}
+
+#[test]
+fn a_takeover_from_another_scope_spares_the_profile() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("old", &profile, dead(), None);
+    fixture.record("new", &profile, dead(), None);
+    let path = fixture.records.path("new");
+    let mut record: LaunchRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record.host = Some(scope("another boot"));
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let verdicts = fixture.records.reclaim_abandoned().unwrap();
+    assert!(verdicts.contains(&(
+        "old".into(),
+        Verdict::Spared("profile belongs to another live owner")
+    )));
+    assert!(profile.exists());
+}
+
+#[test]
+fn an_unrecognized_record_for_the_profile_spares_it() {
+    for claim in [
+        None,
+        Some(serde_json::json!({"version": RECORD_VERSION + 1})),
+    ] {
+        let fixture = Fixture::new();
+        let profile = fixture.profile("phoenix-chrome-a");
+        fixture.record("a", &profile, dead(), None);
+        let bytes = claim.map_or_else(
+            || b"not json".to_vec(),
+            |mut value| {
+                value["profile"] = profile.to_str().unwrap().into();
+                serde_json::to_vec(&value).unwrap()
+            },
+        );
+        std::fs::write(fixture.records.path("newer"), bytes).unwrap();
+        assert_eq!(
+            fixture.verdict(),
+            Verdict::Spared("an unrecognized record may claim the profile")
+        );
+        assert!(profile.exists());
+    }
+}
+
+#[test]
+fn a_process_that_hides_its_arguments_may_be_using_the_profile() {
+    let mut fixture = Fixture::new();
+    fixture.records.probes.arguments = |pid| {
+        (pid != std::process::id())
+            .then(|| crate::owner_guard::arguments(pid))
+            .flatten()
+    };
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), None);
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("a process hides its arguments")
+    );
+    assert!(profile.exists());
+}
+
+#[test]
+fn a_process_that_does_not_lead_its_group_is_not_a_recorded_launch_group() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    let mut chrome = Process::spawn(&profile, false);
+    fixture.record("a", &profile, dead(), Some(chrome.identity()));
+    assert_eq!(
+        fixture.verdict(),
+        Verdict::Spared("process is not the recorded Chrome")
+    );
+    assert!(chrome.is_running() && profile.exists());
+}
+
+#[test]
+fn deletion_waits_for_the_launch_lock_only_so_long() {
+    let mut fixture = Fixture::new();
+    fixture.records.lock_limit = std::time::Duration::from_millis(50);
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), None);
+    let held = fixture.records.lock().unwrap();
+    assert_eq!(fixture.verdict(), Verdict::Spared("host inspection failed"));
+    assert!(profile.exists(), "deleted without the launch lock");
+    drop(held);
+    assert_eq!(fixture.verdict(), Verdict::Reclaimed);
+    assert!(!profile.exists());
+}
+
+#[test]
+fn an_interrupted_deletion_is_finished_by_the_next_sweep() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile("phoenix-chrome-a");
+    fixture.record("a", &profile, dead(), None);
+    let tombstone = fixture.environment.tmp_root().join(".phoenix-reclaimed-a");
+    std::fs::rename(&profile, &tombstone).unwrap();
+    assert_eq!(fixture.verdict(), Verdict::Reclaimed);
+    assert!(!tombstone.exists());
+}
+
+#[test]
+fn default_probes_observe_the_real_host() {
+    let probes = Probes::default();
+    assert_eq!((probes.presence)(own()), Presence::Present);
+    assert_eq!((probes.presence)(dead()), Presence::Gone);
+    assert!((probes.arguments)(std::process::id()).is_some());
 }

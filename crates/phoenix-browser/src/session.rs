@@ -307,6 +307,23 @@ fn delete_profile_if_owned_and_stopped(
 /// Filesystem prefix shared by every per-scope Chrome user-data directory.
 pub(crate) const USER_DATA_DIR_PREFIX: &str = "phoenix-chrome-";
 
+/// The environment of a manager built without an explicit one.
+#[cfg(not(any(test, feature = "test-support")))]
+fn default_environment() -> PhoenixRuntimeEnvironment {
+    PhoenixRuntimeEnvironment::detect()
+}
+
+/// A root shared by every test process of this user, so tests touch no real
+/// Phoenix state and leave one directory behind rather than one per process.
+#[cfg(any(test, feature = "test-support"))]
+fn default_environment() -> PhoenixRuntimeEnvironment {
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    PhoenixRuntimeEnvironment::with_root(
+        &std::env::temp_dir().join(format!("phoenix-browser-tests-{user}")),
+    )
+}
+
 /// Filesystem prefix of the standalone CLI's transient profiles.
 pub(crate) const CLI_PROFILE_PREFIX: &str = "phoenix-browser-cli-";
 
@@ -2012,7 +2029,7 @@ impl BrowserSessionManager {
     /// emits `SseEvent::BrowserSessionState`.
     #[must_use]
     pub fn with_lifecycle_sink(sink: Option<BrowserSessionLifecycleSink>) -> Arc<Self> {
-        Self::with_lifecycle_sink_and_runtime_env(sink, &PhoenixRuntimeEnvironment::detect())
+        Self::with_lifecycle_sink_and_runtime_env(sink, &default_environment())
     }
 
     /// Construct a manager whose Chrome profiles use this process's resolved
@@ -2083,18 +2100,11 @@ impl BrowserSessionManager {
     /// End Chromes and remove profiles left by a dead Phoenix process that used
     /// the same scratch root. Launches whose owner cannot be proven dead are
     /// left alone (REQ-BROWSER-001).
-    pub async fn reclaim_abandoned_launches(&self) {
+    ///
+    /// Returns at once. Launches wait, for a bounded time, for the sweep.
+    pub fn start_reclaiming_abandoned_launches(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let records = self.launch_records.clone();
-            match tokio::task::spawn_blocking(move || records.reclaim_abandoned()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "abandoned browser launches were not inspected");
-                }
-                Err(error) => tracing::warn!(%error, "browser reclamation task failed"),
-            }
-        }
+        self.launch_records.start_sweep();
     }
 
     /// Promote a restricted actor's existing session to the shared `WorkScope` key.
@@ -3958,7 +3968,7 @@ impl Drop for BrowserSession {
 
 impl Default for BrowserSessionManager {
     fn default() -> Self {
-        let runtime_env = PhoenixRuntimeEnvironment::detect();
+        let runtime_env = default_environment();
         Self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             launch_records: Arc::new(crate::launch_records::LaunchRecords::new(&runtime_env)),
@@ -4568,7 +4578,7 @@ mod lifecycle_hook_tests {
 
         let scope = ResourceScopeKey::Work(WorkScopeId::new());
         let profile = super::user_data_dir_for_key(
-            phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect().tmp_root(),
+            super::default_environment().tmp_root(),
             &scope.stable_key(),
         );
         let _ = std::fs::remove_dir_all(&profile);
