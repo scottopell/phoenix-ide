@@ -486,25 +486,32 @@ THE SYSTEM SHALL add one annotation card owning the complete selected quotation,
 AND SHALL preserve existing draft text, including intervening edits and whitespace
 AND SHALL NOT submit a message, write to the clipboard, or modify the review-note collection.
 
-THE SYSTEM SHALL give each annotation a stable number, source excerpt, and comment preview
+THE SYSTEM SHALL give each annotation a stable number and comment preview, and a source excerpt that is visible or exposed as an accessible description
 AND SHALL preserve creation order and existing numbers across additions, edits, and deletions
 AND SHALL pair visible source passages with their stable annotation numbers without obscuring or changing the message text
 AND SHALL group source markers when multiple annotations begin on the same rendered line.
 
 WHILE the viewport is wider than 1024 CSS pixels
-THE SYSTEM SHALL present pending annotations as a compact overlapping stack above the ordinary composer, including when there is only one annotation
-AND SHALL bound the stack height with internal scrolling and expose a selectable strip at least 44 CSS pixels tall for each card
-AND SHALL show the total number of pending annotations and indicate annotations hidden above or below the scrolling stack
-AND SHALL align the annotation stack with the transcript reading column
-AND SHALL distinguish the exact source passage and matching number when its card is hovered, keyboard-focused, or open for editing.
+THE SYSTEM SHALL show above the ordinary composer only a chip with a target at least 44 CSS pixels tall that states how many notes are attached, how many are out of view, and offers no bulk removal
+AND SHALL, when the conversation has a card margin (REQ-CONV-014), show for each annotation whose passage is rendered a card beside that passage with its number and comment preview
+AND SHALL, when it has an icon gutter, show for each rendered line that begins an annotated passage one marker identifying every annotation on that line, whose activation opens a non-modal popover of those annotations
+AND SHALL, when it has no margin, expose every number of a grouped source marker beside the passage
+AND SHALL give cards, markers and popover rows targets at least 44 CSS pixels in both dimensions, and keep cards and markers from overlapping or extending the transcript's scroll range
+AND SHALL keep an annotation with no card or marker reachable from the chip and count it as out of view
+AND SHALL draw no border, fill or shadow on cards, markers or the chip at rest, with their text at a contrast of at least 4.5:1
+AND SHALL NOT change the width of message content or the reader's position when annotations are added, removed or sent
+AND SHALL distinguish the exact source passage and matching number while its card, marker, popover row or sheet row is hovered or keyboard-focused, while its annotation is open for editing, and after a successful jump to it until focus leaves the chip.
+
+WHEN a transcript selection is dragged or released over a card or marker
+THE SYSTEM SHALL resolve it to the transcript line at the pointer's height, so that it can still be annotated, and SHALL keep activation of the card or marker by its own press.
 
 WHILE the viewport is at most 1024 CSS pixels wide
 THE SYSTEM SHALL present pending annotations above the ordinary composer only as a chip at least 44 CSS pixels tall that states how many notes are attached and offers no bulk removal
 AND SHALL expose every number of a grouped source marker, keeping separate markers from overlapping
 AND SHALL distinguish the exact source passage and matching number while its sheet row is focused, while its annotation is open for editing, and after a successful jump to it until focus leaves the chip.
 
-WHEN the user activates the compact chip
-THE SYSTEM SHALL open a modal bottom sheet listing the annotations in creation order
+WHEN the user activates the chip
+THE SYSTEM SHALL open a modal sheet, presented from the bottom on the compact layout, listing the annotations in creation order
 AND SHALL give each row controls for opening it, showing the passage in the conversation, and removing the annotation, each at least 44 CSS pixels in both dimensions
 AND SHALL indicate how many rows are hidden above or below when the list scrolls
 AND SHALL keep the sheet open and every row in place until the sheet closes, leaving an inert placeholder where an annotation has been removed or its submission accepted.
@@ -512,34 +519,35 @@ AND SHALL keep the sheet open and every row in place until the sheet closes, lea
 WHEN the user repeats a tap or click at the point that removed a sheet row, or that replaced the sheet and editor with each other
 THE SYSTEM SHALL NOT remove another annotation or submit a message as a result of that repetition.
 
-WHEN the user selects an annotation strip or sheet row
+WHEN the user selects an annotation card, popover row or sheet row
 THE SYSTEM SHALL open a modal showing the complete source quotation and the comment while keeping the source passage fixed
-AND SHALL replace the sheet with that modal on the compact layout, so that one modal is open at a time
+AND SHALL replace the sheet or popover, if open, with that modal, so that one modal is open at a time
 AND SHALL provide return to the exact source passage through transcript navigation
 AND SHALL, unless the annotation's submission is in flight or the draft is read-only, make the comment editable, save edits to the draft as they are typed, and provide deletion.
 
 WHEN the annotation editor is dismissed
-THE SYSTEM SHALL retain comment edits and, without scrolling the conversation, return keyboard focus to its strip, or on the compact layout reopen the sheet with focus on its row.
+THE SYSTEM SHALL retain comment edits and, without scrolling the conversation, return keyboard focus to the card, marker or sheet row it was opened from, or to the chip when that is not present; on the compact layout reopen the sheet with focus on its row.
 
-WHEN the compact sheet is dismissed
+WHEN the sheet is dismissed
 THE SYSTEM SHALL return keyboard focus to the chip, or to the ordinary composer when no annotations remain, without scrolling the conversation.
 
 WHEN the user deletes an annotation from the editor or its sheet row
-THE SYSTEM SHALL close the editor, if open, and return focus to an adjacent annotation strip or sheet row
+THE SYSTEM SHALL close the editor, if open, and return focus to an adjacent card, marker or sheet row, or to the chip when none is present
 AND SHALL, when no annotations remain, return focus to the ordinary composer, first waiting for the user to dismiss the sheet if it is open
-AND SHALL return focus to the compact chip when annotations remain but neither the editor nor the sheet stays open.
+AND SHALL return focus to the chip when annotations remain but neither the editor nor the sheet stays open.
 
-WHEN the user requests a return to a source passage from the editor or the compact sheet
+WHEN the user requests a return to a source passage from the editor or the sheet
 THE SYSTEM SHALL close the open modal only if the passage is found
 AND SHALL otherwise retain the annotation and the modal and explain that the passage is unavailable.
 
 WHILE an annotation's submission is in flight
 THE SYSTEM SHALL prevent editing and removing it
-AND SHALL, in the compact sheet, show that it is sending, leave its remove control inert, and keep opening it for read-only inspection and return to its source passage available.
+AND SHALL, in the sheet, show that it is sending, leave its remove control inert, and keep opening it for read-only inspection and return to its source passage available.
 
-WHEN the viewport crosses 1024 CSS pixels
-THE SYSTEM SHALL keep an open annotation editor open with its focus and comment unchanged
-AND SHALL otherwise move focus held by the sheet, the chip, or a strip to the corresponding strip or chip, and SHALL NOT move it to the ordinary composer while annotations remain.
+WHEN the annotation presentation changes
+THE SYSTEM SHALL keep an open editor or sheet open with its focus and comment unchanged
+AND SHALL close the popover
+AND SHALL move focus held by a card, marker or popover row to the same annotation's card or marker, or else to the chip, and SHALL NOT move it to the ordinary composer while annotations remain.
 
 WHEN an annotation card is removed
 THE SYSTEM SHALL remove that annotation and its source highlight together without changing unrelated draft text or annotations.

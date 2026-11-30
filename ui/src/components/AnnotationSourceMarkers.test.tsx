@@ -38,14 +38,15 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it('groups colliding source numbers and emphasizes only the chosen annotation', () => {
   const annotations = draft().getSnapshot();
-  const view = render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={null} /></>);
+  const view = render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[]} numbers="faint" /></>);
   expect(document.querySelectorAll('.annotation-source-marker')).toHaveLength(1);
-  expect(document.querySelector('.annotation-source-marker')).toHaveTextContent('1+');
+  expect(document.querySelector('.annotation-source-marker')).toHaveTextContent('12');
   expect(document.querySelector('.annotation-source-marker')).toHaveAttribute('title', 'Annotations 1, 2');
-  view.rerender(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={annotations[1]!.id} /></>);
-  expect(document.querySelector('.annotation-source-marker.is-emphasized')).toHaveTextContent('2+');
+  view.rerender(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[annotations[1]!.id]} numbers="faint" /></>);
+  expect(document.querySelector('.annotation-source-marker.is-emphasized')).toHaveTextContent('12');
+  expect(document.querySelector('.annotation-source-number.is-emphasized')).toHaveTextContent(/^2$/);
   expect([...registry.get('phoenix-focused-annotation')!.ranges]).toEqual([range]);
-  view.rerender(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={null} /></>);
+  view.rerender(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[]} numbers="faint" /></>);
   expect(registry.get('phoenix-focused-annotation')!.ranges.size).toBe(0);
 });
 
@@ -54,19 +55,19 @@ it('keeps mid-line selections in the gutter and groups different starts on one l
   const middle = range.cloneRange();
   Object.defineProperty(middle, 'getClientRects', { value: () => [new DOMRect(100, 100, 60, 20)] });
   vi.mocked(restoreReactionRange).mockImplementation(source => source === annotations[1]!.source ? middle : range);
-  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={annotations[1]!.id} /></>);
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[annotations[1]!.id]} numbers="faint" /></>);
   const markers = document.querySelectorAll<HTMLElement>('.annotation-source-marker');
   expect(markers).toHaveLength(1);
-  expect(markers[0]).toHaveTextContent('2+');
+  expect(markers[0]).toHaveTextContent('12');
   expect(Number.parseFloat(markers[0]!.style.left) + 18).toBeLessThan(20);
 });
 
 it('removes stale markers on source unmount and restores them after transcript replacement', async () => {
   const annotations = draft().getSnapshot();
-  const view = render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={null} /></>);
+  const view = render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[]} numbers="faint" /></>);
   expect(document.querySelector('.annotation-source-marker')).toBeInTheDocument();
   vi.mocked(restoreReactionRange).mockReturnValue(null);
-  view.rerender(<><div key="replacement" id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={null} /></>);
+  view.rerender(<><div key="replacement" id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[]} numbers="faint" /></>);
   await waitFor(() => expect(document.querySelector('.annotation-source-marker')).not.toBeInTheDocument());
   vi.mocked(restoreReactionRange).mockReturnValue(range);
   document.getElementById('messages')!.append(document.createElement('p'));
@@ -77,7 +78,7 @@ it('removes stale markers on source unmount and restores them after transcript r
 
 it('lists every grouped number and emphasizes only the chosen one', () => {
   const annotations = draft().getSnapshot();
-  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={annotations[1]!.id} showAllNumbers /></>);
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[annotations[1]!.id]} numbers="filled" /></>);
   const numbers = [...document.querySelectorAll('.annotation-source-number')];
   expect(numbers.map(number => number.textContent)).toEqual(['1', '2']);
   expect(numbers.map(number => number.classList.contains('is-emphasized'))).toEqual([false, true]);
@@ -93,7 +94,7 @@ it('separates listed groups and keeps their numbers inside the transcript', () =
     Object.defineProperty(clone, 'getClientRects', { value: () => [new DOMRect(20, top, 100, 20)] });
     return clone;
   });
-  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedId={null} showAllNumbers /></>);
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[]} numbers="filled" /></>);
   const markers = [...document.querySelectorAll<HTMLElement>('.annotation-source-marker')];
   expect(markers.map(marker => [marker.textContent, Number.parseFloat(marker.style.top)])).toEqual([['123', 101], ['4', 157], ['5', 179]]);
 });
@@ -102,7 +103,7 @@ it('shifts a listed group up when it would extend below the transcript', () => {
   const low = range.cloneRange();
   Object.defineProperty(low, 'getClientRects', { value: () => [new DOMRect(20, 180, 100, 20)] });
   vi.mocked(restoreReactionRange).mockReturnValue(low);
-  render(<><div id="messages" /><AnnotationSourceMarkers annotations={draft().getSnapshot()} emphasizedId={null} showAllNumbers /></>);
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={draft().getSnapshot()} emphasizedIds={[]} numbers="filled" /></>);
   const marker = document.querySelector<HTMLElement>('.annotation-source-marker')!;
   expect([marker.textContent, Number.parseFloat(marker.style.top)]).toEqual(['12', 164]);
 });
@@ -116,11 +117,18 @@ it.each([[8, 9], [40, 14]])('never places %i listed numbers above the transcript
     Object.defineProperty(clone, 'getClientRects', { value: () => [new DOMRect(20, 100 + Number(source.quote) * 5, 100, 20)] });
     return clone;
   });
-  render(<><div id="messages" /><AnnotationSourceMarkers annotations={store.getSnapshot()} emphasizedId={null} showAllNumbers /></>);
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={store.getSnapshot()} emphasizedIds={[]} numbers="filled" /></>);
   const boxes = [...document.querySelectorAll<HTMLElement>('.annotation-source-marker')].map(marker => ({ top: Number.parseFloat(marker.style.top), bottom: Number.parseFloat(marker.style.top) + Number.parseFloat(marker.style.height) }));
   expect(boxes.length).toBeGreaterThan(0);
   expect(Math.min(...boxes.map(box => box.top))).toBeGreaterThanOrEqual(100);
   expect(Math.max(...boxes.map(box => box.bottom))).toBeLessThanOrEqual(200.01);
   boxes.slice(1).forEach((box, index) => expect(box.top).toBeGreaterThanOrEqual(boxes[index]!.bottom));
   if (count === 8) expect(document.querySelectorAll('.annotation-source-number')).toHaveLength(8);
+});
+
+it('paints emphasis without numbers when the gutter shows them', () => {
+  const annotations = draft().getSnapshot();
+  render(<><div id="messages" /><AnnotationSourceMarkers annotations={annotations} emphasizedIds={[annotations[0]!.id]} numbers="none" /></>);
+  expect(document.querySelector('.annotation-source-marker')).toBeNull();
+  expect([...registry.get('phoenix-focused-annotation')!.ranges]).toEqual([range]);
 });

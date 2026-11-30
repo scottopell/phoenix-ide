@@ -15,7 +15,7 @@ const NARROW: RailLayout = { nav: 'rail', railWidth: 150, margin: 'gutter', marg
 const WIDE: RailLayout = { nav: 'rail', railWidth: 180, margin: 'cards', marginWidth: 240 };
 
 const NARROW_MIN_COLUMN = 570;
-const WIDE_MIN_COLUMN = 720;
+const WIDE_MIN_COLUMN = 840;
 
 export const RAIL_MIN_PANE_WIDTH = NARROW.railWidth + NARROW_MIN_COLUMN + NARROW.marginWidth;
 export const WIDE_MIN_PANE_WIDTH = WIDE.railWidth + WIDE_MIN_COLUMN + WIDE.marginWidth;

@@ -1,6 +1,6 @@
 # ADR-255: Compact annotation stack with modal editing
 
-- **Status:** Accepted; compact-layout strip stack and focus destinations superseded by ADR-305
+- **Status:** Accepted; compact-layout strip stack and focus destinations superseded by ADR-305, and the remaining strip stack and strip focus destinations by ADR-311
 - **Date:** 2026-11-13
 - **Affects:** REQ-PF-019, REQ-PF-020
 

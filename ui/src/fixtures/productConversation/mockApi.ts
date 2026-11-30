@@ -365,6 +365,7 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
       return Response.json({ reminder: conflictRows.find((row) => row.id === latest.id) });
     }
     if (url.endsWith('/api/telemetry/conversation-open') || url.endsWith('/api/telemetry/product-conversation-open')) {
+      record('OpenTelemetry', typeof init?.body === 'string' ? init.body : '');
       return new Response(null, { status: 204 });
     }
     if (url.endsWith(`/api/conversations/${encodeURIComponent(conversation.id)}/reminders`) && (init?.method ?? 'GET') === 'GET') {
@@ -630,6 +631,13 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
     record('EmittedPhaseMember', source.memberId);
   };
   window.addEventListener('product-conversation-fixture-phase', publishPhase);
+  const publishStreamEvent = (event: Event) => {
+    const { type, data } = (event as CustomEvent<{ type: string; data: Record<string, unknown> }>).detail;
+    const source = latestEventSource;
+    if (!source || source.readyState !== FixtureEventSource.OPEN || source.subscriptionCount < 1) throw new Error('Current transcript SSE has not opened');
+    source.emit(type, { sequence_id: source.nextSequenceId(), ...data });
+  };
+  window.addEventListener('product-conversation-fixture-stream-event', publishStreamEvent);
   let successorMessageCount = 0;
   const publishSuccessorMessage = () => {
     if (!scenario.continuationJourney || !continuationPublished) return;
@@ -706,6 +714,7 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
     window.removeEventListener('product-conversation-fixture-hold-opening', holdSuccessorOpening);
     window.removeEventListener('product-conversation-fixture-accept-opening', acceptSuccessorOpening);
     window.removeEventListener('product-conversation-fixture-phase', publishPhase);
+    window.removeEventListener('product-conversation-fixture-stream-event', publishStreamEvent);
     window.removeEventListener('product-conversation-fixture-successor-message', publishSuccessorMessage);
     api.getPrStatus = originalGetPrStatus;
     api.getProductConversationHistorySnapshot = originalGetProductConversationSnapshot;

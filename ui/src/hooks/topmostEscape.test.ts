@@ -38,14 +38,33 @@ describe('topmost Escape', () => {
     release();
   });
 
-  it('is not released by an owner that has already been replaced', async () => {
+  it.each([
+    ['the later claim first', ['second', 'first']],
+    ['the earlier claim first', ['first', 'second']],
+  ] as const)('gives Escape to the latest remaining claim, releasing %s', async (_, order) => {
     const { claimTopmostEscape } = await import('./topmostEscape');
-    const second = vi.fn();
-    const releaseFirst = claimTopmostEscape(vi.fn());
-    const releaseSecond = claimTopmostEscape(second);
+    const owners = { first: vi.fn(), second: vi.fn() };
+    const release = { first: claimTopmostEscape(owners.first), second: claimTopmostEscape(owners.second) };
+    escape();
+    expect([owners.first.mock.calls.length, owners.second.mock.calls.length]).toEqual([0, 1]);
+    release[order[0]]();
+    escape();
+    const remaining = order[1];
+    expect(owners[remaining].mock.calls.length).toBe(remaining === 'second' ? 2 : 1);
+    release[order[1]]();
+    expect(escape().defaultPrevented).toBe(false);
+  });
+
+  it('keeps a second claim made with the same handler when the first is released', async () => {
+    const { claimTopmostEscape } = await import('./topmostEscape');
+    const owner = vi.fn();
+    const releaseFirst = claimTopmostEscape(owner);
+    const releaseSecond = claimTopmostEscape(owner);
+    releaseFirst();
     releaseFirst();
     escape();
-    expect(second).toHaveBeenCalledTimes(1);
+    expect(owner).toHaveBeenCalledTimes(1);
     releaseSecond();
+    expect(escape().defaultPrevented).toBe(false);
   });
 });

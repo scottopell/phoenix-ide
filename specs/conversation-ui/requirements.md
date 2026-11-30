@@ -422,7 +422,7 @@ THE SYSTEM SHALL spend the additional width on the rail and the right margin rat
 AND place the right margin inside the transcript's scroll container, so it scrolls with message rows
 AND size the margin as a 36px icon gutter in the desktop-narrow arrangement and as a 240px card column in the desktop-wide arrangement
 AND reserve the margin by insetting row content horizontally, so the margin adds no height to the transcript and an empty margin receives no pointer input
-AND align the composer, its pending annotations and the jump-to-newest control with the message column's center
+AND align the composer, its annotation chip and the jump-to-newest control with the message column's center
 AND omit the margin whenever the navigation strip is shown
 AND keep the StateBar at full pane width, outside the rail, message column and margin
 
@@ -671,8 +671,8 @@ THE SYSTEM SHALL show the strip
 
 WHEN the viewport is desktop-sized (> 1024px) and the conversation pane's own measured width is at least 756px
 THE SYSTEM SHALL show the rail in place of the strip
-AND use the desktop-narrow arrangement (150px rail) on a 1025-1279px viewport, or on a wider viewport whose pane is narrower than 1140px
-AND use the desktop-wide arrangement (180px rail) on a viewport of at least 1280px whose pane is at least 1140px
+AND use the desktop-narrow arrangement (150px rail) on a 1025-1279px viewport, or on a wider viewport whose pane is narrower than 1260px
+AND use the desktop-wide arrangement (180px rail) on a viewport of at least 1280px whose pane is at least 1260px
 AND show one line of recognizable text per row at rest, in both arrangements, small and at regular weight
 AND make prompts the most legible text in the rail, except the one pending question, with replies, count rows and every other question indented and more muted, and context boundaries set apart by space
 AND draw no border, divider, background, shadow or box around the rail, and no fill, box, bar or kind marker on any row in any state, except that a question begins with a plain "?" text character in its row's own text color and weight, so the rail shares the transcript's background
@@ -681,6 +681,9 @@ AND keep prompts and the current row at a contrast of at least 4.5:1 in both the
 AND fade content that overflows the rail at its top and bottom edges, and keep its scrollbar hidden unless the rail is hovered, without the scrollbar changing the layout
 AND emphasize a pending question at rest, by text color alone and ahead of every row but the current one, as the only row so treated
 AND raise the rail's text, other than a pending question, one step of contrast while the pointer is over it or a row has keyboard-visible focus, moving and reflowing nothing
+AND scroll the rail independently of the transcript while keeping the current chapter, or the count row standing in for it, in view as chapters or the rail's size change; expanding or collapsing a group does not scroll the rail to it
+AND make every loaded chapter operable from the keyboard, directly or after expanding its group
+AND take the first measurement before the first paint
 
 WHEN a pointer rests on a rail row or a rail row receives keyboard-visible focus
 THE SYSTEM SHALL, after a short delay, show a supplementary card to the right of the rail with up to two lines of the row's prompt, up to three lines of the row's text, and its origin without opaque identifiers
@@ -700,9 +703,6 @@ THE SYSTEM SHALL select no transcript text
 
 WHEN the pointer wheel turns over the rail
 THE SYSTEM SHALL scroll only the rail, and scroll nothing once the rail has reached its end
-AND scroll the rail independently of the transcript while keeping the current chapter, or the count row standing in for it, in view as chapters or the rail's size change; expanding or collapsing a group does not scroll the rail to it
-AND make every loaded chapter operable from the keyboard, directly or after expanding its group
-AND take the first measurement before the first paint
 
 WHILE the rail is shown
 THE SYSTEM SHALL treat as one reply group every maximal run of assistant prose chapters with no other chapter, unloaded boundary or operator input between them, and SHALL NOT fold anything in the strip

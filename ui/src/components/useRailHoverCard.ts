@@ -27,6 +27,11 @@ export function useRailHoverCard() {
     setCard(null);
   }, []);
   useEffect(() => () => clearTimeout(timer.current), []);
+  // A press anywhere ends the card at once, even while a delayed close is pending.
+  useEffect(() => {
+    window.addEventListener('pointerdown', dismiss, true);
+    return () => window.removeEventListener('pointerdown', dismiss, true);
+  }, [dismiss]);
 
   return { card, open, close, keep, dismiss };
 }

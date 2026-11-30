@@ -46,6 +46,20 @@ describe('rail hover card', () => {
     expect(card()!.contains(document.activeElement)).toBe(false);
   });
 
+  it('does not outlive a press elsewhere, even while its close is pending', () => {
+    render(<Harness />);
+    show('r2');
+    fireEvent.pointerLeave(row('r2'), { pointerType: 'mouse' });
+    expect(card()).not.toBeNull();
+    fireEvent.pointerDown(document.body);
+    expect(card()).toBeNull();
+    enter('r2');
+    wait(200);
+    fireEvent.pointerDown(document.body);
+    wait(400);
+    expect(card()).toBeNull();
+  });
+
   it.each([
     ['r2', ['edit __init__.py', 'text r2', 'Assistant']],
     ['earlier:r1', ['edit __init__.py', '1 earlier reply']],

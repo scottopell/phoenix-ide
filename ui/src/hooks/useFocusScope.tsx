@@ -19,6 +19,8 @@ interface FocusScopeCommands {
 interface FocusScopeState {
   isActiveScope(id: string): boolean;
   activeScope: string | null;
+  /** Every registered scope, the active one last. */
+  scopes: readonly string[];
   hasActiveScope: boolean;
 }
 
@@ -54,6 +56,7 @@ const noopKeyboardRouter: KeyboardRouterCommands = {
 const defaultState: FocusScopeState = {
   isActiveScope: () => false,
   activeScope: null,
+  scopes: [],
   hasActiveScope: false,
 };
 
@@ -150,8 +153,9 @@ export function FocusScopeProvider({ children }: { children: ReactNode }) {
   const state = useMemo<FocusScopeState>(() => ({
     isActiveScope,
     activeScope,
+    scopes,
     hasActiveScope: scopes.length > 0,
-  }), [isActiveScope, activeScope, scopes.length]);
+  }), [isActiveScope, activeScope, scopes]);
 
   const commands = useMemo<FocusScopeCommands>(() => ({ pushScope, popScope }), [pushScope, popScope]);
   const keyboardRouter = useMemo<KeyboardRouterCommands>(() => ({ registerShortcut }), [registerShortcut]);
