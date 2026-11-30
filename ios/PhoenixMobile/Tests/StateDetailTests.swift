@@ -90,9 +90,12 @@ final class StateDetailTests: XCTestCase {
                     onSend: {}, onCancel: {}, attachmentControl: AnyView(EmptyView()))
             }
             .frame(width: size.width, height: size.height)
-            .ignoresSafeArea()
             .environment(\.dynamicTypeSize, type)
             let controller = UIHostingController(rootView: view)
+            // The bare window lies under the status bar, and a ScrollView that
+            // reaches the safe area grows into it. ConversationView keeps its
+            // cards inside the safe area.
+            controller.safeAreaRegions = []
             window = UIWindow(frame: CGRect(origin: .zero, size: size))
             window.rootViewController = controller
             window.isHidden = false
