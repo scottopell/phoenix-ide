@@ -184,7 +184,7 @@ function askChapter(
     label: input?.questions?.[0]?.question ?? 'Question',
     sequenceId: member.agent.sequence_id,
     target: { kind: 'persisted', messageId, transcriptId: member.agent.conversation_id },
-    state: pending ? 'pending' : resolutions.get(messageId)?.outcome ?? 'closed',
+    state: resolutions.get(messageId)?.outcome ?? (pending ? 'pending' : 'closed'),
   };
 }
 

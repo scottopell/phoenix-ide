@@ -195,5 +195,16 @@ describe('ask navigation', () => {
       'Question, answered: Which way?', 'Load context boundary 1',
     ]);
   });
+
+  it('is never folded and ends a reply group', () => {
+    const reply = (id: string, unitIndex: number): Chapter => ({
+      unitIndex, kind: 'prose', followsUnlistedInput: false, label: id, sequenceId: unitIndex, target: { ...target, messageId: id },
+    });
+    render(<ConversationNav chapters={[reply('r1', 0), reply('r2', 1), { ...ask('answered'), unitIndex: 2 }, reply('r3', 3), reply('r4', 4)]} activeChapterKey={null} onJump={vi.fn()} />);
+    const names = screen.getAllByRole('button').map((item) => item.getAttribute('aria-label'));
+    expect(names).toEqual(mounted === 'rail'
+      ? ['1 earlier reply', 'Assistant: r2', 'Question, answered: Which way?', '1 earlier reply', 'Assistant: r4']
+      : ['Assistant: r1', 'Assistant: r2', 'Question, answered: Which way?', 'Assistant: r3', 'Assistant: r4']);
+  });
 });
 });

@@ -195,7 +195,9 @@ WHEN the user or the Coordinator answers that question, or the user dismisses it
 THE SYSTEM SHALL record one resolution naming the asking message, the tool-use
 identity, whether the outcome was answered or dismissed, and the message that
 settled it
-AND SHALL commit the resolution in the same transaction as the settling message
+AND SHALL commit the settling message, the resolution, the settled conversation
+state and any direct-turn completion that the settlement causes in one
+transaction, publishing them only after it commits
 AND SHALL identify the question by its asking message, so a provider that
 reuses a tool-use identity cannot cross-link two questions
 
@@ -203,13 +205,22 @@ WHEN clients receive a message that settled a question
 THE SYSTEM SHALL carry the recorded resolution with that message, including on
 shared transcripts
 
-IF the conversation is still awaiting that question after a resolution was
-recorded, because the settled state did not commit
-THE next accepted answer or dismissal SHALL replace the recorded resolution
+IF any part of a settlement fails
+THE SYSTEM SHALL commit none of it and SHALL leave the question pending
 
-WHERE a question was settled without a recorded asking message
-THE SYSTEM SHALL record no resolution and SHALL NOT infer one from message text
-or origin
+WHERE a wait has no recorded asking message
+THE SYSTEM SHALL identify it as the transcript's newest agent message when that
+message's only tool call carries the wait's tool-use identity, both when loading
+the conversation and when settling the question
+AND SHALL record no resolution when that message does not match
+
+WHEN a recorded resolution and a pending wait name the same asking message
+THE resolution SHALL take precedence
+
+THE SYSTEM SHALL NOT infer a live resolution from message text or origin
+
+WHEN a conversation is deleted
+THE SYSTEM SHALL delete its resolutions with it
 
 **Rationale:** An answer carries the origin of whoever sent it and a dismissal
 is a hidden marker, so neither identifies the question it settles. Navigation

@@ -57,6 +57,7 @@ mod migrations;
 mod product_creation;
 mod provider_replay;
 mod question_resolutions;
+pub use question_resolutions::QuestionSettlementInput;
 mod responses_replay;
 mod tool_availability;
 mod tool_discovery;
@@ -14023,40 +14024,6 @@ impl Database {
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
     ) -> DbResult<Message> {
-        self.add_message_resolving_question(
-            message_id,
-            conversation_id,
-            sequence_id,
-            content,
-            display_data,
-            usage_data,
-            origin,
-            None,
-        )
-        .await
-    }
-
-    /// Persists the message, its source, and the question it resolves in one
-    /// transaction.
-    ///
-    /// # Errors
-    /// Returns [`DbError`] if serialization, insertion, attachments, the
-    /// resolution, or indexing fails.
-    ///
-    /// # Panics
-    /// Panics if persisted JSON columns cannot be serialized.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn add_message_resolving_question(
-        &self,
-        message_id: &str,
-        conversation_id: &str,
-        sequence_id: i64,
-        content: &MessageContent,
-        display_data: Option<&serde_json::Value>,
-        usage_data: Option<&UsageData>,
-        origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
-    ) -> DbResult<Message> {
         let now = Utc::now();
         let msg_type = content.message_type();
 
@@ -14097,7 +14064,6 @@ impl Database {
                 .bind(conversation_id).bind(message_id).execute(&mut *tx).await?;
         }
         message_attachments::insert(&mut tx, message_id, content).await?;
-        question_resolutions::record(&mut tx, conversation_id, message_id, resolves).await?;
         sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(conversation_id)

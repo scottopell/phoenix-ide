@@ -751,11 +751,14 @@ mod tests {
         }))
         .expect("legacy pending question should deserialize");
         let ConvState::AwaitingUserResponse {
-            request_authority, ..
+            request_authority,
+            ask_message_id,
+            ..
         } = &legacy
         else {
             panic!("expected awaiting user response");
         };
+        assert_eq!(*ask_message_id, None);
         assert!(request_authority.is_legacy());
         let serialized = serde_json::to_value(&legacy).unwrap();
         assert!(serialized.get("request_id").is_none());
@@ -1708,8 +1711,8 @@ pub enum ConvState {
     AwaitingUserResponse {
         questions: Vec<UserQuestion>,
         tool_use_id: String,
-        // owned: a wait created before ask identities were recorded, whose ask
-        // message migration 194 could not locate, has none.
+        // owned: a wait created before ask identities were recorded has none;
+        // absence is true, and the reader resolves it from the transcript.
         #[serde(default)]
         ask_message_id: Option<String>,
         // owned: pre-identity pending waits deserialize into legacy authority; current code cannot construct it.

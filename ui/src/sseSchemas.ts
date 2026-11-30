@@ -162,7 +162,6 @@ const FederatedNavigationSchema = v.variant('status', [
 
 const QuestionResolutionSchema: v.GenericSchema<unknown, QuestionResolution> = v.object({
   ask_message_id: v.string(),
-  tool_use_id: v.string(),
   outcome: v.picklist(['answered', 'dismissed']),
 });
 

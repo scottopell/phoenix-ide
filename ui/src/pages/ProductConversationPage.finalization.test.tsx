@@ -16,6 +16,9 @@ import { getProductConversationScenario } from '../fixtures/productConversation/
 import { api, type Conversation, type Message, type ProductConversationHistorySnapshotView as ProductConversationSnapshotView } from '../api';
 import type { RenderUnit } from '../conversation/renderUnits';
 import type { EnrichedMessage } from '../generated/EnrichedMessage';
+import * as v from 'valibot';
+import { SseMessageDataSchema } from '../sseSchemas';
+import { parseConversationState } from '../utils';
 import type { VirtualTranscriptHandle, VirtualTranscriptProps } from '../components/VirtualTranscript';
 import { notifyProductConversationSnapshotChanged } from '../notifications';
 import { useConnection } from '../hooks/useConnection';
@@ -96,6 +99,7 @@ vi.mock('../components/MessageComponents', () => ({
     probe.historyRenders++;
     return <div>{(message.content as Array<{ text?: string }>).map((block) => block.text).join('')}</div>;
   }),
+  ToolOnlyAgentTurnGroup: () => null,
   SubAgentStatus: () => null,
   formatMessageTime: () => '12:00',
 }));
@@ -264,6 +268,64 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
       expect(probe.followAllowed).toBe(false);
       expect(probe.scrollToTail).not.toHaveBeenCalled();
     } else expect(probe.followAllowed).toBe(true);
+  });
+
+  it.each([
+    ['answered', 'user', { text: 'Here are my answers: yes' }, null],
+    ['dismissed', 'system', { text: '[ask-user-question-dismissed]' }, { hidden: true }],
+  ] as const)('moves a pending ask to %s from live events alone', async (outcome, type, content, display) => {
+    await open();
+    let sequence = store.getSnapshot(latestRow).lastAppliedEventSeq;
+    const deliver = (id: string, extra: Record<string, unknown>) => {
+      sequence += 1;
+      const { message: live, opening } = v.parse(SseMessageDataSchema, {
+        opening: null, sequence_id: sequence,
+        message: {
+          message_id: id, conversation_id: latestRow, sequence_id: sequence, origin: { kind: 'user_api' },
+          event_presentation: null, question_resolution: null, display_data: null, usage_data: null,
+          created_at: '2026-11-29T08:53:20.123Z', ...extra,
+        },
+      });
+      act(() => store.dispatch(latestRow, { type: 'sse_message', opening, sequenceId: sequence, message: live }));
+    };
+    const transition = (state: unknown) => {
+      sequence += 1;
+      act(() => store.dispatch(latestRow, { type: 'sse_state_change', sequenceId: sequence, stateUpdatedAt: sequence, phase: parseConversationState(state) }));
+    };
+    const ask = () => document.querySelector('.conversation-nav-item.ask');
+
+    deliver('live-ask', { message_type: 'agent', content: [{ type: 'tool_use', id: 'reused', name: 'ask_user_question', input: { questions: [{ question: 'Proceed?' }] } }] });
+    deliver('live-ask-result', { message_type: 'tool', content: { tool_use_id: 'reused', content: 'Awaiting user response. See following message for answers.', is_error: false } });
+    transition({ type: 'awaiting_user_response', questions: [], tool_use_id: 'reused', ask_message_id: 'live-ask', request_id: 'r' });
+    expect(ask()).toHaveClass('ask-pending');
+
+    deliver('settling', { message_type: type, content, display_data: display, question_resolution: { ask_message_id: 'live-ask', outcome } });
+    expect(ask()).toHaveClass(`ask-${outcome}`);
+    transition(outcome === 'answered' ? { type: 'llm_requesting', attempt: 1 } : { type: 'idle' });
+    expect(ask()).toHaveClass(`ask-${outcome}`);
+    expect(document.querySelectorAll('.conversation-nav-item.ask')).toHaveLength(1);
+  });
+
+  it('keeps resolutions from acquired history, including a hidden dismissal marker', async () => {
+    const historical = snapshot.segments.find((segment) => segment.transcript_row_id !== latestRow)!;
+    const wire = (id: string, index: number, extra: Partial<EnrichedMessage>): EnrichedMessage => ({
+      message_id: id, conversation_id: historical.transcript_row_id, sequence_id: 9000 + index, message_type: 'agent', origin: { kind: 'unknown_historical' },
+      event_presentation: null, question_resolution: null, content: null, display_data: null, usage_data: null, created_at: '2026-11-29T08:53:20.123Z', ...extra,
+    });
+    const asked = (id: string, index: number) => [
+      wire(id, index, { content: [{ type: 'tool_use', id: 'reused', name: 'ask_user_question', input: { questions: [{ question: id }] } }] }),
+      wire(`${id}-result`, index + 1, { message_type: 'tool', content: { tool_use_id: 'reused', content: 'Awaiting user response. See following message for answers.', is_error: false } }),
+    ];
+    snapshot = { ...snapshot, segments: snapshot.segments.map((segment) => segment !== historical ? segment : { ...segment, messages: [
+      ...segment.messages,
+      ...asked('old-answered', 0),
+      wire('old-answer', 2, { message_type: 'user', origin: { kind: 'user_api' }, content: { text: 'yes' }, question_resolution: { ask_message_id: 'old-answered', outcome: 'answered' } }),
+      ...asked('old-dismissed', 3),
+      wire('old-marker', 5, { message_type: 'system', content: { text: '[ask-user-question-dismissed]' }, display_data: { hidden: true }, question_resolution: { ask_message_id: 'old-dismissed', outcome: 'dismissed' } }),
+    ] }) };
+    await open();
+    expect(Array.from(document.querySelectorAll('.conversation-nav-item.ask'), (item) => item.className.match(/ask-(\w+)/)![1]))
+      .toEqual(['answered', 'dismissed']);
   });
 
   it('keeps token/heartbeat churn at the leaf, not the product owner or history', async () => {

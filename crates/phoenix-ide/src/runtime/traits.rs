@@ -92,6 +92,19 @@ pub struct ActiveDirectTurnSettlement {
     pub execution_occurrence_message_id: Option<String>,
 }
 
+/// Everything one question settlement commits together.
+#[derive(Clone, Debug)]
+pub struct QuestionSettlementWrite {
+    pub message: Message,
+    pub ask: phoenix_core::domain::db_schema::AskReference,
+    pub outcome: phoenix_core::domain::db_schema::QuestionOutcome,
+    pub state: ConvState,
+    pub state_updated_at: DateTime<Utc>,
+    pub replay_update: Option<phoenix_core::domain::provider_replay::ProviderReplayUpdate>,
+    /// The direct turn this settlement ends, if any.
+    pub terminal: Option<(ActiveDirectTurn, ActiveDirectTurnTerminal)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ContinuationDirectTurnSettlement {
     pub turn: ActiveDirectTurn,
@@ -218,7 +231,7 @@ pub trait MessageStore: Send + Sync {
     ) -> Result<Message, String>;
 
     #[allow(clippy::too_many_arguments)]
-    async fn add_message_resolving_question(
+    async fn add_message_with_seq_and_origin(
         &self,
         message_id: &str,
         conv_id: &str,
@@ -227,7 +240,6 @@ pub trait MessageStore: Send + Sync {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
     ) -> Result<Message, String>;
 
     #[allow(clippy::too_many_arguments)]
@@ -369,6 +381,8 @@ pub trait MessageStore: Send + Sync {
         &self,
         settlement: &ActiveDirectTurnSettlement,
     ) -> Result<(), String>;
+
+    async fn settle_question(&self, write: &QuestionSettlementWrite) -> Result<(), String>;
 
     async fn persist_active_direct_turn_terminal_obligation(
         &self,
@@ -687,7 +701,6 @@ pub trait StateStore: Send + Sync {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> Result<Message, String>;
@@ -1030,7 +1043,7 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn add_message_resolving_question(
+    async fn add_message_with_seq_and_origin(
         &self,
         message_id: &str,
         conv_id: &str,
@@ -1039,10 +1052,9 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
     ) -> Result<Message, String> {
         (**self)
-            .add_message_resolving_question(
+            .add_message_with_seq_and_origin(
                 message_id,
                 conv_id,
                 sequence_id,
@@ -1050,7 +1062,6 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
                 display_data,
                 usage_data,
                 origin,
-                resolves,
             )
             .await
     }
@@ -1195,6 +1206,10 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         conversation_id: &str,
     ) -> Result<Option<LoadedActiveDirectTurn>, String> {
         (**self).load_active_direct_turn(conversation_id).await
+    }
+
+    async fn settle_question(&self, write: &QuestionSettlementWrite) -> Result<(), String> {
+        (**self).settle_question(write).await
     }
 
     async fn persist_active_direct_turn_terminal_obligation(
@@ -1595,7 +1610,6 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> Result<Message, String> {
@@ -1608,7 +1622,6 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 display_data,
                 usage_data,
                 origin,
-                resolves,
                 state,
                 state_updated_at,
             )
@@ -1997,7 +2010,7 @@ impl MessageStore for DatabaseStorage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn add_message_resolving_question(
+    async fn add_message_with_seq_and_origin(
         &self,
         message_id: &str,
         conv_id: &str,
@@ -2006,10 +2019,9 @@ impl MessageStore for DatabaseStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
     ) -> Result<Message, String> {
         self.db
-            .add_message_resolving_question(
+            .add_message_with_seq_and_origin(
                 message_id,
                 conv_id,
                 sequence_id,
@@ -2017,7 +2029,6 @@ impl MessageStore for DatabaseStorage {
                 display_data,
                 usage_data,
                 origin,
-                resolves,
             )
             .await
             .map_err(|e| e.to_string())
@@ -2433,6 +2444,24 @@ impl MessageStore for DatabaseStorage {
             })
         })
         .map_err(|error| error.to_string())
+    }
+
+    async fn settle_question(&self, write: &QuestionSettlementWrite) -> Result<(), String> {
+        self.db
+            .settle_question(&phoenix_db::QuestionSettlementInput {
+                message: write.message.clone(),
+                ask: write.ask.clone(),
+                outcome: write.outcome,
+                state: write.state.clone(),
+                state_updated_at: write.state_updated_at,
+                replay_update: write.replay_update.clone(),
+                terminal: write
+                    .terminal
+                    .clone()
+                    .map(|(turn, terminal)| direct_turn_terminal_command(&turn, terminal)),
+            })
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn persist_active_direct_turn_terminal_obligation(
@@ -3178,7 +3207,6 @@ impl StateStore for DatabaseStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> Result<Message, String> {
@@ -3191,7 +3219,6 @@ impl StateStore for DatabaseStorage {
                 display_data,
                 usage_data,
                 origin,
-                resolves,
                 state,
                 state_updated_at,
             )

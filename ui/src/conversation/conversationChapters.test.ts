@@ -452,7 +452,7 @@ describe('ask chapters', () => {
   function answer(id: string, sequence: number, askMessageId: string): Message {
     return message(id, sequence, 'user', { text: `answer ${id}` }, {
       origin: { kind: 'user_api' },
-      question_resolution: { ask_message_id: askMessageId, tool_use_id: 'call', outcome: 'answered' },
+      question_resolution: { ask_message_id: askMessageId, outcome: 'answered' },
     });
   }
 
@@ -486,7 +486,7 @@ describe('ask chapters', () => {
   it('marks a dismissed ask from its hidden marker, with no reply chapter', () => {
     const marker = message('m', 3, 'system', { text: 'marker' }, {
       display_data: { hidden: true },
-      question_resolution: { ask_message_id: 'a', tool_use_id: 'call', outcome: 'dismissed' },
+      question_resolution: { ask_message_id: 'a', outcome: 'dismissed' },
     });
     expect(summary([...ask('a', 1), marker])).toEqual([['ask', 'dismissed']]);
   });
@@ -541,5 +541,16 @@ describe('ask chapters', () => {
     const chapters = chaptersOf([skill, ...ask('a', 2), later]);
     expect(chapters.map((chapter) => chapter.kind)).toEqual(['ask', 'prose']);
     expect(chapters[1]).toMatchObject({ followsUnlistedInput: false });
+  });
+
+  it('lets a recorded resolution win over a wait that has not caught up', () => {
+    expect(summary([...ask('a', 1), answer('reply', 3, 'a')], 'a')[0]).toEqual(['ask', 'answered']);
+  });
+
+  it('matches a tool round rejected for calling another tool beside the ask', () => {
+    const [agent, result] = ask('a', 1);
+    (agent!.content as ContentBlock[]).push({ type: 'tool_use', id: 'other', name: 'bash', input: {} });
+    result!.content = { tool_use_id: 'call', content: 'ask_user_question must be the only tool in response', is_error: true };
+    expect(summary([agent!, result!])).toEqual([]);
   });
 });

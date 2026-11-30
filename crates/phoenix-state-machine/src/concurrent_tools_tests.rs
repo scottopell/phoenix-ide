@@ -172,6 +172,7 @@ fn final_cancellation_preserves_source_order_for_every_last_receipt_kind() {
                 } => Some(round),
                 Effect::PersistMessage { .. }
                 | Effect::PersistUserInputMessage { .. }
+                | Effect::SettleQuestion { .. }
                 | Effect::PersistAuthoritativeUserMessage { .. }
                 | Effect::PersistState
                 | Effect::CancellationCompleted { .. }

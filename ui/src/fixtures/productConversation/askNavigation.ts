@@ -33,7 +33,7 @@ export function makeAskNavigationScenario(): OrdinaryProductConversationScenario
     ]);
     push(`${id}-result`, 'tool', { tool_use_id: TOOL_USE_ID, content: rejected ? 'Duplicate question text' : 'Awaiting user response. See following message for answers.', is_error: rejected });
   };
-  const resolution = (ask_message_id: string, outcome: QuestionResolution['outcome']): QuestionResolution => ({ ask_message_id, tool_use_id: TOOL_USE_ID, outcome });
+  const resolution = (ask_message_id: string, outcome: QuestionResolution['outcome']): QuestionResolution => ({ ask_message_id, outcome });
 
   push('ask-prompt', 'user', { text: 'The deploy on the staging host hung after the migration step. Find out why.' });
   push('ask-finding', 'agent', [{ type: 'text', text: `The migration holds the writer lock while it rebuilds the covering index. ${ANALYSIS}` }]);

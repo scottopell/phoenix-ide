@@ -238,6 +238,7 @@ function toMessage(message: AcquiredMessage, occurrenceToken?: string): Message 
     content: message.content as Message['content'],
     ...(message.origin === undefined ? {} : { origin: message.origin }),
     event_presentation: message.event_presentation,
+    question_resolution: message.question_resolution ?? null,
     display_data: occurrenceToken
       ? {
         ...(((message.display_data ?? null) as Exclude<Message['display_data'], undefined>) ?? {}),

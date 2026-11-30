@@ -11,7 +11,7 @@
 //! REQ-BED-005: Cancellation Handling
 //! REQ-BED-006: Error Recovery
 
-use super::effect::{compute_bash_display_data, CheckpointData};
+use super::effect::{compute_bash_display_data, CheckpointData, QuestionSettlement};
 use super::event::{
     CancelCause, CoreEvent, ParentEvent, ParentOnlyEvent, SubAgentEvent, SubAgentOnlyEvent,
 };
@@ -25,9 +25,7 @@ use super::state::{
 };
 use super::{ConvContext, ConvState, Effect, Event};
 use phoenix_core::domain::conversation_goal::ToolRoundResult;
-use phoenix_core::domain::db_schema::{
-    ErrorKind, QuestionOutcome, QuestionResolution, ToolResult, UsageData,
-};
+use phoenix_core::domain::db_schema::{AskReference, ErrorKind, ToolResult, UsageData};
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::mode_context::ModeContext;
 use phoenix_core::domain::retry_policy::{
@@ -44,18 +42,6 @@ use thiserror::Error;
 /// an `ask_user_question` panel without answering. Recovery uses this to
 /// distinguish deliberate dismissal from an interrupted tool turn.
 pub const USER_QUESTION_DISMISSED_MARKER: &str = "[ask-user-question-dismissed]";
-
-fn question_resolution(
-    ask_message_id: Option<&str>,
-    tool_use_id: &str,
-    outcome: QuestionOutcome,
-) -> Option<QuestionResolution> {
-    ask_message_id.map(|ask_message_id| QuestionResolution {
-        ask_message_id: ask_message_id.to_string(),
-        tool_use_id: tool_use_id.to_string(),
-        outcome,
-    })
-}
 
 /// Stable marker persisted as a hidden system message when the user dismisses
 /// a persisted error (`DismissError`). Without it, a usage-limit error that
@@ -2545,6 +2531,7 @@ fn creation_provisioned_transition(
             | Effect::PersistForkProposal { .. }
             | Effect::ResolveTask { .. }
             | Effect::PersistUserInputMessage { .. }
+            | Effect::SettleQuestion { .. }
             | Effect::CommitSteeringDrain { .. } => {}
         }
     }
@@ -2707,7 +2694,6 @@ pub fn transition_parent(
                     origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
                     content: phoenix_core::domain::db_schema::MessageContent::user(annotations),
                     message_id: uuid::Uuid::new_v4().to_string(),
-                    resolves: None,
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change())
@@ -2755,14 +2741,15 @@ pub fn transition_parent(
             ParentEvent::Parent(ParentOnlyEvent::UserQuestionDismissed { request_id }),
         ) if request_authority.matches_submitted(request_id.as_ref()) => Ok(
             ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
-                .with_effect(Effect::PersistHiddenSystemMarker {
-                    marker: USER_QUESTION_DISMISSED_MARKER,
+                .with_effect(Effect::SettleQuestion {
+                    ask: AskReference {
+                        message_id: ask_message_id.clone(),
+                        tool_use_id: tool_use_id.clone(),
+                    },
                     message_id: uuid::Uuid::new_v4().to_string(),
-                    resolves: question_resolution(
-                        ask_message_id.as_deref(),
-                        tool_use_id,
-                        QuestionOutcome::Dismissed,
-                    ),
+                    settlement: QuestionSettlement::Dismissed {
+                        marker: USER_QUESTION_DISMISSED_MARKER,
+                    },
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change()),
@@ -2804,21 +2791,22 @@ pub fn transition_parent(
                 ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting {
                     attempt: 1,
                 }))
-                .with_effect(Effect::PersistUserInputMessage {
-                    content: phoenix_core::domain::db_schema::MessageContent::user(user_text),
+                .with_effect(Effect::SettleQuestion {
+                    ask: AskReference {
+                        message_id: ask_message_id.clone(),
+                        tool_use_id: tool_use_id.clone(),
+                    },
                     message_id: source.as_ref().map_or_else(
                         || uuid::Uuid::new_v4().to_string(),
                         |s| s.message_id.clone(),
                     ),
-                    origin: source
-                        .map_or(phoenix_core::domain::db_schema::InputOrigin::UserApi, |s| {
-                            s.origin
-                        }),
-                    resolves: question_resolution(
-                        ask_message_id.as_deref(),
-                        tool_use_id,
-                        QuestionOutcome::Answered,
-                    ),
+                    settlement: QuestionSettlement::Answered {
+                        content: phoenix_core::domain::db_schema::MessageContent::user(user_text),
+                        origin: source
+                            .map_or(phoenix_core::domain::db_schema::InputOrigin::UserApi, |s| {
+                                s.origin
+                            }),
+                    },
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change())
@@ -2983,7 +2971,6 @@ pub fn transition_parent(
         .with_effect(Effect::PersistHiddenSystemMarker {
             marker: ERROR_DISMISSED_MARKER,
             message_id: uuid::Uuid::new_v4().to_string(),
-            resolves: None,
         })
         .with_effect(Effect::PersistState)
         .with_effect(Effect::notify_state_change())),
@@ -9008,7 +8995,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(answered.effects.iter().any(|effect|matches!(effect,Effect::PersistUserInputMessage {message_id,origin:phoenix_core::domain::db_schema::InputOrigin::SlackGateway {request_id},..} if message_id=="slack-answer-input" && request_id=="slack-answer-request")));
+        assert!(answered.effects.iter().any(|effect|matches!(effect,Effect::SettleQuestion {message_id,settlement:QuestionSettlement::Answered {origin:phoenix_core::domain::db_schema::InputOrigin::SlackGateway {request_id},..},..} if message_id=="slack-answer-input" && request_id=="slack-answer-request")));
         assert!(matches!(
             answered.new_state,
             ConvState::LlmRequesting { attempt: 1 }
@@ -9470,12 +9457,9 @@ mod tests {
         assert!(
             result.effects.iter().any(|e| matches!(
                 e,
-                Effect::PersistUserInputMessage { resolves: Some(resolution), .. }
-                    if *resolution == QuestionResolution {
-                        ask_message_id: "ask-message".to_string(),
-                        tool_use_id: "tool-auq-1".to_string(),
-                        outcome: QuestionOutcome::Answered,
-                    }
+                Effect::SettleQuestion { ask, settlement: QuestionSettlement::Answered { .. }, .. }
+                    if ask.message_id.as_deref() == Some("ask-message")
+                        && ask.tool_use_id == "tool-auq-1"
             )),
             "the answer input resolves the ask: {:?}",
             result.effects
@@ -9534,8 +9518,9 @@ mod tests {
         .unwrap();
 
         let persisted = result.effects.iter().find_map(|effect| {
-            if let Effect::PersistUserInputMessage {
-                content, origin: o, ..
+            if let Effect::SettleQuestion {
+                settlement: QuestionSettlement::Answered { content, origin: o },
+                ..
             } = effect
             {
                 Some((content.clone(), o.clone()))
@@ -9589,12 +9574,9 @@ mod tests {
         assert!(
             result.effects.iter().any(|e| matches!(
                 e,
-                Effect::PersistHiddenSystemMarker { resolves: Some(resolution), .. }
-                    if *resolution == QuestionResolution {
-                        ask_message_id: "ask-message".to_string(),
-                        tool_use_id: "tool-auq-1".to_string(),
-                        outcome: QuestionOutcome::Dismissed,
-                    }
+                Effect::SettleQuestion { ask, settlement: QuestionSettlement::Dismissed { .. }, .. }
+                    if ask.message_id.as_deref() == Some("ask-message")
+                        && ask.tool_use_id == "tool-auq-1"
             )),
             "the dismissal marker resolves the ask: {:?}",
             result.effects

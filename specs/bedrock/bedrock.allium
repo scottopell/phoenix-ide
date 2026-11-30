@@ -1976,14 +1976,12 @@ rule UserAnswersQuestion {
     ensures: conversation.core_status = llm_requesting
     ensures: conversation.retry_attempt = 1
     ensures: LlmRequestDispatched(conversation)
-    ensures:
-        if ask.message_id != null:
-            QuestionResolutionRecorded(conversation, ask, answered)
+    ensures: QuestionResolutionRecorded(conversation, ask, answered)
 
     @guidance
-        -- The resolution commits in the transaction that inserts the answer
-        -- message. It replaces an earlier resolution of the same ask left by a
-        -- crash between that transaction and the state write (REQ-AUQ-014).
+        -- One transaction commits the answer message, the resolution and the
+        -- new state; nothing publishes before it commits (REQ-AUQ-014). A wait
+        -- with no asking message resolves it from the newest agent message.
 }
 
 -- The user dismisses a pending question instead of answering it, settling the
@@ -2000,13 +1998,11 @@ rule UserDismissesQuestion {
     let ask = conversation.pending_ask
     ensures: conversation.core_status = idle
     ensures: QuestionDismissed(conversation)
-    ensures:
-        if ask.message_id != null:
-            QuestionResolutionRecorded(conversation, ask, dismissed)
+    ensures: QuestionResolutionRecorded(conversation, ask, dismissed)
 
     @guidance
-        -- The resolution commits in the transaction that inserts the hidden
-        -- marker, replacing an earlier one for the same ask (REQ-AUQ-014).
+        -- One transaction commits the hidden marker, the resolution, the idle
+        -- state and the completion of the direct turn it ends (REQ-AUQ-014).
 }
 
 -- ===========================================================

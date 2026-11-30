@@ -229,7 +229,7 @@ fn ordinary_message_serializes_explicit_null_and_all_outcomes_preserve_reasons()
 
 #[tokio::test]
 async fn settling_message_carries_its_question_resolution_on_private_and_shared_wires() {
-    use phoenix_core::domain::db_schema::{QuestionOutcome, QuestionResolution};
+    use phoenix_core::domain::db_schema::{AskReference, QuestionOutcome, QuestionResolution};
 
     let db = Database::open_in_memory().await.unwrap();
     let conversation = db
@@ -246,24 +246,31 @@ async fn settling_message_carries_its_question_resolution_on_private_and_shared_
         )
         .await
         .unwrap();
-    let resolution = QuestionResolution {
-        ask_message_id: "ask".into(),
-        tool_use_id: "tool".into(),
-        outcome: QuestionOutcome::Dismissed,
+    let marker = Message {
+        message_id: "marker".into(),
+        conversation_id: conversation.id.clone(),
+        sequence_id: 9,
+        message_type: MessageType::System,
+        content: MessageContent::system("marker"),
+        origin: InputOrigin::SystemGenerated,
+        display_data: Some(serde_json::json!({ "hidden": true })),
+        usage_data: None,
+        created_at: chrono::Utc::now(),
     };
-    let marker = db
-        .add_message_resolving_question(
-            "marker",
-            &conversation.id,
-            9,
-            &MessageContent::system("marker"),
-            Some(&serde_json::json!({ "hidden": true })),
-            None,
-            &InputOrigin::SystemGenerated,
-            Some(&resolution),
-        )
-        .await
-        .unwrap();
+    db.settle_question(&phoenix_db::QuestionSettlementInput {
+        message: marker.clone(),
+        ask: AskReference {
+            message_id: Some("ask".into()),
+            tool_use_id: "tool".into(),
+        },
+        outcome: QuestionOutcome::Dismissed,
+        state: phoenix_core::domain::sm_state::ConvState::Idle,
+        state_updated_at: chrono::Utc::now(),
+        replay_update: None,
+        terminal: None,
+    })
+    .await
+    .unwrap();
     let messages = [ask, marker];
     for presentations in [
         EventPresentations::load(&db, &messages).await,
@@ -272,7 +279,10 @@ async fn settling_message_carries_its_question_resolution_on_private_and_shared_
         assert_eq!(presentations.enrich(&messages[0]).question_resolution, None);
         assert_eq!(
             presentations.enrich(&messages[1]).question_resolution,
-            Some(resolution.clone())
+            Some(QuestionResolution {
+                ask_message_id: "ask".into(),
+                outcome: QuestionOutcome::Dismissed,
+            })
         );
     }
 }

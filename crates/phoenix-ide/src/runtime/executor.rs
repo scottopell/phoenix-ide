@@ -94,7 +94,6 @@ enum AuthoritativeEffect {
         message_id: String,
         idempotent: bool,
         origin: phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<phoenix_core::domain::db_schema::QuestionResolution>,
     },
     PersistAuthoritativeUserMessage {
         payload: Box<phoenix_core::domain::sm_event::PreparedDirectTurnPayload>,
@@ -135,7 +134,11 @@ enum AuthoritativeEffect {
     PersistHiddenSystemMarker {
         marker: &'static str,
         message_id: String,
-        resolves: Option<phoenix_core::domain::db_schema::QuestionResolution>,
+    },
+    SettleQuestion {
+        ask: phoenix_core::domain::db_schema::AskReference,
+        message_id: String,
+        settlement: crate::state_machine::effect::QuestionSettlement,
     },
     PersistSubAgentResults {
         results: Vec<SubAgentResult>,
@@ -253,13 +256,11 @@ impl ClassifiedEffect {
                 message_id,
                 idempotent,
                 origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
-                resolves: None,
             })),
             Effect::PersistUserInputMessage {
                 origin,
                 content,
                 message_id,
-                resolves,
             } => Self::Authoritative(Box::new(AuthoritativeEffect::PersistMessage {
                 content,
                 display_data: None,
@@ -267,7 +268,6 @@ impl ClassifiedEffect {
                 message_id,
                 idempotent: false,
                 origin,
-                resolves,
             })),
             Effect::PersistAuthoritativeUserMessage {
                 payload,
@@ -330,15 +330,21 @@ impl ClassifiedEffect {
                     results,
                 }))
             }
-            Effect::PersistHiddenSystemMarker {
-                marker,
+            Effect::SettleQuestion {
+                ask,
                 message_id,
-                resolves,
-            } => Self::Authoritative(Box::new(AuthoritativeEffect::PersistHiddenSystemMarker {
-                marker,
+                settlement,
+            } => Self::Authoritative(Box::new(AuthoritativeEffect::SettleQuestion {
+                ask,
                 message_id,
-                resolves,
+                settlement,
             })),
+            Effect::PersistHiddenSystemMarker { marker, message_id } => {
+                Self::Authoritative(Box::new(AuthoritativeEffect::PersistHiddenSystemMarker {
+                    marker,
+                    message_id,
+                }))
+            }
             Effect::PersistSubAgentResults {
                 results,
                 spawn_tool_id,
@@ -5485,7 +5491,12 @@ where
                     Effect::CompleteCreation { .. } | Effect::MaterializeCreation { .. }
                 )
             });
+            let will_settle_question = result
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SettleQuestion { .. }));
             let publish = state_changed
+                && !will_settle_question
                 && !authority.requires_committed_state()
                 && !will_drain_from_idle
                 && !will_commit_steering_drain
@@ -5662,6 +5673,10 @@ where
                 }
                 let is_new_turn_input = match &effect {
                     Effect::PersistUserInputMessage { .. } => true,
+                    Effect::SettleQuestion { settlement, .. } => matches!(
+                        settlement,
+                        crate::state_machine::effect::QuestionSettlement::Answered { .. }
+                    ),
                     Effect::PersistMessage { message_id, .. } => {
                         ordinary_input_id == Some(message_id.as_str())
                     }
@@ -5693,6 +5708,7 @@ where
                     state_committed = true;
                     continue;
                 }
+                let settles_question = matches!(effect, Effect::SettleQuestion { .. });
                 let is_steering_drain = matches!(effect, Effect::CommitSteeringDrain { .. });
                 let is_sub_agent_result_persist =
                     matches!(effect, Effect::PersistSubAgentResults { .. });
@@ -5972,6 +5988,7 @@ where
                 }
                 let effect_result = match effect_result {
                     Ok(effect_result) => {
+                        let is_state_persist = is_state_persist || settles_question;
                         if is_state_persist {
                             if let Some(scope) = &mut self.required_settlement_authority {
                                 scope.record_parent_state_commit();
@@ -5993,6 +6010,7 @@ where
                     }
                     Err(error)
                         if is_state_persist
+                            || settles_question
                             || is_steering_drain
                             || is_sub_agent_result_persist
                             || ((terminal_subagent_transition
@@ -6197,7 +6215,10 @@ where
             }
             let is_authoritative_persist =
                 matches!(effect, Effect::PersistAuthoritativeUserMessage { .. });
-            let is_checkpoint = matches!(effect, Effect::PersistCheckpoint { .. });
+            let is_checkpoint = matches!(
+                effect,
+                Effect::PersistCheckpoint { .. } | Effect::SettleQuestion { .. }
+            );
             let is_steering_drain = matches!(effect, Effect::CommitSteeringDrain { .. });
             let is_private_state_persist = matches!(effect, Effect::PersistState)
                 && (authority.requires_committed_state() || suppress_intermediate_state_change);
@@ -6439,6 +6460,85 @@ where
                     self.state_updated_at,
                 );
         }
+        Ok(None)
+    }
+
+    /// Commit the settling message, its resolution and the new state together,
+    /// then publish. A dismissal that ends the active direct turn terminalizes
+    /// it in the same transaction.
+    async fn settle_question_effect(
+        &mut self,
+        ask: phoenix_core::domain::db_schema::AskReference,
+        message_id: String,
+        settlement: crate::state_machine::effect::QuestionSettlement,
+        admitted: &mut crate::runtime::AdmittedOperation,
+    ) -> Result<Option<Event>, String> {
+        use crate::state_machine::effect::QuestionSettlement;
+        use phoenix_core::domain::db_schema::{InputOrigin, QuestionOutcome};
+
+        let (content, display_data, origin, outcome) = match settlement {
+            QuestionSettlement::Answered { content, origin } => {
+                (content, None, origin, QuestionOutcome::Answered)
+            }
+            QuestionSettlement::Dismissed { marker } => (
+                MessageContent::system(marker),
+                Some(serde_json::json!({ "hidden": true })),
+                InputOrigin::SystemGenerated,
+                QuestionOutcome::Dismissed,
+            ),
+        };
+        let terminal = self
+            .active_direct_turn
+            .as_deref()
+            .cloned()
+            .zip(self.pending_direct_turn_terminal.as_deref().cloned());
+        let ends_turn = terminal.is_some();
+        let write = crate::runtime::traits::QuestionSettlementWrite {
+            message: crate::db::Message {
+                message_id,
+                conversation_id: self.context.conversation_id.clone(),
+                sequence_id: self.broadcast_tx.next_seq(),
+                message_type: content.message_type(),
+                content,
+                origin,
+                display_data,
+                usage_data: None,
+                created_at: Utc::now(),
+            },
+            ask,
+            outcome,
+            state: self.state.clone(),
+            state_updated_at: self.state_updated_at,
+            replay_update: self.pending_provider_replay_update.clone(),
+            terminal,
+        };
+        if let Err(error) = self.storage.settle_question(&write).await {
+            // The transaction is all-or-nothing, so its message proves the rest.
+            if !self
+                .storage
+                .message_exists(&write.message.message_id)
+                .await?
+            {
+                return Err(error);
+            }
+            tracing::warn!(
+                conv_id = %self.context.conversation_id,
+                %error,
+                "question settlement returned an error after commit; reconciled committed state"
+            );
+        }
+        self.pending_provider_replay_update = None;
+        if ends_turn {
+            self.active_direct_turn = None;
+            self.pending_direct_turn_terminal = None;
+            self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
+            self.direct_turn_cancellation_initiated = false;
+            self.settle_turn_span();
+        }
+        let _ = self
+            .broadcast_tx
+            .admitted_publication(admitted)
+            .persisted_message(write.message);
         Ok(None)
     }
 
@@ -8380,7 +8480,6 @@ where
                 message_id,
                 idempotent,
                 origin,
-                resolves,
             } => {
                 // Idempotent recovery paths skip an already-persisted identity;
                 // ordinary message effects avoid the extra existence query.
@@ -8413,7 +8512,6 @@ where
                             display_data.as_ref(),
                             usage_data.as_ref(),
                             &origin,
-                            resolves.as_ref(),
                             &self.state,
                             self.state_updated_at,
                         )
@@ -8422,7 +8520,7 @@ where
                     message
                 } else {
                     self.storage
-                        .add_message_resolving_question(
+                        .add_message_with_seq_and_origin(
                             &message_id,
                             &self.context.conversation_id,
                             seq,
@@ -8430,7 +8528,6 @@ where
                             display_data.as_ref(),
                             usage_data.as_ref(),
                             &origin,
-                            resolves.as_ref(),
                         )
                         .await?
                 };
@@ -9285,25 +9382,28 @@ where
                 Ok(None)
             }
 
-            AuthoritativeEffect::PersistHiddenSystemMarker {
-                marker,
+            AuthoritativeEffect::SettleQuestion {
+                ask,
                 message_id,
-                resolves,
+                settlement,
             } => {
+                self.settle_question_effect(ask, message_id, settlement, admitted)
+                    .await
+            }
+
+            AuthoritativeEffect::PersistHiddenSystemMarker { marker, message_id } => {
                 let seq = self.broadcast_tx.next_seq();
                 let content = MessageContent::system(marker);
                 let display_data = Some(serde_json::json!({ "hidden": true }));
                 let msg = self
                     .storage
-                    .add_message_resolving_question(
+                    .add_message_with_seq(
                         &message_id,
                         &self.context.conversation_id,
                         seq,
                         &content,
                         display_data.as_ref(),
                         None,
-                        &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
-                        resolves.as_ref(),
                     )
                     .await?;
 
@@ -18569,7 +18669,7 @@ mod authoritative_user_message_effect_tests {
                     .unwrap();
             }
             storage
-                .add_message_resolving_question(
+                .add_message_with_seq_and_origin(
                     "correction",
                     &conv,
                     62,
@@ -18579,7 +18679,6 @@ mod authoritative_user_message_effect_tests {
                     None,
                     None,
                     &phoenix_core::domain::db_schema::InputOrigin::UserApi,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -18763,7 +18862,7 @@ mod authoritative_user_message_effect_tests {
                 vec![],
             ));
             storage
-                .add_message_resolving_question(
+                .add_message_with_seq_and_origin(
                     "accepted-readable",
                     &conv,
                     1,
@@ -18771,7 +18870,6 @@ mod authoritative_user_message_effect_tests {
                     None,
                     None,
                     &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -20231,6 +20329,134 @@ mod authoritative_user_message_effect_tests {
             MessageContent::system("Task rejected.")
         );
         assert_eq!(storage.recorded_settle_active_direct_turn_calls().len(), 1);
+    }
+
+    fn pending_question() -> (
+        ConvState,
+        Option<crate::state_machine::state::QuestionRequestId>,
+    ) {
+        let request_authority = crate::state_machine::state::QuestionRequestAuthority::new();
+        let request_id = request_authority.request_id().cloned();
+        let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask".to_string()),
+            questions: vec![],
+            tool_use_id: "tool".to_string(),
+            request_authority,
+        };
+        (state, request_id)
+    }
+
+    fn published_message_or_state(
+        rx: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+    ) -> Vec<&'static str> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                SseEvent::Message { .. } => Some("message"),
+                SseEvent::StateChange { .. } => Some("state"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn answers_publish_only_after_their_settlement_commits() {
+        use phoenix_core::domain::db_schema::InputOrigin;
+
+        for origin in [
+            InputOrigin::UserApi,
+            InputOrigin::InternalConversation {
+                product_conversation_id:
+                    phoenix_core::domain::product_conversation::ProductConversationId::parse(
+                        "coordinator",
+                    )
+                    .unwrap(),
+                transcript_id: "coordinator-transcript".to_string(),
+                source_call: None,
+            },
+        ] {
+            let (mut rt, storage, mut rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            let (state, request_id) = pending_question();
+            rt.state = state.clone();
+            let event = || Event::UserQuestionResponse {
+                source: Some(phoenix_core::domain::sm_event::QuestionAnswerSource {
+                    message_id: "answer".to_string(),
+                    origin: origin.clone(),
+                }),
+                request_id: request_id.clone(),
+                answers: std::collections::HashMap::new(),
+                annotations: None,
+            };
+
+            *storage.settle_question_failures.lock().unwrap() = 1;
+            assert!(rt.process_event(event()).await.is_err());
+            assert_eq!(rt.state, state);
+            assert!(storage.recorded_messages().is_empty());
+            assert!(!published_message_or_state(&mut rx).contains(&"message"));
+
+            rt.process_event(event()).await.unwrap();
+            {
+                let writes = storage.question_settlements.lock().unwrap();
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].message.origin, origin);
+                assert_eq!(writes[0].ask.message_id.as_deref(), Some("ask"));
+                assert_eq!(writes[0].state, ConvState::LlmRequesting { attempt: 1 });
+            }
+            let published = published_message_or_state(&mut rx);
+            assert_eq!(published.first(), Some(&"message"));
+            assert!(published.contains(&"state"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dismissal_ends_the_active_turn_with_its_settlement_or_not_at_all() {
+        let (mut rt, storage, mut rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        let turn = crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(27),
+            generation: 0,
+        };
+        storage.set_active_direct_turn(Some(turn.clone()));
+        rt.active_direct_turn = Some(Box::new(turn.clone()));
+        let (state, request_id) = pending_question();
+        rt.state = state.clone();
+        *storage.settle_question_failures.lock().unwrap() = 1;
+
+        assert!(rt
+            .process_event(Event::UserQuestionDismissed { request_id })
+            .await
+            .is_err());
+        assert_eq!(rt.state, state);
+        assert!(rt.terminal_transition_retry.is_some());
+        assert!(storage.recorded_messages().is_empty());
+        assert!(published_message_or_state(&mut rx).is_empty());
+
+        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        rt.retry_terminal_transition().await;
+
+        assert!(matches!(rt.state, ConvState::Idle));
+        assert!(rt.active_direct_turn.is_none());
+        assert!(rt.terminal_transition_retry.is_none());
+        let writes = storage.question_settlements.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0].terminal,
+            Some((
+                turn,
+                crate::runtime::traits::ActiveDirectTurnTerminal::Completed
+            ))
+        );
+        assert!(storage
+            .recorded_settle_active_direct_turn_calls()
+            .is_empty());
+        assert_eq!(
+            published_message_or_state(&mut rx).first(),
+            Some(&"message")
+        );
     }
 
     #[tokio::test]
@@ -30605,7 +30831,6 @@ mod steer_drain_detector_tests {
             vec![],
         );
         rt.execute_effect(Effect::PersistUserInputMessage {
-            resolves: None,
             origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
             content: MessageContent::user("answer"),
             message_id: "answer-1".to_string(),
@@ -30625,52 +30850,6 @@ mod steer_drain_detector_tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].origin, InputOrigin::UserApi);
         assert_eq!(messages[1].origin, InputOrigin::SystemGenerated);
-    }
-
-    #[tokio::test]
-    async fn settling_effects_store_the_question_resolution_with_their_message() {
-        use phoenix_core::domain::db_schema::{
-            InputOrigin, MessageContent, QuestionOutcome, QuestionResolution,
-        };
-
-        let resolution = |ask: &str, outcome| QuestionResolution {
-            ask_message_id: ask.to_string(),
-            tool_use_id: "reused".to_string(),
-            outcome,
-        };
-        let (mut rt, storage) = build_runtime_with_state_and_queue(
-            "conv-question-resolution",
-            ConvState::LlmRequesting { attempt: 1 },
-            vec![],
-        );
-        rt.execute_effect(Effect::PersistUserInputMessage {
-            origin: InputOrigin::UserApi,
-            content: MessageContent::user("answer"),
-            message_id: "answer".to_string(),
-            resolves: Some(resolution("ask-1", QuestionOutcome::Answered)),
-        })
-        .await
-        .unwrap();
-        rt.execute_effect(Effect::PersistHiddenSystemMarker {
-            marker: crate::state_machine::transition::USER_QUESTION_DISMISSED_MARKER,
-            message_id: "marker".to_string(),
-            resolves: Some(resolution("ask-2", QuestionOutcome::Dismissed)),
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            *storage.question_resolutions.lock().unwrap(),
-            [
-                (
-                    "answer".to_string(),
-                    resolution("ask-1", QuestionOutcome::Answered)
-                ),
-                (
-                    "marker".to_string(),
-                    resolution("ask-2", QuestionOutcome::Dismissed)
-                ),
-            ]
-        );
     }
 
     /// `PersistMessage` is idempotent on duplicate `message_id`. Models the
@@ -35765,7 +35944,7 @@ mod stale_tool_result_clearing_tests {
         )
         .await;
         storage
-            .add_message_resolving_question(
+            .add_message_with_seq_and_origin(
                 "correction",
                 conv,
                 6,
@@ -35773,7 +35952,6 @@ mod stale_tool_result_clearing_tests {
                 None,
                 None,
                 &phoenix_core::domain::db_schema::InputOrigin::UserApi,
-                None,
             )
             .await
             .unwrap();

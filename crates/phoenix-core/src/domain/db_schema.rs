@@ -1968,8 +1968,16 @@ impl QuestionOutcome {
 #[ts(export, export_to = "../../../ui/src/generated/")]
 pub struct QuestionResolution {
     pub ask_message_id: String,
-    pub tool_use_id: String,
     pub outcome: QuestionOutcome,
+}
+
+/// The blocking question a wait belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskReference {
+    /// Absent on a wait created before ask identities were recorded; resolved
+    /// from the transcript where it is used.
+    pub message_id: Option<String>,
+    pub tool_use_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]

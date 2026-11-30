@@ -2008,6 +2008,51 @@ impl WorkflowRepository {
         Ok(outcome)
     }
 
+    pub(crate) async fn settle_question_atomically(
+        &self,
+        input: &crate::QuestionSettlementInput,
+    ) -> DbResult<()> {
+        let telemetry = self.sqlite_telemetry(SqliteOperation::DirectTurnTerminalSettlement);
+        let (mut connection, pool_timing) = telemetry
+            .observe_pool_acquisition_sqlx(self.pool.acquire())
+            .await?;
+        let (mut tx, transaction_timing) = telemetry
+            .observe_transaction_admission_db(pool_timing, async {
+                Ok(super::WorkflowTx::new(
+                    connection.begin_with("BEGIN IMMEDIATE").await?,
+                ))
+            })
+            .await?;
+        telemetry
+            .observe_db(SqlitePhase::Statement, async {
+                crate::question_resolutions::record_settlement_tx(&mut tx.tx, input).await?;
+                if let Some(command) = &input.terminal {
+                    self.terminalize_authoritative_turn_in_tx(
+                        &mut tx,
+                        &TerminalizeAuthoritativeTurnInput {
+                            command: command.clone(),
+                            projection: Some(PersistedConversationProjection {
+                                state: input.state.clone(),
+                                state_updated_at: input.state_updated_at,
+                            }),
+                            provider_replay_settlement: phoenix_core::domain::provider_replay::ProviderReplaySettlement::for_conversation_state(
+                                &input.message.conversation_id,
+                                &input.state,
+                            ),
+                        },
+                    )
+                    .await?;
+                    Ok(())
+                } else {
+                    crate::question_resolutions::write_settled_state_tx(&mut tx.tx, input).await
+                }
+            })
+            .await?;
+        telemetry
+            .observe_commit_db(transaction_timing, tx.commit())
+            .await
+    }
+
     pub async fn reconcile_legacy_continuation_atomically(
         &self,
         conversation_id: &str,

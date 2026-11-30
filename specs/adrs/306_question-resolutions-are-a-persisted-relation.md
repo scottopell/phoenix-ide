@@ -18,25 +18,26 @@ For the wire, the resolution could be attached to the asking message or to the s
 
 ## Decision
 
-Option 3. `question_resolutions` holds one row per settled ask: asking message, conversation, tool-use identity, outcome (`answered` or `dismissed`) and settling message. The asking message identity travels through `AwaitingUserResponse` and both settling effects, so the row commits in the transaction that inserts the answer or the marker.
+Option 3. `question_resolutions` holds one row per settled ask: asking message, conversation, tool-use identity, outcome (`answered` or `dismissed`) and settling message. Every reference cascades on delete, so deleting a conversation is not blocked by its settled asks.
 
-The asking message is the primary key. If a crash separates that transaction from the state write, the conversation is still awaiting and accepts another reply, which replaces the row. A refusal there would make the question unanswerable.
+Settling uses one dedicated effect, `SettleQuestion`, instead of the shared message and state effects. One transaction commits the settling message, the row, the new state, the interaction-response occurrence, the replay clear, and, when a dismissal ends the active direct turn, that turn's completion. Previously the message and the state committed separately, so a crash could leave a settled ask still awaiting. The other user of the input effect, task-approval feedback, resolves no question and keeps that effect. Publication follows the commit. An error after a commit is reconciled by the settling message's presence, since the transaction is all-or-nothing.
 
-The wire carries the resolution on the settling message. Aggregate history is loaded contiguously backwards from the tail, so a client that holds the ask also holds the message that settled it. Shared transcripts carry it too: they already show the question and the answer.
+The wire carries the resolution on the settling message. Aggregate history is loaded contiguously backwards from the tail, so a client that holds the ask also holds the message that settled it. Shared transcripts carry it too: they already show the question and the answer. A recorded resolution takes precedence over a pending wait.
 
-Migration 194 backfills by position. An accepted ask is the sole tool call of its message, and its tool result is not an error. Because messages are refused while a question waits, the first user input or dismissal marker after the tool round settled it. Machine-generated and meta inputs, another agent message, or the end of the transcript leave it unresolved. Asks rejected by validation get no row.
+Migration 194 backfills with typed decoding. Only there is text evidence, because older rows carry no other: an accepted ask is the sole tool call of its message and its result is exactly the awaiting text. The first input after it, before the next agent message, decides. The two answer openings mean answered. The dismissal marker, the early system decline and the later user-role decline mean dismissed. Any other user or skill input leaves the ask unresolved. Content that cannot be decoded is skipped, not fatal to startup.
 
-Questions waiting during the upgrade are also given their asking message. `conversations.state` is an earned blob that is read and written whole, and the migration does the same. It leaves the request identity untouched, so ADR-082's rule that identity-absent waits stay identity-absent holds. The new state field stays optional, because a wait whose asking message is missing must still load and be answerable.
+A wait created before asking messages were recorded has none. Its absence is true and decodes as such. The asking message is the transcript's newest agent message, provided its only tool call has the wait's tool-use identity; an older match cannot be what the wait is waiting on. The migration writes it into the persisted state so clients can show the ask as pending, and runtime load and settlement apply the same rule. The request identity is untouched, so ADR-082's rule that identity-absent waits stay identity-absent holds. `conversations.state` is an earned blob, read and written whole.
 
 ## Consequences
 
-- **Positive:** Pending, answered and dismissed are facts rather than guesses, independent of who answered and of tool-use identity reuse.
-- **Negative:** Declines that predate explicit dismissal were persisted as ordinary user inputs, so the positional backfill records them as answered. An accepted ask the backfill cannot resolve renders as closed with no reply.
+- **Positive:** Pending, answered and dismissed are facts rather than guesses, independent of who answered and of tool-use identity reuse. A settled question cannot be left awaiting.
+- **Negative:** An accepted ask the backfill cannot resolve renders as closed with no reply.
 - **Negative:** Between an optimistic local settle and the arrival of the settling message, the ask briefly renders as closed.
 - **Neutral:** Coordinator questions keep their own table and are outside this relation. The native Swift client ignores both added fields.
 
 ## References
 
 - REQ-AUQ-014 (`specs/ask-user-question/requirements.md`), `UserAnswersQuestion` and `UserDismissesQuestion` (`specs/bedrock/bedrock.allium`)
+- `SettleQuestion`, `WorkflowRepository::settle_question_atomically`
 - `crates/phoenix-db/src/question_resolutions.rs`; migration 194 in `crates/phoenix-db/src/migrations/question_resolutions.rs`
 - `EnrichedMessage.question_resolution` in `crates/phoenix-ide/src/api/wire.rs`

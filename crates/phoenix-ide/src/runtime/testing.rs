@@ -702,8 +702,8 @@ pub struct InMemoryStorage {
     tool_scope_read_gate: PreparationReadBarrier,
     self_goal_read_gate: PreparationReadBarrier,
     messages: Mutex<HashMap<String, Vec<Message>>>,
-    pub question_resolutions:
-        Mutex<Vec<(String, phoenix_core::domain::db_schema::QuestionResolution)>>,
+    pub question_settlements: Mutex<Vec<crate::runtime::traits::QuestionSettlementWrite>>,
+    pub settle_question_failures: Mutex<usize>,
     states: Mutex<HashMap<String, ConvState>>,
     state_updated_ats: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     sub_agent_terminals: Mutex<
@@ -873,7 +873,8 @@ impl InMemoryStorage {
             tool_scope_read_gate: PreparationReadBarrier::default(),
             self_goal_read_gate: PreparationReadBarrier::default(),
             messages: Mutex::new(HashMap::new()),
-            question_resolutions: Mutex::new(Vec::new()),
+            question_settlements: Mutex::new(Vec::new()),
+            settle_question_failures: Mutex::new(0),
             states: Mutex::new(HashMap::new()),
             state_updated_ats: Mutex::new(HashMap::new()),
             sub_agent_terminals: Mutex::new(HashMap::new()),
@@ -1678,7 +1679,7 @@ impl MessageStore for InMemoryStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
     ) -> Result<Message, String> {
-        self.add_message_resolving_question(
+        self.add_message_with_seq_and_origin(
             message_id,
             conv_id,
             sequence_id,
@@ -1686,13 +1687,12 @@ impl MessageStore for InMemoryStorage {
             display_data,
             usage_data,
             &phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
-            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn add_message_resolving_question(
+    async fn add_message_with_seq_and_origin(
         &self,
         message_id: &str,
         conv_id: &str,
@@ -1701,7 +1701,6 @@ impl MessageStore for InMemoryStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
     ) -> Result<Message, String> {
         if *self.fail_message_add.lock().unwrap() {
             return Err("injected message persistence failure".to_string());
@@ -1744,12 +1743,6 @@ impl MessageStore for InMemoryStorage {
             .or_default()
             .push(msg.clone());
 
-        if let Some(resolution) = resolves {
-            self.question_resolutions
-                .lock()
-                .unwrap()
-                .push((message_id.to_string(), resolution.clone()));
-        }
         Ok(msg)
     }
 
@@ -2106,6 +2099,42 @@ impl MessageStore for InMemoryStorage {
             return Err("injected active direct-turn read failure".to_string());
         }
         Ok(self.active_direct_turn.lock().unwrap().clone())
+    }
+
+    async fn settle_question(
+        &self,
+        write: &crate::runtime::traits::QuestionSettlementWrite,
+    ) -> Result<(), String> {
+        {
+            let mut failures = self.settle_question_failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err("injected question settlement failure".to_string());
+            }
+        }
+        let message = &write.message;
+        self.messages
+            .lock()
+            .unwrap()
+            .entry(message.conversation_id.clone())
+            .or_default()
+            .push(message.clone());
+        self.states
+            .lock()
+            .unwrap()
+            .insert(message.conversation_id.clone(), write.state.clone());
+        self.state_updated_ats
+            .lock()
+            .unwrap()
+            .insert(message.conversation_id.clone(), write.state_updated_at);
+        if write.terminal.is_some() {
+            *self.active_direct_turn.lock().unwrap() = None;
+        }
+        self.question_settlements
+            .lock()
+            .unwrap()
+            .push(write.clone());
+        Ok(())
     }
 
     async fn persist_active_direct_turn_terminal_obligation(
@@ -2904,11 +2933,10 @@ impl StateStore for InMemoryStorage {
         display_data: Option<&serde_json::Value>,
         usage_data: Option<&crate::db::UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
-        resolves: Option<&phoenix_core::domain::db_schema::QuestionResolution>,
         _state: &phoenix_core::domain::sm_state::ConvState,
         _state_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::db::Message, String> {
-        self.add_message_resolving_question(
+        self.add_message_with_seq_and_origin(
             message_id,
             conversation_id,
             sequence_id,
@@ -2916,7 +2944,6 @@ impl StateStore for InMemoryStorage {
             display_data,
             usage_data,
             origin,
-            resolves,
         )
         .await
     }

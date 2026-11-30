@@ -2,43 +2,180 @@
 
 use std::collections::HashMap;
 
-use phoenix_core::domain::db_schema::{QuestionOutcome, QuestionResolution};
-use sqlx::SqliteConnection;
+use chrono::{DateTime, Utc};
+use phoenix_core::domain::db_schema::{
+    AskReference, InputOrigin, Message, MessageContent, MessageType, QuestionOutcome,
+    QuestionResolution,
+};
+use phoenix_core::domain::llm_types::ContentBlock;
+use phoenix_core::domain::provider_replay::ProviderReplayUpdate;
+use phoenix_core::domain::sm_state::ConvState;
+use phoenix_workflow::TurnCommand;
+use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 use crate::{Database, DbError, DbResult};
 
-/// Record the resolution in the transaction that inserts its message.
-///
-/// A crash after this commits but before the settled state does leaves the
-/// conversation awaiting again; the reply it then accepts replaces this one.
-pub(crate) async fn record(
-    connection: &mut SqliteConnection,
-    conversation_id: &str,
-    resolution_message_id: &str,
-    resolution: Option<&QuestionResolution>,
+/// Everything one question settlement commits together.
+#[derive(Debug, Clone)]
+pub struct QuestionSettlementInput {
+    pub message: Message,
+    pub ask: AskReference,
+    pub outcome: QuestionOutcome,
+    pub state: ConvState,
+    pub state_updated_at: DateTime<Utc>,
+    pub replay_update: Option<ProviderReplayUpdate>,
+    /// Ends the active direct turn, whose terminal projection writes the state.
+    pub terminal: Option<TurnCommand>,
+}
+
+pub(crate) async fn record_settlement_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    input: &QuestionSettlementInput,
 ) -> DbResult<()> {
-    let Some(resolution) = resolution else {
+    let message = &input.message;
+    crate::insert_message_tx(tx, message).await?;
+    if matches!(
+        message.origin,
+        InputOrigin::UserApi | InputOrigin::SlackGateway { .. }
+    ) {
+        sqlx::query("INSERT INTO steering_execution_occurrences(conversation_id,message_id,source_kind) VALUES (?1,?2,'interaction_response') ON CONFLICT(conversation_id) DO UPDATE SET message_id = excluded.message_id, source_kind = 'interaction_response'")
+            .bind(&message.conversation_id)
+            .bind(&message.message_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    let ask_message_id = match &input.ask.message_id {
+        Some(message_id) => Some(message_id.clone()),
+        None => newest_ask_message_id(tx, &message.conversation_id, &input.ask.tool_use_id).await?,
+    };
+    let Some(ask_message_id) = ask_message_id else {
+        tracing::warn!(
+            conversation_id = %message.conversation_id,
+            "settled question has no asking message; recording no resolution"
+        );
         return Ok(());
     };
-    sqlx::query(
+    // `SELECT … WHERE` refuses an ask that belongs to another conversation.
+    let inserted = sqlx::query(
         "INSERT INTO question_resolutions
              (ask_message_id, conversation_id, tool_use_id, outcome, resolution_message_id)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+         SELECT message_id, conversation_id, ?3, ?4, ?5 FROM messages
+         WHERE message_id = ?1 AND conversation_id = ?2
          ON CONFLICT(ask_message_id) DO UPDATE SET
              outcome = excluded.outcome,
              resolution_message_id = excluded.resolution_message_id",
     )
-    .bind(&resolution.ask_message_id)
-    .bind(conversation_id)
-    .bind(&resolution.tool_use_id)
-    .bind(resolution.outcome.as_str())
-    .bind(resolution_message_id)
-    .execute(connection)
+    .bind(&ask_message_id)
+    .bind(&message.conversation_id)
+    .bind(&input.ask.tool_use_id)
+    .bind(input.outcome.as_str())
+    .bind(&message.message_id)
+    .execute(&mut **tx)
     .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(DbError::Serialization(format!(
+            "asking message {ask_message_id} is not in conversation {}",
+            message.conversation_id
+        )));
+    }
     Ok(())
 }
 
+pub(crate) async fn write_settled_state_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    input: &QuestionSettlementInput,
+) -> DbResult<()> {
+    let id = input.message.conversation_id.as_str();
+    let previous_kind: String =
+        sqlx::query_scalar("SELECT state_kind FROM conversations WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    crate::coordinator_watches::record_wait_entry_tx(tx, id, &input.state).await?;
+    crate::write_conversation_state_tx(tx, id, &input.state, input.state_updated_at).await?;
+    if previous_kind != crate::conv_state_kind(&input.state) {
+        crate::record_initial_execution_outcome_tx(tx, id, &input.state).await?;
+    }
+    if let Some(update) = &input.replay_update {
+        crate::provider_replay::apply_replay_tx(tx, id, update).await?;
+    }
+    Ok(())
+}
+
+/// The newest agent message of the transcript, when it made this tool call.
+/// Only the newest one can be what a wait is waiting on.
+pub(crate) async fn newest_ask_message_id(
+    connection: &mut SqliteConnection,
+    conversation_id: &str,
+    tool_use_id: &str,
+) -> DbResult<Option<String>> {
+    let newest: Option<(String, String)> = sqlx::query_as(
+        "SELECT message_id, content FROM messages
+         WHERE conversation_id = ?1 AND message_type = 'agent'
+         ORDER BY sequence_id DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(connection)
+    .await?;
+    let Some((message_id, content)) = newest else {
+        return Ok(None);
+    };
+    let content = serde_json::from_str(&content)
+        .map_err(|error| DbError::Serialization(error.to_string()))?;
+    let content = MessageContent::from_stored_json(MessageType::Agent, content)
+        .map_err(DbError::Serialization)?;
+    Ok((ask_tool_use_id(&content) == Some(tool_use_id)).then_some(message_id))
+}
+
+/// The tool-use identity of a message whose only tool call asks the user.
+pub(crate) fn ask_tool_use_id(content: &MessageContent) -> Option<&str> {
+    let MessageContent::Agent(blocks) = content else {
+        return None;
+    };
+    let mut calls = blocks.iter().filter_map(|block| {
+        if let ContentBlock::ToolUse { id, name, .. } = block {
+            Some((id, name))
+        } else {
+            None
+        }
+    });
+    let (id, name) = calls.next()?;
+    (calls.next().is_none() && name == "ask_user_question").then_some(id.as_str())
+}
+
 impl Database {
+    /// Commit a question's settling message, resolution and settled state.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] and commits nothing if any part fails.
+    pub async fn settle_question(&self, input: &QuestionSettlementInput) -> DbResult<()> {
+        self.workflow_repository()
+            .settle_question_atomically(input)
+            .await
+    }
+
+    /// Fill in the asking message of a wait that predates ask identities.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the transcript cannot be read.
+    pub async fn identify_pending_ask(
+        &self,
+        conversation_id: &str,
+        state: &mut ConvState,
+    ) -> DbResult<()> {
+        if let ConvState::AwaitingUserResponse {
+            tool_use_id,
+            ask_message_id: ask_message_id @ None,
+            ..
+        } = state
+        {
+            let mut connection = self.pool().acquire().await?;
+            *ask_message_id =
+                newest_ask_message_id(&mut connection, conversation_id, tool_use_id).await?;
+        }
+        Ok(())
+    }
+
     /// The questions settled by these messages, keyed by the settling message.
     ///
     /// # Errors
@@ -52,8 +189,8 @@ impl Database {
         }
         let ids = serde_json::to_string(resolution_message_ids)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT resolution_message_id, ask_message_id, tool_use_id, outcome
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT resolution_message_id, ask_message_id, outcome
              FROM question_resolutions
              WHERE resolution_message_id IN (SELECT value FROM json_each(?1))",
         )
@@ -61,7 +198,7 @@ impl Database {
         .fetch_all(self.pool())
         .await?;
         rows.into_iter()
-            .map(|(message_id, ask_message_id, tool_use_id, outcome)| {
+            .map(|(message_id, ask_message_id, outcome)| {
                 let outcome = QuestionOutcome::from_label(&outcome).ok_or_else(|| {
                     DbError::Serialization(format!("unknown question outcome {outcome}"))
                 })?;
@@ -69,7 +206,6 @@ impl Database {
                     message_id,
                     QuestionResolution {
                         ask_message_id,
-                        tool_use_id,
                         outcome,
                     },
                 ))
@@ -79,129 +215,4 @@ impl Database {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use phoenix_core::domain::db_schema::{InputOrigin, MessageContent};
-    use phoenix_core::domain::llm_types::ContentBlock;
-
-    async fn settle(
-        db: &Database,
-        conversation_id: &str,
-        ask_message_id: &str,
-        outcome: QuestionOutcome,
-        message_id: &str,
-        sequence: i64,
-    ) -> DbResult<()> {
-        db.add_message_resolving_question(
-            message_id,
-            conversation_id,
-            sequence,
-            &MessageContent::user("answer"),
-            None,
-            None,
-            &InputOrigin::UserApi,
-            Some(&QuestionResolution {
-                ask_message_id: ask_message_id.to_string(),
-                tool_use_id: "reused".to_string(),
-                outcome,
-            }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    async fn conversation_with_asks(asks: &[&str]) -> (Database, String) {
-        let db = Database::open_in_memory().await.unwrap();
-        let conversation = db
-            .create_conversation("c", "c", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        for ask in asks {
-            db.add_message(
-                ask,
-                &conversation.id,
-                &MessageContent::agent(vec![ContentBlock::ToolUse {
-                    id: "reused".into(),
-                    name: "ask_user_question".into(),
-                    input: serde_json::json!({}),
-                }]),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        }
-        (db, conversation.id)
-    }
-
-    #[tokio::test]
-    async fn repeated_tool_use_id_resolves_each_ask_to_its_own_reply() {
-        let (db, id) = conversation_with_asks(&["ask-1", "ask-2"]).await;
-        settle(&db, &id, "ask-1", QuestionOutcome::Answered, "reply-1", 10)
-            .await
-            .unwrap();
-        settle(&db, &id, "ask-2", QuestionOutcome::Dismissed, "reply-2", 11)
-            .await
-            .unwrap();
-        let found = db
-            .question_resolutions(&["reply-1", "reply-2", "unrelated"])
-            .await
-            .unwrap();
-        assert_eq!(found.len(), 2);
-        assert_eq!(found["reply-1"].ask_message_id, "ask-1");
-        assert_eq!(found["reply-1"].outcome, QuestionOutcome::Answered);
-        assert_eq!(found["reply-2"].ask_message_id, "ask-2");
-        assert_eq!(found["reply-2"].outcome, QuestionOutcome::Dismissed);
-    }
-
-    #[tokio::test]
-    async fn a_reply_accepted_again_replaces_the_uncommitted_one() {
-        let (db, id) = conversation_with_asks(&["ask"]).await;
-        settle(&db, &id, "ask", QuestionOutcome::Answered, "lost", 10)
-            .await
-            .unwrap();
-        settle(&db, &id, "ask", QuestionOutcome::Dismissed, "kept", 11)
-            .await
-            .unwrap();
-        let found = db.question_resolutions(&["lost", "kept"]).await.unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found["kept"].outcome, QuestionOutcome::Dismissed);
-    }
-
-    #[tokio::test]
-    async fn a_refused_resolution_does_not_leave_its_message() {
-        let (db, id) = conversation_with_asks(&[]).await;
-        settle(&db, &id, "missing", QuestionOutcome::Answered, "reply", 10)
-            .await
-            .unwrap_err();
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[tokio::test]
-    async fn clearing_provider_replay_records_the_resolution_too() {
-        let (db, id) = conversation_with_asks(&["ask"]).await;
-        db.add_message_and_clear_provider_replay_with_origin(
-            "reply",
-            &id,
-            10,
-            &MessageContent::user("answer"),
-            None,
-            None,
-            &InputOrigin::UserApi,
-            Some(&QuestionResolution {
-                ask_message_id: "ask".to_string(),
-                tool_use_id: "reused".to_string(),
-                outcome: QuestionOutcome::Answered,
-            }),
-            &phoenix_core::domain::sm_state::ConvState::LlmRequesting { attempt: 1 },
-            chrono::Utc::now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(db.question_resolutions(&["reply"]).await.unwrap().len(), 1);
-    }
-}
+mod tests;

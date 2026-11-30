@@ -5,4 +5,4 @@ import type { QuestionOutcome } from "./QuestionOutcome";
  * How one blocking structured question was settled (REQ-AUQ-014). Carried by
  * the message that settled it.
  */
-export type QuestionResolution = { ask_message_id: string, tool_use_id: string, outcome: QuestionOutcome, };
+export type QuestionResolution = { ask_message_id: string, outcome: QuestionOutcome, };
