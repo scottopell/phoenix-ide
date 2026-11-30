@@ -87,10 +87,103 @@ struct ErrorStateCard: View {
     }
 }
 
+/// Status wording that never exposes a protocol identifier (REQ-IOS-011).
+/// Text supplied by the server is shown verbatim.
+enum StateDetailText {
+    enum Unrecognized: Equatable {
+        case none
+        case working(String)
+        case needsAction(title: String, footnote: String)
+        case error(String)
+    }
+
+    static let unrecognizedError = "Something went wrong. See the web UI."
+
+    static func tool(name: String, pending: Int) -> String {
+        pending == 1
+            ? "Running \(name.replacingOccurrences(of: "_", with: " "))"
+            : "\(pending) tools pending"
+    }
+
+    static func unrecognized(
+        presentationMode: String, agentWorking: Bool, state: JSONValue?
+    ) -> Unrecognized {
+        if presentationMode == "error" {
+            return .error(StateDetailBody.fallbackErrorMessage(type: "", state: state))
+        }
+        if presentationMode == "needs_action" {
+            return .needsAction(
+                title: "Action needed", footnote: "Handle this from the web UI.")
+        }
+        return agentWorking ? .working("Working…") : .none
+    }
+}
+
+private struct RevealInStateCardKey: EnvironmentKey {
+    static let defaultValue: (AnyHashable?) -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    /// Called by a card with the id of its focused field, or nil.
+    var revealInStateCard: (AnyHashable?) -> Void {
+        get { self[RevealInStateCardKey.self] }
+        set { self[RevealInStateCardKey.self] = newValue }
+    }
+}
+
+/// Keeps a needs-action or error card from pushing the composer off screen.
+/// The card always lives in the same ScrollView, so a change of available
+/// height never resets what the user has entered in it.
+struct BoundedStateCard<Content: View>: View {
+    let availableHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+    @State private var contentHeight: CGFloat = 0
+    @State private var focusedField: AnyHashable?
+
+    static func height(content: CGFloat, available: CGFloat) -> CGFloat {
+        min(content, max(120, available * 0.5))
+    }
+
+    private var height: CGFloat {
+        Self.height(content: contentHeight, available: availableHeight)
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                content()
+                    .environment(\.revealInStateCard) { focusedField = $0 }
+                    .background(GeometryReader { geometry in
+                        Color.clear.preference(
+                            key: StateCardHeightKey.self, value: geometry.size.height)
+                    })
+            }
+            .frame(height: height)
+            .scrollBounceBehavior(.basedOnSize)
+            .onPreferenceChange(StateCardHeightKey.self) { contentHeight = $0 }
+            .onChange(of: focusedField) { reveal(proxy) }
+            .onChange(of: height) { reveal(proxy) }
+        }
+    }
+
+    private func reveal(_ proxy: ScrollViewProxy) {
+        if let focusedField { proxy.scrollTo(focusedField) }
+    }
+}
+
+private struct StateCardHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Rendered between the transcript and the composer. Quiet when idle.
 struct StateDetailView: View {
     @Environment(AppModel.self) private var model
     let session: ConversationSession
+    /// Height left for the screen between its bars and the keyboard.
+    var availableHeight: CGFloat = .infinity
 
     nonisolated static func fallbackErrorMessage(type: String, state: JSONValue?) -> String {
         StateDetailBody.fallbackErrorMessage(type: type, state: state)
@@ -105,6 +198,7 @@ struct StateDetailView: View {
             acceptsActions: session.acceptsConversationActions,
             busy: session.actionInFlight != nil,
             convState: session.convState,
+            availableHeight: availableHeight,
             resolveNavigation: { successorConversationId in
                 model.resolvedNavigationConversationId(
                     aggregateId: model.listStore.aggregateId(forTranscriptRowId: successorConversationId),
@@ -127,6 +221,7 @@ struct StateDetailBody: View {
     let acceptsActions: Bool
     let busy: Bool
     let convState: JSONValue?
+    var availableHeight: CGFloat = .infinity
     let resolveNavigation: (String) -> String
     let onAction: (ConversationAction) -> Void
     @State private var confirmEmptyQuestionDismissal = false
@@ -136,8 +231,8 @@ struct StateDetailBody: View {
         case .toolExecuting(let toolName, let pending, let completed):
             workingRow {
                 HStack(spacing: 4) {
-                    Text(pending == 1 ? "\(toolName) (pending)" : "\(pending) tools pending")
-                        .font(.caption.monospaced().bold())
+                    Text(StateDetailText.tool(name: toolName, pending: pending))
+                        .font(.caption.bold())
                     // Queue depth per REQ-API-011: evidence of progress.
                     Text(completed > 0 ? "\(completed) done" : "")
                         .font(.caption)
@@ -174,9 +269,12 @@ struct StateDetailBody: View {
 
         case .awaitingUserResponse(let questions, let requestId):
             if questions.isEmpty {
-                emptyQuestionCard(requestId: requestId)
+                BoundedStateCard(availableHeight: availableHeight) {
+                    emptyQuestionCard(requestId: requestId)
+                }
             } else {
-                QuestionCardBody(
+                BoundedStateCard(availableHeight: availableHeight) {
+                    QuestionCardBody(
                     questions: questions,
                     isOnline: isOnline,
                     acceptsActions: acceptsActions,
@@ -188,10 +286,12 @@ struct StateDetailBody: View {
                     .id(QuestionPresentationIdentity(
                         requestId: requestId,
                         legacyQuestions: requestId == nil ? questions : []))
+                }
             }
 
         case .awaitingTaskApproval(let title, let priority, let plan):
-            TaskApprovalCardBody(
+            BoundedStateCard(availableHeight: availableHeight) {
+              TaskApprovalCardBody(
                 title: title,
                 priority: priority,
                 plan: plan,
@@ -206,6 +306,7 @@ struct StateDetailBody: View {
                 onApproveFresh: {
                     onAction(.approveTask(handoff: .startFreshWorkConversation))
                 })
+            }
 
         case .awaitingRecovery(let message):
             workingRow {
@@ -243,11 +344,11 @@ struct StateDetailBody: View {
                     .foregroundStyle(.secondary)
             }
 
-        case .other(let type):
-            fallbackState(type: type)
+        case .other:
+            fallbackState()
 
         case .unknown:
-            fallbackState(type: "Unknown state")
+            fallbackState()
 
         case .handedOff(let successorConversationId):
             if let successorConversationId {
@@ -286,27 +387,30 @@ struct StateDetailBody: View {
         state?["message"]?.stringValue
             ?? state?["error"]?.stringValue
             ?? state?["failure"]?["message"]?.stringValue
-            ?? type.replacingOccurrences(of: "_", with: " ")
+            ?? StateDetailText.unrecognizedError
     }
 
     @ViewBuilder
-    private func fallbackState(type: String) -> some View {
-        if presentationMode == "error" {
-            errorCard(
-                message: Self.fallbackErrorMessage(type: type, state: convState),
-                dismissible: false)
-        } else if presentationMode == "needs_action" {
+    private func fallbackState() -> some View {
+        switch StateDetailText.unrecognized(
+            presentationMode: presentationMode, agentWorking: agentWorking, state: convState)
+        {
+        case .error(let message):
+            errorCard(message: message, dismissible: false)
+        case .needsAction(let title, let footnote):
             needsActionCard(
                 icon: "person.crop.circle.badge.exclamationmark",
-                title: "Action needed",
-                detail: type.replacingOccurrences(of: "_", with: " "),
-                footnote: "Handle this from the web UI.")
-        } else if agentWorking {
+                title: title,
+                detail: nil,
+                footnote: footnote)
+        case .working(let text):
             workingRow {
-                Text(type.replacingOccurrences(of: "_", with: " "))
+                Text(text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        case .none:
+            EmptyView()
         }
     }
 
@@ -317,18 +421,22 @@ struct StateDetailBody: View {
     private func needsActionCard(
         icon: String, title: String, detail: String?, footnote: String
     ) -> some View {
-        NeedsActionStateCard(
-            icon: icon, title: title, detail: detail, footnote: footnote)
+        BoundedStateCard(availableHeight: availableHeight) {
+            NeedsActionStateCard(
+                icon: icon, title: title, detail: detail, footnote: footnote)
+        }
     }
 
     private func errorCard(message: String, dismissible: Bool = true) -> some View {
-        ErrorStateCard(
-            message: message,
-            dismissible: dismissible,
-            dismissDisabled: !isOnline
-                || !acceptsActions
-                || busy,
-            onDismiss: { onAction(.dismissError) })
+        BoundedStateCard(availableHeight: availableHeight) {
+            ErrorStateCard(
+                message: message,
+                dismissible: dismissible,
+                dismissDisabled: !isOnline
+                    || !acceptsActions
+                    || busy,
+                onDismiss: { onAction(.dismissError) })
+        }
     }
 
     private func emptyQuestionCard(requestId: String?) -> some View {
@@ -416,6 +524,8 @@ struct TaskApprovalCardBody: View {
     @State private var showFeedbackField = false
     @State private var feedbackText = ""
     @State private var confirmReject = false
+    @FocusState private var feedbackFocused: Bool
+    @Environment(\.revealInStateCard) private var reveal
 
     private var actionable: Bool { isOnline && acceptsActions && !busy }
 
@@ -465,6 +575,12 @@ struct TaskApprovalCardBody: View {
                     .lineLimit(2...5)
                     .textFieldStyle(.roundedBorder)
                     .font(.callout)
+                    .accessibilityIdentifier("state.taskFeedback")
+                    .id("feedback")
+                    .focused($feedbackFocused)
+                    .onChange(of: feedbackFocused) { _, focused in
+                        reveal(focused ? AnyHashable("feedback") : nil)
+                    }
             }
 
             HStack(spacing: 10) {

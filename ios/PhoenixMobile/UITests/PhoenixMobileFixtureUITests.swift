@@ -70,9 +70,92 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
-    private func launchFixture(_ fixture: FixtureID) {
+    func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
+        defer { XCUIDevice.shared.appearance = .light }
+        for (name, appearance, size) in [
+            ("light", XCUIDevice.Appearance.light, nil),
+            ("dark", .dark, nil),
+            ("XXXL", .light, Self.largestSize),
+        ] as [(String, XCUIDevice.Appearance, String?)] {
+            app.terminate()
+            XCUIDevice.shared.appearance = appearance
+            launchFixture(.list, contentSize: size)
+            let row = element("fixture.list.needs-you")
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            XCTAssertEqual(row.label, "Needs you, Approve the migration plan")
+            attachScreenshot(named: "fixture-list-\(name)")
+            if size == nil {
+                let gray = element("fixture.listGray.working")
+                for _ in 0..<4 where !gray.exists { app.swipeUp() }
+                XCTAssertTrue(gray.exists)
+                attachScreenshot(named: "fixture-list-\(name)-grayscale")
+            }
+        }
+    }
+
+    func testBoundedCardKeepsAnswersWhileAvailableHeightChanges() throws {
+        launchFixture(.boundedCard)
+        let option = app.buttons["First 1, The first choice"]
+        XCTAssertTrue(option.waitForExistence(timeout: 10))
+        option.tap()
+        XCTAssertTrue(option.isSelected)
+
+        let other = app.buttons["Other…"].firstMatch
+        let secondOther = app.buttons.matching(identifier: "Other…").element(boundBy: 1)
+        XCTAssertTrue(reveal(secondOther.exists ? secondOther : other))
+        secondOther.tap()
+        let field = element("state.questionOther")
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("kept words")
+
+        element("fixture.shrink").tap()
+        XCTAssertTrue(element("conversation.composer").isHittable)
+        attachScreenshot(named: "fixture-bounded-questions-small")
+        XCTAssertTrue(reveal(app.buttons["Send answers"]))
+        element("fixture.restore").tap()
+        XCTAssertEqual(field.value as? String, "kept words")
+        XCTAssertTrue(option.isSelected)
+    }
+
+    func testBoundedCardKeepsTaskFeedbackWhileAvailableHeightChanges() throws {
+        launchFixture(.boundedCard)
+        XCTAssertTrue(element("fixture.card.plan").waitForExistence(timeout: 10))
+        element("fixture.card.plan").tap()
+        app.buttons["Show full plan"].tap()
+        XCTAssertTrue(reveal(app.buttons["Request changes"]))
+        app.buttons["Request changes"].tap()
+        let field = element("state.taskFeedback")
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("kept feedback")
+        element("fixture.shrink").tap()
+        XCTAssertTrue(element("conversation.composer").isHittable)
+        XCTAssertTrue(reveal(app.buttons["Approve…"]))
+        attachScreenshot(named: "fixture-bounded-plan-small")
+        element("fixture.restore").tap()
+        XCTAssertEqual(field.value as? String, "kept feedback")
+    }
+
+    private static let largestSize = "UICTContentSizeCategoryAccessibilityXXXL"
+
+    private func launchFixture(_ fixture: FixtureID, contentSize: String? = nil) {
         app.launchArguments = ["-fixture", fixture.rawValue]
+        if let contentSize {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", contentSize]
+        }
         app.launch()
+    }
+
+    private func reveal(_ target: XCUIElement) -> Bool {
+        let card = app.scrollViews.firstMatch
+        for _ in 0..<12 {
+            if target.exists && target.isHittable { return true }
+            let start = card.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.8))
+            let end = card.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.2))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+        return target.exists && target.isHittable
     }
 
     private func scrollFixtureShell(to target: XCUIElement) -> Bool {
@@ -117,5 +200,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case offline
         case cached
         case readOnly = "read-only"
+        case boundedCard = "bounded-card"
+        case list
     }
 }

@@ -41,6 +41,8 @@ struct QuestionCardBody: View {
     /// Question texts whose "Other" field is revealed.
     @State private var otherRevealed: Set<String> = []
     @State private var confirmDismiss = false
+    @FocusState private var focusedOther: String?
+    @Environment(\.revealInStateCard) private var reveal
 
     private var actionable: Bool { isOnline && acceptsActions && !busy }
     private var encodedAnswers: [String: String]? {
@@ -176,6 +178,12 @@ struct QuestionCardBody: View {
                     .lineLimit(1...4)
                     .textFieldStyle(.roundedBorder)
                     .font(.callout)
+                    .accessibilityIdentifier("state.questionOther")
+                    .id(question.question)
+                    .focused($focusedOther, equals: question.question)
+                    .onChange(of: focusedOther) { _, focused in
+                        reveal(focused.map { AnyHashable($0) })
+                    }
             }
         }
         .padding(.vertical, 2)
@@ -214,5 +222,6 @@ struct QuestionCardBody: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

@@ -59,7 +59,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-008 auth/TLS | `PhoenixAPI` (Bearer), `ServerTrustDelegate` + `CertPinStore` (TOFU pinning), `Keychain` |
 | REQ-IOS-009 creation flow | `NewConversationView` |
 | REQ-IOS-010 rendering | Block Markdown and sub-range selection not started (`tasks/04008-p1-ready--ios-vnext-markdown-rendering.md`); otherwise `MessageViews.swift` (generic fallback), `ToolViews.swift` (dispatch + native bash/think renderers), `ConversationSession.toolUseIndex` (result join) |
-| REQ-IOS-011 typed state | `ConversationState.swift` (decode + fallback, tested), `StateViews.swift` (detail dispatch) |
+| REQ-IOS-011 typed state | `ConversationState.swift` (decode + fallback, tested), `StateViews.swift` (detail dispatch, `StateDetailText`, `BoundedStateCard`) |
 | REQ-IOS-012 action policy | `ConversationAction.swift` (policy axis), `ConversationSession.perform`, `AppModel.archive` |
 | REQ-IOS-013 task approval | `TaskApprovalCard` (StateViews.swift), approve/reject/feedback actions |
 | REQ-IOS-014 versioned persistence | `DiskStore.saveVersioned/loadVersioned` (tested), per-store schema version constants |
@@ -70,7 +70,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-019 grounding/files | Deferred (ADR-309) (`tasks/04009-p3-blocked--ios-vnext-grounding-files.md`) |
 | REQ-IOS-020 prose reader | Deferred (ADR-309); `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 | REQ-IOS-021 prose comments | Lifecycle specified in `ios_prose_feedback.allium`; deferred (ADR-309), `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
-| REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`; state shape and accessibility not started (`tasks/42004-p1-ready--ios-status-indicator-and-state-row.md`) |
+| REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`, `ConversationListState` (shape, color and words; tested) |
 | REQ-IOS-025 message annotations | Not started (`tasks/42005-p1-blocked--ios-message-annotations.md`) |
 | REQ-IOS-026 durable draft | Not started; the composer draft is `ConversationView` view state (`tasks/42003-p1-ready--ios-durable-composer-draft.md`). Lifecycle: `ios_draft.allium` |
 
@@ -91,7 +91,7 @@ do not block that migration.
 | Conversation status and actions | Blocked by ProductConversation migration | `tasks/04006-p2-blocked--ios-vnext-conversation-status-actions.md` |
 | Tool-output rendering | Blocked by message annotations | `tasks/04007-p2-blocked--ios-vnext-tool-output-rendering.md` |
 | Durable composer draft | Ready | `tasks/42003-p1-ready--ios-durable-composer-draft.md` |
-| Status indicator and state row | Ready | `tasks/42004-p1-ready--ios-status-indicator-and-state-row.md` |
+| Status indicator and state row | Complete; glanceability, VoiceOver, the real keyboard and iOS 17 unverified | `tasks/42004-p1-done--ios-status-indicator-and-state-row.md` |
 | Message annotations | Blocked by durable draft and Markdown rendering | `tasks/42005-p1-blocked--ios-message-annotations.md` |
 | Polish | Blocked by message annotations | `tasks/42006-p2-blocked--ios-companion-polish.md` |
 | Markdown rendering | Ready | `tasks/04008-p1-ready--ios-vnext-markdown-rendering.md` |
