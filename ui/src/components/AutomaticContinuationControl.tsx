@@ -18,14 +18,20 @@ export type AutomaticContinuationScope =
 
 interface AutomaticContinuationControlProps {
   scope: AutomaticContinuationScope;
-  onStatusChange?: (status: string, requiresAttention: boolean) => void;
+  /** `attention` identifies the failure that needs the user; a different failure has a different value. */
+  onStatusChange?: (status: string, attention: string | null) => void;
 }
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-export function AutomaticContinuationControl({ scope, onStatusChange }: AutomaticContinuationControlProps) {
+export function AutomaticContinuationControl(props: AutomaticContinuationControlProps) {
+  // Remounts on a change of kind: a failure loaded under one opening rule is never judged by the other.
+  return <ScopedAutomaticContinuationControl key={props.scope.kind} {...props} />;
+}
+
+function ScopedAutomaticContinuationControl({ scope, onStatusChange }: AutomaticContinuationControlProps) {
   const [view, setView] = useState<AutomaticContinuationView | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -161,14 +167,19 @@ export function AutomaticContinuationControl({ scope, onStatusChange }: Automati
     ? '…'
     : `${enabled ? 'On' : 'Off'}${phaseLabel ? ` · ${phaseLabel}` : ''}`;
 
-  useEffect(() => {
-    onStatusChange?.(compactStatus, failedAdmission !== null || loadFailed);
-  }, [compactStatus, failedAdmission, loadFailed, onStatusChange]);
-  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const attention = failedAdmission
+    ? `admission-failed:${failedAdmission.predecessor_transcript_row_id}`
+    : loadFailed ? 'load-failed' : null;
 
   useEffect(() => {
-    if (failedAdmission?.actionable_failure) detailsRef.current?.setAttribute('open', '');
-  }, [failedAdmission?.actionable_failure]);
+    onStatusChange?.(compactStatus, attention);
+  }, [attention, compactStatus, onStatusChange]);
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+
+  const openFor = scopeKind === 'coordinator' ? attention : failedAdmission?.actionable_failure ?? null;
+  useEffect(() => {
+    if (openFor !== null) detailsRef.current?.setAttribute('open', '');
+  }, [openFor]);
 
   return (
     <details ref={detailsRef} className="automatic-continuation" data-testid="automatic-continuation-control">

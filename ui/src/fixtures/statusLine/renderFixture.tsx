@@ -116,7 +116,7 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
             {...(isCoordinator ? {} : { prStatusHandle: PR_HANDLE, workActionsAvailable: false })}
             onOpenFiles={window.matchMedia('(max-width: 1024px)').matches ? () => undefined : undefined}
             conversationExtension={isCoordinator ? {
-              requiresAttention: scenario === 'coordinator-details',
+              attention: scenario === 'coordinator-details' ? 'admission-failed:fixture' : null,
               summary: (
                 <span className="global-statebar-summary">
                   <span>Watching 3</span><span>Running 1</span>

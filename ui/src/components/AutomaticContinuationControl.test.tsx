@@ -60,11 +60,150 @@ describe('AutomaticContinuationControl', () => {
     render(<AutomaticContinuationControl scope={{ kind: 'coordinator' }} onStatusChange={onStatusChange} />);
 
     expect(await screen.findByText('offline')).toBeInTheDocument();
-    await waitFor(() => expect(onStatusChange).toHaveBeenLastCalledWith('…', true));
+    await waitFor(() => expect(onStatusChange).toHaveBeenLastCalledWith('…', 'load-failed'));
+    expect(screen.getByText('offline')).toBeVisible();
     const summary = screen.getByText(/Auto-continue/).closest('summary');
     expect(summary).toHaveTextContent('Auto-continue …');
     expect(summary).not.toHaveTextContent('Off');
     expect(summary).not.toHaveTextContent('On');
+  });
+
+  it('leaves an ordinary conversation collapsed when its initial load fails', async () => {
+    vi.useFakeTimers();
+    apiMock.getProductConversationAutomaticContinuation.mockReset().mockRejectedValue(new Error('offline'));
+    render(<AutomaticContinuationControl scope={{ kind: 'ordinary', reference: 'pc-1' }} />);
+    const details = screen.getByTestId('automatic-continuation-control');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText('offline')).not.toBeVisible();
+    expect(details).not.toHaveAttribute('open');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(apiMock.getProductConversationAutomaticContinuation).toHaveBeenCalledTimes(3);
+    expect(details).not.toHaveAttribute('open');
+  });
+
+  it('leaves an ordinary conversation collapsed for a failed admission with no actionable failure', async () => {
+    apiMock.getProductConversationAutomaticContinuation.mockResolvedValue(view({
+      admission: { predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5, actionable_failure: null },
+    }));
+    render(<AutomaticContinuationControl scope={{ kind: 'ordinary', reference: 'pc-1' }} />);
+    expect(await screen.findByText('Failed', { selector: 'strong' })).not.toBeVisible();
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByTestId('automatic-continuation-control')).not.toHaveAttribute('open');
+  });
+
+  it('opens an ordinary conversation on each poll that returns an actionable failed admission', async () => {
+    vi.useFakeTimers();
+    apiMock.getProductConversationAutomaticContinuation.mockImplementation(async () => view({
+      admission: {
+        predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5,
+        actionable_failure: {
+          message: 'Successor dispatch could not be accepted.', first_message_id: 'm',
+          accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+        },
+      },
+    }));
+    render(<AutomaticContinuationControl scope={{ kind: 'ordinary', reference: 'pc-1' }} />);
+    const details = screen.getByTestId('automatic-continuation-control');
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(details).toHaveAttribute('open');
+    details.removeAttribute('open');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(details).toHaveAttribute('open');
+  });
+
+  it('leaves the Coordinator collapsed by the user while polls repeat the same failed admission', async () => {
+    vi.useFakeTimers();
+    const failure = (row: string) => view({
+      admission: {
+        predecessor_transcript_row_id: row, phase: 'failed', no_progress_attempts: 5,
+        actionable_failure: {
+          message: 'Successor dispatch could not be accepted.', first_message_id: 'm',
+          accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+        },
+      },
+    });
+    apiMock.getCoordinatorAutomaticContinuation.mockImplementation(async () => failure('row-1'));
+    render(<AutomaticContinuationControl scope={{ kind: 'coordinator' }} />);
+    const details = screen.getByTestId('automatic-continuation-control');
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(details).toHaveAttribute('open');
+    details.removeAttribute('open');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(details).not.toHaveAttribute('open');
+    apiMock.getCoordinatorAutomaticContinuation.mockImplementation(async () => failure('row-2'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(details).toHaveAttribute('open');
+  });
+
+  describe('when a mounted control changes scope', () => {
+    const ordinary = { kind: 'ordinary', reference: 'pc-1' } as const;
+    const coordinator = { kind: 'coordinator' } as const;
+    const pending = () => new Promise<AutomaticContinuationView>(() => {});
+    const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const control = () => screen.getByTestId('automatic-continuation-control');
+    const actionable = (message: string) => view({
+      admission: {
+        predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5,
+        actionable_failure: {
+          message, first_message_id: 'm', accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+        },
+      },
+    });
+
+    beforeEach(() => { vi.useFakeTimers(); });
+
+    it.each([
+      ['ordinary load failure', ordinary, coordinator, () => Promise.reject(new Error('offline'))],
+      ['Coordinator load failure', coordinator, ordinary, () => Promise.reject(new Error('offline'))],
+      ['ordinary non-actionable failed admission', ordinary, coordinator, async () => view({
+        admission: { predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5, actionable_failure: null },
+      })],
+      ['ordinary actionable failed admission', ordinary, coordinator, async () => actionable('Old failure')],
+      ['Coordinator actionable failed admission', coordinator, ordinary, async () => actionable('Old failure')],
+    ])('does not open the new scope for the old %s', async (_, from, to, answer) => {
+      const request = (kind: string) => kind === 'ordinary'
+        ? apiMock.getProductConversationAutomaticContinuation
+        : apiMock.getCoordinatorAutomaticContinuation;
+      request(from.kind).mockReset().mockImplementation(answer);
+      request(to.kind).mockReset().mockImplementation(pending);
+      const onStatusChange = vi.fn();
+      const { rerender } = render(<AutomaticContinuationControl scope={from} onStatusChange={onStatusChange} />);
+      await flush();
+      control().removeAttribute('open');
+      onStatusChange.mockClear();
+
+      rerender(<AutomaticContinuationControl scope={to} onStatusChange={onStatusChange} />);
+      await flush();
+
+      expect(control()).not.toHaveAttribute('open');
+      expect(onStatusChange.mock.calls).toEqual([['…', null]]);
+    });
+  });
+
+  it('opens the Coordinator for a failed admission with no actionable failure', async () => {
+    apiMock.getCoordinatorAutomaticContinuation.mockResolvedValue(view({
+      admission: { predecessor_transcript_row_id: 'row', phase: 'failed', no_progress_attempts: 5, actionable_failure: null },
+    }));
+    const onStatusChange = vi.fn();
+    render(<AutomaticContinuationControl scope={{ kind: 'coordinator' }} onStatusChange={onStatusChange} />);
+    const phase = await screen.findByText('Failed', { selector: 'strong' });
+    await waitFor(() => expect(phase).toBeVisible());
+    expect(screen.getByTestId('automatic-continuation-control')).toHaveAttribute('open');
+    expect(onStatusChange).toHaveBeenLastCalledWith('Off · Failed', 'admission-failed:row');
+  });
+
+  it('clears a load failure once a later poll succeeds', async () => {
+    vi.useFakeTimers();
+    apiMock.getCoordinatorAutomaticContinuation.mockRejectedValueOnce(new Error('offline'));
+    const onStatusChange = vi.fn();
+    render(<AutomaticContinuationControl scope={{ kind: 'coordinator' }} onStatusChange={onStatusChange} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(onStatusChange).toHaveBeenLastCalledWith('…', 'load-failed');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(onStatusChange).toHaveBeenLastCalledWith('Off', null);
+    expect(screen.queryByText('offline')).toBeNull();
   });
 
   it('preserves an existing ordinary ProductConversation OFF preference and PUTs the checked value', async () => {

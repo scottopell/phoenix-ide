@@ -163,7 +163,7 @@ export function CoordinatorPage({ fixtureData }: { fixtureData?: CoordinatorPage
   const [watchCount, setWatchCount] = useState<ActivityCount>(null);
   const [runningCount, setRunningCount] = useState<ActivityCount>(null);
   const [automaticContinuationStatus, setAutomaticContinuationStatus] = useState('…');
-  const [automaticContinuationNeedsAttention, setAutomaticContinuationNeedsAttention] = useState(false);
+  const [automaticContinuationAttention, setAutomaticContinuationAttention] = useState<string | null>(null);
 
   useEffect(() => {
     const refresh = () => setTopologyRevision((value) => value + 1);
@@ -242,9 +242,9 @@ export function CoordinatorPage({ fixtureData }: { fixtureData?: CoordinatorPage
     return () => { cancelled = true; };
   }, [fixtureData, navigate, slug, invalidRoute, sourceSelectionKey, topologyRevision, location.search, resolvedCoordinatorId]);
 
-  const handleAutomaticContinuationStatus = useCallback((status: string, requiresAttention: boolean) => {
+  const handleAutomaticContinuationStatus = useCallback((status: string, attention: string | null) => {
     setAutomaticContinuationStatus(status);
-    setAutomaticContinuationNeedsAttention(requiresAttention);
+    setAutomaticContinuationAttention(attention);
   }, []);
 
   const stateBarExtension = fixtureData ? undefined : {
@@ -266,7 +266,7 @@ export function CoordinatorPage({ fixtureData }: { fixtureData?: CoordinatorPage
         <GlobalLiveCommands onCount={setRunningCount} />
       </div>
     ),
-    requiresAttention: automaticContinuationNeedsAttention,
+    attention: automaticContinuationAttention,
   };
 
   return (

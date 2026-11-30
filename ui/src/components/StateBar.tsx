@@ -84,7 +84,8 @@ export type ContinuationState =
 export interface StateBarConversationExtension {
   summary: ReactNode;
   details: ReactNode;
-  requiresAttention?: boolean;
+  /** Identifies what needs attention. Details opens for each new value, even after the user closed it. */
+  attention?: string | null;
 }
 
 interface StateBarProps {
@@ -352,13 +353,13 @@ export function StateBar({
   }, [usesCompactLayout]);
 
   useEffect(() => {
-    if (!conversationExtension?.requiresAttention) return;
+    if (!conversationExtension?.attention) return;
     if (usesCompactLayout) {
       setMobileExpanded(true);
     } else {
       setDetailsExpanded(true);
     }
-  }, [conversationExtension?.requiresAttention, usesCompactLayout]);
+  }, [conversationExtension?.attention, usesCompactLayout]);
 
   useLayoutEffect(() => {
     if (!hasDetailsControl || usesCompactLayout) return;
@@ -1554,7 +1555,7 @@ export function StateBar({
               onClick={() => setDetailsExpanded((expanded) => !expanded)}
             >
               Details
-              {conversationExtension?.requiresAttention && (
+              {conversationExtension?.attention && (
                 <span className="statebar-details-attention" title="Automatic continuation needs attention" aria-label="needs attention"> !</span>
               )}
             </button>

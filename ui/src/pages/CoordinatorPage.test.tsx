@@ -15,7 +15,7 @@ vi.mock('../hooks/conversationViewTelemetry', async importOriginal => {
 });
 
 const { apiMock, statusBarMode } = vi.hoisted(() => ({
-  statusBarMode: { real: false },
+  statusBarMode: { real: false, generation: 0 },
   apiMock: {
     ensureGlobalCoordinator: vi.fn(),
     getCoordinatorLanguage: vi.fn(),
@@ -46,6 +46,7 @@ vi.mock('./ProductConversationPage', () => ({
     };
   }) => statusBarMode.real ? (
     <StateBar
+      key={statusBarMode.generation}
       conversation={null}
       convState={{ type: 'idle' }}
       connectionState="connected"
@@ -106,6 +107,7 @@ describe('CoordinatorPage', () => {
     vi.useRealTimers();
     vi.clearAllMocks();
     statusBarMode.real = false;
+    statusBarMode.generation = 0;
     apiMock.ensureGlobalCoordinator.mockResolvedValue({ conversation: coordinatorConversation() });
     apiMock.getCoordinatorLanguage.mockResolvedValue({ language: 'phoenix-native', available: ['phoenix-native'], languages: [{ id: 'phoenix-native', label: 'Phoenix', description: 'Default style' }] });
     apiMock.resolveCoordinatorRoute.mockResolvedValue({ coordinator_id: 'conv-coordinator' });
@@ -174,6 +176,92 @@ describe('CoordinatorPage', () => {
       // The disclosures open in effects that run after the text commits.
       await waitFor(() => expect(failure).toBeVisible());
       expect(screen.getByRole('button', { name: /^Details/ })).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    describe('after the user closes it', () => {
+      const failed = (row: string, message: string) => ({
+        aggregate: { kind: 'coordinator', product_conversation_id: 'coordinator-product' },
+        auto_continue_on_context_exhaustion: true,
+        admission: {
+          predecessor_transcript_row_id: row, phase: 'failed', no_progress_attempts: 5,
+          actionable_failure: {
+            message, first_message_id: `message-${row}`,
+            accepted_handoff: 'handoff', opening_authority: 'generated_predecessor_context',
+          },
+        },
+      });
+      const loadFailure = () => Promise.reject(new Error('offline'));
+      const settle = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const toggle = () => screen.getByRole('button', { name: /^Details/ });
+
+      beforeEach(() => { vi.useFakeTimers(); });
+      afterEach(() => { vi.useRealTimers(); });
+
+      it.each([
+        ['reopens when a load failure becomes a failed admission', loadFailure, 'offline', failed('row-1', 'First failure'), 'First failure', true],
+        ['reopens when a different admission fails', async () => failed('row-1', 'First failure'), 'First failure', failed('row-2', 'Second failure'), 'Second failure', true],
+        ['stays closed while polls repeat the same failure', async () => failed('row-1', 'First failure'), 'First failure', failed('row-1', 'First failure'), 'First failure', false],
+      ])('%s', async (_, initial, initialText, next, nextText, reopened) => {
+        apiMock.getCoordinatorAutomaticContinuation.mockImplementationOnce(initial).mockResolvedValue(next);
+        renderPage();
+        await settle(100);
+        expect(screen.getByText(initialText)).toBeVisible();
+        fireEvent.click(toggle());
+        expect(screen.getByText(initialText)).not.toBeVisible();
+
+        await settle(5_200);
+        expect(apiMock.getCoordinatorAutomaticContinuation.mock.calls.length).toBeGreaterThan(1);
+        expect(toggle()).toHaveAttribute('aria-expanded', String(reopened));
+        const text = screen.getByText(nextText);
+        if (reopened) expect(text).toBeVisible();
+        else expect(text).not.toBeVisible();
+      });
+
+      describe.each([['desktop', false], ['phone', true]])('on %s, while automatic continuation polls fail intermittently', (_, phone) => {
+        const disclosure = () => phone
+          ? document.querySelector<HTMLButtonElement>('.statebar-chevron')!
+          : toggle();
+        const expectOpen = (open: boolean) => expect(disclosure()).toHaveAttribute('aria-expanded', String(open));
+        const healthy = { ...failed('row', ''), admission: null };
+        const answers: Array<'fail' | 'ok'> = [];
+
+        beforeEach(async () => {
+          vi.spyOn(window, 'matchMedia').mockImplementation((media) => ({
+            matches: phone, media, onchange: null,
+            addEventListener: vi.fn(), removeEventListener: vi.fn(),
+            addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+          }));
+          apiMock.getCoordinatorAutomaticContinuation.mockImplementation(async () => {
+            if (answers.shift() === 'fail') throw new Error('offline');
+            return healthy;
+          });
+          answers.splice(0, answers.length, 'fail', 'ok', 'fail', 'ok', 'fail');
+          renderPage();
+          await settle(100);
+          expectOpen(true);
+          expect(screen.getByText('offline')).toBeVisible();
+          fireEvent.click(disclosure());
+          expectOpen(false);
+        });
+
+        it('stays closed when polls alternate between succeeding and failing', async () => {
+          for (let poll = 0; poll < 4; poll += 1) {
+            await settle(5_000);
+            expectOpen(false);
+          }
+          expect(answers).toHaveLength(0);
+        });
+
+        it('opens again when the control remounts and its first load fails again', async () => {
+          await settle(5_000);
+          expectOpen(false);
+          statusBarMode.generation += 1;
+          apiMock.listActiveCoordinatorWatches.mockResolvedValue([]);
+          await settle(2_100);
+          expectOpen(true);
+          expect(screen.getByText('offline')).toBeVisible();
+        });
+      });
     });
   });
 
