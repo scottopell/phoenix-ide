@@ -13,6 +13,7 @@ phoenix-markdown = { path = "../phoenix-markdown" }
 
 [dev-dependencies]
 proptest = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

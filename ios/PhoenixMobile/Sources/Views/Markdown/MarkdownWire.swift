@@ -1,19 +1,21 @@
 import Foundation
 
 /// Decodes the buffer `phx_md_parse` returns (`phoenix-markdown-ffi`'s
-/// `encode`). Every read is bounds-checked and every count is limited by the
-/// bytes left, so a damaged buffer throws rather than traps or over-allocates.
+/// `encode`). Every read is bounds-checked, and all counts together are limited
+/// by the buffer, so a damaged one throws rather than traps or over-allocates.
 struct MarkdownWire {
     enum Failure: Error {
-        case truncated, version, tag, text, span, depth, trailing
+        case truncated, claims, version, tag, text, span, depth, trailing
     }
 
     static let version: UInt8 = 1
     /// Above the parser's own nesting limit: each container is at most two levels.
-    private static let maxDepth = 256
+    static let maxDepth = 128
 
     private let bytes: [UInt8]
     private var offset = 0
+    /// Bytes that no count has claimed. Each element has bytes of its own.
+    private var unclaimed: Int
 
     static func decode(_ bytes: [UInt8]) throws -> MarkdownDocument {
         var wire = MarkdownWire(bytes: bytes)
@@ -24,7 +26,10 @@ struct MarkdownWire {
         return MarkdownDocument(blocks: blocks, nextBlockIndex: next)
     }
 
-    private init(bytes: [UInt8]) { self.bytes = bytes }
+    private init(bytes: [UInt8]) {
+        self.bytes = bytes
+        unclaimed = bytes.count
+    }
 
     private var remaining: Int { bytes.count - offset }
 
@@ -53,20 +58,33 @@ struct MarkdownWire {
         }
     }
 
-    /// A count of elements that take at least `size` bytes each.
+    /// A count of elements that take at least `size` bytes each, without their children.
     private mutating func count(of size: Int) throws -> Int {
         let value = Int(try word())
         guard value <= remaining / size else { throw Failure.truncated }
+        try claim(value, of: size)
         return value
+    }
+
+    private mutating func claim(_ count: Int, of size: Int) throws {
+        guard count <= unclaimed / size else { throw Failure.claims }
+        unclaimed -= count * size
     }
 
     private mutating func string() throws -> String {
         let length = try count(of: 1)
-        guard let value = String(bytes: bytes[offset..<offset + length], encoding: .utf8) else {
-            throw Failure.text
-        }
+        let part = bytes[offset..<offset + length]
         offset += length
-        return value
+        // Foundation's `String(bytes:encoding:)` drops a leading U+FEFF, which spans count.
+        var iterator = part.makeIterator()
+        var decoder = UTF8()
+        while true {
+            switch decoder.decode(&iterator) {
+            case .scalarValue: continue
+            case .emptyInput: return String(decoding: part, as: UTF8.self)
+            case .error: throw Failure.text
+            }
+        }
     }
 
     private mutating func blocks(depth: Int) throws -> [MarkdownBlock] {
@@ -126,10 +144,9 @@ struct MarkdownWire {
         }
         // A cell takes at least 17 bytes; a table without columns has no rows.
         let rows = Int(try word())
-        guard columns > 0 ? rows < remaining / (17 * columns) : rows == 0 else {
-            throw Failure.truncated
-        }
+        guard columns > 0 || rows == 0 else { throw Failure.truncated }
         guard columns > 0 else { return MarkdownTable(alignments: [], rows: [[]]) }
+        try claim(rows + 1, of: 17 * columns)
         return MarkdownTable(
             alignments: alignments,
             rows: try (0...rows).map { _ in try (0..<columns).map { _ in try text() } })
@@ -148,6 +165,7 @@ struct MarkdownWire {
             guard end <= lower, lower <= upper, upper <= units else { throw Failure.span }
             end = upper
             let style = MarkdownText.Style(rawValue: try byte())
+            guard style.isSubset(of: .all) else { throw Failure.tag }
             let kind = try byte()
             let value = try word()
             let target: MarkdownText.Target?

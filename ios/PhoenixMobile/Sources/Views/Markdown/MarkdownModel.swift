@@ -48,6 +48,7 @@ struct MarkdownText: Equatable, Sendable {
         static let strong = Style(rawValue: 2)
         static let code = Style(rawValue: 4)
         static let strikethrough = Style(rawValue: 8)
+        static let all: Style = [.emphasis, .strong, .code, .strikethrough]
     }
 
     enum Target: Equatable, Sendable {

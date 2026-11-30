@@ -16,8 +16,8 @@ pub const MAX_LENGTH: usize = 4 * 1024 * 1024;
 
 #[repr(C)]
 pub struct Buffer {
-    data: *mut u8,
-    len: usize,
+    pub data: *mut u8,
+    pub len: usize,
 }
 
 impl Buffer {
@@ -41,8 +41,8 @@ pub fn parse_bytes(source: &[u8], first_block_index: u32) -> Result<Vec<u8>, i32
 }
 
 /// # Safety
-/// `source` points to `len` readable bytes, or is null with `len` 0. `out` is
-/// null or points to a writable `Buffer`.
+/// Unless `len` is over `MAX_LENGTH`, `source` points to `len` readable bytes or
+/// is null. `out` is null or points to a writable `Buffer`.
 #[no_mangle]
 pub unsafe extern "C" fn phx_md_parse(
     source: *const u8,
@@ -50,36 +50,32 @@ pub unsafe extern "C" fn phx_md_parse(
     first_block_index: u32,
     out: *mut Buffer,
 ) -> i32 {
-    if out.is_null() || (source.is_null() && len > 0) {
+    if out.is_null() {
         return 4;
     }
-    let bytes = if source.is_null() || len == 0 {
-        &[][..]
-    } else if len > MAX_LENGTH {
-        // SAFETY: `out` is non-null and writable by contract.
-        unsafe { out.write(Buffer::EMPTY) };
+    // SAFETY: `out` is non-null and writable by contract.
+    unsafe { out.write(Buffer::EMPTY) };
+    if source.is_null() && len > 0 {
+        return 4;
+    }
+    if len > MAX_LENGTH {
         return 3;
+    }
+    let bytes = if len == 0 {
+        &[][..]
     } else {
         // SAFETY: non-null and readable for `len` bytes by contract.
         unsafe { std::slice::from_raw_parts(source, len) }
     };
-    let (code, buffer) = match parse_bytes(bytes, first_block_index) {
-        Ok(encoded) => {
-            let encoded = encoded.into_boxed_slice();
-            let len = encoded.len();
-            (
-                0,
-                Buffer {
-                    data: Box::into_raw(encoded).cast(),
-                    len,
-                },
-            )
-        }
-        Err(code) => (code, Buffer::EMPTY),
+    let encoded = match parse_bytes(bytes, first_block_index) {
+        Ok(encoded) => encoded.into_boxed_slice(),
+        Err(code) => return code,
     };
+    let len = encoded.len();
+    let data = Box::into_raw(encoded).cast();
     // SAFETY: `out` is non-null and writable by contract.
-    unsafe { out.write(buffer) };
-    code
+    unsafe { out.write(Buffer { data, len }) };
+    0
 }
 
 /// # Safety

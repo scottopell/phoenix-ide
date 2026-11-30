@@ -4,7 +4,8 @@
 
 The native companion implementation is shipped on `main`. The app lives in
 `ios/PhoenixMobile/` (SwiftUI,
-iOS 17+, no third-party dependencies; Xcode project generated via XcodeGen
+iOS 17+; its one third-party dependency is the Rust parser in
+`phoenix-markdown`, with what that links; Xcode project generated via XcodeGen
 from `project.yml` — see `ios/README.md` for build instructions).
 
 Swift is outside `./dev.py check` (Linux lanes); the iOS client has its

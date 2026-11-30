@@ -1,12 +1,22 @@
 use phoenix_markdown_ffi::{encode, parse_bytes, phx_md_free, phx_md_parse, Buffer, MAX_LENGTH};
 use proptest::prelude::*;
 
+/// A buffer that a call must overwrite before it is freed.
+fn dirty() -> Buffer {
+    Buffer {
+        data: std::ptr::dangling_mut(),
+        len: 1,
+    }
+}
+
 fn call(source: *const u8, len: usize) -> i32 {
-    let mut out = std::mem::MaybeUninit::<Buffer>::uninit();
-    // SAFETY: callers pass a valid slice's parts or null with length 0.
+    let mut out = dirty();
+    // SAFETY: callers pass a valid slice's parts, null, or a length over the limit.
     unsafe {
-        let code = phx_md_parse(source, len, 0, out.as_mut_ptr());
-        phx_md_free(out.assume_init());
+        let code = phx_md_parse(source, len, 0, &raw mut out);
+        let empty = out.data.is_null() && out.len == 0;
+        assert_eq!(empty, code != 0, "{code}");
+        phx_md_free(out);
         code
     }
 }
@@ -17,12 +27,15 @@ fn codes_match_the_header() {
     assert_eq!(call(std::ptr::null(), 0), 0);
     assert_eq!(call([0xff].as_ptr(), 1), 1);
     assert_eq!(parse_bytes(&vec![b'a'; MAX_LENGTH + 1], 0), Err(3));
+    // Refused before the bytes, which are not there, become a slice.
+    assert_eq!(call(b"a".as_ptr(), MAX_LENGTH + 1), 3);
+    assert_eq!(call(b"a".as_ptr(), usize::MAX), 3);
+    assert_eq!(call(std::ptr::null(), 1), 4);
+    assert_eq!(call(std::ptr::null(), usize::MAX), 4);
     assert!(parse_bytes(&vec![b'a'; MAX_LENGTH], 0).is_ok());
-    // SAFETY: both calls fail before reading `source` or writing `out`.
+    // SAFETY: the call fails before reading `source` or writing `out`.
     unsafe {
         assert_eq!(phx_md_parse(b"a".as_ptr(), 1, 0, std::ptr::null_mut()), 4);
-        let mut out = std::mem::MaybeUninit::<Buffer>::uninit();
-        assert_eq!(phx_md_parse(std::ptr::null(), 1, 0, out.as_mut_ptr()), 4);
     }
 }
 
@@ -119,6 +132,24 @@ fn every_linked_crate_has_a_notice() {
     }
     for name in ["pulldown-cmark", "bitflags", "memchr", "unicase"] {
         assert!(linked.iter().any(|linked| linked == name), "{linked:?}");
+    }
+    // What the standard library itself links.
+    for name in [
+        "addr2line",
+        "adler2",
+        "cfg-if",
+        "foldhash",
+        "gimli",
+        "hashbrown",
+        "libc",
+        "miniz_oxide",
+        "object",
+        "rustc-demangle",
+    ] {
+        assert!(
+            notices.contains(&format!("\n{name} ")),
+            "no notice for {name}"
+        );
     }
 }
 

@@ -16,8 +16,9 @@ typedef struct {
 #define PHX_MD_MAX_NOTE_RESCAN 134217728
 #define PHX_MD_MAX_LENGTH 4194304
 
-/// 0 on success; otherwise `out` is empty and the source is to be shown as it is:
-/// 1 not UTF-8, 2 the parser panicked, 3 longer than 4 MiB, 4 a null argument.
+/// 0 on success; otherwise the source is to be shown as it is, and `out`, unless
+/// null, is empty: 1 not UTF-8, 2 the parser panicked, 3 longer than 4 MiB, 4 a
+/// null argument. A source that is too long is refused without reading it.
 /// Pure and callable from any thread. `source` is read only during the call.
 int32_t phx_md_parse(const uint8_t *source, size_t len, uint32_t first_block_index,
                      phx_md_buf *out);

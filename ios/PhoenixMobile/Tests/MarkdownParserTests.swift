@@ -9,20 +9,99 @@ final class MarkdownParserTests: XCTestCase {
         let source: String
     }
 
-    private func vectors() throws -> [Vector] {
-        let url = try XCTUnwrap(
-            Bundle(for: Self.self).url(forResource: "parity", withExtension: "json"))
-        return try JSONDecoder().decode([Vector].self, from: Data(contentsOf: url))
+    private func resource(_ name: String) throws -> Data {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: name, withExtension: "json"))
+        return try Data(contentsOf: url)
     }
 
-    func testEveryParityVectorDecodes() throws {
-        let vectors = try vectors()
+    /// `decoded.json` is what the Rust parser made of each vector, before encoding.
+    func testEveryParityVectorDecodesToWhatTheParserMade() throws {
+        let vectors = try JSONDecoder().decode([Vector].self, from: resource("parity"))
+        let decoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: resource("decoded")) as? [[String: Any]])
         XCTAssertGreaterThan(vectors.count, 100)
-        for vector in vectors {
+        XCTAssertEqual(vectors.map(\.name), decoded.map { $0["name"] as? String })
+        for (vector, expected) in zip(vectors, decoded) {
             let document = try XCTUnwrap(
                 MarkdownParser.document(vector.source, firstBlockIndex: 7), vector.name)
-            XCTAssertGreaterThanOrEqual(document.nextBlockIndex, 7, vector.name)
+            XCTAssertEqual(document.nextBlockIndex, expected["next"] as? UInt32, vector.name)
+            let blocks = try XCTUnwrap(expected["blocks"] as? NSArray)
+            let shown = MarkdownShown.blocks(document.blocks) as NSArray
+            XCTAssertEqual(shown, MarkdownShown.readingURLs(blocks) as? NSArray, vector.name)
         }
+    }
+
+    /// What the vectors do not reach.
+    func testEveryAlignmentAndALongListStartCrossTheBoundary() {
+        let source = "|a|b|c|d|\n|-|:-|:-:|-:|\n\n999999999. [ ] x\n"
+        let cells = ["a", "b", "c", "d"].enumerated().map {
+            MarkdownText(string: $1, blockIndex: UInt32($0))
+        }
+        let item = MarkdownItem(
+            task: false, blocks: [.paragraph(MarkdownText(string: "x", blockIndex: 4))])
+        XCTAssertEqual(
+            MarkdownParser.document(source, firstBlockIndex: 0),
+            MarkdownDocument(
+                blocks: [
+                    .table(MarkdownTable(
+                        alignments: [.unspecified, .left, .center, .right], rows: [cells])),
+                    .list(start: 999_999_999, [item]),
+                ],
+                nextBlockIndex: 5))
+    }
+
+    // U+FEFF counts in the parser's ranges wherever it is not first in the source.
+    func testAByteOrderMarkInTextIsKept() throws {
+        let mark = "\u{FEFF}"
+        func check(_ source: String, _ expected: [MarkdownBlock], line: UInt = #line) {
+            let document = MarkdownParser.document(source, firstBlockIndex: 0)
+            let shown = document.map { MarkdownShown.blocks($0.blocks) as NSArray }
+            XCTAssertEqual(shown, MarkdownShown.blocks(expected) as NSArray, line: line)
+        }
+        func bold(_ string: String, at location: Int, index: UInt32) -> MarkdownText {
+            let range = NSRange(location: location, length: 1)
+            return MarkdownText(
+                string: string,
+                spans: [.init(range: range, style: .strong, target: nil)],
+                blockIndex: index)
+        }
+        func plain(_ string: String, _ index: UInt32) -> MarkdownText {
+            MarkdownText(string: string, blockIndex: index)
+        }
+        check("a\n\n\(mark)**b**", [
+            .paragraph(plain("a", 0)), .paragraph(bold("\(mark)b", at: 1, index: 1)),
+        ])
+        check("\(mark)\(mark)**b** c", [.paragraph(bold("\(mark)b c", at: 1, index: 0))])
+        check("a\n\n**\(mark)**", [
+            .paragraph(plain("a", 0)), .paragraph(bold(mark, at: 0, index: 1)),
+        ])
+        check("\(mark)\(mark)", [.paragraph(plain(mark, 0))])
+        check("```\(mark)x\n\(mark)c\n```", [
+            .code(language: "\(mark)x", plain("\(mark)c", 0)),
+        ])
+        check("```\n\(mark)\n```", [.code(language: nil, plain(mark, 0))])
+        check("| \(mark)**h** |\n|-|\n| \(mark) |", [
+            .table(MarkdownTable(
+                alignments: [.unspecified],
+                rows: [[bold("\(mark)h", at: 1, index: 0)], [plain(mark, 1)]])),
+        ])
+        check("a\n\n<b>\n\(mark)", [
+            .paragraph(plain("a", 0)), .source(plain("<b>\n\(mark)", 1)),
+        ])
+    }
+
+    func testBuffersAreFreed() {
+        func inUse() -> Int {
+            var statistics = malloc_statistics_t()
+            malloc_zone_statistics(nil, &statistics)
+            return statistics.size_in_use
+        }
+        let source = String(repeating: "a", count: 1 << 20)
+        func parse() { autoreleasepool { _ = MarkdownParser.document(source, firstBlockIndex: 0) } }
+        parse()
+        let before = inUse()
+        for _ in 0..<20 { parse() }
+        XCTAssertLessThan(inUse() - before, 10 << 20)
     }
 
     func testEveryBlockKindCrossesTheBoundary() throws {
@@ -87,6 +166,16 @@ final class MarkdownParserTests: XCTestCase {
         guard case .source(let text)? = document.blocks.first else { return XCTFail("source") }
         XCTAssertEqual(text.string.utf8.count, source.utf8.count)
         XCTAssertEqual(text.blockIndex, 2)
+    }
+
+    func testTheLastBlockIndexDoesNotOverflow() {
+        let refused = String(repeating: "a", count: 4 * 1024 * 1024 + 1)
+        for source in [refused, "a"] {
+            for first in [UInt32.max - 1, UInt32.max] {
+                let document = MarkdownParser.parse(source, firstBlockIndex: first)
+                XCTAssertEqual(document.nextBlockIndex, .max)
+            }
+        }
     }
 
     func testAMessageTooDeepToParseIsOneSourceBlock() {

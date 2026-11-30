@@ -71,6 +71,8 @@ targets:
       - Tests
       - path: ../../crates/phoenix-markdown/tests/parity.json
         buildPhase: resources
+      - path: ../../crates/phoenix-markdown-ffi/tests/decoded.json
+        buildPhase: resources
     dependencies:
       - target: PhoenixMobile
     settings:

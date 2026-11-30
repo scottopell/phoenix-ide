@@ -27,6 +27,8 @@ enum MarkdownParser {
             return MarkdownDocument(blocks: [], nextBlockIndex: firstBlockIndex)
         }
         let text = MarkdownText(string: source, blockIndex: firstBlockIndex)
-        return MarkdownDocument(blocks: [.source(text)], nextBlockIndex: firstBlockIndex + 1)
+        // The library saturates too.
+        let next = firstBlockIndex == .max ? .max : firstBlockIndex + 1
+        return MarkdownDocument(blocks: [.source(text)], nextBlockIndex: next)
     }
 }

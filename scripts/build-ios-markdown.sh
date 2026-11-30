@@ -28,6 +28,16 @@ source_hash() {
     } | shasum -a 256 | cut -d ' ' -f 1
 }
 
+# Whether the framework has both slices, as the project links them.
+complete() {
+    local slice
+    for slice in ios-arm64 ios-arm64-simulator; do
+        [ -s "$FRAMEWORK/$slice/libphoenix_markdown_ffi.a" ] &&
+            [ -f "$FRAMEWORK/$slice/Headers/phoenix_markdown.h" ] &&
+            [ -f "$FRAMEWORK/$slice/Headers/module.modulemap" ] || return 1
+    done
+}
+
 HASH=$(source_hash)
 BUILT=$(cat "$FRAMEWORK/SOURCE_HASH" 2>/dev/null || true)
 
@@ -38,6 +48,9 @@ if [ "${1:-}" = "--check" ]; then
     if [ "$HASH" != "$BUILT" ]; then
         fail "the Markdown parser is out of date. Run scripts/build-ios-markdown.sh"
     fi
+    if ! complete; then
+        fail "the Markdown parser is incomplete. Run scripts/build-ios-markdown.sh"
+    fi
     case " ${ARCHS:-} " in
     *" x86_64 "*) fail "the Markdown parser is arm64 only: build for an arm64 simulator or device" ;;
     esac
@@ -45,7 +58,7 @@ if [ "${1:-}" = "--check" ]; then
 fi
 [ "$#" -eq 0 ] || fail "usage: $0 [--check]"
 
-if [ "$HASH" = "$BUILT" ]; then
+if [ "$HASH" = "$BUILT" ] && complete; then
     echo "up to date: $FRAMEWORK"
     exit 0
 fi
@@ -64,7 +77,8 @@ export IPHONEOS_DEPLOYMENT_TARGET=17.0
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 LIBRARIES=()
 for target in "${TARGETS[@]}"; do
-    cargo build --locked --package phoenix-markdown-ffi --profile ios --target "$target"
+    cargo "+$TOOLCHAIN" build --locked --package phoenix-markdown-ffi --profile ios \
+        --target "$target" --target-dir "$TARGET_DIR"
     LIBRARIES+=(-library "$TARGET_DIR/$target/ios/libphoenix_markdown_ffi.a"
         -headers "$ROOT/crates/phoenix-markdown-ffi/include")
 done

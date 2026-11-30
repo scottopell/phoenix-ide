@@ -84,7 +84,6 @@ final class MarkdownWireTests: XCTestCase {
         for length in 0..<sample.count {
             XCTAssertThrowsError(try MarkdownWire.decode(Array(sample.prefix(length))), "\(length)")
         }
-        XCTAssertThrowsError(try MarkdownWire.decode(sample + [0]))
     }
 
     func testEveryByteMayBeCorrupted() {
@@ -110,10 +109,225 @@ final class MarkdownWireTests: XCTestCase {
         }
     }
 
-    func testALinkIndexMustExist() {
-        let bad = span(0, 1, style: 0, kind: 1, 1)
-        let block = join([0], text("a", index: 0, links: ["https://x.y"], spans: [bad]))
-        XCTAssertThrowsError(try MarkdownWire.decode(document(next: 1, blocks: block)))
+    private func refuses(
+        _ bytes: [UInt8], _ failure: MarkdownWire.Failure, line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try MarkdownWire.decode(bytes), line: line) {
+            XCTAssertEqual($0 as? MarkdownWire.Failure, failure, line: line)
+        }
+    }
+
+    private func refuses(
+        block: [UInt8], _ failure: MarkdownWire.Failure, line: UInt = #line
+    ) {
+        refuses(document(next: 1, blocks: block), failure, line: line)
+    }
+
+    /// The string, with the spans given and one link.
+    private func paragraph(_ string: String, _ spans: [UInt8]...) -> [UInt8] {
+        join([0], text(string, index: 0, links: ["https://x.y"], spans: spans))
+    }
+
+    func testEveryFieldIsReadAsItIsWritten() throws {
+        func decode(_ block: [UInt8]) throws -> MarkdownBlock {
+            let document = try MarkdownWire.decode(document(next: 0x0403_0201, blocks: block))
+            XCTAssertEqual(document.nextBlockIndex, 0x0403_0201)
+            return try XCTUnwrap(document.blocks.first)
+        }
+        let a = text("a", index: 0x0102_0304)
+        let expected = MarkdownText(string: "a", blockIndex: 0x0102_0304)
+        XCTAssertEqual(try decode(join([0], a)), .paragraph(expected))
+        XCTAssertEqual(try decode(join([0], text("a", index: nil))), .paragraph(MarkdownText(string: "a")))
+        XCTAssertEqual(
+            try decode(join([0], text("a", index: 0))),
+            .paragraph(MarkdownText(string: "a", blockIndex: 0)))
+        // The index is nil because the flag says so, whatever the word holds.
+        let unflagged = join(string("a"), [0], word(5), word(0), word(0))
+        XCTAssertEqual(try decode(join([7], unflagged)), .source(MarkdownText(string: "a")))
+        for level in 1...6 {
+            XCTAssertEqual(
+                try decode(join([1, UInt8(level)], a)), .heading(level: level, expected))
+        }
+        XCTAssertEqual(try decode(join([2, 0], a)), .code(language: nil, expected))
+        XCTAssertEqual(try decode(join([2, 1], string("x"), a)), .code(language: "x", expected))
+        XCTAssertEqual(try decode(join([3], word(1), [6])), .quote([.rule]))
+        let items = join(word(3), [0], word(0), [1], word(0), [2], word(1), [6])
+        let decoded = [
+            MarkdownItem(task: nil, blocks: []),
+            MarkdownItem(task: false, blocks: []),
+            MarkdownItem(task: true, blocks: [.rule]),
+        ]
+        let low = word(0x0403_0201), high = word(0x0807_0605)
+        XCTAssertEqual(
+            try decode(join([4, 1], low, high, items)), .list(start: 0x0807_0605_0403_0201, decoded))
+        XCTAssertEqual(try decode(join([4, 1], word(0), word(0), items)), .list(start: 0, decoded))
+        XCTAssertEqual(try decode(join([4, 0], low, high, items)), .list(start: nil, decoded))
+        let empty = text("", index: nil)
+        let row = join(empty, a, empty, empty)
+        let cells = [MarkdownText(string: ""), expected, MarkdownText(string: ""), MarkdownText(string: "")]
+        XCTAssertEqual(
+            try decode(join([5], word(4), [0, 1, 2, 3], word(1), row, row)),
+            .table(MarkdownTable(
+                alignments: [.unspecified, .left, .center, .right], rows: [cells, cells])))
+        XCTAssertEqual(
+            try decode(join([8], word(2), word(1), word(0), word(0x0102_0304), word(1), [6])),
+            .footnotes([
+                MarkdownFootnote(number: 1, blocks: []),
+                MarkdownFootnote(number: 0x0102_0304, blocks: [.rule]),
+            ]))
+    }
+
+    func testEveryStyleAndTargetIsReadAsItIsWritten() throws {
+        let styles: [(UInt8, MarkdownText.Style)] = [
+            (1, .emphasis), (2, .strong), (4, .code), (8, .strikethrough), (15, .all), (0, []),
+        ]
+        let url = try XCTUnwrap(URL(string: "https://x.y"))
+        let targets: [(UInt8, UInt32, MarkdownText.Target?)] = [
+            (0, 0, nil), (1, 0, .link(url)), (2, 258, .footnote(258)),
+        ]
+        for (bits, style) in styles {
+            for (kind, value, target) in targets {
+                let bytes = paragraph("abc", span(1, 3, style: bits, kind: kind, value))
+                let document = try MarkdownWire.decode(document(next: 1, blocks: bytes))
+                let range = NSRange(location: 1, length: 2)
+                let text = MarkdownText(
+                    string: "abc",
+                    spans: [.init(range: range, style: style, target: target)],
+                    blockIndex: 0)
+                XCTAssertEqual(document.blocks, [.paragraph(text)])
+            }
+        }
+    }
+
+    func testOtherVersionsAreRefused() {
+        for version in [0, 2, 255] as [UInt8] {
+            refuses([version] + sample.dropFirst(), .version)
+        }
+    }
+
+    func testSpansAreInOrderAndInTheText() {
+        let one = span(0, 2, style: 1, kind: 0, 0)
+        refuses(block: paragraph("abcd", one, span(1, 3, style: 1, kind: 0, 0)), .span)
+        refuses(block: paragraph("abcd", span(2, 1, style: 1, kind: 0, 0)), .span)
+        refuses(block: paragraph("abcd", span(0, 5, style: 1, kind: 0, 0)), .span)
+        refuses(block: paragraph("abcd", span(5, 5, style: 1, kind: 0, 0)), .span)
+        // Units, not bytes: the mark takes three bytes and one unit.
+        refuses(block: paragraph("\u{FEFF}", span(0, 2, style: 1, kind: 0, 0)), .span)
+    }
+
+    func testUnknownValuesAreRefused() {
+        let a = text("a", index: 0)
+        refuses(block: [9], .tag)
+        for level in [0, 7, 255] as [UInt8] { refuses(block: join([1, level], a), .tag) }
+        refuses(block: join([2, 2], string("x"), a), .tag)
+        refuses(block: join([4, 2], word(0), word(0), word(0)), .tag)
+        refuses(block: join([4, 0], word(0), word(0), word(1), [3], word(0)), .tag)
+        refuses(block: join([5], word(1), [4], word(0), a), .tag)
+        refuses(block: join([0], string("a"), [2], word(0), word(0), word(0)), .tag)
+        refuses(block: paragraph("a", span(0, 1, style: 16, kind: 0, 0)), .tag)
+        refuses(block: paragraph("a", span(0, 1, style: 0, kind: 3, 0)), .tag)
+        refuses(block: paragraph("a", span(0, 1, style: 0, kind: 1, 1)), .tag)
+        refuses(block: paragraph("a", span(0, 1, style: 0, kind: 1, .max)), .tag)
+    }
+
+    func testTextThatIsNotUTF8IsRefused() {
+        for bytes in [[0xFF], [0xC3], [0xC0, 0x80], [0xED, 0xA0, 0x80], [0x61, 0xE2, 0x82]] as [[UInt8]] {
+            let string = join(word(UInt32(bytes.count)), bytes)
+            refuses(block: join([0], string, [0], word(0), word(0), word(0)), .text)
+        }
+    }
+
+    func testBytesLeftOverAreRefused() {
+        refuses(sample + [0], .trailing)
+    }
+
+    func testEveryCountIsBoundedByTheBytesLeft() {
+        refuses(join([1], word(0), word(1)), .truncated)
+        refuses(block: join([0], word(5), [0x61]), .truncated)
+        refuses(block: join([4, 0], word(0), word(0), word(2), [0], word(0)), .truncated)
+        refuses(block: join([8], word(2), word(1), word(0)), .truncated)
+        refuses(block: join([5], word(3), [0]), .truncated)
+        let noLinks = join(string("a"), [0], word(0))
+        refuses(block: join([0], noLinks, word(2), string("")), .truncated)
+        refuses(block: join([0], noLinks, word(0), word(2), span(0, 1, style: 1, kind: 0, 0)), .truncated)
+        // A row is as many cells as there are columns, and there is always a header.
+        let cell = text("", index: nil)
+        refuses(block: join([5], word(1), [0], word(1), cell), .truncated)
+        refuses(block: join([5], word(2), [0, 0], word(1), cell, cell, cell), .truncated)
+        refuses(block: join([5], word(1), [0], word(0)), .truncated)
+        refuses(block: join([5], word(0), word(1)), .truncated)
+        // Rows are claimed before any is read, and leave less for what is in them.
+        refuses(block: join([5], word(1), [0], word(.max), cell), .claims)
+        let wide = text(String(repeating: "x", count: 100), index: nil)
+        refuses(block: join([5], word(1), [0], word(6), wide), .claims)
+        XCTAssertEqual(
+            try MarkdownWire.decode(document(next: 0, blocks: join([5], word(0), word(0)))).blocks,
+            [.table(MarkdownTable(alignments: [], rows: [[]]))])
+    }
+
+    /// Counts that each fit in what is left may not claim it again and again.
+    func testNestedCountsCannotClaimTheSameBytes() {
+        var bytes: [UInt8] = [1, 0, 0, 0, 0]
+        let size = 1 << 20
+        bytes.append(contentsOf: word(1))
+        for _ in 0..<100 {
+            bytes.append(contentsOf: join([4, 0], word(0), word(0)))
+            bytes.append(contentsOf: word(UInt32((size - bytes.count) / 5 - 2)))
+            bytes.append(contentsOf: join([0], word(1)))
+        }
+        bytes.append(contentsOf: [UInt8](repeating: 0, count: size - bytes.count))
+        refuses(bytes, .claims)
+    }
+
+    private func nested(_ depth: Int, in container: [UInt8]) -> [UInt8] {
+        var block: [UInt8] = []
+        for _ in 0..<depth { block.append(contentsOf: container) }
+        block.append(6)
+        return document(next: 0, blocks: block)
+    }
+
+    func testTheDeepestBufferDecodesOnASmallStack() {
+        let containers: [[UInt8]] = [
+            join([3], word(1)),
+            join([4, 0], word(0), word(0), word(1), [0], word(1)),
+            join([8], word(1), word(1), word(1)),
+        ]
+        let done = expectation(description: "decoded on a small stack")
+        let thread = Thread {
+            for container in containers {
+                let deepest = self.nested(MarkdownWire.maxDepth, in: container)
+                // Compared and released here too: both recurse.
+                let first = try? MarkdownWire.decode(deepest)
+                XCTAssertNotNil(first)
+                XCTAssertEqual(first, try? MarkdownWire.decode(deepest))
+                self.refuses(self.nested(MarkdownWire.maxDepth + 1, in: container), .depth)
+            }
+            done.fulfill()
+        }
+        thread.stackSize = 512 * 1024
+        thread.start()
+        wait(for: [done], timeout: 60)
+    }
+
+    func testTheParsersDeepestDocumentIsWellInsideTheLimit() {
+        func depth(_ blocks: [MarkdownBlock]) -> Int {
+            blocks.map { block in
+                switch block {
+                case .quote(let inner): 1 + depth(inner)
+                case .list(_, let items): 1 + depth(items.flatMap(\.blocks))
+                case .footnotes(let notes): 1 + depth(notes.flatMap(\.blocks))
+                case .paragraph, .heading, .code, .table, .rule, .source: 0
+                }
+            }.max() ?? 0
+        }
+        for unit in ["> ", "- ", "> - ", "1. "] {
+            for lead in ["", "t[^a]\n\n[^a]: "] {
+                let source = lead + String(repeating: unit, count: 80) + "x"
+                let blocks = MarkdownParser.document(source, firstBlockIndex: 0)?.blocks ?? []
+                XCTAssertGreaterThan(depth(blocks), 60)
+                XCTAssertLessThan(depth(blocks), 70)
+            }
+        }
     }
 
     func testClaimedCountsCannotOverAllocate() {
