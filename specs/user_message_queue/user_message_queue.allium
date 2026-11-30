@@ -119,7 +119,8 @@ enum QueueStatus {
 --   the entry's local_id; for any other entry, true while a memory_only
 --   submission with its scope and local_id exists, which lasts until the entry
 --   is durably queued. Evaluating it first tries to load that row's unread
---   draft, and withholding one entry never withholds another (see
+--   draft, unless an in-memory draft stands in for it, in which case the draft
+--   cannot be read; and withholding one entry never withholds another (see
 --   ../ios_client/ios_draft.allium).
 
 ------------------------------------------------------------

@@ -132,7 +132,7 @@ migration.
   client and are deferred by ADR-309.
 - Aggregate reconciliation can treat the row id of a conversation created on this
   device as a removed ProductConversation and delete its session, snapshot and
-  outbox (deviation from REQ-IOS-005).
+  outbox (deviation from REQ-IOS-005, `tasks/42007-p0-ready--ios-reconciliation-deletes-created-conve.md`).
 - `Outbox.enqueue` returns an entry when its disk write fails, so the composer
   clears although the message is in memory only (deviation from REQ-IOS-026).
 - The `recoverable_inconsistency` trigger is time-based rather than

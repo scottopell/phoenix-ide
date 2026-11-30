@@ -1044,17 +1044,41 @@ AND allow its images to be viewed and shared
 AND offer Discard, with confirmation, unless the draft holds a submission
 AND SHALL NOT append it to another draft or send it
 
+WHILE a row does not accept chat
+THE SYSTEM SHALL offer Copy text, image viewing and sharing, and confirmed
+Discard for that row's own draft as for a block
+
+WHERE blocks are shown, or would be if a draft were non-empty
+THE SYSTEM SHALL also show every visible queue entry of every known row of that
+ProductConversation whose composer is not shown, with its text, images, status,
+and withholding or failure reason
+AND offer Copy text, image viewing and sharing, and for failed and
+recoverable-inconsistency entries Retry and Discard according to REQ-IOS-002
+AND show an entry and the submission it came from once
+AND say when a draft or outbox of such a row cannot be read
+
 WHEN deciding which drafts belong to the same ProductConversation
 THE SYSTEM SHALL follow only relations the server supplied, from the list's row
-map, cached Product History, or a lookup by row id
+map, Product History, or a lookup by row id
+AND store with each relation which of those supplied it
+AND SHALL NOT record a row id as a ProductConversation identity that the server
+did not supply
+AND treat an identity equal to the row id that has no stored source as unknown
 AND treat a stored Coordinator mark as the relation of Ember's drafts, which are
 never looked up
 AND keep a draft with no known relation and show it when its own row is opened
 
+WHEN a server-supplied relation is known for a non-empty draft
+THE SYSTEM SHALL store that relation and its source with the draft
+AND replace it only with a newer server-supplied one
+AND keep it when a list omits that ProductConversation, until the draft is
+removed
+
 WHILE online, after each list refresh and when any conversation opens
-THE SYSTEM SHALL look up every stored unmarked draft whose relation is absent or
-is only its own row id standing in for one
-AND delete nothing because a lookup failed or found nothing
+THE SYSTEM SHALL look up every row that has a stored unmarked draft or a visible
+queue entry, is not known to be the Coordinator's, and whose relation is absent
+or is only its own row id standing in for one
+AND delete nothing because a lookup by row id failed or found nothing
 AND ignore a result from an earlier sign-in or cache generation
 
 WHEN the draft changes
@@ -1078,8 +1102,13 @@ AND state that it may not survive a restart
 AND retry on later changes
 
 WHEN the draft store is unreadable or written by a newer app version
-THE SYSTEM SHALL leave the stored file unmodified, start from an empty in-memory
-draft, and state that drafts in this conversation cannot be saved
+THE SYSTEM SHALL, when a composer needs the draft, use an empty in-memory draft in
+place of the stored one until the process ends, and state that drafts in this
+conversation cannot be saved
+AND treat the stored draft as unread and SHALL NOT load it again in that process
+AND SHALL NOT write or remove the stored file because the in-memory draft was
+edited, sent, emptied or discarded; only permanent deletion, sign-out and clearing
+local data remove it
 
 WHEN the conversation's stored outbox is unreadable or written by a newer app
 version
@@ -1127,7 +1156,8 @@ id has not been durably queued
 AND treat a missing draft as read and empty
 AND keep a withheld entry visible as queued with the reason
 AND deliver other entries regardless of a withheld one
-AND try loading again on each delivery trigger
+AND try loading again on each delivery trigger, unless an in-memory draft stands
+in for the stored one
 
 THE SYSTEM SHALL include in the persisted-queue sweep every row whose stored
 draft holds a submission, or whose draft has not been read in this process,
@@ -1149,7 +1179,8 @@ AND, while the outbox is unreadable or written by a newer app version, show the
 submission's text, images and notes read-only with the reason, allow copying the
 text, and decide when the outbox becomes readable
 
-WHILE the draft of any known row of a ProductConversation holds a submission
+WHILE the draft of any known row of a ProductConversation holds a submission, or
+cannot be read
 THE SYSTEM SHALL block Close and archive of that ProductConversation, and explain
 why
 
@@ -1157,7 +1188,7 @@ WHEN a delivered entry is rejected, or fails in transport
 THE SYSTEM SHALL leave it to REQ-IOS-002 and SHALL NOT restore its contents to
 the draft
 
-WHEN a draft becomes empty
+WHEN a draft whose store is writable becomes empty
 THE SYSTEM SHALL remove its stored file
 
 WHEN the conversation moves to History
@@ -1166,21 +1197,27 @@ THE SYSTEM SHALL keep its draft
 WHEN a ProductConversation is permanently deleted, by either the live or the
 reconciled path
 THE SYSTEM SHALL first resolve every row of it known from the deletion event, the
-list row map, the history cache, sessions and draft relations
+list row map, the history cache, sessions and the relations stored with drafts,
+which remain available after a list has dropped the ProductConversation
 AND fence all those rows' drafts, whether or not a draft exists, rejecting any
 earlier or in-flight save that would recreate them
 AND durably remove every one of those files before removing the history cache,
-any session's conversation, or any list relation, and before notifying any owner
-of the deletion
+any session's conversation, or any remaining list relation, and before notifying
+any owner of the deletion
 AND remove the outboxes of the same rows
-AND, on a failure or a generation change, leave those relations in place so that
-the deletion is retried
+AND, on a failure or a generation change, leave the stored drafts and their
+relations in place so that the deletion is retried, including after a relaunch
 AND delete only its own draft for a row with no known relation
 
 WHEN reconciliation decides which ProductConversations were deleted
 THE SYSTEM SHALL count a draft only under an ordinary ProductConversation whose
 relation to that row came from a server list, Product History or lookup response,
 and never under the Coordinator's
+AND compare a list only with relations known before that list was requested
+AND treat omission from a list as deletion only when a list supplied the stored
+relation; otherwise require a definitive not-found response for that
+ProductConversation's identity, so that one still being provisioned, which lists
+omit, keeps its drafts
 
 WHEN the user signs out or clears local data
 THE SYSTEM SHALL remove every draft and submission, and the stored creation

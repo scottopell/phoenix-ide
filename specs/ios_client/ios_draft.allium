@@ -38,6 +38,10 @@ use "../user_message_queue/user_message_queue.allium" as queue
 --   Both texts in order, separated by a blank line when neither is blank.
 -- joined_images(first, second) -> List<queue/ImageData>
 --   Both image lists in order, without dropping any.
+-- server_relation(row) -> ServerRelation?
+--   The newest relation a list, Product History or a lookup supplied, or null. A
+--   row id the server did not supply as an identity is never one, and an identity
+--   equal to the row id with no recorded source is unknown.
 -- draft_is_empty(draft) -> Boolean
 --   True when text is blank and there are no images, annotations, unfinished
 --   note, or submission.
@@ -50,15 +54,19 @@ use "../user_message_queue/user_message_queue.allium" as queue
 --   with same_product_conversation, or no composer is shown for its
 --   ProductConversation, as in History.
 -- draft_store_is_writable(row) -> Boolean
---   False when the stored draft is unreadable or from a newer app version.
+--   False when the stored draft is unreadable or from a newer app version, and
+--   for the rest of the process once an in-memory draft stands in for it, even
+--   if the file becomes readable. While false, no save or removal is requested
+--   because the in-memory draft changed.
 -- persisted_outbox_is_readable(scope) -> Boolean
 --   False when the stored outbox is unreadable or from a newer app version.
 --   Also false while the loaded outbox instance cannot write, so the answer
 --   never differs between the stored file and the instance.
 --   A missing outbox is readable and empty.
 -- draft_can_be_read(row) -> Boolean
---   Tries to load an unread draft first. True when the stored draft is missing or
---   loaded; false while it is unreadable or from a newer app version.
+--   Tries to load an unread draft first, unless an in-memory draft stands in for
+--   the stored one. True when the stored draft is missing or loaded; false while
+--   it is unreadable, from a newer app version, or stood in for.
 -- memory_outbox_contains(scope, local_id) -> Boolean
 -- persisted_outbox_contains(scope, local_id) -> Boolean
 --   True when the readable persisted outbox holds that entry in any visible
@@ -77,6 +85,11 @@ value TextAnchor {
     quotation: String
 }
 
+value ServerRelation {
+    product_conversation_id: String
+    source: RelationSource
+}
+
 value AnnotationContent {
     number: Integer
     anchor: TextAnchor
@@ -86,6 +99,12 @@ value AnnotationContent {
 ------------------------------------------------------------
 -- Enumerations
 ------------------------------------------------------------
+
+enum RelationSource {
+    list
+    | product_history
+    | lookup
+}
 
 enum SubmissionStage {
     recording
@@ -116,6 +135,7 @@ entity IosDraft {
     text: String
     images: List<queue/ImageData>
     highest_annotation_number: Integer
+    relation: ServerRelation?
 
     annotations: IosAnnotation with draft = this
     unfinished_note: IosUnfinishedNote with draft = this
@@ -184,8 +204,22 @@ rule DraftCreated {
         row: row,
         text: "",
         images: empty_list,
-        highest_annotation_number: 0
+        highest_annotation_number: 0,
+        relation: server_relation(row)
     )
+}
+
+rule NewerServerRelationIsStored {
+    -- REQ-IOS-026
+    when: ServerRelationSupplied(draft, relation)
+
+    ensures: draft.relation = relation
+    ensures: DraftSaveRequested(draft: draft)
+
+    @guidance
+        -- Raised for a list, Product History or lookup response that names the
+        -- row, and not for a list that omits it. A stand-in never raises it.
+        -- An empty draft has no file to save.
 }
 
 rule UserEditsDraft {
@@ -275,11 +309,17 @@ rule UserDiscardsBlock {
     -- REQ-IOS-026
     when: UserConfirmsBlockDiscard(draft)
 
-    requires: shown_as_block(draft)
+    requires: shown_as_block(draft) or not draft.row.accepts_chat
     requires: not exists draft.submission
 
     ensures: DraftRemovalRequested(row: draft.row)
-    ensures: DraftFileRemovalRequested(row: draft.row)
+    ensures:
+        if draft_store_is_writable(draft.row):
+            DraftFileRemovalRequested(row: draft.row)
+
+    @guidance
+        -- Where the store is not writable, an in-memory draft stands in for the
+        -- stored file. Discarding it leaves that file and the stand-in state.
 }
 
 rule UserRemovesAnnotation {
@@ -624,12 +664,13 @@ rule RowDeletionFencesDraft {
 
     @guidance
         -- Deleting a ProductConversation first resolves every row known from
-        -- the deletion event, list row map, history cache, sessions and draft
-        -- relations, then makes permanently_deleted true for all of them. Every
+        -- the deletion event, list row map, history cache, sessions and the
+        -- relations stored with drafts, then makes permanently_deleted true for all of them. Every
         -- draft file is durably removed before the history cache, any session's
         -- conversation or any list relation is removed, and before any owner is
-        -- notified. A failure leaves those relations, and the deletion is
-        -- retried. A row with no known relation deletes only its own draft.
+        -- notified. A list refresh may already have dropped the row map, so
+        -- the stored relation is what makes a failed or interrupted removal
+        -- retryable, including after a relaunch. A row with no known relation deletes only its own draft.
 }
 
 rule ClearingLocalDataRemovesDraft {
