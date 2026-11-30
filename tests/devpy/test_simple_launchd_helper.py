@@ -1218,6 +1218,7 @@ class Launch:
         old, self.pid = self.pid, None
         return old
 h.Launchctl = Launch
+if sys.platform != "darwin": h._clonefile = h.shutil.copyfile
 h.fetch_identity = lambda *args, **kwargs: h.Identity("0.9", "b" * 40)
 result = h.activate(h.Manifest.load(Path(sys.argv[2])))
 raise SystemExit(0 if result == "committed" else 1)
