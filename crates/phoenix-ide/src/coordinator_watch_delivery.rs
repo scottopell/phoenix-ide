@@ -330,9 +330,12 @@ mod tests {
             request_authority,
         };
         let event = PendingWatchEvent {
-            route: WatchEventRoute::Subscription,
             event_id: "question-1".into(),
-            product_conversation_id: ProductConversationId::parse("product-1").unwrap(),
+            product_conversation_id:
+                phoenix_core::domain::product_conversation::ProductConversationId::parse(
+                    "product-1",
+                )
+                .unwrap(),
             source_transcript_id: "worker-1".into(),
             source_occurrence_kind: "question_request".into(),
             source_occurrence_id: request_id.clone(),

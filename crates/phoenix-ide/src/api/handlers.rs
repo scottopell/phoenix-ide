@@ -14520,6 +14520,59 @@ pub(crate) mod hard_delete_cascade_tests {
         }
     }
 
+    #[test]
+    fn ordinary_and_hard_delete_admission_outcomes_are_complementary() {
+        use phoenix_core::domain::product_conversation::ProductConversationId;
+        use phoenix_db::{MessageTargetAdmission, ProductConversationAdmission};
+
+        let product_id = ProductConversationId::parse("product-admission").expect("product id");
+        let cases = [
+            (
+                MessageTargetAdmission::Aggregate(ProductConversationAdmission::Accepted {
+                    product_conversation_id: product_id.clone(),
+                }),
+                None,
+                Some("target_unavailable"),
+            ),
+            (
+                MessageTargetAdmission::Aggregate(ProductConversationAdmission::History(
+                    product_id,
+                )),
+                Some("target_unavailable"),
+                None,
+            ),
+            (
+                MessageTargetAdmission::StandaloneAvailable,
+                None,
+                Some("target_unavailable"),
+            ),
+            (
+                MessageTargetAdmission::StandaloneArchived,
+                Some("target_unavailable"),
+                None,
+            ),
+        ];
+
+        for (admission, ordinary_error, delete_error) in cases {
+            let ordinary = map_ordinary_mutation_admission(&admission, "test mutation");
+            assert_eq!(
+                ordinary.err().and_then(|error| match error {
+                    AppError::Conflict(detail) => Some(detail.error_type),
+                    _ => None,
+                }),
+                ordinary_error.map(str::to_string)
+            );
+            let deletion = map_hard_delete_admission(&admission);
+            assert_eq!(
+                deletion.err().and_then(|error| match error {
+                    AppError::Conflict(detail) => Some(detail.error_type),
+                    _ => None,
+                }),
+                delete_error.map(str::to_string)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cancel_uses_live_idle_state_over_stale_busy_database_projection() {
         let state = make_test_state().await;

@@ -2766,6 +2766,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_lists_one_ordinary_row_and_resolves_member_snapshot() {
+        let state = make_test_state().await;
+        let root = state
+            .db
+            .create_conversation("root", "root-slug", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let successor = create_completed_continuation(&state, &root, "handoff", "opening").await;
+
+        let list = create_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/product-conversations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let listed: serde_json::Value =
+            serde_json::from_slice(&to_bytes(list.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let rows = listed["product_conversations"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["canonical_root"]["slug"], "root-slug");
+        assert_eq!(rows[0]["canonical_route"], "/c/root-slug");
+        assert_eq!(rows[0]["presentation"]["display_name"], "Root Slug");
+        assert_eq!(rows[0]["latest_transcript_row_id"], successor.id);
+
+        let snapshot = create_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/product-conversations/{}?message_limit=2",
+                        successor.id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.status(), StatusCode::OK);
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&to_bytes(snapshot.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(snapshot["requested_transcript_row_id"], successor.id);
+        assert_eq!(snapshot["canonical_route"], "/c/root-slug");
+        assert_eq!(snapshot["segments"][0]["segment_ordinal"], 0);
+        assert_eq!(snapshot["segments"][0]["handoff"]["kind"], "historical");
+        assert_eq!(
+            snapshot["segments"][0]["handoff"]["continuation_message_id"],
+            "handoff"
+        );
+        assert!(snapshot["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|segment| segment["messages"].as_array().unwrap())
+            .all(|message| message["message_id"] != "handoff"));
+        assert!(snapshot["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|segment| segment["messages"].as_array().unwrap())
+            .any(|message| message["message_id"] == "opening"));
+        assert_eq!(snapshot["writable_transcript_row_id"], successor.id);
+    }
+
+    #[tokio::test]
     async fn coordinator_route_membership_identity_survives_leaf_continuation() {
         let state = make_test_state().await;
         let root = state
