@@ -23,7 +23,7 @@ pub mod direct_turn;
 
 pub use direct_turn::*;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum LocalAuthorityResult<T> {
     DurableFactEstablished(T),
     DurableFactUnclassified,

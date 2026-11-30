@@ -2,6 +2,7 @@ import { makeMobileContinuationScenario, makeVirtualizedReactionScenario } from 
 import { duePayload, makeEmberTrackingScenario } from '../fixtures/productConversation/emberTracking';
 import { makeSubAgentOpeningScenario } from '../fixtures/productConversation/subAgentOpening';
 import { makeRailNavigationScenario } from '../fixtures/productConversation/railNavigation';
+import { makeAskNavigationScenario } from '../fixtures/productConversation/askNavigation';
 import type { Story } from '@ladle/react';
 import {
   getProductConversationScenario,
@@ -104,6 +105,14 @@ RailGrouping.storyName = 'rail-grouping';
 const railNavigationNarrowPane = makeRailNavigationScenario('rail-navigation-narrow-pane');
 export const RailNavigationNarrowPane: Story = () => <div style={{ maxWidth: 700 }}><ProductConversationFixture scenario={railNavigationNarrowPane} /></div>;
 RailNavigationNarrowPane.storyName = 'rail-navigation-narrow-pane';
+
+const askNavigation = makeAskNavigationScenario();
+export const AskNavigation: Story = () => <ProductConversationFixture scenario={askNavigation} />;
+AskNavigation.storyName = 'ask-navigation';
+
+const askNavigationQueued = makeAskNavigationScenario('ask-navigation-queued');
+export const AskNavigationQueued: Story = () => <ProductConversationFixture scenario={askNavigationQueued} />;
+AskNavigationQueued.storyName = 'ask-navigation-queued';
 
 const reminderBase = getProductConversationScenario('mobile-open');
 const reminderOwner = reminderBase.snapshot?.product_conversation_id;

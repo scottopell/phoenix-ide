@@ -8,7 +8,7 @@ import { ConversationRail } from './ConversationRail';
 const onSelect = vi.fn();
 const item = (key: string, kind: 'prompt' | 'prose' | 'boundary', extra: Partial<ConversationNavItem> = {}): ConversationNavItem => ({
   key, text: `text ${key}`, originLabel: undefined, origin: kind === 'prose' ? 'Assistant' : kind === 'prompt' ? 'User · API' : undefined,
-  accessible: { kind: 'name', name: `name ${key}` }, className: undefined, active: false, unitIndex: 0, onSelect,
+  accessible: { kind: 'name', name: `name ${key}` }, className: undefined, active: false, pinned: false, onSelect,
   ...(kind === 'prose' ? { kind, followsUnlistedInput: false } : { kind }), ...extra,
 } as ConversationNavItem);
 const ITEMS = [item('p1', 'prompt', { originLabel: 'From conversation', origin: 'From conversation', text: 'edit __init__.py' }), item('r1', 'prose'), item('r2', 'prose'), item('b1', 'boundary'), item('r3', 'prose')];

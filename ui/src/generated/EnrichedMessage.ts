@@ -2,6 +2,7 @@
 import type { EventPresentation } from "./EventPresentation";
 import type { InputOrigin } from "./InputOrigin";
 import type { MessageType } from "./MessageType";
+import type { QuestionResolution } from "./QuestionResolution";
 import type { UsageData } from "./UsageData";
 
 /**
@@ -17,4 +18,8 @@ import type { UsageData } from "./UsageData";
  * `content` and `display_data` stay as `serde_json::Value` — see the module
  * docs for the rationale.
  */
-export type EnrichedMessage = { message_id: string, origin: InputOrigin, event_presentation: EventPresentation | null, conversation_id: string, sequence_id: number, message_type: MessageType, content: unknown, display_data: unknown | null, usage_data: UsageData | null, created_at: string, };
+export type EnrichedMessage = { message_id: string, origin: InputOrigin, event_presentation: EventPresentation | null, 
+/**
+ * The blocking question this message answered or dismissed (REQ-AUQ-014).
+ */
+question_resolution: QuestionResolution | null, conversation_id: string, sequence_id: number, message_type: MessageType, content: unknown, display_data: unknown | null, usage_data: UsageData | null, created_at: string, };

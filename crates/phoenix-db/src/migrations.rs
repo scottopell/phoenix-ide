@@ -26,6 +26,7 @@ mod native_initial_completed_interruption;
 #[path = "migrations/native_initial_completion_retry_admission.rs"]
 mod native_initial_completion_retry_admission;
 mod native_initial_source_fence;
+mod question_resolutions;
 mod retire_commission_review;
 mod settle_historical_continuation;
 
@@ -1012,6 +1013,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 193,
         name: "sub_agent_task_origin",
         sql: "",
+    },
+    Migration {
+        version: 194,
+        name: "question_resolutions",
+        sql: include_str!("migrations/question_resolutions.sql"),
     },
 ];
 
@@ -12630,6 +12636,9 @@ async fn apply_migration_body(
         }
         #[cfg(not(test))]
         sqlx::raw_sql(migration.sql).execute(&mut **tx).await?;
+        if migration.version == 194 {
+            question_resolutions::run(tx).await?;
+        }
         if migration.version == 149 {
             migration_149_backfill_image_replay_identity(tx).await?;
         }
@@ -17449,6 +17458,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (194, "question_resolutions"),
             (193, "sub_agent_task_origin"),
             (192, "native_close_captured_retry_writer_observations"),
             (191, "native_close_origin_owner_cleanup"),
@@ -25096,7 +25106,7 @@ mod close_completion_allowance_tests {
             2
         );
 
-        assert_eq!(run_pending_migrations(&pool).await.unwrap(), 18);
+        assert_eq!(run_pending_migrations(&pool).await.unwrap(), 19);
         let migrated: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM close_original_retirement_anchors WHERE attempt_id = ?1),
                     (SELECT COUNT(*) FROM close_retirement_anchor_exclusions WHERE attempt_id = ?1)"

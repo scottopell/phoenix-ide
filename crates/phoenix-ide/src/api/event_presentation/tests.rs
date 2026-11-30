@@ -226,3 +226,80 @@ fn ordinary_message_serializes_explicit_null_and_all_outcomes_preserve_reasons()
         assert_eq!(value["provenance"], "mandatory_close_failure");
     }
 }
+
+#[tokio::test]
+async fn settling_message_carries_its_question_resolution_on_private_and_shared_wires() {
+    use phoenix_core::domain::db_schema::{AskReference, QuestionOutcome, QuestionResolution};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let conversation = db
+        .create_conversation("c", "c", "/tmp", true, None, None)
+        .await
+        .unwrap();
+    let ask = db
+        .add_message(
+            "ask",
+            &conversation.id,
+            &MessageContent::agent(vec![]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let marker = Message {
+        message_id: "marker".into(),
+        conversation_id: conversation.id.clone(),
+        sequence_id: 9,
+        message_type: MessageType::System,
+        content: MessageContent::system("marker"),
+        origin: InputOrigin::SystemGenerated,
+        display_data: Some(serde_json::json!({ "hidden": true })),
+        usage_data: None,
+        created_at: chrono::Utc::now(),
+    };
+    let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
+    db.update_conversation_state(
+        &conversation.id,
+        &phoenix_core::domain::sm_state::ConvState::AwaitingUserResponse {
+            questions: vec![],
+            tool_use_id: "tool".into(),
+            ask_message_id: Some("ask".into()),
+            request_authority: request_authority.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let settled = db
+        .settle_question(&phoenix_db::QuestionSettlementInput {
+            message: marker.clone(),
+            ask: AskReference {
+                message_id: Some("ask".into()),
+                tool_use_id: "tool".into(),
+                request_authority: request_authority.clone(),
+            },
+            outcome: QuestionOutcome::Dismissed,
+            state: phoenix_core::domain::sm_state::ConvState::Idle,
+            state_updated_at: chrono::Utc::now(),
+            replay_update: None,
+            terminal: None,
+        })
+        .await;
+    assert_eq!(
+        settled.established(),
+        Some(phoenix_db::QuestionSettlementOutcome::Committed)
+    );
+    let messages = [ask, marker];
+    for presentations in [
+        EventPresentations::load(&db, &messages).await,
+        EventPresentations::load_shared(&db, &messages).await,
+    ] {
+        assert_eq!(presentations.enrich(&messages[0]).question_resolution, None);
+        assert_eq!(
+            presentations.enrich(&messages[1]).question_resolution,
+            Some(QuestionResolution {
+                ask_message_id: "ask".into(),
+                outcome: QuestionOutcome::Dismissed,
+            })
+        );
+    }
+}

@@ -28,7 +28,7 @@ export function makeRailNavigationScenario(id: 'rail-navigation' | 'rail-navigat
   const message = (segment: number, id: string, sequence: number, type: EnrichedMessage['message_type'], content: EnrichedMessage['content']): EnrichedMessage => ({
     message_id: id, conversation_id: row(segment), sequence_id: sequence, message_type: type,
     origin: type === 'user' ? { kind: 'user_api' } : { kind: 'unknown_historical' },
-    event_presentation: null, content, display_data: null, usage_data: null, created_at: '2026-11-29T08:53:20.123Z',
+    event_presentation: null, question_resolution: null, content, display_data: null, usage_data: null, created_at: '2026-11-29T08:53:20.123Z',
   });
   const segments = [0, 1].map((segment) => {
     const messages = id === 'rail-grouping' ? Array.from({ length: GROUPED_TURNS * (GROUPED_REPLIES + 1) }, (_, position) => {

@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { VirtualTranscriptRange } from './VirtualTranscript';
 import { MessageList, type MessageListHandle } from './MessageList';
 import { ConversationNav } from './ConversationNav';
-import { resolveActiveUnitIndex } from './conversationNavSpy';
+import { resolveActiveChapterKey } from './conversationNavSpy';
 import type { Chapter, ChapterTarget } from '../conversation/conversationChapters';
 import type { RestoreBasis } from '../conversation/historyExpansion';
 import { resolveConversationPaneLayout } from '../conversation/conversationPaneLayout';
@@ -83,7 +83,7 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
   // afterwards, so each resolves against the latest of the other.
   const visibleRef = useRef<{ conversationId: string | undefined; range: VirtualTranscriptRange } | null>(null);
   const conversationId = listProps.conversationId;
-  const [activeUnitIndex, setActiveUnitIndex] = useScopedState<number | null>(conversationId, null);
+  const [activeChapterKey, setActiveChapterKey] = useScopedState<string | null>(conversationId, null);
 
   // Keep the latest chapters for the range callback without re-binding it.
   const chaptersRef = useRef<Chapter[]>(chapters);
@@ -92,14 +92,14 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
   const handleChaptersChange = useCallback((next: Chapter[]) => {
     setChapters(next);
     const visible = visibleRef.current;
-    if (visible !== null && visible.conversationId === conversationId) setActiveUnitIndex(resolveActiveUnitIndex(next, visible.range));
-  }, [conversationId, setActiveUnitIndex]);
+    if (visible !== null && visible.conversationId === conversationId) setActiveChapterKey(resolveActiveChapterKey(next, visible.range));
+  }, [conversationId, setActiveChapterKey]);
 
   const handleVisibleRangeChange = useCallback((range: VirtualTranscriptRange) => {
     visibleRef.current = { conversationId, range };
-    const next = resolveActiveUnitIndex(chaptersRef.current, range);
-    setActiveUnitIndex((prev) => (prev === next ? prev : next));
-  }, [conversationId, setActiveUnitIndex]);
+    const next = resolveActiveChapterKey(chaptersRef.current, range);
+    setActiveChapterKey((prev) => (prev === next ? prev : next));
+  }, [conversationId, setActiveChapterKey]);
 
   const selectChapterTarget = useCallback((target: ChapterTarget) => {
     const query = new URLSearchParams(location.search);
@@ -142,7 +142,7 @@ export const ConversationNavStack = memo(function ConversationNavStack(props: St
         expandedReplies={expandedReplies}
         onExpandedRepliesChange={setExpandedReplies}
         chapters={chapters}
-        activeUnitIndex={activeUnitIndex}
+        activeChapterKey={activeChapterKey}
         onJump={handleJump}
         historyBoundaries={historyBoundaries}
         onChaptersReady={publishedChapters === null ? undefined : onViewChaptersReady}

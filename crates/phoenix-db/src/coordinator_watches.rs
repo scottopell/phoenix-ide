@@ -969,6 +969,7 @@ mod tests {
             .unwrap();
         let turn_id = source_turn(&db, &source.id, "active-question-turn").await;
         let waiting = |authority| ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             tool_use_id: "provider-reused-tool-id".into(),
             request_authority: authority,
             questions: vec![UserQuestion {
@@ -1346,6 +1347,7 @@ mod tests {
             .await
             .unwrap();
         let waiting = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             tool_use_id: "tool".into(),
             request_authority: QuestionRequestAuthority::new(),
             questions: vec![UserQuestion {
@@ -1407,6 +1409,7 @@ mod tests {
             let request_authority = QuestionRequestAuthority::new();
             asked.push(request_authority.request_id().unwrap().to_string());
             let waiting = ConvState::AwaitingUserResponse {
+                ask_message_id: None,
                 tool_use_id: "tool".into(),
                 request_authority,
                 questions: vec![UserQuestion {

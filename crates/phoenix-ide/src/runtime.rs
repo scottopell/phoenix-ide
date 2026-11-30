@@ -8122,9 +8122,13 @@ impl RuntimeManager {
         // States that survive restart (preserved by reset_all_to_idle) must be
         // restored from the DB, not derived from message history. The recovery
         // heuristic only applies to transient states that were reset to Idle.
-        let conv = self
+        let mut conv = self
             .db
             .get_conversation(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.db
+            .identify_pending_ask(conversation_id, &mut conv.state)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -15941,6 +15945,143 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One wait followed from load through a cut and a committed settlement.
+    async fn legacy_wait_is_identified_on_load_and_dismissal_ends_its_turn_atomically() {
+        use phoenix_core::domain::db_schema::{AskReference, MessageContent, QuestionOutcome};
+        use phoenix_core::domain::llm_types::ContentBlock;
+        use phoenix_db::{workflow::LocalAuthorityResult, QuestionSettlementOutcome};
+
+        let manager = Arc::new(test_manager().await);
+        let conversation_id = "restart-legacy-question";
+        materialize_restart_direct_turn(&manager, conversation_id).await;
+        let db = manager.db().clone();
+        for ask in ["superseded", "ask"] {
+            db.add_message(
+                ask,
+                conversation_id,
+                &MessageContent::agent(vec![ContentBlock::tool_use(
+                    "reused",
+                    "ask_user_question",
+                    serde_json::json!({}),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let request_authority = crate::state_machine::state::QuestionRequestAuthority::new();
+        db.update_conversation_state(
+            conversation_id,
+            &ConvState::AwaitingUserResponse {
+                ask_message_id: None,
+                questions: Vec::new(),
+                tool_use_id: "reused".to_string(),
+                request_authority: request_authority.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let (loaded, _, _) = manager
+            .determine_resume_state(conversation_id)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&loaded, ConvState::AwaitingUserResponse { ask_message_id: Some(ask), .. } if ask == "ask")
+        );
+
+        let storage = DatabaseStorage::new(db.clone());
+        let turn = MessageStore::load_active_direct_turn(&storage, conversation_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active();
+        let content = MessageContent::system("[ask-user-question-dismissed]");
+        let write = crate::runtime::traits::QuestionSettlementWrite {
+            message: crate::db::Message {
+                message_id: "marker".to_string(),
+                conversation_id: conversation_id.to_string(),
+                sequence_id: 100,
+                message_type: content.message_type(),
+                content,
+                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                display_data: None,
+                usage_data: None,
+                created_at: Utc::now(),
+            },
+            ask: AskReference {
+                message_id: None,
+                tool_use_id: "reused".to_string(),
+                request_authority,
+            },
+            outcome: QuestionOutcome::Dismissed,
+            state: ConvState::Idle,
+            state_updated_at: Utc::now(),
+            replay_update: None,
+            terminal: Some((turn, ActiveDirectTurnTerminal::Completed)),
+        };
+        sqlx::query("CREATE TRIGGER cut BEFORE UPDATE ON durable_turns BEGIN SELECT RAISE(ABORT, 'cut'); END")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            MessageStore::settle_question(&storage, &write).await,
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::NotCommitted(
+                _
+            ))
+        ));
+        assert!(!MessageStore::message_exists(&storage, "marker")
+            .await
+            .unwrap());
+        assert!(db
+            .question_resolutions(&["marker"])
+            .await
+            .unwrap()
+            .is_empty());
+        sqlx::query("DROP TRIGGER cut")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            MessageStore::settle_question(&storage, &write).await,
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::Committed)
+        );
+        assert_eq!(
+            db.get_conversation(conversation_id).await.unwrap().state,
+            ConvState::Idle
+        );
+        assert_eq!(
+            db.question_resolutions(&["marker"]).await.unwrap()["marker"].ask_message_id,
+            "ask"
+        );
+        assert!(
+            MessageStore::load_active_direct_turn(&storage, conversation_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // The turn has already ended: a settlement naming it would replay its
+        // terminal and write no state, so it must commit nothing.
+        db.update_conversation_state(conversation_id, &loaded)
+            .await
+            .unwrap();
+        let mut replay = write;
+        replay.message.message_id = "replayed".to_string();
+        replay.message.sequence_id = 101;
+        assert!(matches!(
+            MessageStore::settle_question(&storage, &replay).await,
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::NotCommitted(
+                _
+            ))
+        ));
+        assert!(!MessageStore::message_exists(&storage, "replayed")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
     async fn newer_queued_input_joins_owed_baton_before_single_dispatch() {
         use phoenix_core::domain::db_schema::MessageContent;
         use phoenix_core::domain::llm_types::ContentBlock;
@@ -16880,6 +17021,7 @@ mod scope_liveness_tests {
             .update_conversation_state(
                 conversation_id,
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: Vec::new(),
                     tool_use_id: "answered-question".to_string(),
                     request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),
@@ -16949,6 +17091,7 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         let wait = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: Vec::new(),
             tool_use_id: "follow-up-question".to_string(),
             request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),
@@ -17853,6 +17996,7 @@ mod scope_liveness_tests {
             .update_conversation_state(
                 conversation_id,
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: Vec::new(),
                     tool_use_id: "question".to_string(),
                     request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),

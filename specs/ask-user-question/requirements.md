@@ -185,6 +185,65 @@ AND a completion from the previous request SHALL NOT close or advance the newer 
 
 ---
 
+### REQ-AUQ-014: Record How Each Question Was Settled
+
+WHEN a blocking structured question is accepted
+THE SYSTEM SHALL persist, with the pending conversation state, the identity of
+the message that asked it
+
+WHEN the user or the Coordinator answers that question, or the user dismisses it
+THE SYSTEM SHALL record one resolution naming the asking message, the tool-use
+identity, whether the outcome was answered or dismissed, and the message that
+settled it
+AND SHALL commit the settling message, the resolution, the settled conversation
+state and any direct-turn completion that the settlement causes in one
+transaction, publishing them only after it commits
+AND SHALL identify the question by its asking message, so a provider that
+reuses a tool-use identity cannot cross-link two questions
+
+WHEN clients receive a message that settled a question
+THE SYSTEM SHALL carry the recorded resolution with that message, including on
+shared transcripts
+
+THE settlement transaction SHALL require the persisted conversation to wait on
+that asking message, tool-use identity and request identity, and SHALL otherwise
+write nothing, publish the persisted state to connected clients, and rebuild the
+runtime from it
+
+IF any part of a settlement fails
+THE SYSTEM SHALL commit none of it and SHALL leave the question pending
+
+IF a settlement command errors
+THE SYSTEM SHALL classify it once from the persisted resolution or state, never
+from the settling message's identity alone
+AND SHALL fail stop under REQ-BED-033 when that read is unavailable or incomplete
+
+WHEN a reply is accepted while an earlier dismissal's failed settlement is owed
+THE reply SHALL supersede that dismissal, which SHALL NOT be retried
+AND an answer SHALL retain the active exchange's private provider replay
+
+WHERE a wait has no recorded asking message
+THE SYSTEM SHALL identify it as the transcript's newest agent message when that
+message's only tool call carries the wait's tool-use identity, both when loading
+the conversation and when settling the question
+AND SHALL record no resolution when that message does not match or cannot be
+decoded, without preventing startup, loading, answering or dismissal
+
+WHEN a recorded resolution and a pending wait name the same asking message
+THE resolution SHALL take precedence
+
+THE SYSTEM SHALL NOT infer a live resolution from message text or origin
+
+WHEN a conversation is deleted
+THE SYSTEM SHALL delete its resolutions with it
+
+**Rationale:** An answer carries the origin of whoever sent it and a dismissal
+is a hidden marker, so neither identifies the question it settles. Navigation
+needs to show whether each question is waiting, answered or closed without
+guessing from prose. Coordinator questions (REQ-AUQ-010) keep their own record.
+
+---
+
 ### REQ-AUQ-010: Coordinator Questions Do Not Block Coordination
 
 THE Coordinator SHALL ask the user structured questions with a non-blocking

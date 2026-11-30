@@ -674,12 +674,13 @@ THE SYSTEM SHALL show the rail in place of the strip
 AND use the desktop-narrow arrangement (150px rail) on a 1025-1279px viewport, or on a wider viewport whose pane is narrower than 1140px
 AND use the desktop-wide arrangement (180px rail) on a viewport of at least 1280px whose pane is at least 1140px
 AND show one line of recognizable text per row at rest, in both arrangements, small and at regular weight
-AND make prompts the most legible text in the rail, with replies and count rows indented and more muted, and context boundaries set apart by space
-AND draw no border, divider, background, shadow or box around the rail, and no fill, box, bar or kind marker on any row in any state, so the rail shares the transcript's background
+AND make prompts the most legible text in the rail, except the one pending question, with replies, count rows and every other question indented and more muted, and context boundaries set apart by space
+AND draw no border, divider, background, shadow or box around the rail, and no fill, box, bar or kind marker on any row in any state, except that a question begins with a plain "?" text character in its row's own text color and weight, so the rail shares the transcript's background
 AND distinguish the current row by accent-colored text alone, and keep a visible ring on a keyboard-focused row
 AND keep prompts and the current row at a contrast of at least 4.5:1 in both themes, without dimming any row by opacity
 AND fade content that overflows the rail at its top and bottom edges, and keep its scrollbar hidden unless the rail is hovered, without the scrollbar changing the layout
-AND raise the rail's text one step of contrast while the pointer is over it or a row has keyboard-visible focus, moving and reflowing nothing
+AND emphasize a pending question at rest, by text color alone and ahead of every row but the current one, as the only row so treated
+AND raise the rail's text, other than a pending question, one step of contrast while the pointer is over it or a row has keyboard-visible focus, moving and reflowing nothing
 
 WHEN a pointer rests on a rail row or a rail row receives keyboard-visible focus
 THE SYSTEM SHALL, after a short delay, show a supplementary card to the right of the rail with up to two lines of the row's prompt, up to three lines of the row's text, and its origin without opaque identifiers
@@ -705,7 +706,7 @@ AND take the first measurement before the first paint
 
 WHILE the rail is shown
 THE SYSTEM SHALL treat as one reply group every maximal run of assistant prose chapters with no other chapter, unloaded boundary or operator input between them, and SHALL NOT fold anything in the strip
-AND end a group at every operator input whose provenance is navigable, including one that yields no chapter, such as a skill invocation or an attachment-only message
+AND end a group at every question, and at every operator input whose provenance is navigable, including one that yields no chapter, such as a skill invocation or an attachment-only message
 AND NOT end a group at a machine-generated input, so a sub-agent result continues the turn and a reply to a tracking update, reminder or subscription event joins the preceding group
 AND treat prose before the first loaded prompt as a group with no prompt
 AND show a group of one reply as that reply alone, and a larger group as a count row naming its earlier replies followed by its latest reply, which is its last in loaded order and is never called final
@@ -726,11 +727,22 @@ AND SHALL keep every other provenance navigable, including inputs sent by anothe
 AND SHALL determine this classification solely from typed provenance, not from message text, so a user prompt quoting a system-input label remains navigable
 AND SHALL require every provenance kind to be explicitly classified, so a new kind cannot become a navigation stop or be excluded by default
 AND SHALL exclude machine-generated inputs from navigation stops without removing them from the chronological transcript or changing message anchors
-AND render each chapter that is not folded as an item distinguishing a user prompt, assistant prose, and a continuation boundary: by type styling in the strip, and by indentation, text color and spacing in the rail
+AND render each chapter that is not folded as an item distinguishing a user prompt, assistant prose, an agent question, and a continuation boundary: by type styling in the strip, and by indentation, text color, spacing and a question's leading "?" in the rail
 AND label prompt and prose items with human-meaningful conversation text — the opening of the prompt or prose, truncated by each surface when it renders rather than in the chapter itself
 AND on both surfaces show assistant prose as the transcript displays it, without its Markdown syntax but keeping list ordinals, and show prompt text as typed, changing only whitespace and length
 AND label continuation items as context boundaries in aggregate chronological order
 AND NOT expose opaque internal display identifiers, render-unit keys, sequence numbers, or placeholder IDs as the chapter label
+
+THE SYSTEM SHALL treat as a chapter every accepted blocking structured question ([ask-user-question](../ask-user-question/requirements.md) REQ-AUQ-001), labelled with its first question's text
+AND SHALL NOT treat as a chapter a question rejected by validation (REQ-AUQ-005) or a Coordinator question (REQ-AUQ-010)
+AND SHALL show the question as pending exactly when the newest member awaits a response to that asking message, as answered or dismissed when its resolution is recorded (REQ-AUQ-014), and otherwise as closed
+AND SHALL begin every question with the same "?" in its item's own text color, whatever its state, give each state its own accessible name, and say "Question" and its state as text in the rail's card
+AND SHALL show a dismissed or closed question without a reply entry of its own
+AND SHALL keep an answer as its own prompt chapter by provenance, including when the question it answers is in unloaded history
+AND SHALL give a question its own navigation identity when its message also holds significant prose, ordering it after that prose
+AND SHALL keep a pending question visible in the strip at whichever edge it would leave by, including when queued prompts follow it, fitting every other item beside it
+AND SHALL NOT scroll the strip when the pending question becomes current
+AND SHALL present pending as the state of that history entry, not as a live activity indicator (REQ-CONV-007)
 
 THE SYSTEM SHALL use the same persisted continuation-message identity for the chronological boundary marker and its navigation stop
 AND SHALL make unloaded boundaries selectable from aggregate topology without eagerly fetching their message history
@@ -748,6 +760,7 @@ THE SYSTEM SHALL make the newest selection authoritative for both positioning an
 
 WHILE the user scrolls the conversation
 THE SYSTEM SHALL highlight exactly one chapter currently in view, or the count row standing in for it, and none when no chapter is in range (scroll-spy)
+AND SHALL treat the first chapter of a transcript row as that row's heading, and highlight a later chapter of the same row only once the row starts above the viewport
 
 WHILE an agent turn is streaming
 THE SYSTEM SHALL surface that turn as the newest chapter as its significant prose accumulates, without changing the surface's role
@@ -771,7 +784,9 @@ would crowd those prompts out of the surface and interrupt reading in the
 transcript, so they stay chronological and anchored but leave navigation;
 system-generated inputs additionally render collapsed. Classifying by typed provenance rather than text keeps a user
 prompt that quotes such an input navigable, and an exhaustive classification
-forces each new provenance kind to be decided rather than defaulted ([ADR-302](../adrs/302_machine-generated-inputs-are-not-navigation-stops.md)).
+forces each new provenance kind to be decided rather than defaulted ([ADR-302](../adrs/302_machine-generated-inputs-are-not-navigation-stops.md)). Agent questions are moments the user decided something, so they are stops
+too; their state comes from the recorded resolution rather than from adjacent
+text ([ADR-306](../adrs/306_question-resolutions-are-a-persisted-relation.md)).
 A rail shows enough of a prompt to recognize it and uses side space that the
 reading maximum leaves empty; the strip remains wherever that space does not
 exist. The pane's measured width decides, because the sidebar, file explorer
@@ -853,7 +868,7 @@ AND SHALL acquire older aggregate pages lazily for scrolling, chapter selection,
 AND SHALL preserve original message identities, ordering, and reader anchors across acquisition and live continuation
 AND SHALL keep boundary selection and browser back/forward navigation under the same message-positioning authority
 
-WHEN a reader explicitly selects a prompt, prose, or context-boundary chapter
+WHEN a reader explicitly selects a prompt, prose, question, or context-boundary chapter
 THE SYSTEM SHALL make that selection supersede earlier unresolved chapter-positioning intent
 AND SHALL NOT position the reader at a superseded boundary when its delayed history page arrives
 AND SHALL retain valid acquired pages for the same aggregate independently of the superseded positioning intent

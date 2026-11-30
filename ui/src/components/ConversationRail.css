@@ -130,6 +130,16 @@
   margin-block-start: 10px;
 }
 
+#conversation-nav.conversation-rail .conversation-nav-item.ask {
+  padding-inline-start: 16px;
+  margin-block-start: 0;
+}
+
+/* The one row emphasized at rest. */
+.conversation-rail .conversation-nav-item.ask-pending {
+  color: var(--text-primary);
+}
+
 .conversation-rail .conversation-nav-item.active,
 .conversation-rail__earlier.active {
   color: var(--accent-blue);

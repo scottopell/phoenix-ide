@@ -7,7 +7,7 @@ export const subAgentOpeningTask = 'Audit migration 193 for CHECK rewrites that 
 function message(id: string, sequence: number, type: EnrichedMessage['message_type'], content: EnrichedMessage['content'], origin: EnrichedMessage['origin']): EnrichedMessage {
   return {
     message_id: id, conversation_id: 'sub-agent-child', sequence_id: sequence, message_type: type, origin,
-    event_presentation: null, content, display_data: null, usage_data: null, created_at: '2026-11-29T08:53:20.123Z',
+    event_presentation: null, question_resolution: null, content, display_data: null, usage_data: null, created_at: '2026-11-29T08:53:20.123Z',
   };
 }
 

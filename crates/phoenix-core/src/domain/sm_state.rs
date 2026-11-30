@@ -751,11 +751,14 @@ mod tests {
         }))
         .expect("legacy pending question should deserialize");
         let ConvState::AwaitingUserResponse {
-            request_authority, ..
+            request_authority,
+            ask_message_id,
+            ..
         } = &legacy
         else {
             panic!("expected awaiting user response");
         };
+        assert_eq!(*ask_message_id, None);
         assert!(request_authority.is_legacy());
         let serialized = serde_json::to_value(&legacy).unwrap();
         assert!(serialized.get("request_id").is_none());
@@ -763,6 +766,7 @@ mod tests {
         let request_authority = QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let identified = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: vec![],
             tool_use_id: "provider-tool".into(),
             request_authority,
@@ -1205,6 +1209,7 @@ mod tests {
                 reviewed_proposal: None,
             },
             ConvState::AwaitingUserResponse {
+                ask_message_id: None,
                 questions: vec![],
                 tool_use_id: "t1".into(),
                 request_authority: QuestionRequestAuthority::new(),
@@ -1706,6 +1711,10 @@ pub enum ConvState {
     AwaitingUserResponse {
         questions: Vec<UserQuestion>,
         tool_use_id: String,
+        // owned: a wait created before ask identities were recorded has none;
+        // absence is true, and the reader resolves it from the transcript.
+        #[serde(default)]
+        ask_message_id: Option<String>,
         // owned: pre-identity pending waits deserialize into legacy authority; current code cannot construct it.
         #[serde(
             default = "legacy_question_request_authority",
@@ -1825,6 +1834,7 @@ pub enum ParentState {
     AwaitingUserResponse {
         questions: Vec<UserQuestion>,
         tool_use_id: String,
+        ask_message_id: Option<String>,
         request_authority: QuestionRequestAuthority,
     },
     ContextExhausted {
@@ -1886,10 +1896,12 @@ impl From<ParentState> for ConvState {
             ParentState::AwaitingUserResponse {
                 questions,
                 tool_use_id,
+                ask_message_id,
                 request_authority,
             } => ConvState::AwaitingUserResponse {
                 questions,
                 tool_use_id,
+                ask_message_id,
                 request_authority,
             },
             ParentState::ContextExhausted { summary } => ConvState::ContextExhausted { summary },
@@ -2119,10 +2131,12 @@ impl TryFrom<ConvState> for ParentState {
             ConvState::AwaitingUserResponse {
                 questions,
                 tool_use_id,
+                ask_message_id,
                 request_authority,
             } => Ok(ParentState::AwaitingUserResponse {
                 questions,
                 tool_use_id,
+                ask_message_id,
                 request_authority,
             }),
             ConvState::ContextExhausted { summary } => {

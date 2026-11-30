@@ -96,6 +96,8 @@ pub struct EnrichedMessage {
     pub message_id: String,
     pub origin: InputOrigin,
     pub event_presentation: Option<super::event_presentation::EventPresentation>,
+    /// The blocking question this message answered or dismissed (REQ-AUQ-014).
+    pub question_resolution: Option<phoenix_core::domain::db_schema::QuestionResolution>,
     pub conversation_id: String,
     pub sequence_id: i64,
     pub message_type: MessageType,
@@ -117,6 +119,7 @@ impl EnrichedMessage {
             message_id: msg.message_id.clone(),
             origin: msg.origin.clone(),
             event_presentation: presentations.for_message(msg),
+            question_resolution: presentations.resolution_by(msg),
             conversation_id: msg.conversation_id.clone(),
             sequence_id: msg.sequence_id,
             message_type: msg.message_type,

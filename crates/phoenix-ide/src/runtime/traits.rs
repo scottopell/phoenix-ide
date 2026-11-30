@@ -92,6 +92,19 @@ pub struct ActiveDirectTurnSettlement {
     pub execution_occurrence_message_id: Option<String>,
 }
 
+/// Everything one question settlement commits together.
+#[derive(Clone, Debug)]
+pub struct QuestionSettlementWrite {
+    pub message: Message,
+    pub ask: phoenix_core::domain::db_schema::AskReference,
+    pub outcome: phoenix_core::domain::db_schema::QuestionOutcome,
+    pub state: ConvState,
+    pub state_updated_at: DateTime<Utc>,
+    pub replay_update: Option<phoenix_core::domain::provider_replay::ProviderReplayUpdate>,
+    /// The direct turn this settlement ends, if any.
+    pub terminal: Option<(ActiveDirectTurn, ActiveDirectTurnTerminal)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ContinuationDirectTurnSettlement {
     pub turn: ActiveDirectTurn,
@@ -368,6 +381,11 @@ pub trait MessageStore: Send + Sync {
         &self,
         settlement: &ActiveDirectTurnSettlement,
     ) -> Result<(), String>;
+
+    async fn settle_question(
+        &self,
+        write: &QuestionSettlementWrite,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome>;
 
     async fn persist_active_direct_turn_terminal_obligation(
         &self,
@@ -1191,6 +1209,13 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         conversation_id: &str,
     ) -> Result<Option<LoadedActiveDirectTurn>, String> {
         (**self).load_active_direct_turn(conversation_id).await
+    }
+
+    async fn settle_question(
+        &self,
+        write: &QuestionSettlementWrite,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome> {
+        (**self).settle_question(write).await
     }
 
     async fn persist_active_direct_turn_terminal_obligation(
@@ -2425,6 +2450,26 @@ impl MessageStore for DatabaseStorage {
             })
         })
         .map_err(|error| error.to_string())
+    }
+
+    async fn settle_question(
+        &self,
+        write: &QuestionSettlementWrite,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome> {
+        self.db
+            .settle_question(&phoenix_db::QuestionSettlementInput {
+                message: write.message.clone(),
+                ask: write.ask.clone(),
+                outcome: write.outcome,
+                state: write.state.clone(),
+                state_updated_at: write.state_updated_at,
+                replay_update: write.replay_update.clone(),
+                terminal: write
+                    .terminal
+                    .clone()
+                    .map(|(turn, terminal)| direct_turn_terminal_command(&turn, terminal)),
+            })
+            .await
     }
 
     async fn persist_active_direct_turn_terminal_obligation(

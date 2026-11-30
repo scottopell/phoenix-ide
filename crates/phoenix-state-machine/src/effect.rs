@@ -6,7 +6,8 @@ use crate::state::{
 use chrono::{DateTime, Utc};
 use phoenix_bash_display::display_command;
 use phoenix_core::domain::db_schema::{
-    FileAttachment, ImageData, MessageContent, ToolContent, ToolContentImage, ToolResult, UsageData,
+    AskReference, FileAttachment, ImageData, MessageContent, ToolContent, ToolContentImage,
+    ToolResult, UsageData,
 };
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::llm_types::ContentBlock;
@@ -26,6 +27,17 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub enum CheckpointData {
     ToolRound(ToolRoundAssembly),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuestionSettlement {
+    Answered {
+        content: MessageContent,
+        origin: phoenix_core::domain::db_schema::InputOrigin,
+    },
+    Dismissed {
+        marker: &'static str,
+    },
 }
 
 /// Transcript payload owned by one steering-drain commit.
@@ -89,6 +101,13 @@ pub enum Effect {
         origin: phoenix_core::domain::db_schema::InputOrigin,
         content: MessageContent,
         message_id: String,
+    },
+    /// Settle the pending blocking question: one transaction commits the
+    /// settling message, the resolution, and the new state (REQ-AUQ-014).
+    SettleQuestion {
+        ask: AskReference,
+        message_id: String,
+        settlement: QuestionSettlement,
     },
     PersistAuthoritativeUserMessage {
         payload: Box<PreparedDirectTurnPayload>,

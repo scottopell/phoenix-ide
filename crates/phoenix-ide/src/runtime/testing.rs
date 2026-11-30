@@ -702,6 +702,13 @@ pub struct InMemoryStorage {
     tool_scope_read_gate: PreparationReadBarrier,
     self_goal_read_gate: PreparationReadBarrier,
     messages: Mutex<HashMap<String, Vec<Message>>>,
+    pub question_settlements: Mutex<Vec<crate::runtime::traits::QuestionSettlementWrite>>,
+    /// Outcomes returned, without writing, before settlements succeed.
+    pub settle_question_outcomes: Mutex<
+        std::collections::VecDeque<
+            phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome>,
+        >,
+    >,
     states: Mutex<HashMap<String, ConvState>>,
     state_updated_ats: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     sub_agent_terminals: Mutex<
@@ -871,6 +878,8 @@ impl InMemoryStorage {
             tool_scope_read_gate: PreparationReadBarrier::default(),
             self_goal_read_gate: PreparationReadBarrier::default(),
             messages: Mutex::new(HashMap::new()),
+            question_settlements: Mutex::new(Vec::new()),
+            settle_question_outcomes: Mutex::default(),
             states: Mutex::new(HashMap::new()),
             state_updated_ats: Mutex::new(HashMap::new()),
             sub_agent_terminals: Mutex::new(HashMap::new()),
@@ -2095,6 +2104,39 @@ impl MessageStore for InMemoryStorage {
             return Err("injected active direct-turn read failure".to_string());
         }
         Ok(self.active_direct_turn.lock().unwrap().clone())
+    }
+
+    async fn settle_question(
+        &self,
+        write: &crate::runtime::traits::QuestionSettlementWrite,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome> {
+        use phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished;
+        if let Some(outcome) = self.settle_question_outcomes.lock().unwrap().pop_front() {
+            return outcome;
+        }
+        let message = &write.message;
+        self.messages
+            .lock()
+            .unwrap()
+            .entry(message.conversation_id.clone())
+            .or_default()
+            .push(message.clone());
+        self.states
+            .lock()
+            .unwrap()
+            .insert(message.conversation_id.clone(), write.state.clone());
+        self.state_updated_ats
+            .lock()
+            .unwrap()
+            .insert(message.conversation_id.clone(), write.state_updated_at);
+        if write.terminal.is_some() {
+            *self.active_direct_turn.lock().unwrap() = None;
+        }
+        self.question_settlements
+            .lock()
+            .unwrap()
+            .push(write.clone());
+        DurableFactEstablished(phoenix_db::QuestionSettlementOutcome::Committed)
     }
 
     async fn persist_active_direct_turn_terminal_obligation(

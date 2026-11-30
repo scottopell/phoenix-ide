@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use phoenix_core::domain::{
-    db_schema::InputOrigin,
+    db_schema::{InputOrigin, MessageType, QuestionResolution},
     federation_subscription::{
         GapReason, SubscriptionCurrentState, SubscriptionDelivery, TerminalFactOccurrenceKind,
         TerminalFactOutcome,
@@ -409,14 +409,29 @@ async fn load_federated_presentations(
 }
 
 pub(crate) struct EventPresentations {
+    resolutions: HashMap<String, QuestionResolution>,
     events: HashMap<String, EventPresentation>,
     local_fallback: EventPresentationUnavailableReason,
     federated_fallback: EventPresentationUnavailableReason,
 }
 
 impl EventPresentations {
+    /// Event details withheld, question resolutions kept: a shared transcript
+    /// already shows the question and its answer.
+    pub(crate) async fn load_shared<'a>(
+        db: &Database,
+        messages: impl IntoIterator<Item = &'a Message>,
+    ) -> Self {
+        let messages: Vec<_> = messages.into_iter().collect();
+        Self {
+            resolutions: load_resolutions(db, &messages).await,
+            ..Self::redacted()
+        }
+    }
+
     pub(crate) fn redacted() -> Self {
         Self {
+            resolutions: HashMap::new(),
             events: HashMap::new(),
             local_fallback: EventPresentationUnavailableReason::Redacted,
             federated_fallback: EventPresentationUnavailableReason::Redacted,
@@ -427,6 +442,8 @@ impl EventPresentations {
         db: &Database,
         messages: impl IntoIterator<Item = &'a Message>,
     ) -> Self {
+        let messages: Vec<_> = messages.into_iter().collect();
+        let resolutions = load_resolutions(db, &messages).await;
         let ids: Vec<_> = messages
             .into_iter()
             .filter_map(|message| match &message.origin {
@@ -446,6 +463,7 @@ impl EventPresentations {
             .collect();
         if ids.is_empty() {
             return Self {
+                resolutions,
                 events: HashMap::new(),
                 local_fallback: EventPresentationUnavailableReason::Missing,
                 federated_fallback: EventPresentationUnavailableReason::Missing,
@@ -495,6 +513,7 @@ impl EventPresentations {
         };
 
         Self {
+            resolutions,
             events,
             local_fallback,
             federated_fallback,
@@ -529,9 +548,37 @@ impl EventPresentations {
         }
     }
 
+    pub(crate) fn resolution_by(&self, message: &Message) -> Option<QuestionResolution> {
+        self.resolutions.get(&message.message_id).cloned()
+    }
+
     pub(crate) fn enrich(&self, message: &Message) -> super::wire::EnrichedMessage {
         super::wire::EnrichedMessage::new(message, self)
     }
+}
+
+async fn load_resolutions(
+    db: &Database,
+    messages: &[&Message],
+) -> HashMap<String, QuestionResolution> {
+    let candidates: Vec<&str> = messages
+        .iter()
+        .filter(|message| match message.message_type {
+            MessageType::User | MessageType::System => true,
+            MessageType::Agent
+            | MessageType::Tool
+            | MessageType::Error
+            | MessageType::Continuation
+            | MessageType::Skill => false,
+        })
+        .map(|message| message.message_id.as_str())
+        .collect();
+    db.question_resolutions(&candidates)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "question resolution lookup failed; asks render as closed");
+            HashMap::new()
+        })
 }
 
 pub(crate) async fn enrich_messages(

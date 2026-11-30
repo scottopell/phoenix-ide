@@ -618,7 +618,7 @@ export type ConversationState =
   | ({ type: 'cancelling_tool'; tool_use_id: string; skipped_tools: ToolCall[] } & ToolRoundState)
   | { type: 'cancelling_sub_agents'; pending: PendingSubAgent[] }
   | { type: 'awaiting_task_approval'; title: string; priority: string; plan: string }
-  | { type: 'awaiting_user_response'; questions: UserQuestion[]; request_id?: string }
+  | { type: 'awaiting_user_response'; questions: UserQuestion[]; request_id?: string; ask_message_id?: string }
   | { type: 'context_exhausted'; summary: string }
   | { type: 'handed_off'; successor_conv_id: string }
   | { type: 'client_decode_error'; message: string }
@@ -718,6 +718,7 @@ export interface ToolCall {
 export type { InputOrigin } from './generated/InputOrigin';
 import type { InputOrigin } from './generated/InputOrigin';
 import type { EventPresentation } from './generated/EventPresentation';
+import type { QuestionResolution } from './generated/QuestionResolution';
 export type { EventPresentation } from './generated/EventPresentation';
 
 export interface Message {
@@ -728,6 +729,8 @@ export interface Message {
   /** Synthetic UI messages may lack origin; authoritative wire messages require it. */
   origin?: InputOrigin;
   event_presentation: EventPresentation | null;
+  /** The blocking question this message settled. Synthetic UI messages settle none. */
+  question_resolution?: QuestionResolution | null;
   type?: string; // legacy
   content: MessageContent;
   display_data?: ImageData | Record<string, unknown> | null; // For tool results with images (e.g., screenshots)

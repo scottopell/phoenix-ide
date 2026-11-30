@@ -1724,6 +1724,7 @@ mod tests {
             .update_conversation_state(
                 &conv.id,
                 &ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: vec![UserQuestion {
                         header: "Repo".into(),
                         question: "Which repository?".into(),

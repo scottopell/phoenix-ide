@@ -135,6 +135,11 @@ enum AuthoritativeEffect {
         marker: &'static str,
         message_id: String,
     },
+    SettleQuestion {
+        ask: phoenix_core::domain::db_schema::AskReference,
+        message_id: String,
+        settlement: crate::state_machine::effect::QuestionSettlement,
+    },
     PersistSubAgentResults {
         results: Vec<SubAgentResult>,
         spawn_tool_id: Option<String>,
@@ -325,6 +330,15 @@ impl ClassifiedEffect {
                     results,
                 }))
             }
+            Effect::SettleQuestion {
+                ask,
+                message_id,
+                settlement,
+            } => Self::Authoritative(Box::new(AuthoritativeEffect::SettleQuestion {
+                ask,
+                message_id,
+                settlement,
+            })),
             Effect::PersistHiddenSystemMarker { marker, message_id } => {
                 Self::Authoritative(Box::new(AuthoritativeEffect::PersistHiddenSystemMarker {
                     marker,
@@ -5046,6 +5060,15 @@ where
                     return Err(error);
                 }
             }
+            // An accepted reply supersedes a dismissal whose settlement did not
+            // commit, so that dismissal owes nothing any more.
+            if matches!(
+                terminal_event,
+                Event::UserQuestionResponse { .. } | Event::UserQuestionDismissed { .. }
+            ) {
+                self.pending_direct_turn_terminal = None;
+                self.terminal_transition_retry = None;
+            }
             self.classify_active_direct_turn_terminal(&terminal_event, &result.new_state);
             self.pending_sub_agent_acceptance
                 .clone_from(&accepted_sub_agent);
@@ -5477,7 +5500,12 @@ where
                     Effect::CompleteCreation { .. } | Effect::MaterializeCreation { .. }
                 )
             });
+            let will_settle_question = result
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SettleQuestion { .. }));
             let publish = state_changed
+                && !will_settle_question
                 && !authority.requires_committed_state()
                 && !will_drain_from_idle
                 && !will_commit_steering_drain
@@ -5654,6 +5682,10 @@ where
                 }
                 let is_new_turn_input = match &effect {
                     Effect::PersistUserInputMessage { .. } => true,
+                    Effect::SettleQuestion { settlement, .. } => matches!(
+                        settlement,
+                        crate::state_machine::effect::QuestionSettlement::Answered { .. }
+                    ),
                     Effect::PersistMessage { message_id, .. } => {
                         ordinary_input_id == Some(message_id.as_str())
                     }
@@ -5685,6 +5717,7 @@ where
                     state_committed = true;
                     continue;
                 }
+                let settles_question = matches!(effect, Effect::SettleQuestion { .. });
                 let is_steering_drain = matches!(effect, Effect::CommitSteeringDrain { .. });
                 let is_sub_agent_result_persist =
                     matches!(effect, Effect::PersistSubAgentResults { .. });
@@ -5964,6 +5997,7 @@ where
                 }
                 let effect_result = match effect_result {
                     Ok(effect_result) => {
+                        let is_state_persist = is_state_persist || settles_question;
                         if is_state_persist {
                             if let Some(scope) = &mut self.required_settlement_authority {
                                 scope.record_parent_state_commit();
@@ -5984,7 +6018,16 @@ where
                         return Err(error);
                     }
                     Err(error)
+                        if settles_question
+                            && self.recovery_disposition
+                                == RuntimeRecoveryDisposition::RecreateFromDatabase =>
+                    {
+                        self.install_live_state(old_state, old_state_updated_at, false)?;
+                        return Err(error);
+                    }
+                    Err(error)
                         if is_state_persist
+                            || settles_question
                             || is_steering_drain
                             || is_sub_agent_result_persist
                             || ((terminal_subagent_transition
@@ -6189,7 +6232,10 @@ where
             }
             let is_authoritative_persist =
                 matches!(effect, Effect::PersistAuthoritativeUserMessage { .. });
-            let is_checkpoint = matches!(effect, Effect::PersistCheckpoint { .. });
+            let is_checkpoint = matches!(
+                effect,
+                Effect::PersistCheckpoint { .. } | Effect::SettleQuestion { .. }
+            );
             let is_steering_drain = matches!(effect, Effect::CommitSteeringDrain { .. });
             let is_private_state_persist = matches!(effect, Effect::PersistState)
                 && (authority.requires_committed_state() || suppress_intermediate_state_change);
@@ -6228,6 +6274,9 @@ where
                         }
                     }
                     effect_result
+                }
+                Err(error) if error.starts_with("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED:") => {
+                    return Err(error);
                 }
                 Err(error) => {
                     let failed_state = self.state.clone();
@@ -6431,6 +6480,119 @@ where
                     self.state_updated_at,
                 );
         }
+        Ok(None)
+    }
+
+    /// Commit the settling message, its resolution and the new state together,
+    /// then publish. A dismissal that ends the active direct turn terminalizes
+    /// it in the same transaction.
+    async fn settle_question_effect(
+        &mut self,
+        ask: phoenix_core::domain::db_schema::AskReference,
+        message_id: String,
+        settlement: crate::state_machine::effect::QuestionSettlement,
+        admitted: &mut crate::runtime::AdmittedOperation,
+    ) -> Result<Option<Event>, String> {
+        use crate::state_machine::effect::QuestionSettlement;
+        use phoenix_core::domain::db_schema::{InputOrigin, QuestionOutcome};
+        use phoenix_db::{workflow::LocalAuthorityResult, QuestionSettlementOutcome};
+
+        let (content, display_data, origin, outcome) = match settlement {
+            QuestionSettlement::Answered { content, origin } => {
+                (content, None, origin, QuestionOutcome::Answered)
+            }
+            QuestionSettlement::Dismissed { marker } => (
+                MessageContent::system(marker),
+                Some(serde_json::json!({ "hidden": true })),
+                InputOrigin::SystemGenerated,
+                QuestionOutcome::Dismissed,
+            ),
+        };
+        // What this settlement writes follows from its own outcome. Nothing is
+        // read from fields an earlier, failed settlement may have left behind,
+        // and what it leaves behind is discarded here.
+        self.pending_provider_replay_update = None;
+        let (replay_update, terminal) = match outcome {
+            QuestionOutcome::Answered => (None, None),
+            QuestionOutcome::Dismissed => (
+                Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear),
+                self.active_direct_turn
+                    .as_deref()
+                    .cloned()
+                    .zip(self.pending_direct_turn_terminal.as_deref().cloned()),
+            ),
+        };
+        let ends_turn = terminal.is_some();
+        let write = crate::runtime::traits::QuestionSettlementWrite {
+            message: crate::db::Message {
+                message_id,
+                conversation_id: self.context.conversation_id.clone(),
+                sequence_id: self.broadcast_tx.next_seq(),
+                message_type: content.message_type(),
+                content,
+                origin,
+                display_data,
+                usage_data: None,
+                created_at: Utc::now(),
+            },
+            ask,
+            outcome,
+            state: self.state.clone(),
+            state_updated_at: self.state_updated_at,
+            replay_update,
+            terminal,
+        };
+        match self.storage.settle_question(&write).await {
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::Committed) => {}
+            LocalAuthorityResult::DurableFactEstablished(
+                QuestionSettlementOutcome::NotCommitted(error),
+            ) => return Err(error),
+            LocalAuthorityResult::DurableFactEstablished(QuestionSettlementOutcome::NotWaiting) => {
+                // Memory waits on a question the database does not: rebuild from it.
+                self.pending_direct_turn_terminal = None;
+                self.recovery_disposition = RuntimeRecoveryDisposition::RecreateFromDatabase;
+                // The rebuilt runtime announces nothing, so clients learn here
+                // that the question they show is no longer pending.
+                match self
+                    .storage
+                    .get_state_snapshot(&self.context.conversation_id)
+                    .await
+                {
+                    Ok(snapshot) => {
+                        let presentation_mode = snapshot.state.presentation_mode().to_string();
+                        let _ = self
+                            .broadcast_tx
+                            .admitted_publication(admitted)
+                            .state_change(
+                                snapshot.state,
+                                presentation_mode,
+                                snapshot.state_updated_at,
+                            );
+                    }
+                    Err(error) => tracing::warn!(
+                        conv_id = %self.context.conversation_id,
+                        %error,
+                        "could not publish the persisted state of a refused settlement"
+                    ),
+                }
+                return Err("the conversation no longer waits on this question".to_string());
+            }
+            LocalAuthorityResult::DurableFactUnclassified => {
+                self.local_terminal_authority = LocalTerminalAuthority::Fatal;
+                return Err("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED:question_settlement".to_string());
+            }
+        }
+        if ends_turn {
+            self.active_direct_turn = None;
+            self.pending_direct_turn_terminal = None;
+            self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
+            self.direct_turn_cancellation_initiated = false;
+            self.settle_turn_span();
+        }
+        let _ = self
+            .broadcast_tx
+            .admitted_publication(admitted)
+            .persisted_message(write.message);
         Ok(None)
     }
 
@@ -9272,6 +9434,15 @@ where
                     }
                 }
                 Ok(None)
+            }
+
+            AuthoritativeEffect::SettleQuestion {
+                ask,
+                message_id,
+                settlement,
+            } => {
+                self.settle_question_effect(ask, message_id, settlement, admitted)
+                    .await
             }
 
             AuthoritativeEffect::PersistHiddenSystemMarker { marker, message_id } => {
@@ -20212,6 +20383,321 @@ mod authoritative_user_message_effect_tests {
             MessageContent::system("Task rejected.")
         );
         assert_eq!(storage.recorded_settle_active_direct_turn_calls().len(), 1);
+    }
+
+    fn pending_question() -> (
+        ConvState,
+        Option<crate::state_machine::state::QuestionRequestId>,
+    ) {
+        let request_authority = crate::state_machine::state::QuestionRequestAuthority::new();
+        let request_id = request_authority.request_id().cloned();
+        let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask".to_string()),
+            questions: vec![],
+            tool_use_id: "tool".to_string(),
+            request_authority,
+        };
+        (state, request_id)
+    }
+
+    type Settled =
+        phoenix_db::workflow::LocalAuthorityResult<phoenix_db::QuestionSettlementOutcome>;
+
+    fn not_committed() -> Settled {
+        Settled::DurableFactEstablished(phoenix_db::QuestionSettlementOutcome::NotCommitted(
+            "injected question settlement failure".to_string(),
+        ))
+    }
+
+    fn settle_next(storage: &InMemoryStorage, outcome: Settled) {
+        storage
+            .settle_question_outcomes
+            .lock()
+            .unwrap()
+            .push_back(outcome);
+    }
+
+    fn answer(request_id: Option<crate::state_machine::state::QuestionRequestId>) -> Event {
+        Event::UserQuestionResponse {
+            source: None,
+            request_id,
+            answers: std::collections::HashMap::new(),
+            annotations: None,
+        }
+    }
+
+    fn published_message_or_state(
+        rx: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+    ) -> Vec<&'static str> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                SseEvent::Message { .. } => Some("message"),
+                SseEvent::StateChange { .. } => Some("state"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn answers_publish_only_after_their_settlement_commits() {
+        use phoenix_core::domain::db_schema::InputOrigin;
+
+        for origin in [
+            InputOrigin::UserApi,
+            InputOrigin::InternalConversation {
+                product_conversation_id:
+                    phoenix_core::domain::product_conversation::ProductConversationId::parse(
+                        "coordinator",
+                    )
+                    .unwrap(),
+                transcript_id: "coordinator-transcript".to_string(),
+                source_call: None,
+            },
+        ] {
+            let (mut rt, storage, mut rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            let (state, request_id) = pending_question();
+            rt.state = state.clone();
+            let event = || Event::UserQuestionResponse {
+                source: Some(phoenix_core::domain::sm_event::QuestionAnswerSource {
+                    message_id: "answer".to_string(),
+                    origin: origin.clone(),
+                }),
+                request_id: request_id.clone(),
+                answers: std::collections::HashMap::new(),
+                annotations: None,
+            };
+
+            settle_next(&storage, not_committed());
+            assert!(rt.process_event(event()).await.is_err());
+            assert_eq!(rt.state, state);
+            assert!(storage.recorded_messages().is_empty());
+            assert!(!published_message_or_state(&mut rx).contains(&"message"));
+
+            rt.process_event(event()).await.unwrap();
+            {
+                let writes = storage.question_settlements.lock().unwrap();
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].message.origin, origin);
+                assert_eq!(writes[0].ask.message_id.as_deref(), Some("ask"));
+                assert_eq!(writes[0].state, ConvState::LlmRequesting { attempt: 1 });
+            }
+            let published = published_message_or_state(&mut rx);
+            assert_eq!(published.first(), Some(&"message"));
+            assert!(published.contains(&"state"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dismissal_ends_the_active_turn_with_its_settlement_or_not_at_all() {
+        let (mut rt, storage, mut rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        let turn = crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(27),
+            generation: 0,
+        };
+        storage.set_active_direct_turn(Some(turn.clone()));
+        rt.active_direct_turn = Some(Box::new(turn.clone()));
+        let (state, request_id) = pending_question();
+        rt.state = state.clone();
+        settle_next(&storage, not_committed());
+
+        assert!(rt
+            .process_event(Event::UserQuestionDismissed { request_id })
+            .await
+            .is_err());
+        assert_eq!(rt.state, state);
+        assert!(rt.terminal_transition_retry.is_some());
+        assert!(storage.recorded_messages().is_empty());
+        assert!(published_message_or_state(&mut rx).is_empty());
+
+        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        rt.retry_terminal_transition().await;
+
+        assert!(matches!(rt.state, ConvState::Idle));
+        assert!(rt.active_direct_turn.is_none());
+        assert!(rt.terminal_transition_retry.is_none());
+        let writes = storage.question_settlements.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0].replay_update,
+            Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear)
+        );
+        assert_eq!(
+            writes[0].terminal,
+            Some((
+                turn,
+                crate::runtime::traits::ActiveDirectTurnTerminal::Completed
+            ))
+        );
+        assert!(storage
+            .recorded_settle_active_direct_turn_calls()
+            .is_empty());
+        assert_eq!(
+            published_message_or_state(&mut rx).first(),
+            Some(&"message")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_supersedes_a_dismissal_whose_settlement_failed() {
+        for (has_turn, answer_fails_first) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let (mut rt, storage, _rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            let turn = crate::runtime::traits::ActiveDirectTurn {
+                turn_id: phoenix_workflow::TurnAuthorityId(27),
+                generation: 0,
+            };
+            if has_turn {
+                storage.set_active_direct_turn(Some(turn.clone()));
+                rt.active_direct_turn = Some(Box::new(turn));
+            }
+            let (state, request_id) = pending_question();
+            rt.state = state.clone();
+            settle_next(&storage, not_committed());
+            assert!(rt
+                .process_event(Event::UserQuestionDismissed {
+                    request_id: request_id.clone()
+                })
+                .await
+                .is_err());
+            assert_eq!(rt.terminal_transition_retry.is_some(), has_turn);
+
+            if answer_fails_first {
+                settle_next(&storage, not_committed());
+                assert!(rt.process_event(answer(request_id.clone())).await.is_err());
+                assert_eq!(rt.state, state);
+                assert!(rt.terminal_transition_retry.is_none());
+                assert!(rt.pending_direct_turn_terminal.is_none());
+            }
+            rt.process_event(answer(request_id)).await.unwrap();
+
+            tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+            rt.retry_terminal_transition().await;
+            assert!(!matches!(rt.state, ConvState::Idle), "{:?}", rt.state);
+            assert_eq!(rt.active_direct_turn.is_some(), has_turn);
+            assert_eq!(rt.pending_provider_replay_update, None);
+            let writes = storage.question_settlements.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(
+                writes[0].outcome,
+                phoenix_core::domain::db_schema::QuestionOutcome::Answered
+            );
+            assert_eq!(writes[0].terminal, None);
+            assert_eq!(
+                writes[0].replay_update, None,
+                "{has_turn} {answer_fails_first}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_answer_does_not_drop_the_owed_dismissal() {
+        let (mut rt, storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        let turn = crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(27),
+            generation: 0,
+        };
+        rt.active_direct_turn = Some(Box::new(turn));
+        let (state, request_id) = pending_question();
+        rt.state = state;
+        settle_next(&storage, not_committed());
+        assert!(rt
+            .process_event(Event::UserQuestionDismissed { request_id })
+            .await
+            .is_err());
+        assert!(rt.process_event(answer(None)).await.is_err());
+        assert!(rt.terminal_transition_retry.is_some());
+        assert!(rt.pending_direct_turn_terminal.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unclassified_settlement_fails_stop_without_publishing() {
+        for dismiss in [false, true] {
+            let (mut rt, storage, mut rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            if dismiss {
+                rt.active_direct_turn = Some(Box::new(crate::runtime::traits::ActiveDirectTurn {
+                    turn_id: phoenix_workflow::TurnAuthorityId(27),
+                    generation: 0,
+                }));
+            }
+            let (state, request_id) = pending_question();
+            rt.state = state;
+            settle_next(&storage, Settled::DurableFactUnclassified);
+            let event = if dismiss {
+                Event::UserQuestionDismissed { request_id }
+            } else {
+                answer(request_id)
+            };
+            let error = rt.process_event(event).await.unwrap_err();
+            assert!(error.starts_with("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED:"));
+            assert_eq!(rt.local_terminal_authority, LocalTerminalAuthority::Fatal);
+            assert!(rt.terminal_transition_retry.is_none());
+            assert!(published_message_or_state(&mut rx).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_settlement_rebuilds_the_runtime_instead_of_retrying() {
+        for dismiss in [false, true] {
+            let (mut rt, storage, mut rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            if dismiss {
+                rt.active_direct_turn = Some(Box::new(crate::runtime::traits::ActiveDirectTurn {
+                    turn_id: phoenix_workflow::TurnAuthorityId(27),
+                    generation: 0,
+                }));
+            }
+            let (state, request_id) = pending_question();
+            rt.state = state;
+            storage
+                .update_state(
+                    &rt.context.conversation_id,
+                    &ConvState::LlmRequesting { attempt: 3 },
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            settle_next(
+                &storage,
+                Settled::DurableFactEstablished(phoenix_db::QuestionSettlementOutcome::NotWaiting),
+            );
+            let event = if dismiss {
+                Event::UserQuestionDismissed { request_id }
+            } else {
+                answer(request_id)
+            };
+            assert!(rt.process_event(event).await.is_err());
+            assert_eq!(
+                rt.recovery_exit_disposition(),
+                Some(RuntimeExitDisposition::RecreateFromDatabase)
+            );
+            assert!(rt.terminal_transition_retry.is_none());
+            let published: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    SseEvent::StateChange { state, .. } => Some(state),
+                    SseEvent::Message { .. } => panic!("a refused settlement has no message"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(published, [ConvState::LlmRequesting { attempt: 3 }]);
+        }
     }
 
     #[tokio::test]
@@ -31291,6 +31777,7 @@ mod steer_drain_detector_tests {
                 reviewed_proposal: None,
             },
             ConvState::AwaitingUserResponse {
+                ask_message_id: None,
                 questions: vec![],
                 tool_use_id: "question".into(),
                 request_authority: crate::state_machine::state::QuestionRequestAuthority::new(),

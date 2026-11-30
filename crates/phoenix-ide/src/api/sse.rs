@@ -350,7 +350,9 @@ async fn project_sse_wire(
         SseStreamAudience::Authenticated => {
             EventPresentations::load(db, event_messages(&event)).await
         }
-        SseStreamAudience::SharedTranscript => EventPresentations::redacted(),
+        SseStreamAudience::SharedTranscript => {
+            EventPresentations::load_shared(db, event_messages(&event)).await
+        }
     };
     SseWireEvent::with_presentations(event, &presentations)
 }

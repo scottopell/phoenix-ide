@@ -4725,6 +4725,7 @@ mod product_creation_tests {
         for (state, expected) in [
             (
                 ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: Vec::new(),
                     tool_use_id: "initial-question".into(),
                     request_authority:

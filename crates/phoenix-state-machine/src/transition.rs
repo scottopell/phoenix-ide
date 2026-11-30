@@ -11,7 +11,7 @@
 //! REQ-BED-005: Cancellation Handling
 //! REQ-BED-006: Error Recovery
 
-use super::effect::{compute_bash_display_data, CheckpointData};
+use super::effect::{compute_bash_display_data, CheckpointData, QuestionSettlement};
 use super::event::{
     CancelCause, CoreEvent, ParentEvent, ParentOnlyEvent, SubAgentEvent, SubAgentOnlyEvent,
 };
@@ -25,7 +25,7 @@ use super::state::{
 };
 use super::{ConvContext, ConvState, Effect, Event};
 use phoenix_core::domain::conversation_goal::ToolRoundResult;
-use phoenix_core::domain::db_schema::{ErrorKind, ToolResult, UsageData};
+use phoenix_core::domain::db_schema::{AskReference, ErrorKind, ToolResult, UsageData};
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::mode_context::ModeContext;
 use phoenix_core::domain::retry_policy::{
@@ -2531,6 +2531,7 @@ fn creation_provisioned_transition(
             | Effect::PersistForkProposal { .. }
             | Effect::ResolveTask { .. }
             | Effect::PersistUserInputMessage { .. }
+            | Effect::SettleQuestion { .. }
             | Effect::CommitSteeringDrain { .. } => {}
         }
     }
@@ -2732,14 +2733,24 @@ pub fn transition_parent(
 
         (
             ParentState::AwaitingUserResponse {
-                request_authority, ..
+                ask_message_id,
+                tool_use_id,
+                request_authority,
+                ..
             },
             ParentEvent::Parent(ParentOnlyEvent::UserQuestionDismissed { request_id }),
         ) if request_authority.matches_submitted(request_id.as_ref()) => Ok(
             ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
-                .with_effect(Effect::PersistHiddenSystemMarker {
-                    marker: USER_QUESTION_DISMISSED_MARKER,
+                .with_effect(Effect::SettleQuestion {
+                    ask: AskReference {
+                        message_id: ask_message_id.clone(),
+                        tool_use_id: tool_use_id.clone(),
+                        request_authority: request_authority.clone(),
+                    },
                     message_id: uuid::Uuid::new_v4().to_string(),
+                    settlement: QuestionSettlement::Dismissed {
+                        marker: USER_QUESTION_DISMISSED_MARKER,
+                    },
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change()),
@@ -2748,8 +2759,9 @@ pub fn transition_parent(
         (
             ParentState::AwaitingUserResponse {
                 questions,
+                ask_message_id,
+                tool_use_id,
                 request_authority,
-                ..
             },
             ParentEvent::Parent(ParentOnlyEvent::UserQuestionResponse {
                 source,
@@ -2780,16 +2792,23 @@ pub fn transition_parent(
                 ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting {
                     attempt: 1,
                 }))
-                .with_effect(Effect::PersistUserInputMessage {
-                    content: phoenix_core::domain::db_schema::MessageContent::user(user_text),
+                .with_effect(Effect::SettleQuestion {
+                    ask: AskReference {
+                        message_id: ask_message_id.clone(),
+                        tool_use_id: tool_use_id.clone(),
+                        request_authority: request_authority.clone(),
+                    },
                     message_id: source.as_ref().map_or_else(
                         || uuid::Uuid::new_v4().to_string(),
                         |s| s.message_id.clone(),
                     ),
-                    origin: source
-                        .map_or(phoenix_core::domain::db_schema::InputOrigin::UserApi, |s| {
-                            s.origin
-                        }),
+                    settlement: QuestionSettlement::Answered {
+                        content: phoenix_core::domain::db_schema::MessageContent::user(user_text),
+                        origin: source
+                            .map_or(phoenix_core::domain::db_schema::InputOrigin::UserApi, |s| {
+                                s.origin
+                            }),
+                    },
                 })
                 .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change())
@@ -3488,12 +3507,14 @@ pub fn transition_parent(
                     Some(usage_data),
                     display_data,
                 );
+                let ask_message_id = assistant_message.message_id.clone();
                 let checkpoint = CheckpointData::tool_round(assistant_message, vec![tool_result])?;
 
                 return Ok(
                     ParentTransitionResult::new(ParentState::AwaitingUserResponse {
                         questions: input.questions,
                         tool_use_id: tool.id.clone(),
+                        ask_message_id: Some(ask_message_id),
                         request_authority:
                             phoenix_core::domain::sm_state::QuestionRequestAuthority::new(),
                     })
@@ -8861,8 +8882,11 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(result.new_state, ConvState::AwaitingUserResponse { .. }),
-            "Should go to AwaitingUserResponse, got {:?}",
+            matches!(
+                &result.new_state,
+                ConvState::AwaitingUserResponse { ask_message_id: Some(id), .. } if id == "test-req-id"
+            ),
+            "Should await the persisted asking message, got {:?}",
             result.new_state
         );
 
@@ -8973,7 +8997,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(answered.effects.iter().any(|effect|matches!(effect,Effect::PersistUserInputMessage {message_id,origin:phoenix_core::domain::db_schema::InputOrigin::SlackGateway {request_id},..} if message_id=="slack-answer-input" && request_id=="slack-answer-request")));
+        assert!(answered.effects.iter().any(|effect|matches!(effect,Effect::SettleQuestion {message_id,settlement:QuestionSettlement::Answered {origin:phoenix_core::domain::db_schema::InputOrigin::SlackGateway {request_id},..},..} if message_id=="slack-answer-input" && request_id=="slack-answer-request")));
         assert!(matches!(
             answered.new_state,
             ConvState::LlmRequesting { attempt: 1 }
@@ -9399,6 +9423,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask-message".to_string()),
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9432,11 +9457,14 @@ mod tests {
 
         // User answers are persisted with explicit user-input provenance.
         assert!(
-            result
-                .effects
-                .iter()
-                .any(|e| matches!(e, Effect::PersistUserInputMessage { .. })),
-            "Should have explicit user-input persistence effect for answers"
+            result.effects.iter().any(|e| matches!(
+                e,
+                Effect::SettleQuestion { ask, settlement: QuestionSettlement::Answered { .. }, .. }
+                    if ask.message_id.as_deref() == Some("ask-message")
+                        && ask.tool_use_id == "tool-auq-1"
+            )),
+            "the answer input resolves the ask: {:?}",
+            result.effects
         );
         assert!(
             result
@@ -9454,6 +9482,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask-message".to_string()),
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9491,8 +9520,9 @@ mod tests {
         .unwrap();
 
         let persisted = result.effects.iter().find_map(|effect| {
-            if let Effect::PersistUserInputMessage {
-                content, origin: o, ..
+            if let Effect::SettleQuestion {
+                settlement: QuestionSettlement::Answered { content, origin: o },
+                ..
             } = effect
             {
                 Some((content.clone(), o.clone()))
@@ -9517,6 +9547,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: Some("ask-message".to_string()),
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9540,6 +9571,17 @@ mod tests {
             matches!(result.new_state, ConvState::Idle),
             "Dismiss should return to Idle so the user can type a message, got {:?}",
             result.new_state
+        );
+
+        assert!(
+            result.effects.iter().any(|e| matches!(
+                e,
+                Effect::SettleQuestion { ask, settlement: QuestionSettlement::Dismissed { .. }, .. }
+                    if ask.message_id.as_deref() == Some("ask-message")
+                        && ask.tool_use_id == "tool-auq-1"
+            )),
+            "the dismissal marker resolves the ask: {:?}",
+            result.effects
         );
 
         assert!(
@@ -9572,6 +9614,7 @@ mod tests {
         use crate::state::UserQuestion;
 
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),
@@ -9609,6 +9652,7 @@ mod tests {
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
+            ask_message_id: None,
             questions: vec![UserQuestion {
                 question: "Which library?".to_string(),
                 header: "Dependencies".to_string(),

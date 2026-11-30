@@ -10927,6 +10927,7 @@ mod tests {
             (
                 "question",
                 ConvState::AwaitingUserResponse {
+                    ask_message_id: None,
                     questions: Vec::new(),
                     tool_use_id: "question-tool".to_string(),
                     request_authority:
