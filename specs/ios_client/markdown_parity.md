@@ -108,6 +108,7 @@ The native parser is pulldown-cmark; the web's is micromark. They differ on:
   blank lines.
 - A fence left open inside a list item: the native text keeps a trailing newline.
 - A list item whose task marker is followed by a table: a paragraph on the web.
-- An email address with a one-letter top-level domain: text on the web.
+- An email address with a one-letter top-level domain: text natively. The web links
+  it only in a message that has other GFM syntax.
 
 Disclosures are shown as source where the native recognizer does not accept them.

@@ -99,5 +99,6 @@
 {"name":"ordinary-22","source":"- a\n\n- b","blocks":[{"kind":"list","start":null,"items":[{"task":null,"blocks":[{"kind":"paragraph","content":{"text":"a","spans":[]}}]},{"task":null,"blocks":[{"kind":"paragraph","content":{"text":"b","spans":[]}}]}]}]},
 {"name":"ordinary-23","source":"<div>\nraw\n</div>\n\na <b>x</b>","blocks":[{"kind":"source","text":"<div>\nraw\n</div>"},{"kind":"paragraph","content":{"text":"a <b>x</b>","spans":[]}}]},
 {"name":"ordinary-24","source":"[j](javascript:x) [t](tel:1) [m](mailto:a@b.co) [r](foo/bar)","blocks":[{"kind":"paragraph","content":{"text":"j t m r","spans":[[0,1,"","javascript:x"],[2,3,"","tel:1"],[4,5,"","mailto:a@b.co"],[6,7,"","foo/bar"]]}}]},
-{"name":"ordinary-25","source":"(https://x.y/a(b)) www.x.y. https://x.y?a=1&b=2!","blocks":[{"kind":"paragraph","content":{"text":"(https://x.y/a(b)) www.x.y. https://x.y?a=1&b=2!","spans":[[1,17,"","https://x.y/a(b)"],[19,26,"","http://www.x.y"],[28,47,"","https://x.y?a=1&b=2"]]}}]}
+{"name":"ordinary-25","source":"(https://x.y/a(b)) www.x.y. https://x.y?a=1&b=2!","blocks":[{"kind":"paragraph","content":{"text":"(https://x.y/a(b)) www.x.y. https://x.y?a=1&b=2!","spans":[[1,17,"","https://x.y/a(b)"],[19,26,"","http://www.x.y"],[28,47,"","https://x.y?a=1&b=2"]]}}]},
+{"name":"email-one-letter-domain","source":"a\nb@c.d","blocks":[{"kind":"paragraph","content":{"text":"a b@c.d","spans":[]}}]}
 ]

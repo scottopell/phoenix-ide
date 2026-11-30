@@ -102,7 +102,9 @@ fn emails(text: &str, from: usize, to: usize) -> Vec<Found> {
             end = next;
         }
         let last = end.checked_sub(1).and_then(|i| bytes.get(i)).copied();
-        let ends_well = last.is_some_and(|b| b.is_ascii_alphabetic());
+        let label = scan_back(bytes, end, word);
+        // The web links no address whose last label is one character.
+        let ends_well = last.is_some_and(|b| b.is_ascii_alphabetic()) && end - label > 1;
         // The match may start at any boundary inside the run; the first is leftmost.
         if dots > 0 && ends_well && email_boundary_before(text, run_start) {
             found.push(Found {
@@ -124,6 +126,13 @@ fn scan(bytes: &[u8], from: usize, accept: impl Fn(u8) -> bool) -> usize {
         .get(from..)
         .and_then(|rest| rest.iter().position(|&b| !accept(b)))
         .map_or(bytes.len(), |offset| from + offset)
+}
+
+fn scan_back(bytes: &[u8], end: usize, accept: impl Fn(u8) -> bool) -> usize {
+    bytes
+        .get(..end)
+        .and_then(|head| head.iter().rposition(|&b| !accept(b)))
+        .map_or(0, |at| at + 1)
 }
 
 fn starts_with_ignore_case(bytes: &[u8], prefix: &[u8]) -> bool {
@@ -215,6 +224,7 @@ mod tests {
             "a@b",
             "/a@b.co",
             "a@b.c0",
+            "b@c.d",
         ] {
             assert!(links(text).is_empty(), "{text}");
         }
