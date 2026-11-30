@@ -8,10 +8,11 @@ import { VoicePermission } from './VoiceInput/VoicePermission';
 import type { ComposerFocusRequest, ComposerQuickAction, InputAreaHandle } from './InputArea';
 import type { ConversationState, Message, SkillEntry } from '../api';
 import { api } from '../api';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { ExpansionError } from '../api';
+import { setTestViewportWidth } from '../testFixtures/viewport';
 import type { FileAttachment, ImageData } from '../api';
 import type { ComponentProps } from 'react';
 
@@ -75,6 +76,9 @@ async function rejectExpansion(pending: ReturnType<typeof deferredSend>) {
 }
 
 describe('editable annotation cards', () => {
+  beforeEach(() => setTestViewportWidth(1440));
+  afterEach(() => setTestViewportWidth(1024));
+
   const source = { messageId: 'answer', sequenceId: 2, occurrenceToken: 'earlier:answer', quote: 'Selected passage' };
 
   it('submits edited comments and preserves new draft work while that submission completes', async () => {

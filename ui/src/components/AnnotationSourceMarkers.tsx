@@ -3,15 +3,49 @@ import { createPortal } from 'react-dom';
 import type { DraftAnnotation } from '../conversation/AnnotationDraftStore';
 import { restoreReactionRange } from './reactionRange';
 
+const NUMBER_HEIGHT = 18;
+const MIN_NUMBER_HEIGHT = 10;
+const MARKER_GAP = 2;
+
 interface Marker {
   numbers: number[];
   left: number;
   top: number;
+  listed?: { numberHeight: number; height: number };
 }
 
-export function AnnotationSourceMarkers({ annotations, emphasizedId }: {
+/** Lays listed groups out inside `bounds`, tightening numbers before clipping the last ones. */
+function layOutListedMarkers(markers: Marker[], bounds: DOMRect): Marker[] {
+  const count = markers.reduce((total, marker) => total + marker.numbers.length, 0);
+  const available = bounds.height - (markers.length - 1) * MARKER_GAP;
+  const numberHeight = Math.max(MIN_NUMBER_HEIGHT, Math.min(NUMBER_HEIGHT, available / count));
+  const heightOf = (marker: Marker) => marker.numbers.length * numberHeight;
+  const ordered = markers.map(marker => ({ ...marker })).sort((a, b) => a.top - b.top);
+  const pushDown = () => {
+    let floor = bounds.top;
+    for (const marker of ordered) {
+      marker.top = Math.max(marker.top, floor);
+      floor = marker.top + heightOf(marker) + MARKER_GAP;
+    }
+  };
+  pushDown();
+  let ceiling = bounds.bottom;
+  for (const marker of ordered.toReversed()) {
+    marker.top = Math.min(marker.top, ceiling - heightOf(marker));
+    ceiling = marker.top - MARKER_GAP;
+  }
+  // Only groups that cannot all fit are still out of bounds here.
+  pushDown();
+  for (const marker of ordered) {
+    marker.listed = { numberHeight, height: Math.min(heightOf(marker), bounds.bottom - marker.top) };
+  }
+  return ordered.filter(marker => marker.listed!.height > 0);
+}
+
+export function AnnotationSourceMarkers({ annotations, emphasizedId, showAllNumbers = false }: {
   annotations: readonly DraftAnnotation[];
   emphasizedId: string | null;
+  showAllNumbers?: boolean;
 }) {
   const [markers, setMarkers] = useState<Marker[]>([]);
   const emphasized = annotations.find(annotation => annotation.id === emphasizedId);
@@ -51,7 +85,8 @@ export function AnnotationSourceMarkers({ annotations, emphasizedId }: {
         if (shared) shared.numbers.push(annotation.number);
         else next.push({ numbers: [annotation.number], left, top });
       }
-      setMarkers(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      const placed = showAllNumbers && bounds ? layOutListedMarkers(next, bounds) : next;
+      setMarkers(previous => JSON.stringify(previous) === JSON.stringify(placed) ? previous : placed);
     };
     const schedule = () => { if (!frame) frame = requestAnimationFrame(paint); };
     const observer = new MutationObserver(schedule);
@@ -73,13 +108,13 @@ export function AnnotationSourceMarkers({ annotations, emphasizedId }: {
       window.visualViewport?.removeEventListener('scroll', schedule);
       if (highlight && registry?.get('phoenix-focused-annotation') === highlight) registry.delete('phoenix-focused-annotation');
     };
-  }, [annotations, emphasizedId]);
+  }, [annotations, emphasizedId, showAllNumbers]);
 
   return createPortal(<div className="annotation-source-markers" aria-hidden="true">
     {markers.map(marker => {
       const active = emphasized && marker.numbers.includes(emphasized.number);
-      return <span key={marker.numbers.join(',')} className={`annotation-source-marker${active ? ' is-emphasized' : ''}`} style={{ left: marker.left, top: marker.top }} title={`Annotation${marker.numbers.length > 1 ? 's' : ''} ${marker.numbers.join(', ')}`}>
-        {active ? emphasized.number : marker.numbers[0]}{marker.numbers.length > 1 && <sup>+</sup>}
+      return <span key={marker.numbers.join(',')} className={`annotation-source-marker${showAllNumbers ? ' is-listed' : ''}${active ? ' is-emphasized' : ''}`} style={{ left: marker.left, top: marker.top, height: marker.listed?.height }} title={`Annotation${marker.numbers.length > 1 ? 's' : ''} ${marker.numbers.join(', ')}`}>
+        {showAllNumbers ? marker.numbers.map(number => <span key={number} style={{ lineHeight: `${marker.listed?.numberHeight ?? NUMBER_HEIGHT}px` }} className={`annotation-source-number${number === emphasized?.number ? ' is-emphasized' : ''}`}>{number}</span>) : <>{active ? emphasized.number : marker.numbers[0]}{marker.numbers.length > 1 && <sup>+</sup>}</>}
       </span>;
     })}
   </div>, document.body);

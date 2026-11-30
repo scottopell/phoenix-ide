@@ -50,6 +50,7 @@ function SeedAnnotationState({ state, composerScope }: { state: AnnotationDesign
     let cancelled = false;
     let seeded = false;
     let actionStarted = false;
+    let sheetRequested = false;
     let navigationComplete = false;
     let nativeSelectionReady = false;
     let selectedSource: ReactionSource | null = null;
@@ -125,6 +126,15 @@ function SeedAnnotationState({ state, composerScope }: { state: AnnotationDesign
         frame = requestAnimationFrame(settle);
         return;
       }
+      const compact = window.matchMedia('(max-width: 1024px)').matches;
+      if (compact && !sheetRequested && ['12-editing', '15-focused-annotation'].includes(state)) {
+        const chip = document.querySelector<HTMLButtonElement>('.draft-annotation-chip');
+        if (!chip) { frame = requestAnimationFrame(settle); return; }
+        sheetRequested = true;
+        chip.click();
+        frame = requestAnimationFrame(settle);
+        return;
+      }
       if (state === '12-editing') {
         if (!actionStarted) {
           const edit = document.querySelector<HTMLButtonElement>('[aria-label="Edit annotation 2"]');
@@ -156,8 +166,11 @@ function SeedAnnotationState({ state, composerScope }: { state: AnnotationDesign
       }
       if (['02-selected', '03-writing'].includes(state) && !pill) { frame = requestAnimationFrame(settle); return; }
       if (state === '04-discard' && !document.querySelector('.reaction-pill-confirmation')) { frame = requestAnimationFrame(settle); return; }
-      if (document.querySelectorAll('.draft-annotation').length !== draft.getSnapshot().length) { frame = requestAnimationFrame(settle); return; }
-      const geometry = JSON.stringify([...document.querySelectorAll('#input-area, .reaction-pill, .annotation-editor .selection-dialog__surface')].map(element => element.getBoundingClientRect().toJSON()));
+      const presented = compact
+        ? Number.parseInt(document.querySelector('.draft-annotation-chip-label')?.textContent ?? '0', 10)
+        : document.querySelectorAll('.draft-annotation').length;
+      if (presented !== draft.getSnapshot().length) { frame = requestAnimationFrame(settle); return; }
+      const geometry = JSON.stringify([...document.querySelectorAll('#input-area, .reaction-pill, .annotation-editor .selection-dialog__surface, .annotation-sheet .selection-dialog__surface')].map(element => element.getBoundingClientRect().toJSON()));
       if (geometry !== previousGeometry || document.fonts.status !== 'loaded') {
         previousGeometry = geometry;
         frame = requestAnimationFrame(settle);
