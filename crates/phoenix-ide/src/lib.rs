@@ -768,6 +768,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(path = %db_path, "Opening database");
     let db = open_database_with_migrations(&runtime_env, &mut startup).await?;
+    pool_flight_record::start(&db, runtime_env.data_dir());
     startup.enter("coordinator_home");
     coordinator_home::initialize(&db, &runtime_env)
         .await
@@ -1053,7 +1054,6 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     startup.enter("start_background_services");
-    pool_flight_record::start(&state.db, state.runtime_env.data_dir());
     if let Some(recorder) = resource_recorder {
         resource_flight_recorder::spawn_sampler(state.clone(), recorder);
     }
@@ -1277,6 +1277,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => tracing::warn!("browser sessions timed out closing at shutdown"),
     }
 
+    pool_flight_record::stop();
     hot_restart::maybe_perform_hot_restart();
 
     Ok(())

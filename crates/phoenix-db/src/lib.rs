@@ -10,7 +10,7 @@ use phoenix_core::domain::tool_round::{
 };
 
 mod pool_observer;
-pub use pool_observer::{ConnectionHolder, PoolObserver, PoolWindow};
+pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, PROBE};
 mod slack_gateway;
 pub use slack_gateway::*;
 mod close_foundation;
@@ -1780,22 +1780,25 @@ impl SteeringCapacityTestControl {
     }
 }
 
-/// `checked_out` asks the connection's worker for its identity, which proves
-/// liveness as sqlx's own pre-acquire ping would; the ping is off so an owner is
-/// recorded before its first await.
-fn observed_pool_options(observer: &PoolObserver) -> SqlitePoolOptions {
-    let acquired = observer.clone();
-    let released = observer.clone();
-    SqlitePoolOptions::new()
-        .test_before_acquire(false)
-        .before_acquire(move |conn, _meta| {
-            let observer = acquired.clone();
-            Box::pin(async move { observer.checked_out(conn).await.map(|()| true) })
+/// Gives each new connection its slot, freed when `SQLite` closes it.
+fn observe_connections(
+    options: SqlitePoolOptions,
+    observer: &PoolObserver,
+    collector: SqliteWorkloadCollector,
+) -> SqlitePoolOptions {
+    let observer = observer.clone();
+    options.after_connect(move |connection, _| {
+        let (observer, collector) = (observer.clone(), collector.clone());
+        Box::pin(async move {
+            let id = pool_observer::connection_id(connection).await?;
+            let slot = observer.opened(id);
+            sqlite_native_statement::install_native_statement_baseline_with_slot(
+                connection, collector, slot,
+            )
+            .await?;
+            observer.checked_out(connection).await
         })
-        .after_release(move |conn, _meta| {
-            let observer = released.clone();
-            Box::pin(async move { observer.returned(conn).await.map(|()| true) })
-        })
+    })
 }
 
 /// Tool-preparation reads admitted at once. A finished read's connection reaches
@@ -3716,20 +3719,12 @@ impl Database {
             .foreign_keys(true);
         let sqlite_workload_collector = SqliteWorkloadCollector::new();
         let pool_observer = PoolObserver::default();
-        let connect = observed_pool_options(&pool_observer)
-            .after_connect({
-                let sqlite_workload_collector = sqlite_workload_collector.clone();
-                let pool_observer = pool_observer.clone();
-                move |conn, _meta| {
-                    let sqlite_workload_collector = sqlite_workload_collector.clone();
-                    let pool_observer = pool_observer.clone();
-                    Box::pin(async move {
-                        install_native_statement_baseline(conn, sqlite_workload_collector).await?;
-                        pool_observer.checked_out(conn).await
-                    })
-                }
-            })
-            .connect_with(opts);
+        let connect = observe_connections(
+            pool_observer.pool_options(),
+            &pool_observer,
+            sqlite_workload_collector.clone(),
+        )
+        .connect_with(opts);
         let pool = startup.run("connect_and_configure_pool", connect).await?;
         // The DB (and its WAL sidecars) holds conversation history — command
         // output, secrets the agent saw. On a multi-user host the default umask

@@ -1,127 +1,178 @@
 //! Who owns each pool connection, and since when.
 //!
-//! `before_acquire` runs inside the acquiring task's poll, so the call stack at
-//! that moment names the operation. No SQL, parameters or row data are recorded.
+//! Storage is fixed: one slot per open connection, freed by that connection's own
+//! `SQLite` destructor, and one per acquire the pool can admit at once. Every
+//! critical section is a short scan of those arrays; nothing allocates, resolves
+//! symbols or waits. Operations are static labels, so no SQL, parameter or row
+//! data can be recorded.
 
-use sqlx::sqlite::SqliteConnection;
-use std::backtrace::Backtrace;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use sqlx::sqlite::{SqliteConnection, SqlitePoolOptions};
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-#[derive(Clone)]
-struct Checkout {
+/// The serving pool's size, which is what bounds the storage below.
+pub const MAX_CONNECTIONS: usize = 10;
+/// A replacement can open before the connection it replaces has finished closing.
+const SLOTS: usize = 2 * MAX_CONNECTIONS;
+
+/// Label of the watcher's own probe; not counted as work.
+pub const PROBE: &str = "pool_probe";
+pub const UNLABELED: &str = "unlabeled";
+
+tokio::task_local! {
+    static OPERATION: &'static str;
+}
+
+/// Names the pool checkouts made while `work` is polled. Spawned tasks do not
+/// inherit it.
+pub async fn operation<F: Future>(label: &'static str, work: F) -> F::Output {
+    OPERATION.scope(label, work).await
+}
+
+fn current_operation() -> &'static str {
+    OPERATION.try_with(|label| *label).unwrap_or(UNLABELED)
+}
+
+#[derive(Clone, Copy)]
+struct Hold {
     since: Instant,
-    task: Option<String>,
-    stack: Arc<Backtrace>,
+    operation: &'static str,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
-    /// Checked out, worker not yet answered: an unpolled acquire stays here.
-    Pending(u64),
-    Connection(usize),
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    /// Zero while free.
+    connection: usize,
+    generation: u64,
+    hold: Option<Hold>,
 }
 
-#[derive(Default)]
-struct State {
-    next: u64,
-    checkouts: HashMap<Key, Checkout>,
-    window: PoolWindow,
-}
-
-/// Checkouts taken and returned since the window was last taken.
-#[derive(Clone, Default)]
+/// Pool activity since the window was last taken. The probe is not counted.
+#[derive(Clone, Copy, Default)]
 pub struct PoolWindow {
     pub checkouts: u64,
+    pub unlabeled: u64,
     pub long_checkouts: u64,
     pub longest: Duration,
-    longest_stack: Option<Arc<Backtrace>>,
+    pub longest_operation: Option<&'static str>,
+    /// Checkouts with no slot to record them in.
+    pub untracked: u64,
 }
 
 impl PoolWindow {
     pub const LONG: Duration = Duration::from_secs(1);
+}
 
-    /// Who held the longest checkout, if it was a long one. Slow: see
-    /// [`ConnectionHolder::operation`].
-    #[must_use]
-    pub fn longest_operation(&self) -> Vec<String> {
-        match &self.longest_stack {
-            Some(stack) if self.longest >= Self::LONG => operation(stack),
-            _ => Vec::new(),
+#[derive(Default)]
+struct State {
+    generation: u64,
+    slots: [Slot; SLOTS],
+    acquiring: [Option<(u64, Hold)>; MAX_CONNECTIONS],
+    window: PoolWindow,
+}
+
+#[derive(Clone, Default)]
+pub struct PoolObserver(Arc<Mutex<State>>);
+
+/// One checked-out connection, or an acquire the worker has not answered yet.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionHolder {
+    pub held_for: Duration,
+    pub acquiring: bool,
+    pub operation: &'static str,
+}
+
+/// Lives in the connection's `SQLite` context, so closing the connection, however
+/// that happens, frees the slot.
+pub(crate) struct ConnectionSlot {
+    observer: PoolObserver,
+    generation: u64,
+}
+
+impl std::fmt::Debug for ConnectionSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionSlot")
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        for slot in &mut self.observer.lock().slots {
+            if slot.generation == self.generation {
+                *slot = Slot::default();
+            }
         }
     }
 }
 
-#[derive(Clone, Default)]
-pub struct PoolObserver {
-    state: Arc<Mutex<State>>,
-    longest_checkout_us: Arc<AtomicU64>,
-}
-
-/// One checked-out connection, as of the snapshot.
-#[derive(Clone)]
-pub struct ConnectionHolder {
-    pub held_for: Duration,
-    /// The worker has not answered the acquiring task yet.
-    pub acquiring: bool,
-    pub task: Option<String>,
-    stack: Arc<Backtrace>,
-}
-
-impl ConnectionHolder {
-    /// Phoenix functions on the acquiring stack, innermost first. Resolving
-    /// symbols is slow: call it off the async runtime.
-    #[must_use]
-    pub fn operation(&self) -> Vec<String> {
-        operation(&self.stack)
-    }
-}
-
-fn operation(stack: &Backtrace) -> Vec<String> {
-    const FRAMES: usize = 8;
-    const FRAME_BYTES: usize = 160;
-    stack
-        .to_string()
-        .lines()
-        .filter_map(|line| line.trim().split_once(": ").map(|(_, name)| name))
-        .filter(|name| name.starts_with("phoenix") || name.starts_with("<phoenix"))
-        .filter(|name| !name.contains("PoolObserver") && !name.contains("observed_pool_options"))
-        .take(FRAMES)
-        .map(|name| name.chars().take(FRAME_BYTES).collect())
-        .collect()
-}
-
-struct Pending {
+struct Acquiring {
     observer: PoolObserver,
-    key: Key,
+    generation: u64,
 }
 
-impl Drop for Pending {
+impl Drop for Acquiring {
     fn drop(&mut self) {
-        self.observer.lock().checkouts.remove(&self.key);
+        for entry in &mut self.observer.lock().acquiring {
+            if entry.is_some_and(|(generation, _)| generation == self.generation) {
+                *entry = None;
+            }
+        }
     }
 }
 
 impl PoolObserver {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Pool options whose size is the storage bound, recording every checkout.
+    ///
+    /// sqlx's ping before acquire is off: asking the worker for the connection's
+    /// identity proves the same liveness, and the owner is recorded before that
+    /// first await.
+    pub(crate) fn pool_options(&self) -> SqlitePoolOptions {
+        let (acquired, released) = (self.clone(), self.clone());
+        SqlitePoolOptions::new()
+            .max_connections(u32::try_from(MAX_CONNECTIONS).expect("pool size fits"))
+            .test_before_acquire(false)
+            .before_acquire(move |connection, _| {
+                let observer = acquired.clone();
+                Box::pin(async move { observer.checked_out(connection).await.map(|()| true) })
+            })
+            .after_release(move |connection, _| {
+                let observer = released.clone();
+                Box::pin(async move { observer.returned(connection).await.map(|()| true) })
+            })
     }
 
-    fn begin(&self) -> Pending {
-        let checkout = Checkout {
-            since: Instant::now(),
-            task: tokio::task::try_id().map(|id| id.to_string()),
-            stack: Arc::new(Backtrace::force_capture()),
-        };
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reserves the slot that `ConnectionSlot`'s drop frees.
+    pub(crate) fn opened(&self, connection: usize) -> Option<ConnectionSlot> {
         let mut state = self.lock();
-        state.next += 1;
-        let key = Key::Pending(state.next);
-        state.checkouts.insert(key, checkout);
-        Pending {
+        state.generation += 1;
+        let generation = state.generation;
+        let slot = state.slots.iter_mut().find(|slot| slot.connection == 0)?;
+        *slot = Slot {
+            connection,
+            generation,
+            hold: None,
+        };
+        Some(ConnectionSlot {
             observer: self.clone(),
-            key,
+            generation,
+        })
+    }
+
+    fn begin(&self, hold: Hold) -> Acquiring {
+        let mut state = self.lock();
+        state.generation += 1;
+        let generation = state.generation;
+        if let Some(entry) = state.acquiring.iter_mut().find(|entry| entry.is_none()) {
+            *entry = Some((generation, hold));
+        }
+        Acquiring {
+            observer: self.clone(),
+            generation,
         }
     }
 
@@ -129,36 +180,39 @@ impl PoolObserver {
         &self,
         connection: &mut SqliteConnection,
     ) -> Result<(), sqlx::Error> {
-        let pending = self.begin();
+        let hold = Hold {
+            since: Instant::now(),
+            operation: current_operation(),
+        };
+        let acquiring = self.begin(hold);
         let id = connection_id(connection).await?;
         let mut state = self.lock();
-        if let Some(checkout) = state.checkouts.get(&pending.key).cloned() {
-            state.checkouts.insert(Key::Connection(id), checkout);
+        match state.slots.iter_mut().find(|slot| slot.connection == id) {
+            Some(slot) => slot.hold = Some(hold),
+            None => state.window.untracked += 1,
         }
         drop(state);
-        drop(pending);
+        drop(acquiring);
         Ok(())
     }
 
-    pub(crate) async fn returned(
-        &self,
-        connection: &mut SqliteConnection,
-    ) -> Result<(), sqlx::Error> {
+    async fn returned(&self, connection: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         let id = connection_id(connection).await?;
         let mut state = self.lock();
-        let Some(checkout) = state.checkouts.remove(&Key::Connection(id)) else {
-            return Ok(());
-        };
-        let held = checkout.since.elapsed();
-        state.window.checkouts += 1;
-        state.window.long_checkouts += u64::from(held >= PoolWindow::LONG);
-        if held > state.window.longest {
-            state.window.longest = held;
-            state.window.longest_stack = Some(checkout.stack);
+        let slot = state.slots.iter_mut().find(|slot| slot.connection == id);
+        if let Some(hold) = slot.and_then(|slot| slot.hold.take()) {
+            if hold.operation != PROBE {
+                let held = hold.since.elapsed();
+                let window = &mut state.window;
+                window.checkouts += 1;
+                window.unlabeled += u64::from(hold.operation == UNLABELED);
+                window.long_checkouts += u64::from(held >= PoolWindow::LONG);
+                if held > window.longest {
+                    window.longest = held;
+                    window.longest_operation = Some(hold.operation);
+                }
+            }
         }
-        drop(state);
-        let held = u64::try_from(held.as_micros()).unwrap_or(u64::MAX);
-        self.longest_checkout_us.fetch_max(held, Ordering::Relaxed);
         Ok(())
     }
 
@@ -168,193 +222,40 @@ impl PoolObserver {
         std::mem::take(&mut self.lock().window)
     }
 
-    /// Longest completed checkout since the process started.
-    #[must_use]
-    pub fn longest_checkout(&self) -> Duration {
-        Duration::from_micros(self.longest_checkout_us.load(Ordering::Relaxed))
-    }
-
-    /// Oldest first. A connection discarded without being returned stays listed
-    /// until its address is reused, so compare with the pool's size and idle count.
+    /// Current owners, oldest first; at most one per slot and admitted acquire.
     #[must_use]
     pub fn holders(&self) -> Vec<ConnectionHolder> {
-        let mut checkouts: Vec<_> = self
-            .lock()
-            .checkouts
-            .iter()
-            .map(|(key, checkout)| (matches!(key, Key::Pending(_)), checkout.clone()))
-            .collect();
-        checkouts.sort_by_key(|(_, checkout)| checkout.since);
-        checkouts
-            .into_iter()
-            .map(|(acquiring, checkout)| ConnectionHolder {
-                held_for: checkout.since.elapsed(),
-                acquiring,
-                task: checkout.task,
-                stack: checkout.stack,
-            })
-            .collect()
+        let mut holders = Vec::with_capacity(SLOTS + MAX_CONNECTIONS);
+        let now = Instant::now();
+        let holder = |hold: &Hold, acquiring| ConnectionHolder {
+            held_for: now.saturating_duration_since(hold.since),
+            acquiring,
+            operation: hold.operation,
+        };
+        let state = self.lock();
+        holders.extend(
+            state
+                .slots
+                .iter()
+                .filter_map(|slot| Some(holder(slot.hold.as_ref()?, false))),
+        );
+        holders.extend(
+            state
+                .acquiring
+                .iter()
+                .filter_map(|entry| Some(holder(&entry.as_ref()?.1, true))),
+        );
+        drop(state);
+        holders.sort_by_key(|holder| std::cmp::Reverse(holder.held_for));
+        holders
     }
 }
 
 /// Answered by the connection's worker, so it also proves the connection is alive.
-async fn connection_id(connection: &mut SqliteConnection) -> Result<usize, sqlx::Error> {
+pub(crate) async fn connection_id(connection: &mut SqliteConnection) -> Result<usize, sqlx::Error> {
     let mut handle = connection.lock_handle().await?;
     Ok(handle.as_raw_handle().as_ptr() as usize)
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::Database;
-    use std::future::Future as _;
-    use std::time::{Duration, Instant};
-
-    /// Opened the way production opens it: the test template builds another pool.
-    async fn database() -> (tempfile::TempDir, Database) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("observed.db");
-        let template = Database::open_migrated_for_test(path.to_str().unwrap())
-            .await
-            .unwrap();
-        template.pool().close().await;
-        let db = Database::open(path.to_str().unwrap()).await.unwrap();
-        (directory, db)
-    }
-
-    async fn named_operation_holding_a_connection(
-        db: &Database,
-    ) -> sqlx::pool::PoolConnection<sqlx::Sqlite> {
-        db.pool().acquire().await.unwrap()
-    }
-
-    async fn all_returned(db: &Database) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !db.pool_observer().holders().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a returned connection has no holder");
-    }
-
-    #[tokio::test]
-    async fn a_full_pool_names_every_holder_without_using_a_connection() {
-        let (_directory, db) = database().await;
-        all_returned(&db).await;
-        let limit = db.pool().options().get_max_connections() as usize;
-        let mut held = Vec::new();
-        for _ in 0..limit {
-            held.push(named_operation_holding_a_connection(&db).await);
-        }
-        let holders = db.pool_observer().holders();
-        assert_eq!(holders.len(), limit);
-        for holder in &holders {
-            assert!(!holder.acquiring);
-            let operation = holder.operation();
-            assert!(
-                operation
-                    .iter()
-                    .any(|frame| frame.contains("named_operation_holding_a_connection")),
-                "{operation:?}"
-            );
-        }
-        drop(held);
-        all_returned(&db).await;
-        assert!(db.pool_observer().longest_checkout() > Duration::ZERO);
-    }
-
-    #[tokio::test]
-    async fn an_acquire_polled_once_and_abandoned_is_visible_then_gone() {
-        let (_directory, db) = database().await;
-        all_returned(&db).await;
-        let mut acquire = Box::pin(db.pool().acquire());
-        let mut seen = false;
-        let until = Instant::now() + Duration::from_secs(10);
-        while !seen && Instant::now() < until {
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(acquire.as_mut().poll(cx).is_ready())
-            })
-            .await;
-            seen = db.pool_observer().holders().iter().any(|one| one.acquiring);
-            assert!(!polled || seen, "the owner must appear before it is ready");
-        }
-        assert!(seen);
-        drop(acquire);
-        all_returned(&db).await;
-    }
-
-    #[tokio::test]
-    async fn rolled_back_and_cancelled_work_leaves_no_holder() {
-        let (_directory, db) = database().await;
-        let tx = db.pool().begin().await.unwrap();
-        drop(tx);
-        let task = tokio::spawn({
-            let db = db.clone();
-            async move {
-                let _tx = db.pool().begin().await.unwrap();
-                std::future::pending::<()>().await;
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while db.pool_observer().holders().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        task.abort();
-        all_returned(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_window_names_its_longest_checkout_and_starts_empty_again() {
-        let (_directory, db) = database().await;
-        all_returned(&db).await;
-        let _ = db.pool_observer().take_window();
-        let held = named_operation_holding_a_connection(&db).await;
-        // test-timing-allow: the checkout must last long enough to count as long
-        tokio::time::sleep(super::PoolWindow::LONG).await;
-        drop(held);
-        all_returned(&db).await;
-        let window = db.pool_observer().take_window();
-        assert_eq!((window.checkouts, window.long_checkouts), (1, 1));
-        assert!(window
-            .longest_operation()
-            .iter()
-            .any(|frame| frame.contains("named_operation_holding_a_connection")));
-        let next = db.pool_observer().take_window();
-        assert_eq!((next.checkouts, next.longest), (0, Duration::ZERO));
-    }
-
-    /// Run with `--ignored --nocapture`. "stock" is the test template's pool:
-    /// same settings, sqlx's own ping, no hooks.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "measurement"]
-    async fn acquire_release_cost() {
-        const N: usize = 5_000;
-        let (_directory, hooked) = database().await;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("stock.db");
-        let stock = Database::open_migrated_for_test(path.to_str().unwrap())
-            .await
-            .unwrap();
-        for round in 0..6 {
-            for (name, db) in [("stock ", &stock), ("hooked", &hooked)] {
-                let mut samples = Vec::with_capacity(N);
-                for _ in 0..N {
-                    let started = Instant::now();
-                    sqlx::query("SELECT 1").execute(db.pool()).await.unwrap();
-                    samples.push(started.elapsed());
-                }
-                samples.sort();
-                println!(
-                    "round {round} {name}: p50 {:?} p95 {:?} p99 {:?} total {:?}",
-                    samples[N / 2],
-                    samples[N * 95 / 100],
-                    samples[N * 99 / 100],
-                    samples.iter().sum::<Duration>(),
-                );
-            }
-        }
-    }
-}
+mod tests;

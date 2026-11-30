@@ -19,37 +19,44 @@ those questions and must not be stretched to.
    waiting on the pool is exactly what does not appear when it is needed.
 2. **Extend the resource recorder.** Reuses its storage, but breaks its privacy,
    cadence and no-registry rules and its independence from the fatal path.
-3. **A separate watcher on its own OS thread, with a small registry of pool
-   owners.** Works with the pool empty and the runtime blocked; costs a little on
-   every acquire and adds a bounded wait to a fatal exit.
+3. **Name owners by the call stack at acquire.** Names everything without labels,
+   but std's backtrace capture and symbol resolution share one process-wide lock,
+   so resolving one stack blocks every acquire: a new way to stall the pool.
+4. **Name owners by static labels set at each entry point.** Cheap and unable to
+   block, but names only what is labeled, and spawned tasks do not inherit it.
 
 ## Decision
 
-Choose option 3, governed by REQ-DEPLOY-007e. Owners are recorded by the pool's own
-acquire and release hooks, so no call site changes and no operation can forget.
-The call stack at acquire names the operation; no SQL, parameter or row data is
-kept. sqlx's ping before each acquire is turned off: the hook asks the connection's
-worker for its identity instead, which answers the same liveness question, and the
-owner is recorded before the first await. Host state is read only when a record is
-written, so REQ-DEPLOY-007a's limit on recurring host sampling stands.
+Choose option 4, governed by REQ-DEPLOY-007e. The pool's own acquire and release
+hooks record owners, so no call site can forget; what it can lack is a label, which
+is counted. Storage is a fixed slot per connection, reserved when the connection
+opens and freed by `SQLite`'s own destructor for that handle, plus one entry per
+acquire the pool can admit, so expiry, close-on-drop and cancelled returns cannot
+leave an owner behind. The pool's size is set from the same constant.
 
-A fixed line of the same facts is logged each minute, so a trend is visible before a
-threshold is crossed. It is a log line, not an exported metric or an alert.
+sqlx's ping before each acquire is off: the hook asks the connection's worker for
+its identity instead, which answers the same liveness question, and the owner is
+recorded before that first await.
+
+A watcher thread writes episode records and one line a minute. A second thread only
+writes the fatal record, so nothing the watcher does can delay it. Host state is
+read only with an episode record, so REQ-DEPLOY-007a's limit on recurring host
+sampling stands.
 
 ## Consequences
 
-- **Positive:** the next starvation or stall names its owners, including an acquire
-  that was polled once and abandoned.
-- **Negative:** each acquire captures a call stack and registers an owner. Measured
-  on one Mac with unoptimized Phoenix code: median 36 to 72 microseconds for a trivial query, once
-  per acquire. A probe takes one connection once a second.
-- **Negative:** a fatal exit waits up to two seconds for the record.
-- **Negative:** sqlx does not expose its wait queue, so waiters are not listed. A
-  connection discarded without being returned stays listed until its address is
-  reused. A single blocked worker, with others running, is not detected.
-- **Negative:** naming a long checkout reads symbols at most once a minute; its cost is
-  not measured.
-- **Neutral:** no history, API, UI, metric export or general monitoring framework.
+- **Positive:** a starvation or stall names its owners by operation, including an
+  acquire that was polled once and abandoned, and a connection that is still held.
+- **Negative:** each acquire and each return makes one round trip to the
+  connection's worker; acquire drops sqlx's ping, return keeps its own.
+- **Negative:** labels are coarse. All HTTP requests share one.
+- **Negative:** a probe takes one connection once a second, which keeps up to one
+  connection from being reaped as idle. A fatal exit waits up to two seconds.
+- **Negative:** sqlx does not expose its wait queue, so waiters are not listed.
+  Migrations precede the watcher and are not observed. A single blocked worker,
+  with others running, is not detected.
+- **Neutral:** no history, API, UI, metric export, alert or general monitoring
+  framework.
 
 ## References
 

@@ -579,21 +579,20 @@ Recorder queue-full, disconnected, encoding, and oversized drops SHALL use four 
 
 ### REQ-DEPLOY-007e: Pool and runtime flight record
 
-THE SYSTEM SHALL record, for every checked-out connection of the serving database pool, when it was taken, the acquiring task, and the Phoenix functions on the acquiring call stack. It SHALL NOT record SQL text, parameters, row data, message content, identifiers of conversations, or filesystem paths.
+THE SYSTEM SHALL record, for every checked-out connection of the serving database pool and every acquire the pool has admitted, when it began and a static operation label. Storage SHALL be bounded by the pool size by construction and freed with the connection. Recording SHALL NOT resolve symbols, perform I/O, or wait on anything but short fixed-size critical sections. Work without a label SHALL be reported as unlabeled, and a checkout that could not be recorded as untracked. The record SHALL NOT contain SQL text, parameters, row data, message content, conversation identifiers, or filesystem paths.
 
 WHEN the pool probe has waited, or the async runtime has been silent, beyond a fixed threshold
-THE SYSTEM SHALL write one bounded record from an OS thread that needs neither the database nor the async runtime, no more often than once a minute.
+THE SYSTEM SHALL write one record at the onset of that episode, no more often than once a minute, from an OS thread that needs neither the database nor the async runtime.
+
+THE SYSTEM SHALL log, once a minute from the same thread, one line of fixed pool and runtime fields covering that minute and the connections still held at its end. The watcher's own probe SHALL NOT be counted as work.
 
 WHEN fatal local-authority loss is first signalled
 THE SYSTEM SHALL capture the owners before they can release, without waiting and without using the database
-AND SHALL write the record before process exit, waiting no longer than two seconds for it.
+AND SHALL write that record from a thread that does nothing else, waiting no longer than two seconds for it before process exit.
 
-THE SYSTEM SHALL log, once a minute from the same thread, one line of fixed pool and runtime fields covering that minute: connections in use and their peak, the probe's longest wait, slow-acquire and stall episodes, checkouts and long checkouts, the longest checkout and, if it was long, the Phoenix functions that held it, the longest runtime silence, records written, process identity and uptime. The line SHALL follow the same content limits as a record.
+THE SYSTEM SHALL keep at most eight episode records and eight fatal records, private to the effective user, replacing the oldest of the same kind. Host load, memory, swap, free disk and WAL size SHALL be read only when an episode record is written. Failure to start or to write SHALL NOT change startup, authority fencing, exit status or restart. A coordinated shutdown SHALL release the database as if nothing watched it.
 
-THE SYSTEM SHALL keep at most eight records of at most 64 KiB each, private to the effective user, replacing the oldest. Host load, memory, swap, free disk and WAL size SHALL be read only when a record is written. Failure to start the watcher or write a record SHALL NOT change startup, authority fencing, exit status or restart.
-
-**Rationale:** A process that stops because it could not reach its database leaves no evidence in that database. The record must exist without the resource whose loss it explains.
-
+**Rationale:** A process that stops because it could not reach its database leaves no evidence in that database. The record must exist without the resource whose loss it explains, and must not itself be able to delay that resource.
 
 ---
 

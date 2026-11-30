@@ -246,92 +246,94 @@ impl BudgetWindow {
     }
 }
 pub(crate) fn start(state: crate::api::AppState) {
-    tokio::spawn(async move {
-        let mut recovered = false;
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut recovery = tokio::time::interval(std::time::Duration::from_secs(2));
-        recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let wakeup = state.db.slack_gateway_wakeup();
-        let mut next_first = QueryKind::Reaction;
-        loop {
-            let pass = tokio::select! {
-                biased;
-                _ = timer.tick() => {
-                    Pass::Discovery { first: next_first }
-                },
-                () = wakeup.notified() => Pass::Delivery,
-                _ = recovery.tick() => Pass::Delivery,
-            };
-            let Ok(_authority) = state.runtime.acquire_local_authority_pass() else {
-                return;
-            };
-            let mut budget = state.slack_gateway_access.lock().await;
-            let c = match config(&state.db).await {
-                Ok(Some(c)) => c,
-                Ok(_) => continue,
-                Err(e) => {
-                    tracing::warn!(error=%e,"Slack gateway configuration unavailable");
-                    continue;
-                }
-            };
-            if let Pass::Discovery { first } = pass {
-                next_first = first.next(c.saved_enabled, c.inbox_channel.is_some());
+    tokio::spawn(phoenix_db::operation("slack_gateway", run(state)));
+}
+
+async fn run(state: crate::api::AppState) {
+    let mut recovered = false;
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recovery = tokio::time::interval(std::time::Duration::from_secs(2));
+    recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let wakeup = state.db.slack_gateway_wakeup();
+    let mut next_first = QueryKind::Reaction;
+    loop {
+        let pass = tokio::select! {
+            biased;
+            _ = timer.tick() => {
+                Pass::Discovery { first: next_first }
+            },
+            () = wakeup.notified() => Pass::Delivery,
+            _ = recovery.tick() => Pass::Delivery,
+        };
+        let Ok(_authority) = state.runtime.acquire_local_authority_pass() else {
+            return;
+        };
+        let mut budget = state.slack_gateway_access.lock().await;
+        let c = match config(&state.db).await {
+            Ok(Some(c)) => c,
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(error=%e,"Slack gateway configuration unavailable");
+                continue;
             }
-            if !recovered {
-                let recovery_result = async {
-                    state
-                        .db
-                        .slack_baseline_complete(&c.workspace, &c.owner)
-                        .await?;
-                    state.db.slack_recover_returns().await
-                }
-                .await;
-                if let Err(error) = recovery_result {
-                    tracing::error!(%error,"Slack return recovery will retry");
-                    let _ = state
-                        .db
-                        .slack_scan_status(
-                            &c.workspace,
-                            &c.owner,
-                            false,
-                            "failed",
-                            Some(&error.to_string()),
-                        )
-                        .await;
-                    continue;
-                }
-                recovered = true;
+        };
+        if let Pass::Discovery { first } = pass {
+            next_first = first.next(c.saved_enabled, c.inbox_channel.is_some());
+        }
+        if !recovered {
+            let recovery_result = async {
+                state
+                    .db
+                    .slack_baseline_complete(&c.workspace, &c.owner)
+                    .await?;
+                state.db.slack_recover_returns().await
             }
-            let slack = slack::Slack::with_budget(state.mcp_manager.clone(), &c, budget.current());
-            let calls_before = slack.calls.load(std::sync::atomic::Ordering::Relaxed);
-            let started = std::time::Instant::now();
-            if let Err(error) = driver::tick(&state, &c, &slack, pass).await {
-                tracing::warn!(%error,"Slack gateway pass failed");
+            .await;
+            if let Err(error) = recovery_result {
+                tracing::error!(%error,"Slack return recovery will retry");
                 let _ = state
                     .db
                     .slack_scan_status(
                         &c.workspace,
                         &c.owner,
                         false,
-                        slack.failure_status(&error).await,
-                        Some(&error),
+                        "failed",
+                        Some(&error.to_string()),
                     )
                     .await;
+                continue;
             }
-            let calls = slack
-                .calls
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .saturating_sub(calls_before);
-            if calls > 0 {
-                tracing::info!(
-                    discovery = matches!(pass, Pass::Discovery { .. }),
-                    calls,
-                    pages = slack.pages.load(std::sync::atomic::Ordering::Relaxed),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Slack gateway pass completed"
-                );
-            }
+            recovered = true;
         }
-    });
+        let slack = slack::Slack::with_budget(state.mcp_manager.clone(), &c, budget.current());
+        let calls_before = slack.calls.load(std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        if let Err(error) = driver::tick(&state, &c, &slack, pass).await {
+            tracing::warn!(%error,"Slack gateway pass failed");
+            let _ = state
+                .db
+                .slack_scan_status(
+                    &c.workspace,
+                    &c.owner,
+                    false,
+                    slack.failure_status(&error).await,
+                    Some(&error),
+                )
+                .await;
+        }
+        let calls = slack
+            .calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(calls_before);
+        if calls > 0 {
+            tracing::info!(
+                discovery = matches!(pass, Pass::Discovery { .. }),
+                calls,
+                pages = slack.pages.load(std::sync::atomic::Ordering::Relaxed),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Slack gateway pass completed"
+            );
+        }
+    }
 }
