@@ -110,6 +110,10 @@ const askNavigation = makeAskNavigationScenario();
 export const AskNavigation: Story = () => <ProductConversationFixture scenario={askNavigation} />;
 AskNavigation.storyName = 'ask-navigation';
 
+const askNavigationQueued = makeAskNavigationScenario('ask-navigation-queued');
+export const AskNavigationQueued: Story = () => <ProductConversationFixture scenario={askNavigationQueued} />;
+AskNavigationQueued.storyName = 'ask-navigation-queued';
+
 const reminderBase = getProductConversationScenario('mobile-open');
 const reminderOwner = reminderBase.snapshot?.product_conversation_id;
 if (!reminderOwner) throw new globalThis.Error('Reminders fixture requires a product conversation owner');

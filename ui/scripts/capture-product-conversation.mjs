@@ -949,7 +949,41 @@ async function assertAskNavigation(page, viewport, outDir, theme) {
     }
     // The active stop changed with the viewport; its colour transition is not the settled style.
     await page.evaluate(() => Promise.all(document.getAnimations().filter(item => item instanceof CSSTransition).map(item => item.finished.catch(() => {}))));
+    const styles = () => page.evaluate(() => [...document.querySelectorAll('.conversation-nav-item')].map(item => {
+      const label = item.querySelector('.conversation-rail__label') ?? item;
+      const marker = getComputedStyle(label, '::before');
+      return { ask: item.className.match(/ask-(\w+)/)?.[1] ?? null, kind: item.classList.contains('assistant') ? 'reply' : item.classList.contains('user') ? 'prompt' : 'other', active: item.dataset.active === 'true',
+        color: getComputedStyle(item).color, weight: getComputedStyle(item).fontWeight, marker: marker.content, markerColor: marker.color, markerWeight: marker.fontWeight };
+    }));
+    await page.mouse.move(width / 2, height / 4);
+    await page.evaluate(() => Promise.all(document.getAnimations().filter(item => item instanceof CSSTransition).map(item => item.finished.catch(() => {}))));
+    const primary = await page.evaluate(() => { const probe = document.createElement('i'); probe.style.color = 'var(--text-primary)'; document.body.append(probe); const { color } = getComputedStyle(probe); probe.remove(); return color; });
+    const checkStyles = (rows, raised) => {
+      const idle = rows.filter(row => !row.active);
+      const reply = idle.find(row => row.kind === 'reply').color;
+      const bad = [
+        ...rows.filter(row => row.ask && (row.marker !== '"?"' || row.markerColor !== row.color || row.markerWeight !== row.weight)),
+        ...rows.filter(row => !row.ask && row.marker !== 'none'),
+        ...idle.filter(row => row.ask === 'pending' && row.color !== primary),
+        ...(surface === 'rail' ? idle.filter(row => row.ask && row.ask !== 'pending' && row.color !== reply) : []),
+        ...(surface === 'rail' && !raised ? idle.filter(row => row.ask !== 'pending' && row.color === primary) : []),
+      ];
+      if (bad.length) throw new Error(`ask-navigation/${width}/${raised ? 'raised' : 'rest'}: ${JSON.stringify({ bad, reply, primary })}`);
+      return reply;
+    };
+    const atRest = checkStyles(await styles(), false);
     await page.screenshot({ path: `${outDir}/ask-navigation--${width}x${height}--${theme}.png` });
+    if (surface === 'rail') {
+      await page.locator('#conversation-nav').hover({ position: { x: 30, y: 8 } });
+      await page.waitForFunction(color => getComputedStyle(document.querySelector('.conversation-nav-item.assistant:not(.active)')).color !== color, atRest);
+      await page.evaluate(() => Promise.all(document.getAnimations().filter(item => item instanceof CSSTransition).map(item => item.finished.catch(() => {}))));
+      checkStyles(await styles(), true);
+      await page.locator('.ask-answered').hover();
+      await page.getByRole('tooltip').getByText('Question · answered', { exact: true }).waitFor();
+      await page.screenshot({ path: `${outDir}/ask-navigation--${width}x${height}--${theme}--card.png` });
+      await page.mouse.move(width / 2, height / 4);
+      await page.getByRole('tooltip').waitFor({ state: 'detached' });
+    }
     if (surface === 'strip') {
       const stays = await page.locator('#conversation-nav').evaluate(nav => {
         nav.scrollLeft = 0;
@@ -969,6 +1003,85 @@ async function assertAskNavigation(page, viewport, outDir, theme) {
     }
   }
   journeys.push(`ask-navigation/${viewport.name}: four ask states, one active stop, rejected ask absent, pending ask visible on load`);
+}
+
+async function assertQueuedAskNavigation(page, viewport, outDir, theme) {
+  if (viewport.isMobile && viewport.width !== 390) return;
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  for (const [width, height] of viewport.isMobile ? [[390, 844]] : [[1024, 768], [700, 800], [1100, 800], [1600, 1000]]) {
+    await page.setViewportSize({ width, height });
+    const surface = width <= 1024 ? 'strip' : 'rail';
+    await page.waitForFunction(expected => document.querySelector('.conversation-panes')?.dataset.navSurface === expected, surface);
+    await page.waitForFunction(() => document.querySelectorAll('#conversation-nav .conversation-nav-item').length >= 16 && document.querySelector('.ask-pending'));
+    await settle();
+    await page.mouse.move(width / 2, height / 4);
+    await page.screenshot({ path: `${outDir}/ask-navigation-queued--${width}x${height}--${theme}.png` });
+    if (surface === 'rail') continue;
+    for (const direction of ['ltr', 'rtl']) {
+      await page.locator('#conversation-nav').evaluate((nav, value) => { nav.style.direction = value; }, direction);
+      for (const [edge, side] of [['start', 0], ['middle', 0.5], ['end', 1]]) {
+        const observed = await page.locator('#conversation-nav').evaluate((nav, { share, rtl }) => {
+          nav.scrollLeft = (rtl ? -1 : 1) * share * (nav.scrollWidth - nav.clientWidth);
+          const bar = nav.getBoundingClientRect();
+          const pinned = nav.querySelector('.pill-pinned').getBoundingClientRect();
+          const pill = nav.querySelector('.ask-pending').getBoundingClientRect();
+          const items = [...nav.querySelectorAll('.conversation-nav-item:not(.ask-pending)')].map(item => item.getBoundingClientRect());
+          const outermost = share === 0 ? items[0] : share === 1 ? items.at(-1) : null;
+          const covered = outermost ? Math.min(outermost.right, pinned.right) - Math.max(outermost.left, pinned.left) : 0;
+          return { inside: pill.left >= bar.left - 0.5 && pill.right <= bar.right + 0.5, covered: Math.max(0, covered), overflow: document.documentElement.scrollWidth > window.innerWidth };
+        }, { share: side, rtl: direction === 'rtl' });
+        if (!observed.inside || observed.covered > 0.5 || observed.overflow) {
+          throw new Error(`ask-navigation-queued/${width}/${direction}/${edge}: ${JSON.stringify(observed)}`);
+        }
+        if (direction === 'ltr') await page.screenshot({ path: `${outDir}/ask-navigation-queued--${width}x${height}--${theme}--strip-${edge}.png` });
+      }
+      await page.locator('#conversation-nav').evaluate(nav => { nav.style.direction = ''; });
+    }
+    // The pinned pill is its own offset parent; becoming current must not move the strip.
+    await page.locator('#conversation-nav').evaluate(nav => { nav.scrollLeft = nav.scrollWidth; });
+    const before = await page.locator('#conversation-nav').evaluate(nav => nav.scrollLeft);
+    await page.locator('.ask-pending').click();
+    await settle();
+    await page.locator('#conversation-nav').evaluate((nav, left) => { nav.scrollLeft = left; }, before);
+    await page.locator('#messages').evaluate(view => { view.scrollTop += 8; });
+    await page.waitForFunction(() => document.querySelector('.ask-pending')?.dataset.active === 'true');
+    await settle();
+    const after = await page.locator('#conversation-nav').evaluate(nav => nav.scrollLeft);
+    if (Math.abs(after - before) > 1) throw new Error(`ask-navigation-queued/${width}: strip moved ${before} -> ${after} when the pinned question became current`);
+    await page.screenshot({ path: `${outDir}/ask-navigation-queued--${width}x${height}--${theme}--active.png` });
+    // Keyboard focus on an item under the pinned question brings it clear.
+    await page.locator('#conversation-nav').evaluate(nav => {
+      nav.scrollLeft = nav.scrollWidth;
+      const items = [...nav.querySelectorAll('.conversation-nav-item')];
+      items[items.findIndex(item => item.classList.contains('ask-answered')) - 1].focus({ preventScroll: true });
+    });
+    await page.keyboard.press('Tab');
+    const focused = await page.evaluate(() => document.activeElement.matches('.ask-answered'));
+    if (!focused) throw new Error(`ask-navigation-queued/${width}: Tab did not reach the answered question`);
+    const clear = await page.evaluate(() => {
+      const nav = document.querySelector('#conversation-nav');
+      const pinned = nav.querySelector('.pill-pinned').getBoundingClientRect();
+      const box = document.activeElement.getBoundingClientRect();
+      const bar = nav.getBoundingClientRect();
+      return box.left >= bar.left - 1 && box.right <= bar.right + 1 && (box.right <= pinned.left + 1 || box.left >= pinned.right - 1);
+    });
+    if (!clear) throw new Error(`ask-navigation-queued/${width}: focused item is hidden by the pinned question`);
+    // A press on an item the pinned question half covers must not move it.
+    const press = await page.locator('#conversation-nav').evaluate(nav => {
+      document.activeElement.blur();
+      const item = nav.querySelector('.conversation-nav-item');
+      nav.scrollLeft = item.offsetWidth / 2 + item.getBoundingClientRect().left - nav.getBoundingClientRect().left + nav.scrollLeft;
+      const box = item.getBoundingClientRect();
+      return { x: box.right - 6, y: box.top + box.height / 2, left: nav.scrollLeft };
+    });
+    await page.mouse.move(press.x, press.y);
+    await page.mouse.down();
+    const pressedLeft = await page.locator('#conversation-nav').evaluate(nav => nav.scrollLeft);
+    await page.mouse.up();
+    if (Math.abs(pressedLeft - press.left) > 1) throw new Error(`ask-navigation-queued/${width}: pressing a partly hidden item moved the strip`);
+    await page.waitForFunction(() => location.hash.includes('ask-prompt') || document.querySelector('#conversation-nav .conversation-nav-item')?.dataset.active === 'true');
+  }
+  journeys.push(`ask-navigation-queued/${viewport.name}: pending question held at both strip edges (LTR and RTL) without covering the outermost item, and no strip jump when it becomes current`);
 }
 
 async function assertSubAgentOpening(page, viewport, outDir, theme) {
@@ -1151,6 +1264,7 @@ runSurfaceCapture({
     if (id === 'inline-message-reactions' && !viewport.isMobile) await assertReactionsOverRail(page, id, theme);
     if (id === 'rail-grouping') { await assertRailGrouping(page, id, viewport, outDir, theme); return false; }
     if (id === 'rail-navigation' || id === 'rail-navigation-narrow-pane') { await assertNavigationSurface(page, id, viewport, outDir, theme); return false; }
+    if (id === 'ask-navigation-queued') { await assertQueuedAskNavigation(page, viewport, outDir, theme); return false; }
     if (id === 'ask-navigation') { await assertAskNavigation(page, viewport, outDir, theme); return false; }
     if (id === 'sub-agent-opening') { await assertTranscriptGeometry(page, id, viewport, theme); await assertSubAgentOpening(page, viewport, outDir, theme); return false; }
     if (!['loading', 'error'].includes(id)) await assertTranscriptGeometry(page, id, viewport, theme);

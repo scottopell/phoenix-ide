@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationNav as ConversationNavSurface } from './ConversationNav';
 import type { RailExpansion } from './ConversationRail';
@@ -172,6 +172,19 @@ describe('ask navigation', () => {
     const pill = screen.getByRole('button', { name });
     expect(pill).toHaveClass('ask', `ask-${state}`);
     expect(pill.closest('.pill-pinned') !== null).toBe(mounted === 'strip' && state === 'pending');
+  });
+
+  it.each(['pending', 'answered', 'dismissed', 'closed'] as const)('says a %s question in the rail card', (state) => {
+    if (mounted !== 'rail') return;
+    vi.useFakeTimers();
+    try {
+      render(<ConversationNav chapters={[ask(state)]} activeChapterKey={null} onJump={vi.fn()} />);
+      fireEvent.pointerEnter(screen.getByRole('button'), { pointerType: 'mouse' });
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(screen.getByRole('tooltip')).toHaveTextContent(`Question · ${state}`);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps an ask and prose of one message as two stops with one active', () => {

@@ -983,3 +983,21 @@ describe('capacity classification wire values', () => {
     expect(v.safeParse(SseStateChangeDataSchema, { sequence_id: 1, state: { type: 'recoverable_continuation_failure', message: 'Capacity stopped', error_kind: kind, operation_id: 'op', attempt: 1 }, presentation_mode: 'error', state_updated_at: '2026-10-25T00:00:00Z', error: { kind, can_auto_retry: false, can_user_resume: false } }).success).toBe(true);
   });
 });
+
+describe('question_resolution on the wire', () => {
+  const event = (question_resolution: unknown) => ({
+    opening: null, sequence_id: 1,
+    message: {
+      message_id: 'm', conversation_id: 'c', sequence_id: 1, message_type: 'user', origin: { kind: 'user_api' }, event_presentation: null,
+      question_resolution, content: { text: 'yes' }, display_data: null, usage_data: null, created_at: '2026-11-29T08:53:20.123Z',
+    },
+  });
+
+  it.each([null, { ask_message_id: 'a', outcome: 'answered' }, { ask_message_id: 'a', outcome: 'dismissed' }])('accepts %j', (value) => {
+    expect(v.parse(SseMessageDataSchema, event(value)).message.question_resolution).toEqual(value);
+  });
+
+  it.each([{ ask_message_id: 'a', outcome: 'pending' }, { outcome: 'answered' }, { ask_message_id: 1, outcome: 'answered' }, 'answered'])('rejects %j', (value) => {
+    expect(v.safeParse(SseMessageDataSchema, event(value)).success).toBe(false);
+  });
+});

@@ -13,6 +13,13 @@ const ASK_TITLE: Record<AskState, string> = {
   closed: 'Question, closed',
 };
 
+const ASK_ORIGIN: Record<AskState, string> = {
+  pending: 'Question · pending',
+  answered: 'Question · answered',
+  dismissed: 'Question · dismissed',
+  closed: 'Question · closed',
+};
+
 function chapterClassName(chapter: Chapter): string | undefined {
   switch (chapter.kind) {
     case 'boundary': return 'boundary';
@@ -124,7 +131,7 @@ export function useConversationNavItems({ chapters, activeChapterKey, onJump, hi
           key: chapterKey(chapter),
           ...(chapter.kind === 'prose' ? { kind: chapter.kind, followsUnlistedInput: chapter.followsUnlistedInput } : { kind: chapter.kind }),
           text: textByChapter.get(chapter)!,
-          origin: chapter.kind === 'boundary' ? undefined : origin?.label ?? PROSE_TITLE,
+          origin: chapter.kind === 'boundary' ? undefined : chapter.kind === 'ask' ? ASK_ORIGIN[chapter.state] : origin?.label ?? PROSE_TITLE,
           originLabel: origin && origin.className === 'meta' ? origin.label : undefined,
           accessible: chapter.kind === 'boundary'
             ? { kind: 'name', name: `Context boundary ${(historyBoundaries?.find(boundary => boundary.message_id === chapter.messageId)?.segment_ordinal ?? chapters.filter(candidate => candidate.kind === 'boundary' && candidate.unitIndex < chapter.unitIndex).length) + 1}` }

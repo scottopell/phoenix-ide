@@ -258,19 +258,13 @@ export function buildConversationChapters(
           unlistedInput = false;
         }
         const ask = askChapter(unit, unitIndex, askFacts);
-        if (ask) {
-          chapters.push(ask);
-          unlistedInput = false;
-        }
+        if (ask) chapters.push(ask);
         break;
       }
       case 'tool_only_agent_turn_group': {
         for (const member of agentTurnsInHistoricalUnit(unit)) {
           const ask = askChapter(member, unitIndex, askFacts);
-          if (ask) {
-            chapters.push(ask);
-            unlistedInput = false;
-          }
+          if (ask) chapters.push(ask);
         }
         break;
       }

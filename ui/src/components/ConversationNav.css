@@ -3,52 +3,54 @@
   font-size: 0.85em;
 }
 
-/* A question the agent asked. The marker carries the kind; the waiting state
-   also carries its accent. Both are history styling (REQ-CONV-007). */
+/* A question the agent asked: a plain "?" in the item's own color. A pending
+   question is emphasized as history, not as live status (REQ-CONV-007). */
 .conversation-nav-item.ask::before,
 .conversation-rail .conversation-nav-item.ask .conversation-rail__label::before {
   content: '?';
   flex: none;
   margin-inline-end: 6px;
-  color: var(--text-muted);
-  font-weight: 700;
 }
 
 .conversation-rail .conversation-nav-item.ask::before {
   content: none;
 }
 
-.conversation-nav-item.ask.ask-answered::before,
-.conversation-rail .conversation-nav-item.ask.ask-answered .conversation-rail__label::before {
-  color: var(--accent-green);
+#conversation-nav:not(.conversation-rail) {
+  container-type: inline-size;
 }
 
-.conversation-nav-item.ask.ask-pending {
+#conversation-nav:not(.conversation-rail) #conversation-nav-trail {
+  --nav-pinned-width: min(180px, 30cqi);
+}
+
+#conversation-nav:not(.conversation-rail) .conversation-nav-item.ask-pending {
   border: 1px solid var(--accent-yellow);
 }
 
-.conversation-nav-item.ask.ask-pending:not(.active) {
+#conversation-nav:not(.conversation-rail) .conversation-nav-item.ask-pending:not(.active) {
   color: var(--text-primary);
 }
 
-.conversation-nav-item.ask.ask-pending::before,
-.conversation-rail .conversation-nav-item.ask.ask-pending .conversation-rail__label::before {
-  color: var(--accent-yellow);
-}
-
-.conversation-nav-item.ask.ask-dismissed:not(.active),
-.conversation-nav-item.ask.ask-closed:not(.active) {
+#conversation-nav:not(.conversation-rail) .conversation-nav-item.ask-dismissed:not(.active),
+#conversation-nav:not(.conversation-rail) .conversation-nav-item.ask-closed:not(.active) {
   color: var(--text-muted);
 }
 
+/* The inset reaches over the strip's own padding. */
 #conversation-nav:not(.conversation-rail) .pill-pinned {
   position: sticky;
-  right: -12px;
+  inset-inline: -12px;
   z-index: 1;
-  padding-inline: 8px 12px;
+  padding-inline: 12px;
   background: var(--bg-tertiary);
 }
 
 #conversation-nav:not(.conversation-rail) .pill-pinned .conversation-nav-item {
-  max-width: 180px;
+  max-width: var(--nav-pinned-width);
+}
+
+/* Any other item fits beside the pinned one, so neither end hides its neighbor. */
+#conversation-nav:not(.conversation-rail):has(.pill-pinned) span:not(.pill-pinned) > .conversation-nav-item {
+  max-width: min(220px, calc(100cqi - var(--nav-pinned-width) - 48px));
 }

@@ -1,5 +1,5 @@
 import { render } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PillStrip, type PillItem } from './PillStrip';
 
 const items: PillItem[] = [
@@ -14,45 +14,17 @@ const activeItems: PillItem[] = [
   { key: 'three', label: 'Three' },
 ];
 
-const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
-const originalOffsetLeft = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetLeft');
-const originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
-
-function restoreLayoutProperty(property: 'clientWidth' | 'offsetLeft' | 'offsetWidth', descriptor: PropertyDescriptor | undefined) {
-  if (descriptor) {
-    Object.defineProperty(HTMLElement.prototype, property, descriptor);
-  } else {
-    delete (HTMLElement.prototype as unknown as Record<typeof property, unknown>)[property];
-  }
-}
 
 function mockLayout({ activeLeft, activeWidth, stripWidth }: { activeLeft: number; activeWidth: number; stripWidth: number }) {
-  Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
-    configurable: true,
-    get() {
-      return this.id === 'pill-strip' ? stripWidth : 0;
-    },
-  });
-  Object.defineProperty(HTMLElement.prototype, 'offsetLeft', {
-    configurable: true,
-    get() {
-      return this.dataset?.['active'] === 'true' ? activeLeft : 0;
-    },
-  });
-  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
-    configurable: true,
-    get() {
-      return this.dataset?.['active'] === 'true' ? activeWidth : 0;
-    },
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.id === 'pill-strip') return new DOMRect(0, 0, stripWidth, 36);
+    if (this.dataset['active'] === 'true') return new DOMRect(activeLeft - document.querySelector('#pill-strip')!.scrollLeft, 0, activeWidth, 36);
+    return new DOMRect();
   });
 }
 
 describe('PillStrip', () => {
-  afterEach(() => {
-    restoreLayoutProperty('clientWidth', originalClientWidth);
-    restoreLayoutProperty('offsetLeft', originalOffsetLeft);
-    restoreLayoutProperty('offsetWidth', originalOffsetWidth);
-  });
+  afterEach(() => { vi.restoreAllMocks(); });
   it('does not jump when the active pill is already visible', () => {
     mockLayout({ activeLeft: 40, activeWidth: 20, stripWidth: 100 });
     const { rerender } = render(<PillStrip items={items} navId="pill-strip" />);

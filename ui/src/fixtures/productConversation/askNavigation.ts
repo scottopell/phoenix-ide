@@ -1,5 +1,6 @@
 import type { EnrichedMessage } from '../../generated/EnrichedMessage';
 import type { QuestionResolution } from '../../generated/QuestionResolution';
+import type { QueuedSteeringMessage } from '../../api';
 import { getProductConversationScenario } from './scenarios';
 import type { OrdinaryProductConversationScenario } from './types';
 
@@ -13,8 +14,8 @@ const options = [{ label: 'Online', description: 'Short lock, double disk' }, { 
 
 /** Dismissed, historical-unresolved, rejected, answered and pending asks, all
  *  sharing one provider tool-use id. The pending ask shares its message with
- *  significant prose. */
-export function makeAskNavigationScenario(): OrdinaryProductConversationScenario {
+ *  significant prose, or with `-queued` stands alone before queued prompts. */
+export function makeAskNavigationScenario(id: 'ask-navigation' | 'ask-navigation-queued' = 'ask-navigation'): OrdinaryProductConversationScenario {
   const base = { ...getProductConversationScenario('source-call-ordinary') };
   delete base.sourceSnapshot;
   const template = base.snapshot!.segments[0]!;
@@ -51,12 +52,19 @@ export function makeAskNavigationScenario(): OrdinaryProductConversationScenario
   });
   push('ask-fix', 'agent', [{ type: 'text', text: `The probe now opens a read-only connection that never waits on the writer. ${ANALYSIS}` }]);
   push('ask-index', 'user', { text: 'Good. Now fix the index rebuild itself.' });
-  ask('ask-pending', 'Rebuild the covering index online or offline?', { prose: ANALYSIS });
+  ask('ask-pending', 'Rebuild the covering index online or offline?', id === 'ask-navigation' ? { prose: ANALYSIS } : {});
 
   const row = { transcript_row_id: ROW, slug: ROW, title: 'Deploy hang' };
   return {
-    ...base, id: 'ask-navigation', title: 'Agent questions as navigation stops',
+    ...base, id, title: 'Agent questions as navigation stops',
     sourceIsGlobal: false,
+    // Steering accepted while the question waits: prompt chapters after the ask.
+    ...(id === 'ask-navigation-queued' ? {
+      steeringMessages: Array.from({ length: 8 }, (_, index): QueuedSteeringMessage => ({
+        message_id: `ask-queued-${index}`, origin: { kind: 'user_api' }, images: [], files: [],
+        text: `Queued prompt ${index + 1}: after the index is rebuilt, rerun the restart drill on staging.\n\n${ANALYSIS}`,
+      })),
+    } : {}),
     latestConversationState: {
       type: 'awaiting_user_response', request_id: 'ask-request', ask_message_id: 'ask-pending',
       questions: [{ header: 'Rebuild', question: 'Rebuild the covering index online or offline?', options, multiSelect: false }],

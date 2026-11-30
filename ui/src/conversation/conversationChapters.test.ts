@@ -535,12 +535,25 @@ describe('ask chapters', () => {
     ]);
   });
 
-  it('ends the unlisted-input run, so later prose does not claim an input before the ask', () => {
-    const skill = message('skill', 1, 'skill', { trigger: '/review' } as unknown as Message['content']);
-    const later = message('later', 4, 'agent', [{ type: 'text', text: LONG_PROSE }]);
-    const chapters = chaptersOf([skill, ...ask('a', 2), later]);
-    expect(chapters.map((chapter) => chapter.kind)).toEqual(['ask', 'prose']);
-    expect(chapters[1]).toMatchObject({ followsUnlistedInput: false });
+  describe('unlisted input around an ask', () => {
+    const skill = (id: string, sequence: number) => message(id, sequence, 'skill', { trigger: '/review' } as unknown as Message['content']);
+    const reply = (id: string, sequence: number) => message(id, sequence, 'agent', [{ type: 'text', text: LONG_PROSE }]);
+    const flags = (messages: Message[]) => chaptersOf(messages).flatMap((chapter) => chapter.kind === 'prose' ? [chapter.followsUnlistedInput] : []);
+
+    it.each([
+      ['a tool-only ask', undefined],
+      ['an ask under short text', SHORT_PROSE],
+    ] as const)('is still owed to the next reply after %s', (_name, prose) => {
+      expect(flags([skill('s', 1), ...ask('a', 2, 'call', prose), reply('later', 4)])).toEqual([true]);
+    });
+
+    it('is taken by the first reply only', () => {
+      expect(flags([skill('s', 1), reply('first', 2), reply('second', 3)])).toEqual([true, false]);
+    });
+
+    it('is taken by prose that shares the ask\'s message', () => {
+      expect(flags([skill('s', 1), ...ask('a', 2, 'call', LONG_PROSE), reply('later', 4)])).toEqual([true, false]);
+    });
   });
 
   it('lets a recorded resolution win over a wait that has not caught up', () => {

@@ -9,7 +9,7 @@ export interface PillItem {
   className?: string | undefined;
   /** When true, the `active` class is applied. */
   active?: boolean | undefined;
-  /** When true, the pill stays at the strip's end edge instead of scrolling out of view. */
+  /** When true, the pill stays at the strip's nearest edge instead of scrolling out of view. */
   pinned?: boolean | undefined;
   /** Accessible label for the pill element. */
   ariaLabel?: string | undefined;
@@ -33,6 +33,24 @@ interface PillStripProps {
   arrowClassName?: string;
 }
 
+/** Scroll `pill` clear of the strip's edges and of the pinned pill, which
+ *  overlays the edge on its own side of `pill` and is itself always in view. */
+function revealPill(bar: HTMLElement, pill: HTMLElement): void {
+  const pinned = bar.querySelector<HTMLElement>('.pill-pinned');
+  if (pinned?.contains(pill)) return;
+  let { left, right } = bar.getBoundingClientRect();
+  if (pinned) {
+    const width = pinned.getBoundingClientRect().width;
+    const precedes = (pinned.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    const rightToLeft = getComputedStyle(bar).direction === 'rtl';
+    if (precedes !== rightToLeft) left += width;
+    else right -= width;
+  }
+  const rect = pill.getBoundingClientRect();
+  if (rect.left < left) bar.scrollLeft += rect.left - left;
+  else if (rect.right > right) bar.scrollLeft += rect.right - right;
+}
+
 export function PillStrip({
   items,
   autoScrollToEnd = false,
@@ -53,28 +71,9 @@ export function PillStrip({
   }, [items, autoScrollToEnd]);
 
   useEffect(() => {
-    if (!barRef.current || activeItemKey === null) {
-      return;
-    }
-
     const bar = barRef.current;
-    const activePill = bar.querySelector<HTMLElement>('[data-active="true"]');
-    if (!activePill) {
-      return;
-    }
-
-    const visibleLeft = bar.scrollLeft;
-    const pinned = bar.querySelector<HTMLElement>('.pill-pinned');
-    const covered = pinned && !pinned.contains(activePill) ? pinned.offsetWidth : 0;
-    const visibleRight = visibleLeft + bar.clientWidth - covered;
-    const pillLeft = activePill.offsetLeft;
-    const pillRight = pillLeft + activePill.offsetWidth;
-
-    if (pillLeft < visibleLeft) {
-      bar.scrollLeft = pillLeft;
-    } else if (pillRight > visibleRight) {
-      bar.scrollLeft = pillRight - bar.clientWidth + covered;
-    }
+    const activePill = activeItemKey === null ? null : bar?.querySelector<HTMLElement>('[data-active="true"]');
+    if (bar && activePill) revealPill(bar, activePill);
   }, [activeItemKey]);
 
 
@@ -104,6 +103,10 @@ export function PillStrip({
                   role={onClick ? 'button' : undefined}
                   tabIndex={onClick ? 0 : undefined}
                   onClick={onClick}
+                  onFocus={onClick ? (event) => {
+                    // A press also focuses; scrolling then would move the pill from under it.
+                    if (barRef.current && event.currentTarget.matches(':focus-visible')) revealPill(barRef.current, event.currentTarget);
+                  } : undefined}
                   onKeyDown={
                     onClick
                       ? (e) => {
