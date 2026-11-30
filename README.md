@@ -173,7 +173,51 @@ you (prod reads `.phoenix-ide.env` from the repo root of the checkout you deploy
 | `PHOENIX_DB_PATH` | SQLite database path. If the path contains `prod`, startup logs "production mode" | `$HOME/.phoenix-ide/phoenix.db` |
 | `PHOENIX_PASSWORD` | Optional auth password (REQ-AUTH-001). Empty/unset disables password auth | — (disabled) |
 | `RUST_LOG` | `tracing` filter (`info`, `debug`, `phoenix_ide=debug`, …) | env-default filter |
+| `PHOENIX_CHILD_ENV_PASSTHROUGH` | Comma-separated variable names to copy into agent bash and stdio MCP children; see [Child process environment](#child-process-environment) | — |
 | `HOME` / `USERPROFILE` | Home dir — used for the default DB path, built-in-skill extraction, working-dir resolution, tmux sockets | OS home; `/tmp` fallback |
+
+### Child process environment
+
+Agent bash (ordinary conversations, sub-agents, Coordinator bash) and stdio MCP
+servers do not inherit the server's environment. They receive only a fixed
+set of names, each copied from the server process when present (REQ-BASH-019,
+REQ-MCP-021):
+
+- Session and locale: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `TMPDIR`,
+  `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `XDG_RUNTIME_DIR`,
+  `SSH_AUTH_SOCK`, `SSH_CONNECTION`
+- Toolchain homes: `CARGO_HOME`, `RUSTUP_HOME`
+- Network: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`
+
+Provider keys, gateway and telemetry settings, and Phoenix's own configuration
+never reach a child by default. Coordinator bash with an explicit WorkScope
+target additionally receives `PHOENIX_PASSWORD` when the server has one. A stdio
+MCP server also receives the `env` from its own configuration, which wins over
+the copied values.
+
+To pass other variables, name them in `PHOENIX_CHILD_ENV_PASSTHROUGH`:
+
+```bash
+# .phoenix-ide.env
+GOPATH=/Users/me/go
+NVM_DIR=/Users/me/.nvm
+PHOENIX_CHILD_ENV_PASSTHROUGH=GOPATH,NVM_DIR
+```
+
+- It lists names, not values. Each variable must also be present in the server's
+  own environment; naming one the server does not have adds nothing.
+- Names are trimmed. Empty entries and entries containing `=` are ignored, as is
+  the whole value when it is not UTF-8.
+- It does not log which names were copied or skipped. Check the result with
+  `compgen -e | sort` in a Work conversation.
+- Production (macOS) reads the file from the checkout you deploy from and writes
+  it into the installed plist, so a change takes effect with the next
+  `./dev.py prod deploy` from that checkout; `prod restart` keeps the installed
+  environment. Processes already running keep the environment they started with.
+- **Do not name secrets.** Every Work bash, sub-agent and MCP server would receive
+  them, and anything a command prints is stored in the transcript and sent to the
+  model provider.
 
 ### LLM providers and backend-compatible endpoints
 
