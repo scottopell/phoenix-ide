@@ -455,7 +455,7 @@ THE SYSTEM SHALL keep a guardian outside Chrome's process group and the owner's 
 AND SHALL NOT start Chrome until that guardian is watching.
 
 WHEN the owner's exact process is gone, however it ended
-THE SYSTEM SHALL terminate the launch, asking the root to exit before killing its process group.
+THE SYSTEM SHALL terminate the launch, learning its group's members before asking the root to exit and killing those that remain after a grace period.
 
 WHEN an owner without the exec shim launches Chrome
 THE SYSTEM SHALL start a guardian for the root once its identity is known.
@@ -473,9 +473,20 @@ AND SHALL signal another group member only if it was observed in that group whil
 AND SHALL leave the launch alone when any of these, or the owner's death, cannot be established
 AND SHALL NOT act on any process or directory that has no launch record.
 
+THE SYSTEM SHALL record the host, boot and, on Linux, PID namespace in which a launch's identities hold
+AND SHALL treat those identities as unknown when any of them differs or cannot be determined.
+
+WHILE a startup sweep is running
+THE SYSTEM SHALL serve other requests and shutdown signals
+AND SHALL delay launches for a bounded time only.
+
+THE SYSTEM SHALL bound every wait for the launch lock and every wait of the sweep other than file deletion
+AND SHALL NOT delay process exit for either
+AND SHALL log why a launch whose owner is not alive was left alone.
+
 WHEN reclamation deletes a profile
 THE SYSTEM SHALL hold the lock under which launches are recorded
-AND SHALL leave the profile alone if another live owner records it, a process names it in its arguments, or its marker names another launch.
+AND SHALL leave the profile alone if another live owner records it, a process of the same user names it in its arguments or persistently hides its arguments, a record it cannot interpret may claim it, or its marker names another launch.
 
 WHEN the Phoenix server shuts down in an orderly way
 THE SYSTEM SHALL close its browser sessions within a bounded time.

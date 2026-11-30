@@ -313,14 +313,14 @@ fn default_environment() -> PhoenixRuntimeEnvironment {
     PhoenixRuntimeEnvironment::detect()
 }
 
-/// A root shared by every test process of this user, so tests touch no real
-/// Phoenix state and leave one directory behind rather than one per process.
+/// A root shared by every test process, so tests touch no real Phoenix state
+/// and leave one directory behind rather than one per process.
 #[cfg(any(test, feature = "test-support"))]
 fn default_environment() -> PhoenixRuntimeEnvironment {
-    // SAFETY: geteuid has no preconditions.
-    let user = unsafe { libc::geteuid() };
     PhoenixRuntimeEnvironment::with_root(
-        &std::env::temp_dir().join(format!("phoenix-browser-tests-{user}")),
+        &PhoenixRuntimeEnvironment::detect()
+            .tmp_root()
+            .join("browser-tests"),
     )
 }
 

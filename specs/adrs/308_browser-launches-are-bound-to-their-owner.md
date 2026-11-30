@@ -28,11 +28,15 @@ Options 1, 4 and 7, with launch records for reclamation. The shim starts the gua
 
 Chromes under an owner without the shim, which only test binaries are, get a guardian forked after launch.
 
+A PID means nothing outside its own host, boot and PID namespace, and state directories can be shared across all three. Records therefore name all three, and any mismatch or missing value makes the launch unreclaimable rather than dead.
+
+Deletion moves the profile aside under the launch lock and removes it after releasing the lock, so a large profile does not block launches. An interrupted removal is finished by a later sweep.
+
 Draining a group on macOS also treats EPERM from a group signal as undelivered when the owned root is waitable: the kernel answers EPERM once only zombies remain, which failed closes that raced Chrome's exit and retained their profiles.
 
 ## Consequences
 
 - **Positive:** Chrome ends when its owner does, including by SIGKILL. An abandoned launch group no longer blocks its scope's next launch once reclaimed.
 - **Negative:** One small extra process per Chrome, polling ten times a second. A launch fails if the state directory is not writable. Reclaiming a dead owner's profile discards its cookies; launch-group profiles could not be reused before either.
-- **Limits:** If the guardian and the owner are both killed, the Chrome lives until the next startup under the same scratch root. An owner without the shim that dies between spawning Chrome and forking the guardian leaves a Chrome that reclamation cannot identify. Orphans and clones from earlier builds have no record and need manual removal.
+- **Limits:** If the guardian and the owner are both killed, the Chrome lives until the next startup under the same scratch root. A launch stranded by a reboot, or by the end of its container, is never reclaimed, and neither is one on a Linux host without `/etc/machine-id`. A record that cannot be read at all blocks profile deletion until someone removes it. An owner without the shim that dies between spawning Chrome and forking the guardian leaves a Chrome that reclamation cannot identify. Orphans and clones from earlier builds have no record and need manual removal.
 - **Limits:** The clone protects a running Chrome's code signature when the application is updated in place. Headless sessions do not depend on it.
