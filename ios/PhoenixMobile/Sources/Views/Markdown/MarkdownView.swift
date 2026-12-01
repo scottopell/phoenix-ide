@@ -112,6 +112,8 @@ final class MarkdownExpansion {
 
     func set(_ key: Key, open: Bool) { chosen[key] = open }
 
+    func removeAll() { chosen.removeAll() }
+
     static func key(_ row: MarkdownRow, _ text: MarkdownText, messageID: String) -> Key {
         Key(
             messageID: messageID, blockIndex: text.blockIndex,
@@ -552,6 +554,16 @@ struct MarkdownSummaryRow: View {
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// The button speaks at most this much of the summary. A longer one is also
+    /// spoken by its text.
+    static let spokenLimit = 200
+
+    static func spoken(_ text: MarkdownText) -> String {
+        if text.string.isEmpty { return "Details" }
+        guard let start = MarkdownBounds.prefix(text, units: spokenLimit) else { return text.string }
+        return start.string + "\u{2026}"
+    }
+
     /// What the box and the button leave of a paragraph's width.
     private var column: CGFloat { max(80, MarkdownBounds.column - metrics.space(24) - 44) }
 
@@ -573,15 +585,17 @@ struct MarkdownSummaryRow: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(text.string.isEmpty ? "Details" : text.string)
+            .accessibilityLabel(Self.spoken(text))
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("markdown.disclosure")
             let role = MarkdownRole(kind: .summary)
             let shown = MarkdownBounds.prefix(text, role, metrics, column: column)
+            let isLong = MarkdownBounds.prefix(text, units: Self.spokenLimit) != nil
             VStack(alignment: .leading, spacing: 0) {
-                SelectableTextBlock(text: shown ?? text, role: role, speaksOnlyLinks: true)
+                SelectableTextBlock(text: shown ?? text, role: role, speaksOnlyLinks: !isLong)
                     .accessibilityHidden(
-                        MarkdownSpoken(label: nil, text: shown ?? text, isHeading: false).links.isEmpty)
+                        !isLong && MarkdownSpoken(
+                            label: nil, text: shown ?? text, isHeading: false).links.isEmpty)
                 if shown != nil { MarkdownShowAllButton(text: text, role: role) }
             }
             // Lines the first line up with the middle of the button.

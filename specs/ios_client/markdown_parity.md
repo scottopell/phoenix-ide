@@ -284,9 +284,10 @@ Disclosures:
   tag that runs to the end of its block (`rejected-tag-to-the-end-of-its-lines`).
 - Only the chevron opens and closes a disclosure. On the web the whole summary does;
   natively its text can be selected instead. VoiceOver reads the summary as the
-  chevron's label, and after it only the links in it.
-- What the user opened or closed stays so for the life of the app, also when the
-  message is scrolled away or parsed again. On the web it does not.
+  chevron's label, and after it only the links in it. Of a summary over 200 characters
+  the chevron speaks the start, and the text after it all.
+- What the user opened or closed stays so for the life of the app, or until its cached
+  data is cleared, also when the message is scrolled away or parsed again. On the web it does not.
 - Random malformed combinations of tags, fences, unfinished code spans and unfinished
   titles may be accepted on one side only.
 - A message whose envelopes and surrounding text disagree about what owns a tag, or
