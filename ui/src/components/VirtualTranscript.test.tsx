@@ -2672,7 +2672,7 @@ describe('VirtualTranscript', () => {
       const scroller = document.querySelector<HTMLElement>('.virtual-transcript')!;
       for (const top of [600, 0]) { scroller.scrollTop = top; fireEvent.scroll(scroller); }
       expect(rowIndexes()).toContain(0);
-      const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+      const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean | undefined };
       const previous = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
       actEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
       try {
@@ -2686,7 +2686,6 @@ describe('VirtualTranscript', () => {
         scroller.scrollTop = 0;
         scroller.dispatchEvent(new Event('scroll'));
         await vi.waitFor(() => expect(scroller).toHaveClass('step-1'));
-        await new Promise((resolve) => setTimeout(resolve, 20));
         expect(rowIndexes()).toContain(0);
       } finally {
         actEnvironment.IS_REACT_ACT_ENVIRONMENT = previous;
