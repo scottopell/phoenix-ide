@@ -65,7 +65,6 @@ release_build_number=$("$PYTHON3" "$version_helper" apple-build "$release_versio
 expected_arch=
 case "$target" in
   aarch64-apple-darwin) expected_arch=arm64 ;;
-  x86_64-apple-darwin) expected_arch=x86_64 ;;
   *) echo "error: unsupported desktop target: $target" >&2; exit 1 ;;
 esac
 [[ "$expected_commit" =~ ^[0-9a-f]{40}$ ]] || {

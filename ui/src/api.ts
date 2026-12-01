@@ -619,7 +619,8 @@ export type ConversationState =
   | { type: 'cancelling_sub_agents'; pending: PendingSubAgent[] }
   | { type: 'awaiting_task_approval'; title: string; priority: string; plan: string }
   | { type: 'awaiting_user_response'; questions: UserQuestion[]; request_id?: string; ask_message_id?: string }
-  | { type: 'context_exhausted'; summary: string }
+  /** Lists leave `summary` out once the conversation has continued; exact reads and streams carry it. */
+  | { type: 'context_exhausted'; summary?: string }
   | { type: 'handed_off'; successor_conv_id: string }
   | { type: 'client_decode_error'; message: string }
   | { type: 'error'; message: string; error_kind: ErrorKind; error?: ErrorPresentation }

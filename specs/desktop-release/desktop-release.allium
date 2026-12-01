@@ -101,7 +101,7 @@ entity ArchitecturePair {
 entity ReleasePublication {
     identity: ReleaseIdentity
     apple_silicon_pair: ArchitecturePair
-    intel_pair: ArchitecturePair
+    historical_intel_pair: ArchitecturePair?
     state: PublicationState
     failure_domain: FailureDomain
 
@@ -130,7 +130,7 @@ value PreparationIdentity {
 entity DesktopPreparation {
     identity: PreparationIdentity
     apple_silicon_pair: ArchitecturePair
-    intel_pair: ArchitecturePair
+    historical_intel_pair: ArchitecturePair?
     verified: Boolean
 }
 
@@ -281,17 +281,20 @@ surface DesktopReleaseWorkflow {
 --   qualified by workflow run and attempt, preserving prior attempt evidence.
 --   Receipts remain separate workflow artifacts, not public release payloads.
 -- required_native_pairs_passed(candidate) -> Boolean
---   candidate.apple_silicon_pair.native_acceptance = passed and
---   candidate.intel_pair.native_acceptance = passed.
+--   candidate.apple_silicon_pair.native_acceptance = passed and, when
+--   candidate.historical_intel_pair is present, its native_acceptance = passed.
+--   historical_intel_pair is present exactly when the immutable source's desktop
+--   packager accepts x86_64-apple-darwin; an unreadable source is refused.
 -- exact_inaccessible_assets_and_digests(publication) -> Boolean
---   consumer-inaccessible publication work contains exactly the six server,
---   four browser CLI, and two desktop assets plus SHA256SUMS, whose entries and
---   reported digests match. Historical tagged sources without the browser CLI
---   entrypoint require only the six server and two desktop assets.
+--   consumer-inaccessible publication work contains exactly the five server,
+--   three browser CLI, and one desktop assets plus SHA256SUMS, whose entries and
+--   reported digests match. A present historical_intel_pair adds one server, one
+--   browser CLI, and one desktop asset. Historical tagged sources without the
+--   browser CLI entrypoint omit every browser CLI asset.
 --   Browser CLI assets pass native browser-free discovery; macOS browser bytes
 --   pass configured Developer ID/team verification and accepted notarization.
 -- required_architecture_pairs_validated(publication) -> Boolean
---   publication.apple_silicon_pair and publication.intel_pair have distinct
+--   publication.apple_silicon_pair and any historical_intel_pair have distinct
 --   targets, matching release identities, verified helper/app artifacts, and
 --   validated notarization. Native acceptance is owned only by each pair's
 --   native_acceptance state, read through required_native_pairs_passed.
@@ -311,7 +314,7 @@ surface DesktopReleaseWorkflow {
 -- preparation_identity_is_current_main(preparation) -> Boolean
 --   preparation identity is the exact current main commit and its source version.
 -- preparation_uses_release_security_path(preparation) -> Boolean
---   preparation.apple_silicon_pair and preparation.intel_pair have their matching
+--   preparation.apple_silicon_pair and any historical_intel_pair have matching
 --   targets and satisfy the signing, notarization, stapling, Gatekeeper,
 --   helper-byte, complete identity, and checksum checks. Native acceptance is
 --   owned only by each pair's native_acceptance state, read through
@@ -375,7 +378,7 @@ surface DesktopReleaseWorkflow {
 --   Retained Actions payloads have unchanged schema-1 preparation receipts and
 --   separate provenance with exact operation/controller/candidate/target/run/attempt
 --   and retry policy. Stapler child output is suppressed; retry logs are static.
---   Incident evidence qualifies only ARM, never the normal two-architecture path.
+--   Incident evidence qualifies only its ARM pair, never the normal path.
 -- incident_has_no_release_or_deployment_authority(incident) -> Boolean
 --   No tag creation/move, release mutation/publication, deployment, installation,
 --   or compatibility expansion is authorized; normal preparation/release are unchanged.
