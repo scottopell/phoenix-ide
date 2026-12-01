@@ -132,7 +132,8 @@ debug = true  # Include debug symbols for production debugging
 # (the default): Phoenix is a long-running server where a panicking request
 # handler must be isolated to its tokio task, not abort the process — the
 # ~4MB of unwind tables that buys back is not worth losing that isolation.
-# The macOS release job overrides LTO and codegen units (release.yml, build-macos).
+# release.yml overrides LTO and codegen units for macOS, and debug information and
+# stripping for the Linux server, whose symbols it splits off.
 [profile.release-min]
 inherits = "release"
 debug = false

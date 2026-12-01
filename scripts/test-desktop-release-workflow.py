@@ -611,16 +611,38 @@ linux_job = job_sections['build-linux']
 mac_profile = ('    env:\n      CARGO_PROFILE_RELEASE_MIN_LTO: thin\n'
                '      CARGO_PROFILE_RELEASE_MIN_CODEGEN_UNITS: "16"\n    runs-on: ')
 assert mac_profile in build_macos_job
-assert workflow.count('CARGO_PROFILE_') == build_macos_job.count('CARGO_PROFILE_') == 2
+assert build_macos_job.count('CARGO_PROFILE_') == 2
+# The Linux server alone is linked with debug information, then split: one link yields
+# both assets. The browser CLI step must not inherit those settings.
+server_step = linux_job.split('      - name: Build Linux server\n', 1)[1].split('      - name: ', 1)[0]
+assert '          CARGO_PROFILE_RELEASE_MIN_DEBUG: limited\n          CARGO_PROFILE_RELEASE_MIN_STRIP: none\n' in server_step
+assert workflow.count('CARGO_PROFILE_') == 4
 # Each extra workspace binary repeats the LTO link, so server builds name the only one shipped.
-for section, expected in [(linux_job, ['release-min', 'release']), (build_macos_job, ['release-min'])]:
+for section, command, suffix in [
+        (linux_job, 'rustc', ' -- -C link-arg=-Wl,--build-id=sha1'), (build_macos_job, 'build', '')]:
     builds = [line.strip() for line in section.splitlines()
-              if line.strip().startswith('cargo build') and 'phoenix-browser' not in line]
-    assert len(builds) == len(expected), builds
-    for build, profile in zip(builds, expected):
-        flag = '--release' if profile == 'release' else f'--profile {profile}'
-        assert build == (f'cargo build -p phoenix_ide --bin phoenix_ide {flag} '
-                         '--features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"'), build
+              if line.strip().startswith('cargo ') and 'phoenix-browser' not in line]
+    assert builds == [f'cargo {command} -p phoenix_ide --bin phoenix_ide --profile release-min '
+                      '--features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"' + suffix], builds
+split_step = linux_job.split('      - name: Split and verify Linux server symbols\n', 1)[1].split('      - name: ', 1)[0]
+for fragment in [
+    'set -euo pipefail',
+    'binary="phoenix_ide-$TARGET"',
+    'symbols="$binary-debug"',
+    'objcopy --only-keep-debug --compress-debug-sections=zlib "$built" "$symbols"',
+    'strip --strip-all -o "$binary" "$built"',
+    'objcopy --add-gnu-debuglink="$symbols" "$binary"',
+    '[[ "$id" =~ ^[0-9a-f]{40}$ ]]',
+    '[[ "$(build_id "$binary")" == "$id" && "$(build_id "$symbols")" == "$id" ]]',
+    '[[ "$(text_sha "$binary")" == "$(text_sha "$built")" ]]',
+    "leftover=$(grep -E ' \\.(debug_|symtab)' <<< \"$sections\" | grep -vF .debug_gdb_scripts || true)",
+    '[[ -z "$leftover" ]]',
+    'addr2line -e "$symbols" < "$RUNNER_TEMP/addresses" > "$RUNNER_TEMP/resolved"',
+    '[[ "$resolved" -gt 0 && $((resolved * 2)) -ge "$tried" ]]',
+    '"./$binary" --build-identity',
+]:
+    assert fragment in split_step, fragment
+assert 'scripts/' not in split_step, 'a retried tag has only its own scripts'
 for section, step in [(linux_job, 'Build and smoke native Linux browser CLI'),
                       (build_macos_job, 'Build native macOS browser CLI')]:
     browser_step = section.split('      - name: ' + step + '\n', 1)[1].split('      - ', 1)[0]

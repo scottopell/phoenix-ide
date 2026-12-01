@@ -396,15 +396,49 @@ jobs:
         run: |
           git restore ui/dist/.gitkeep
           test -z "$(git status --porcelain)"
-      - name: Build Linux binaries
+      - name: Build Linux server
         run: |
-          cargo build -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"
-          cargo build -p phoenix_ide --bin phoenix_ide --release --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release-min/phoenix_ide" "phoenix_ide-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/phoenix_ide" "phoenix_ide-${{ matrix.target }}-debug"
+          cargo rustc -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}" -- -C link-arg=-Wl,--build-id=sha1
         env:
+          CARGO_PROFILE_RELEASE_MIN_DEBUG: limited
+          CARGO_PROFILE_RELEASE_MIN_STRIP: none
           CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
           CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc
+      # Inline because a retried tag's source has no script for it.
+      - name: Split and verify Linux server symbols
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          built="target/$TARGET/release-min/phoenix_ide"
+          binary="phoenix_ide-$TARGET"
+          symbols="$binary-debug"
+          objcopy --only-keep-debug --compress-debug-sections=zlib "$built" "$symbols"
+          strip --strip-all -o "$binary" "$built"
+          objcopy --add-gnu-debuglink="$symbols" "$binary"
+
+          build_id() { readelf -n "$1" | sed -n 's/^ *Build ID: //p'; }
+          id=$(build_id "$built" || true)
+          [[ "$id" =~ ^[0-9a-f]{40}$ ]] || { echo "linked server has no build-id"; exit 1; }
+          [[ "$(build_id "$binary")" == "$id" && "$(build_id "$symbols")" == "$id" ]] ||
+            { echo "server and symbol build-ids differ"; exit 1; }
+          text_sha() { objcopy -O binary --only-section=.text "$1" "$RUNNER_TEMP/text" && sha256sum < "$RUNNER_TEMP/text"; }
+          [[ "$(text_sha "$binary")" == "$(text_sha "$built")" ]] || { echo "stripping changed the code"; exit 1; }
+          sections=$(readelf -SW "$binary")
+          # .debug_gdb_scripts is loaded program data naming a script, so strip keeps it.
+          leftover=$(grep -E ' \.(debug_|symtab)' <<< "$sections" | grep -vF .debug_gdb_scripts || true)
+          [[ -z "$leftover" ]] || { echo "shipped server has symbols: $leftover"; exit 1; }
+          grep -F .gnu_debuglink <<< "$sections"
+          nm "$symbols" > "$RUNNER_TEMP/symbols.nm"
+          # Some functions, such as merged ones, have no line of their own, so resolve many.
+          awk '$2 ~ /^[tT]$/ && /phoenix_ide/ && n++ < 200 {print "0x" $1}' "$RUNNER_TEMP/symbols.nm" > "$RUNNER_TEMP/addresses"
+          addr2line -e "$symbols" < "$RUNNER_TEMP/addresses" > "$RUNNER_TEMP/resolved"
+          tried=$(wc -l < "$RUNNER_TEMP/addresses")
+          resolved=$(grep -cE '\.rs:[1-9]' "$RUNNER_TEMP/resolved" || true)
+          echo "$resolved of $tried Phoenix functions resolve to a source line"
+          [[ "$resolved" -gt 0 && $((resolved * 2)) -ge "$tried" ]] || { echo "symbols do not resolve to source lines"; exit 1; }
+          "./$binary" --build-identity
+          ls -l "$binary" "$symbols"
       - name: Build and smoke native Linux browser CLI
         if: needs.gate.outputs.browser_cli == 'true'
         run: |
