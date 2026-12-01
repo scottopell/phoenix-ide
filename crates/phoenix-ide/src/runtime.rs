@@ -746,8 +746,6 @@ pub struct RuntimeManager {
     #[cfg(test)]
     browser_retirement_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
-    hard_delete_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
     creation_worker_idle_signal: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
     product_creation_claim_guard_policy: Mutex<Option<creation_worker::ClaimGuardPolicy>>,
@@ -2689,8 +2687,6 @@ impl RuntimeManager {
             #[cfg(test)]
             browser_retirement_barrier: AsyncMutex::new(None),
             #[cfg(test)]
-            hard_delete_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
             creation_worker_idle_signal: Mutex::new(None),
             #[cfg(test)]
             product_creation_claim_guard_policy: Mutex::new(None),
@@ -3712,19 +3708,6 @@ impl RuntimeManager {
 
     pub(crate) fn fatal_local_authority_deadline(&self) -> Option<tokio::time::Instant> {
         self.fatal_local_authority_fence.fatal_deadline()
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn install_hard_delete_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
-        *self.hard_delete_barrier.lock().await = Some(barrier);
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_at_hard_delete_barrier(&self) {
-        if let Some(barrier) = self.hard_delete_barrier.lock().await.take() {
-            barrier.wait().await;
-            barrier.wait().await;
-        }
     }
 
     #[cfg(test)]
@@ -7597,20 +7580,6 @@ impl RuntimeManager {
 
     pub fn subscribe_aggregate_events(&self) -> broadcast::Receiver<SseEvent> {
         self.aggregate_event_tx.subscribe()
-    }
-
-    pub fn publish_aggregate_hard_deleted(
-        &self,
-        product_conversation_id: String,
-        deleted_conversation_ids: Vec<String>,
-    ) {
-        let _ = self
-            .aggregate_event_tx
-            .send(SseEvent::ConversationHardDeleted {
-                sequence_id: 0,
-                conversation_id: product_conversation_id,
-                deleted_conversation_ids,
-            });
     }
 
     /// Determine the resume state for a conversation.

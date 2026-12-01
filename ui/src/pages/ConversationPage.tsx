@@ -417,7 +417,7 @@ function ConversationPageContent({
 
   // Page-level state — not conversation data
   const [error, setError] = useState<string | null>(null);
-  const [deletingConversation, setDeletingConversation] = useState(false);
+  const [discardingCreation, setDiscardingCreation] = useState(false);
   // Bumped by every user send or dismissal; see ErrorBanner `userActionSeq`.
   const userActionSeqRef = useRef(0);
   const historyGenerationRef = useRef(0);
@@ -683,7 +683,7 @@ function ConversationPageContent({
     // useState resets — React batches these into the same render.
     setError(null);
     setResolvedRouteConversationId(null);
-    setDeletingConversation(false);
+    setDiscardingCreation(false);
     setShowFileBrowser(false);
     setShowMobileTerminal(false);
     setTerminalStatus({ activity: 'disconnected', unreadLines: 0, cwd: '' });
@@ -1889,19 +1889,19 @@ function ConversationPageContent({
     }
     navigate('/new');
   }, [creationFailedDraft, navigate]);
-  const handleDeleteProvisioningConversation = useCallback(async () => {
-    if (!conversationId || deletingConversation) return;
-    setDeletingConversation(true);
+  const handleDiscardCreation = useCallback(async () => {
+    if (!conversationId || discardingCreation) return;
+    setDiscardingCreation(true);
     try {
-      await api.deleteConversation(conversationId);
+      await api.discardUnfinishedCreation(conversationId);
       await cacheDB.deleteConversation(conversationId);
       clearCreateIntent(conversationId);
       navigate('/');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete conversation');
-      setDeletingConversation(false);
+      setError(err instanceof Error ? err.message : 'Failed to discard creation');
+      setDiscardingCreation(false);
     }
-  }, [conversationId, deletingConversation, navigate]);
+  }, [conversationId, discardingCreation, navigate]);
 
   useEffect(() => {
     if (convStateForChildren.type === 'provisioning') return;
@@ -2305,10 +2305,10 @@ function ConversationPageContent({
           <button
             type="button"
             className="context-exhausted-copy"
-            disabled={deletingConversation}
-            onClick={() => void handleDeleteProvisioningConversation()}
+            disabled={discardingCreation}
+            onClick={() => void handleDiscardCreation()}
           >
-            {deletingConversation ? 'Deleting…' : 'Delete'}
+            {discardingCreation ? 'Discarding…' : 'Discard'}
           </button>
         </div>
       )}
@@ -2326,10 +2326,10 @@ function ConversationPageContent({
               <button
                 type="button"
                 className="context-exhausted-copy"
-                disabled={deletingConversation}
-                onClick={() => void handleDeleteProvisioningConversation()}
+                disabled={discardingCreation}
+                onClick={() => void handleDiscardCreation()}
               >
-                {deletingConversation ? 'Deleting…' : 'Delete'}
+                {discardingCreation ? 'Discarding…' : 'Discard'}
               </button>
               {creationFailedPrompt && (
                 <button
@@ -2361,10 +2361,10 @@ function ConversationPageContent({
               <button
                 type="button"
                 className="context-exhausted-copy"
-                disabled={deletingConversation}
-                onClick={() => void handleDeleteProvisioningConversation()}
+                disabled={discardingCreation}
+                onClick={() => void handleDiscardCreation()}
               >
-                {deletingConversation ? 'Deleting…' : 'Delete'}
+                {discardingCreation ? 'Discarding…' : 'Discard'}
               </button>
             </div>
             {creationCancelledPrompt && (

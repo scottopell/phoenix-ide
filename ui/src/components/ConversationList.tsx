@@ -49,7 +49,6 @@ interface ConversationListProps {
   onProductConversationClick?: (productConversation: ProductConversationListRow) => void;
   onProductConversationRename?: (productConversation: ProductConversationListRow) => void;
   onProductConversationClose?: (productConversation: ProductConversationListRow) => void;
-  onProductConversationDelete?: (productConversation: ProductConversationListRow) => void;
   activeSlug?: string | null;
   sidebarMode?: boolean;
   listDensity?: 'full' | 'mobile' | 'sidebar';
@@ -154,7 +153,6 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
   isKeyboardSelected,
   onClick,
   onProductConversationClose,
-  onProductConversationDelete,
   onProductConversationRename,
   isMenuOpen,
   onToggleMenu,
@@ -175,7 +173,6 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
   isKeyboardSelected: boolean;
   onClick: (row: ProductConversationListRow) => void;
   onProductConversationClose?: (row: ProductConversationListRow) => void;
-  onProductConversationDelete?: (row: ProductConversationListRow) => void;
   onProductConversationRename?: (row: ProductConversationListRow) => void;
 }) {
   const closed = row.lifecycle.state === 'history';
@@ -203,7 +200,6 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
       } as const)[closeAction.reason]
     : undefined;
   const canRename = !!onProductConversationRename && row.lifecycle.state === 'open';
-  const canDelete = !!onProductConversationDelete && row.lifecycle.state === 'history';
   return (
     <li
       className={classes}
@@ -237,7 +233,7 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
           <PrBadge pr={row.cached_pr} interactive={!isMobileList} />
         </span>
       )}
-      {(!closed || canDelete) && (
+      {!closed && (
       <div ref={menuRef} className="conv-item-menu-container product-conversation-actions">
           <button type="button" className="conv-item-menu-btn conv-action-btn"
             aria-label={`Actions for conversation ${displayTitle}`} aria-expanded={isMenuOpen}
@@ -268,17 +264,6 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
               title="Rename"
             >
               Rename
-            </button>
-          )}
-          {canDelete && onProductConversationDelete && (
-            <button
-              type="button"
-              className="conv-action-btn danger"
-              onClick={(event) => { event.stopPropagation(); onCloseMenu(); onProductConversationDelete(row); }}
-              aria-label={`Delete conversation ${displayTitle}`}
-              title="Delete permanently"
-            >
-              Delete permanently
             </button>
           )}
           {onProductConversationClose && closeAction?.availability === 'available' && (
@@ -328,7 +313,6 @@ export function ConversationList({
   onProductConversationRename,
   onProductConversationClose,
   activeSlug,
-  onProductConversationDelete,
   sidebarMode,
   listDensity,
   authChip,
@@ -426,7 +410,7 @@ export function ConversationList({
 
   useLayoutEffect(() => {
     if (expandedId && !menuRef.current) setExpandedId(null);
-  }, [expandedId, displayProductList, onProductConversationRename, onProductConversationClose, onProductConversationDelete]);
+  }, [expandedId, displayProductList, onProductConversationRename, onProductConversationClose]);
 
   const keyboardItems = useMemo(
     () => displayProductList.map((row) => ({ id: row.product_conversation_id })),
@@ -585,7 +569,6 @@ export function ConversationList({
                 isKeyboardSelected={selectedId === row.product_conversation_id}
                 onClick={handleProductRowClick}
                 {...(onProductConversationClose ? { onProductConversationClose } : {})}
-                {...(onProductConversationDelete ? { onProductConversationDelete } : {})}
                 {...(onProductConversationRename ? { onProductConversationRename } : {})}
               />
             ))}

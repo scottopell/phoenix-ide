@@ -4,6 +4,8 @@ import { api, ConflictError } from './api';
 import { cacheDB, type PendingOperation } from './cache';
 import { notifyArchiveCloseConflict } from './notifications';
 
+const RETIRED_OPERATIONS = new Set(['unarchive', 'unarchive_chain', 'delete', 'delete_chain']);
+
 export class SyncQueue {
   async processOperation(op: PendingOperation): Promise<void> {
     switch (op.type) {
@@ -35,10 +37,6 @@ export class SyncQueue {
         }
         break;
       
-      case 'delete':
-        await api.deleteConversation(op.conversationId);
-        break;
-      
       case 'rename':
         if (!op.payload.name) {
           throw new Error('rename requires name');
@@ -57,21 +55,12 @@ export class SyncQueue {
         }
         break;
 
-      case 'delete_chain':
-        await api.deleteChain(op.conversationId);
-        break;
-
       default: {
-        // Legacy queue entries: `unarchive` / `unarchive_chain` ops that were
-        // persisted in IndexedDB before archive became a terminal lifecycle
-        // transition (the unarchive endpoints no longer exist). The cache DB
-        // schema is unchanged, so such rows can survive an upgrade. Drain them
-        // as no-ops — the conversation simply stays archived — so the row is
-        // deleted and the offline banner clears, instead of throwing
-        // `Unknown operation type` forever and wedging the pending-op queue.
+        // Ops persisted in IndexedDB by an older UI whose endpoints no longer
+        // exist. Drain them as no-ops so the row clears and the queue moves on.
         const legacyType = (op as { type: string }).type;
-        if (legacyType === 'unarchive' || legacyType === 'unarchive_chain') {
-          console.debug('Draining legacy queue op (archive is now terminal):', legacyType);
+        if (RETIRED_OPERATIONS.has(legacyType)) {
+          console.debug('Draining retired queue op:', legacyType);
           break;
         }
         throw new Error(`Unknown operation type: ${(op as PendingOperation).type}`);

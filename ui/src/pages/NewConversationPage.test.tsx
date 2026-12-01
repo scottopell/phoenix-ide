@@ -295,7 +295,7 @@ describe('NewConversationPage', () => {
     expect((await screen.findAllByText('Cancelling')).length).toBeGreaterThan(0);
     fireEvent.click(screen.getAllByRole('button', { name: 'Load more' }).at(0)!);
     expect((await screen.findAllByText('second page')).length).toBeGreaterThan(0);
-    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' }).at(0)!);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Discard' }).at(0)!);
     await waitFor(() => expect(apiMock.listProductConversationCreations).toHaveBeenCalledWith("cursor-50"));
     expect(screen.getAllByText('first page').length).toBeGreaterThan(0);
     expect(screen.getAllByText('second page').length).toBeGreaterThan(0);
@@ -461,10 +461,10 @@ describe('NewConversationPage', () => {
       fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]!);
       await waitFor(() => expect(apiMock.retryProductConversationDelivery).toHaveBeenCalledExactlyOnceWith('exact-request'));
       await waitFor(() => expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2));
-      await waitFor(() => expect(screen.getAllByRole('button', { name: 'Delete' })[0]).toBeEnabled());
+      await waitFor(() => expect(screen.getAllByRole('button', { name: 'Discard' })[0]).toBeEnabled());
     }
     apiMock.getProductConversationCreation.mockRejectedValueOnce(new ApiResponseError('Not found', 404));
-    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0]!);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Discard' })[0]!);
     await waitFor(() => expect(apiMock.deleteProductConversationCreation).toHaveBeenCalledExactlyOnceWith('exact-request'));
     await waitFor(() => expect(screen.queryByLabelText('Current creation result')).not.toBeInTheDocument());
     expect(storedCreation()).toBeNull();
@@ -492,7 +492,7 @@ describe('NewConversationPage', () => {
     actionApi.mockRejectedValueOnce(new TypeError('Action response lost'));
     apiMock.listProductConversationCreations.mockRejectedValue(new Error('Discovery unavailable'));
     renderPage();
-    const label = action === 'retry_delivery' ? 'Retry' : action === 'cancel' ? 'Cancel' : 'Delete';
+    const label = action === 'retry_delivery' ? 'Retry' : action === 'cancel' ? 'Cancel' : 'Discard';
     fireEvent.click((await screen.findAllByRole('button', { name: label }))[0]!);
     await waitFor(() => expect(actionApi).toHaveBeenCalledExactlyOnceWith('exact-request'));
     await waitFor(() => expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2));
@@ -557,7 +557,7 @@ describe('NewConversationPage', () => {
       allowed_actions: ['delete'],
     });
     renderPage();
-    expect((await screen.findAllByRole('button', { name: 'Delete' })).length).toBeGreaterThan(0);
+    expect((await screen.findAllByRole('button', { name: 'Discard' })).length).toBeGreaterThan(0);
     const forget = (await screen.findAllByRole('button', { name: 'Forget locally / New conversation' }))[0]!;
     fireEvent.click(forget);
     await waitFor(() => expect(screen.queryByLabelText('Current creation result')).not.toBeInTheDocument());
@@ -579,7 +579,7 @@ describe('NewConversationPage', () => {
     }] });
     renderPage();
     await screen.findAllByLabelText('Current creation result');
-    expect(screen.getAllByRole('button', { name: 'Delete' })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: 'Discard' })).toHaveLength(2);
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Start over' })).not.toBeInTheDocument();
   });

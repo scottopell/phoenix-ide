@@ -237,11 +237,9 @@ describe('ProductConversation row actions', () => {
     expect(view.queryByRole('button', { name: /^Actions for conversation/ })).not.toBeInTheDocument();
   });
 
-  it('offers a closed row Delete and no read-state action', () => {
-    const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('closed', { lifecycle: { state: 'history' } })]} onProductConversationDelete={vi.fn()} /></MemoryRouter>);
-    fireEvent.click(view.getByRole('button', { name: /^Actions for conversation/ }));
-    const actions = within(view.getByLabelText(/^Actions for Root closed/)).getAllByRole('button');
-    expect(actions.map((button) => button.textContent)).toEqual(['Delete permanently']);
+  it('offers a closed row no actions', () => {
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('closed', { lifecycle: { state: 'history' } })]} /></MemoryRouter>);
+    expect(view.queryByRole('button', { name: /^Actions for conversation/ })).not.toBeInTheDocument();
   });
 
   it('shows no unread dot on a closed row, whatever read state it carries', () => {
