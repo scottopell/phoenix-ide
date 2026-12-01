@@ -4176,6 +4176,45 @@ mod tests {
         }
     }
 
+    fn cursor_json(cursor: &str) -> serde_json::Value {
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn aggregate_cursor_must_name_the_member_at_its_ordinal() {
+        let state = make_test_state().await;
+        let chain = history_chain(&state, 3).await;
+        let (_, first) = history_page(&state, &chain[0].id, None).await;
+        let mut cursor = cursor_json(first["before"].as_str().unwrap());
+        assert_eq!(cursor["transcript_row_id"], chain[2].id.as_str());
+        assert!(chain
+            .iter()
+            .all(|member| member.transcript_generation == chain[0].transcript_generation));
+        cursor["transcript_row_id"] = chain[1].id.as_str().into();
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap());
+        let (status, _) = history_page(&state, &chain[0].id, Some(&encoded)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn aggregate_cursor_with_per_member_vectors_is_rejected() {
+        let state = make_test_state().await;
+        let chain = history_chain(&state, 2).await;
+        let (_, first) = history_page(&state, &chain[0].id, None).await;
+        let mut cursor = cursor_json(first["before"].as_str().unwrap());
+        let fields = cursor.as_object_mut().unwrap();
+        fields.remove("transcript_row_id");
+        fields.remove("transcript_generation");
+        fields.insert(
+            "generation".into(),
+            serde_json::json!([{"transcript_row_id": chain[0].id, "transcript_generation": 1}]),
+        );
+        fields.insert("segment_ceilings".into(), serde_json::json!([]));
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap());
+        let (status, _) = history_page(&state, &chain[0].id, Some(&encoded)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn aggregate_cursor_size_is_independent_of_member_count() {
         let mut sizes = Vec::new();
