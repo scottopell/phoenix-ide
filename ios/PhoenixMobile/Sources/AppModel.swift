@@ -432,36 +432,6 @@ final class AppModel {
         listStore.aggregateId(forTranscriptRowId: transcriptRowId)
     }
 
-    private func mergeAggregateProjection(
-        existing: Conversation,
-        liveUpdate: Conversation
-    ) -> Conversation {
-        Conversation(
-            id: existing.id == liveUpdate.id ? liveUpdate.id : existing.id,
-            product_conversation_id: existing.product_conversation_id,
-            chain_root_id: existing.chain_root_id,
-            slug: existing.slug,
-            title: existing.title,
-            model: liveUpdate.model,
-            cwd: liveUpdate.cwd,
-            created_at: liveUpdate.created_at,
-            updated_at: liveUpdate.updated_at,
-            message_count: liveUpdate.message_count,
-            state: liveUpdate.state,
-            state_updated_at: liveUpdate.state_updated_at,
-            branch_name: liveUpdate.branch_name,
-            task_title: existing.task_title,
-            archived: existing.archived,
-            product_close_action: existing.product_close_action,
-            project_name: liveUpdate.project_name,
-            conv_mode_label: liveUpdate.conv_mode_label,
-            presentation_mode: liveUpdate.presentation_mode,
-            requires_action: liveUpdate.requires_action,
-            transcript_generation: liveUpdate.transcript_generation,
-            runtime_role: existing.runtime_role ?? liveUpdate.runtime_role,
-            identity_source: existing.identity_source)
-    }
-
     private func handleSessionConversationUpdate(_ conversation: Conversation, transcriptRowId: String) {
         guard let aggregateIdentity = aggregateIdentity(forTranscriptRowId: transcriptRowId),
               let existing = listStore.conversations.first(where: { $0.aggregateIdentity == aggregateIdentity })
@@ -470,9 +440,7 @@ final class AppModel {
             return
         }
         listStore.upsert(
-            mergeAggregateProjection(
-                existing: existing,
-                liveUpdate: conversation))
+            existing.projecting(conversation))
     }
 
     private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
@@ -545,8 +513,10 @@ final class AppModel {
                     defer { bytes.task.cancel() }
                     if Task.isCancelled { return }
                     if reconciliationRequired {
-                        guard let reconciliation = started ?? self.aggregateReconciliationTask
-                                ?? self.startAggregateReconciliation(),
+                        // A list that was asked for before this stream may lack what
+                        // came in between. It is let finish, and another one read.
+                        if started == nil { _ = await self.aggregateReconciliationTask?.value }
+                        guard let reconciliation = started ?? self.startAggregateReconciliation(),
                               await reconciliation.value
                         else { throw AggregateReconciliationIncomplete() }
                         reconciliationRequired = false
@@ -2083,9 +2053,7 @@ final class AppModel {
 
     func integrateBackgroundConversationUpdate(existing: Conversation, update: Conversation) -> Conversation {
         if existing.product_conversation_id != nil {
-            return mergeAggregateProjection(
-                existing: existing,
-                liveUpdate: update)
+            return existing.projecting(update)
         }
         return update
     }

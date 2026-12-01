@@ -130,6 +130,28 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("sent too") { self.server.count("/chat") > 0 }
     }
 
+    /// What came between a list and the stream would otherwise be missed.
+    func testAListAskedForBeforeTheStreamOpenedIsFollowedByAnother() async throws {
+        _ = try await open()
+        await model.refreshList()
+        model.backgrounded()
+        server.forget()
+        server.eventsFail = true
+        server.holdsList = true
+        func lists() -> Int { server.log.filter { $0 == "GET /api/product-conversations" }.count }
+        model.foregrounded()
+        await eventually("a failed attempt") { self.server.count("/events") == 1 && lists() == 1 }
+        server.eventsFail = false
+        server.answersEvents = true
+        await eventually("open") { self.server.count("/events") == 2 }
+        await settle()
+        XCTAssertEqual(lists(), 1, "the first is let finish")
+        server.holdsList = false
+        await eventually("another") { lists() == 2 }
+        await settle(2)
+        XCTAssertEqual(lists(), 2, "\(server.log)")
+    }
+
     func testAReturnAndAMoveStartAListOver() async throws {
         _ = try await open()
         model.connectivity.setInterfaceForTesting("pdp_ip0")

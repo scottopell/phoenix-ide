@@ -354,12 +354,11 @@ final class ConversationListStore {
         for row in conversations
             where liveUpdatedAt[row.aggregateIdentity, default: 0] > token.liveUpdateGeneration
         {
-            // Where the two disagree about more than the row's contents, read again.
+            // Continued into another row, closed, or gone: read again.
             guard let listed = fresh.first(where: { $0.aggregateIdentity == row.aggregateIdentity }),
-                  listed.id == row.id, listed.archived == row.archived,
-                  listed.product_close_action == row.product_close_action
+                  listed.id == row.id, listed.archived == row.archived
             else { return false }
-            preservedByAggregate[row.aggregateIdentity] = row
+            preservedByAggregate[row.aggregateIdentity] = listed.projecting(row)
         }
         apply(Self.merging(fresh, preserving: preservedByAggregate))
         if let page {
@@ -564,5 +563,36 @@ final class ConversationListStore {
                 lastRefreshed: lastRefreshed),
             name: Self.cacheName,
             version: Self.schemaVersion)
+    }
+}
+
+extension Conversation {
+    /// This row of a list, with what its open conversation says about itself. Which
+    /// conversation it is, its title, and whether it is closed or can be, are the list's.
+    func projecting(_ liveUpdate: Conversation) -> Conversation {
+        Conversation(
+            id: self.id == liveUpdate.id ? liveUpdate.id : self.id,
+            product_conversation_id: self.product_conversation_id,
+            chain_root_id: self.chain_root_id,
+            slug: self.slug,
+            title: self.title,
+            model: liveUpdate.model,
+            cwd: liveUpdate.cwd,
+            created_at: liveUpdate.created_at,
+            updated_at: liveUpdate.updated_at,
+            message_count: liveUpdate.message_count,
+            state: liveUpdate.state,
+            state_updated_at: liveUpdate.state_updated_at,
+            branch_name: liveUpdate.branch_name,
+            task_title: self.task_title,
+            archived: self.archived,
+            product_close_action: self.product_close_action,
+            project_name: liveUpdate.project_name,
+            conv_mode_label: liveUpdate.conv_mode_label,
+            presentation_mode: liveUpdate.presentation_mode,
+            requires_action: liveUpdate.requires_action,
+            transcript_generation: liveUpdate.transcript_generation,
+            runtime_role: self.runtime_role ?? liveUpdate.runtime_role,
+            identity_source: self.identity_source)
     }
 }
