@@ -232,14 +232,26 @@ final class DestinationIdentityTests: XCTestCase {
         try await type("for Ember", in: "E")
         server.holdsCoordinator = false
         await eventually("the button's answer arrived") { self.model.coordinatorConversationId == "E" }
-        await settle()
         XCTAssertEqual(composers().map(\.text), ["for Ember"])
         XCTAssertEqual(server.streams, ["E"])
+        // Going back once reaches the list, where the button is enabled again: the
+        // request is over, and there was one Ember.
+        try XCTUnwrap(navigationController(of: window.rootViewController)).popViewController(animated: false)
+        await eventually("one step back is the list, with its button enabled") {
+            self.element("conversationList.ember", in: self.window)
+                .map { !$0.accessibilityTraits.contains(.notEnabled) } ?? false
+        }
+        await eventually("Ember closed") { self.server.streams.isEmpty }
+    }
+
+    private func navigationController(of controller: UIViewController?) -> UINavigationController? {
+        (controller as? UINavigationController)
+            ?? controller?.children.lazy.compactMap { self.navigationController(of: $0) }.first
     }
 
     func testThePathAfterARequestThatTookAWhile() {
         for (path, expected) in [
-            ([], ["E"]), (["A"], ["A", "E"]), (["E"], ["E"]), (["E", "A"], ["E"]), (["A", "E"], ["A", "E"]),
+            ([], ["E"]), (["A"], ["A", "E"]), (["E"], ["E"]), (["E", "A"], ["E", "A"]), (["A", "E"], ["A", "E"]),
         ] as [([String], [String])] {
             XCTAssertEqual(ConversationListView.path(path, pushing: "E"), expected)
         }

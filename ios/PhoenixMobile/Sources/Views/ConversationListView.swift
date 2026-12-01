@@ -328,17 +328,14 @@ struct ConversationListView: View {
     /// it with a new view of the same session would discard its draft, and the old
     /// view's closing could stop the stream the new one had just started.
     static func path(_ path: [String], opening id: String) -> [String] {
-        returning(path, to: id) ?? [id]
+        guard let index = path.lastIndex(of: id) else { return [id] }
+        return Array(path[...index])
     }
 
-    /// For a request that took a while, during which a conversation can have opened:
-    /// that one stays underneath, with its draft.
+    /// For a request that took a while, during which conversations can have opened.
+    /// None of them is closed: the answer only adds one that is not there yet.
     static func path(_ path: [String], pushing id: String) -> [String] {
-        returning(path, to: id) ?? path + [id]
-    }
-
-    private static func returning(_ path: [String], to id: String) -> [String]? {
-        path.lastIndex(of: id).map { Array(path[...$0]) }
+        path.contains(id) ? path : path + [id]
     }
 
     /// Freshness note shown only when the cache is meaningfully stale.
