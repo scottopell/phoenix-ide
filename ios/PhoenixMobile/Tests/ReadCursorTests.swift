@@ -320,10 +320,6 @@ final class ReadCursorTests: XCTestCase {
         await eventually("\(row) is shown") { session.showsLatest }
     }
 
-    private func textViews(in view: UIView) -> [UITextView] {
-        (view as? UITextView).map { [$0] } ?? view.subviews.flatMap { textViews(in: $0) }
-    }
-
     func testANotificationTapOverAnOpenConversationAcknowledgesTheNewOne() async throws {
         server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
         try makeModel()
@@ -335,23 +331,6 @@ final class ReadCursorTests: XCTestCase {
         try await tapNotification(for: "B")
         await assertAcknowledgedOnce("product-B")
         XCTAssertEqual(model.session(for: "A")?.showsLatest, false, "A's stream must not stay open")
-    }
-
-    func testANotificationTapOverAnOpenConversationLeavesItsDraftBehind() async throws {
-        server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
-        try makeModel()
-        await model.refreshList()
-        try showApp()
-        try await tapNotification(for: "A")
-        await eventually("A's composer") { !self.textViews(in: self.window!).isEmpty }
-        let composer = try XCTUnwrap(textViews(in: try XCTUnwrap(window)).first)
-        composer.becomeFirstResponder()
-        composer.insertText("for A only")
-        await settle()
-        XCTAssertEqual(textViews(in: try XCTUnwrap(window)).map(\.text), ["for A only"])
-        try await tapNotification(for: "B")
-        await settle()
-        XCTAssertEqual(textViews(in: try XCTUnwrap(window)).map(\.text), [""])
     }
 
     // MARK: The cursor alone

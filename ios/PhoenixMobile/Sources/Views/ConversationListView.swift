@@ -92,9 +92,6 @@ struct ConversationListView: View {
                     ProductHistoryView(productConversationId: history.aggregateIdentity)
                         .id(conversationId)
                 } else if let session = model.session(for: conversationId) {
-                    // A notification tap replaces the path at equal depth, where SwiftUI
-                    // keeps the view's state: without an identity, one conversation's
-                    // draft stays in the next one's composer and the next never starts.
                     ConversationView(session: session)
                         .id(conversationId)
                 } else {
