@@ -54,7 +54,9 @@ final class DestinationIdentityTests: XCTestCase {
     private func eventually(
         _ what: String, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool
     ) async {
-        for _ in 0..<200 where !condition() { try? await Task.sleep(for: .milliseconds(25)) }
+        // A bound on a hang, not on speed: hosted runners stall for many seconds.
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
         XCTAssertTrue(condition(), "never: \(what)", file: file, line: line)
     }
 
@@ -91,8 +93,7 @@ final class DestinationIdentityTests: XCTestCase {
         let composer = try XCTUnwrap(composers().first)
         XCTAssertTrue(composer.becomeFirstResponder())
         composer.insertText(draft)
-        await settle()
-        XCTAssertEqual(composers().map(\.text), [draft])
+        await eventually("\(row)'s composer holds the draft") { self.composers().map(\.text) == [draft] }
     }
 
     private func element(_ identifier: String, in object: NSObject) -> NSObject? {
@@ -134,7 +135,7 @@ final class DestinationIdentityTests: XCTestCase {
         try await openAndType("for A only", in: "A")
         tapNotification(for: "B")
         try await awaitLive("B")
-        await settle()
+        await eventually("B's composer is empty") { self.composers().map(\.text) == [""] }
         try await type("for B", in: "B")
         try await pressSend()
         await eventually("something was sent") { !self.server.sent.isEmpty }
@@ -150,7 +151,7 @@ final class DestinationIdentityTests: XCTestCase {
         seen.closeView()
         try await openAndType("for A only", in: "A")
         tapNotification(for: "B")
-        await settle()
+        await eventually("B's composer is empty") { self.composers().map(\.text) == [""] }
         try await pressSend(expectingEnabled: false)
         await settle()
         XCTAssertEqual(server.sent, [])
@@ -164,9 +165,11 @@ final class DestinationIdentityTests: XCTestCase {
         tapNotification(for: row)
         await eventually("only \(row) streams") { self.server.streams == [row] }
         await settle()
-        XCTAssertEqual(server.streams, [row])
-        XCTAssertEqual(try session(row).connection, .live)
-        XCTAssertEqual(composers().map(\.text), [draftIsOnTop ? "still for \(row)" : ""])
+        let target = try session(row)
+        await eventually("\(row) streams, with its draft") {
+            self.server.streams == [row] && target.connection == .live
+                && self.composers().map(\.text) == [draftIsOnTop ? "still for \(row)" : ""]
+        }
     }
 
     func testATapForTheConversationOnTopOfAnotherKeepsItsDraftAndStream() async throws {
@@ -194,8 +197,7 @@ final class DestinationIdentityTests: XCTestCase {
     func testADraftIsNotLeftInTheComposerOfTheConversationOpenedOverIt() async throws {
         try await openAndType("for A only", in: "A")
         tapNotification(for: "B")
-        await settle()
-        XCTAssertEqual(composers().map(\.text), [""])
+        await eventually("B's composer is empty") { self.composers().map(\.text) == [""] }
     }
 
     func testTheConversationOpenedOverAnotherStartsAndTheOtherStops() async throws {
