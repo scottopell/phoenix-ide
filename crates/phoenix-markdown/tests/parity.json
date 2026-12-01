@@ -382,5 +382,15 @@
 {"name":"details-provisional-child","source":"<details>\n<details><summary>T</summary>b</details>\n<summary>S</summary>y","blocks":[{"kind":"paragraph","content":{"text":"<details> <details><summary>T</summary>b</details> <summary>S</summary>y","spans":[]}}]},
 {"name":"details-root-child-of-unclosed","source":"<details><summary>T</summary>\n\n<details><summary>I</summary>b</details>","blocks":[{"kind":"paragraph","content":{"text":"<details><summary>T</summary>","spans":[]}},{"kind":"details","open":false,"summary":{"text":"I","spans":[]},"blocks":[{"kind":"paragraph","content":{"text":"b","spans":[]}}]}]},
 {"name":"details-root-in-inline-unclosed","source":"<details><summary>T</summary>x <details><summary>I</summary>\n\n<details><summary>J</summary>b</details>","blocks":[{"kind":"paragraph","content":{"text":"<details><summary>T</summary>x <details><summary>I</summary>","spans":[]}},{"kind":"paragraph","content":{"text":"<details><summary>J</summary>b</details>","spans":[]}}]},
-{"name":"details-rejected-between-backticks","source":"``word<details><summary></summary>\n<details>``word</details>","blocks":[{"kind":"paragraph","content":{"text":"word<details><summary></summary> <details>word</details>","spans":[[0,42,"c",null]]}}]}
+{"name":"details-rejected-between-backticks","source":"``word<details><summary></summary>\n<details>``word</details>","blocks":[{"kind":"paragraph","content":{"text":"word<details><summary></summary> <details>word</details>","spans":[[0,42,"c",null]]}}]},
+{"name":"rejected-tag-over-lines","source":"a\n\n<details\nn\n\nb","blocks":[{"kind":"paragraph","content":{"text":"a","spans":[]}},{"kind":"paragraph","content":{"text":"<details n","spans":[]}},{"kind":"paragraph","content":{"text":"b","spans":[]}}]},
+{"name":"rejected-tag-over-lines-inline","source":"x <details\nn> y","blocks":[{"kind":"paragraph","content":{"text":"x <details n> y","spans":[]}}]},
+{"name":"rejected-tag-space-before-line-ending","source":"<details \nn","blocks":[{"kind":"paragraph","content":{"text":"<details  n","spans":[]}}]},
+{"name":"rejected-tag-spaces-before-line-ending","source":"x <details  \nn","blocks":[{"kind":"paragraph","content":{"text":"x <details   n","spans":[]}}]},
+{"name":"rejected-tag-closed-over-lines","source":"<details open\nx>t</details>","blocks":[{"kind":"paragraph","content":{"text":"<details open x>t</details>","spans":[]}}]},
+{"name":"rejected-summary-over-lines","source":"<summary\n  x y","blocks":[{"kind":"paragraph","content":{"text":"<summary   x y","spans":[]}}]},
+{"name":"rejected-tag-quoted-line-ending","source":"<details a=\"b\nc\" !x","blocks":[{"kind":"paragraph","content":{"text":"<details a=\"b c\" !x","spans":[]}}]},
+{"name":"rejected-tag-then-quote","source":"x <details\n> y","blocks":[{"kind":"paragraph","content":{"text":"x <details","spans":[]}},{"kind":"quote","blocks":[{"kind":"paragraph","content":{"text":"y","spans":[]}}]}]},
+{"name":"rejected-tag-to-the-end-of-its-lines","source":"<details \nn\n\nb","blocks":[{"kind":"paragraph","content":{"text":"<details n","spans":[]}},{"kind":"paragraph","content":{"text":"b","spans":[]}}]},
+{"name":"rejected-tag-tab-after-line-ending","source":"<details\n\topen>","blocks":[{"kind":"paragraph","content":{"text":"<details \topen>","spans":[]}}]}
 ]

@@ -16,6 +16,7 @@ pub(crate) struct Marked {
     pub marker: char,
     pub hard_break: char,
     pub escape: char,
+    pub space: char,
     /// Whether each envelope is open, in order.
     pub open: Vec<bool>,
 }
@@ -31,13 +32,13 @@ pub(crate) const SUMMARY_PREFIX: char = ',';
 impl Marked {
     /// Text of the marked source as the message has it.
     pub(crate) fn clean(&self, text: &str) -> String {
-        if !text.contains([self.escape, self.hard_break]) {
+        if !text.contains([self.escape, self.hard_break, self.space]) {
             return text.to_owned();
         }
         let mut out = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
-            if c == self.hard_break {
+            if c == self.hard_break || c == self.space {
                 out.push(' ');
             } else if c == self.escape {
                 // Where the parser has kept the backslash, as in code.
@@ -68,7 +69,8 @@ pub(crate) fn mark(source: &str, marks: &mut Marks) -> Option<Marked> {
     if tags.is_empty() {
         return None;
     }
-    let (marker, hard_break, escape_mark) = (marks.take()?, marks.take()?, marks.take()?);
+    let (marker, hard_break) = (marks.take()?, marks.take()?);
+    let (escape_mark, space) = (marks.take()?, marks.take()?);
     let accepted = accept(source, &tags);
     let mut out = String::with_capacity(source.len() + tags.len() * 8);
     let mut cursor = 0;
@@ -82,6 +84,7 @@ pub(crate) fn mark(source: &str, marks: &mut Marks) -> Option<Marked> {
                 out,
                 source.get(tag.range.clone()).unwrap_or_default(),
                 escape_mark,
+                space,
             );
             at = tag.range.end;
         }
@@ -105,22 +108,46 @@ pub(crate) fn mark(source: &str, marks: &mut Marks) -> Option<Marked> {
         marker,
         hard_break,
         escape: escape_mark,
+        space,
         open: accepted.iter().map(|frame| frame.open).collect(),
     })
 }
 
 /// A rejected tag is literal text. Each escape is marked, on the side away from
 /// the tag's ends, since emphasis beside the tag depends on what it begins and
-/// ends with.
-fn escape(out: &mut String, tag: &str, mark: char) {
-    for (at, c) in tag.char_indices() {
-        if at == 0 {
-            out.extend(['\\', c, mark]);
-        } else if c.is_ascii_punctuation() {
-            out.extend([mark, '\\', c]);
-        } else {
-            out.push(c);
+/// ends with. Its lines are still lines: a `>` that begins one is a quote's. The
+/// parser would drop spaces beside a line ending, so they are marks.
+fn escape(out: &mut String, tag: &str, mark: char, space: char) {
+    let mut lines = tag.split('\n').enumerate().peekable();
+    while let Some((number, line)) = lines.next() {
+        let mut text = line;
+        if number > 0 {
+            out.push('\n');
+            text = line.trim_start_matches(' ');
+            let indent = line.len() - text.len();
+            // Other lines may begin a block, which their indent is part of.
+            let word = text.starts_with(|c: char| c.is_ascii_alphabetic());
+            out.extend(std::iter::repeat_n(if word { space } else { ' ' }, indent));
+            if let Some(rest) = text.strip_prefix('>') {
+                out.push('>');
+                text = rest;
+            }
         }
+        let kept = if lines.peek().is_some() {
+            text.trim_end_matches(' ')
+        } else {
+            text
+        };
+        for (at, c) in kept.char_indices() {
+            if number == 0 && at == 0 {
+                out.extend(['\\', c, mark]);
+            } else if c.is_ascii_punctuation() {
+                out.extend([mark, '\\', c]);
+            } else {
+                out.push(c);
+            }
+        }
+        out.extend(std::iter::repeat_n(space, text.len() - kept.len()));
     }
 }
 

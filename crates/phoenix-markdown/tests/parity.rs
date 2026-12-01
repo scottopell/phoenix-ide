@@ -17,6 +17,8 @@ struct Vector {
 /// lists. Each must still differ, so that one that starts to match is noticed.
 const KNOWN_DIFFERENCES: &[&str] = &[
     "pipe-less-delimiter-that-starts-a-list",
+    "rejected-tag-tab-after-line-ending",
+    "rejected-tag-to-the-end-of-its-lines",
     "url-against-emphasis",
     "url-against-code",
     "url-against-underscores",

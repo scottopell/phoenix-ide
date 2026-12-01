@@ -224,7 +224,7 @@ Other:
 - A loose list has a tight list's spacing natively: the block model does not record
   which a list is.
 - Text is bounded in the transcript: at most about 3,500 points of one paragraph,
-  heading, code block or source block are drawn, and a line of code at most as wide.
+  heading, summary, code block or source block are drawn, and a line of code at most as wide.
   "Show all" opens the whole text, where it scrolls and can be selected and copied.
   The web draws everything.
 - A form feed takes no space natively.
@@ -277,9 +277,16 @@ Other:
 
 Disclosures:
 
-- A tag the web recognizes but does not accept is literal text on both sides. The web
-  renderer does not return on one that spans a line ending; the native client shows
-  it, with a space for the line ending.
+- A tag the web recognizes but does not accept is literal text on both sides.
+  A line ending inside it is a space on both, with the spaces beside it. Text: a tab
+  beside one is dropped natively (`rejected-tag-tab-after-line-ending`), and so are
+  spaces before a line that does not begin with a letter. The web drops the spaces of a
+  tag that runs to the end of its block (`rejected-tag-to-the-end-of-its-lines`).
+- Only the chevron opens and closes a disclosure. On the web the whole summary does;
+  natively its text can be selected instead. VoiceOver reads the summary as the
+  chevron's label, and after it only the links in it.
+- What the user opened or closed stays so for the life of the app, also when the
+  message is scrolled away or parsed again. On the web it does not.
 - Random malformed combinations of tags, fences, unfinished code spans and unfinished
   titles may be accepted on one side only.
 - A message whose envelopes and surrounding text disagree about what owns a tag, or
