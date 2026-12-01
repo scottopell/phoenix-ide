@@ -8,7 +8,7 @@ import { createFileSource } from './sources/FileSource';
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
 import type { Conversation, ProductConversationListRow } from '../../api';
 import type { ReactNode } from 'react';
-import { __testing, useProductConversationList } from '../../conversation/productConversationList';
+import { __testing, retryProductConversationList, useProductConversationList } from '../../conversation/productConversationList';
 
 const mocks = vi.hoisted(() => ({
   searchConversationFiles: vi.fn(),
@@ -249,11 +249,13 @@ describe('CommandPalette lifecycle availability', () => {
       expect([...document.querySelectorAll('.cp-result-title')].map((node) => node.textContent)).toContain('work');
     });
 
-    it('say so when they cannot be loaded', async () => {
+    it('say so when they cannot be loaded, and that they are loading during a retry', async () => {
       open();
       await settle();
       await act(async () => fail(new Error('offline')));
       expect(screen.getByText("Closed conversations couldn't be loaded — offline")).toBeInTheDocument();
+      act(() => retryProductConversationList());
+      expect(screen.getByText('Loading closed conversations…')).toBeInTheDocument();
     });
   });
 

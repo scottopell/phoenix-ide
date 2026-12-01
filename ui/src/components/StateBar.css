@@ -840,8 +840,9 @@
     cursor: pointer;
   }
 
+  /* The title gives up all its width before the status beside it gives up any. */
   .statebar-mobile-slug {
-    flex: 1 2 auto;
+    flex: 1 1000000000 auto;
     min-width: 44px;
     max-width: none;
     font-size: 13px;
@@ -890,7 +891,6 @@
      reason, rather than pushing the row past the screen edge. */
   @media (width < 390px) {
     .statebar-mobile-slug {
-      flex-shrink: 20000;
       min-width: 28px;
     }
 

@@ -520,6 +520,18 @@ describe('ProductConversationAliasRedirect', () => {
     expect(screen.queryByTestId('product-page')).toBeNull();
   });
 
+  it.each([
+    ['an authoritative 404', new ApiResponseError('not aggregate', 404), 0],
+    ['a server error', new ApiResponseError('unavailable', 503), 1],
+    ['a failed request', new Error('offline'), 1],
+  ])('says the route is unavailable only when it could not be resolved (%s)', async (_name, error, alerts) => {
+    vi.mocked(api.getProductConversationSnapshot).mockRejectedValue(error);
+    renderAlias('sub-agent', '/c/sub-agent');
+    await waitFor(() => expect(embeddedSpy).toHaveBeenCalled());
+    expect(screen.queryAllByText(/Conversation route unavailable/)).toHaveLength(alerts);
+    expect(screen.queryAllByRole('button', { name: 'Retry' })).toHaveLength(alerts);
+  });
+
   it('retains ordinary non-aggregate direct-route behavior after an authoritative 404', async () => {
     vi.mocked(api.getProductConversationSnapshot)
       .mockRejectedValueOnce(new ApiResponseError('not aggregate', 404));
