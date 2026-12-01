@@ -100,6 +100,14 @@ const KNOWN_DIFFERENCES: &[&str] = &[
     "angle-definition-as-header",
     "titled-definition-as-header",
     "unreferenced-sharp-s-label",
+    "lone-unreferenced-note",
+    "note-before-paren-image",
+    "note-before-paren-escaped",
+    "disclosure-62",
+    "unreferenced-note-in-item",
+    "unreferenced-note-with-list-first",
+    "unreferenced-note-that-refers",
+    "unreferenced-note-beside-referenced",
 ];
 
 fn text(text: &Text) -> Value {

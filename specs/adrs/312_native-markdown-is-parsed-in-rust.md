@@ -1,6 +1,6 @@
 # ADR-312: Native conversation Markdown is parsed in Rust
 
-- **Status:** Accepted
+- **Status:** Accepted; unreferenced footnotes amended by ADR-332
 - **Date:** 2026-11-30
 - **Affects:** REQ-IOS-010, REQ-IOS-025; `phoenix-markdown`
 

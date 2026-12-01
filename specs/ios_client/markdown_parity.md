@@ -134,26 +134,29 @@ Links and addresses:
 
 Footnotes:
 
-- A definition with a label the web does not accept is a note natively. A note is
-  shown only where something refers to it, so these lose text as well as differ.
-  The web hides a note that nothing refers to as well, but only for what it takes
-  as a note.
-- **Text is lost** natively: a label with spaces is a note natively, and never one
+- A note that nothing refers to is hidden on the web and shown where it stands
+  natively, its first text after `[^label]:` (ADR-332; `lone-unreferenced-note`,
+  `unreferenced-note-in-item`, `unreferenced-note-with-list-first`,
+  `unreferenced-note-that-refers`, `unreferenced-note-beside-referenced`,
+  `note-before-paren-image`, `note-before-paren-escaped`, `disclosure-62`). A
+  reference inside such a note does not count. A later definition of a label that
+  is referred to is hidden on both.
+- Text: a label with spaces is a note natively, and never one
   on the web. There the line is ordinary text, unless it is a whole, valid link
   definition that does not continue a paragraph, as a body of one word makes it
   (`[^Note 1]: see`, `footnote-label-with-space`): then it is hidden on the web too.
   Where it is text on the web and nothing refers to it, which is usual for text that
-  was not meant as a note, the line and what continues it are not shown natively (`unreferenced-spaced-label`, `unreferenced-spaced-label-after-text`).
-- **Text is lost** natively: on the line directly after a note's text, one complete
+  was not meant as a note, the line and what continues it are natively a paragraph of their own (`unreferenced-spaced-label`, `unreferenced-spaced-label-after-text`).
+- Text: on the line directly after a note's text, one complete
   tag alone that cannot interrupt a paragraph (`<t>`, `</t>`, `<t a="b">`, but not
   `<div>`, a comment or `<t> x`) ends the note on the web after that line. Natively
   the tag and what follows stay in the note as its paragraph, until a blank line or
   a line that ends a paragraph, such as a heading, list, quote or fence. `[^1]: Note text`, `<instructions>`, `Do the work`,
   `</instructions>` is ordinary in a prompt, and when nothing refers to the note
-  **none of it is shown**, where the web shows the lines after the tag
+  all of it is one paragraph, where the web shows the lines after the tag
   (`html-line-after-unreferenced-note`). When something does, the lines are shown
-  in the note instead (`html-line-after-referenced-note`). A label defined twice
-  shows only its first note, so what a later one takes in is lost even when it is
+  in the note instead (`html-line-after-referenced-note`). **Text is lost** natively
+  when a label that is referred to is defined twice: only its first note is shown, so what a later one takes in is lost even when it is
   referred to (`html-line-after-repeated-note`).
 - Text: a footnote reference inside link text or image alternative text makes the
   outer markup literal natively (`footnote-in-link`, `footnote-in-image-alt`,
@@ -165,8 +168,8 @@ Footnotes:
   reference, is that image on the web. Natively it is `!`, the note and a link
   (`image-of-note-label-reference`).
 - Text: labels that match only under full case folding, such as `ß` and `SS`, match
-  on the web only (`footnote-label-sharp-s`). **The note's text is lost** natively,
-  because nothing then refers to it (`unreferenced-sharp-s-label`).
+  on the web only (`footnote-label-sharp-s`). Natively nothing then refers to the
+  note, and it is shown where it stands (`unreferenced-sharp-s-label`).
 
 Other:
 
@@ -228,8 +231,8 @@ Other:
   table's header on both sides. Copying the message keeps the text.
 - Text: such table lines in a footnote's paragraph. The web ends the table, and so
   the note, at the first line that is not indented. Natively that line stays in the
-  note (`table-like-lines-in-referenced-note`), so when nothing refers to the note
-  **the line is not shown** (`table-like-lines-in-note`).
+  note (`table-like-lines-in-referenced-note`), whether or not anything refers to it
+  (`table-like-lines-in-note`).
 - A loose list has a tight list's spacing natively: the block model does not record
   which a list is.
 - Text is bounded in the transcript: at most about 3,500 points of one paragraph,

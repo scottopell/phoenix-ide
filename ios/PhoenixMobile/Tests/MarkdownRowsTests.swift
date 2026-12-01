@@ -176,6 +176,9 @@ final class MarkdownRowsTests: XCTestCase {
             "p 0:text1", "p 1:end", "^1 p 2:note", "~ p 3:more",
         ])
         check("a[^1]", ["p 0:a[^1]"])
+        check("a\n\n[^n]: note\n\n    more\n\nend", [
+            "p 0:a", "p 1:[^n]: note", "p 2:more", "p 3:end",
+        ])
         let content = MarkdownContent(
             ordinal: 0, document: MarkdownParser.parse("a[^1]\n\n[^1]: n"))
         XCTAssertEqual(content.notesStart, 1)
