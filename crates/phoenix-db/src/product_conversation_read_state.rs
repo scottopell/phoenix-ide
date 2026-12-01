@@ -111,7 +111,7 @@ impl Database {
                    AND parent_conversation_id IS NULL
                    AND runtime_role IN ('user', 'coordinator')
                    AND continued_in_conv_id IS NULL
-             ), latest AS (
+             ), latest AS MATERIALIZED (
                  SELECT head.product_conversation_id, (
                      SELECT message.message_id FROM messages message
                      WHERE message.conversation_id = head.id
@@ -257,6 +257,65 @@ mod tests {
             .find(|entry| &entry.product_conversation_id == id)
             .unwrap()
             .read_state
+    }
+
+    async fn list_vm_steps(db: &Database) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let steps = std::sync::Arc::new(AtomicU64::new(0));
+        let observed = std::sync::Arc::clone(&steps);
+        {
+            let mut connection = db.pool().acquire().await.unwrap();
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle.set_progress_handler(1, move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        }
+        db.list_product_conversation_read_states().await.unwrap();
+        let mut connection = db.pool().acquire().await.unwrap();
+        connection
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_progress_handler();
+        steps.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn a_continued_member_is_not_visited_once_per_product() {
+        const MEMBERS: u64 = 40;
+        let db = Database::open_in_memory().await.unwrap();
+        assert_eq!(db.pool().options().get_max_connections(), 1);
+        for product in 0..60 {
+            let name = format!("product-{product}");
+            db.create_conversation(&name, &name, "/tmp", true, None, None)
+                .await
+                .unwrap();
+        }
+        let before = list_vm_steps(&db).await;
+        let mut member = "product-0".to_string();
+        for _ in 0..MEMBERS {
+            db.update_conversation_state(
+                &member,
+                &crate::ConvState::ContextExhausted {
+                    summary: "continued".into(),
+                },
+            )
+            .await
+            .unwrap();
+            member = match db.continue_conversation(&member).await.unwrap() {
+                crate::ContinueOutcome::Created(successor) => successor.id,
+                other @ (crate::ContinueOutcome::AlreadyContinued(_)
+                | crate::ContinueOutcome::ParentNotContextExhausted { .. }) => {
+                    panic!("expected a continuation, got {other:?}")
+                }
+            };
+        }
+        let per_member = (list_vm_steps(&db).await - before) / MEMBERS;
+        assert!(
+            before > 0 && per_member <= 60,
+            "{per_member} steps per continued member"
+        );
     }
 
     #[tokio::test]

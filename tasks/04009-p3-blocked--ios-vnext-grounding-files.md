@@ -6,6 +6,8 @@ Satisfy `REQ-IOS-019` by letting the native client inspect ProductConversation g
 
 ## Dependencies
 
+Deferred by ADR-309: the user rated the file-review journey rare on the phone. Needs a product decision to schedule.
+
 Blocked by ProductConversation migration and the rendering fixture harness.
 
 ## Scope

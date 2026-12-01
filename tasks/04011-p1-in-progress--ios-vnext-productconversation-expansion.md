@@ -6,17 +6,17 @@ Coordinate the native-client migration and its systematic UI expansion without i
 
 ## Gate
 
-The deterministic fixture harness proceeds independently. Core migration may begin after its fixture contract seam is committed and reviewed, consuming the shipped ProductConversation REST aggregate while preserving transcript-row SSE/session ownership. Permanent delete and later capability sections do not block core migration.
+The fixture harness is done. Core migration (04004) consumes the shipped ProductConversation REST aggregate while preserving transcript-row SSE/session ownership. Permanent delete and later capability sections do not block it. The audit's phases (ADR-309) do not wait for it.
 
 ## Ordered sections
 
-1. Deterministic rendering fixture harness.
-2. ProductConversation migration.
-3. Conversation status and actions.
-4. Tool-output rendering.
-5. Markdown rendering.
-6. Grounding and file browsing.
-7. Prose reader and comments.
+1. Deterministic rendering fixture harness (04005, done).
+2. ProductConversation migration (04004).
+3. Durable composer draft (42003), Markdown rendering (04008), and status indicator (42004), in parallel.
+4. Message annotations (42005).
+5. Polish (42006), starting with the patch renderer of tool-output rendering (04007).
+6. Conversation status and actions (04006).
+7. Deferred by ADR-309: grounding and file browsing (04009), prose reader and comments (04010).
 
 The fixture harness is one bounded implementation task. Other section tasks are umbrella owners, not instructions to implement broad features in one PR; split them only when scheduled concurrent work has genuinely separate source ownership.
 
