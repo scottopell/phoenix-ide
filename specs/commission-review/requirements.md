@@ -49,10 +49,6 @@ THE SYSTEM SHALL preserve the stored message content
 AND SHALL render it through the generic read-only historical tool surface
 AND SHALL NOT provide specialized execution, approval, result parsing, navigation, or viewer authority.
 
-WHEN a historical Close attempt captured the unsupported approval state
-THE SYSTEM SHALL preserve that snapshot through a typed historical metadata sink
-AND SHALL NOT make the captured value valid as live conversation state.
-
 THE SYSTEM SHALL NOT guarantee that specialized viewer URLs, approval endpoints, older binaries, or downgrade paths are usable.
 
 **Rationale:** Transcript content is user history, while specialized writable lifecycle and viewer contracts are product authority. Preserving the former does not justify retaining the latter.
