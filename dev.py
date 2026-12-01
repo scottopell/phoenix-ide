@@ -4316,6 +4316,10 @@ _LANE_DEFS = [
     ("e2e", {"RUST", "E2E"}, "API-boundary tests via a real binary"),
     ("task", None, "task filename validation"),
     ("pkglock", {"UI"}, "pnpm-lock drift tripwire"),
+    # arch-docs renders the real docs/architecture maps, which fails on any evidence
+    # anchor whose file or symbol disappeared. Its anchors point into crates/, specs/
+    # and ui/, so a change to any of them can break it.
+    ("arch-docs", {"ARCHDOCS", "RUST", "SPECS", "UI"}, "architecture map evidence anchors"),
 ]
 _LANE_INPUTS = {name: inputs for name, inputs, _ in _LANE_DEFS if inputs is not None}
 _ALWAYS_ON_LANES = {name for name, inputs, _ in _LANE_DEFS if inputs is None}
@@ -4327,7 +4331,7 @@ _CI_LANE_GROUPS = {
     "clippy": {"clippy", "deps"},
     "e2e": {"e2e"},
     "devpy": {"devpy"},
-    "ui": {"tsc", "ui-lint", "vitest", "ast-grep", "allium", "spec-shape", "spec-anchors", "pkglock"},
+    "ui": {"tsc", "ui-lint", "vitest", "ast-grep", "allium", "spec-shape", "spec-anchors", "pkglock", "arch-docs"},
     "fast": {"task"},
 }
 _LANE_TO_CI_GROUP = {
@@ -4398,6 +4402,8 @@ def _categorize_changed_paths(paths) -> set:
         # The web renderer's vectors are asserted by vitest and by the native crate.
         if p.startswith("crates/phoenix-markdown/tests/") and p.endswith(".json"):
             cats.add("UI")
+        if p.startswith("docs/architecture/"):
+            cats.add("ARCHDOCS")
         if p.startswith("tasks/"):
             cats.add("TASKS")
         if p.startswith("specs/"):
@@ -6724,7 +6730,7 @@ def cmd_check(
     # Corepack/pnpm (ensure_ui_deps); cargo lanes need the compiler-cache env
     # and the env-classification probes. Only `rust` consumes the nextest
     # probe + thread sizing + codegen commands.
-    ui_active = bool(active & {"tsc", "ui-lint", "vitest"})
+    ui_active = bool(active & {"tsc", "ui-lint", "vitest", "arch-docs"})
     cargo_active = _cargo_check_active(active)
 
     # Stage 3 / per-crate gating: when the rust lane runs under gating, try to
@@ -7223,6 +7229,14 @@ def cmd_check(
         Rust lane, while Clippy remains isolated in its own target directory.
         """
         run_step("e2e", ["uv", "run", "tests/e2e/run.py"])
+
+    def check_architecture_docs():
+        """Render the real docs/architecture maps; fails on a missing evidence anchor."""
+        run_step(
+            "architecture docs",
+            ["pnpm", "exec", "vitest", "run", "scripts/architectureDocs.test.ts"],
+            UI_DIR,
+        )
 
     def check_package_lock_clean():
         """Tripwire: fail if `ui/pnpm-lock.yaml` has uncommitted changes.
@@ -7981,6 +7995,7 @@ def cmd_check(
         ("devpy", check_devpy),
         ("spec-anchors", check_spec_anchors),
         ("pkglock", check_package_lock_clean),
+        ("arch-docs", check_architecture_docs),
         ("e2e", lane_e2e),
     ]
     threads = [
@@ -8820,10 +8835,12 @@ _GRAPH_LANE_STEPS = {
     "cargo-fmt": ["cargo fmt --check"],
     "task": ["task validation"],
     "pkglock": ["pnpm-lock drift tripwire"],
+    "arch-docs": ["render docs/architecture maps", "evidence anchor existence"],
 }
 _GRAPH_CATEGORY_LABELS = {
     "RUST": "RUST · crates/ Cargo.*",
     "UI": "UI · ui/",
+    "ARCHDOCS": "ARCHDOCS · docs/architecture/",
     "TASKS": "TASKS · tasks/",
     "SPECS": "SPECS · specs/",
     "DEVTOOLS": "DEVTOOLS · dev.py tests and dependencies",
