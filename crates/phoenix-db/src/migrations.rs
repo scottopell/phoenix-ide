@@ -13986,7 +13986,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cursor.as_deref(), Some("seeded-agent"));
-        let states = db.list_product_conversation_read_states().await.unwrap();
+        let states = db
+            .list_product_conversation_read_states(crate::ProductConversationListScope::All)
+            .await
+            .unwrap();
         assert!(states
             .iter()
             .all(|entry| entry.read_state == crate::ProductConversationReadState::Read));

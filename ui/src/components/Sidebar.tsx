@@ -8,6 +8,7 @@ import { coordinatorUnread } from '../conversation/readState';
 import {
   refreshProductConversationList,
   updateProductConversationRows,
+  useProductConversationHistory,
   useProductConversationList,
 } from '../conversation/productConversationList';
 import { EmberEntry } from './EmberEntry';
@@ -99,6 +100,7 @@ export function Sidebar({
   const { codexPreflight, refetchCodexPreflight } = useCodexPreflight();
   const [showArchived, setShowArchived] = useState(false);
   const productList = useProductConversationList();
+  useProductConversationHistory(showArchived && !collapsed);
   const productConversations = productList.rows;
   const productConversationsError = productList.error;
   const productListAvailable = productList.fresh || productList.fromCache;
@@ -192,7 +194,7 @@ export function Sidebar({
   }, [activeSlug, location.pathname, productConversationListRevision]);
 
   const scopedActiveCount = openProductConversations.length;
-  const scopedArchivedCount = archivedProductConversations.length;
+  const scopedArchivedCount = productList.historyCount ?? archivedProductConversations.length;
   const activeProductRouteIdentity = activeProductSnapshot?.product_conversation_id ?? activeSlug;
 
   useEffect(() => {
@@ -205,7 +207,7 @@ export function Sidebar({
     );
     const inHistoryProductList = archivedProductConversations.some(
       (row) => productRowMatchesRoute(row, activeProductRouteIdentity),
-    );
+    ) || (!inOpenProductList && activeProductSnapshot?.ordinary_lifecycle === 'history');
     const productRouteResolved = inOpenProductList || inHistoryProductList;
     const inActiveList = inOpenProductList
       || (!productRouteResolved && conversations.some((c) => matchesRouteSegment(c, activeSlug)));
@@ -221,7 +223,7 @@ export function Sidebar({
       setShowArchived(false);
     }
     lastArchiveRevealKeyRef.current = revealKey;
-  }, [activeSlug, activeProductRouteIdentity, archivedConversations, archivedProductConversations, conversations, openProductConversations, showArchived]);
+  }, [activeSlug, activeProductRouteIdentity, activeProductSnapshot, archivedConversations, archivedProductConversations, conversations, openProductConversations, showArchived]);
 
   const handleNewClick = useCallback(() => {
     navigate('/new');
@@ -396,7 +398,10 @@ export function Sidebar({
           onProductConversationDelete={productActions.openDelete}
           activeSlug={activeSlug}
           sidebarMode
-          listAvailability={listAvailability}
+          listAvailability={showArchived && !productList.historyLoaded
+            ? (productList.error ? 'error' : 'loading')
+            : listAvailability}
+          historyCount={productListAvailable ? scopedArchivedCount : null}
         />
       </div>
       <ProductConversationActionDialogs actions={productActions} />

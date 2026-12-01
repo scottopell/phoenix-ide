@@ -845,7 +845,9 @@ function ProductConversationHeader({
       <h1 className="product-conversation-page__title" title={snapshot.presentation.display_name}>
         {snapshot.presentation.display_name}
       </h1>
-      <MarkUnreadButton productConversationId={productConversationId} className="product-conversation-page__mark-unread" />
+      {snapshot.ordinary_lifecycle !== 'history' && (
+        <MarkUnreadButton productConversationId={productConversationId} className="product-conversation-page__mark-unread" />
+      )}
       <div className="product-conversation-page__context">
         {source?.status === 'present' && (
           <span className="product-conversation-page__source" data-testid="product-conversation-source">

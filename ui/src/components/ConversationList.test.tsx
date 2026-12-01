@@ -232,11 +232,9 @@ describe('ProductConversation row actions', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('offers only the read-state action for offline History or mismatched callbacks', () => {
+  it('offers no actions for offline History or mismatched callbacks', () => {
     const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('empty', { lifecycle: { state: 'history' } })]} onProductConversationRename={vi.fn()} onProductConversationClose={vi.fn()} /></MemoryRouter>);
-    fireEvent.click(view.getByRole('button', { name: /^Actions for conversation/ }));
-    const actions = view.getByLabelText(/^Actions for Root empty/);
-    expect(within(actions).getAllByRole('button').map((button) => button.textContent)).toEqual(['Mark as unread']);
+    expect(view.queryByRole('button', { name: /^Actions for conversation/ })).not.toBeInTheDocument();
   });
 
   it('shows unread state inline and toggles it from the row menu', async () => {

@@ -13,6 +13,7 @@ import { ConversationList } from '../components/ConversationList';
 import { coordinatorUnread } from '../conversation/readState';
 import {
   refreshProductConversationList,
+  useProductConversationHistory,
   useProductConversationList,
 } from '../conversation/productConversationList';
 import { EmberEntry } from '../components/EmberEntry';
@@ -53,6 +54,7 @@ export function ConversationListPage() {
   const { active: conversations, archived: archivedConversations } = useConversationsList();
   const [showArchived, setShowArchived] = useState(false);
   const productList = useProductConversationList();
+  useProductConversationHistory(showArchived);
   const productConversations = productList.rows;
   const productListError = productList.error;
   const productListAvailable = productList.fresh || productList.fromCache;
@@ -219,7 +221,8 @@ export function ConversationListPage() {
     );
   }
 
-  const totalConversations = productConversations.length;
+  const totalConversations = openProductConversations.length
+    + (productList.historyCount ?? archivedProductConversations.length);
 
   const authChip = credentialStatus && credentialStatus !== 'not_configured' ? (
     <button
@@ -287,7 +290,10 @@ export function ConversationListPage() {
             )}
             <ConversationList
               coordinatorUnread={coordinatorUnreadState}
-              listAvailability={listAvailability}
+              listAvailability={showArchived && !productList.historyLoaded
+                ? (productListError ? 'error' : 'loading')
+                : listAvailability}
+              historyCount={productListAvailable ? productList.historyCount ?? archivedProductConversations.length : null}
               productConversations={openProductConversations}
               archivedProductConversations={archivedProductConversations}
               showArchived={showArchived}

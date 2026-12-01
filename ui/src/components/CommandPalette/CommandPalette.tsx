@@ -20,6 +20,7 @@ import {
   notifyProductConversationListMayHaveChanged,
 } from '../../notifications';
 import { computeChainRoots } from '../../utils/chains';
+import { useProductConversationHistory } from '../../conversation/productConversationList';
 import { useFocusScope } from '../../hooks/useFocusScope';
 import { useIsDesktop } from '../../hooks/useMediaQuery';
 import { activeConversationFileRoot } from './fileRoot';
@@ -43,6 +44,7 @@ function decodeRouteSegment(segment: string): string {
 export function CommandPalette({ conversations, productConversations = [], activeConversation }: CommandPaletteProps) {
   const [state, setState] = useState<PaletteState>(initialState);
   const isDesktop = useIsDesktop();
+  useProductConversationHistory(state.status === 'open');
   const navigate = useNavigate();
   const location = useLocation();
   const overlayRef = useRef<HTMLDivElement>(null);

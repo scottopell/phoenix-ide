@@ -1955,10 +1955,13 @@ export const api = {
     return resp.json();
   },
 
-  async listProductConversations(signal?: AbortSignal): Promise<ProductConversationListResponseType> {
-    const resp = signal
-      ? await fetch('/api/product-conversations', { signal })
-      : await fetch('/api/product-conversations');
+  /** Open conversations, or closed ones too when something on screen lists them. */
+  async listProductConversations(
+    signal?: AbortSignal,
+    lifecycle: 'open' | 'all' = 'open',
+  ): Promise<ProductConversationListResponseType> {
+    const url = `/api/product-conversations?lifecycle=${lifecycle}`;
+    const resp = signal ? await fetch(url, { signal }) : await fetch(url);
     if (!resp.ok) {
       throw new Error('Failed to fetch product conversations');
     }

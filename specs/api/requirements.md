@@ -15,6 +15,14 @@ AND include conversation ID, slug, working directory, state, and timestamps
 WHEN the client requests History conversations
 THE SYSTEM SHALL return closed conversations separately from Open conversations
 
+WHEN the client requests only Open product conversations
+THE SYSTEM SHALL list no closed ones and SHALL read none of their transcripts to do so
+AND SHALL return the number of closed ones
+AND SHALL still return the Coordinator entry
+
+WHILE no visible surface lists closed conversations
+THE web client SHALL request only Open product conversations
+
 WHEN the server projects aggregate lifecycle to streaming clients
 THE SYSTEM SHALL use the product-conversation Open/History lifecycle carrier consistently as the authoritative stream/list lifecycle fact
 AND SHALL NOT require a separate row-local `conversation_became_terminal` event for reconnect or listing correctness

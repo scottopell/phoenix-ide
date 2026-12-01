@@ -192,7 +192,7 @@ describe('Sidebar — ProductConversation navigation', () => {
   });
 
   it('keeps an uncached empty list in loading state across route changes until the first snapshot succeeds', async () => {
-    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null }) => void;
+    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }) => void;
     apiMock.listProductConversations.mockReturnValueOnce(new Promise((resolve) => { resolveList = resolve; }));
     function RouteHarness() {
       const { pathname } = useLocation();
@@ -223,7 +223,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(signal.aborted).toBe(false);
 
     await act(async () => {
-      resolveList({ product_conversations: [], coordinator: null });
+      resolveList({ product_conversations: [], coordinator: null, history_count: 0 });
     });
     expect(getByRole('button', { name: 'Open 0' })).toBeInTheDocument();
     expect(getByRole('list', { name: '' })).toHaveTextContent('No Open conversations');
@@ -233,7 +233,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     { label: 'empty', rows: [] },
     { label: 'nonempty', rows: [makeProductConversation('pc-recovered')] },
   ])('shows an initial failure and retries to a successful $label snapshot', async ({ rows }) => {
-    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null }) => void;
+    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }) => void;
     apiMock.listProductConversations.mockReset();
     apiMock.listProductConversations
       .mockRejectedValueOnce(new Error('offline'))
@@ -250,7 +250,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(getByRole('list', { name: '' })).toHaveTextContent('Loading conversations');
     expect(queryByText('No Open conversations')).toBeNull();
     await act(async () => {
-      resolveList({ product_conversations: rows, coordinator: null });
+      resolveList({ product_conversations: rows, coordinator: null, history_count: 0 });
     });
     if (rows.length > 0) {
       expect(container.querySelector('[data-product-conversation-id="pc-recovered"]')).not.toBeNull();
@@ -260,7 +260,7 @@ describe('Sidebar — ProductConversation navigation', () => {
   });
 
   it('preserves cached-empty provenance and count when refresh fails', async () => {
-    localStorage.setItem('phoenix:product-conversation-list:v1', JSON.stringify({ product_conversations: [], coordinator: null }));
+    localStorage.setItem('phoenix:product-conversation-list:v1', JSON.stringify({ product_conversations: [], coordinator: null, history_count: 0 }));
     (globalThis as { __phoenixResetProductConversationListSnapshot?: () => void })
       .__phoenixResetProductConversationListSnapshot?.();
     apiMock.listProductConversations.mockRejectedValueOnce(new Error('offline'));
@@ -285,7 +285,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     apiMock.listProductConversations.mockReset();
     apiMock.listProductConversations
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ product_conversations: [makeProductConversation('pc-recovered')], coordinator: null });
+      .mockResolvedValueOnce({ product_conversations: [makeProductConversation('pc-recovered')], coordinator: null, history_count: 0 });
 
     const { container, getByRole } = render(
       <MemoryRouter initialEntries={['/c/root-pc-cached']}>
@@ -481,6 +481,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     });
     apiMock.listProductConversations
       .mockResolvedValueOnce({ product_conversations: [row] })
+      .mockResolvedValueOnce({ product_conversations: [row] })
       .mockRejectedValueOnce(new Error('refresh failed'));
 
     const { getByRole, container } = render(
@@ -495,7 +496,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     fireEvent.click(getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-history"]')).toBeNull());
-    await waitFor(() => expect(apiMock.listProductConversations).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(apiMock.listProductConversations).toHaveBeenCalledTimes(3));
     expect(container.querySelector('[data-product-conversation-id="pc-history"]')).toBeNull();
   });
 

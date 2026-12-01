@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use phoenix_core::domain::product_conversation::{ProductConversationId, ProductConversationKind};
 use sqlx::Row;
 
-use crate::{Database, DbError, DbResult};
+use crate::{Database, DbError, DbResult, ProductConversationListScope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductConversationUnreadReason {
@@ -51,11 +51,15 @@ macro_rules! latest_head_message_id {
 }
 
 fn derive_read_state(
+    closed: bool,
     marked_unread: bool,
     read_through_message_id: Option<&str>,
     latest_message_id: Option<&str>,
     latest_message_type: Option<&str>,
 ) -> ProductConversationReadState {
+    if closed {
+        return ProductConversationReadState::Read;
+    }
     if marked_unread {
         return ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked);
     }
@@ -70,15 +74,17 @@ fn derive_read_state(
 }
 
 impl Database {
-    /// Read state for every product conversation, ordinary and Coordinator.
+    /// Read state for the product conversations in `scope` and the Coordinator.
     ///
     /// # Errors
     ///
     /// Returns a [`DbError`] if the query fails or a row is malformed.
     pub async fn list_product_conversation_read_states(
         &self,
+        scope: ProductConversationListScope,
     ) -> DbResult<Vec<ProductConversationReadStateEntry>> {
-        self.product_conversation_read_state_entries(None).await
+        self.product_conversation_read_state_entries(None, scope)
+            .await
     }
 
     /// Read state of one product conversation, or `None` if it does not exist.
@@ -91,7 +97,10 @@ impl Database {
         product_conversation_id: &ProductConversationId,
     ) -> DbResult<Option<ProductConversationReadState>> {
         Ok(self
-            .product_conversation_read_state_entries(Some(product_conversation_id.as_str()))
+            .product_conversation_read_state_entries(
+                Some(product_conversation_id.as_str()),
+                ProductConversationListScope::All,
+            )
             .await?
             .into_iter()
             .next()
@@ -101,6 +110,7 @@ impl Database {
     async fn product_conversation_read_state_entries(
         &self,
         only_product: Option<&str>,
+        scope: ProductConversationListScope,
     ) -> DbResult<Vec<ProductConversationReadStateEntry>> {
         let rows = sqlx::query(
             "WITH head AS (
@@ -120,7 +130,7 @@ impl Database {
                  ) AS message_id
                  FROM head
              )
-             SELECT product.id AS product_conversation_id, product.kind,
+             SELECT product.id AS product_conversation_id, product.kind, product.ordinary_lifecycle,
                     state.read_through_message_id,
                     COALESCE(state.marked_unread, 0) AS marked_unread,
                     latest.message_id AS latest_message_id,
@@ -130,10 +140,12 @@ impl Database {
              LEFT JOIN messages message ON message.message_id = latest.message_id
              LEFT JOIN product_conversation_read_state state
                ON state.product_conversation_id = product.id
-             WHERE ?1 IS NULL OR product.id = ?1
+             WHERE (?1 IS NULL OR product.id = ?1)
+               AND (?2 IS NULL OR product.ordinary_lifecycle = ?2 OR product.kind = 'coordinator')
              ORDER BY product.id, latest.message_id IS NULL",
         )
         .bind(only_product)
+        .bind(scope.lifecycle())
         .fetch_all(&self.pool)
         .await?;
 
@@ -146,10 +158,12 @@ impl Database {
                 DbError::Serialization(format!("unknown product conversation kind {kind_text}"))
             })?;
             let read_through: Option<String> = row.try_get("read_through_message_id")?;
+            let lifecycle: Option<String> = row.try_get("ordinary_lifecycle")?;
             let marked_unread: i64 = row.try_get("marked_unread")?;
             let latest_id: Option<String> = row.try_get("latest_message_id")?;
             let latest_type: Option<String> = row.try_get("latest_message_type")?;
             let read_state = derive_read_state(
+                lifecycle.as_deref() == Some("history"),
                 marked_unread != 0,
                 read_through.as_deref(),
                 latest_id.as_deref(),
@@ -250,7 +264,7 @@ mod tests {
     use phoenix_core::domain::llm_types::ContentBlock;
 
     async fn state_of(db: &Database, id: &ProductConversationId) -> ProductConversationReadState {
-        db.list_product_conversation_read_states()
+        db.list_product_conversation_read_states(ProductConversationListScope::All)
             .await
             .unwrap()
             .into_iter()
@@ -271,7 +285,9 @@ mod tests {
                 true
             });
         }
-        db.list_product_conversation_read_states().await.unwrap();
+        db.list_product_conversation_read_states(ProductConversationListScope::All)
+            .await
+            .unwrap();
         let mut connection = db.pool().acquire().await.unwrap();
         connection
             .lock_handle()
@@ -455,6 +471,84 @@ mod tests {
             state_of(&db, &product).await,
             ProductConversationReadState::Read
         );
+    }
+
+    #[tokio::test]
+    async fn closed_products_are_read_and_outside_the_open_scope() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let mut products = Vec::new();
+        for name in ["open", "closed", "closed-marked"] {
+            let conversation = db
+                .create_conversation(name, name, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            db.add_message(
+                &format!("output-{name}"),
+                &conversation.id,
+                &MessageContent::agent(vec![ContentBlock::text("output")]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            products.push(conversation.product_conversation_id);
+        }
+        db.mark_product_conversation_unread(&products[2])
+            .await
+            .unwrap();
+        for product in &products {
+            assert_ne!(
+                state_of(&db, product).await,
+                ProductConversationReadState::Read
+            );
+        }
+        for product in &products[1..] {
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+            )
+            .bind(product.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                state_of(&db, product).await,
+                ProductConversationReadState::Read
+            );
+            assert_eq!(
+                db.product_conversation_read_state(product).await.unwrap(),
+                Some(ProductConversationReadState::Read)
+            );
+        }
+        let open = db
+            .list_product_conversation_read_states(ProductConversationListScope::Open)
+            .await
+            .unwrap();
+        assert_eq!(open.len(), 2);
+        assert!(open
+            .iter()
+            .any(|entry| entry.kind == ProductConversationKind::Coordinator));
+        assert!(open
+            .iter()
+            .any(|entry| entry.product_conversation_id == products[0]
+                && entry.read_state
+                    == ProductConversationReadState::Unread(
+                        ProductConversationUnreadReason::NewActivity
+                    )));
+        let listed = db
+            .list_ordinary_product_conversation_projections(ProductConversationListScope::Open)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|row| &row.product_conversation_id)
+                .collect::<Vec<_>>(),
+            vec![&products[0]]
+        );
+        assert_eq!(db.count_history_product_conversations().await.unwrap(), 2);
     }
 
     #[tokio::test]

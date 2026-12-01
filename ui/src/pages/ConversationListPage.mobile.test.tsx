@@ -108,12 +108,12 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     vi.mocked(api.codexLoginPreflight).mockResolvedValue({} as never);
     vi.mocked(api.listProductConversations).mockResolvedValue({
       product_conversations: [productConversation()],
-      coordinator: null,
+      coordinator: null, history_count: 0,
     });
   });
 
   it('keeps a ready mobile page loading until an uncached product-list request succeeds', async () => {
-    const request = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null }>();
+    const request = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }>();
     vi.mocked(api.listProductConversations).mockReturnValue(request.promise);
     pageMocks.isReady = true;
     pageMocks.refresh.mockResolvedValue(undefined);
@@ -123,14 +123,14 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     expect(screen.queryByText('No Open conversations')).toBeNull();
     expect(pageMocks.refresh).toHaveBeenCalled();
 
-    await act(async () => request.resolve({ product_conversations: [], coordinator: null }));
+    await act(async () => request.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(screen.queryByTitle('Loading conversations')).toBeNull();
     expect(screen.getByText('No Open conversations')).toBeInTheDocument();
     expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('shows an initial load failure without claiming cached or empty data, then retries to real empty success', async () => {
-    const retry = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null }>();
+    const retry = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }>();
     vi.mocked(api.listProductConversations)
       .mockRejectedValueOnce(new Error('offline'))
       .mockReturnValueOnce(retry.promise);
@@ -145,7 +145,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(screen.queryByRole('status')).toBeNull();
     expect(screen.getByTitle('Loading conversations')).toBeInTheDocument();
-    await act(async () => retry.resolve({ product_conversations: [], coordinator: null }));
+    await act(async () => retry.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(screen.queryByTitle('Loading conversations')).toBeNull();
     expect(screen.getByText('No Open conversations')).toBeInTheDocument();
     expect(screen.queryByRole('status')).toBeNull();
@@ -203,7 +203,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     touchActivate(await screen.findByRole('button', { name: 'Rename conversation Mobile Product' }));
     const input = screen.getByRole('textbox');
     fireEvent.change(input, { target: { value: 'Renamed on Mobile' } });
-    vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [renamed], coordinator: null });
+    vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [renamed], coordinator: null, history_count: 0 });
     touchActivate(screen.getByRole('button', { name: 'Rename' }));
 
     await waitFor(() => expect(api.renameProductConversation).toHaveBeenCalledWith(
@@ -222,7 +222,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
   });
 
   it.each(['open', 'history'] as const)('restores Actions focus after %s confirmation cancellation', async (state) => {
-    if (state === 'history') vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [{ ...productConversation(), lifecycle: { state: 'history' } }], coordinator: null });
+    if (state === 'history') vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [{ ...productConversation(), lifecycle: { state: 'history' } }], coordinator: null, history_count: 1 });
     render(<MemoryRouter><ConversationListPage /></MemoryRouter>);
     if (state === 'history') fireEvent.click(await screen.findByRole('button', { name: 'History 1' }));
     const trigger = await screen.findByRole('button', { name: 'Actions for conversation Mobile Product' });
@@ -246,7 +246,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
       lifecycle: { state: 'history' as const },
       latest_transcript_row_id: 'root-mobile',
     };
-    vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [history], coordinator: null });
+    vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [history], coordinator: null, history_count: 1 });
     vi.mocked(api.deleteChain).mockResolvedValue({
       success: true,
       outcome: {
@@ -271,7 +271,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
       lifecycle: { state: 'history' as const },
       latest_transcript_row_id: 'successor-mobile',
     };
-    vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [history], coordinator: null });
+    vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [history], coordinator: null, history_count: 1 });
     vi.mocked(api.deleteChain).mockRejectedValue(new ApiResponseError('gone', 404));
     render(<MemoryRouter><ConversationListPage /></MemoryRouter>);
 
@@ -292,7 +292,8 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
       latest_transcript_row_id: 'successor-mobile',
     };
     vi.mocked(api.listProductConversations)
-      .mockResolvedValueOnce({ product_conversations: [history], coordinator: null })
+      .mockResolvedValueOnce({ product_conversations: [history], coordinator: null, history_count: 1 })
+      .mockResolvedValueOnce({ product_conversations: [history], coordinator: null, history_count: 1 })
       .mockRejectedValueOnce(new Error('refresh failed'));
     vi.mocked(api.deleteChain).mockResolvedValue({
       success: true,
@@ -324,7 +325,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     vi.mocked(api.closeProductConversation).mockResolvedValue(undefined);
     vi.mocked(api.listProductConversations).mockResolvedValue({
       product_conversations: [{ ...productConversation(), latest_transcript_row_id: 'root-mobile' }],
-      coordinator: null,
+      coordinator: null, history_count: 0,
     });
     render(<MemoryRouter><ConversationListPage /></MemoryRouter>);
 

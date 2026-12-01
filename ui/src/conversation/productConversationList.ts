@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { api } from '../api';
 import type { CoordinatorListEntryView, ProductConversationListResponse, ProductConversationListRow } from '../api';
 import { setMonitoredConversationLookup, subscribeProductConversationListRevision } from '../notifications';
@@ -15,6 +15,10 @@ export interface ProductConversationListSnapshot {
   fresh: boolean;
   /** True when rows came from the local cache and no refresh has succeeded yet. */
   fromCache: boolean;
+  /** Closed conversations the server has; null until it has answered. */
+  historyCount: number | null;
+  /** True when `rows` includes the closed conversations. */
+  historyLoaded: boolean;
 }
 
 function readCache(): Pick<ProductConversationListSnapshot, 'rows' | 'coordinator'> | null {
@@ -34,7 +38,9 @@ function readCache(): Pick<ProductConversationListSnapshot, 'rows' | 'coordinato
 
 function writeCache(rows: readonly ProductConversationListRow[], coordinator: CoordinatorListEntryView | null): void {
   try {
-    const value: ProductConversationListResponse = { product_conversations: [...rows], coordinator };
+    const value: Pick<ProductConversationListResponse, 'product_conversations' | 'coordinator'> = {
+      product_conversations: rows.filter((row) => row.lifecycle.state === 'open'), coordinator,
+    };
     localStorage.setItem(CACHE_KEY, JSON.stringify(value));
   } catch {
     // Storage may be unavailable or full; the list still works without it.
@@ -49,6 +55,8 @@ function initialSnapshot(): ProductConversationListSnapshot {
     error: null,
     fresh: false,
     fromCache: cached !== null,
+    historyCount: null,
+    historyLoaded: false,
   };
 }
 
@@ -65,6 +73,8 @@ setMonitoredConversationLookup((conversation) => (
 let inFlight: { controller: AbortController; promise: Promise<void>; rowsChanged: boolean } | null = null;
 let stopRevisionSubscription: (() => void) | null = null;
 let refreshAfterCurrent = false;
+/** Mounted surfaces that list closed conversations. */
+let historyDemand = 0;
 
 function publish(next: ProductConversationListSnapshot): void {
   snapshot = next;
@@ -84,7 +94,8 @@ function fetchProductConversationList(clearError: boolean): Promise<void> {
   if (clearError && snapshot.error !== null) publish({ ...snapshot, error: null });
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  const promise = api.listProductConversations(controller.signal)
+  const history = historyDemand > 0;
+  const promise = api.listProductConversations(controller.signal, history ? 'all' : 'open')
     .then((response) => {
       if (inFlight?.controller !== controller || inFlight.rowsChanged) return;
       writeCache(response.product_conversations, response.coordinator);
@@ -94,6 +105,8 @@ function fetchProductConversationList(clearError: boolean): Promise<void> {
         error: null,
         fresh: true,
         fromCache: false,
+        historyCount: response.history_count,
+        historyLoaded: history,
       });
     })
     .catch((error: unknown) => {
@@ -133,7 +146,11 @@ export function updateProductConversationRows(
     refreshAfterCurrent = true;
   }
   writeCache(rows, snapshot.coordinator);
-  publish({ ...snapshot, rows });
+  const closed = (list: readonly ProductConversationListRow[]) => list.filter((row) => row.lifecycle.state === 'history').length;
+  const historyCount = snapshot.historyCount === null
+    ? null
+    : Math.max(0, snapshot.historyCount + closed(rows) - closed(snapshot.rows));
+  publish({ ...snapshot, rows, historyCount });
 }
 
 function subscribe(listener: () => void): () => void {
@@ -154,6 +171,20 @@ function subscribe(listener: () => void): () => void {
 
 function getSnapshot(): ProductConversationListSnapshot {
   return snapshot;
+}
+
+/**
+ * Keeps closed conversations in the list while `wanted`. Otherwise the list
+ * holds only open ones, and a refresh drops the closed rows it held.
+ */
+export function useProductConversationHistory(wanted: boolean): void {
+  useEffect(() => {
+    if (!wanted) return;
+    historyDemand += 1;
+    // A request already in flight may have asked for open conversations only.
+    if (!snapshot.historyLoaded || inFlight !== null) void fetchProductConversationList(false);
+    return () => { historyDemand -= 1; };
+  }, [wanted]);
 }
 
 /** The one product conversation list every surface renders from. */
@@ -177,6 +208,7 @@ function resetForTests(): void {
   inFlight?.controller.abort();
   inFlight = null;
   refreshAfterCurrent = false;
+  historyDemand = 0;
   try { localStorage.removeItem(CACHE_KEY); } catch { /* ignore */ }
   snapshot = initialSnapshot();
 }

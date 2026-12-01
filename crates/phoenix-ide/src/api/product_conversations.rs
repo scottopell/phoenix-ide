@@ -194,7 +194,9 @@ pub async fn rename_product_conversation(
         conversation_actions::rename_from_user_api(&state.runtime, &reference, &req.title).await?;
     let projection = state
         .db
-        .list_ordinary_product_conversation_projections()
+        .list_ordinary_product_conversation_projections(
+            phoenix_db::ProductConversationListScope::All,
+        )
         .await
         .map_err(db_to_app)?
         .into_iter()
@@ -287,7 +289,9 @@ pub async fn regenerate_product_conversation_name(
     }
     let projection = state
         .db
-        .list_ordinary_product_conversation_projections()
+        .list_ordinary_product_conversation_projections(
+            phoenix_db::ProductConversationListScope::All,
+        )
         .await
         .map_err(db_to_app)?
         .into_iter()
@@ -395,17 +399,42 @@ pub async fn put_coordinator_automatic_continuation(
     .map(Json)
 }
 
+/// Closed conversations are listed unless the client asks for open ones only.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListLifecycle {
+    #[default]
+    All,
+    Open,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProductConversationListQuery {
+    #[serde(default)]
+    pub lifecycle: ListLifecycle,
+}
+
 pub async fn list_product_conversations(
     State(state): State<AppState>,
+    Query(query): Query<ProductConversationListQuery>,
 ) -> Result<Json<ProductConversationListResponse>, AppError> {
+    let scope = match query.lifecycle {
+        ListLifecycle::All => phoenix_db::ProductConversationListScope::All,
+        ListLifecycle::Open => phoenix_db::ProductConversationListScope::Open,
+    };
+    let history_count = state
+        .db
+        .count_history_product_conversations()
+        .await
+        .map_err(db_to_app)?;
     let projections = state
         .db
-        .list_ordinary_product_conversation_projections()
+        .list_ordinary_product_conversation_projections(scope)
         .await
         .map_err(db_to_app)?;
     let read_states = state
         .db
-        .list_product_conversation_read_states()
+        .list_product_conversation_read_states(scope)
         .await
         .map_err(db_to_app)?;
     let coordinator = read_states
@@ -451,6 +480,7 @@ pub async fn list_product_conversations(
     Ok(Json(ProductConversationListResponse {
         product_conversations: rows,
         coordinator,
+        history_count,
     }))
 }
 
@@ -3713,7 +3743,9 @@ mod tests {
         assert!(body.get("status").is_none());
         let projection = state
             .db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                phoenix_db::ProductConversationListScope::All,
+            )
             .await
             .unwrap()
             .into_iter()

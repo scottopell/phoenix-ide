@@ -380,6 +380,9 @@ pub struct ConversationSearchResponse {
 pub struct ProductConversationListResponse {
     pub product_conversations: Vec<ProductConversationListRow>,
     pub coordinator: Option<CoordinatorListEntryView>,
+    /// Closed ordinary conversations, whether or not this response lists them.
+    #[ts(type = "number")]
+    pub history_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

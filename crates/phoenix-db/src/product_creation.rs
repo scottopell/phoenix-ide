@@ -5830,7 +5830,9 @@ mod product_creation_tests {
         assert!(db.get_conversation(conversation_id).await.unwrap().archived);
         assert_staged_dependents(&db, conversation_id, 1).await;
         assert!(db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All
+            )
             .await
             .unwrap()
             .is_empty());
@@ -6091,7 +6093,9 @@ mod product_creation_tests {
             delivery.job.published_conversation_id
         );
         assert!(db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All
+            )
             .await
             .unwrap()
             .is_empty());
@@ -6130,7 +6134,9 @@ mod product_creation_tests {
         assert!(ambiguous.published_conversation_id.is_none());
         assert!(db.get_conversation(conversation_id).await.unwrap().archived);
         assert!(db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All
+            )
             .await
             .unwrap()
             .is_empty());
