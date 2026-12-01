@@ -147,7 +147,7 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
                 : 'Open New conversation with this task filled in'
             }
           >
-            Start working
+            {opening ? 'Opening...' : 'Start working'}
           </button>
         )}
       </div>
