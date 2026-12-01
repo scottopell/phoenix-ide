@@ -22,7 +22,7 @@ async fn add_many(db: &Database, count: i64) {
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
          INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at)
-         SELECT 'm' || i, 'c-a', i, 'system', '{\"text\":\"t' || i || '\"}', '2026-01-01T00:00:00Z' FROM n",
+         SELECT 'm' || i, 'c-a', i, 'system', '{\"text\":\"t' || i || '\"}', '2026-01-01T00:00:00Z' FROM n WHERE i <= ?1",
     )
     .bind(count)
     .execute(db.pool())
@@ -360,12 +360,12 @@ async fn pages_writes_and_pruning_are_each_admitted_without_overlap() {
     add_many(&db, 3).await;
     let held = Arc::new(());
     let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (token, log) = (Arc::clone(&held), Arc::clone(&taken));
+    let (permit, log) = (Arc::clone(&held), Arc::clone(&taken));
     let retriever = Arc::new(db.fts_retriever());
     let stats = retriever
         .reconcile_with_admission(move || {
-            log.lock().unwrap().push(Arc::strong_count(&token));
-            Ok(Arc::clone(&token))
+            log.lock().unwrap().push(Arc::strong_count(&permit));
+            Ok(Arc::clone(&permit))
         })
         .unwrap()
         .await
