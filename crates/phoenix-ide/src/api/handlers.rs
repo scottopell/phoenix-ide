@@ -48,9 +48,7 @@ use super::types::{
 };
 use super::AppState;
 use crate::api::terminal_ws::{terminal_ws_global_handler, terminal_ws_handler};
-use crate::db::{
-    ConvMode, ConversationUsage, DbError, ImageData, NotificationSettings, RetrievalRequest,
-};
+use crate::db::{ConversationUsage, DbError, ImageData, NotificationSettings, RetrievalRequest};
 use crate::git_ops::{
     check_branch_conflict, create_worktree, materialize_branch, run_git, BranchConflict, GitOpError,
 };
@@ -2940,7 +2938,7 @@ mod product_creation_acceptance_tests {
             conversation.model = job.intent.model.clone();
             conversation.effort = job.intent.effort;
             conversation.llm_language = job.intent.llm_language;
-            conversation.conv_mode = ConvMode::Direct;
+            conversation.conv_mode = crate::db::ConvMode::Direct;
             conversation.runtime_role = RuntimeRole::User;
             conversation.attached_work_scope_id = Some(WorkScopeId::new());
             assert!(state
@@ -15502,7 +15500,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 Some("cd-a"),
                 None,
                 None,
-                &ConvMode::Explore {
+                &crate::db::ConvMode::Explore {
                     worktree_path: None,
                     next_taskmd_id_hint: None,
                 },
@@ -15934,7 +15932,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 "/tmp",
                 &root.id,
                 "test-model",
-                &ConvMode::Direct,
+                &crate::db::ConvMode::Direct,
                 root.llm_language,
                 scope,
                 phoenix_db::SubAgentExecution {
@@ -17639,7 +17637,7 @@ mod upgrade_model_state_guard_tests {
                 "/tmp",
                 &parent.id,
                 "gpt-5.6-sol",
-                &ConvMode::Direct,
+                &crate::db::ConvMode::Direct,
                 parent.llm_language,
                 parent.attached_work_scope_id.as_ref(),
                 phoenix_db::SubAgentExecution {
