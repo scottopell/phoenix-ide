@@ -3,6 +3,7 @@ import { ConversationContext } from './ConversationContext';
 import { DraftContext } from './DraftContext';
 import type { ConversationStore } from './ConversationStore';
 import { api } from '../api';
+import type { ProductConversationListResponse } from '../api';
 import { cacheDB } from '../cache';
 import { clearLastViewer } from '../storage/lastViewerStorage';
 import { clearTerminalPaneStorage } from '../storage/terminalPaneStorage';
@@ -17,6 +18,13 @@ import {
 const POLL_INTERVAL_MS = 5000;
 const AGGREGATE_EVENT_RETRY_MAX_MS = 30_000;
 
+/** The list carries the Coordinator beside its rows; both are authoritative. */
+function authoritativeIdentities(response: ProductConversationListResponse): ReadonlySet<string> {
+  const identities = new Set(response.product_conversations.map((row) => row.product_conversation_id));
+  if (response.coordinator) identities.add(response.coordinator.product_conversation_id);
+  return identities;
+}
+
 export function subscribeToAggregateDeletionEvents(): () => void {
   let source: EventSource | null = null;
   let retryTimer: number | null = null;
@@ -29,11 +37,9 @@ export function subscribeToAggregateDeletionEvents(): () => void {
     source = openedSource;
     openedSource.onopen = () => {
       void api.listProductConversations()
-        .then(({ product_conversations: rows }) => {
+        .then((response) => {
           if (stopped) return;
-          notifyProductConversationsReconciled(new Set(rows.map((row) => (
-            row.product_conversation_id
-          ))));
+          notifyProductConversationsReconciled(authoritativeIdentities(response));
           notifyProductConversationListMayHaveChanged();
         })
         .catch(() => {
@@ -82,11 +88,9 @@ export function subscribeToAggregateDeletionEvents(): () => void {
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
       void api.listProductConversations()
-        .then(({ product_conversations: rows }) => {
+        .then((response) => {
           if (stopped) return;
-          notifyProductConversationsReconciled(new Set(rows.map((row) => (
-            row.product_conversation_id
-          ))));
+          notifyProductConversationsReconciled(authoritativeIdentities(response));
           notifyProductConversationListMayHaveChanged();
           connect();
         })
