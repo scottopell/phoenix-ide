@@ -16456,7 +16456,7 @@ mod authoritative_user_message_effect_tests {
     use std::sync::Arc;
     use tokio::sync::{broadcast, mpsc};
 
-    fn assert_no_broadcast(rx: &mut broadcast::Receiver<SseEvent>) {
+    fn assert_no_broadcast(rx: &mut tokio::sync::broadcast::Receiver<SseEvent>) {
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -16511,7 +16511,7 @@ mod authoritative_user_message_effect_tests {
     ) -> (
         ConversationRuntime<Arc<InMemoryStorage>, Arc<MockLlmClient>, Arc<MockToolExecutor>>,
         Arc<InMemoryStorage>,
-        broadcast::Receiver<SseEvent>,
+        tokio::sync::broadcast::Receiver<SseEvent>,
     ) {
         let storage = Arc::new(InMemoryStorage::new());
         storage.queue_preflight_authoritative_user_message(preflight);
@@ -21117,7 +21117,7 @@ mod context_exhausted_preserves_worktree_tests {
         working_dir: PathBuf,
     ) -> (
         ConversationRuntime<Arc<InMemoryStorage>, Arc<MockLlmClient>, Arc<MockToolExecutor>>,
-        broadcast::Receiver<SseEvent>,
+        tokio::sync::broadcast::Receiver<SseEvent>,
     ) {
         build_runtime_with_state(storage, conv_id, working_dir, ConvState::Idle)
     }
@@ -21130,7 +21130,7 @@ mod context_exhausted_preserves_worktree_tests {
         initial_state: ConvState,
     ) -> (
         ConversationRuntime<Arc<InMemoryStorage>, Arc<MockLlmClient>, Arc<MockToolExecutor>>,
-        broadcast::Receiver<SseEvent>,
+        tokio::sync::broadcast::Receiver<SseEvent>,
     ) {
         let mut context =
             ConvContext::new(conv_id, working_dir.clone(), "test-model", 200_000, 16_384);
@@ -21161,7 +21161,7 @@ mod context_exhausted_preserves_worktree_tests {
     /// Drain the broadcaster for up to `timeout` and return true if a
     /// `StateChange { state: ContextExhausted, .. }` is observed.
     async fn wait_for_context_exhausted_broadcast(
-        rx: &mut broadcast::Receiver<SseEvent>,
+        rx: &mut tokio::sync::broadcast::Receiver<SseEvent>,
         timeout: Duration,
     ) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -28242,7 +28242,7 @@ mod steer_drain_detector_tests {
             Arc<MockLlmClient>,
             Arc<MockToolExecutor>,
         >,
-        broadcast::Receiver<SseEvent>,
+        tokio::sync::broadcast::Receiver<SseEvent>,
         mpsc::Receiver<Event>,
     ) {
         let db = crate::db::Database::open_in_memory().await.unwrap();
@@ -28316,7 +28316,7 @@ mod steer_drain_detector_tests {
     /// The web applies an event only at the sequence after the last it applied.
     fn assert_terminal_reaches_a_contiguous_client(
         name: &str,
-        events: &mut broadcast::Receiver<SseEvent>,
+        events: &mut tokio::sync::broadcast::Receiver<SseEvent>,
         terminal: &ConvState,
     ) -> Vec<SseEvent> {
         let mut seen = Vec::new();
