@@ -35,11 +35,6 @@ FOR EACH ROW WHEN NOT EXISTS (
           product.kind = 'coordinator'
           OR (product.kind = 'ordinary' AND product.ordinary_lifecycle = 'open')
       )
-      AND NOT EXISTS (
-          SELECT 1 FROM close_obligations obligation
-          WHERE obligation.product_conversation_id = product.id
-            AND obligation.phase <> 'completed'
-      )
 )
 BEGIN
     SELECT RAISE(ABORT, 'automatic continuation admission requires eligible opted-in or approved context exhaustion');

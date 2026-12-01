@@ -721,6 +721,16 @@ async fn approved_compaction_is_admitted_when_auto_continue_is_off() {
         )
         .await
         .unwrap();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO close_obligations (attempt_id, product_conversation_id, phase, created_at, updated_at)
+             VALUES ('legacy-attempt', ?1, 'awaiting_blocker_resolution', ?2, ?2)",
+        )
+        .bind(parent.product_conversation_id.as_str())
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
         let message = |id: &str, sequence_id: i64, content: MessageContent| crate::Message {
             message_id: id.into(),
             conversation_id: parent.id.clone(),
