@@ -770,6 +770,8 @@ pub struct InMemoryStorage {
     approved_task_authorities:
         Mutex<HashMap<String, phoenix_core::task_handoff::ApprovedTaskSnapshot>>,
     approval_authority_unclassified: Mutex<bool>,
+    approval_continuation:
+        Mutex<Option<(String, phoenix_core::task_handoff::ApprovedTaskSnapshot)>>,
     fail_approval_authority_persistence: Mutex<bool>,
     next_msg_id: Mutex<u64>,
     accepted_continuation_handoff_message_ids: Mutex<HashMap<String, String>>,
@@ -957,6 +959,7 @@ impl InMemoryStorage {
             cwds: Mutex::new(HashMap::new()),
             approved_task_authorities: Mutex::new(HashMap::new()),
             approval_authority_unclassified: Mutex::new(false),
+            approval_continuation: Mutex::new(None),
             fail_approval_authority_persistence: Mutex::new(false),
             next_msg_id: Mutex::new(1),
             accepted_continuation_handoff_message_ids: Mutex::new(HashMap::new()),
@@ -1030,6 +1033,14 @@ impl InMemoryStorage {
 
     pub fn set_fail_continuation_commit(&self, fail: bool) {
         *self.fail_continuation_commit.lock().unwrap() = fail;
+    }
+
+    pub fn set_approval_continuation(
+        &self,
+        operation_id: &str,
+        task: phoenix_core::task_handoff::ApprovedTaskSnapshot,
+    ) {
+        *self.approval_continuation.lock().unwrap() = Some((operation_id.to_string(), task));
     }
 
     pub fn set_approval_authority_unclassified(&self, unclassified: bool) {
@@ -2837,6 +2848,20 @@ impl StateStore for InMemoryStorage {
         } else {
             Ok(crate::db::LocalAuthorityResult::DurableFactEstablished(()))
         }
+    }
+
+    async fn approved_task_for_continuation(
+        &self,
+        _conv_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>, String> {
+        Ok(self
+            .approval_continuation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(approved, _)| approved == operation_id)
+            .map(|(_, task)| task.clone()))
     }
 
     async fn get_approved_task_objective(

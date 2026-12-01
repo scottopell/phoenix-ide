@@ -440,7 +440,7 @@ describe('AutomaticContinuationControl', () => {
     expect(alert).toHaveTextContent('Persisted generated handoff');
     expect(alert).toHaveTextContent('same persisted generated handoff and message identity');
     expect(screen.getByRole('button', { name: 'Retry generated handoff' })).toBeEnabled();
-    expect(alert).toHaveTextContent('remains enabled for future exhaustions');
+    expect(alert).toHaveTextContent('Your automatic continuation setting is unchanged.');
     expect(screen.getByText(/5 no-progress attempts/)).toBeInTheDocument();
   });
 });
