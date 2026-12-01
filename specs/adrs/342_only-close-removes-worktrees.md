@@ -1,4 +1,4 @@
-# ADR-341: Only Close removes an existing conversation's worktree
+# ADR-342: Only Close removes an existing conversation's worktree
 
 - **Status:** Accepted
 - **Date:** 2026-12-01
