@@ -115,7 +115,9 @@ export function Sidebar({
     getProductConversationListRevision,
   );
   const refreshScheduledRef = useRef<number | null>(null);
-  const [activeProductSnapshot, setActiveProductSnapshot] = useState<Awaited<ReturnType<typeof api.getProductConversationSnapshot>> | null>(null);
+  const [routeSnapshot, setRouteSnapshot] = useState<{ slug: string; snapshot: Awaited<ReturnType<typeof api.getProductConversationSnapshot>> } | null>(null);
+  // A snapshot says nothing about any route but the one it was read for.
+  const activeProductSnapshot = routeSnapshot?.slug === activeSlug ? routeSnapshot.snapshot : null;
 
   const shouldNavigateHomeOnDelete = useCallback((row: ProductConversationListRow) => {
     const productId = row.product_conversation_id;
@@ -159,7 +161,6 @@ export function Sidebar({
     };
   }, [scheduleProductRefresh]);
   const lastArchiveRevealKeyRef = useRef<string | null>(null);
-  const snapshotSlugRef = useRef<string | null>(null);
   /** History was opened by a closed conversation's route, not by the user. */
   const [historyRevealed, setHistoryRevealed] = useState(false);
   const openProductConversations = productConversations.filter((row) => row.lifecycle.state === 'open');
@@ -184,17 +185,13 @@ export function Sidebar({
   }), []);
   useEffect(() => {
     if (!activeSlug || !(location.pathname.startsWith('/product-conversations/') || location.pathname.startsWith('/c/'))) {
-      snapshotSlugRef.current = null;
-      setActiveProductSnapshot(null);
+      setRouteSnapshot(null);
       return;
     }
     let cancelled = false;
-    // A list refresh keeps the snapshot it is about to replace; only a new route drops it.
-    if (snapshotSlugRef.current !== activeSlug) setActiveProductSnapshot(null);
-    snapshotSlugRef.current = activeSlug;
     api.getProductConversationSnapshot(activeSlug, { message_limit: 1 })
-      .then((snapshot) => { if (!cancelled) setActiveProductSnapshot(snapshot); })
-      .catch(() => { if (!cancelled) setActiveProductSnapshot(null); });
+      .then((snapshot) => { if (!cancelled) setRouteSnapshot({ slug: activeSlug, snapshot }); })
+      .catch(() => { if (!cancelled) setRouteSnapshot(null); });
     return () => { cancelled = true; };
   }, [activeSlug, location.pathname, productConversationListRevision]);
 

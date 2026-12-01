@@ -662,8 +662,14 @@ describe('Sidebar — ProductConversation navigation', () => {
     await waitFor(() => expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all'));
     fireEvent.click(getByRole('button', { name: /^Open \d/ }));
     apiMock.listProductConversations.mockClear();
+    const pressed: (string | null)[] = [];
+    const tab = getByRole('button', { name: /History/ });
+    const observer = new MutationObserver(() => pressed.push(tab.getAttribute('aria-pressed')));
+    observer.observe(tab, { attributes: true, attributeFilter: ['aria-pressed'] });
     rerender(sidebar('pc-open'));
     await act(async () => { await refreshProductConversationList(); });
+    observer.disconnect();
+    expect(pressed).toEqual([]);
     expect(getByRole('button', { name: /^Open \d/ })).toHaveAttribute('aria-pressed', 'true');
     expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
     fireEvent.click(getByRole('button', { name: /History/ }));
