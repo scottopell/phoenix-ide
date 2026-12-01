@@ -1,4 +1,4 @@
-import { Profiler, StrictMode, useCallback, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
+import { Profiler, StrictMode, startTransition, useCallback, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
 import { initialTranscriptPositioningState, reduceTranscriptPositioning, transcriptPositioningCommandKey, type TranscriptPositioningInput, type TranscriptPositioningEvent } from '../conversation/transcriptPositioning';
 import type { HistoryScrollCommand } from '../conversation/historyExpansion';
 
@@ -2642,6 +2642,55 @@ describe('VirtualTranscript', () => {
       act(() => { ref.current!.physicalSnapshot(); });
       act(() => resizeObservers.at(-1)!.triggerEntries([[scroller, 300]]));
       expect(rowIndexes()).toContain(14);
+    });
+
+    it('a scroller reattached by a new scrollerRef', () => {
+      const { scroller, rerender } = mount({ scrollerRef: () => {} });
+      scroller.scrollTop = 600;
+      rerender({ scrollerRef: () => {} });
+      fireEvent.scroll(scroller);
+      expect(rowIndexes()).toContain(30);
+      expect(rowIndexes()).toContain(34);
+    });
+
+    it('a transition that rendered other rows and has not committed', async () => {
+      const ref = { current: null as VirtualTranscriptHandle | null };
+      const busy = (ms: number) => { const end = performance.now() + ms; while (performance.now() < end) { /* block */ } };
+      let slow = false;
+      let rendered = 0;
+      let start!: () => void;
+      // Longer than React's time slice, so the transition yields after the list has rendered.
+      function Slow() { if (slow) { rendered += 1; busy(30); } return null; }
+      function Parent() {
+        const [step, setStep] = useState(0);
+        start = () => startTransition(() => setStep((value) => value + 1));
+        return <><VirtualTranscript ref={ref} ariaLabel="Transcript" items={items} getKey={getKey} estimatedExtent={20} overscan={20}
+          initialTail={false} renderItem={renderRow} className={`step-${step}`} />
+        {Array.from({ length: 6 }, (_, index) => <Slow key={`${index}-${step}`} />)}</>;
+      }
+      render(<Parent />);
+      const scroller = document.querySelector<HTMLElement>('.virtual-transcript')!;
+      for (const top of [600, 0]) { scroller.scrollTop = top; fireEvent.scroll(scroller); }
+      expect(rowIndexes()).toContain(0);
+      const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+      const previous = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+      actEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+      try {
+        scroller.scrollTop = 600;
+        ref.current!.interruptPosition();
+        slow = true;
+        start();
+        await vi.waitFor(() => expect(rendered).toBeGreaterThan(0), { interval: 1 });
+        expect(scroller).toHaveClass('step-0');
+        slow = false;
+        scroller.scrollTop = 0;
+        scroller.dispatchEvent(new Event('scroll'));
+        await vi.waitFor(() => expect(scroller).toHaveClass('step-1'));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(rowIndexes()).toContain(0);
+      } finally {
+        actEnvironment.IS_REACT_ACT_ENVIRONMENT = previous;
+      }
     });
 
     it('renders nothing again while the rows on screen stay right', () => {

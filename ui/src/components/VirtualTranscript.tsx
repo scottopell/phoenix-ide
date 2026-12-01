@@ -446,8 +446,10 @@ function renderedGeometry<T>(store: PhysicalStore<T>): RenderedGeometry {
 }
 
 /** Whether the screen shows something else than the store now holds. A handler
- *  that asks whether to publish must ask this, not whether its own recompute
- *  changed the store: another one may already have changed it unpublished. */
+ *  that asks whether to publish must ask this too, not only whether its own
+ *  recompute changed the store: another one may already have changed it
+ *  unpublished. Neither alone is enough: a render that has not committed yet
+ *  may hold an older store that is back to what the screen shows. */
 function commitIsStale<T>(store: PhysicalStore<T>): boolean {
   const { committed } = store;
   const next = renderedGeometry(store);
@@ -677,10 +679,13 @@ function applyAnchor<T>(store: PhysicalStore<T>, anchor: PhysicalAnchor | null):
   return effectiveAnchor;
 }
 
-function recomputeViewport<T>(store: PhysicalStore<T>): void {
+/** Whether the range or the pinned state changed. */
+function recomputeViewport<T>(store: PhysicalStore<T>): boolean {
+  const { range, pinned } = store;
   store.range = computeRange(store);
   store.pinned = computePinned(store);
   store.revision += 1;
+  return range?.startIndex !== store.range?.startIndex || range?.endIndex !== store.range?.endIndex || pinned !== store.pinned;
 }
 
 function recompute<T>(store: PhysicalStore<T>): void {
@@ -1277,8 +1282,8 @@ function VirtualTranscriptInner<T>(
     if (isProgrammaticScrollTop(current, current.scroller.scrollTop)) {
       current.viewportTop = current.scroller.scrollTop;
       if (current.preservedViewport) current.preservedViewport.top = current.viewportTop;
-      recomputeViewport(current);
-      if (commitIsStale(current) || current.pendingScrollTop !== null) {
+      const changed = recomputeViewport(current);
+      if (changed || commitIsStale(current) || current.pendingScrollTop !== null) {
         publish();
       } else {
         lastNotifiedRangeRevisionRef.current = current.revision;
@@ -1292,8 +1297,8 @@ function VirtualTranscriptInner<T>(
     if (current.preservedViewport) current.preservedViewport.top = current.viewportTop;
     current.viewportExtent = viewportExtentForScroller(current.scroller);
     current.activeAnchor = captureTopAnchor(current);
-    recomputeViewport(current);
-    if (commitIsStale(current) || current.pendingScrollTop !== null) {
+    const changed = recomputeViewport(current);
+    if (changed || commitIsStale(current) || current.pendingScrollTop !== null) {
       publish();
     } else {
       lastNotifiedRangeRevisionRef.current = current.revision;
