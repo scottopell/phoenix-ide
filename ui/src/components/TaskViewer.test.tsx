@@ -9,6 +9,8 @@ const { parent, active } = vi.hoisted(() => ({
   parent: { id: 'p', cwd: '/repo/.phoenix/worktrees/abc/sub', worktree_path: '/repo/.phoenix/worktrees/abc', archived: false, model: 'm' },
   active: { id: null as string | null },
 }));
+const validateCwd = vi.hoisted(() => vi.fn());
+vi.mock('../api', () => ({ api: { validateCwd } }));
 vi.mock('../conversation', () => ({ useConversationSnapshot: () => parent }));
 vi.mock('../productCreationStore', () => ({ activeProductCreationRequestId: () => active.id }));
 
@@ -31,13 +33,14 @@ beforeEach(() => {
   active.id = null;
   fetchMock.mockReset().mockResolvedValue({ ok: true, json: async () => ({ kind: 'text', content: 'Do the thing' }) });
   vi.stubGlobal('fetch', fetchMock);
+  validateCwd.mockReset().mockResolvedValue({ valid: true, is_git: true });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Start working', () => {
   it('prefills New with the prompt and the repository directory, and sends nothing', async () => {
     await openTask();
-    expect(where()).toBe('/new');
+    await waitFor(() => expect(where()).toBe('/new'));
     expect(localStorage.getItem(DRAFT)).toContain('Do the thing');
     expect(localStorage.getItem(CWD)).toBe('/repo');
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -54,8 +57,8 @@ describe('Start working', () => {
     expect(where()).toBe('/c/p');
     fireEvent.click(screen.getByRole('button', { name: 'Start working' }));
     fireEvent.click(screen.getByRole('button', { name: 'Replace draft' }));
+    await waitFor(() => expect(where()).toBe('/new'));
     expect(localStorage.getItem(DRAFT)).toContain('Do the thing');
-    expect(where()).toBe('/new');
   });
 
   it('does not touch the draft while a creation from New is unfinished', async () => {
@@ -67,21 +70,39 @@ describe('Start working', () => {
   });
 
   it('keeps the draft when the browser refuses to store the prompt', async () => {
-    vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    const original = localStorage.setItem;
+    localStorage.setItem = () => { throw new Error('quota'); };
     await openTask();
-    expect(screen.getByText(/nothing was changed/)).toBeInTheDocument();
+    expect(await screen.findByText(/nothing was changed/)).toBeInTheDocument();
+    localStorage.setItem = original;
+    expect(where()).toBe('/c/p');
+  });
+
+  it('asks again when another tab writes a draft while the directory is checked', async () => {
+    let answer!: (value: unknown) => void;
+    validateCwd.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    await openTask();
+    localStorage.setItem(DRAFT, 'written elsewhere');
+    answer({ valid: true, is_git: true });
+    expect(await screen.findByRole('button', { name: 'Replace draft' })).toBeInTheDocument();
+    expect(localStorage.getItem(DRAFT)).toBe('written elsewhere');
     expect(where()).toBe('/c/p');
   });
 });
 
 describe('repositoryDirectory', () => {
+  const inWorktree = { cwd: '/repo/.phoenix/worktrees/a/sub', worktree_path: '/repo/.phoenix/worktrees/a' };
   it.each([
-    ['no Phoenix worktree', { cwd: '/repo/.phoenix/worktrees/a/clone', worktree_path: null }, '/repo/.phoenix/worktrees/a/clone'],
-    ['worktree', { cwd: '/repo/.phoenix/worktrees/a/sub', worktree_path: '/repo/.phoenix/worktrees/a' }, '/repo'],
-    ['clone inside a worktree', { cwd: '/repo/.phoenix/worktrees/a/clone/.phoenix/worktrees/b', worktree_path: '/repo/.phoenix/worktrees/a/clone/.phoenix/worktrees/b' }, '/repo/.phoenix/worktrees/a/clone'],
-    ['bare repository', { cwd: '/b.git/.phoenix/worktrees/a', worktree_path: '/b.git/.phoenix/worktrees/a' }, '/b.git/.phoenix/worktrees/a'],
-    ['elsewhere', { cwd: '/w/sub', worktree_path: '/w' }, '/w/sub'],
-  ])('%s', (_name, conversation, expected) => {
-    expect(repositoryDirectory(conversation)).toBe(expected);
+    ['usable checkout', inWorktree, { valid: true, is_git: true }, '/repo'],
+    ['bare repository', inWorktree, { valid: true, is_git: false }, inWorktree.cwd],
+    ['missing directory', inWorktree, { valid: false, is_git: false }, inWorktree.cwd],
+    ['clone inside a worktree', { cwd: '/r/.phoenix/worktrees/a/c/.phoenix/worktrees/b', worktree_path: '/r/.phoenix/worktrees/a/c/.phoenix/worktrees/b' }, { valid: true, is_git: true }, '/r/.phoenix/worktrees/a/c'],
+    ['no worktree', { cwd: '/home/me', worktree_path: null }, { valid: true, is_git: true }, '/home/me'],
+  ])('%s', async (_name, conversation, answer, expected) => {
+    expect(await repositoryDirectory(conversation, async () => answer)).toBe(expected);
+  });
+
+  it('keeps the own directory when the server cannot answer', async () => {
+    expect(await repositoryDirectory(inWorktree, async () => { throw new Error('offline'); })).toBe(inWorktree.cwd);
   });
 });

@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import type { TaskEntry } from '../api';
+import { api, type TaskEntry } from '../api';
 import { useConversationSnapshot } from '../conversation';
 import { prefillNewConversation, readNewConversationDraft, repositoryDirectory } from '../newConversationDraft';
 import { activeProductCreationRequestId } from '../productCreationStore';
@@ -26,6 +26,7 @@ const STATUS_CLASS: Record<string, string> = {
   'wont-do': 'task-viewer-status-wont-do',
 };
 
+const STILL_CREATING = 'A conversation is still being created from New in this tab. Finish or discard it first.';
 const TERMINAL_STATUSES = new Set(['done', 'wont-do']);
 
 
@@ -39,7 +40,13 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
   const [rawContent, setRawContent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [confirmReplace, setConfirmReplace] = useState(false);
+  const [confirmReplace, setConfirmReplace] = useState<string | null>(null);
+  const [opening, setOpening] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [seedError, setSeedError] = useState<string | null>(null);
 
   // Prefer the path the backend already resolved (REQ-TASK-PANEL-START); fall
@@ -85,31 +92,40 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
   const isTerminal = TERMINAL_STATUSES.has(task.status);
   // The button needs the task body to build the prompt. We can show it as soon
   // as content is loaded; until then it's disabled with a loading hint.
-  const canStartWork = !readOnly && !isTerminal && parentConversation !== null && !parentConversation.archived;
+  const canStartWork = !readOnly && !isTerminal && parentConversation !== null && !parentConversation.archived && !parentConversation.parent_conversation_id;
 
-  const openNewConversation = () => {
-    if (!parentConversation || rawContent === null) return;
-    setConfirmReplace(false);
-    if (!prefillNewConversation(buildTaskPrompt(task, rawContent), repositoryDirectory(parentConversation))) {
+  const draftRefusal = (): 'creating' | 'draft' | null => {
+    if (activeProductCreationRequestId()) return 'creating';
+    const existing = readNewConversationDraft();
+    return existing.trim() && rawContent !== null && existing !== buildTaskPrompt(task, rawContent) ? 'draft' : null;
+  };
+
+  const openNewConversation = async (replaceDraft: string | null) => {
+    if (!parentConversation || rawContent === null || opening) return;
+    setConfirmReplace(null);
+    setOpening(true);
+    const cwd = await repositoryDirectory(parentConversation, api.validateCwd);
+    if (!mounted.current) return;
+    setOpening(false);
+    // The draft may have changed in another tab while the directory was checked.
+    const refusal = draftRefusal();
+    if (refusal === 'creating') {
+      setSeedError(STILL_CREATING);
+    } else if (refusal === 'draft' && readNewConversationDraft() !== replaceDraft) {
+      setConfirmReplace(readNewConversationDraft());
+    } else if (!prefillNewConversation(buildTaskPrompt(task, rawContent), cwd)) {
       setSeedError('Could not save the draft in this browser, so nothing was changed.');
-      return;
+    } else {
+      navigate('/new');
     }
-    navigate('/new');
   };
 
   const handleStartWork = () => {
-    if (!parentConversation || rawContent === null) return;
     setSeedError(null);
-    if (activeProductCreationRequestId()) {
-      setSeedError('A conversation is still being created from New in this tab. Finish or discard it first.');
-      return;
-    }
-    const existing = readNewConversationDraft();
-    if (existing.trim() && existing !== buildTaskPrompt(task, rawContent)) {
-      setConfirmReplace(true);
-      return;
-    }
-    openNewConversation();
+    const refusal = draftRefusal();
+    if (refusal === 'creating') setSeedError(STILL_CREATING);
+    else if (refusal === 'draft') setConfirmReplace(readNewConversationDraft());
+    else void openNewConversation(null);
   };
 
   return (
@@ -123,7 +139,7 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
           <button
             className="task-viewer-start-work"
             onClick={handleStartWork}
-            disabled={rawContent === null}
+            disabled={rawContent === null || opening}
             title={
               rawContent === null
                 ? 'Loading task content...'
@@ -139,13 +155,13 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
       )}
 
       <ConfirmDialog
-        visible={confirmReplace}
+        visible={confirmReplace !== null}
         title="Replace unsent draft?"
         message="New conversation already holds an unsent draft. Starting this task replaces it."
         confirmText="Replace draft"
         danger
-        onConfirm={openNewConversation}
-        onCancel={() => setConfirmReplace(false)}
+        onConfirm={() => void openNewConversation(confirmReplace)}
+        onCancel={() => setConfirmReplace(null)}
       />
 
       <div className="task-viewer-body">

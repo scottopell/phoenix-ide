@@ -97,11 +97,11 @@ THE SYSTEM SHALL provide an obvious back button that returns me to the panel lis
 ### REQ-TASKS-UI-005: Start Working on a Task from New Conversation
 
 WHEN I'm viewing a non-terminal task (status is not `done` or `wont-do`)
-AND I'm in the context of an open parent conversation
+AND I'm in the context of an open parent conversation that is not a sub-agent
 THE SYSTEM SHALL show a "Start working" button in the task viewer header
 
 WHEN I click "Start working"
-THE SYSTEM SHALL open New conversation with the parent's repository directory selected (its own directory when the repository has no checkout) and the input filled with a prompt that contains the full task body and asks the agent to read the scope and execute carefully
+THE SYSTEM SHALL open New conversation with the parent's repository directory selected (its own directory when the server reports no usable checkout there) and the input filled with a prompt that contains the full task body and asks the agent to read the scope and execute carefully
 AND SHALL NOT create a conversation or send the prompt until I submit it
 
 WHEN New conversation already holds a different unsent draft
