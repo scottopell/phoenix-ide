@@ -962,7 +962,7 @@ pub async fn owner_sync(
     let peer = match InstanceSelector::parse(request.instance) {
         Ok(selector) => match state.db.resolve_federation_peer(&selector).await {
             Ok(peer) => peer,
-            Err(_) => return rejected(StatusCode::NOT_FOUND),
+            Err(error) => return rejected(peer_lookup_failure(&error)),
         },
         Err(_) => return rejected(StatusCode::UNPROCESSABLE_ENTITY),
     };
@@ -984,9 +984,22 @@ pub async fn owner_sync(
                 }
             }
         }
-        _ => rejected(StatusCode::NOT_FOUND),
+        Ok(_) => rejected(StatusCode::NOT_FOUND),
+        Err(_) => rejected(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
+
+fn peer_lookup_failure(error: &phoenix_db::DbError) -> StatusCode {
+    if matches!(
+        error,
+        phoenix_db::DbError::FederationPeerNotFound | phoenix_db::DbError::FederationPeerAmbiguous
+    ) {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 pub async fn owner_unsubscribe(
     _: OwnerAuthenticated,
     State(state): State<AppState>,
@@ -995,19 +1008,22 @@ pub async fn owner_unsubscribe(
     let Ok(selector) = InstanceSelector::parse(request.instance.clone()) else {
         return rejected(StatusCode::UNPROCESSABLE_ENTITY);
     };
-    let Ok(peer) = state.db.resolve_federation_peer(&selector).await else {
-        return rejected(StatusCode::NOT_FOUND);
+    let peer = match state.db.resolve_federation_peer(&selector).await {
+        Ok(peer) => peer,
+        Err(error) => return rejected(peer_lookup_failure(&error)),
     };
     let reference = SubscriptionReference {
         instance_id: peer.peer_instance_id,
         product_conversation_id: request.product_conversation_id.clone(),
     };
-    let Ok(Some(remote)) = state
+    let remote = match state
         .db
         .remote_subscription_by_id(peer.peer_instance_id, request.subscription_id)
         .await
-    else {
-        return rejected(StatusCode::NOT_FOUND);
+    {
+        Ok(Some(remote)) => remote,
+        Ok(None) => return rejected(StatusCode::NOT_FOUND),
+        Err(_) => return rejected(StatusCode::INTERNAL_SERVER_ERROR),
     };
     if remote.reference != reference {
         return rejected(StatusCode::NOT_FOUND);

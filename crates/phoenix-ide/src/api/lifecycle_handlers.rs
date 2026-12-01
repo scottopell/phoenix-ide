@@ -128,12 +128,7 @@ pub(crate) async fn approve_task(
         .map_err(super::handlers::map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
     // 1. Validate conversation exists and is in AwaitingTaskApproval state
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     if !matches!(conv.state, ConvState::AwaitingTaskApproval { .. }) {
         return Err(AppError::BadRequest(
@@ -174,12 +169,7 @@ pub(crate) async fn reject_task(
         .map_err(super::handlers::map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
     // Validate conversation exists and is in AwaitingTaskApproval state
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     if !matches!(conv.state, ConvState::AwaitingTaskApproval { .. }) {
         return Err(AppError::BadRequest(
@@ -215,12 +205,7 @@ pub(crate) async fn task_feedback(
         .map_err(super::handlers::map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
     // Validate conversation exists and is in AwaitingTaskApproval state
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     if !matches!(conv.state, ConvState::AwaitingTaskApproval { .. }) {
         return Err(AppError::BadRequest(
