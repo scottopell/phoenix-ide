@@ -95,7 +95,7 @@ function fixture(t, mode = 'success', target = 'aarch64-apple-darwin', archiveIn
   return { options, dependencies, root, launched: () => launched, password: () => password, child: () => child };
 }
 
-for (const target of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) {
+for (const target of ['aarch64-apple-darwin']) {
   test(`isolated startup/auth/DB/stop logic, scripted ${target} fixture`, async t => {
     const f = fixture(t, 'success', target, true);
     const before = fs.readFileSync(f.options.helper);

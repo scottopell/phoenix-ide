@@ -1,5 +1,5 @@
 # XcodeGen project spec. Regenerate the .xcodeproj with:
-#   brew install xcodegen && xcodegen generate
+#   brew install xcodegen && ../../scripts/build-ios-markdown.sh && xcodegen generate
 # The .xcodeproj is NOT checked in; this file is the source of truth.
 name: PhoenixMobile
 options:
@@ -7,6 +7,17 @@ options:
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
+  preGenCommand: ../../scripts/build-ios-markdown.sh --check
+
+# The Markdown parser, linked by path rather than as a framework dependency so
+# that the check below, which says how to build it, runs before Xcode looks for it.
+settings:
+  base:
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64 # the parser has no such slice
+    MARKDOWN_SLICE: "$(SRCROOT)/Frameworks/PhoenixMarkdown.xcframework/ios-arm64"
+    "MARKDOWN_SLICE[sdk=iphonesimulator*]": "$(SRCROOT)/Frameworks/PhoenixMarkdown.xcframework/ios-arm64-simulator"
+    LIBRARY_SEARCH_PATHS: "$(inherited) \"$(MARKDOWN_SLICE)\""
+    SWIFT_INCLUDE_PATHS: "$(inherited) \"$(MARKDOWN_SLICE)/Headers\""
 
 targets:
   PhoenixMobile:
@@ -14,6 +25,11 @@ targets:
     platform: iOS
     sources:
       - Sources
+    preBuildScripts:
+      # Checks only: the parser is built before the project is generated.
+      - name: Check the Markdown parser is current
+        script: '"$SRCROOT/../../scripts/build-ios-markdown.sh" --check'
+        basedOnDependencyAnalysis: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.scottopell.phoenix-ide
@@ -21,6 +37,7 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
+        OTHER_LDFLAGS: "$(inherited) -lphoenix_markdown_ffi"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         GENERATE_INFOPLIST_FILE: YES
         # Personal-tool posture: Phoenix servers live on LAN/tailnet hosts
@@ -32,6 +49,13 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: Phoenix
+        # Without these XcodeGen writes a literal 1.0 (1). The settings above hold the
+        # version; scripts/ios_release.py supplies the build number of an upload.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Export compliance: HTTPS comes from iOS, and CryptoKit only hashes (SHA-256 of
+        # the server certificate). See ios/README.md before adding any encryption.
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -52,6 +76,10 @@ targets:
     platform: iOS
     sources:
       - Tests
+      - path: ../../crates/phoenix-markdown/tests/parity.json
+        buildPhase: resources
+      - path: ../../crates/phoenix-markdown-ffi/tests/decoded.json
+        buildPhase: resources
     dependencies:
       - target: PhoenixMobile
     settings:

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-workflow"]
+members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-markdown-ffi", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-workflow"]
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -138,6 +138,16 @@ debug = false
 strip = true
 lto = "fat"
 opt-level = "z"
+codegen-units = 1
+
+# The Markdown parser inside the iOS app (scripts/build-ios-markdown.sh). Panics
+# unwind so that its C boundary can report them.
+[profile.ios]
+inherits = "release"
+debug = false
+strip = "debuginfo"
+lto = "fat"
+opt-level = "s"
 codegen-units = 1
 
 # Cold-compile + link-time reduction for `./dev.py check` and dev builds.

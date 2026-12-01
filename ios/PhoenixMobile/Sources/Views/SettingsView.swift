@@ -104,6 +104,10 @@ struct SettingsView: View {
                         + "device. Queued unsent messages are also removed.")
                 }
 
+                Section("About") {
+                    NavigationLink("Third-party notices") { ThirdPartyNoticesView() }
+                }
+
                 Section {
                     Button("Sign out", role: .destructive) {
                         confirmSignOut = true

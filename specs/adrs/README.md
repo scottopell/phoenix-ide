@@ -54,6 +54,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
 | [295](295_unpadded-read-file-line-numbers.md) | Number read_file lines without padding | Accepted | read_file output |
+| [316](316_testflight-builds-sign-after-building-with-their-own-key.md) | TestFlight builds sign after building, with their own key | Accepted | REQ-IOS-027 |
 | [298](298_preserve-worktrees-during-reconciliation.md) | Preserve worktrees during reconciliation | Accepted | REQ-PROJ-015 |
 | [299](299_keep-disk-worktree-inventory-read-only.md) | Keep Disk worktree inventory read-only | Accepted | REQ-DEPLOY-001, REQ-DEPLOY-004, REQ-DEPLOY-008 |
 | [300](300_close-is-a-rerunnable-inspect-then-retire-loop.md) | Close is a re-runnable inspect-then-retire loop | Proposed; would supersede ADR-286, branch-local ADR-288's retained-operation idempotence, and ADR-241 | REQ-WL-001–004, REQ-PROJ-028a; REQ-BED-029 |
@@ -64,6 +65,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [305](305_compact-annotations-use-a-chip-and-sheet.md) | Compact annotations use a chip and sheet | Accepted; partially supersedes 255; partially superseded by 311 | REQ-PF-019 |
 | [306](306_question-resolutions-are-a-persisted-relation.md) | Question resolutions are a persisted relation | Accepted | REQ-AUQ-014, REQ-CONV-023, REQ-CONV-026, REQ-CONV-007; `question_resolutions`, `AwaitingUserResponse` |
 | [308](308_browser-launches-are-bound-to-their-owner.md) | Browser launches are bound to their owner | Accepted | REQ-BROWSER-000–001 |
+| [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
 | [313](313_task-approval-performs-no-git-operations.md) | Task approval performs no Git operations | Accepted; supersedes approval-time Git in 023 | REQ-PROJ-004/006, REQ-BED-028/046, REQ-TAT-003/006 |
 | [330](330_pool-flight-record-is-independent-of-the-database-and-runtime.md) | The pool flight record is independent of the database and the runtime | Proposed | REQ-DEPLOY-007a, REQ-DEPLOY-007b, REQ-DEPLOY-007e |
 | [311](311_desktop-annotations-sit-in-the-conversation-margin.md) | Desktop annotations sit in the conversation margin | Accepted; partially supersedes 255, 304 and 305 | REQ-PF-019, REQ-CONV-014, REQ-CONV-023 |

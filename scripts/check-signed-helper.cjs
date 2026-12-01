@@ -83,8 +83,8 @@ async function checkSignedHelper(options, dependencies = {}) {
     const { sha, version, target } = options;
     requireCheck(/^[a-f0-9]{40}$/.test(sha || ''), 'expected-full-sha-required');
     requireCheck(/^\d+\.\d+\.\d+(?:-rc\.\d+)?$/.test(version || ''), 'expected-version-required');
-    const arch = { 'aarch64-apple-darwin': 'arm64', 'x86_64-apple-darwin': 'x86_64' }[target];
-    requireCheck(arch && hostArch === (arch === 'arm64' ? 'arm64' : 'x64'), 'requires-native-matching-host');
+    const arch = { 'aarch64-apple-darwin': 'arm64' }[target];
+    requireCheck(arch && hostArch === arch, 'requires-native-matching-host');
     const workspace = fs.realpathSync(process.cwd());
     output = path.resolve(options.output);
     requireCheck(output.startsWith(workspace + path.sep), 'qa-workspace-boundary');

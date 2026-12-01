@@ -4,7 +4,8 @@
 
 The native companion implementation is shipped on `main`. The app lives in
 `ios/PhoenixMobile/` (SwiftUI,
-iOS 17+, no third-party dependencies; Xcode project generated via XcodeGen
+iOS 17+; its one third-party dependency is the Rust parser in
+`phoenix-markdown`, with what that links; Xcode project generated via XcodeGen
 from `project.yml` — see `ios/README.md` for build instructions).
 
 Swift is outside `./dev.py check` (Linux lanes); the iOS client has its
@@ -140,6 +141,8 @@ migration.
 
 A pinned entry above the conversation list identifies Ember with “Global coordinator” as the secondary role description, retaining `openCoordinator()` navigation, in-flight protection, and cached-offline gating. The destination navigation title also identifies Ember from Coordinator identity rather than stored title text (REQ-IOS-022, ADR-229). Native simulator tests pass; visual qualification of the native list at large Dynamic Type sizes remains unverified.
 
-Rows and the Ember entry show the server read state from `GET /api/product-conversations` (solid dot for new activity, hollow for an explicit mark). `ConversationView` acknowledges on open and observes new messages while the app is active; a leading row swipe and an Ember long-press toggle read/unread online-only (REQ-IOS-023, ADR-252). Read state is not persisted to the offline cache. CI builds the app and runs `ProductConversationReadStateTests` on the simulator; on-device visual qualification is pending.
+Rows and the Ember entry show the server read state from `GET /api/product-conversations` (solid dot for new activity, hollow for an explicit mark). `ConversationView` is written to acknowledge on open and observe new messages while the app is active, but never does: it waits for an identity the server strips from conversation payloads (task `ios-opening-never-marks-read`). A leading row swipe and an Ember long-press toggle read/unread online-only (REQ-IOS-023, ADR-252). Read state is not persisted to the offline cache. CI builds the app and runs `ProductConversationReadStateTests` on the simulator; on-device visual qualification is pending.
 
 Conversation rows render on one line (`ConversationRow` with `ViewThatFits`): state dot, title, unread dot, and the work scope's cached PR badge (`PrBadge`, carried from `ProductConversationListRow.cached_pr` into `ConversationListStore.cachedPrs`, not persisted). The badge wraps to a second line only when it cannot fit (REQ-IOS-024). CI builds the app and runs the PR-badge `ProductConversationReadStateTests` cases on the simulator; on-device visual qualification is pending.
+
+`scripts/ios_release.py` archives, checks, signs and uploads the app, from `.github/workflows/ios-testflight.yml` or by hand with the Xcode account (REQ-IOS-027, ADR-316). iOS CI makes and checks an unsigned Release archive; `tests/devpy/test_ios_release.py` covers the gate, checks and credential handling. The workflow builds in a job without an environment and signs in a second one. Signing, export and upload have not run: they need the app record and the `ios-testflight` environment, which only the account owner can create.

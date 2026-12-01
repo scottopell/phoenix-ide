@@ -361,6 +361,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_coordinator_lookup_takes_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordinator-lock.db");
+        let db = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
+        db.initialize_coordinator_work_scope("/owned/coordinator")
+            .await
+            .unwrap();
+        let created = coordinator(&db).await;
+        let mut writer = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE app_settings SET value = value")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let found = tokio::time::timeout(std::time::Duration::from_secs(2), coordinator(&db))
+            .await
+            .expect("lookup waited for the write lock");
+        assert_eq!(found.id, created.id);
+        writer.rollback().await.unwrap();
+        db.pool().close().await;
+    }
+
+    #[tokio::test]
+    async fn existing_coordinator_lookup_does_not_visit_other_conversations() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let db = Database::open_in_memory().await.unwrap();
+        db.initialize_coordinator_work_scope("/owned/coordinator")
+            .await
+            .unwrap();
+        coordinator(&db).await;
+        let mut by_count = Vec::new();
+        for extra in [2, 60] {
+            for index in 0..extra {
+                let name = format!("other-{extra}-{index}");
+                db.create_conversation(&name, &name, "/tmp", true, None, None)
+                    .await
+                    .unwrap();
+            }
+            let steps = std::sync::Arc::new(AtomicU64::new(0));
+            let observed = std::sync::Arc::clone(&steps);
+            db.pool()
+                .acquire()
+                .await
+                .unwrap()
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            coordinator(&db).await;
+            db.pool()
+                .acquire()
+                .await
+                .unwrap()
+                .lock_handle()
+                .await
+                .unwrap()
+                .remove_progress_handler();
+            by_count.push(steps.load(Ordering::Relaxed));
+        }
+        assert!(
+            by_count[0] > 0 && by_count[1] <= by_count[0] + 32,
+            "lookup work grew with other conversations: {by_count:?} VM steps"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_outside_its_home_is_still_reconciled() {
+        let db = Database::open_in_memory().await.unwrap();
+        let unowned = coordinator(&db).await;
+        assert_eq!(unowned.attached_work_scope_id, None);
+        let home = db
+            .initialize_coordinator_work_scope("/owned/coordinator")
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER conversations_role_scope_update")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE conversations SET work_scope_id = NULL WHERE id = ?1")
+            .bind(&unowned.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let reconciled = coordinator(&db).await;
+        assert_eq!(reconciled.id, unowned.id);
+        assert_eq!(reconciled.attached_work_scope_id, Some(home.work_scope_id));
+    }
+
+    /// The lookup trusts these instead of rescanning every conversation.
+    #[tokio::test]
+    async fn triggers_keep_every_conversation_on_its_side_of_the_coordinator_home() {
+        let db = Database::open_in_memory().await.unwrap();
+        let home = db
+            .initialize_coordinator_work_scope("/owned/coordinator")
+            .await
+            .unwrap();
+        let conv = coordinator(&db).await;
+        let ordinary = db
+            .create_conversation("ordinary", "ordinary", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let scope = home.work_scope_id.as_str();
+        for (sql, id) in [
+            (
+                "UPDATE conversations SET work_scope_id = ?1 WHERE id = ?2",
+                &ordinary.id,
+            ),
+            (
+                "UPDATE conversations SET runtime_role = 'user', work_scope_id = ?1 WHERE id = ?2",
+                &conv.id,
+            ),
+            (
+                "UPDATE conversations SET work_scope_id = NULLIF(?1, ?1) WHERE id = ?2",
+                &conv.id,
+            ),
+        ] {
+            assert!(
+                sqlx::query(sql)
+                    .bind(scope)
+                    .bind(id)
+                    .execute(db.pool())
+                    .await
+                    .is_err(),
+                "{sql}"
+            );
+        }
+        assert!(sqlx::query(
+            "INSERT INTO product_conversation_work_scopes (work_scope_id, product_conversation_id) VALUES (?1, ?2)",
+        )
+        .bind(scope)
+        .bind(ordinary.product_conversation_id.as_str())
+        .execute(db.pool())
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
     async fn ordinary_mutation_cleanup_and_raw_sql_cannot_change_home() {
         let db = Database::open_in_memory().await.unwrap();
         let home = db
