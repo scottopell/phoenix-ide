@@ -220,7 +220,7 @@ function ScopedAutomaticContinuationControl({ scope, onStatusChange }: Automatic
                   {retrying ? 'Retrying…' : `Retry ${failedAdmission.actionable_failure.opening_authority === 'generated_predecessor_context' ? 'generated' : 'manual'} handoff`}
                 </button>
                 <pre className="automatic-continuation__handoff-preview">{failedAdmission.actionable_failure.accepted_handoff}</pre>
-                <span> Retry safely with the same persisted {failedAdmission.actionable_failure.opening_authority === 'generated_predecessor_context' ? 'generated handoff' : 'manual handoff'} and message identity. Automatic continuation remains enabled for future exhaustions.</span>
+                <span> Retry safely with the same persisted {failedAdmission.actionable_failure.opening_authority === 'generated_predecessor_context' ? 'generated handoff' : 'manual handoff'} and message identity. Your automatic continuation setting is unchanged.</span>
               </div>
             )}
           </div>

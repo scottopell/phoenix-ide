@@ -978,7 +978,7 @@ impl Database {
                         .as_deref()
                         .is_some_and(|s| matches!(s, "failed" | "superseded"));
                     let state: String = lifecycle.try_get("state_kind")?;
-                    if automatic
+                    if (automatic || phase.is_some())
                         && !failed
                         && matches!(
                             state.as_str(),
@@ -2777,6 +2777,75 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn approved_continuation_holds_exhaustion_when_automatic_continuation_is_off() {
+        use phoenix_core::domain::{db_schema::MessageContent, sm_state::ConvState};
+        let db = Database::open_in_memory().await.unwrap();
+        let conv = db
+            .create_conversation("approved", "approved", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let source = source("100.000", SlackRequestKind::Explicit);
+        db.accept_slack_source(&source, false).await.unwrap();
+        let request = db
+            .slack_requests(&source.workspace, &source.owner)
+            .await
+            .unwrap()
+            .remove(0);
+        db.set_auto_continue_on_context_exhaustion(
+            &conv.product_conversation_id,
+            phoenix_core::domain::product_conversation::AutoContinueOnContextExhaustion::Disabled,
+        )
+        .await
+        .unwrap();
+        db.update_conversation_state(
+            &conv.id,
+            &ConvState::ContextExhausted {
+                summary: "summary".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let summary = db
+            .add_message(
+                "summary",
+                &conv.id,
+                &MessageContent::continuation("summary"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO approval_continuation_requests(conversation_id,operation_id,created_at_us) VALUES (?1,'operation',1)")
+            .bind(&conv.id).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO automatic_continuation_admissions(predecessor_conversation_id,product_conversation_id,summary_message_id,operation_id,first_message_id,phase,admitted_at_unix_micros,updated_at_unix_micros) VALUES (?1,?2,?3,'operation','successor-input','admitted',1,1)")
+            .bind(&conv.id).bind(conv.product_conversation_id.as_str()).bind(&summary.message_id).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO slack_gateway_native_outcomes(request_id,occurrence_key,kind,transcript_id,context_exhausted) VALUES (?1,'exhausted','Failed',?2,1)")
+            .bind(&request.request_id).bind(&conv.id).execute(db.pool()).await.unwrap();
+
+        for (phase, processed) in [("admitted", false), ("message_settled", true)] {
+            sqlx::query("UPDATE automatic_continuation_admissions SET phase=?1")
+                .bind(phase)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            db.process_slack_native_outcomes("https://phoenix.example")
+                .await
+                .unwrap();
+            assert!(db
+                .slack_returns(&source.workspace, &source.owner)
+                .await
+                .unwrap()
+                .is_empty());
+            let retained: bool =
+                sqlx::query_scalar("SELECT processed FROM slack_gateway_native_outcomes")
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(retained, processed);
+        }
     }
 
     #[tokio::test]
