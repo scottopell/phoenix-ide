@@ -2,7 +2,7 @@
 
 ## Requirements Summary
 
-A seeded conversation is one created by a UI action that hands the user a ready-to-go sub-conversation with a pre-filled draft prompt. The two driving examples: (1) the terminal panel detects missing shell integration and offers to set it up — the work needs to happen in `$HOME` with a specific prompt that the current conversation already understands; (2) the tasks panel offers a "Start working" action that opens a fresh conversation in the project root with the task content pre-loaded for review. Without this feature, the user manually creates a conversation, picks a directory, remembers the context, and types a prompt — all of which the spawning UI already knows.
+A seeded conversation is one created by a UI action that hands the user a ready-to-go sub-conversation with a pre-filled draft prompt. The driving example: the terminal panel detects missing shell integration and offers to set it up — the work needs to happen in `$HOME` with a specific prompt that the current conversation already understands. Without this feature, the user manually creates a conversation, picks a directory, remembers the context, and types a prompt — all of which the spawning UI already knows.
 
 The transparency contract has three guarantees: the user can always tell where a conversation came from (parent breadcrumb), what was pre-filled and whether they submitted it (review-first — the draft hydrates the input but never auto-submits), and how to get back to the conversation that spawned it (breadcrumb link + browser back, both work).
 

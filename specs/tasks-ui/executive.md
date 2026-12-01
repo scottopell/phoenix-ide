@@ -10,7 +10,7 @@ The task system itself — the `tasks/<NNNNN>-pX-status--slug.md` filename gramm
 - Seeing the tasks tracked for this conversation's repo without leaving the page
 - Recognising the task this conversation is working on, if any
 - Drilling into a task's content and metadata
-- Starting work on a task as a seeded sub-conversation
+- Starting work on a task from New conversation, prefilled
 - Navigating between a task and the conversation that's working on it
 - Deferring task loading until I actually look (don't pay the cost on every conversation mount)
 
@@ -40,11 +40,11 @@ The agent and I both work against the `tasks/` directory: the agent creates and 
 
 ## Behavioural Specification
 
-No Allium spec — the panel and viewer are read-mostly views with local UI state (expanded/collapsed group, loading flag, seed-in-flight) and no meaningful state machine. The "Start working" flow has lifecycle, but it's owned by `specs/seeded-conversations/` (REQ-SEED-001 through -004); this spec just describes the trigger.
+No Allium spec — the panel and viewer are read-mostly views with local UI state (expanded/collapsed group, loading flag, replace confirmation) and no meaningful state machine. "Start working" creates nothing; the conversation lifecycle starts in `specs/conversation-creation/` when the user submits.
 
 ## Cross-Spec Cross-References
 
 - `AGENTS.md`: the task file grammar, `taskmd new` CLI, status/priority enums, `./dev.py tasks fix/validate`. The Tasks panel reads what `taskmd` writes — never the other way around.
-- `specs/seeded-conversations/`: the "Start working" button hands off via the same seeded-conversation mechanism the terminal panel's "Let Phoenix set this up" CTA uses (REQ-TPANEL-009). Failures in seed creation surface inline as `seedError` in the TaskViewer header (`TaskViewer.tsx:35,108-111,136-138`).
+- `specs/conversation-creation/`: the "Start working" button prefills New conversation; ordinary creation does the rest. A refusal to prefill surfaces inline above the task body.
 - `specs/conversation-ui/`: the Tasks panel sits inside the conversation page's right-rail / settings area. Layout is owned there; this spec governs the panel's content.
 - `specs/projects/`: the `conversation_slug` field on a task entry comes from the project/conversation linkage layer; clicking through navigates via standard React Router.

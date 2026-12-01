@@ -18,7 +18,7 @@ The Tasks UI must let me confidently answer:
 4. Which task — if any — is _this_ conversation working on?
 5. Does this task already have a conversation? Where?
 6. How do I start working on a ready task?
-7. Did my "Start working" actually create the new conversation?
+7. Did "Start working" fill in New conversation, and has anything been sent yet?
 
 Each numbered question maps to one or more requirements below.
 
@@ -101,14 +101,14 @@ AND I'm in the context of an open parent conversation
 THE SYSTEM SHALL show a "Start working" button in the task viewer header
 
 WHEN I click "Start working"
-THE SYSTEM SHALL open New conversation with the parent's repository directory selected and the input filled with a prompt that contains the full task body and asks the agent to read the scope and execute carefully
+THE SYSTEM SHALL open New conversation with the parent's repository directory selected (its own directory when the repository has no checkout) and the input filled with a prompt that contains the full task body and asks the agent to read the scope and execute carefully
 AND SHALL NOT create a conversation or send the prompt until I submit it
 
 WHEN New conversation already holds a different unsent draft
 THE SYSTEM SHALL ask before replacing it
 AND SHALL leave the draft and directory unchanged if I decline
 
-WHEN a conversation started from New is still being created, or the browser cannot store the draft
+WHEN a conversation started from New in the same tab is still being created, or the browser cannot store the draft
 THE SYSTEM SHALL say so visibly in the task viewer header
 AND SHALL leave the existing draft and directory unchanged
 

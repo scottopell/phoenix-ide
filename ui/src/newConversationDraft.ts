@@ -26,10 +26,18 @@ export function clearNewConversationDraft(): void {
   writeNewConversationDraft('');
 }
 
-/** A conversation's worktree goes away at Close; its repository stays. */
-export function repositoryDirectory(cwd: string): string {
-  const marker = cwd.indexOf('/.phoenix/worktrees/');
-  return marker > 0 ? cwd.slice(0, marker) : cwd;
+const WORKTREE_MARKER = '/.phoenix/worktrees/';
+
+/** The directory to start other work of this conversation's repository in. Its
+ *  Phoenix worktree goes away at Close; the checkout holding it stays. A bare
+ *  repository has no such checkout, so its conversations keep their own cwd. */
+export function repositoryDirectory(conversation: { cwd: string; worktree_path?: string | null }): string {
+  const worktree = conversation.worktree_path;
+  if (!worktree) return conversation.cwd;
+  const marker = worktree.lastIndexOf(WORKTREE_MARKER);
+  if (marker <= 0) return conversation.cwd;
+  const anchor = worktree.slice(0, marker);
+  return anchor.endsWith('.git') ? conversation.cwd : anchor;
 }
 
 /** Fill New conversation's unsent draft and directory. Sends nothing.
@@ -38,7 +46,7 @@ export function prefillNewConversation(draft: string, cwd: string): boolean {
   const previous = readNewConversationDraft();
   try {
     localStorage.setItem(DRAFT_KEY, draft);
-    localStorage.setItem(LAST_CWD_KEY, repositoryDirectory(cwd));
+    localStorage.setItem(LAST_CWD_KEY, cwd);
     return true;
   } catch (error) {
     writeNewConversationDraft(previous);

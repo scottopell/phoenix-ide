@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { TaskViewer } from './TaskViewer';
+import { repositoryDirectory } from '../newConversationDraft';
 import type { TaskEntry } from '../api';
 
 const { parent, active } = vi.hoisted(() => ({
-  parent: { id: 'p', cwd: '/repo/.phoenix/worktrees/abc/sub', archived: false, model: 'm' },
+  parent: { id: 'p', cwd: '/repo/.phoenix/worktrees/abc/sub', worktree_path: '/repo/.phoenix/worktrees/abc', archived: false, model: 'm' },
   active: { id: null as string | null },
 }));
 vi.mock('../conversation', () => ({ useConversationSnapshot: () => parent }));
@@ -70,5 +71,17 @@ describe('Start working', () => {
     await openTask();
     expect(screen.getByText(/nothing was changed/)).toBeInTheDocument();
     expect(where()).toBe('/c/p');
+  });
+});
+
+describe('repositoryDirectory', () => {
+  it.each([
+    ['no Phoenix worktree', { cwd: '/repo/.phoenix/worktrees/a/clone', worktree_path: null }, '/repo/.phoenix/worktrees/a/clone'],
+    ['worktree', { cwd: '/repo/.phoenix/worktrees/a/sub', worktree_path: '/repo/.phoenix/worktrees/a' }, '/repo'],
+    ['clone inside a worktree', { cwd: '/repo/.phoenix/worktrees/a/clone/.phoenix/worktrees/b', worktree_path: '/repo/.phoenix/worktrees/a/clone/.phoenix/worktrees/b' }, '/repo/.phoenix/worktrees/a/clone'],
+    ['bare repository', { cwd: '/b.git/.phoenix/worktrees/a', worktree_path: '/b.git/.phoenix/worktrees/a' }, '/b.git/.phoenix/worktrees/a'],
+    ['elsewhere', { cwd: '/w/sub', worktree_path: '/w' }, '/w/sub'],
+  ])('%s', (_name, conversation, expected) => {
+    expect(repositoryDirectory(conversation)).toBe(expected);
   });
 });

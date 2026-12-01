@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { TaskEntry } from '../api';
 import { useConversationSnapshot } from '../conversation';
-import { prefillNewConversation, readNewConversationDraft } from '../newConversationDraft';
+import { prefillNewConversation, readNewConversationDraft, repositoryDirectory } from '../newConversationDraft';
 import { activeProductCreationRequestId } from '../productCreationStore';
 import { ConfirmDialog } from './ConfirmDialog';
 import './TaskViewer.css';
@@ -90,7 +90,7 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
   const openNewConversation = () => {
     if (!parentConversation || rawContent === null) return;
     setConfirmReplace(false);
-    if (!prefillNewConversation(buildTaskPrompt(task, rawContent), parentConversation.cwd)) {
+    if (!prefillNewConversation(buildTaskPrompt(task, rawContent), repositoryDirectory(parentConversation))) {
       setSeedError('Could not save the draft in this browser, so nothing was changed.');
       return;
     }
@@ -101,7 +101,7 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
     if (!parentConversation || rawContent === null) return;
     setSeedError(null);
     if (activeProductCreationRequestId()) {
-      setSeedError('A conversation is still being created from New. Finish or discard it first.');
+      setSeedError('A conversation is still being created from New in this tab. Finish or discard it first.');
       return;
     }
     const existing = readNewConversationDraft();
