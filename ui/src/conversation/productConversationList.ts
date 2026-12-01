@@ -9,8 +9,10 @@ const REQUEST_TIMEOUT_MS = 15_000;
 export interface ProductConversationListSnapshot {
   rows: readonly ProductConversationListRow[];
   coordinator: CoordinatorListEntryView | null;
-  /** Last refresh failure; rows keep the last good list (possibly from cache). */
+  /** Last refresh failure, until a refresh succeeds; rows keep the last good list. */
   error: string | null;
+  /** The user asked to retry and no request has answered since. */
+  retrying: boolean;
   /** True once the server has answered at least once in this page session. */
   fresh: boolean;
   /** True when rows came from the local cache and no refresh has succeeded yet. */
@@ -70,6 +72,7 @@ function initialSnapshot(): ProductConversationListSnapshot {
     rows: cached?.rows ?? [],
     coordinator: cached?.coordinator ?? null,
     error: null,
+    retrying: false,
     fresh: false,
     fromCache: cached !== null,
     historyCount: cached?.historyCount ?? null,
@@ -104,12 +107,18 @@ function publish(next: ProductConversationListSnapshot): void {
  * in flight, so a slow response can never overwrite fresher rows.
  */
 export function refreshProductConversationList(): Promise<void> {
-  return fetchProductConversationList(true);
+  return fetchProductConversationList();
 }
 
-function fetchProductConversationList(clearError: boolean): Promise<void> {
+/** Retry after a failure; a newer refresh takes the retry over. */
+export function retryProductConversationList(): void {
+  if (snapshot.retrying) return;
+  publish({ ...snapshot, retrying: true });
+  void fetchProductConversationList();
+}
+
+function fetchProductConversationList(): Promise<void> {
   inFlight?.controller.abort();
-  if (clearError && snapshot.error !== null) publish({ ...snapshot, error: null });
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const history = historyDemand > 0;
@@ -128,11 +137,11 @@ function fetchProductConversationList(clearError: boolean): Promise<void> {
         historyLoaded: history || snapshot.historyLoaded,
       };
       writeCache(list);
-      publish({ ...list, error: null, fresh: true, fromCache: false, historyFresh: history });
+      publish({ ...list, error: null, retrying: false, fresh: true, fromCache: false, historyFresh: history });
     })
     .catch((error: unknown) => {
       if (inFlight?.controller !== controller) return;
-      publish({ ...snapshot, error: error instanceof Error ? error.message : 'Failed to refresh conversations' });
+      publish({ ...snapshot, retrying: false, error: error instanceof Error ? error.message : 'Failed to refresh conversations' });
     })
     .finally(() => {
       window.clearTimeout(timeout);
@@ -140,7 +149,7 @@ function fetchProductConversationList(clearError: boolean): Promise<void> {
         inFlight = null;
         if (refreshAfterCurrent) {
           refreshAfterCurrent = false;
-          if (listeners.size > 0) void fetchProductConversationList(false);
+          if (listeners.size > 0) void fetchProductConversationList();
         }
       }
     });
@@ -152,7 +161,7 @@ function refreshInvalidatedList(): void {
   if (inFlight !== null) {
     refreshAfterCurrent = true;
   } else {
-    void fetchProductConversationList(false);
+    void fetchProductConversationList();
   }
 }
 
@@ -178,7 +187,7 @@ function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   if (listeners.size === 1) {
     stopRevisionSubscription = subscribeProductConversationListRevision(refreshInvalidatedList);
-    void fetchProductConversationList(false);
+    void fetchProductConversationList();
   }
   return () => {
     listeners.delete(listener);
@@ -203,7 +212,7 @@ export function useProductConversationHistory(wanted: boolean): void {
     if (!wanted) return;
     historyDemand += 1;
     // A request already in flight may have asked for open conversations only.
-    if (!snapshot.historyFresh || inFlight !== null) void fetchProductConversationList(false);
+    if (!snapshot.historyFresh || inFlight !== null) void fetchProductConversationList();
     return () => { historyDemand -= 1; };
   }, [wanted]);
 }
