@@ -15,8 +15,8 @@ pub(crate) struct ResolvedResourceAuthority {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskApprovalAuthority {
-    GitBackedActiveWorkScope,
-    NotGitBacked,
+    ActiveWorkScope,
+    NoWorkspace,
     SubAgent,
     Retired,
     Unattached,
@@ -45,12 +45,15 @@ impl ResolvedResourceAuthority {
             (
                 ResourceScopeKey::Work(_),
                 Some(WorkScopeLifecycle::Active),
-                Some(EnvironmentContext::AllocatedWorktree { .. }),
-            ) => TaskApprovalAuthority::GitBackedActiveWorkScope,
+                Some(
+                    EnvironmentContext::AllocatedWorktree { .. }
+                    | EnvironmentContext::UnownedCwd { .. },
+                ),
+            ) => TaskApprovalAuthority::ActiveWorkScope,
             (ResourceScopeKey::Work(_), Some(WorkScopeLifecycle::Retired), _) => {
                 TaskApprovalAuthority::Retired
             }
-            (ResourceScopeKey::Work(_), _, _) => TaskApprovalAuthority::NotGitBacked,
+            (ResourceScopeKey::Work(_), _, _) => TaskApprovalAuthority::NoWorkspace,
             (
                 ResourceScopeKey::Unattached(_)
                 | ResourceScopeKey::Coordinator
@@ -161,7 +164,7 @@ pub(crate) mod tests {
                 },
             )
             .task_approval_authority(),
-            TaskApprovalAuthority::GitBackedActiveWorkScope
+            TaskApprovalAuthority::ActiveWorkScope
         );
         assert_eq!(
             resolved(
@@ -169,7 +172,12 @@ pub(crate) mod tests {
                 EnvironmentContext::UnownedCwd { cwd: "/tmp".into() },
             )
             .task_approval_authority(),
-            TaskApprovalAuthority::NotGitBacked
+            TaskApprovalAuthority::ActiveWorkScope
+        );
+        assert_eq!(
+            resolved(WorkScopeLifecycle::Active, EnvironmentContext::None)
+                .task_approval_authority(),
+            TaskApprovalAuthority::NoWorkspace
         );
         assert_eq!(
             resolved(WorkScopeLifecycle::Retired, EnvironmentContext::None)

@@ -3459,7 +3459,7 @@ mod tests {
             ("direct", ToolRegistry::direct(Vec::new()), true),
             (
                 "writing_parent",
-                ToolRegistry::git_backed_writing_parent(Vec::new(), writing).unwrap(),
+                ToolRegistry::writing_parent(Vec::new(), writing).unwrap(),
                 true,
             ),
             (

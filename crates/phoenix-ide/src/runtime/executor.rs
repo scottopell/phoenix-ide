@@ -21563,7 +21563,11 @@ mod approve_task_failure_effect_tests {
         (runtime, delivered)
     }
 
-    async fn compact_fixture(worktree: &Path, pending: &ConvState) -> crate::db::Database {
+    async fn compact_fixture(
+        worktree: &Path,
+        mode: &crate::db::ConvMode,
+        pending: &ConvState,
+    ) -> crate::db::Database {
         let db = crate::db::Database::open_in_memory().await.unwrap();
         let conversation = db
             .create_conversation_with_project(
@@ -21574,12 +21578,7 @@ mod approve_task_failure_effect_tests {
                 None,
                 Some("test-model"),
                 None,
-                &crate::db::ConvMode::Explore {
-                    worktree_path: Some(
-                        crate::db::NonEmptyString::new(worktree.display().to_string()).unwrap(),
-                    ),
-                    next_taskmd_id_hint: None,
-                },
+                mode,
                 None,
                 None,
                 None,
@@ -21600,6 +21599,56 @@ mod approve_task_failure_effect_tests {
     }
 
     #[tokio::test]
+    async fn direct_conversation_outside_a_repository_approves_and_stays_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let task_file = "tasks/12345-p2-ready--plan.md";
+        std::fs::create_dir(directory.path().join("tasks")).unwrap();
+        std::fs::write(directory.path().join(task_file), "# Plan\n").unwrap();
+        let pending = ConvState::AwaitingTaskApproval {
+            task_file: task_file.to_string(),
+            title: "Plan".to_string(),
+            priority: crate::task_source::Priority::P2,
+            plan: "# Plan\n".to_string(),
+            reviewed_proposal: None,
+        };
+        let db = compact_fixture(directory.path(), &crate::db::ConvMode::Direct, &pending).await;
+        let (mut approving, _delivered) = database_runtime(
+            directory.path(),
+            pending,
+            &db,
+            Arc::new(MockLlmClient::new("test-model")),
+        )
+        .await;
+        approving.context.mode_context = Some(ModeContext::Direct);
+        approving.context.work_scope_worktree = None;
+        approving.context.resource_authority = crate::work_scope::ResourceAuthority::Work;
+
+        Box::pin(approving.process_event(Event::TaskApprovalDecided {
+            outcome: TaskApprovalOutcome::Approved {
+                handoff: TaskApprovalHandoff::ContinueInCurrentConversation,
+            },
+        }))
+        .await
+        .expect("approval");
+
+        let approved = db.get_conversation("compact-e2e").await.unwrap();
+        assert!(matches!(approved.conv_mode, crate::db::ConvMode::Direct));
+        assert!(matches!(approved.state, ConvState::LlmRequesting { .. }));
+        assert_eq!(
+            db.get_approved_task_objective("compact-e2e")
+                .await
+                .unwrap()
+                .unwrap()
+                .task_file,
+            task_file
+        );
+        assert!(directory
+            .path()
+            .join("tasks/12345-p2-in-progress--plan.md")
+            .exists());
+    }
+
+    #[tokio::test]
     async fn compact_and_continue_survives_restart_and_admits_the_chosen_operation() {
         let (_tmp, repo_root) = init_repo();
         let worktree = add_explore_worktree(&repo_root, "compact-e2e", "main");
@@ -21613,7 +21662,13 @@ mod approve_task_failure_effect_tests {
             plan: "# Compact\n".to_string(),
             reviewed_proposal: None,
         };
-        let db = compact_fixture(&worktree, &pending).await;
+        let mode = crate::db::ConvMode::Explore {
+            worktree_path: Some(
+                crate::db::NonEmptyString::new(worktree.display().to_string()).unwrap(),
+            ),
+            next_taskmd_id_hint: None,
+        };
+        let db = compact_fixture(&worktree, &mode, &pending).await;
 
         let (mut approving, _) = database_runtime(
             &worktree,
