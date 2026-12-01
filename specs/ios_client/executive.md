@@ -95,7 +95,7 @@ do not block that migration.
 | Status indicator and state row | Complete; glanceability, VoiceOver, the real keyboard and iOS 17 unverified | `tasks/42004-p1-done--ios-status-indicator-and-state-row.md` |
 | Message annotations | Blocked by durable draft and Markdown rendering | `tasks/42005-p1-blocked--ios-message-annotations.md` |
 | Polish | Blocked by message annotations | `tasks/42006-p2-blocked--ios-companion-polish.md` |
-| Markdown rendering | Parser built (`phoenix-markdown`, `MarkdownRows.swift`), not yet used by any view | `tasks/04008-p1-ready--ios-vnext-markdown-rendering.md` |
+| Markdown rendering | Finished agent text renders natively (`MarkdownView.swift`, `SelectableTextBlock.swift`); tables are a plain grid, disclosures are source, streaming text is raw | `tasks/04008-p1-ready--ios-vnext-markdown-rendering.md` |
 | Grounding and file browsing | Deferred (ADR-309) | `tasks/04009-p3-blocked--ios-vnext-grounding-files.md` |
 | Prose reader and comments | Deferred (ADR-309) | `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 

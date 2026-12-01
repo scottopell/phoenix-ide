@@ -7,12 +7,28 @@ struct MarkdownRowID: Hashable, Sendable {
     var ordinal: Int
 }
 
-/// What encloses a row. `starts` is true for the first row of an item or note,
-/// which carries the marker.
+/// What encloses a row. `starts` is true for the first row inside it, which
+/// carries an item's or note's marker.
 enum MarkdownContainer: Equatable, Sendable {
-    case quote
-    case item(ordinal: UInt64?, task: Bool?, starts: Bool)
+    case quote(starts: Bool)
+    /// `opensList` is true in the first item of its list.
+    case item(ordinal: UInt64?, task: Bool?, starts: Bool, opensList: Bool)
     case note(number: UInt32, starts: Bool)
+
+    var starts: Bool {
+        switch self {
+        case .quote(let starts), .item(_, _, let starts, _), .note(_, let starts): starts
+        }
+    }
+
+    var continued: MarkdownContainer {
+        switch self {
+        case .quote: .quote(starts: false)
+        case .item(let ordinal, let task, _, let opensList):
+            .item(ordinal: ordinal, task: task, starts: false, opensList: opensList)
+        case .note(let number, _): .note(number: number, starts: false)
+        }
+    }
 }
 
 /// One row of a message: a leaf block with the containers around it, outermost
@@ -71,15 +87,18 @@ struct MarkdownContent: Equatable, Sendable {
         case .rule: add(.rule, containers)
         case .quote(let blocks):
             // An empty quote still carries the marker of the item around it.
-            if blocks.isEmpty { add(.empty, containers + [.quote]) }
+            if blocks.isEmpty { add(.empty, containers + [.quote(starts: true)]) }
             for (index, block) in blocks.enumerated() {
-                append(block, in: (index == 0 ? containers : continued(containers)) + [.quote])
+                append(
+                    block,
+                    in: (index == 0 ? containers : continued(containers))
+                        + [.quote(starts: index == 0)])
             }
         case .list(let start, let items):
             for (index, item) in items.enumerated() {
                 let ordinal = start.map { $0 &+ UInt64(index) }
                 enclose(item.blocks, in: index == 0 ? containers : continued(containers)) {
-                    .item(ordinal: ordinal, task: item.task, starts: $0)
+                    .item(ordinal: ordinal, task: item.task, starts: $0, opensList: index == 0)
                 }
             }
         case .footnotes(let notes):
@@ -103,13 +122,7 @@ struct MarkdownContent: Equatable, Sendable {
 
     /// The same containers, whose markers an earlier row has already shown.
     private func continued(_ containers: [MarkdownContainer]) -> [MarkdownContainer] {
-        containers.map { container in
-            switch container {
-            case .quote: .quote
-            case .item(let ordinal, let task, _): .item(ordinal: ordinal, task: task, starts: false)
-            case .note(let number, _): .note(number: number, starts: false)
-            }
-        }
+        containers.map(\.continued)
     }
 
     private mutating func add(_ kind: MarkdownRow.Kind, _ containers: [MarkdownContainer]) {
