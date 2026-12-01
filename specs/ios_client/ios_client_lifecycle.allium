@@ -88,6 +88,7 @@ entity IosConversationSession {
         connecting -> blocked
         connecting -> deleted
         connecting -> dormant
+        live -> connecting
         live -> waiting_to_retry
         live -> offline
         live -> deleted
@@ -364,6 +365,28 @@ rule RetryWindowElapsed {
 
     requires: session.state = waiting_to_retry
     requires: exists session.retry_window
+    requires: NetworkPathAvailable()
+
+    ensures: session.state = connecting
+    ensures: not exists session.retry_window
+}
+
+rule NetworkPathMoved {
+    -- REQ-IOS-005: what was connected over one interface does not move to another.
+    when: NetworkInterfaceChanged(session)
+
+    requires: session.view_open
+    requires: session.state in { live, waiting_to_retry }
+
+    ensures: session.state = connecting
+    ensures: not exists session.retry_window
+}
+
+rule UserReconnects {
+    -- REQ-IOS-007
+    when: ReconnectRequested(session)
+
+    requires: session.state in { connecting, waiting_to_retry }
     requires: NetworkPathAvailable()
 
     ensures: session.state = connecting

@@ -49,6 +49,10 @@ final class ConversationListStore {
     /// Changes on every list mutation, including non-destructive upserts.
     /// Background fetches use this separately from foreground refresh merging.
     private var externalMutationGeneration = 0
+    /// Updates of rows that were there already, by aggregate: an open conversation sends
+    /// them at any time, also while a list is read. They do not make that list stale.
+    private var liveUpdateGeneration = 0
+    private var liveUpdatedAt: [String: Int] = [:]
     /// Server-pushed rows received after the current full refresh began,
     /// keyed by ProductConversation aggregate identity.
     private var upsertsDuringRefresh: [String: Conversation] = [:]
@@ -322,12 +326,14 @@ final class ConversationListStore {
     struct ExternalRefreshToken: Equatable {
         fileprivate let generation: Int
         fileprivate let readStateGeneration: Int
+        fileprivate let liveUpdateGeneration: Int
     }
 
     func externalRefreshToken() -> ExternalRefreshToken {
         ExternalRefreshToken(
             generation: externalMutationGeneration,
-            readStateGeneration: readStateGeneration)
+            readStateGeneration: readStateGeneration,
+            liveUpdateGeneration: liveUpdateGeneration)
     }
 
     func canApplyExternal(startedAt token: ExternalRefreshToken) -> Bool {
@@ -342,9 +348,25 @@ final class ConversationListStore {
         startedAt token: ExternalRefreshToken
     ) -> Bool {
         guard canApplyExternal(startedAt: token) else { return false }
-        let preservedByAggregate = Dictionary(uniqueKeysWithValues: localRows.map {
+        var preservedByAggregate = Dictionary(uniqueKeysWithValues: localRows.map {
             ($0.aggregateIdentity, $0)
         })
+        for row in conversations
+            where liveUpdatedAt[row.aggregateIdentity, default: 0] > token.liveUpdateGeneration
+        {
+            if row.serverIdentity == nil,
+               !fresh.contains(where: { $0.aggregateIdentity == row.aggregateIdentity })
+            {
+                // Nothing a list could lack.
+                preservedByAggregate[row.aggregateIdentity] = row
+                continue
+            }
+            // Continued into another row, closed, or gone: read again.
+            guard let listed = fresh.first(where: { $0.aggregateIdentity == row.aggregateIdentity }),
+                  listed.id == row.id, (listed.archived ?? false) == (row.archived ?? false)
+            else { return false }
+            preservedByAggregate[row.aggregateIdentity] = listed.projecting(row)
+        }
         apply(Self.merging(fresh, preserving: preservedByAggregate))
         if let page {
             let localChanges = readStateChangedAt
@@ -380,8 +402,17 @@ final class ConversationListStore {
             conversation = conversation.adopting(identity, source: existing?.identity_source)
         }
         if lastRefreshed == nil { lastRefreshed = Date() }
-        externalMutationGeneration += 1
         let aggregateIdentity = conversation.aggregateIdentity
+        // No list has Ember's row, so none can be made stale by it.
+        if conversation.isCoordinator || conversations.contains(where: {
+            $0.aggregateIdentity == aggregateIdentity && $0.id == conversation.id
+                && ($0.archived ?? false) == (conversation.archived ?? false)
+        }) {
+            liveUpdateGeneration += 1
+            liveUpdatedAt[aggregateIdentity] = liveUpdateGeneration
+        } else {
+            externalMutationGeneration += 1
+        }
         if isRefreshing {
             exclusionsDuringRefresh.remove(aggregateIdentity)
             upsertsDuringRefresh[aggregateIdentity] = conversation
@@ -493,6 +524,7 @@ final class ConversationListStore {
         generation += 1
         refreshToken = nil
         externalMutationGeneration += 1
+        liveUpdatedAt.removeAll()
         upsertsDuringRefresh.removeAll()
         exclusionsDuringRefresh.removeAll()
         readStatesDuringRefresh.removeAll()
@@ -539,5 +571,36 @@ final class ConversationListStore {
                 lastRefreshed: lastRefreshed),
             name: Self.cacheName,
             version: Self.schemaVersion)
+    }
+}
+
+extension Conversation {
+    /// This row of a list, with what its open conversation says about itself. Which
+    /// conversation it is, its title, and whether it is closed or can be, are the list's.
+    func projecting(_ liveUpdate: Conversation) -> Conversation {
+        Conversation(
+            id: self.id == liveUpdate.id ? liveUpdate.id : self.id,
+            product_conversation_id: self.product_conversation_id,
+            chain_root_id: self.chain_root_id,
+            slug: self.slug,
+            title: self.title,
+            model: liveUpdate.model,
+            cwd: liveUpdate.cwd,
+            created_at: liveUpdate.created_at,
+            updated_at: liveUpdate.updated_at,
+            message_count: liveUpdate.message_count,
+            state: liveUpdate.state,
+            state_updated_at: liveUpdate.state_updated_at,
+            branch_name: liveUpdate.branch_name,
+            task_title: self.task_title,
+            archived: self.archived,
+            product_close_action: self.product_close_action,
+            project_name: liveUpdate.project_name,
+            conv_mode_label: liveUpdate.conv_mode_label,
+            presentation_mode: liveUpdate.presentation_mode,
+            requires_action: liveUpdate.requires_action,
+            transcript_generation: liveUpdate.transcript_generation,
+            runtime_role: self.runtime_role ?? liveUpdate.runtime_role,
+            identity_source: self.identity_source)
     }
 }

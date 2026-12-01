@@ -229,8 +229,8 @@ struct PhoenixAPI: Sendable {
         let streamConfig = URLSessionConfiguration.default
         // timeoutIntervalForRequest is an idle timeout for streaming bodies
         // (it resets whenever bytes arrive). The server sends SSE keep-alive
-        // comments, so 90s of silence means the connection is dead.
-        streamConfig.timeoutIntervalForRequest = 90
+        // comments every 15 s, so 45 s of silence means the connection is dead.
+        streamConfig.timeoutIntervalForRequest = 45
         streamConfig.timeoutIntervalForResource = .infinity
         streamConfig.waitsForConnectivity = false
         self.streamSession = URLSession(
@@ -618,13 +618,42 @@ struct PhoenixAPI: Sendable {
 
     // MARK: - SSE
 
+    /// A server that has not answered by then is tried again on a new connection.
+    /// `URLSession.bytes` returns with the first byte of the body, not with the
+    /// headers: a conversation's stream starts with its snapshot, the events
+    /// stream with a keep-alive after 15 s.
+    static let eventStreamOpenDeadline: TimeInterval = 25
+
+    /// Requests from now on use new connections: the network has changed, or may have
+    /// while the app was suspended, and an idle connection does not notice.
+    func abandonConnections() {
+        session.flush {}
+        streamSession.flush {}
+    }
+
+    private func openBytes(
+        for request: URLRequest, within deadline: TimeInterval
+    ) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        let streamSession = streamSession, delegate = trustDelegate
+        return try await withThrowingTaskGroup(of: (URLSession.AsyncBytes, URLResponse).self) { group in
+            defer { group.cancelAll() }
+            group.addTask { try await streamSession.bytes(for: request, delegate: delegate) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(deadline))
+                streamSession.flush {}
+                throw URLError(.timedOut)
+            }
+            return try await group.next()!
+        }
+    }
+
     func openProductConversationEventStream() async throws -> URLSession.AsyncBytes {
         var req = try request(path: "api/product-conversations/events")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 90
+        req.timeoutInterval = 45
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
-            (bytes, response) = try await streamSession.bytes(for: req, delegate: trustDelegate)
+            (bytes, response) = try await openBytes(for: req, within: Self.eventStreamOpenDeadline)
         } catch {
             if hasCertificatePinMismatch { throw APIError.certificatePinMismatch }
             throw APIError.transport(underlying: error)
@@ -641,13 +670,16 @@ struct PhoenixAPI: Sendable {
     /// Open the conversation event stream. The caller consumes raw bytes via
     /// SSEParser; each (re)connect delivers a fresh `init` snapshot including
     /// the server's replay ring, so no separate `after` bookkeeping is needed.
-    func openStream(conversationId: String) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+    func openStream(
+        conversationId: String, within deadline: TimeInterval
+    ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         var req = try request(path: "api/conversations/\(conversationId)/stream")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 90
+        // Also the limit between bytes once it streams, so not below that one.
+        req.timeoutInterval = max(45, deadline)
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
-            (bytes, response) = try await streamSession.bytes(for: req, delegate: trustDelegate)
+            (bytes, response) = try await openBytes(for: req, within: deadline)
         } catch {
             if hasCertificatePinMismatch {
                 throw APIError.certificatePinMismatch

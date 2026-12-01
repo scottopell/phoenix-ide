@@ -50,7 +50,14 @@ final class ReconciliationIdentityTests: XCTestCase {
         for _ in 0..<200 where server.listRequests == before {
             try? await Task.sleep(for: .milliseconds(25))
         }
-        XCTAssertGreaterThan(server.listRequests, before, "reconciliation never fetched the list")
+        XCTAssertGreaterThan(
+            server.listRequests, before,
+            """
+            reconciliation never fetched the list; online \(model.connectivity.isOnline), \
+            events task \(model.aggregateEventStreamOwnedForTesting), \
+            reconciling \(model.aggregateReconciliationId != nil), client \(model.isConfigured), \
+            server \(model.serverURLString)
+            """)
         try? await Task.sleep(for: .milliseconds(500))
         model.backgrounded()
     }

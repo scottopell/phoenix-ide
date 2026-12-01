@@ -62,9 +62,18 @@ final class ConversationSession {
     /// of one entry (resending a *different* entry is always safe).
     private var inFlight: Set<String> = []
     private var retryDelay: TimeInterval = 1
+    /// How long an attempt may take until the first byte of its snapshot, which the
+    /// server sends when it has read the transcript: until then a slow snapshot and a
+    /// dead network look the same. The first attempt after a return, a move or a tap
+    /// is short, since what it left may have been dead. Those after it use the grown
+    /// deadline, which only a snapshot resets, so that a slow one is reached.
+    static let firstOpenDeadline: TimeInterval = 20
+    private var firstDeadline = ConversationSession.firstOpenDeadline
+    private(set) var grownDeadline = ConversationSession.firstOpenDeadline * 2
     private var onConversationUpdate: ((Conversation) -> Void)?
     private var onHardDeleted: (String) -> Void
     private var viewIsActive = false
+    private var isInBackground = false
     private var replayFromPendingAnchor = false
     private var streamBlockedUntilConfigurationChange = false
     private let snapshotWriter: VersionedDiskWriter
@@ -223,6 +232,7 @@ final class ConversationSession {
     /// Background suspension preserves whether the view is open so a later
     /// foreground transition resumes only that conversation's live stream.
     func pauseForBackground() {
+        isInBackground = true
         pauseLiveTasks()
         deliveryAllowed = false
         drainTask?.cancel()
@@ -239,7 +249,7 @@ final class ConversationSession {
     }
 
     private func resumeLiveTasks() {
-        guard viewIsActive, !isHardDeleted,
+        guard viewIsActive, !isHardDeleted, !isInBackground,
               !streamBlockedUntilConfigurationChange
         else { return }
         if streamTask == nil {
@@ -256,22 +266,44 @@ final class ConversationSession {
         drainTask = nil
     }
 
-    /// Called on scenePhase -> .active: the stream task was likely torn down
-    /// while backgrounded; restart it and drain anything queued.
+    /// Reading does not wait for the list; delivery does (`resyncAfterForeground`).
+    func resumeReading() {
+        isInBackground = false
+        resumeLiveTasks()
+    }
+
+    /// The list is known to be current: deliver, and read if nothing does yet.
     func resyncAfterForeground() {
         guard !isHardDeleted else { return }
         deliveryAllowed = true
-        resumeLiveTasks()
+        resumeReading()
         drainOutbox()
+    }
+
+    /// Ends an attempt or a wait between attempts, and tries at once.
+    func reconnectNow() {
+        guard connectivity.isOnline else { return }
+        api.abandonConnections()
+        restartReading()
+    }
+
+    #if DEBUG
+    func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {
+        firstDeadline = deadline
+        grownDeadline = grown ?? deadline * 2
+    }
+    #endif
+
+    private func restartReading() {
+        guard !streamBlockedUntilConfigurationChange else { return }
+        streamTask?.cancel()
+        streamTask = nil
+        resumeLiveTasks()
     }
 
     private func connectivityRestored() {
         guard !isHardDeleted else { return }
-        if viewIsActive, !streamBlockedUntilConfigurationChange {
-            // Wake the stream loop out of its backoff sleep by restarting it.
-            streamTask?.cancel()
-            streamTask = Task { await streamLoop() }
-        }
+        restartReading()
         drainOutbox()
     }
 
@@ -427,7 +459,7 @@ final class ConversationSession {
             while !Task.isCancelled {
                 // Never POST an entry whose durable copy is missing. This
                 // retries the persistence point on every delivery trigger.
-                guard await outbox.prepareForDelivery() else { return }
+                guard await outbox.prepareForDelivery(), !Task.isCancelled else { return }
                 let sendable = outbox.entries.filter {
                     $0.status == .pending && !$0.acceptedByServer
                         && !inFlight.contains($0.localId)
@@ -571,6 +603,7 @@ final class ConversationSession {
 
     private func streamLoop() async {
         retryDelay = 1
+        var isFirstAttempt = true
         while !Task.isCancelled {
             if !connectivity.isOnline {
                 connection = .offline
@@ -582,8 +615,13 @@ final class ConversationSession {
             }
 
             connection = .connecting
+            let deadline = isFirstAttempt ? firstDeadline : grownDeadline
             do {
-                let (bytes, _) = try await api.openStream(conversationId: conversationId)
+                let (bytes, _) = try await api.openStream(
+                    conversationId: conversationId,
+                    within: deadline)
+                defer { bytes.task.cancel() }
+                if Task.isCancelled { return }
                 connection = .live
                 for try await event in Self.decodedEvents(from: bytes) {
                     if Task.isCancelled { return }
@@ -593,6 +631,10 @@ final class ConversationSession {
                 // promptly — the next init resyncs any missed state.
             } catch let error as APIError {
                 if Task.isCancelled { return }
+                if !isFirstAttempt, case .transport(let cause as URLError) = error,
+                   cause.code == .timedOut {
+                    grownDeadline = min(grownDeadline * 2, 90)
+                }
                 if error.isNotFound {
                     handleHardDeletion()
                     return
@@ -612,6 +654,10 @@ final class ConversationSession {
                 if Task.isCancelled { return }
             }
 
+            // The events also end when this loop is cancelled, and the
+            // connection is then its successor's to report.
+            if Task.isCancelled { return }
+            isFirstAttempt = false
             persistSnapshot()
             let jitter = Double.random(in: 0...0.3) * retryDelay
             connection = .waitingToRetry(nextAttempt: Date().addingTimeInterval(retryDelay + jitter))
@@ -636,6 +682,7 @@ final class ConversationSession {
         switch event {
         case .initSnapshot(let snap):
             retryDelay = 1
+            grownDeadline = firstDeadline * 2
             let previousSequenceFloor = lastSequenceId
             let generationMatches = transcriptGeneration == snap.transcriptGeneration
             let mustReplayFromAnchor = replayFromPendingAnchor

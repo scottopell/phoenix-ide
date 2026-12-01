@@ -314,6 +314,11 @@ final class AppModel {
     private var aggregateEventTaskId: UUID?
     private var aggregateReconciliationTask: Task<Bool, Never>?
     private(set) var aggregateReconciliationId: UUID?
+    /// Set while sessions may not deliver, until a list has been applied.
+    private var deliveryAwaitsList = false
+    #if DEBUG
+    private(set) var aggregateReconciliationStartsForTesting = 0
+    #endif
     private var isForeground = true
 
     /// Sessions for conversations the user has opened, kept alive so their
@@ -430,36 +435,6 @@ final class AppModel {
         listStore.aggregateId(forTranscriptRowId: transcriptRowId)
     }
 
-    private func mergeAggregateProjection(
-        existing: Conversation,
-        liveUpdate: Conversation
-    ) -> Conversation {
-        Conversation(
-            id: existing.id == liveUpdate.id ? liveUpdate.id : existing.id,
-            product_conversation_id: existing.product_conversation_id,
-            chain_root_id: existing.chain_root_id,
-            slug: existing.slug,
-            title: existing.title,
-            model: liveUpdate.model,
-            cwd: liveUpdate.cwd,
-            created_at: liveUpdate.created_at,
-            updated_at: liveUpdate.updated_at,
-            message_count: liveUpdate.message_count,
-            state: liveUpdate.state,
-            state_updated_at: liveUpdate.state_updated_at,
-            branch_name: liveUpdate.branch_name,
-            task_title: existing.task_title,
-            archived: existing.archived,
-            product_close_action: existing.product_close_action,
-            project_name: liveUpdate.project_name,
-            conv_mode_label: liveUpdate.conv_mode_label,
-            presentation_mode: liveUpdate.presentation_mode,
-            requires_action: liveUpdate.requires_action,
-            transcript_generation: liveUpdate.transcript_generation,
-            runtime_role: existing.runtime_role ?? liveUpdate.runtime_role,
-            identity_source: existing.identity_source)
-    }
-
     private func handleSessionConversationUpdate(_ conversation: Conversation, transcriptRowId: String) {
         guard let aggregateIdentity = aggregateIdentity(forTranscriptRowId: transcriptRowId),
               let existing = listStore.conversations.first(where: { $0.aggregateIdentity == aggregateIdentity })
@@ -468,9 +443,7 @@ final class AppModel {
             return
         }
         listStore.upsert(
-            mergeAggregateProjection(
-                existing: existing,
-                liveUpdate: conversation))
+            existing.projecting(conversation))
     }
 
     private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
@@ -491,11 +464,14 @@ final class AppModel {
             withIdentifiers: ["attention-\(notificationId)"])
     }
 
+    private struct AggregateReconciliationIncomplete: Error {}
+
     private func restartAggregateEventStreamAfterConnectivityRestore() {
         aggregateEventTask?.cancel()
         aggregateEventTask = nil
         aggregateEventTaskId = nil
-        guard let api else { return }
+        guard let api, isForeground else { return }
+        api.abandonConnections()
         startAggregateEventStream(
             api: api,
             generation: apiGeneration,
@@ -519,6 +495,7 @@ final class AppModel {
             }
             var backoff = AggregateEventStreamBackoff()
             var reconciliationRequired = reconcileOnOpen
+            var isFirstAttempt = true
             while !Task.isCancelled {
                 guard let self, self.apiGeneration == generation, self.isForeground else { return }
                 if !self.connectivity.isOnline {
@@ -527,7 +504,29 @@ final class AppModel {
                 }
                 var streamWasHealthy = false
                 do {
+                    // After a return or a move the list does not wait for the stream,
+                    // whose first byte can be as late as the server's keep-alive:
+                    // delivery waits for it. A stream that does not open is no reason
+                    // to start it over.
+                    let startsNow = isFirstAttempt && reconcileOnOpen
+                        || self.deliveryAwaitsList && self.aggregateReconciliationTask == nil
+                    isFirstAttempt = false
+                    let started = startsNow ? self.startAggregateReconciliation() : nil
                     let bytes = try await api.openProductConversationEventStream()
+                    defer { bytes.task.cancel() }
+                    if Task.isCancelled { return }
+                    if reconciliationRequired {
+                        // A list that was asked for before this stream may lack what
+                        // came in between. It is let finish, and another one read.
+                        if started == nil { _ = await self.aggregateReconciliationTask?.value }
+                        // What runs now may be a successor's, started by a move or a return.
+                        if Task.isCancelled { return }
+                        guard let reconciliation = started ?? self.startAggregateReconciliation(),
+                              await reconciliation.value
+                        else { throw AggregateReconciliationIncomplete() }
+                        if Task.isCancelled { return }
+                        reconciliationRequired = false
+                    }
                     var parser = SSEParser()
                     var previousByteWasNewline = false
                     for try await byte in bytes {
@@ -541,12 +540,6 @@ final class AppModel {
                             previousByteWasNewline = false
                         }
                         if let frame = parser.consume(byte) {
-                            if reconciliationRequired {
-                                guard await self.reconcileAfterAggregateStreamDisconnect(
-                                    generation: generation)
-                                else { return }
-                                reconciliationRequired = false
-                            }
                             if let deletion = ProductConversationDeletionEvent.decode(frame: frame) {
                                 await self.handleAggregateHardDeleted(
                                     deletion,
@@ -1766,8 +1759,13 @@ final class AppModel {
     }
 
     func foregrounded() {
+        let returned = !isForeground
         isForeground = true
         if let api {
+            if returned {
+                api.abandonConnections()
+                for session in sessions.values { session.resumeReading() }
+            }
             startAggregateEventStream(
                 api: api,
                 generation: apiGeneration,
@@ -1850,6 +1848,10 @@ final class AppModel {
     private func startAggregateReconciliation() -> Task<Bool, Never>? {
         guard isForeground, connectivity.isOnline, api != nil else { return nil }
         aggregateReconciliationTask?.cancel()
+        #if DEBUG
+        aggregateReconciliationStartsForTesting += 1
+        #endif
+        deliveryAwaitsList = true
         for session in sessions.values { session.suspendDeliveryForReconciliation() }
         for session in drainSessions.values { session.suspendDeliveryForReconciliation() }
         let id = UUID()
@@ -1860,6 +1862,7 @@ final class AppModel {
             guard self.aggregateReconciliationId == id else { return false }
             self.aggregateReconciliationTask = nil
             self.aggregateReconciliationId = nil
+            if reconciled { self.deliveryAwaitsList = false }
             if reconciled, let api = self.api, self.isForeground, self.connectivity.isOnline {
                 self.startAggregateEventStream(api: api, generation: self.apiGeneration)
             }
@@ -1867,15 +1870,6 @@ final class AppModel {
         }
         aggregateReconciliationTask = task
         return task
-    }
-
-    private func reconcileAfterAggregateStreamDisconnect(generation: Int) async -> Bool {
-        guard apiGeneration == generation, isForeground, connectivity.isOnline else { return false }
-        guard let task = startAggregateReconciliation() else { return false }
-        return await task.value
-            && apiGeneration == generation
-            && isForeground
-            && connectivity.isOnline
     }
 
     private func cancelAggregateReconciliation() {
@@ -2018,9 +2012,7 @@ final class AppModel {
 
     func integrateBackgroundConversationUpdate(existing: Conversation, update: Conversation) -> Conversation {
         if existing.product_conversation_id != nil {
-            return mergeAggregateProjection(
-                existing: existing,
-                liveUpdate: update)
+            return existing.projecting(update)
         }
         return update
     }
