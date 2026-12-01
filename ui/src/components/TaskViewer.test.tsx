@@ -70,11 +70,10 @@ describe('Start working', () => {
   });
 
   it('keeps the draft when the browser refuses to store the prompt', async () => {
-    const original = localStorage.setItem;
-    localStorage.setItem = () => { throw new Error('quota'); };
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
     await openTask();
     expect(await screen.findByText(/nothing was changed/)).toBeInTheDocument();
-    localStorage.setItem = original;
+    setItem.mockRestore();
     expect(where()).toBe('/c/p');
   });
 
