@@ -54,6 +54,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
 | [295](295_unpadded-read-file-line-numbers.md) | Number read_file lines without padding | Accepted | read_file output |
+| [316](316_testflight-builds-sign-after-building-with-their-own-key.md) | TestFlight builds sign after building, with their own key | Accepted | REQ-IOS-027 |
 | [298](298_preserve-worktrees-during-reconciliation.md) | Preserve worktrees during reconciliation | Accepted | REQ-PROJ-015 |
 | [317](317_ios-advances-the-read-cursor-only-for-what-is-shown.md) | iOS advances the read cursor only for what is shown | Accepted | REQ-IOS-023, REQ-CONV-027 |
 | [299](299_keep-disk-worktree-inventory-read-only.md) | Keep Disk worktree inventory read-only | Accepted | REQ-DEPLOY-001, REQ-DEPLOY-004, REQ-DEPLOY-008 |
