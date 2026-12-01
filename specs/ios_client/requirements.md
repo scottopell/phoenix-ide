@@ -832,6 +832,9 @@ WHEN the workflow signs or uploads
 THE SYSTEM SHALL expose signing credentials only in a protected environment, to a job that installs and builds nothing and that verifies the archive it received
 AND remove credential files when that step ends, including on failure
 
+WHEN an archive is about to be signed
+THE SYSTEM SHALL refuse it, before any credential reaches the signing tool, unless it holds exactly the one unsigned app, with no link, nested bundle, embedded entitlement or code besides the app's executable
+
 WHEN a build is prepared for upload
 THE SYSTEM SHALL give it the UTC minute of its archive as build number
 AND SHALL refuse it when its version, bundle identifier, SDK, export-compliance declaration or signature is not the intended one, when its binary contains Debug-only code, or when it uses a required-reason API that its privacy manifest does not declare

@@ -17,6 +17,8 @@ import json
 import os
 import plistlib
 import re
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -176,8 +178,8 @@ def archive(path):
         "-configuration", "Release", "-destination", "generic/platform=iOS", "-archivePath", str(path),
         f"CURRENT_PROJECT_VERSION={number}", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGN_IDENTITY=",
     ], cwd=PROJECT)
-    app = archived_app(path)
-    check_app(app, number)
+    check_archive(path, number)
+    check_app(archived_app(path), number)
     print(f"archived build {number}: {path}")
 
 
@@ -185,7 +187,179 @@ def archived_app(path):
     return path / "Products/Applications/PhoenixMobile.app"
 
 
-# --- checks -----------------------------------------------------------------------------------
+# --- checks: the archive as data ----------------------------------------------------------------
+# The build job ran third-party code, so nothing here may follow, load or run what it left, and
+# xcodebuild gets the archive, with the key, only if it holds one plain app and nothing to sign with it.
+
+NESTED_CODE_FOLDERS = {"plugins", "extensions", "watch", "frameworks", "xpcservices", "appclips", "systemextensions"}
+NESTED_BUNDLES = (".app", ".appex", ".framework", ".xpc", ".bundle", ".dylib")
+SIGNING_FILES = {"_codesignature", "embedded.mobileprovision"}
+MACH_O_MAGICS = {
+    bytes.fromhex(magic)
+    for magic in ("feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")
+}
+MH_EXECUTE, MH_DSYM = 2, 10
+LC_SEGMENT_64, LC_CODE_SIGNATURE = 0x19, 0x1D
+
+
+def is_code(content):
+    return content[:4] in MACH_O_MAGICS or content[:8] == b"!<arch>\n"
+
+
+def mach_o(content):
+    """The file type, load commands and section names of a thin 64-bit arm64 Mach-O."""
+    try:
+        magic, cpu, _, file_type, count, _, _, _ = struct.unpack_from("<8I", content)
+        if (magic, cpu) != (0xFEEDFACF, 0x0100000C):
+            raise ReleaseError("not a thin arm64 Mach-O")
+        commands, sections, offset = set(), set(), 32
+        for _ in range(count):
+            command, size = struct.unpack_from("<2I", content, offset)
+            if size < 8:
+                raise ReleaseError("malformed Mach-O")
+            commands.add(command)
+            if command == LC_SEGMENT_64:
+                (section_count,) = struct.unpack_from("<I", content, offset + 64)
+                for index in range(section_count):
+                    (name,) = struct.unpack_from("16s", content, offset + 72 + 80 * index)
+                    sections.add(name.rstrip(b"\0").decode("latin-1"))
+            offset += size
+    except struct.error as error:
+        raise ReleaseError("malformed Mach-O") from error
+    return file_type, commands, sections
+
+
+def tree(root):
+    """Every path under root, depth first, without following a link."""
+    for entry in sorted(os.scandir(root), key=lambda item: item.name):
+        yield Path(entry.path)
+        if entry.is_dir(follow_symlinks=False):
+            yield from tree(entry.path)
+
+
+def irregular(root):
+    return [
+        f"{path.relative_to(root.parent)} is not a plain file or folder"
+        for path in [root, *tree(root)]
+        if not (stat.S_ISREG(path.lstat().st_mode) or stat.S_ISDIR(path.lstat().st_mode))
+    ]
+
+
+def nested_code_problems(app, signed):
+    problems = []
+    for path in tree(app):
+        name, relative = path.name.lower(), path.relative_to(app)
+        signing = name in SIGNING_FILES
+        if name in NESTED_CODE_FOLDERS or name.endswith(NESTED_BUNDLES):
+            problems.append(f"the app contains {relative}")
+        elif name.endswith((".xcent", ".entitlements")) or (
+            signing and (not signed or path.parent != app)
+        ):
+            problems.append(f"the app carries signing data: {relative}")
+        elif path.is_file() and relative != Path("PhoenixMobile"):
+            with path.open("rb") as file:
+                if is_code(file.read(8)):
+                    problems.append(f"the app contains code besides its executable: {relative}")
+    return problems
+
+
+def executable_problems(content):
+    try:
+        file_type, commands, sections = mach_o(content)
+    except ReleaseError as error:
+        return [f"the executable is refused: {error}"]
+    problems = []
+    if file_type != MH_EXECUTE:
+        problems.append("the executable is not one")
+    if LC_CODE_SIGNATURE in commands:
+        problems.append("the executable is already signed")
+    if sections & {"__entitlements", "__ents_der"}:
+        problems.append("the executable embeds entitlements")
+    return problems
+
+
+def dsym_problems(folder):
+    problems = []
+    for path in tree(folder):
+        if not path.is_file():
+            continue
+        content = path.read_bytes()
+        if is_code(content):
+            try:
+                symbols = mach_o(content)[0] == MH_DSYM
+            except ReleaseError:
+                symbols = False
+            if not symbols:
+                problems.append(f"{path.relative_to(folder)} is code, not debug symbols")
+    return problems
+
+
+def only(folder, allowed, required):
+    names = {path.name for path in folder.iterdir()} if folder.is_dir() else set()
+    if not required <= names <= allowed:
+        return [f"{folder.name} holds {sorted(names)}, not {sorted(allowed)}"]
+    return []
+
+
+def archive_problems(path, number):
+    if not path.is_symlink() and not path.is_dir():
+        return ["it is not a folder"]
+    # First, so that nothing below can be led out of the archive.
+    if problems := irregular(path):
+        return problems
+    app = archived_app(path)
+    problems = (
+        only(path, {"Info.plist", "Products", "dSYMs"}, {"Info.plist", "Products"})
+        + only(path / "Products", {"Applications"}, {"Applications"})
+        + only(path / "Products/Applications", {"PhoenixMobile.app"}, {"PhoenixMobile.app"})
+    )
+    if (path / "dSYMs").exists():
+        problems += only(path / "dSYMs", {"PhoenixMobile.app.dSYM"}, set())
+    for plist in (path / "Info.plist", app / "Info.plist", app / "PhoenixMobile"):
+        if not plist.is_file():
+            problems.append(f"{plist.relative_to(path)} is missing")
+    if problems:
+        return problems
+    try:
+        properties = plistlib.loads((path / "Info.plist").read_bytes()).get("ApplicationProperties", {})
+        info = plistlib.loads((app / "Info.plist").read_bytes())
+    except (plistlib.InvalidFileException, ValueError, AttributeError) as error:
+        return [f"an Info.plist is malformed: {error}"]
+    for key, value in {
+        "ApplicationPath": "Applications/PhoenixMobile.app", "CFBundleIdentifier": BUNDLE_ID, "CFBundleVersion": number,
+    }.items():
+        if properties.get(key) != value:
+            problems.append(f"the archive's {key} is {properties.get(key)!r}, not {value!r}")
+    for key, value in {"CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": "PhoenixMobile"}.items():
+        if info.get(key) != value:
+            problems.append(f"the app's {key} is {info.get(key)!r}, not {value!r}")
+    problems += nested_code_problems(app, signed=False)
+    problems += executable_problems((app / "PhoenixMobile").read_bytes())
+    if (path / "dSYMs").exists():
+        problems += dsym_problems(path / "dSYMs")
+    return problems
+
+
+def check_archive(path, number):
+    if problems := archive_problems(path, number):
+        raise ReleaseError("the archive is refused:\n  " + "\n  ".join(problems))
+
+
+def archive_number(path):
+    """The build number the archive claims, read without following a link."""
+    info = path / "Info.plist"
+    if path.is_symlink() or info.is_symlink() or not info.is_file():
+        raise ReleaseError("the archive has no plain Info.plist")
+    try:
+        number = plistlib.loads(info.read_bytes())["ApplicationProperties"]["CFBundleVersion"]
+    except (plistlib.InvalidFileException, ValueError, KeyError, TypeError) as error:
+        raise ReleaseError("the archive's Info.plist is malformed") from error
+    if not re.fullmatch(r"20\d{10}", str(number)):
+        raise ReleaseError("the archive's build number is not one this script makes")
+    return number
+
+
+# --- checks: the app ----------------------------------------------------------------------------
 
 
 def info_problems(info, number, marketing_version):
@@ -267,6 +441,8 @@ def signature_problems(entitlements, details, team):
         f"entitlement {key} is missing or wrong" for key, value in expected.items()
         if entitlements.get(key) is not value and (isinstance(value, bool) or entitlements.get(key) != value)
     ]
+    if extra := sorted(set(entitlements) - set(expected)):
+        problems.append("unexpected entitlements: " + ", ".join(extra))
     lines = details.splitlines()
     leaf = next((line for line in lines if line.startswith("Authority=")), "no authority")
     if not re.match(r"Authority=(Apple|iPhone) Distribution: ", leaf):
@@ -280,10 +456,11 @@ def signature_problems(entitlements, details, team):
 
 
 def credentials(environment):
+    """Takes the key out of the environment, so that no child process inherits it."""
     team = environment.get("APPLE_TEAM_ID", "")
     if not re.fullmatch(r"[A-Z0-9]{10}", team):
         raise ReleaseError("APPLE_TEAM_ID must be the 10-character team ID")
-    key = [environment.get(name, "") for name in KEY_VARIABLES]
+    key = [environment.pop(name, "") for name in KEY_VARIABLES]
     if not any(key):
         if environment.get("GITHUB_ACTIONS"):
             raise ReleaseError("the App Store Connect key is missing from this environment")
@@ -314,25 +491,26 @@ def export(path, team, key, destination, work):
         "xcodebuild", "-exportArchive", "-archivePath", str(path), "-exportPath", str(work / destination),
         "-exportOptionsPlist", str(options), "-allowProvisioningUpdates",
     ]
+    key_path = work / "key.p8"
     if key:
-        key_path = work / "key.p8"
-        with open(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-            file.write(key[2].rstrip("\n") + "\n")
         command += [
             "-authenticationKeyPath", str(key_path), "-authenticationKeyID", key[0],
             "-authenticationKeyIssuerID", key[1],
         ]
-    # xcodebuild needs none of these in its environment.
-    environment = {name: value for name, value in os.environ.items() if name not in KEY_VARIABLES}
-    run(command, env=environment)
+    try:
+        if key:
+            with open(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+                file.write(key[2].rstrip("\n") + "\n")
+        run(command)
+    finally:
+        key_path.unlink(missing_ok=True)
     return work / destination
 
 
 def ship(path, upload):
     team, key = credentials(os.environ)
-    number = plistlib.loads((archived_app(path) / "Info.plist").read_bytes())["CFBundleVersion"]
-    if not re.fullmatch(r"20\d{10}", number):
-        raise ReleaseError("the archive's build number is not one this script makes")
+    number = archive_number(path)
+    check_archive(path, number)
     check_app(archived_app(path), number)
     with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
         work = Path(directory)
@@ -342,6 +520,9 @@ def ship(path, upload):
         with zipfile.ZipFile(packages[0]) as package:
             package.extractall(work / "ipa")
         app = work / "ipa/Payload/PhoenixMobile.app"
+        problems = only(work / "ipa/Payload", {app.name}, {app.name}) + nested_code_problems(app, signed=True)
+        if problems:
+            raise ReleaseError("the exported app is refused:\n  " + "\n  ".join(problems))
         check_app(app, number)
         run(["codesign", "--verify", "--strict", str(app)])
         signed = run(["codesign", "-d", "--entitlements", "-", "--xml", str(app)], capture_output=True)
@@ -365,7 +546,7 @@ def main(arguments):
     if options.command == "head":
         require_head(options.target)
         return
-    path = Path(options.target).resolve()
+    path = Path(os.path.abspath(options.target))  # resolve() would follow a symlinked archive
     if path.suffix != ".xcarchive":
         raise ReleaseError("the archive path must end in .xcarchive")
     if options.command == "archive":

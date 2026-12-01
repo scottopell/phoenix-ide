@@ -85,6 +85,11 @@ Account owner, once:
    [overview](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance)
    makes this your decision. This is the reasoning, not legal advice.
 
+On the Mac: Xcode 26 or later with the iOS platform installed (Xcode → Settings →
+Components), and XcodeGen (`brew install xcodegen`). Once the checkout has
+`scripts/build-ios-markdown.sh`, also rustup with the two iOS targets: the script
+prints the command when one is missing.
+
 Then, with the Apple account signed in under Xcode → Settings → Accounts, from a clean
 checkout of `main` (this checks neither CI nor `main`; that is on you):
 

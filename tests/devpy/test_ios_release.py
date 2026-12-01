@@ -1,8 +1,10 @@
 import datetime
 import importlib.util
 import plistlib
+import os
 import re
 import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -175,6 +177,150 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(len(release.debug_problems(sources)), len(release.DEBUG_MARKERS))
 
 
+def binary(file_type=2, commands=(), cpu=0x0100000C):
+    body = b"".join(commands)
+    return struct.pack("<8I", 0xFEEDFACF, cpu, 0, file_type, len(commands), len(body), 0, 0) + body
+
+
+def segment(*sections):
+    body = b"".join(name.encode().ljust(16, b"\0") + b"\0" * 64 for name in sections)
+    return struct.pack("<2I", 0x19, 72 + len(body)) + b"\0" * 56 + struct.pack("<2I", len(sections), 0) + body
+
+
+SIGNATURE = struct.pack("<4I", 0x1D, 16, 0, 0)
+NUMBER = "202612010000"
+
+
+def make_archive(directory):
+    """What an unsigned archive of this app holds."""
+    archive = directory / "PhoenixMobile.xcarchive"
+    app = release.archived_app(archive)
+    app.mkdir(parents=True)
+    (archive / "Info.plist").write_bytes(plistlib.dumps({"ApplicationProperties": {
+        "ApplicationPath": "Applications/PhoenixMobile.app", "CFBundleIdentifier": release.BUNDLE_ID,
+        "CFBundleVersion": NUMBER}}))
+    (app / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": release.BUNDLE_ID, "CFBundleExecutable": "PhoenixMobile", "CFBundleVersion": NUMBER}))
+    (app / "PhoenixMobile").write_bytes(binary(commands=[segment("__text", "__objc_methname")]))
+    (app / "Assets.car").write_bytes(b"BOMStore")
+    dwarf = archive / "dSYMs/PhoenixMobile.app.dSYM/Contents/Resources/DWARF"
+    dwarf.mkdir(parents=True)
+    (dwarf / "PhoenixMobile").write_bytes(binary(file_type=10))
+    return archive
+
+
+def in_app(name, content=b"x"):
+    def spoil(archive):
+        path = release.archived_app(archive) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    return spoil
+
+
+def in_archive(name, content=b"x"):
+    def spoil(archive):
+        path = archive / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    return spoil
+
+
+def link(name, target):
+    return lambda archive: (archive / name).symlink_to(target)
+
+
+def edited(name, change):
+    def spoil(archive):
+        path = archive / name
+        info = plistlib.loads(path.read_bytes())
+        change(info)
+        path.write_bytes(plistlib.dumps(info))
+    return spoil
+
+
+def link_archive(archive):
+    moved = archive.with_name("real")
+    archive.rename(moved)
+    archive.symlink_to(moved)
+
+
+APP_INFO = "Products/Applications/PhoenixMobile.app/Info.plist"
+HOSTILE = {
+    "a symlinked archive": link_archive,
+    "an absolute symlink": link("Products/Applications/PhoenixMobile.app/x", "/etc/passwd"),
+    "a relative symlink": link("Products/Applications/PhoenixMobile.app/x", "Info.plist"),
+    "a symlink in the dSYMs": link("dSYMs/PhoenixMobile.app.dSYM/x", "/etc"),
+    "a dangling symlink": link("x", "nowhere"),
+    "a pipe": lambda archive: os.mkfifo(release.archived_app(archive) / "pipe"),
+    "another top-level folder": in_archive("SwiftSupport/x"),
+    "a second app": in_archive("Products/Applications/Other.app/x"),
+    "another product": in_archive("Products/Library/x"),
+    "another dSYM": in_archive("dSYMs/Other.dSYM/x"),
+    "code among the dSYMs": in_archive("dSYMs/PhoenixMobile.app.dSYM/x", binary()),
+    "an ApplicationPath to another app": edited("Info.plist", lambda info: info["ApplicationProperties"].update(
+        ApplicationPath="Applications/Other.app")),
+    "another bundle ID": edited("Info.plist", lambda info: info["ApplicationProperties"].update(
+        CFBundleIdentifier="com.example")),
+    "no ApplicationProperties": edited("Info.plist", dict.clear),
+    "an app with another bundle ID": edited(APP_INFO, lambda info: info.update(CFBundleIdentifier="com.example")),
+    "an app with another executable": edited(APP_INFO, lambda info: info.update(CFBundleExecutable="Other")),
+    "a malformed Info.plist": in_archive("Info.plist", b"<"),
+    "no executable": lambda archive: (release.archived_app(archive) / "PhoenixMobile").unlink(),
+    "an app extension": in_app("PlugIns/Evil.appex/Evil"),
+    "an extension folder": in_app("Extensions/x"),
+    "a watch app": in_app("Watch/x"),
+    "a framework": in_app("Frameworks/x"),
+    "a folder in another case": in_app("plugins/x"),
+    "a nested bundle elsewhere": in_app("a/b/Evil.appex/x"),
+    "a dynamic library": in_app("evil.dylib"),
+    "a second Mach-O": in_app("data.bin", binary()),
+    "a fat Mach-O": in_app("data.bin", bytes.fromhex("cafebabe00000002")),
+    "a static library": in_app("data.bin", b"!<arch>\n"),
+    "entitlements": in_app("archived-expanded-entitlements.xcent"),
+    "a provisioning profile": in_app("embedded.mobileprovision"),
+    "a signature": in_app("_CodeSignature/CodeResources"),
+    "a signed executable": in_app("PhoenixMobile", binary(commands=[SIGNATURE])),
+    "entitlements in the executable": in_app("PhoenixMobile", binary(commands=[segment("__entitlements")])),
+    "DER entitlements in the executable": in_app("PhoenixMobile", binary(commands=[segment("__ents_der")])),
+    "a library as the executable": in_app("PhoenixMobile", binary(file_type=6)),
+    "an x86 executable": in_app("PhoenixMobile", binary(cpu=0x01000007)),
+    "a fat executable": in_app("PhoenixMobile", bytes.fromhex("cafebabe") + b"\0" * 64),
+    "a truncated executable": in_app("PhoenixMobile", binary(commands=[SIGNATURE])[:34]),
+    "an endless load command": in_app("PhoenixMobile", binary(commands=[struct.pack("<2I", 1, 0)])),
+}
+
+
+class ArchiveTests(unittest.TestCase):
+    def problems(self, spoil=lambda archive: None):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = make_archive(Path(directory))
+            spoil(archive)
+            return release.archive_problems(archive, NUMBER)
+
+    def test_the_app_s_own_archive_is_accepted(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_every_hostile_archive_is_refused(self):
+        for name, spoil in HOSTILE.items():
+            with self.subTest(name):
+                self.assertTrue(self.problems(spoil))
+
+    def test_a_symlinked_path_is_not_resolved_away(self):
+        with mock.patch.object(release, "ship") as ship, tempfile.TemporaryDirectory() as directory:
+            archive = make_archive(Path(directory))
+            link_archive(archive)
+            release.main(["validate", str(archive)])
+            self.assertEqual(ship.call_args.args[0].name, "PhoenixMobile.xcarchive")
+
+    def test_building_checks_the_real_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "PhoenixMobile.xcarchive"
+            with mock.patch.object(release, "run"), mock.patch.object(release, "check_app"), \
+                    mock.patch.object(release, "check_archive") as check, mock.patch("builtins.print"):
+                release.archive(path)
+            self.assertEqual(check.call_args.args[0], path)
+
+
 class SigningTests(unittest.TestCase):
     ENTITLEMENTS = {
         "application-identifier": f"{TEAM}.{release.BUNDLE_ID}", "com.apple.developer.team-identifier": TEAM,
@@ -185,7 +331,9 @@ class SigningTests(unittest.TestCase):
 
     def test_credentials_are_whole_or_absent(self):
         self.assertEqual(release.credentials({"APPLE_TEAM_ID": TEAM}), (TEAM, None))
-        self.assertEqual(release.credentials({"APPLE_TEAM_ID": TEAM} | KEY), (TEAM, list(KEY.values())))
+        environment = {"APPLE_TEAM_ID": TEAM} | KEY
+        self.assertEqual(release.credentials(environment), (TEAM, list(KEY.values())))
+        self.assertFalse(set(KEY) & set(environment))
         for name in KEY:
             with self.subTest(name), self.assertRaises(release.ReleaseError):
                 release.credentials({"APPLE_TEAM_ID": TEAM} | KEY | {name: ""})
@@ -201,46 +349,75 @@ class SigningTests(unittest.TestCase):
         self.assertIs(options["testFlightInternalTestingOnly"], True)
         self.assertIs(options["manageAppVersionAndBuildNumber"], False)
 
-    def test_the_key_is_private_and_reaches_xcodebuild_only_as_a_file(self):
-        calls = []
-        with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.dict(release.os.environ, KEY), \
-                mock.patch.object(release, "run", lambda command, **options: calls.append((command, options))):
-            release.export(Path("a.xcarchive"), TEAM, list(KEY.values()), "export", Path(directory))
-            mode = (Path(directory) / "key.p8").stat().st_mode
-        self.assertEqual(stat.S_IMODE(mode), 0o600)
-        command, options = calls[0]
-        self.assertNotIn("key contents", " ".join(command))
-        self.assertFalse(set(KEY) & set(options["env"]))
+    def test_the_key_is_private_and_gone_after_the_export(self):
+        modes = []
 
-    def ship(self, upload):
+        def run(command, **_):
+            self.assertNotIn("key contents", " ".join(command))
+            key = Path(command[command.index("-authenticationKeyPath") + 1])
+            self.assertEqual(key.read_text(), "key contents\n")
+            modes.append(stat.S_IMODE(key.stat().st_mode))
+            if len(modes) == 2:
+                raise release.ReleaseError("export failed")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(release, "run", run):
+            arguments = (Path("a.xcarchive"), TEAM, list(KEY.values()), "export", Path(directory))
+            release.export(*arguments)
+            self.assertFalse((Path(directory) / "key.p8").exists())
+            with self.assertRaises(release.ReleaseError):
+                release.export(*arguments)
+            self.assertFalse((Path(directory) / "key.p8").exists())
+        self.assertEqual(modes, [0o600, 0o600])
+
+    def ship(self, upload, spoil=lambda archive: None, payload=("Payload/PhoenixMobile.app/x",)):
         with tempfile.TemporaryDirectory() as directory:
-            archive = Path(directory) / "a.xcarchive"
-            release.archived_app(archive).mkdir(parents=True)
-            (release.archived_app(archive) / "Info.plist").write_bytes(plistlib.dumps({"CFBundleVersion": "202612010000"}))
+            archive = make_archive(Path(directory))
+            spoil(archive)
             destinations = []
 
             def export(path, team, key, destination, work):
                 destinations.append(destination)
                 (work / destination).mkdir()
                 with release.zipfile.ZipFile(work / destination / "app.ipa", "w") as package:
-                    package.writestr("Payload/PhoenixMobile.app/x", "x")
+                    for name in payload:
+                        package.writestr(name, "x")
                 return work / destination
 
-            with mock.patch.dict(release.os.environ, {"APPLE_TEAM_ID": TEAM, "RUNNER_TEMP": directory} | KEY), \
+            def unkeyed(result):
+                def call(*_, **__):
+                    self.assertFalse(set(KEY) & set(os.environ))
+                    return result
+                return call
+
+            signature = mock.Mock(stdout=plistlib.dumps(self.ENTITLEMENTS), stderr=self.DETAILS)
+            with mock.patch.dict(os.environ, {"APPLE_TEAM_ID": TEAM, "RUNNER_TEMP": directory} | KEY), \
                     mock.patch.object(release, "export", export), \
-                    mock.patch.object(release, "check_app"), \
-                    mock.patch.object(release, "run", return_value=mock.Mock(
-                        stdout=plistlib.dumps(self.ENTITLEMENTS), stderr=self.DETAILS)):
-                release.ship(archive, upload)
-            self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["a.xcarchive"])
-            return destinations
+                    mock.patch.object(release, "check_app", unkeyed(None)), \
+                    mock.patch.object(release, "run", unkeyed(signature)), \
+                    mock.patch("builtins.print"):
+                try:
+                    release.ship(archive, upload)
+                except release.ReleaseError:
+                    return destinations, False
+            self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["PhoenixMobile.xcarchive"])
+            return destinations, True
+
+    def test_a_refused_archive_never_reaches_the_export(self):
+        for name, spoil in HOSTILE.items():
+            with self.subTest(name):
+                self.assertEqual(self.ship(upload=True, spoil=spoil), ([], False))
+
+    def test_an_exported_app_with_more_in_it_is_not_uploaded(self):
+        for extra in ("Payload/PhoenixMobile.app/PlugIns/Evil.appex/Evil", "Payload/Other.app/x"):
+            with self.subTest(extra):
+                payload = ("Payload/PhoenixMobile.app/x", extra)
+                self.assertEqual(self.ship(upload=True, payload=payload), (["export"], False))
 
     def test_validate_never_uploads(self):
-        self.assertEqual(self.ship(upload=False), ["export"])
+        self.assertEqual(self.ship(upload=False), (["export"], True))
 
     def test_upload_checks_an_export_first(self):
-        self.assertEqual(self.ship(upload=True), ["export", "upload"])
+        self.assertEqual(self.ship(upload=True), (["export", "upload"], True))
 
     def test_a_development_signature_is_refused(self):
         good = self.ENTITLEMENTS
@@ -250,6 +427,8 @@ class SigningTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(len(release.signature_problems(missing, self.DETAILS, TEAM)), 1)
         self.assertTrue(release.signature_problems(good | {"get-task-allow": True}, self.DETAILS, TEAM))
+        for extra in ("keychain-access-groups", "com.apple.security.application-groups"):
+            self.assertEqual(len(release.signature_problems(good | {extra: ["x"]}, self.DETAILS, TEAM)), 1)
         self.assertTrue(release.signature_problems(good | {"beta-reports-active": 1}, self.DETAILS, TEAM))
         for details in (
             self.DETAILS.replace("Apple Distribution", "Apple Development"),
@@ -274,6 +453,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(uses)
         for action in uses:
             self.assertRegex(action, r"^actions/(checkout|upload-artifact|download-artifact)@[0-9a-f]{40}$")
+
+    def test_the_archive_s_name_and_digest_come_from_the_build_that_made_it(self):
+        build, ship = WORKFLOW.split("\n  ship:\n")
+        self.assertIn('artifact=unsigned-archive-$ATTEMPT"', build)
+        self.assertIn("ATTEMPT: ${{ github.run_attempt }}", build)
+        self.assertIn("name: ${{ needs.build.outputs.artifact }}", ship)
+        self.assertIn("DIGEST: ${{ needs.build.outputs.digest }}", ship)
+        self.assertNotIn("run_attempt", ship)
 
     def test_secrets_appear_in_one_step_of_the_protected_job(self):
         before, ship = WORKFLOW.split("\n  ship:\n")

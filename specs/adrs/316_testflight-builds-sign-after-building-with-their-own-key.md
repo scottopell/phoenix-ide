@@ -42,7 +42,10 @@ build scripts, Xcode build phases. Such code could rewrite the release script or
 watch the runner's files, so a later step of the same job is no protection. One job,
 with no environment, builds the unsigned archive. A second job, on a fresh runner with
 the environment, checks out the commit, installs nothing, verifies the archive's
-digest, which the build job reports as an output, and then signs and uploads.
+digest, which the build job reports as an output, and then signs and uploads. The
+digest only proves the transfer, so the job reads the archive as data first and refuses
+anything but one plain unsigned app: a link, a nested bundle or an entitlement would
+otherwise reach the signing tool together with the key.
 
 The build number is the UTC minute, so nothing has to be stored.
 
