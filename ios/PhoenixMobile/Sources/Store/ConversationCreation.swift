@@ -64,10 +64,26 @@ final class ConversationCreation {
     }
 
     static let storeName = "conversation-creation"
+    static let schemaVersion = 1
+
+    /// Whether opening New has something to show.
+    static var isSaved: Bool { saved != nil }
+
+    private static var saved: CreationRecord? {
+        DiskStore.loadVersioned(CreationRecord.self, name: storeName, version: schemaVersion)
+    }
+
+    private static func save(_ record: CreationRecord) -> Bool {
+        DiskStore.saveVersioned(record, name: storeName, version: schemaVersion)
+    }
 
     private(set) var record: CreationRecord?
     private(set) var state = State.none
     private(set) var status: CreationStatus?
+    /// What would be cancelled if the form were closed now.
+    private(set) var isSending = false
+    /// How long to wait before the next exchange: longer while nothing answers.
+    private(set) var pause = 1.0
     @ObservationIgnored private var isBusy = false
 
     /// A record of another server is shown, and never sent to this one.
@@ -75,13 +91,25 @@ final class ConversationCreation {
 
     init(server: String) {
         self.server = server
-        record = DiskStore.load(CreationRecord.self, name: Self.storeName)
+        record = Self.saved
         if let record {
             state = .waiting(isForThisServer ? nil : "This chat is being created on \(record.server).")
         }
     }
 
-    private var isForThisServer: Bool { record?.server == server }
+    private var isForThisServer: Bool {
+        record.map { Self.identity($0.server) == Self.identity(server) } ?? false
+    }
+
+    /// Two spellings of one address are one server. Two names of it are not.
+    static func identity(_ address: String) -> String {
+        guard var parts = URLComponents(string: address.trimmingCharacters(in: .whitespaces)) else { return address }
+        parts.scheme = parts.scheme?.lowercased()
+        parts.host = parts.host?.lowercased()
+        if let port = parts.port, port == ["http": 80, "https": 443][parts.scheme ?? ""] { parts.port = nil }
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        return parts.string ?? address
+    }
 
     /// Only once the server has answered: until then, the same request again is the
     /// only way to learn whether there is a chat.
@@ -98,8 +126,9 @@ final class ConversationCreation {
     func start(_ request: CreationRequest) -> Bool {
         guard record == nil else { return false }
         let new = CreationRecord(server: server, request: request)
-        guard DiskStore.save(new, name: Self.storeName) else { return false }
+        guard Self.save(new) else { return false }
         record = new
+        pause = 1
         state = .waiting(nil)
         return true
     }
@@ -108,6 +137,7 @@ final class ConversationCreation {
     func step(_ api: CreationAPI) async {
         guard !isBusy, let record, isForThisServer else { return }
         isBusy = true
+        pause = min(pause * 2, 30)
         defer { isBusy = false }
         if record.productConversationId == nil {
             if record.sent, await ask(api, record) { return }
@@ -130,6 +160,7 @@ final class ConversationCreation {
                 state = .waiting("The server answered for another request. Checking again.")
                 return true
             }
+            pause = 2
             accept(answer.product_conversation_id)
             show(answer)
             return true
@@ -152,6 +183,8 @@ final class ConversationCreation {
             state = .waiting("This chat could not be saved on this device. Free storage and try again.")
             return
         }
+        isSending = true
+        defer { isSending = false }
         do {
             let accepted = try await api.createProductConversation(body: body)
             guard isCurrent(record) else { return }
@@ -159,9 +192,13 @@ final class ConversationCreation {
                 state = .waiting("The server answered for another request. Checking again.")
                 return
             }
+            pause = 1
             accept(accepted.product_conversation_id)
             state = .waiting(nil)
         } catch {
+            guard isCurrent(record) else { return }
+            // It says that the server has this identifier, so ask what for.
+            if case .http(status: 409, _) = error as? APIError, await ask(api, record) { return }
             guard isCurrent(record) else { return }
             if Self.rejects(error, wasSent: wasSent) {
                 forget()
@@ -260,7 +297,7 @@ final class ConversationCreation {
         guard var new = record else { return false }
         change(&new)
         guard new != record else { return true }
-        guard DiskStore.save(new, name: Self.storeName) else { return false }
+        guard Self.save(new) else { return false }
         record = new
         return true
     }

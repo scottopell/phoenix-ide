@@ -6,6 +6,7 @@ import SwiftUI
 struct ConversationListView: View {
     @Environment(AppModel.self) private var model
     @State private var showNewConversation = false
+    @State private var hasSavedCreation = false
     @State private var showSettings = false
     @State private var navPath: [String]
 
@@ -114,15 +115,27 @@ struct ConversationListView: View {
                         showNewConversation = true
                     } label: {
                         Image(systemName: "plus")
+                            .overlay(alignment: .topTrailing) {
+                                if hasSavedCreation {
+                                    Circle().fill(.orange).frame(width: 8, height: 8).offset(x: 4, y: -2)
+                                }
+                            }
                     }
+                    .accessibilityLabel(
+                        hasSavedCreation ? "New conversation, one is not finished" : "New conversation")
                     .disabled(!model.connectivity.isOnline)
                     .accessibilityIdentifier("conversationList.new")
                 }
             }
-            .sheet(isPresented: $showNewConversation) {
+            .task { hasSavedCreation = ConversationCreation.isSaved }
+            .sheet(isPresented: $showNewConversation, onDismiss: {
+                hasSavedCreation = ConversationCreation.isSaved
+            }) {
                 NewConversationView()
             }
-            .sheet(isPresented: $showSettings) {
+            .sheet(isPresented: $showSettings, onDismiss: {
+                hasSavedCreation = ConversationCreation.isSaved
+            }) {
                 SettingsView()
             }
             .confirmationDialog(

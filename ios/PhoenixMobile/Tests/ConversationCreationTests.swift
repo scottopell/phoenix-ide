@@ -17,7 +17,8 @@ final class ConversationCreationTests: XCTestCase {
 
     /// A server that keeps one job for each request id, as the real one does.
     private final class Server: CreationAPI, @unchecked Sendable {
-        enum Fault { case none, lostBefore, lostAfter, http(Int), undecodable }
+        enum Fault { case none, lostBefore, lostAfter, http(Int), undecodable, conflictAfter }
+        var duringSend: () -> Void = {}
 
         var faults: [Fault] = []
         var kind = "pending"
@@ -37,6 +38,7 @@ final class ConversationCreationTests: XCTestCase {
 
         func createProductConversation(body: Data) async throws -> CreationAccepted {
             let sent = try JSONDecoder().decode(CreationRequest.self, from: body)
+            await MainActor.run { duringSend() }
             posts.append((body, jobs[sent.request_id] != nil))
             let fault = fault()
             switch fault {
@@ -44,13 +46,14 @@ final class ConversationCreationTests: XCTestCase {
             // The server replays a request it has, so it does not find fault with it.
             case .http(let status) where !([400, 409, 422].contains(status) && jobs[sent.request_id] != nil):
                 throw APIError.http(status: status, body: #"{"error":"no \#(status)"}"#)
-            case .none, .lostAfter, .undecodable, .http: break
+            case .none, .lostAfter, .undecodable, .http, .conflictAfter: break
             }
             if let job = jobs[sent.request_id], job != body {
                 throw APIError.http(status: 409, body: #"{"error":"conflict"}"#)
             }
             jobs[sent.request_id] = body
             if case .lostAfter = fault { throw lost }
+            if case .conflictAfter = fault { throw APIError.http(status: 409, body: "") }
             if case .undecodable = fault { throw APIError.decoding(underlying: URLError(.cannotParseResponse)) }
             return CreationAccepted(request_id: answersForAnother ? "r-2" : sent.request_id, product_conversation_id: "pc")
         }
@@ -61,7 +64,7 @@ final class ConversationCreationTests: XCTestCase {
             case .lostBefore, .lostAfter: throw lost
             case .http(let status): throw APIError.http(status: status, body: "")
             case .undecodable: throw APIError.decoding(underlying: URLError(.cannotParseResponse))
-            case .none: break
+            case .none, .conflictAfter: break
             }
             guard jobs[requestId] != nil else { throw APIError.http(status: 404, body: "") }
             return CreationStatus(
@@ -82,7 +85,9 @@ final class ConversationCreationTests: XCTestCase {
     private func make(server: String = "https://s") -> ConversationCreation { ConversationCreation(server: server) }
 
     private var stored: CreationRecord? {
-        DiskStore.load(CreationRecord.self, name: ConversationCreation.storeName)
+        DiskStore.loadVersioned(
+            CreationRecord.self, name: ConversationCreation.storeName,
+            version: ConversationCreation.schemaVersion)
     }
 
     // MARK: - Once
@@ -247,6 +252,96 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertEqual(server.posts.count, 1)
     }
 
+    func testSpellingsOfAnAddressAreOneServer() {
+        for other in ["HTTPS://S.example", "https://s.example:443", "https://s.example/", " https://s.example"] {
+            XCTAssertEqual(ConversationCreation.identity(other), ConversationCreation.identity("https://s.example"), other)
+        }
+        for other in ["http://s.example", "https://s.example:8031", "https://s.example/a", "https://t.example"] {
+            XCTAssertNotEqual(ConversationCreation.identity(other), ConversationCreation.identity("https://s.example"), other)
+        }
+    }
+
+    func testARecordIsShownOutsideTheFormUntilItIsSettled() async {
+        XCTAssertFalse(ConversationCreation.isSaved)
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        XCTAssertTrue(ConversationCreation.isSaved)
+        await creation.step(server)
+        XCTAssertTrue(ConversationCreation.isSaved)
+        (server.kind, server.row) = ("published", "row")
+        await creation.step(server)
+        XCTAssertFalse(ConversationCreation.isSaved)
+    }
+
+    /// The form cannot be closed while it is, since that would cancel it.
+    func testASendSaysThatItIsUnderWay() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        XCTAssertFalse(creation.isSending)
+        server.duringSend = { XCTAssertTrue(creation.isSending) }
+        await creation.step(server)
+        XCTAssertEqual(server.posts.count, 1)
+        XCTAssertFalse(creation.isSending)
+        let failing = Server()
+        failing.faults = [.lostBefore]
+        ConversationCreationTests.clear()
+        let other = make()
+        XCTAssertTrue(other.start(request))
+        await other.step(failing)
+        XCTAssertFalse(other.isSending, "also after a failure")
+    }
+
+    /// An identifier the server has is asked about before anything is given up.
+    func testAConflictIsAskedAboutAndAdopted() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        server.faults = [.conflictAfter]
+        (server.kind, server.row) = ("pending", nil)
+        await creation.step(server)
+        XCTAssertEqual(stored?.productConversationId, "pc")
+        XCTAssertTrue(creation.state.isWaiting)
+        ConversationCreationTests.clear()
+        let refused = make(), other = Server()
+        XCTAssertTrue(refused.start(request))
+        other.faults = [.http(409)]
+        await refused.step(other)
+        XCTAssertEqual(other.asked, 1)
+        XCTAssertTrue(refused.state.isFailed)
+        XCTAssertNil(stored)
+        ConversationCreationTests.clear()
+        // Not asked successfully: not given up.
+        let unknown = make(), silent = Server()
+        XCTAssertTrue(unknown.start(request))
+        silent.faults = [.http(409), .lostBefore]
+        await unknown.step(silent)
+        XCTAssertTrue(unknown.state.isWaiting)
+        XCTAssertNotNil(stored)
+    }
+
+    func testItAsksLessOftenWhileNothingAnswers() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        XCTAssertEqual(creation.pause, 1)
+        server.faults = Array(repeating: .lostBefore, count: 16)
+        var pauses: [Double] = []
+        for _ in 0..<7 { await creation.step(server); pauses.append(creation.pause) }
+        XCTAssertEqual(pauses, [2, 4, 8, 16, 30, 30, 30])
+        server.faults = []
+        for _ in 0..<4 { await creation.step(server) }
+        XCTAssertEqual(creation.pause, 2)
+    }
+
+    /// A newer version's record is neither read nor written over.
+    func testARecordOfANewerVersionIsKept() {
+        XCTAssertTrue(DiskStore.saveVersioned(
+            ["a": 1], name: ConversationCreation.storeName, version: ConversationCreation.schemaVersion + 1))
+        let creation = make()
+        XCTAssertNil(creation.record)
+        XCTAssertFalse(creation.start(request))
+    }
+
+    private static func clear() { DiskStore.remove(name: ConversationCreation.storeName) }
+
     /// Otherwise the form could send it a second time under another id.
     func testOnlyWhatFailedCanBeEdited() async {
         let creation = make(), server = Server()
@@ -399,7 +494,7 @@ final class ConversationCreationTests: XCTestCase {
     func testTheForecastSaysWhatWillHappen() {
         XCTAssertEqual(
             NewConversationView.CwdStatus.valid(isGit: true).forecast,
-            "Plan first, own worktree. Starts from the default branch on origin, without changes that are not pushed there.")
+            "Plan first, own worktree. Starts from the default branch on origin (or local main), without changes that are not pushed there.")
         XCTAssertEqual(
             NewConversationView.CwdStatus.valid(isGit: false).forecast,
             "Direct in this folder. The agent can change files here at once.")

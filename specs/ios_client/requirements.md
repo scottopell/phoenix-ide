@@ -249,8 +249,8 @@ AND create it through the server's product creation, and never as Direct itself
 
 WHEN the working directory is valid
 THE SYSTEM SHALL say what will happen there: in a Git repository, plan first in
-its own worktree that starts from the default branch on origin, without changes
-not pushed there; elsewhere, that the agent can change files at once
+its own worktree that starts from the default branch on origin, or local main
+where there is no origin, without changes not pushed there; elsewhere, that the agent can change files at once
 
 WHEN the user submits a creation
 THE SYSTEM SHALL save the request, with its identifier and everything it asks
@@ -259,17 +259,26 @@ AND send that same request, and no other, until the server has answered for it
 AND only ask about it after that, as `specs/conversation-creation/requirements.md`
 REQ-CCR-001 describes
 AND NOT create another conversation while one is saved
+AND, while a send of it is under way, keep the creation form open, for no longer
+than the request's own time limit
+
+A saved request may not have left the device. While one is saved,
+THE SYSTEM SHALL show so outside the creation form
+AND say that it is lost when the user clears local data or signs out
 
 THE SYSTEM SHALL release a saved request as rejected only when the server
 certainly has no creation for it. After a send that may have arrived, only an
 answer about the request itself is such; a successful response that cannot be
-decoded is not.
+decoded is not. After an answer that the identifier is in use, THE SYSTEM SHALL
+ask what for before it releases the request.
 
 WHILE a creation is not finished
 THE SYSTEM SHALL say that it is still being created, whatever the server reports
-AND ask again while the creation form is open, and when it is opened again
+AND ask again while the creation form is open, less often while nothing answers,
+and when it is opened again
 AND offer Discard when the server allows cancelling or deleting it
-AND offer to stop showing it only once the server has answered for it
+AND offer to stop showing it only once the server has answered for it, or when it
+was saved for another server
 
 WHEN a creation is published and the creation form is open
 THE SYSTEM SHALL open the conversation by the transcript row the server names
@@ -278,7 +287,8 @@ WHEN a creation has failed or was cancelled
 THE SYSTEM SHALL show the server's reason
 AND offer to edit it and try again as another request, and to discard it
 
-A request saved for one server SHALL NOT be sent to another.
+A request saved for one server SHALL NOT be sent to another. Spellings of one
+address are one server; two names of one server cannot be told from two servers.
 
 **Rationale:** Creation requires server-side validation and id minting;
 queuing it offline would fabricate state the server may reject. The

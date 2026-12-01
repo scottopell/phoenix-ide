@@ -39,7 +39,7 @@ struct NewConversationView: View {
         var forecast: String? {
             switch self {
             case .valid(isGit: true):
-                "Plan first, own worktree. Starts from the default branch on origin, without changes that are not pushed there."
+                "Plan first, own worktree. Starts from the default branch on origin (or local main), without changes that are not pushed there."
             case .valid(isGit: false):
                 "Direct in this folder. The agent can change files here at once."
             case .unknown, .checking, .invalid:
@@ -49,6 +49,7 @@ struct NewConversationView: View {
     }
 
     private var isWaiting: Bool { creation?.state.isWaiting ?? false }
+    private var isSending: Bool { creation?.isSending ?? false }
     private var isPending: Bool { creation?.record != nil }
 
     var body: some View {
@@ -131,9 +132,12 @@ struct NewConversationView: View {
             }
             .navigationTitle("New Conversation")
             .navigationBarTitleDisplayMode(.inline)
+            // Closing now would cancel the request. It ends by itself, at its timeout.
+            .interactiveDismissDisabled(isSending)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(isSending)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isWaiting ? "Creating…" : "Create") { create() }
@@ -218,7 +222,6 @@ struct NewConversationView: View {
             return
         }
         errorText = nil
-        DiskStore.remove(name: Self.oldAttemptStoreName)
     }
 
     /// Runs while this sheet is open. What is not finished goes on when it is opened
@@ -228,13 +231,14 @@ struct NewConversationView: View {
         while !Task.isCancelled, creation.state.isWaiting {
             if let api = model.api, model.connectivity.isOnline { await creation.step(api) }
             if case .published(let row) = creation.state {
-                await model.refreshList()
                 model.pendingOpenConversationId = row
                 dismiss()
+                // Not in this task: it ends with the sheet, and with what it waited for.
+                Task { await model.refreshList() }
                 return
             }
             guard creation.state.isWaiting else { return }
-            try? await Task.sleep(for: .seconds(creation.status == nil ? 1 : 2))
+            try? await Task.sleep(for: .seconds(creation.pause))
         }
     }
 
@@ -253,6 +257,7 @@ struct NewConversationView: View {
             firstMessage = request.objective
         } else if let old = DiskStore.load(OldAttempt.self, name: Self.oldAttemptStoreName) {
             // It may have arrived, so sending it again is for the user to decide.
+            DiskStore.remove(name: Self.oldAttemptStoreName)
             cwd = old.cwd
             firstMessage = old.text
             errorText = "An earlier chat may have been created. Check the list before you send this again."
