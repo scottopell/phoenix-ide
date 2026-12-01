@@ -14,6 +14,51 @@ use crate::{Database, DbError, DbResult, MessageContent, MessageType};
 // Shared by native routing and integrations that offer native conversation links.
 pub(crate) const ORDINARY_PRODUCT_ROUTE_PREDICATE: &str = "p.kind = 'ordinary' AND c.runtime_role = 'user' AND c.parent_conversation_id IS NULL AND NOT EXISTS (SELECT 1 FROM product_creation_jobs creation WHERE creation.product_conversation_id = p.id AND creation.status <> 'published')";
 
+/// Roots a list shows, for queries joining `conversations root` to `product_conversations product`.
+macro_rules! listed_root_predicate {
+    () => {
+        "AND root.user_initiated = 1
+                   AND root.runtime_role = 'user'
+                   AND root.parent_conversation_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM product_creation_jobs creation
+                       WHERE creation.product_conversation_id = root.product_conversation_id
+                         AND creation.status <> 'published'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversation_creation_jobs creation
+                       WHERE creation.conversation_id = root.id
+                         AND creation.status <> 'ready'
+                   )
+                   AND NOT (root.archived = 1 AND EXISTS (
+                       SELECT 1 FROM conversation_creation_jobs job
+                       WHERE job.conversation_id = root.id AND job.status = 'deletion_pending'
+                   ))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversations predecessor
+                       WHERE predecessor.product_conversation_id = root.product_conversation_id
+                         AND predecessor.continued_in_conv_id = root.id
+                   )
+"
+    };
+}
+
+/// Which ordinary product conversations a list read returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProductConversationListScope {
+    All,
+    Open,
+}
+
+impl ProductConversationListScope {
+    pub(crate) fn lifecycle(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Open => Some("open"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProductConversation {
     pub product_conversation_id: ProductConversationId,
@@ -659,35 +704,18 @@ impl Database {
     /// Returns a database or decode error when a projection cannot be read.
     pub async fn list_ordinary_product_conversation_projections(
         &self,
+        scope: ProductConversationListScope,
     ) -> DbResult<Vec<ProductConversationListProjection>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "WITH RECURSIVE transcript(product_conversation_id, id, ordinal) AS (
                  SELECT root.product_conversation_id, root.id, 0
                  FROM conversations root
                  JOIN product_conversations product ON product.id = root.product_conversation_id
                  WHERE product.kind = 'ordinary'
-                   AND root.user_initiated = 1
-                   AND root.runtime_role = 'user'
-                   AND root.parent_conversation_id IS NULL
-                   AND NOT EXISTS (
-                       SELECT 1 FROM product_creation_jobs creation
-                       WHERE creation.product_conversation_id = root.product_conversation_id
-                         AND creation.status <> 'published'
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM conversation_creation_jobs creation
-                       WHERE creation.conversation_id = root.id
-                         AND creation.status <> 'ready'
-                   )
-                   AND NOT (root.archived = 1 AND EXISTS (
-                       SELECT 1 FROM conversation_creation_jobs job
-                       WHERE job.conversation_id = root.id AND job.status = 'deletion_pending'
-                   ))
-                   AND NOT EXISTS (
-                       SELECT 1 FROM conversations predecessor
-                       WHERE predecessor.product_conversation_id = root.product_conversation_id
-                         AND predecessor.continued_in_conv_id = root.id
-                   )
+                   AND (?1 IS NULL OR product.ordinary_lifecycle = ?1)
+",
+            listed_root_predicate!(),
+            "
                  UNION ALL
                  SELECT transcript.product_conversation_id, successor.id, transcript.ordinal + 1
                  FROM transcript
@@ -723,10 +751,30 @@ impl Database {
              JOIN activity ON activity.product_conversation_id = product.id
              WHERE product.kind = 'ordinary'
              ORDER BY activity.updated_at DESC, product.id ASC",
-        )
+        ))
+        .bind(scope.lifecycle())
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(list_projection_from_row).collect()
+    }
+
+    /// Number of closed ordinary product conversations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the count query fails.
+    pub async fn count_history_product_conversations(&self) -> DbResult<i64> {
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT COUNT(DISTINCT root.product_conversation_id)
+             FROM conversations root
+             JOIN product_conversations product ON product.id = root.product_conversation_id
+             WHERE product.kind = 'ordinary'
+               AND product.ordinary_lifecycle = 'history'
+",
+            listed_root_predicate!()
+        ))
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Reads citation metadata without hydrating the aggregate transcript.
@@ -3637,7 +3685,9 @@ mod tests {
             .await
             .unwrap();
         let projections = db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All,
+            )
             .await
             .unwrap();
         let projection = projections
@@ -3667,7 +3717,9 @@ mod tests {
             .unwrap();
 
         let projections = db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All,
+            )
             .await
             .unwrap();
         let projection = projections
@@ -3703,7 +3755,9 @@ mod tests {
             .unwrap();
 
         let projections = db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All,
+            )
             .await
             .unwrap();
         let projection = projections
@@ -3732,7 +3786,9 @@ mod tests {
             .unwrap();
 
         let projection = db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All,
+            )
             .await
             .unwrap()
             .into_iter()
@@ -3751,7 +3807,9 @@ mod tests {
             .await
             .unwrap();
         let projection = db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All,
+            )
             .await
             .unwrap()
             .into_iter()
@@ -3779,7 +3837,9 @@ mod tests {
         .await
         .unwrap();
         let projection = db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All,
+            )
             .await
             .unwrap()
             .into_iter()
@@ -3818,7 +3878,9 @@ mod tests {
         .unwrap();
 
         let projection = db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                crate::ProductConversationListScope::All,
+            )
             .await
             .unwrap()
             .into_iter()

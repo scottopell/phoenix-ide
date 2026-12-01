@@ -419,7 +419,7 @@ describe('conversation message history clients', () => {
 
     await api.listProductConversations();
 
-    expect(fetchMock).toHaveBeenCalledWith('/api/product-conversations');
+    expect(fetchMock).toHaveBeenCalledWith('/api/product-conversations?lifecycle=open');
   });
 
   it('GETs the product conversation creation recovery list', async () => {

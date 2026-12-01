@@ -13,6 +13,7 @@ import { ConversationList } from '../components/ConversationList';
 import { coordinatorUnread } from '../conversation/readState';
 import {
   refreshProductConversationList,
+  useProductConversationHistory,
   useProductConversationList,
 } from '../conversation/productConversationList';
 import { EmberEntry } from '../components/EmberEntry';
@@ -53,6 +54,7 @@ export function ConversationListPage() {
   const { active: conversations, archived: archivedConversations } = useConversationsList();
   const [showArchived, setShowArchived] = useState(false);
   const productList = useProductConversationList();
+  useProductConversationHistory(showArchived && !isDesktop);
   const productConversations = productList.rows;
   const productListError = productList.error;
   const productListAvailable = productList.fresh || productList.fromCache;
@@ -220,7 +222,8 @@ export function ConversationListPage() {
     );
   }
 
-  const totalConversations = productConversations.length;
+  const totalConversations = openProductConversations.length
+    + (productList.historyCount ?? 0);
 
   const authChip = credentialStatus && credentialStatus !== 'not_configured' ? (
     <button
@@ -278,7 +281,9 @@ export function ConversationListPage() {
           <>
             {productListError && (
               <div role="status" className="coordinator-error">
-                <span>{productList.fromCache
+                <span>{showArchived && !productList.historyLoaded
+                  ? `Unable to load closed conversations — ${productListError}`
+                  : productList.fromCache
                   ? `Showing cached conversations — ${productListError}`
                   : productList.fresh
                     ? `Showing last loaded conversations — ${productListError}`
@@ -288,7 +293,10 @@ export function ConversationListPage() {
             )}
             <ConversationList
               coordinatorUnread={coordinatorUnreadState}
-              listAvailability={listAvailability}
+              listAvailability={showArchived && !productList.historyLoaded
+                ? (productListError ? 'error' : 'loading')
+                : listAvailability}
+              historyCount={productList.historyCount}
               productConversations={openProductConversations}
               archivedProductConversations={archivedProductConversations}
               showArchived={showArchived}
