@@ -55,6 +55,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
 | [295](295_unpadded-read-file-line-numbers.md) | Number read_file lines without padding | Accepted | read_file output |
 | [298](298_preserve-worktrees-during-reconciliation.md) | Preserve worktrees during reconciliation | Accepted | REQ-PROJ-015 |
+| [317](317_ios-advances-the-read-cursor-only-for-what-is-shown.md) | iOS advances the read cursor only for what is shown | Accepted | REQ-IOS-023, REQ-CONV-027 |
 | [299](299_keep-disk-worktree-inventory-read-only.md) | Keep Disk worktree inventory read-only | Accepted | REQ-DEPLOY-001, REQ-DEPLOY-004, REQ-DEPLOY-008 |
 | [300](300_close-is-a-rerunnable-inspect-then-retire-loop.md) | Close is a re-runnable inspect-then-retire loop | Proposed; would supersede ADR-286, branch-local ADR-288's retained-operation idempotence, and ADR-241 | REQ-WL-001–004, REQ-PROJ-028a; REQ-BED-029 |
 | [301](301_deliver-direct-google-tool-images-in-a-user-message.md) | Deliver direct Google tool-result images in a user message | Accepted; amends ADR-277 | REQ-LLM-004, REQ-BT-003, REQ-BT-006 |

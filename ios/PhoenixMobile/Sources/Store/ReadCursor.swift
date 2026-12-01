@@ -5,18 +5,21 @@ import Foundation
 /// that attempt failing included, only observes: an acknowledgement sent later
 /// could clear an unread mark made since.
 ///
-/// One attempt runs at a time and at most one per `interval`; triggers that
-/// arrive meanwhile become one more. Leaving the screen cancels it.
+/// One attempt runs at a time. A later trigger waits for `debounce` of quiet, so
+/// that a burst of messages is one attempt and its last message is soon read, but
+/// for no longer than `floor`. Leaving the screen cancels what is waiting.
 @MainActor
 final class ReadCursor {
-    /// Test seam.
-    static var interval: Duration = .seconds(5)
+    /// Test seams.
+    static var debounce: Duration = .seconds(1)
+    static var floor: Duration = .seconds(5)
 
     private var rowId: String?
     private var isOpening = true
     private var isOnScreen = false
     private var task: Task<Void, Never>?
-    private var triggeredAgain = false
+    private var lastTrigger = ContinuousClock.now
+    private var triggers = 0
 
     nonisolated init() {}
 
@@ -30,7 +33,6 @@ final class ReadCursor {
     func stop() {
         task?.cancel()
         task = nil
-        triggeredAgain = false
     }
 
     /// `attempt` must check for cancellation before it sends anything.
@@ -44,20 +46,26 @@ final class ReadCursor {
             isOpening = true
         }
         guard isOnScreen else { return }
-        guard task == nil else {
-            triggeredAgain = true
-            return
-        }
+        lastTrigger = .now
+        triggers += 1
+        guard task == nil else { return }
+        // A cancelled task returns without touching state: it is a later one's by then.
         task = Task {
+            var handled: Int
             repeat {
-                triggeredAgain = false
+                if !isOpening {
+                    let latest = ContinuousClock.now + Self.floor
+                    while ContinuousClock.now < min(lastTrigger + Self.debounce, latest), !Task.isCancelled {
+                        try? await Task.sleep(until: min(lastTrigger + Self.debounce, latest), clock: .continuous)
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                handled = triggers
                 let advance: ProductConversationReadAdvance = isOpening ? .acknowledged : .observed
                 isOpening = false
                 await attempt(advance)
-                try? await Task.sleep(for: Self.interval)
-                // Cancelled: `task` is no longer this one.
                 guard !Task.isCancelled else { return }
-            } while triggeredAgain
+            } while triggers != handled
             task = nil
         }
     }

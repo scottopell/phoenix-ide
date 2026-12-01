@@ -14,14 +14,15 @@ final class ReadCursorTests: XCTestCase {
     private var screen: Screen!
     private var window: UIWindow?
     private var previousDirectory: URL!
-    private var previousInterval: Duration!
+    private var previousTiming: (debounce: Duration, floor: Duration)!
 
     override func setUp() async throws {
         previousDirectory = DiskStore.baseDirectory
-        previousInterval = ReadCursor.interval
+        previousTiming = (ReadCursor.debounce, ReadCursor.floor)
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-read-cursor-\(UUID().uuidString)")
-        ReadCursor.interval = .milliseconds(20)
+        ReadCursor.debounce = .milliseconds(20)
+        ReadCursor.floor = .milliseconds(100)
         UserDefaults.standard.removeObject(forKey: coordinatorKey)
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
         server = try await ReadServer.start()
@@ -35,7 +36,8 @@ final class ReadCursorTests: XCTestCase {
         model = nil
         server.stop()
         DiskStore.baseDirectory = previousDirectory
-        ReadCursor.interval = previousInterval
+        ReadCursor.debounce = previousTiming.debounce
+        ReadCursor.floor = previousTiming.floor
         UserDefaults.standard.removeObject(forKey: coordinatorKey)
     }
 
@@ -46,7 +48,10 @@ final class ReadCursorTests: XCTestCase {
 
     /// Pushes the conversations in order and waits for the last one's init event.
     @discardableResult
-    private func open(_ rows: String..., phase: ScenePhase = .active) async throws -> ConversationSession {
+    private func open(
+        _ rows: String..., phase: ScenePhase = .active,
+        until ready: (ConversationSession) -> Bool = { $0.showsLatest }
+    ) async throws -> ConversationSession {
         screen = Screen()
         screen.phase = phase
         let scene = try XCTUnwrap(
@@ -58,7 +63,7 @@ final class ReadCursorTests: XCTestCase {
         for row in rows {
             screen.path.append(row)
             let session = try XCTUnwrap(model.session(for: row))
-            await eventually("\(row) shows its latest message") { session.showsLatest }
+            await eventually("\(row) is ready") { ready(session) }
         }
         let session = try XCTUnwrap(model.session(for: rows[rows.count - 1]))
         XCTAssertNil(session.conversation?.product_conversation_id)
@@ -202,6 +207,30 @@ final class ReadCursorTests: XCTestCase {
         XCTAssertEqual(server.advances, [])
     }
 
+    func testALiveStreamWithoutItsSnapshotSendsNothing() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        server.holdsInit = true
+        try makeModel()
+        try await open("X", until: { $0.connection == .live })
+        await model.refreshList()
+        await settle()
+        XCTAssertEqual(server.advances, [])
+        server.holdsInit = false
+        await assertAcknowledgedOnce("product-X")
+    }
+
+    func testAListFromTheServerConfiguredBeforeSendsNothing() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        try makeModel()
+        server.holdsList = true
+        try await open("X")
+        await eventually("the list was asked for") { self.server.heldLists > 0 }
+        model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
+        server.holdsList = false
+        await settle()
+        XCTAssertEqual(server.advances, [])
+    }
+
     // MARK: Not on screen
 
     func testDismissingDuringTheListFetchSendsNothing() async throws {
@@ -323,17 +352,91 @@ final class ReadCursorTests: XCTestCase {
         XCTAssertEqual(sent, [.acknowledged, .observed])
     }
 
-    func testAttemptsAreAtLeastAnIntervalApart() async {
-        ReadCursor.interval = .seconds(60)
+    /// Opened, then one later message, `wait` before leaving the screen.
+    private func attempts(
+        debounce: Duration, leavingAfter wait: Duration
+    ) async -> [ProductConversationReadAdvance] {
+        ReadCursor.debounce = debounce
+        ReadCursor.floor = .seconds(60)
         let cursor = ReadCursor()
-        var attempts = 0
+        var sent: [ProductConversationReadAdvance] = []
         cursor.appeared()
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        await eventually("the opening attempt") { sent.count == 1 }
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        try? await Task.sleep(for: wait)
+        cursor.disappeared()
+        await settle()
+        return sent
+    }
+
+    func testAMessageIsReadOnceItsDebounceHasPassedThoughTheFloorHasNot() async {
+        let sent = await attempts(debounce: .milliseconds(20), leavingAfter: .seconds(1))
+        XCTAssertEqual(sent, [.acknowledged, .observed])
+    }
+
+    func testLeavingBeforeTheDebounceSendsNothingAfterwards() async {
+        let sent = await attempts(debounce: .milliseconds(400), leavingAfter: .milliseconds(1))
+        XCTAssertEqual(sent, [.acknowledged])
+    }
+
+    func testSustainedTrafficIsReadAtTheFloorWithoutWaitingForQuiet() async {
+        ReadCursor.debounce = .seconds(60)
+        ReadCursor.floor = .milliseconds(200)
+        let cursor = ReadCursor()
+        var sent = 0
+        cursor.appeared()
+        cursor.trigger(rowId: "X") { _ in sent += 1 }
+        await eventually("the opening attempt") { sent == 1 }
+        cursor.trigger(rowId: "X") { _ in sent += 1 }
+        await eventually("an attempt at the floor") { sent == 2 }
+        cursor.disappeared()
+    }
+
+    func testABurstIsOneAttempt() async {
+        ReadCursor.debounce = .seconds(60)
+        ReadCursor.floor = .seconds(60)
+        let cursor = ReadCursor()
+        var sent = 0
+        cursor.appeared()
+        cursor.trigger(rowId: "X") { _ in sent += 1 }
+        await eventually("the opening attempt") { sent == 1 }
         for _ in 0..<5 {
-            cursor.trigger(rowId: "X") { _ in attempts += 1 }
+            cursor.trigger(rowId: "X") { _ in sent += 1 }
             try? await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(sent, 1)
         cursor.disappeared()
+    }
+
+    func testAnAttemptCancelledBeforeItRanLeavesTheOpeningUnspent() async {
+        let cursor = ReadCursor()
+        var sent: [ProductConversationReadAdvance] = []
+        cursor.appeared()
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        cursor.stop()
+        await settle()
+        XCTAssertEqual(sent, [])
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        await settle()
+        XCTAssertEqual(sent, [.acknowledged])
+    }
+
+    func testAnotherRowIsAnOpeningOfItsOwnAndCancelsWhatWaited() async {
+        ReadCursor.debounce = .milliseconds(200)
+        ReadCursor.floor = .seconds(60)
+        let cursor = ReadCursor()
+        var sent: [String] = []
+        func trigger(_ row: String) {
+            cursor.trigger(rowId: row) { sent.append("\(row) \($0.rawValue)") }
+        }
+        cursor.appeared()
+        trigger("X")
+        await eventually("X opened") { sent.count == 1 }
+        trigger("X")
+        trigger("Y")
+        await settle()
+        XCTAssertEqual(sent, ["X acknowledged", "Y acknowledged"])
     }
 
     func testATriggerOffScreenDoesNothing() async {
@@ -404,6 +507,8 @@ private final class ReadServer: @unchecked Sendable {
     private var storedProducts: [(id: String, row: String, root: String)] = []
     private var storedCoordinator: (id: String, row: String)?
     private var storedHoldsList = false
+    private var storedHoldsInit = false
+    private var heldStreams: [(NWConnection, String)] = []
     private var storedFailsAdvances = false
     private var held: [NWConnection] = []
     private var storedAdvances: [String] = []
@@ -412,6 +517,19 @@ private final class ReadServer: @unchecked Sendable {
     var products: [(id: String, row: String, root: String)] {
         get { lock.withLock { storedProducts } }
         set { lock.withLock { storedProducts = newValue } }
+    }
+
+    /// While set, streams open without sending their init event.
+    var holdsInit: Bool {
+        get { lock.withLock { storedHoldsInit } }
+        set {
+            let waiting: [(NWConnection, String)] = lock.withLock {
+                storedHoldsInit = newValue
+                defer { if !newValue { heldStreams = [] } }
+                return newValue ? [] : heldStreams
+            }
+            for (connection, row) in waiting { sendInit(connection, row) }
+        }
     }
 
     /// While set, list requests wait for their answer.
@@ -501,13 +619,14 @@ private final class ReadServer: @unchecked Sendable {
             guard let coordinator else { return finish(connection, "404 Not Found", "{}") }
             finish(connection, "200 OK", #"{"conversation":{"id":"\#(coordinator.row)"}}"#)
         case ("GET", 4, "stream"):
-            let event = """
-            {"type":"init","sequence_id":0,"conversation":{"id":"\(path[2])","state":{"type":"idle"}},"messages":[],\
-            "agent_working":false,"presentation_mode":"idle","last_sequence_id":0,"pending_anchor_sequence_id":0,\
-            "pending_events":[],"pending_truncated":false,"transcript_generation":1,"transcript_coverage":"complete"}
-            """
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: init\ndata: \(event)\n\n"
-            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in })
+            // The comment gets the headers' bytes to the client at once.
+            let opening = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: open\n\n"
+            connection.send(content: Data(opening.utf8), completion: .contentProcessed { _ in })
+            let holds: Bool = lock.withLock {
+                if storedHoldsInit { heldStreams.append((connection, path[2])) }
+                return storedHoldsInit
+            }
+            if !holds { sendInit(connection, path[2]) }
         case ("POST", 4, "read"):
             let kind = body.contains("acknowledged") ? "acknowledged" : "observed"
             lock.withLock { storedAdvances.append("\(path[2]) \(kind)") }
@@ -516,6 +635,16 @@ private final class ReadServer: @unchecked Sendable {
         default:
             finish(connection, "503 Service Unavailable", "{}")
         }
+    }
+
+    private func sendInit(_ connection: NWConnection, _ row: String) {
+        let event = """
+        {"type":"init","sequence_id":0,"conversation":{"id":"\(row)","state":{"type":"idle"}},"messages":[],\
+        "agent_working":false,"presentation_mode":"idle","last_sequence_id":0,"pending_anchor_sequence_id":0,\
+        "pending_events":[],"pending_truncated":false,"transcript_generation":1,"transcript_coverage":"complete"}
+        """
+        connection.send(
+            content: Data("event: init\ndata: \(event)\n\n".utf8), completion: .contentProcessed { _ in })
     }
 
     private func finish(_ connection: NWConnection, _ status: String, _ body: String) {
