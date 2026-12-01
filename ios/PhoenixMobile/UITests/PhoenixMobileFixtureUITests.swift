@@ -486,10 +486,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     private func reveal(_ target: XCUIElement, in cardID: String) -> Bool {
         let card = app.scrollViews.containing(.any, identifier: cardID).firstMatch
+        // Not at the edge: on iOS 26 a drag there takes hold of the scroll indicator
+        // once it shows, and takes the content back.
         for _ in 0..<12 {
             if target.exists && target.isHittable { return true }
-            let start = card.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.8))
-            let end = card.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.2))
+            let start = card.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.8))
+            let end = card.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.2))
             start.press(forDuration: 0.05, thenDragTo: end)
         }
         return target.exists && target.isHittable
