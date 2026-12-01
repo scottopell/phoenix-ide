@@ -182,19 +182,39 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("live") { session.showsLatest }
     }
 
-    func testAnUnansweredAttemptEndsAndTheNextMayTakeLonger() async throws {
+    func testAnUnansweredAttemptEndsByItself() async throws {
         let session = try await open()
         session.setOpenDeadlineForTesting(0.5)
         model.backgrounded()
         server.stalls = 2
+        server.forget()
         model.foregrounded()
-        await eventually("longer") { session.openDeadline == 1 }
-        // A return does not start it over.
+        await eventually("live") { session.showsLatest }
+        XCTAssertEqual(server.count("/stream"), 3)
+    }
+
+    /// Left on one network, home on another: the attempt that is stuck on the first
+    /// ends, and nothing it waited for is waited for again.
+    func testAReturnAndAMoveEachLeaveAnAttemptThatIsStuck() async throws {
+        let session = try await open()
+        session.setOpenDeadlineForTesting(3_600)
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        model.backgrounded()
+        server.stalls = 1
+        server.forget()
+        model.foregrounded()
+        await eventually("stuck") { self.server.count("/stream") == 1 }
         model.backgrounded()
         model.foregrounded()
-        XCTAssertEqual(session.openDeadline, 1)
-        await eventually("live") { session.showsLatest }
-        XCTAssertEqual(session.openDeadline, ConversationSession.firstOpenDeadline)
+        await eventually("live after a return") { session.showsLatest }
+
+        model.backgrounded()
+        server.stalls = 1
+        server.forget()
+        model.foregrounded()
+        await eventually("stuck") { self.server.count("/stream") == 1 }
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("live after a move") { session.showsLatest }
     }
 }
 

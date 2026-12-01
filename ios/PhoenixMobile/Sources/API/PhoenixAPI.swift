@@ -229,8 +229,8 @@ struct PhoenixAPI: Sendable {
         let streamConfig = URLSessionConfiguration.default
         // timeoutIntervalForRequest is an idle timeout for streaming bodies
         // (it resets whenever bytes arrive). The server sends SSE keep-alive
-        // comments, so 90s of silence means the connection is dead.
-        streamConfig.timeoutIntervalForRequest = 90
+        // comments every 15 s, so 45 s of silence means the connection is dead.
+        streamConfig.timeoutIntervalForRequest = 45
         streamConfig.timeoutIntervalForResource = .infinity
         streamConfig.waitsForConnectivity = false
         self.streamSession = URLSession(
@@ -664,6 +664,7 @@ struct PhoenixAPI: Sendable {
     /// `URLSession.bytes` returns with the first byte of the body, not with the
     /// headers: a conversation's stream starts with its snapshot, the events
     /// stream with a keep-alive after 15 s.
+    static let streamOpenDeadline: TimeInterval = 20
     static let eventStreamOpenDeadline: TimeInterval = 25
 
     /// Requests from now on use new connections: the network has changed, or may have
@@ -692,7 +693,7 @@ struct PhoenixAPI: Sendable {
     func openProductConversationEventStream() async throws -> URLSession.AsyncBytes {
         var req = try request(path: "api/product-conversations/events")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 90
+        req.timeoutInterval = 45
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, response) = try await openBytes(for: req, within: Self.eventStreamOpenDeadline)
@@ -717,7 +718,7 @@ struct PhoenixAPI: Sendable {
     ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         var req = try request(path: "api/conversations/\(conversationId)/stream")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 90
+        req.timeoutInterval = 45
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, response) = try await openBytes(for: req, within: deadline)

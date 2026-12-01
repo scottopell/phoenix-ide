@@ -147,7 +147,6 @@ that is open but has sent no byte of its body cannot be told from one that is no
 
 WHEN the server does not answer a stream request within a bounded time
 THE SYSTEM SHALL abandon the attempt and reconnect as after a drop
-AND, until an attempt succeeds, allow the next one longer, up to a maximum
 
 WHEN a stream attempt is abandoned for a newer one, or paused
 THE SYSTEM SHALL NOT report a lost connection on its account
