@@ -23,3 +23,13 @@ Catalog the Markdown grammar Phoenix emits, then create numbered leaf tasks for 
 ## Out of scope
 
 File browsing and line-level prose comments.
+
+## Leaves (one PR each)
+
+- (a) Parser: `crates/phoenix-markdown` (ADR 312), its C boundary, and the Swift rows built from it, with golden `block_index` tables.
+- (b) Blocks, lists, code, links and selection views.
+- (c) Tables.
+- (d) Disclosures, REQ-CONV-025 in full. Until then every `<details>` shows as source.
+- (e) Streaming tail.
+
+Merging any view leaf waits for the user's device scroll gate. 42005 is blocked on all leaves, because (d) changes `block_index`.

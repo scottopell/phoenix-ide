@@ -6823,6 +6823,13 @@ html * {
   font-size: 13px;
 }
 
+.cp-results-note {
+  padding: 6px 16px;
+  border-top: 1px solid var(--border-color);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .cp-result-group {
   /* Group wrapper */
 }

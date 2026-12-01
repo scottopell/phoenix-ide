@@ -102,6 +102,53 @@ final class ConversationListStateTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(badge.map { $0 % with.width }.max()), with.width - 1)
     }
 
+    func testAClosedRowLooksReadWhateverItsReadState() throws {
+        func render(archived: Bool?, _ state: ProductConversationReadState) throws -> [UInt8] {
+            var conversation = try XCTUnwrap(FixtureListRow.all.first).conversation
+            conversation.archived = archived
+            return try Bitmap(
+                ConversationRow(conversation: conversation, readState: state)
+                    .frame(width: 320)
+                    .background(.white),
+                scale: 2).bytes
+        }
+        for state in [ProductConversationReadState.unread(.newActivity), .unread(.marked)] {
+            XCTAssertEqual(try render(archived: true, state), try render(archived: true, .read))
+            XCTAssertNotEqual(try render(archived: false, state), try render(archived: false, .read))
+            XCTAssertNotEqual(try render(archived: nil, state), try render(archived: nil, .read))
+        }
+    }
+
+    func testOnlyAClosedConversationCannotBeUnread() throws {
+        var conversation = try XCTUnwrap(FixtureListRow.all.first).conversation
+        for (archived, expected) in [(true, false), (false, true), (nil, true)] as [(Bool?, Bool)] {
+            conversation.archived = archived
+            XCTAssertEqual(conversation.canBeUnread, expected)
+        }
+    }
+
+    func testAClosedRowIsNotSpokenAsUnread() throws {
+        func spoken(archived: Bool?) throws -> String {
+            var conversation = try XCTUnwrap(FixtureListRow.all.first { $0.id == "idle" }).conversation
+            conversation.archived = archived
+            return ConversationRow(conversation: conversation, readState: .unread(.newActivity)).spokenLabel
+        }
+        XCTAssertEqual(try spoken(archived: true), "Idle, Tidy the fixtures")
+        XCTAssertEqual(try spoken(archived: false), "Idle, Tidy the fixtures, New activity")
+        XCTAssertEqual(try spoken(archived: nil), "Idle, Tidy the fixtures, New activity")
+    }
+
+    func testAClosedRowHasNoReadSwipe() throws {
+        func target(archived: Bool?) throws -> String? {
+            var conversation = try XCTUnwrap(FixtureListRow.all.first { $0.id == "idle" }).conversation
+            conversation.archived = archived
+            return ConversationListView.readSwipeTarget(for: conversation)
+        }
+        XCTAssertNil(try target(archived: true))
+        XCTAssertEqual(try target(archived: false), "pc-idle")
+        XCTAssertEqual(try target(archived: nil), "pc-idle")
+    }
+
     // MARK: - Appearance
 
     func testEveryIndicatorHasADistinctSilhouette() throws {
@@ -164,7 +211,7 @@ final class ConversationListStateTests: XCTestCase {
 struct Bitmap {
     let width: Int
     let height: Int
-    private let bytes: [UInt8]
+    let bytes: [UInt8]
 
     init(_ view: some View, scale: CGFloat) throws {
         let renderer = ImageRenderer(content: view)

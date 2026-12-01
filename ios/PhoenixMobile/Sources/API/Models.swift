@@ -76,6 +76,10 @@ struct Conversation: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     var isCoordinator: Bool { runtime_role == "coordinator" }
 
+    /// A closed conversation is never unread, whatever read state the server has
+    /// for it (REQ-IOS-023).
+    var canBeUnread: Bool { archived != true }
+
     func adopting(_ identity: String, source: String?) -> Conversation {
         var copy = self
         copy.product_conversation_id = identity

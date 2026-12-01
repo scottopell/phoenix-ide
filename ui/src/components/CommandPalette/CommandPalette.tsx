@@ -20,6 +20,7 @@ import {
   notifyProductConversationListMayHaveChanged,
 } from '../../notifications';
 import { computeChainRoots } from '../../utils/chains';
+import { useProductConversationHistory, useProductConversationList } from '../../conversation/productConversationList';
 import { useFocusScope } from '../../hooks/useFocusScope';
 import { useIsDesktop } from '../../hooks/useMediaQuery';
 import { activeConversationFileRoot } from './fileRoot';
@@ -43,6 +44,8 @@ function decodeRouteSegment(segment: string): string {
 export function CommandPalette({ conversations, productConversations = [], activeConversation }: CommandPaletteProps) {
   const [state, setState] = useState<PaletteState>(initialState);
   const isDesktop = useIsDesktop();
+  useProductConversationHistory(state.status === 'open');
+  const { historyFresh, historyLoaded, error: listError } = useProductConversationList();
   const navigate = useNavigate();
   const location = useLocation();
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -231,6 +234,12 @@ export function CommandPalette({ conversations, productConversations = [], activ
   const searchMode = state.status === 'open' ? state.mode : null;
   const searchScope = state.status === 'open' ? state.scope : null;
   const searchQuery = state.status === 'open' ? state.query : null;
+  const searchQueryRef = useRef(searchQuery);
+  const hoverIndexRef = useRef(hoverIndex);
+  useEffect(() => {
+    searchQueryRef.current = searchQuery;
+    hoverIndexRef.current = hoverIndex;
+  });
 
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -266,6 +275,13 @@ export function CommandPalette({ conversations, productConversations = [], activ
           eligibleSources.map(source => source.search(query, controller.signal))
         );
 
+        // Closed conversations may have arrived while this search ran.
+        const searched = eligibleSources.findIndex(source => source.id === 'conversations');
+        const latest = sourcesRef.current.find(source => source.id === 'conversations');
+        if (searched >= 0 && latest && latest !== eligibleSources[searched]) {
+          allResults[searched] = await latest.search(query, controller.signal);
+        }
+
         if (!controller.signal.aborted) {
           setState(prev => transition(prev, { type: 'SET_RESULTS', results: allResults.flat() }, actionsRef.current));
         }
@@ -287,6 +303,24 @@ export function CommandPalette({ conversations, productConversations = [], activ
       searchAbortRef.current?.abort();
     };
   }, [isOpen, searchMode, searchScope, searchQuery]);
+
+  // Closed conversations that arrive after the search settled join its results;
+  // the other sources are not asked again and the highlighted item stays.
+  useEffect(() => {
+    if (!isOpen || !historyFresh || searchMode !== 'search' || searchScope === 'conversation-content') return;
+    const source = sourcesRef.current.find(candidate => candidate.id === 'conversations');
+    if (!source) return;
+    const controller = new AbortController();
+    void Promise.resolve(source.search(searchQueryRef.current ?? '', controller.signal)).then((results) => {
+      if (controller.signal.aborted) return;
+      const hoverIndex = hoverIndexRef.current;
+      setState(prev => transition(prev, {
+        type: 'REPLACE_SOURCE_RESULTS', sourceId: 'conversations', results, hoverIndex,
+      }, actionsRef.current));
+      setHoverIndex(null);
+    });
+    return () => controller.abort();
+  }, [isOpen, historyFresh, searchMode, searchScope]);
 
   // Global Cmd/Ctrl+P shortcut (REQ-CP-001)
   useEffect(() => {
@@ -424,6 +458,15 @@ export function CommandPalette({ conversations, productConversations = [], activ
           onHover={handleHover}
           onClick={handleClick}
         />
+        {state.mode === 'search' && state.scope !== 'conversation-content' && !historyFresh && (
+          <div className="cp-results-note" role="status">
+            {listError === null
+              ? 'Loading closed conversations…'
+              : historyLoaded
+                ? `Closed conversations may be out of date — ${listError}`
+                : `Closed conversations couldn't be loaded — ${listError}`}
+          </div>
+        )}
       </div>
     </div>
   );
