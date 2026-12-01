@@ -89,6 +89,8 @@ Integration harnesses shall use randomized virtual machines or containers, units
 
 Published releases shall provide checksummed `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries in addition to supported macOS assets, and release candidate selection shall reject an asset whose target, checksum, version, or embedded commit does not match the selected release.
 
+Apple Silicon is the only macOS architecture with published releases. On an Intel Mac, a published-release deployment for any tag or `latest` shall refuse with that reason before resolving the release, claiming deployment state, or changing the installation.
+
 ### REQ-PD-018 — Withdrawn macOS deployment route
 
 Withdrawn; this ID is reserved and grants no deployment or recovery guarantee. See ADR-230.

@@ -1571,6 +1571,58 @@ describe('ConversationPage context exhausted handoff', () => {
   });
 });
 
+describe('ConversationPage continued handoff before its exact state arrives', () => {
+  const full = { type: 'context_exhausted', summary: 'Generated summary' } as const;
+  const listed = { type: 'context_exhausted' } as const;
+  const continued = (state: NonNullable<Conversation['state']>, updatedAt = '2026-11-01T00:00:00Z') => makeConversation({
+    state, continued_in_conv_id: 'successor-1', updated_at: updatedAt,
+  });
+  const load = (store: ConversationStore) => act(() => {
+    const conversation = continued(full);
+    store.dispatch(conversation.slug, {
+      type: 'set_initial_data', conversationId: conversation.id, conversation,
+      messages: [{ ...historyMessage, conversation_id: conversation.id }], phase: full,
+      contextWindow: { used: 0 }, transcriptGeneration: 1,
+    });
+  });
+  const expectNoHandoff = () => {
+    expect(screen.queryByText('Generated summary')).not.toBeInTheDocument();
+    expect(screen.queryByText(/No generated summary is ready/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('continuation-link')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('context-exhausted-handoff')).not.toBeInTheDocument();
+  };
+  // Cmd-K and links open the page itself; history and products embed it read-only.
+  const entries = [['opened from Cmd-K or a link', true], ['embedded in history', false]] as const;
+
+  it.each(entries)('loads then shows when a listed state is all it has: %s', async (_, mutationEnabled) => {
+    const { store } = renderPage(continued(listed), undefined, '', '/c', false, [historyMessage], mutationEnabled);
+    expect(await screen.findByText('Loading handoff…')).toBeInTheDocument();
+    expectNoHandoff();
+    expect(api.continueConversation).not.toHaveBeenCalled();
+    load(store);
+    expect(await screen.findByText('Generated summary')).toBeInTheDocument();
+    expect(screen.queryByText('Loading handoff…')).not.toBeInTheDocument();
+  });
+
+  it.each(entries)('keeps showing it when a list poll refreshes the row: %s', async (_, mutationEnabled) => {
+    const { store } = renderPage(continued(full), undefined, '', '/c', false, [historyMessage], mutationEnabled);
+    expect(await screen.findByText('Generated summary')).toBeInTheDocument();
+    act(() => { store.upsertSnapshots([continued(listed, '2099-01-01T00:00:00Z')]); });
+    expect(screen.getByText('Generated summary')).toBeInTheDocument();
+    expect(screen.queryByText('Loading handoff…')).not.toBeInTheDocument();
+  });
+
+  it('does not take a transcript state from a list row', () => {
+    const store = new ConversationStore();
+    const row = continued(listed);
+    store.upsertSnapshots([row]);
+    expect(store.getSnapshot(row.slug).phase).toEqual({ type: 'idle' });
+    load(store);
+    store.upsertSnapshots([continued(listed, '2099-01-01T00:00:00Z')]);
+    expect(store.getSnapshot(row.slug).phase).toEqual(full);
+  });
+});
+
 describe('ConversationPage archived read-only rendering', () => {
   it('keeps archived error conversations free of work actions', async () => {
     renderPage(makeConversation({

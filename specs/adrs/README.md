@@ -65,6 +65,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [305](305_compact-annotations-use-a-chip-and-sheet.md) | Compact annotations use a chip and sheet | Accepted; partially supersedes 255; partially superseded by 311 | REQ-PF-019 |
 | [306](306_question-resolutions-are-a-persisted-relation.md) | Question resolutions are a persisted relation | Accepted | REQ-AUQ-014, REQ-CONV-023, REQ-CONV-026, REQ-CONV-007; `question_resolutions`, `AwaitingUserResponse` |
 | [308](308_browser-launches-are-bound-to-their-owner.md) | Browser launches are bound to their owner | Accepted | REQ-BROWSER-000–001 |
+| [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
 | [313](313_task-approval-performs-no-git-operations.md) | Task approval performs no Git operations | Accepted; supersedes approval-time Git in 023 | REQ-PROJ-004/006, REQ-BED-028/046, REQ-TAT-003/006 |
 | [330](330_pool-flight-record-is-independent-of-the-database-and-runtime.md) | The pool flight record is independent of the database and the runtime | Proposed | REQ-DEPLOY-007a, REQ-DEPLOY-007b, REQ-DEPLOY-007e |
 | [333](333_a-settlement-may-wait-again-for-a-connection.md) | A settlement may wait again for a connection it never got | Proposed | REQ-DWF-043 |
