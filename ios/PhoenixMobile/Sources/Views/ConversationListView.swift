@@ -214,6 +214,12 @@ struct ConversationListView: View {
         }
     }
 
+    /// The ProductConversation a row's leading swipe marks read or unread, if it
+    /// has that swipe.
+    static func readSwipeTarget(for conversation: Conversation) -> String? {
+        conversation.canBeUnread ? conversation.product_conversation_id : nil
+    }
+
     @ViewBuilder
     private var list: some View {
         if Self.ordinaryRows(from: model.listStore.conversations, coordinatorConversationId: model.coordinatorConversationId).isEmpty {
@@ -264,9 +270,7 @@ struct ConversationListView: View {
                     }
                     .accessibilityIdentifier("conversationList.row.\(conversation.aggregateIdentity)")
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        if conversation.canBeUnread,
-                           let productConversationId = conversation.product_conversation_id
-                        {
+                        if let productConversationId = Self.readSwipeTarget(for: conversation) {
                             let unread = model.listStore.readState(forAggregateId: productConversationId) != .read
                             Button {
                                 Task { await model.setUnread(!unread, productConversationId: productConversationId) }
@@ -358,14 +362,18 @@ struct ConversationRow: View {
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Self.accessibilityLabel(
+        .accessibilityLabel(spokenLabel)
+    }
+
+    var spokenLabel: String {
+        Self.accessibilityLabel(
             state: .resolve(
                 presentationMode: conversation.presentation_mode,
                 requiresAction: conversation.requires_action ?? false,
                 stateType: conversation.stateType),
             title: displayTitle,
             unread: shownReadState.unreadReason,
-            pr: cachedPr))
+            pr: cachedPr)
     }
 
     static func accessibilityLabel(

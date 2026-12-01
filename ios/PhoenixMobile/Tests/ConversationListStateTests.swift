@@ -127,6 +127,28 @@ final class ConversationListStateTests: XCTestCase {
         }
     }
 
+    func testAClosedRowIsNotSpokenAsUnread() throws {
+        func spoken(archived: Bool?) throws -> String {
+            var conversation = try XCTUnwrap(FixtureListRow.all.first { $0.id == "idle" }).conversation
+            conversation.archived = archived
+            return ConversationRow(conversation: conversation, readState: .unread(.newActivity)).spokenLabel
+        }
+        XCTAssertEqual(try spoken(archived: true), "Idle, Tidy the fixtures")
+        XCTAssertEqual(try spoken(archived: false), "Idle, Tidy the fixtures, New activity")
+        XCTAssertEqual(try spoken(archived: nil), "Idle, Tidy the fixtures, New activity")
+    }
+
+    func testAClosedRowHasNoReadSwipe() throws {
+        func target(archived: Bool?) throws -> String? {
+            var conversation = try XCTUnwrap(FixtureListRow.all.first { $0.id == "idle" }).conversation
+            conversation.archived = archived
+            return ConversationListView.readSwipeTarget(for: conversation)
+        }
+        XCTAssertNil(try target(archived: true))
+        XCTAssertEqual(try target(archived: false), "pc-idle")
+        XCTAssertEqual(try target(archived: nil), "pc-idle")
+    }
+
     // MARK: - Appearance
 
     func testEveryIndicatorHasADistinctSilhouette() throws {
