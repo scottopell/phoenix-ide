@@ -296,7 +296,10 @@ class WrapperTests(unittest.TestCase):
             if os.environ.get("FAKE_HANG"):
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-                pathlib.Path(os.environ["FAKE_PIDS"]).write_text(json.dumps([os.getpid(), child.pid]))
+                pids = pathlib.Path(os.environ["FAKE_PIDS"])
+                partial = pids.with_name(pids.name + ".tmp")
+                partial.write_text(json.dumps([os.getpid(), child.pid]))
+                partial.replace(pids)
                 time.sleep(60)
             if os.environ.get("FAKE_SIGNAL"):
                 os.kill(os.getpid(), int(os.environ["FAKE_SIGNAL"]))
