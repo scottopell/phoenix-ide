@@ -69,7 +69,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [331](331_opening-history-does-not-read-all-of-it.md) | Opening history does not read all of it | Accepted | REQ-API-030/034, REQ-CONV-023 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
-| [338](338_retire-retained-close-attempt-records.md) | Retire retained Close attempt records | Proposed | REQ-GR-015, REQ-WL-002c, REQ-BED-031B, REQ-BED-032, REQ-DWF-CHAT-015, REQ-CR-018 |
+| [338](338_retire-retained-close-attempt-records.md) | Retire retained Close attempt records | Accepted | REQ-GR-015, REQ-WL-002c, REQ-BED-031B, REQ-BED-032, REQ-DWF-CHAT-015, REQ-CR-018 |
 | [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
 | [335](335_accepting-a-submission-answers-its-call.md) | Accepting a submission answers its call | Accepted | REQ-SA-003 |
 | [337](337_startup-repairs-newest-rounds.md) | Startup repairs newest rounds | Accepted | REQ-BED-007, REQ-SA-003 |

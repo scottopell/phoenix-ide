@@ -1,6 +1,6 @@
 # ADR-338: Retire retained Close attempt records
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-01
 - **Affects:** REQ-GR-015, REQ-WL-002c, REQ-BED-031B, REQ-BED-032, REQ-DWF-CHAT-015, REQ-CR-018; the Close attempt schema
 
