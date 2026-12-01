@@ -28,7 +28,11 @@ pub(crate) async fn hydrate(
     .fetch_all(&mut *connection)
     .await?;
 
-    let mut files = files_by_message(connection, messages).await?;
+    let with_files = messages
+        .iter()
+        .filter(|message| may_have_files(message.message_type))
+        .map(|message| message.message_id.as_str());
+    let mut files = files_by_message(connection, with_files).await?;
     let mut images = HashMap::<String, Vec<ImageData>>::new();
     for row in image_rows {
         let (message_id, image) = image_from_row(&row)?;
@@ -38,33 +42,15 @@ pub(crate) async fn hydrate(
     Ok(())
 }
 
-/// [`hydrate`] without reading image data, for readers of the index text, which
-/// does not contain it.
-pub(crate) async fn hydrate_files(
-    connection: &mut SqliteConnection,
-    messages: &mut [Message],
-) -> DbResult<()> {
-    let mut files = files_by_message(connection, messages).await?;
-    attach(messages, &mut files, &mut HashMap::new());
-    Ok(())
+pub(crate) fn may_have_files(kind: crate::MessageType) -> bool {
+    matches!(kind, crate::MessageType::User | crate::MessageType::Skill)
 }
 
-fn may_have_files(message: &Message) -> bool {
-    matches!(
-        message.message_type,
-        crate::MessageType::User | crate::MessageType::Skill
-    )
-}
-
-async fn files_by_message(
+pub(crate) async fn files_by_message(
     connection: &mut SqliteConnection,
-    messages: &[Message],
+    message_ids: impl Iterator<Item = &str>,
 ) -> DbResult<HashMap<String, Vec<FileAttachment>>> {
-    let ids = messages
-        .iter()
-        .filter(|message| may_have_files(message))
-        .map(|message| message.message_id.as_str())
-        .collect::<Vec<_>>();
+    let ids = message_ids.collect::<Vec<_>>();
     let ids = serde_json::to_string(&ids).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
     let rows = sqlx::query(
         "SELECT attachment.message_id, attachment.original_name, attachment.media_type,
@@ -86,14 +72,14 @@ async fn files_by_message(
     Ok(files)
 }
 
-fn attach(
+pub(crate) fn attach(
     messages: &mut [Message],
     files: &mut HashMap<String, Vec<FileAttachment>>,
     images: &mut HashMap<String, Vec<ImageData>>,
 ) {
     for message in messages
         .iter_mut()
-        .filter(|message| may_have_files(message))
+        .filter(|message| may_have_files(message.message_type))
     {
         message.content.set_attachments(
             images.remove(&message.message_id).unwrap_or_default(),

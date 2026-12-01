@@ -36,7 +36,8 @@ startup rebuilds, and a check against `docsize` would accept a row whose text is
 
 ## Consequences
 
-- **Positive:** memory is bounded by one page, and a message that matches costs no transaction
+- **Positive:** memory is bounded by one page of at most 250 messages and 8 MiB of stored
+  content, or one larger message, and a message that matches costs no transaction
   of its own.
 - **Positive:** image data is not read; the index text does not contain it.
 - **Negative:** every start still reads all message content and the whole text table.

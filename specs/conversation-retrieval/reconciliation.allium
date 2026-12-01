@@ -18,6 +18,7 @@ entity Reconciliation {
 config {
     prune_page_limit: Integer = 128
     message_page_limit: Integer = 250
+    message_page_bytes: Integer = 8388608
     locator_page_limit: Integer = 2000
 }
 
@@ -161,7 +162,10 @@ contract ReconciliationOperations {
         -- The locator check reads both tables in pages of at most
         -- config.locator_page_limit locators. The message pass reads pages of at
         -- most config.message_page_limit messages in row order, up to a boundary
-        -- fixed when the pass starts, and retains no message across pages. A page
+        -- fixed when the pass starts, and retains no message across pages. A page's
+        -- stored content and display data total at most config.message_page_bytes,
+        -- unless its first message alone is larger: it then holds that message only.
+        -- Text is decoded and compared off the async workers. A page
         -- is compared in one read snapshot: source text, attached files, and every
         -- index row with whether its physical row exists. A message matches only
         -- with exactly one index row, present physically, of the current text.
@@ -181,7 +185,7 @@ contract ReconciliationOperations {
     @invariant MutationAuthority
         -- The orchestration obtains and retains authority through each mutation
         -- unit: locator repair, one message, or pruning. Authority is also required
-        -- after each compared page. Denial fails the attempt.
+        -- after each compared page and each page of locators. Denial fails the attempt.
 
     @invariant TruthfulDiagnostic
         -- Authenticated diagnostics read only the in-memory status, phase and count.

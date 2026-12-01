@@ -105,12 +105,21 @@ async fn pages_seek_to_their_start_instead_of_reading_what_came_before() {
     for (sql, seek) in [
         (
             MESSAGE_PAGE_SQL,
-            "SEARCH messages USING INTEGER PRIMARY KEY",
+            "SEARCH messages USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)",
         ),
         (
             LOCATOR_PAGE_SQL,
-            "SEARCH message_fts_rows USING INTEGER PRIMARY KEY",
+            "SEARCH message_fts_rows USING INTEGER PRIMARY KEY (rowid>?)",
         ),
+        (
+            SIZE_PAGE_SQL,
+            "SEARCH messages USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)",
+        ),
+        (
+            INDEXED_SQL,
+            "SEARCH r USING INDEX idx_message_fts_rows_message_id",
+        ),
+        (INDEXED_SQL, "SCAN f VIRTUAL TABLE INDEX 0:="),
         // FTS5 names its rowid bounds in the index string: `>` then `<`.
         (PHYSICAL_PAGE_SQL, "VIRTUAL TABLE INDEX 0:><"),
     ] {
@@ -265,7 +274,10 @@ async fn locator_check_sees_one_sided_rows_anywhere_and_accepts_matching_sets() 
         }
         let retriever = db.fts_retriever();
         assert!(
-            !retriever.locator_repair_required().await.unwrap(),
+            !retriever
+                .locator_repair_required(&mut || Ok(()))
+                .await
+                .unwrap(),
             "{count}"
         );
         for (table, column, rowid) in [
@@ -285,7 +297,10 @@ async fn locator_check_sees_one_sided_rows_anywhere_and_accepts_matching_sets() 
                 .unwrap();
             drop(connection);
             assert!(
-                retriever.locator_repair_required().await.unwrap(),
+                retriever
+                    .locator_repair_required(&mut || Ok(()))
+                    .await
+                    .unwrap(),
                 "{count}: {sql}"
             );
             let restore = if table == "message_fts" {
@@ -299,7 +314,10 @@ async fn locator_check_sees_one_sided_rows_anywhere_and_accepts_matching_sets() 
                 .execute(db.pool())
                 .await
                 .unwrap();
-            assert!(!retriever.locator_repair_required().await.unwrap());
+            assert!(!retriever
+                .locator_repair_required(&mut || Ok(()))
+                .await
+                .unwrap());
         }
         // A row past the last locator, and one before the first.
         for rowid in [count + 10, -5] {
@@ -309,7 +327,10 @@ async fn locator_check_sees_one_sided_rows_anywhere_and_accepts_matching_sets() 
                 .await
                 .unwrap();
             assert!(
-                retriever.locator_repair_required().await.unwrap(),
+                retriever
+                    .locator_repair_required(&mut || Ok(()))
+                    .await
+                    .unwrap(),
                 "{count} {rowid}"
             );
             sqlx::query("DELETE FROM message_fts WHERE rowid = ?1")
@@ -331,7 +352,8 @@ async fn a_denied_page_stops_the_pass_before_it_reads_the_next() {
     let result = retriever
         .reconcile_with_admission(move || {
             admitted += 1;
-            if admitted > 1 {
+            // One page of locators, one page of messages, then closed.
+            if admitted > 2 {
                 return Err(RetrievalError::Db(sqlx::Error::Protocol("closed".into())));
             }
             Ok(())
@@ -380,12 +402,18 @@ async fn equal_counts_of_different_rows_need_a_repair() {
     let db = seed().await;
     add(&db, "m").await;
     let retriever = db.fts_retriever();
-    assert!(!retriever.locator_repair_required().await.unwrap());
+    assert!(!retriever
+        .locator_repair_required(&mut || Ok(()))
+        .await
+        .unwrap());
     sqlx::query("UPDATE message_fts_rows SET fts_rowid = fts_rowid + 1")
         .execute(db.pool())
         .await
         .unwrap();
-    assert!(retriever.locator_repair_required().await.unwrap());
+    assert!(retriever
+        .locator_repair_required(&mut || Ok(()))
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
@@ -397,9 +425,14 @@ async fn a_denied_locator_repair_changes_nothing() {
         .await
         .unwrap();
     let retriever = Arc::new(db.fts_retriever());
+    let mut admitted = 0;
     let result = retriever
-        .reconcile_with_admission(|| {
-            Err::<(), _>(RetrievalError::Db(sqlx::Error::Protocol("closed".into())))
+        .reconcile_with_admission(move || {
+            admitted += 1;
+            if admitted > 1 {
+                return Err(RetrievalError::Db(sqlx::Error::Protocol("closed".into())));
+            }
+            Ok(())
         })
         .unwrap()
         .await;
@@ -418,4 +451,126 @@ async fn a_denied_locator_repair_changes_nothing() {
         .await
         .unwrap();
     assert_eq!(locators, 1);
+}
+
+#[tokio::test]
+async fn a_denied_locator_page_stops_the_check_before_the_next() {
+    let db = seed().await;
+    add_many(&db, LOCATOR_PAGE + 1).await;
+    db.fts_retriever().reconcile().await.unwrap();
+    let retriever = db.fts_retriever();
+    let mut admitted = 0;
+    let result = retriever
+        .locator_repair_required(&mut || {
+            admitted += 1;
+            if admitted > 1 {
+                return Err(RetrievalError::Db(sqlx::Error::Protocol("closed".into())));
+            }
+            Ok(())
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(admitted, 2);
+}
+
+#[tokio::test]
+async fn a_page_stops_at_its_bytes_and_always_holds_one_message() {
+    let half = PAGE_BYTES / 2;
+    // Sizes in half pages, then the messages each page is expected to hold.
+    let cases: [(&[i64], &[usize]); 6] = [
+        (&[0, 0, 0], &[3]),
+        (&[1, 1, 1], &[1, 1, 1]),
+        (&[3, 0, 0], &[1, 2]),
+        (&[0, 3, 0], &[1, 1, 1]),
+        (&[0, 0, 3], &[2, 1]),
+        (&[3, 3], &[1, 1]),
+    ];
+    for (sizes, expected) in cases {
+        let db = seed().await;
+        add_many(&db, i64::try_from(sizes.len()).unwrap()).await;
+        for (i, size) in (1..).zip(sizes) {
+            // Display data counts too: odd messages carry their size there.
+            let sql = if i % 2 == 1 {
+                "UPDATE messages SET display_data = '{}' || printf('%*s', ?1, '')
+                 WHERE message_id = 'm' || ?2"
+            } else {
+                "UPDATE messages SET content = content || printf('%*s', ?1, '')
+                 WHERE message_id = 'm' || ?2"
+            };
+            sqlx::query(sql)
+                .bind(size * half)
+                .bind(i)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        let seen: Vec<usize> = pages(&db).await.iter().map(|page| page.compared).collect();
+        assert_eq!(seen, expected, "{sizes:?}");
+    }
+}
+
+#[test]
+fn bytes_are_counted_up_to_the_bound_and_no_further() {
+    let row = |size| (0, String::new(), String::new(), size);
+    for (sizes, expected) in [
+        (vec![], 0),
+        (vec![row(PAGE_BYTES)], 1),
+        (vec![row(PAGE_BYTES), row(1)], 1),
+        (vec![row(PAGE_BYTES - 1), row(1)], 2),
+        (vec![row(PAGE_BYTES - 1), row(2), row(0)], 1),
+        (vec![row(PAGE_BYTES + 1), row(1)], 1),
+    ] {
+        assert_eq!(bounded(&sizes).len(), expected, "{sizes:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_is_decoded_and_compared_off_the_async_worker() {
+    let db = seed().await;
+    add(&db, "m").await;
+    let seen = pages(&db).await;
+    assert_eq!(seen.len(), 1);
+    assert_ne!(seen[0].thread, std::thread::current().id());
+}
+
+#[tokio::test]
+async fn a_write_between_a_pages_reads_is_outside_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page-snapshot.db");
+    let db = Database::open_migrated_for_test(path.to_str().unwrap())
+        .await
+        .unwrap();
+    db.create_conversation("c-a", "a", "/tmp/a", true, None, None)
+        .await
+        .unwrap();
+    for id in ["edited", "removed"] {
+        add(&db, id).await;
+    }
+    let writer = Database::open(path.to_str().unwrap()).await.unwrap();
+    let mut retriever = db.fts_retriever();
+    let barrier = Arc::new(crate::retrieval::SourceSnapshotTestBarrier::default());
+    retriever.install_source_snapshot_test_barrier(barrier.clone());
+    let page = tokio::spawn(async move {
+        let mut cursor = retriever.start_comparison().await.unwrap();
+        retriever.compare_page(&mut cursor).await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        barrier.hydrated.notified(),
+    )
+    .await
+    .expect("the page reads its messages");
+
+    writer
+        .update_message_display_data("edited", &serde_json::json!({ "hidden": true }))
+        .await
+        .unwrap();
+    unindex(&writer, "removed").await;
+    barrier.release.notify_one();
+
+    let page = page.await.unwrap().unwrap().unwrap();
+    assert_eq!(page.compared, 2);
+    assert!(page.differing.is_empty(), "{:?}", page.differing);
+    // Control: a page read after the write sees it.
+    assert_eq!(differing(&db).await, ["removed"]);
 }

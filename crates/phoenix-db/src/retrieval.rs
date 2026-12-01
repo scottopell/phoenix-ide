@@ -385,7 +385,7 @@ impl Fts5Retriever {
         F: FnMut() -> Result<G, RetrievalError> + Send,
         G: Send,
     {
-        if self.locator_repair_required().await? {
+        if self.locator_repair_required(admit).await? {
             run.phase(ReconciliationPhase::LocatorRepair);
             let _admitted = admit()?;
             self.repair_locator_rows().await?;
@@ -2091,7 +2091,7 @@ mod tests {
             .unwrap();
         let r = db.fts_retriever();
 
-        assert!(r.locator_repair_required().await.unwrap());
+        assert!(r.locator_repair_required(&mut || Ok(())).await.unwrap());
         let mut cursor = r.start_comparison().await.unwrap();
         let page = r.compare_page(&mut cursor).await.unwrap().unwrap();
 
