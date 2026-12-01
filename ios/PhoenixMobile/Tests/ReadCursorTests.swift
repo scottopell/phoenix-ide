@@ -50,7 +50,7 @@ final class ReadCursorTests: XCTestCase {
     @discardableResult
     private func open(
         _ rows: String..., phase: ScenePhase = .active,
-        until ready: (ConversationSession) -> Bool = { $0.showsLatest }
+        until ready: @MainActor (ConversationSession) -> Bool = { $0.showsLatest }
     ) async throws -> ConversationSession {
         screen = Screen()
         screen.phase = phase
