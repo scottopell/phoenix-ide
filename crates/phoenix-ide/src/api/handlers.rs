@@ -20,8 +20,7 @@ use super::git_handlers::{
 };
 use super::global_read;
 use super::lifecycle_handlers::{
-    abandon_task, approve_fork_proposal, approve_task, dismiss_fork_proposal, list_fork_proposals,
-    mark_merged, reject_task, request_changes_on_fork_proposal, task_feedback,
+    abandon_task, approve_task, mark_merged, reject_task, task_feedback,
 };
 use super::product_conversations::{
     close_product_conversation, get_product_conversation, list_product_conversation_creations,
@@ -53,8 +52,7 @@ use crate::db::{
     ConvMode, ConversationUsage, DbError, ImageData, NotificationSettings, RetrievalRequest,
 };
 use crate::git_ops::{
-    check_branch_conflict, create_worktree, materialize_branch, run_git, BranchConflict,
-    GitOpError, PhoenixIgnoreStrategy,
+    check_branch_conflict, create_worktree, materialize_branch, run_git, BranchConflict, GitOpError,
 };
 use crate::runtime::SseEvent;
 use crate::state_machine::{ConvState, Event};
@@ -333,23 +331,6 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/conversations/{id}/approve-task", post(approve_task))
         .route("/api/conversations/{id}/reject-task", post(reject_task))
         .route("/api/conversations/{id}/task-feedback", post(task_feedback))
-        // Fork proposal resolution (REQ-PROJ-034 / 037)
-        .route(
-            "/api/conversations/{id}/proposals",
-            get(list_fork_proposals),
-        )
-        .route(
-            "/api/conversations/{id}/proposals/{proposal_id}/approve",
-            post(approve_fork_proposal),
-        )
-        .route(
-            "/api/conversations/{id}/proposals/{proposal_id}/dismiss",
-            post(dismiss_fork_proposal),
-        )
-        .route(
-            "/api/conversations/{id}/proposals/{proposal_id}/request-changes",
-            post(request_changes_on_fork_proposal),
-        )
         // User question response (REQ-AUQ-003)
         .route("/api/conversations/{id}/respond", post(respond_to_question))
         .route(
@@ -3610,19 +3591,13 @@ pub(crate) fn create_branch_worktree_blocking(
         }
     }
 
-    let worktree_path_str = create_worktree(
-        cwd,
-        conv_id,
-        branch_name,
-        None,
-        PhoenixIgnoreStrategy::StageGitignore,
-    )
-    .map_err(|e| match e {
-        GitOpError::Io(msg) | GitOpError::Git(msg) => BranchWorktreeError::Git(msg),
-        GitOpError::BranchNotFound(branch) => BranchWorktreeError::BadRequest(format!(
-            "Branch '{branch}' not found locally or at origin"
-        )),
-    })?;
+    let worktree_path_str =
+        create_worktree(cwd, conv_id, branch_name, None).map_err(|e| match e {
+            GitOpError::Io(msg) | GitOpError::Git(msg) => BranchWorktreeError::Git(msg),
+            GitOpError::BranchNotFound(branch) => BranchWorktreeError::BadRequest(format!(
+                "Branch '{branch}' not found locally or at origin"
+            )),
+        })?;
 
     tracing::info!(
         branch = %branch_name,
@@ -3677,7 +3652,6 @@ pub(crate) fn create_managed_explore_worktree_blocking(
         conv_id,
         &temp_branch,
         checkout_ref.or(Some(base_branch)),
-        PhoenixIgnoreStrategy::StageGitignore,
     )
     .map_err(|e| {
         ManagedWorktreeError::Git(format!(
@@ -7475,7 +7449,7 @@ pub(super) async fn prepare_hard_delete_cascade(
     id: &str,
     deleting_conversation_ids: &std::collections::HashSet<String>,
 ) -> Result<PreparedHardDelete, AppError> {
-    let mut owner = state.runtime.acquire_local_authority_pass().map_err(|()| {
+    let owner = state.runtime.acquire_local_authority_pass().map_err(|()| {
         AppError::Internal("runtime admission closed after fatal local authority loss".to_string())
     })?;
     #[cfg(test)]
@@ -7527,20 +7501,6 @@ pub(super) async fn prepare_hard_delete_cascade(
         ))));
     }
 
-    // ForkProposalsRemovedOnOriginDelete (REQ-PROJ-035): dismiss every
-    // still-`pending` proposal bound to this origin and clean its deterministic
-    // spawn/promote git orphan — BEFORE the long resource-cleanup teardown opens
-    // its window. Dismissing under the fork actor first is what makes a
-    // fork-from-a-being-deleted-origin structurally impossible: an approve /
-    // request-changes that races the cascade enters the actor, finds the proposal
-    // non-`pending`, and aborts before creating a worktree. Ordering this AFTER
-    // the long teardown would leave a window where a concurrent approve sees the
-    // origin still live + proposal pending and spawns a child the later cleanup
-    // then skips as resolved. A pending proposal's deterministic path can only be
-    // a crashed-approve orphan; a spawned/promoted proposal's same path is the
-    // LIVE decoupled fork/refinement, which survives origin deletion and is NOT
-    // touched. The proposal ROWS are removed by the fork_proposals.origin_conv_id
-    // ON DELETE CASCADE on the row deletion below — not duplicated here.
     cancel_active_direct_turn(state, id).await?;
     let post_fence = state
         .runtime
@@ -7555,8 +7515,6 @@ pub(super) async fn prepare_hard_delete_cascade(
         ))));
     }
 
-    let authority = cleanup_pending_fork_orphans_on_delete(state, &conv, owner.transfer()).await?;
-
     // Steps 2-5: bash handles, tmux server, project worktree, browser
     // session. Cleanup-step failures log WARN and continue; a
     // continuation-row DB lookup failure is returned as 500 so the user can
@@ -7570,7 +7528,7 @@ pub(super) async fn prepare_hard_delete_cascade(
     Ok(PreparedHardDelete::Ready {
         conversation: Box::new(conv),
         cleanup,
-        _authority: authority,
+        _authority: owner,
     })
 }
 
@@ -8002,32 +7960,6 @@ async fn cascade_projects_on_delete(
     }
 
     report
-}
-
-/// `ForkProposalsRemovedOnOriginDelete` (REQ-PROJ-035): on hard-delete of a fork
-/// origin, enqueue a `CleanupOnHardDelete` command on the single serialized
-/// fork-resolution consumer and await it. The consumer dismisses every
-/// still-`pending` proposal bound to the origin and cleans its deterministic
-/// spawn/promote git orphan — guarded to STILL-PENDING proposals, since a
-/// spawned/promoted proposal's deterministic path is the LIVE decoupled
-/// fork/refinement (which must survive origin deletion). The proposal rows
-/// themselves are removed by the `fork_proposals.origin_conv_id` ON DELETE CASCADE
-/// when the conversation row is deleted below.
-///
-/// Because the consumer is single-threaded, dismissing the pending proposals here
-/// makes a fork-from-a-deleted-origin structurally impossible: any
-/// approve/request-changes queued behind this command runs after it, finds the
-/// proposal non-`pending`, and aborts before creating a worktree.
-async fn cleanup_pending_fork_orphans_on_delete(
-    state: &AppState,
-    conv: &crate::db::Conversation,
-    authority: crate::runtime::AdmittedOperation,
-) -> Result<crate::runtime::AdmittedOperation, AppError> {
-    state
-        .runtime
-        .cleanup_pending_fork_orphans_on_delete(&conv.id, authority)
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))
 }
 
 pub(crate) fn title_from_text(text: &str) -> String {
@@ -17276,37 +17208,17 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn hard_delete_stops_when_fork_cleanup_loses_fatal_admission() {
-        use crate::db::{ForkProposal, ForkProposalStatus};
-
+    async fn hard_delete_stops_after_fatal_authority_loss() {
         let state = make_test_state().await;
-        state.runtime.start_sub_agent_handler().await;
-        let origin = "fatal-fork-cleanup-origin";
+        let origin = "fatal-hard-delete-origin";
         state
             .db
             .create_conversation(origin, origin, "/tmp", false, None, None)
             .await
             .expect("create origin");
         state
-            .db
-            .insert_fork_proposal(&ForkProposal {
-                id: "fatal-fork-cleanup-proposal".to_string(),
-                origin_conversation_id: origin.to_string(),
-                task_file: "tasks/12345-p1-ready--fatal-cleanup.md".to_string(),
-                title: "fatal cleanup".to_string(),
-                priority: "p1".to_string(),
-                body: "# Fatal cleanup\n".to_string(),
-                status: ForkProposalStatus::Pending,
-                fork_conversation_id: None,
-                refinement_conversation_id: None,
-                created_at: chrono::Utc::now(),
-                resolved_at: None,
-            })
-            .await
-            .expect("insert proposal");
-        state
             .runtime
-            .signal_fatal_local_authority("test_hard_delete_fork_cleanup");
+            .signal_fatal_local_authority("test_hard_delete_admission");
 
         let result = run_hard_delete_cascade(&state, origin).await;
 
@@ -17317,125 +17229,7 @@ pub(crate) mod hard_delete_cascade_tests {
         ));
         assert!(
             state.db.get_conversation(origin).await.is_ok(),
-            "fatal fork-cleanup rejection must stop before deleting the conversation row"
-        );
-        assert_eq!(
-            state
-                .db
-                .get_fork_proposal("fatal-fork-cleanup-proposal")
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            ForkProposalStatus::Pending
-        );
-    }
-
-    /// F5: `run_hard_delete_cascade` must dismiss + clean pending fork proposals
-    /// BEFORE the long resource-cleanup teardown opens its window, so a concurrent
-    /// approve racing the cascade finds the proposal non-pending and aborts.
-    ///
-    /// The origin is a Direct-mode conversation (no worktree of its own), so the
-    /// ONLY thing that removes the proposal's deterministic orphan worktree is the
-    /// fork-cleanup step. Asserting that orphan is gone after the cascade proves
-    /// the fork cleanup ran as part of the delete — and because resource cleanup
-    /// never touches a fork orphan path, its removal is attributable solely to the
-    /// fork-cleanup step the cascade now runs first.
-    #[tokio::test]
-    async fn hard_delete_dismisses_pending_fork_proposal_and_cleans_orphan() {
-        use crate::db::{ForkProposal, ForkProposalStatus};
-        use crate::runtime::fork_resolve::{derive_conv_id, ResolutionKind};
-
-        let state = make_test_state().await;
-        // Start the single fork-resolution consumer so the cascade's
-        // `cleanup_pending_fork_orphans_on_delete` routes through it.
-        state.runtime.start_sub_agent_handler().await;
-
-        // Real repo so the deterministic orphan worktree can be created + cleaned.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo).expect("repo dir");
-        crate::git_ops::run_git(&repo, &["init", "--initial-branch=main"]).expect("git init");
-        crate::git_ops::run_git(&repo, &["config", "user.email", "t@phoenix"]).expect("email");
-        crate::git_ops::run_git(&repo, &["config", "user.name", "t"]).expect("name");
-        crate::git_ops::run_git(&repo, &["commit", "--allow-empty", "-m", "init"]).expect("commit");
-
-        let project = state
-            .db
-            .find_or_create_project(repo.to_str().unwrap())
-            .await
-            .expect("project");
-        let origin = "fd-origin";
-        state
-            .db
-            .create_conversation_with_project(
-                origin,
-                "fd-origin",
-                repo.to_str().unwrap(),
-                true,
-                None,
-                None,
-                Some(&project.id),
-                &crate::db::ConvMode::Direct,
-                None,
-                None,
-                None,
-                crate::llm_language::LlmLanguage::default(),
-            )
-            .await
-            .expect("create origin");
-
-        // Pending proposal with a crashed-approve deterministic orphan worktree.
-        let pid = uuid::Uuid::new_v4().to_string();
-        state
-            .db
-            .insert_fork_proposal(&ForkProposal {
-                id: pid.clone(),
-                origin_conversation_id: origin.to_string(),
-                task_file: "tasks/12345-p1-ready--x.md".to_string(),
-                title: "x".to_string(),
-                priority: "p1".to_string(),
-                body: "# x\n".to_string(),
-                status: ForkProposalStatus::Pending,
-                fork_conversation_id: None,
-                refinement_conversation_id: None,
-                created_at: chrono::Utc::now(),
-                resolved_at: None,
-            })
-            .await
-            .expect("insert proposal");
-
-        let orphan_id = derive_conv_id(&pid, ResolutionKind::Spawn);
-        let orphan_wt = repo.join(".phoenix/worktrees").join(&orphan_id);
-        std::fs::create_dir_all(orphan_wt.parent().unwrap()).unwrap();
-        crate::git_ops::run_git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "task-12345-x",
-                orphan_wt.to_str().unwrap(),
-                "main",
-            ],
-        )
-        .expect("orphan worktree");
-        assert!(orphan_wt.is_dir(), "precondition: orphan worktree exists");
-
-        run_hard_delete_cascade(&state, origin)
-            .await
-            .expect("hard delete");
-
-        // The origin row is gone (ON DELETE CASCADE removed the proposal row too)
-        // and the deterministic orphan worktree was cleaned by the fork step that
-        // the cascade ran BEFORE resource cleanup.
-        assert!(
-            state.db.get_conversation(origin).await.is_err(),
-            "origin row must be deleted"
-        );
-        assert!(
-            !orphan_wt.exists(),
-            "pending proposal's deterministic orphan must be cleaned by the fork step"
+            "rejected admission must stop before deleting the conversation row"
         );
     }
 }

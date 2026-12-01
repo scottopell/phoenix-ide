@@ -149,7 +149,7 @@ THE SYSTEM SHALL exit with a usage error before contacting the server
 WHEN the conversation is not in the required state
 THE SYSTEM SHALL surface the server's conflict message and exit non-zero
 
-**Rationale:** An agent driving Phoenix needs to resolve the states that pause a conversation — questions, resumable errors, queued steering messages, and context exhaustion — not just send messages. Task and fork-proposal approval flows are out of scope for this requirement (see `executive.md` for the deferral note).
+**Rationale:** An agent driving Phoenix needs to resolve the states that pause a conversation — questions, resumable errors, queued steering messages, and context exhaustion — not just send messages. Task approval flows are out of scope for this requirement (see `executive.md` for the deferral note).
 
 ---
 
@@ -162,7 +162,6 @@ THE SYSTEM SHALL fetch and print the corresponding server projection:
 - `--usage`: token usage totals
 - `--system-prompt`: resolved system prompt
 - `--tasks`: task files in the conversation's working directory
-- `--proposals`: fork proposals for the conversation
 
 WHEN an introspection flag is used without `--conversation`
 THE SYSTEM SHALL exit with a usage error before contacting the server

@@ -1976,7 +1976,6 @@ rule CancelDuringTaskApproval {
 -- Continue resumes the same ProductConversation, transcript context, attached
 -- WorkScope, and mode with typed approved-task objective/write-authority state.
 -- Compact and continue does the same and then follows ordinary continuation.
--- A fork proposal is resolved entirely in the surviving task-source workflow authority and leaves its origin untouched.
 
 -- ===========================================================
 -- PARENT 6. USER QUESTION RESPONSE

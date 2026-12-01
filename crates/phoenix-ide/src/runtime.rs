@@ -24,7 +24,6 @@ pub mod deny_gate;
 pub(crate) mod direct_turn_worker;
 mod exclusive_rename;
 pub(crate) mod executor;
-pub(crate) mod fork_resolve;
 pub mod pr_status_poll;
 mod recovery;
 #[cfg(test)]
@@ -782,8 +781,6 @@ pub struct RuntimeManager {
     #[cfg(test)]
     runtime_exit_barriers: AsyncMutex<HashMap<String, Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
-    fork_command_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
     native_admission_prewrite_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     browser_retirement_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -838,13 +835,6 @@ pub struct RuntimeManager {
     /// Channel for sub-agent cancel requests
     cancel_tx: mpsc::Sender<SubAgentCancelRequest>,
     cancel_rx: RwLock<Option<mpsc::Receiver<SubAgentCancelRequest>>>,
-    /// Channel to the single serialized fork-resolution consumer. Every fork
-    /// proposal resolution (approve / request-changes) and cleanup (dismiss /
-    /// retire-on-terminal / hard-delete) is a [`fork_resolve::ForkCommand`]
-    /// processed one at a time by that consumer, so mutual exclusion between a
-    /// resolve and a cleanup is structural rather than lock-based.
-    fork_cmd_tx: mpsc::Sender<fork_resolve::ForkCommand>,
-    fork_cmd_rx: RwLock<Option<mpsc::Receiver<fork_resolve::ForkCommand>>>,
     /// Credential helper for recovery settlement (REQ-BED-030).
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     /// Receiver for browser session lifecycle edges. Taken once by
@@ -2717,7 +2707,6 @@ impl RuntimeManager {
     ) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel(32);
         let (cancel_tx, cancel_rx) = mpsc::channel(32);
-        let (fork_cmd_tx, fork_cmd_rx) = mpsc::channel(32);
         // Browser session lifecycle channel. Unbounded because the volume is
         // O(user-clicks-on-browser-tools) — a tightly bounded channel could
         // drop edges and desync the UI's "session live" indicator. The
@@ -2784,8 +2773,6 @@ impl RuntimeManager {
             #[cfg(test)]
             runtime_exit_barriers: AsyncMutex::new(HashMap::new()),
             #[cfg(test)]
-            fork_command_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
             native_admission_prewrite_barrier: AsyncMutex::new(None),
             #[cfg(test)]
             browser_retirement_barrier: AsyncMutex::new(None),
@@ -2823,8 +2810,6 @@ impl RuntimeManager {
             spawn_rx: RwLock::new(Some(spawn_rx)),
             cancel_tx,
             cancel_rx: RwLock::new(Some(cancel_rx)),
-            fork_cmd_tx,
-            fork_cmd_rx: RwLock::new(Some(fork_cmd_rx)),
             credential_helper,
             browser_lifecycle_rx: RwLock::new(Some(browser_lifecycle_rx)),
             bash_lifecycle_rx: RwLock::new(Some(bash_lifecycle_rx)),
@@ -4673,11 +4658,8 @@ impl RuntimeManager {
         // Take the receivers (can only be done once)
         let spawn_rx = self.spawn_rx.write().await.take();
         let cancel_rx = self.cancel_rx.write().await.take();
-        let fork_cmd_rx = self.fork_cmd_rx.write().await.take();
 
-        if let (Some(mut spawn_rx), Some(mut cancel_rx), Some(mut fork_cmd_rx)) =
-            (spawn_rx, cancel_rx, fork_cmd_rx)
-        {
+        if let (Some(mut spawn_rx), Some(mut cancel_rx)) = (spawn_rx, cancel_rx) {
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -4689,16 +4671,10 @@ impl RuntimeManager {
                             let manager = Arc::clone(&manager);
                             tokio::spawn(async move { manager.handle_cancel_request(req).await; });
                         }
-                        // Single serialized fork-resolution consumer: each command
-                        // is handled to completion before the next is taken, so two
-                        // fork critical sections cannot interleave (REQ-PROJ-034/035).
-                        Some(cmd) = fork_cmd_rx.recv() => {
-                            manager.handle_fork_command(cmd).await;
-                        }
                         else => break,
                     }
                 }
-                tracing::info!("Sub-agent/fork-resolution handler stopped");
+                tracing::info!("Sub-agent handler stopped");
             });
         }
     }
@@ -5612,18 +5588,7 @@ impl RuntimeManager {
                 state: projection.state.clone(),
                 state_updated_at: projection.state_updated_at,
             });
-            executor::emit_terminal_lifecycle_event(
-                conversation_id,
-                Some(&self.fork_cmd_tx),
-                &broadcaster,
-            )
-            .await;
-        } else {
-            executor::complete_terminal_lifecycle_without_broadcast(
-                conversation_id,
-                Some(&self.fork_cmd_tx),
-            )
-            .await;
+            executor::emit_terminal_lifecycle_event(&broadcaster);
         }
     }
 
@@ -5692,20 +5657,7 @@ impl RuntimeManager {
                     .remove(&reconciliation.conversation_id);
             }
         }
-        let conversations = crate::reconcile_worktrees_with_terminalized(&self.db, || {
-            self.acquire_local_authority_pass()
-        })
-        .await;
-        for conversation in conversations {
-            let Ok(_owner) = self.acquire_local_authority_pass() else {
-                return Ok(());
-            };
-            executor::complete_terminal_lifecycle_without_broadcast(
-                &conversation.id,
-                Some(&self.fork_cmd_tx),
-            )
-            .await;
-        }
+        crate::reconcile_worktrees_admitted(&self.db, || self.acquire_local_authority_pass()).await;
         let repo = self.db.workflow_repository();
         let mut consumed_action_ids = HashSet::new();
         loop {
@@ -5804,11 +5756,6 @@ impl RuntimeManager {
                                     DatabaseTerminalRecoveryError::Retryable(error.to_string())
                                 })?;
                             }
-                            executor::complete_terminal_lifecycle_without_broadcast(
-                                &conversation_id,
-                                Some(&self.fork_cmd_tx),
-                            )
-                            .await;
                             self.db
                                 .delete_startup_parent_action(
                                     &conversation_id,
@@ -6655,15 +6602,6 @@ impl RuntimeManager {
             runtime
         };
 
-        // Fork proposals are bound to top-level (parent) origins; sub-agents
-        // never hold any. Give parent runtimes the fork-resolution consumer
-        // sender so a terminal transition retires their still-pending proposals
-        // through the serialized consumer (REQ-PROJ-035).
-        let runtime = if is_sub_agent {
-            runtime
-        } else {
-            runtime.with_fork_command_sender(self.fork_cmd_tx.clone())
-        };
         let runtime = if let Some((job_id, claim)) = startup_creation_completion {
             runtime.with_startup_creation_completion(job_id, claim)
         } else {
@@ -9538,30 +9476,13 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
-    async fn second_startup_worktree_scan_retires_top_level_fork_proposals() {
-        use crate::db::{ForkProposal, ForkProposalStatus};
-
+    async fn startup_parent_reconciliation_terminalizes_a_missing_worktree() {
         let mgr = Arc::new(test_manager().await);
-        mgr.start_sub_agent_handler().await;
         let root = tempfile::tempdir().unwrap();
         let worktree_path = root.path().join("missing-worktree");
         let conversation_id = "missing-top-level-worktree";
         create_handleless_work_conv(&mgr, conversation_id, worktree_path.to_str().unwrap(), None)
             .await;
-        let proposal = ForkProposal {
-            id: "missing-worktree-proposal".to_string(),
-            origin_conversation_id: conversation_id.to_string(),
-            task_file: "tasks/12345-p1-ready--missing.md".to_string(),
-            title: "Missing".to_string(),
-            priority: "p1".to_string(),
-            body: "# Missing".to_string(),
-            status: ForkProposalStatus::Pending,
-            fork_conversation_id: None,
-            refinement_conversation_id: None,
-            created_at: chrono::Utc::now(),
-            resolved_at: None,
-        };
-        mgr.db().insert_fork_proposal(&proposal).await.unwrap();
         assert!(mgr
             .db()
             .list_startup_parent_actions()
@@ -9579,15 +9500,6 @@ mod scope_liveness_tests {
                 .state,
             ConvState::Terminal
         ));
-        assert_eq!(
-            mgr.db()
-                .get_fork_proposal(&proposal.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            ForkProposalStatus::Dismissed
-        );
     }
 
     fn stale_creation_event() -> Event {

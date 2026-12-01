@@ -1022,6 +1022,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "approval_continuation_requests",
         sql: include_str!("migrations/approval_continuation_requests.sql"),
     },
+    Migration {
+        version: 197,
+        name: "retire_fork_proposals",
+        sql: include_str!("migrations/retire_fork_proposals.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -16999,11 +17004,79 @@ mod tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn retiring_fork_proposals_dismisses_only_pending_rows() {
+        let db = crate::Database::open_in_memory().await.unwrap();
+        db.create_conversation("origin", "origin", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        for (id, status, fork, refinement, resolved) in [
+            ("pending", "pending", None, None, None),
+            ("spawned", "spawned", Some("fork"), None, Some("then")),
+            ("promoted", "promoted", None, Some("refine"), Some("then")),
+            ("dismissed", "dismissed", None, None, Some("then")),
+        ] {
+            sqlx::query(
+                "INSERT INTO fork_proposals
+                     (id, origin_conv_id, task_file, title, priority, body, status,
+                      fork_conv_id, refinement_conv_id, created_at, resolved_at)
+                 VALUES (?1, 'origin', 'tasks/x.md', 'x', 'p1', '# x', ?2, ?3, ?4, 'then', ?5)",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(fork)
+            .bind(refinement)
+            .bind(resolved)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let migration = MIGRATIONS
+            .iter()
+            .find(|migration| migration.name == "retire_fork_proposals")
+            .unwrap();
+        sqlx::raw_sql(migration.sql)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let rows: Vec<(String, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, status, fork_conv_id, refinement_conv_id, resolved_at
+             FROM fork_proposals ORDER BY id",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let resolved = |id: &str| {
+            rows.iter()
+                .find(|row| row.0 == id)
+                .map(|(_, status, fork, refinement, at)| {
+                    (
+                        status.as_str(),
+                        fork.as_deref(),
+                        refinement.as_deref(),
+                        at.as_str(),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(resolved("spawned"), ("spawned", Some("fork"), None, "then"));
+        assert_eq!(
+            resolved("promoted"),
+            ("promoted", None, Some("refine"), "then")
+        );
+        assert_eq!(resolved("dismissed"), ("dismissed", None, None, "then"));
+        let (status, fork, refinement, at) = resolved("pending");
+        assert_eq!((status, fork, refinement), ("dismissed", None, None));
+        assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
+    }
+
     #[test]
     fn capability_migrations_are_forward_only_and_unique() {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (197, "retire_fork_proposals"),
             (195, "approval_continuation_requests"),
             (194, "question_resolutions"),
             (193, "sub_agent_task_origin"),
