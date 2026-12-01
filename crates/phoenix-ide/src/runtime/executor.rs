@@ -41,11 +41,7 @@ use crate::system_prompt::{
 use crate::tools::{BashProgressSink, BrowserSessionManager, ToolContext};
 use chrono::{DateTime, Utc};
 use phoenix_core::domain::conversation_goal::ToolRoundResult;
-use phoenix_core::domain::db_schema::{
-    merge_duration_into_display_data, tool_result_message_content, tool_result_transcript_content,
-    FinalizedToolResult,
-};
-use phoenix_core::domain::tool_round::tool_result_message;
+use phoenix_core::domain::db_schema::{tool_result_message_content, FinalizedToolResult};
 use phoenix_llm::{
     ContentBlock, LlmMessage, LlmRequest, MessageRole, ModelRegistry, PromptCacheKey, SystemContent,
 };
