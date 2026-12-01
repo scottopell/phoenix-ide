@@ -8,9 +8,7 @@ struct ConversationView: View {
     let session: ConversationSession
 
     @State private var draft = ""
-    /// ProductConversation already acknowledged during this visit; later
-    /// advances only observe so they never clear an unread mark.
-    @State private var acknowledgedProductId: String?
+    @State private var readCursor = ReadCursor()
 
     var body: some View {
         GeometryReader { proxy in
@@ -29,11 +27,25 @@ struct ConversationView: View {
         } message: {
             Text(session.lastErrorToast ?? "")
         }
-        .onAppear { session.start() }
-        .onDisappear { session.closeView() }
-        .onChange(of: session.conversation?.product_conversation_id, initial: true) { advanceRead() }
+        .onAppear {
+            session.start()
+            readCursor.appeared()
+            advanceRead()
+        }
+        .onDisappear {
+            readCursor.disappeared()
+            session.closeView()
+        }
+        .onChange(of: model.notificationOpens[session.conversationId]) {
+            readCursor.reopened()
+            advanceRead()
+        }
+        .onChange(of: session.showsLatest) { advanceRead() }
+        .onChange(of: model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)) { advanceRead() }
         .onChange(of: session.messages.last?.message_id) { advanceRead() }
-        .onChange(of: scenePhase) { if scenePhase == .active { advanceRead() } }
+        .onChange(of: scenePhase) {
+            if scenePhase == .active { advanceRead() } else { readCursor.stop() }
+        }
         .onChange(of: model.connectivity.isOnline) { advanceRead() }
     }
 
@@ -88,14 +100,10 @@ struct ConversationView: View {
     }
 
     private func advanceRead() {
-        guard scenePhase == .active,
-              let productId = session.conversation?.product_conversation_id
-        else { return }
-        let advance: ProductConversationReadAdvance =
-            acknowledgedProductId == productId ? .observed : .acknowledged
-        Task {
-            let advanced = await model.advanceRead(productConversationId: productId, advance: advance)
-            if advanced, advance == .acknowledged { acknowledgedProductId = productId }
+        guard scenePhase == .active, session.showsLatest else { return }
+        readCursor.trigger(rowId: session.conversationId) { [model, session] advance in
+            await model.advanceRead(
+                viewing: session.conversationId, advance: advance, showsLatest: { session.showsLatest })
         }
     }
 
