@@ -30,7 +30,15 @@ final class DestinationIdentityTests: XCTestCase {
         server = try await ConversationServer.start()
         model = AppModel()
         model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
-        await model.refreshList()
+        // A runner that stalls for longer than the app's own request timeout fails a
+        // refresh. That is reported, not lost, and a later one must work. A refresh
+        // that succeeds with the wrong rows is not tried again.
+        for attempt in 1...4 {
+            await model.refreshList()
+            guard let error = model.listStore.lastError else { break }
+            print("loading the list, attempt \(attempt): \(error)")
+        }
+        XCTAssertNil(model.listStore.lastError)
         XCTAssertEqual(Set(model.listStore.conversations.map(\.id)), ["A", "B", "C"])
     }
 
@@ -212,6 +220,43 @@ final class DestinationIdentityTests: XCTestCase {
         try await assertTapReturns(to: "A", in: ["A", "B"], draftIsOnTop: false)
     }
 
+    func testEmberOpenedByATapWhileItsButtonWaitsKeepsTheSameView() async throws {
+        server.holdsCoordinator = true
+        try show()
+        await eventually("the Ember button accepts a press") {
+            self.element("conversationList.ember", in: self.window)?.accessibilityActivate() ?? false
+        }
+        await eventually("Ember was asked for") { self.server.heldCoordinators == 1 }
+        await tapNotification(for: "E")
+        try await awaitLive("E")
+        try await type("for Ember", in: "E")
+        server.holdsCoordinator = false
+        await eventually("the button's answer arrived") { self.model.coordinatorConversationId == "E" }
+        XCTAssertEqual(composers().map(\.text), ["for Ember"])
+        XCTAssertEqual(server.streams, ["E"])
+        // Going back once reaches the list, where the button is enabled again: the
+        // request is over, and there was one Ember.
+        try XCTUnwrap(navigationController(of: window.rootViewController)).popViewController(animated: false)
+        await eventually("one step back is the list, with its button enabled") {
+            self.element("conversationList.ember", in: self.window)
+                .map { !$0.accessibilityTraits.contains(.notEnabled) } ?? false
+        }
+        await eventually("Ember closed") { self.server.streams.isEmpty }
+    }
+
+    private func navigationController(of controller: UIViewController?) -> UINavigationController? {
+        (controller as? UINavigationController)
+            ?? controller?.children.lazy.compactMap { self.navigationController(of: $0) }.first
+    }
+
+    func testThePathAfterARequestThatTookAWhile() {
+        for (path, expected) in [
+            ([], ["E"]), (["A"], ["A", "E"]), (["E"], ["E"]), (["E", "A"], ["E", "A"]), (["A", "E"], ["A", "E"]),
+        ] as [([String], [String])] {
+            XCTAssertEqual(ConversationListView.path(path, pushing: "E"), expected)
+        }
+    }
+
     func testThePathAfterATap() {
         for (path, id, expected) in [
             ([], "B", ["B"]), (["A"], "B", ["B"]), (["A"], "A", ["A"]), (["A", "B"], "B", ["A", "B"]),
@@ -255,6 +300,23 @@ private final class ConversationServer: @unchecked Sendable {
     private var open: [NWConnection] = []
     private var storedStreams: [String] = []
     private var storedSent: [String] = []
+    private var storedHoldsCoordinator = false
+    private var held: [NWConnection] = []
+
+    /// While set, requests for Ember wait for their answer.
+    var holdsCoordinator: Bool {
+        get { lock.withLock { storedHoldsCoordinator } }
+        set {
+            let waiting: [NWConnection] = lock.withLock {
+                storedHoldsCoordinator = newValue
+                defer { if !newValue { held = [] } }
+                return newValue ? [] : held
+            }
+            for connection in waiting { answerCoordinator(connection) }
+        }
+    }
+
+    var heldCoordinators: Int { lock.withLock { held.count } }
 
     /// "<conversation>: <text>" for every message sent.
     var sent: [String] { lock.withLock { storedSent } }
@@ -317,6 +379,12 @@ private final class ConversationServer: @unchecked Sendable {
                 connection.send(
                     content: Data("\(head)event: init\ndata: \(event)\n\n".utf8),
                     completion: .contentProcessed { _ in })
+            } else if request[0] == "POST", path == ["api", "global", "coordinator"] {
+                let holds: Bool = self.lock.withLock {
+                    if self.storedHoldsCoordinator { self.held.append(connection) }
+                    return self.storedHoldsCoordinator
+                }
+                if !holds { self.answerCoordinator(connection) }
             } else if request[0] == "POST", path.count == 4, path[3] == "chat" {
                 let body = try? JSONSerialization.jsonObject(with: Data(parts[1].utf8)) as? [String: Any]
                 let text = body?["text"] as? String ?? "?"
@@ -326,6 +394,10 @@ private final class ConversationServer: @unchecked Sendable {
                 self.answer(connection, "503 Service Unavailable", "{}")
             }
         }
+    }
+
+    private func answerCoordinator(_ connection: NWConnection) {
+        answer(connection, "200 OK", #"{"conversation":{"id":"E","runtime_role":"coordinator"}}"#)
     }
 
     private func awaitClose(_ connection: NWConnection, stream: String) {

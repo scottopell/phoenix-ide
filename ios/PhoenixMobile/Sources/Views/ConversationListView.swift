@@ -39,7 +39,7 @@ struct ConversationListView: View {
                     Task {
                         defer { openingCoordinator = false }
                         if let id = await model.openCoordinator() {
-                            navPath.append(id)
+                            navPath = Self.path(navPath, pushing: id)
                         }
                     }
                 } label: {
@@ -330,6 +330,12 @@ struct ConversationListView: View {
     static func path(_ path: [String], opening id: String) -> [String] {
         guard let index = path.lastIndex(of: id) else { return [id] }
         return Array(path[...index])
+    }
+
+    /// For a request that took a while, during which conversations can have opened.
+    /// None of them is closed: the answer only adds one that is not there yet.
+    static func path(_ path: [String], pushing id: String) -> [String] {
+        path.contains(id) ? path : path + [id]
     }
 
     /// Freshness note shown only when the cache is meaningfully stale.
