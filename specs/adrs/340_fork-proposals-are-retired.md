@@ -22,7 +22,7 @@ Choose option 3. Migration 197 marks pending `fork_proposals` rows dismissed and
 
 - An old fork proposal appears in its transcript as its recorded tool result, without status, navigation or actions.
 - A worktree or branch left by an interrupted proposal resolution stays until the user removes it.
-- `.phoenix/` is no longer added to `.git/info/exclude`; only fork creation did so.
+- Fork creation's writer of `.phoenix/` to `.git/info/exclude` is gone. Ordinary detached creation has its own and still writes it.
 - The `seeded_llm_requesting` state and `seeded_fork` occurrence remain readable because conversations created from proposals can hold them.
 
 ## References
