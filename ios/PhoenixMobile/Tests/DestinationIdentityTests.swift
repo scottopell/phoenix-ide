@@ -30,7 +30,15 @@ final class DestinationIdentityTests: XCTestCase {
         server = try await ConversationServer.start()
         model = AppModel()
         model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
-        await model.refreshList()
+        // A runner that stalls for longer than the app's own request timeout fails a
+        // refresh. That is reported, not lost, and a later one must work. A refresh
+        // that succeeds with the wrong rows is not tried again.
+        for attempt in 1...4 {
+            await model.refreshList()
+            guard let error = model.listStore.lastError else { break }
+            print("loading the list, attempt \(attempt): \(error)")
+        }
+        XCTAssertNil(model.listStore.lastError)
         XCTAssertEqual(Set(model.listStore.conversations.map(\.id)), ["A", "B", "C"])
     }
 
