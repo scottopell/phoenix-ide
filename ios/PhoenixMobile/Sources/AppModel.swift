@@ -1097,6 +1097,26 @@ final class AppModel {
         return true
     }
 
+    /// The identity whose read cursor viewing this transcript row advances.
+    /// Conversation payloads carry none, so it comes from the list response:
+    /// the coordinator's own entry, or the row the list names as latest. The
+    /// server advances through the latest message, so an earlier row of a
+    /// continued conversation has no say.
+    func readIdentity(forTranscriptRowId rowId: String) -> String? {
+        if rowId == coordinatorConversationId {
+            return listStore.coordinatorReadState?.product_conversation_id
+        }
+        return listStore.conversations.first { $0.transcriptRowIdentity == rowId }?.serverIdentity
+    }
+
+    /// A conversation created here is not in the last list response. Returns
+    /// whether a new one arrived.
+    func refreshListForReadIdentity() async -> Bool {
+        guard api != nil, connectivity.isOnline, !listStore.isRefreshing else { return false }
+        await refreshList()
+        return listStore.lastError == nil
+    }
+
     /// Advance the server read cursor for a conversation the user is looking
     /// at. Best-effort: a missed advance only leaves an unread dot until the
     /// next view.

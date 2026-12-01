@@ -8,9 +8,7 @@ struct ConversationView: View {
     let session: ConversationSession
 
     @State private var draft = ""
-    /// ProductConversation already acknowledged during this visit; later
-    /// advances only observe so they never clear an unread mark.
-    @State private var acknowledgedProductId: String?
+    @State private var readCursor = ReadCursor()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -74,21 +72,19 @@ struct ConversationView: View {
         }
         .onAppear { session.start() }
         .onDisappear { session.closeView() }
-        .onChange(of: session.conversation?.product_conversation_id, initial: true) { advanceRead() }
+        .onChange(of: model.readIdentity(forTranscriptRowId: session.conversationId), initial: true) { advanceRead() }
         .onChange(of: session.messages.last?.message_id) { advanceRead() }
         .onChange(of: scenePhase) { if scenePhase == .active { advanceRead() } }
         .onChange(of: model.connectivity.isOnline) { advanceRead() }
     }
 
     private func advanceRead() {
-        guard scenePhase == .active,
-              let productId = session.conversation?.product_conversation_id
-        else { return }
-        let advance: ProductConversationReadAdvance =
-            acknowledgedProductId == productId ? .observed : .acknowledged
+        guard scenePhase == .active else { return }
         Task {
-            let advanced = await model.advanceRead(productConversationId: productId, advance: advance)
-            if advanced, advance == .acknowledged { acknowledgedProductId = productId }
+            await readCursor.advance(
+                identity: { model.readIdentity(forTranscriptRowId: session.conversationId) },
+                refresh: { await model.refreshListForReadIdentity() },
+                send: { await model.advanceRead(productConversationId: $0, advance: $1) })
         }
     }
 
