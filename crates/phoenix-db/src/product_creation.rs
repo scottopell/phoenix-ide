@@ -6264,7 +6264,7 @@ mod product_creation_tests {
             .await
             .unwrap()
             .iter()
-            .all(|conversation| conversation.id != conversation_id));
+            .all(|row| row.conversation.id != conversation_id));
         assert!(!db
             .list_conversation_search_ids()
             .await

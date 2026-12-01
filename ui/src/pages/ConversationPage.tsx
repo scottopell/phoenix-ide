@@ -2044,6 +2044,7 @@ function ConversationPageContent({
 
   const openExistingContinuation = useCallback(async () => {
     if (readOnly || isArchived || !conversation?.id || convStateForChildren.type !== 'context_exhausted') return;
+    if (convStateForChildren.summary === undefined) throw new Error('The handoff has not loaded. Reload this page and try again.');
     const ownerGeneration = conversationRouteOwnerRef.current.generation;
     const res = await api.continueConversation(conversation.id, {
       handoff: convStateForChildren.summary,
@@ -2452,7 +2453,7 @@ function ConversationPageContent({
           })()}
           onRegenerate={handleTriggerContinuation}
           parentId={conversation.id}
-          generatedHandoff={convStateForChildren.type === 'context_exhausted' ? convStateForChildren.summary : ''}
+          generatedHandoff={convStateForChildren.type === 'context_exhausted' ? convStateForChildren.summary ?? '' : ''}
           continuedInConvId={conversation.continued_in_conv_id}
           disabled={readOnly || isArchived}
           onOpenExisting={async () => {

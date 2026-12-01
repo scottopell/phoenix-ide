@@ -1168,11 +1168,11 @@ async fn cached_pr_summary_for_conversation(
 
 async fn cached_pr_summaries_for_conversations(
     state: &AppState,
-    conversations: &[crate::db::Conversation],
+    conversations: &[phoenix_db::ListedConversation],
 ) -> Result<HashMap<String, crate::runtime::CachedPrSummary>, AppError> {
     let scopes: Vec<_> = conversations
         .iter()
-        .filter_map(|conv| conv.attached_work_scope_id.clone())
+        .filter_map(|row| row.conversation.attached_work_scope_id.clone())
         .collect();
     let associations = state
         .runtime
@@ -1265,6 +1265,22 @@ async fn ensure_coordinator(
     Ok(Json(ConversationResponse {
         conversation: conversation_to_json(&state, &conversation, None),
     }))
+}
+
+/// List JSON: a state whose summary was not read carries no `summary` key, so
+/// clients cannot mistake it for an empty one.
+fn listed_conversation_to_json(
+    state: &AppState,
+    row: &phoenix_db::ListedConversation,
+    cached_pr: Option<&crate::runtime::CachedPrSummary>,
+) -> Value {
+    let mut json = conversation_to_json(state, &row.conversation, cached_pr);
+    if row.summary_omitted {
+        if let Some(state) = json.get_mut("state").and_then(Value::as_object_mut) {
+            state.remove("summary");
+        }
+    }
+    json
 }
 
 /// Serialize a conversation to JSON with `presentation_mode` included.
@@ -1458,9 +1474,9 @@ async fn list_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
-        .map(|c| {
-            let scope_key = conversation_resource_scope(c).stable_key();
-            conversation_to_json(&state, c, cached_prs.get(&scope_key))
+        .map(|row| {
+            let scope_key = conversation_resource_scope(&row.conversation).stable_key();
+            listed_conversation_to_json(&state, row, cached_prs.get(&scope_key))
         })
         .collect();
 
@@ -1482,9 +1498,9 @@ async fn list_archived_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
-        .map(|c| {
-            let scope_key = conversation_resource_scope(c).stable_key();
-            conversation_to_json(&state, c, cached_prs.get(&scope_key))
+        .map(|row| {
+            let scope_key = conversation_resource_scope(&row.conversation).stable_key();
+            listed_conversation_to_json(&state, row, cached_prs.get(&scope_key))
         })
         .collect();
 
@@ -9135,6 +9151,7 @@ async fn task_entries_for_cwd(state: &AppState, cwd: &std::path::Path) -> Vec<Ta
         .map(|p| p.id);
     let task_to_slug: std::collections::HashMap<String, String> = all_convs
         .iter()
+        .map(|row| &row.conversation)
         .filter(|c| match target_project_id.as_deref() {
             Some(project_id) => c.project_id.as_deref() == Some(project_id),
             None => std::path::Path::new(&c.cwd) == cwd,

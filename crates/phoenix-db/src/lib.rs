@@ -2010,13 +2010,30 @@ const PROMPT_TAIL_AFTER_SQL: &str =
      WHERE conversation_id = ?1 AND sequence_id > ?2
      ORDER BY sequence_id ASC";
 
-/// A conversation's state in a list: one already continued keeps its state but not its summary,
-/// which only the exact conversation read uses.
+/// A conversation as a list returns it.
+#[derive(Debug, Clone)]
+pub struct ListedConversation {
+    /// Its state's summary is unread, and blank, when `summary_omitted`.
+    pub conversation: Conversation,
+    /// The conversation has already continued, so its continuation summary was not read.
+    pub summary_omitted: bool,
+}
+
+/// State columns for a list: an already continued conversation's summary is not read.
 macro_rules! listed_state {
     () => {
         "CASE WHEN c.continued_in_conv_id IS NOT NULL AND c.state_kind = 'context_exhausted'
-                         THEN '{\"type\":\"context_exhausted\",\"summary\":\"\"}' ELSE c.state END AS state"
+                         THEN '{\"type\":\"context_exhausted\",\"summary\":\"\"}' ELSE c.state END AS state,
+                    (c.continued_in_conv_id IS NOT NULL AND c.state_kind = 'context_exhausted') AS summary_omitted"
     };
+}
+
+fn parse_listed_conversation_row(row: SqliteRow) -> Result<ListedConversation, sqlx::Error> {
+    let summary_omitted = row.try_get("summary_omitted")?;
+    Ok(ListedConversation {
+        conversation: parse_conversation_row(row)?,
+        summary_omitted,
+    })
 }
 
 impl Database {
@@ -5339,7 +5356,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn list_conversations(&self) -> DbResult<Vec<Conversation>> {
+    pub async fn list_conversations(&self) -> DbResult<Vec<ListedConversation>> {
         let observation = self
             .sqlite_workload_collector
             .start_read_family(SqliteReadFamily::ActiveList);
@@ -5360,7 +5377,7 @@ impl Database {
                AND c.runtime_role = 'user'
              ORDER BY c.updated_at DESC",
         ))
-        .try_map(parse_conversation_row)
+        .try_map(parse_listed_conversation_row)
         .fetch_all(&self.pool)
             .await?;
 
@@ -5569,7 +5586,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn list_archived_conversations(&self) -> DbResult<Vec<Conversation>> {
+    pub async fn list_archived_conversations(&self) -> DbResult<Vec<ListedConversation>> {
         let observation = self
             .sqlite_workload_collector
             .start_read_family(SqliteReadFamily::ArchivedList);
@@ -5598,7 +5615,7 @@ impl Database {
                )
              ORDER BY c.updated_at DESC",
         ))
-        .try_map(parse_conversation_row)
+        .try_map(parse_listed_conversation_row)
         .fetch_all(&self.pool)
             .await?;
 
@@ -18874,7 +18891,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .all(|conversation| conversation.id != "conv-hidden-delete"));
+            .all(|row| row.conversation.id != "conv-hidden-delete"));
         assert!(db.get_conversation("conv-hidden-delete").await.is_ok());
     }
 
@@ -21270,7 +21287,13 @@ mod tests {
         .await
         .unwrap();
 
-        let listed = db.list_conversations().await.unwrap();
+        let listed = db
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation)
+            .collect::<Vec<_>>();
         assert_eq!(
             listed
                 .into_iter()
@@ -21278,7 +21301,13 @@ mod tests {
                 .and_then(|conversation| conversation.effort),
             Some(ModelEffort::Low)
         );
-        let listed = db.list_conversations().await.unwrap();
+        let listed = db
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation)
+            .collect::<Vec<_>>();
         assert_eq!(
             listed
                 .into_iter()
@@ -29011,7 +29040,13 @@ mod tests {
         assert_eq!(parent.continued_in_conv_id, Some("conv-child".to_string()));
 
         // List paths surface the same field.
-        let list = db.list_conversations().await.unwrap();
+        let list = db
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation)
+            .collect::<Vec<_>>();
         let from_list = list.iter().find(|c| c.id == "conv-parent").unwrap();
         assert_eq!(
             from_list.continued_in_conv_id,
@@ -29554,7 +29589,13 @@ mod tests {
         assert_eq!(refreshed_parent.continued_in_conv_id, Some(ids[0].clone()));
 
         // No phantom third conversation exists.
-        let all = db.list_conversations().await.unwrap();
+        let all = db
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation)
+            .collect::<Vec<_>>();
         assert_eq!(
             all.len(),
             2,
@@ -29715,7 +29756,13 @@ mod tests {
         assert_eq!(refreshed.continued_in_conv_id, None);
 
         // No new conversation created.
-        let all = db.list_conversations().await.unwrap();
+        let all = db
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation)
+            .collect::<Vec<_>>();
         assert_eq!(all.len(), 1);
     }
 
@@ -30031,7 +30078,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .any(|conversation| conversation.id == continuation.id));
+            .any(|row| row.conversation.id == continuation.id));
         db.update_conversation_state(
             &continuation.id,
             &ConvState::ContextExhausted {
@@ -30053,7 +30100,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|conversation| conversation.id)
+            .map(|row| row.conversation.id)
             .collect();
         assert!(!listed_ids.contains(&coordinator.id));
         assert!(!listed_ids.contains(&continuation.id));
@@ -30067,14 +30114,14 @@ mod tests {
     #[tokio::test]
     async fn lists_drop_the_summary_of_continued_conversations_only() {
         let db = Database::open_in_memory().await.unwrap();
-        let exhausted = |summary: &str| ConvState::ContextExhausted {
-            summary: summary.into(),
+        let exhausted = || ConvState::ContextExhausted {
+            summary: "a long summary".into(),
         };
         for name in ["continued", "live"] {
             db.create_conversation(name, name, "/tmp", true, None, None)
                 .await
                 .unwrap();
-            db.update_conversation_state(name, &exhausted("a long summary"))
+            db.update_conversation_state(name, &exhausted())
                 .await
                 .unwrap();
         }
@@ -30082,22 +30129,27 @@ mod tests {
             db.continue_conversation("continued").await.unwrap(),
             ContinueOutcome::Created(_)
         ));
-        let state_in = |rows: Vec<Conversation>, id: &str| {
-            rows.into_iter().find(|row| row.id == id).unwrap().state
+        let check = |rows: Vec<ListedConversation>| {
+            let find = |id: &str| rows.iter().find(|row| row.conversation.id == id).unwrap();
+            assert!(find("continued").summary_omitted);
+            assert_eq!(
+                find("continued").conversation.state,
+                ConvState::ContextExhausted {
+                    summary: String::new()
+                }
+            );
+            assert!(!find("live").summary_omitted);
+            assert_eq!(find("live").conversation.state, exhausted());
         };
-        let active = db.list_conversations().await.unwrap();
-        assert_eq!(state_in(active.clone(), "continued"), exhausted(""));
-        assert_eq!(state_in(active, "live"), exhausted("a long summary"));
+        check(db.list_conversations().await.unwrap());
         sqlx::query("UPDATE conversations SET archived = 1 WHERE id IN ('continued', 'live')")
             .execute(db.pool())
             .await
             .unwrap();
-        let archived = db.list_archived_conversations().await.unwrap();
-        assert_eq!(state_in(archived.clone(), "continued"), exhausted(""));
-        assert_eq!(state_in(archived, "live"), exhausted("a long summary"));
+        check(db.list_archived_conversations().await.unwrap());
         assert_eq!(
             db.get_conversation("continued").await.unwrap().state,
-            exhausted("a long summary")
+            exhausted()
         );
     }
 
@@ -30505,7 +30557,13 @@ mod tests {
         assert_eq!(fetched_named.title, Some("auth refactor".to_string()));
 
         // List queries also project the column.
-        let listed = db.list_conversations().await.unwrap();
+        let listed = db
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation)
+            .collect::<Vec<_>>();
         let named = listed.iter().find(|c| c.id == "conv-named").unwrap();
         assert_eq!(named.title, Some("auth refactor".to_string()));
     }

@@ -181,7 +181,7 @@ async fn collect_targets(db: &Database) -> Result<Vec<PollTarget>, String> {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
 
-    for conv in conversations {
+    for conv in conversations.into_iter().map(|row| row.conversation) {
         let worktree_path = match &conv.conv_mode {
             ConvMode::Work { worktree_path, .. } | ConvMode::Branch { worktree_path, .. } => {
                 worktree_path.to_string()
