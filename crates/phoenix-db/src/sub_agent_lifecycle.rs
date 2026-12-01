@@ -1748,37 +1748,18 @@ impl Database {
         terminal_at: DateTime<Utc>,
         receipt_sequence: i64,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<Option<Message>>> {
-        let result = self
-            .establish_child_terminal_projection(
-                child_conversation_id,
-                state,
-                state_updated_at,
-                cause,
-                terminal_at,
-                ExistingChildTerminal::RequireExactProjection,
-                Some(receipt_sequence),
-                TerminalEvidenceTransactionCut::None,
-            )
-            .await
-            .map_established(|projection| projection.receipt);
-        if let crate::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(Some(receipt))) =
-            &result
-        {
-            if let Err(error) = crate::retrieval::fts_upsert(
-                &self.pool,
-                receipt,
-                self.sqlite_workload_collector.clone(),
-            )
-            .await
-            {
-                tracing::warn!(
-                    message_id = %receipt.message_id,
-                    error = %error,
-                    "failed to index submission receipt; startup reconcile will repair"
-                );
-            }
-        }
-        result
+        self.establish_child_terminal_projection(
+            child_conversation_id,
+            state,
+            state_updated_at,
+            cause,
+            terminal_at,
+            ExistingChildTerminal::RequireExactProjection,
+            Some(receipt_sequence),
+            TerminalEvidenceTransactionCut::None,
+        )
+        .await
+        .map_established(|projection| projection.receipt)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3565,7 +3546,6 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_accepted_submission_is_answered() {
-        let at = Utc::now() + chrono::Duration::seconds(1);
         let done = ConvState::Completed {
             result: "done".into(),
         };
@@ -3599,6 +3579,7 @@ mod tests {
             ),
         ] {
             let db = submitted_child(tool, input).await;
+            let at = Utc::now();
             let receipt = db
                 .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, 9)
                 .await
@@ -3610,6 +3591,7 @@ mod tests {
             assert_eq!(db.get_conversation("child").await.unwrap().state, state);
         }
         let db = submitted_child("submit_result", serde_json::json!({"result": "done"})).await;
+        let at = Utc::now();
         db.add_message(
             "answer",
             "child",
