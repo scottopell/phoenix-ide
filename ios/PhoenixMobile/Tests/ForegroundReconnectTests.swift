@@ -262,6 +262,9 @@ final class ForegroundReconnectTests: XCTestCase {
     /// Delivery waits for the list again after a move.
     func testAfterAMoveDeliveryWaitsForTheList() async throws {
         let session = try await open()
+        // Saving the snapshot sends what waits, when it is done. A move has not come then.
+        _ = await session.flushSnapshotPersistence()
+        await eventually("drained") { !session.isDrainingForTesting }
         model.connectivity.setInterfaceForTesting("pdp_ip0")
         server.answersEvents = true
         server.holdsList = true
@@ -274,6 +277,7 @@ final class ForegroundReconnectTests: XCTestCase {
         session.drainOutbox()
         await settle(1)
         XCTAssertEqual(server.count("/chat"), 0, "\(server.log)")
+        XCTAssertEqual(session.outbox.entries.map(\.attemptCount), [0, 0])
         server.holdsList = false
         await eventually("sent") { self.server.count("/chat") > 0 }
     }

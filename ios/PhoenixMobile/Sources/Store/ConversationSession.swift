@@ -288,6 +288,8 @@ final class ConversationSession {
     }
 
     #if DEBUG
+    var isDrainingForTesting: Bool { drainTask != nil }
+
     func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {
         firstDeadline = deadline
         grownDeadline = grown ?? deadline * 2
