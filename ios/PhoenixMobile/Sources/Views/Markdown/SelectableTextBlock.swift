@@ -108,12 +108,61 @@ extension EnvironmentValues {
 
 /// A text view that only shows, selects and copies plain text.
 final class MarkdownTextView: UITextView {
-    /// Added to the traits the text view computes, which change over time.
-    var isHeading = false
+    var follow: (URL) -> Void = { _ in }
 
+    var spoken: MarkdownSpoken? {
+        didSet {
+            guard spoken != oldValue else { return }
+            accessibilityLabel = spoken?.label
+            spokenElements = spoken.map { MarkdownSpokenElement.elements($0, in: self) } ?? []
+        }
+    }
+
+    /// Empty when the view is itself the element.
+    private(set) var spokenElements: [MarkdownSpokenElement] = []
+
+    var ownsSpeech: Bool { spoken?.isOwn ?? false }
+
+    /// Added to the traits the text view computes, which change over time.
     override var accessibilityTraits: UIAccessibilityTraits {
-        get { isHeading ? super.accessibilityTraits.union(.header) : super.accessibilityTraits }
+        get {
+            spoken?.isHeading == true
+                ? super.accessibilityTraits.union(.header) : super.accessibilityTraits
+        }
         set { super.accessibilityTraits = newValue }
+    }
+
+    override var isAccessibilityElement: Bool {
+        get { ownsSpeech ? spokenElements.isEmpty : super.isAccessibilityElement }
+        set { super.isAccessibilityElement = newValue }
+    }
+
+    override var accessibilityElements: [Any]? {
+        get { ownsSpeech ? spokenElements : super.accessibilityElements }
+        set { super.accessibilityElements = newValue }
+    }
+
+    override func accessibilityElementCount() -> Int {
+        ownsSpeech ? spokenElements.count : super.accessibilityElementCount()
+    }
+
+    override func accessibilityElement(at index: Int) -> Any? {
+        guard ownsSpeech else { return super.accessibilityElement(at: index) }
+        return spokenElements.indices.contains(index) ? spokenElements[index] : nil
+    }
+
+    override func index(ofAccessibilityElement element: Any) -> Int {
+        guard ownsSpeech else { return super.index(ofAccessibilityElement: element) }
+        return spokenElements.firstIndex { $0 === element as AnyObject } ?? NSNotFound
+    }
+
+    /// Where `range` is drawn, in this view's coordinates.
+    func rect(of range: NSRange) -> CGRect {
+        let whole = NSRange(location: 0, length: textStorage.length)
+        let glyphs = layoutManager.glyphRange(
+            forCharacterRange: NSIntersectionRange(range, whole), actualCharacterRange: nil)
+        return layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+            .offsetBy(dx: textContainerInset.left, dy: textContainerInset.top)
     }
 
     override func copy(_ sender: Any?) {
@@ -194,8 +243,10 @@ struct SelectableTextBlock: UIViewRepresentable {
             coordinator.assignments += 1
             view.attributedText = sizing == .scrolls ? content.wrapped : content.attributed
         }
-        view.accessibilityLabel = label
-        if case .heading = role.kind { view.isHeading = true } else { view.isHeading = false }
+        let isHeading: Bool
+        if case .heading = role.kind { isHeading = true } else { isHeading = false }
+        view.spoken = MarkdownSpoken(label: label, text: text, isHeading: isHeading)
+        view.follow = { [weak coordinator] url in coordinator?.follow(url) }
     }
 
     func sizeThatFits(
@@ -279,6 +330,10 @@ struct SelectableTextBlock: UIViewRepresentable {
         func action(for url: URL) -> UIAction? {
             guard isLink(url) else { return nil }
             return UIAction { [weak self] _ in self?.open(url) }
+        }
+
+        func follow(_ url: URL) {
+            if isLink(url) { open(url) }
         }
 
         /// No preview: a preview would load the page without being asked to.

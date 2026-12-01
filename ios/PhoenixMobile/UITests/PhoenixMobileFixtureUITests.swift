@@ -389,6 +389,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|control row") }, report)
         XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|one") }, report)
         XCTAssertTrue(spoken.contains("3.|third"), report)
+        let from = try XCTUnwrap(spoken.firstIndex { $0.hasPrefix("samples begin|") }, report)
+        let to = try XCTUnwrap(spoken.firstIndex { $0.hasPrefix("samples end|") }, report)
+        // All of it, so that neither a marker nor a task box can be a stop.
+        XCTAssertEqual(Array(spoken[(from + 1)..<to]), [
+            "Bullet|only|link", "Completed|done|link", "Not completed|open",
+            "Bullet|part linked text", "linked||link", "Bullet|hard\u{23CE}break",
+            "3.|third|link", "Quote|quoted|link", "|Plain|header", "|Go here|header",
+            "here||link", "Bullet|",
+        ])
         for marker in markers { XCTAssertFalse(spoken.contains(marker + "|"), report) }
     }
 

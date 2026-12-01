@@ -9,7 +9,7 @@ enum MarkdownBounds {
     /// No text this short can reach a bound, at any size.
     private static let alwaysFits = 40
     /// A paragraph is assumed to be this wide.
-    private static let column: CGFloat = 300
+    static let column: CGFloat = 300
 
     static func isLineEnd(_ unit: UInt16) -> Bool {
         (0x0A...0x0D).contains(unit) || unit == 0x85 || unit == 0x2028 || unit == 0x2029
@@ -18,7 +18,8 @@ enum MarkdownBounds {
     /// The part of `text` to draw in the transcript, or nil for all of it. A
     /// prefix, so that its ranges are the whole text's.
     static func prefix(
-        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics,
+        column: CGFloat = MarkdownBounds.column
     ) -> MarkdownText? {
         let string = text.string as NSString
         guard string.length > alwaysFits else { return nil }

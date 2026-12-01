@@ -18,7 +18,11 @@ enum FixtureSpoken {
                   !object.accessibilityElementsHidden else { return }
             if let view = object as? UIView, view.isHidden { return }
             if object.isAccessibilityElement {
-                found.append("\(object.accessibilityLabel ?? "")|\(object.accessibilityValue ?? "")")
+                var stop = "\(object.accessibilityLabel ?? "")|\(object.accessibilityValue ?? "")"
+                    .replacingOccurrences(of: "\n", with: "\u{23CE}")
+                if object.accessibilityTraits.contains(.header) { stop += "|header" }
+                if object.accessibilityTraits.contains(.link) { stop += "|link" }
+                found.append(stop)
                 return
             }
             if let elements = object.accessibilityElements {
@@ -33,6 +37,7 @@ enum FixtureSpoken {
                     }
                 }
             }
+            if (object as? MarkdownTextView)?.ownsSpeech == true { return }
             if let view = object as? UIView {
                 for subview in view.subviews { visit(subview) }
             }
@@ -46,6 +51,24 @@ enum FixtureSpoken {
 /// text that is only hidden, as a control for what each way of looking finds.
 struct FixtureSpokenPanel: View {
     @State private var spoken = ""
+
+    static let samples = """
+        - [only](https://x.y/a)
+        - [x] [done](https://x.y/b)
+        - [ ] open
+        - part [linked](https://x.y/c) text
+        - hard  \n  break
+
+        3. [third](https://x.y/d)
+
+        > [quoted](https://x.y/e)
+
+        ## Plain
+
+        ## Go [here](https://x.y/f)
+
+        - ***
+        """
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -67,6 +90,9 @@ struct FixtureSpokenPanel: View {
                 Text("⁃")
                 Text("shown control")
             }
+            Text("samples begin")
+            MarkdownView(content: MarkdownMessage.contents([(0, Self.samples)])[0])
+            Text("samples end")
         }
     }
 }

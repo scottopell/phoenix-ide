@@ -413,6 +413,46 @@ final class MarkdownLayoutTests: XCTestCase {
         XCTAssertNotEqual(try label("g"), "Bullet", "a later paragraph of an item has no marker")
     }
 
+    func testATextWithLinksSpeaksItsLabelAndItsLinks() throws {
+        var opened: [URL] = []
+        let url = try XCTUnwrap(URL(string: "https://x.y/a"))
+        let host = Host(
+            MarkdownView(content: content("- [a **b**](https://x.y/a)\n- c [d](https://x.y/a) e\n\n# [h](https://x.y/a)\n\nplain"))
+                .environment(\.openURL, OpenURLAction { opened.append($0); return .handled }),
+            width: 390)
+        func view(_ text: String) throws -> MarkdownTextView {
+            try XCTUnwrap(host.textViews.first { $0.text == text } as? MarkdownTextView, text)
+        }
+        func spoken(_ text: String) throws -> [String] {
+            try view(text).spokenElements.map { "\($0.accessibilityLabel ?? "")|\($0.accessibilityValue ?? "")" }
+        }
+        XCTAssertEqual(try spoken("a b"), ["Bullet|a b"])
+        XCTAssertEqual(try spoken("c d e"), ["Bullet|c d e", "d|"])
+        XCTAssertEqual(try spoken("h"), ["h|"])
+        XCTAssertEqual(try view("h").spokenElements[0].accessibilityTraits, [.header, .link])
+        XCTAssertFalse(try view("a b").isAccessibilityElement)
+        XCTAssertEqual(try view("a b").accessibilityElementCount(), 1)
+        XCTAssertFalse(try view("plain").ownsSpeech)
+        let partial = try view("c d e")
+        XCTAssertTrue(partial.spokenElements[1].accessibilityActivate())
+        XCTAssertEqual(opened, [url])
+        XCTAssertFalse(partial.spokenElements[0].accessibilityActivate())
+        let link = partial.rect(of: NSRange(location: 2, length: 1))
+        XCTAssertGreaterThan(link.minX, 0)
+        XCTAssertLessThan(link.width, partial.bounds.width / 4)
+    }
+
+    func testIndentedTextIsBoundedByItsOwnWidth() {
+        let text = MarkdownText(string: String(repeating: "word ", count: 6_000))
+        let role = MarkdownRole(kind: .body)
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let metrics = MarkdownMetrics(size, legibility: nil)
+            let shown = MarkdownBounds.prefix(text, role, metrics, column: 100)
+            let height = shown.map { MarkdownTextCache.size($0, role, metrics, width: 100).height }
+            XCTAssertLessThanOrEqual((height ?? .infinity) * 3, 16_384)
+        }
+    }
+
     func testLinkAndQuoteColorsHaveContrast() {
         for style in [UIUserInterfaceStyle.light, .dark] {
             let traits = UITraitCollection(userInterfaceStyle: style)

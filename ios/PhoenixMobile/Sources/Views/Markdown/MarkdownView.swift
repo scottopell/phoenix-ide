@@ -176,6 +176,14 @@ struct MarkdownRowView: View, Equatable {
 
     private var muted: Bool { MarkdownSpacing.inQuote(row) }
 
+    /// What the containers' indents leave of a paragraph's width.
+    private var column: CGFloat {
+        let indents = row.containers.prefix(Self.indentedDepth).map { container in
+            if case .quote = container { metrics.space(32) + 3 } else { metrics.space(24) }
+        }
+        return max(80, MarkdownBounds.column - indents.reduce(0, +))
+    }
+
     /// A marker lines up with the first line it stands beside.
     private var markerFont: UIFont {
         let kind: MarkdownRole.Kind
@@ -201,7 +209,7 @@ struct MarkdownRowView: View, Equatable {
     @ViewBuilder
     private func prose(_ text: MarkdownText, _ kind: MarkdownRole.Kind) -> some View {
         let role = MarkdownRole(kind: kind, muted: muted)
-        if let shown = MarkdownBounds.prefix(text, role, metrics) {
+        if let shown = MarkdownBounds.prefix(text, role, metrics, column: column) {
             VStack(alignment: .leading, spacing: 0) {
                 SelectableTextBlock(text: shown, role: role, label: label)
                 MarkdownShowAllButton(text: text, role: role)
@@ -227,7 +235,9 @@ struct MarkdownRowView: View, Equatable {
             Rectangle()
                 .fill(Color(uiColor: .separator))
                 .frame(height: 1)
-                .accessibilityHidden(true)
+                .accessibilityElement()
+                .accessibilityLabel(label ?? "")
+                .accessibilityHidden(label == nil)
         case .empty:
             Text(" ")
                 .font(Font(markerFont))
