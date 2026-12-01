@@ -195,7 +195,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let card = app.scrollViews.containing(.any, identifier: "state.questionCard").firstMatch
         var frames = (field: CGRect.zero, card: CGRect.zero)
         XCTAssertTrue(eventually {
-            frames = (field.frame, card.frame)
+            let cardFrame = card.frame
+            frames = (field.frame, cardFrame)
             return frames.card.height <= 131
                 && frames.field.minY >= frames.card.minY - 1
                 && frames.field.maxY <= frames.card.maxY + 1
