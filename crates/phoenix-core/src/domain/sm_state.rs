@@ -1262,7 +1262,9 @@ mod tests {
             assert!(!kinds.contains(&state.kind()), "{tag} twice");
             kinds.push(state.kind());
         }
-        assert_eq!(kinds.len(), ConvStateKind::SeededLlmRequesting as usize + 1);
+        for kind in ConvStateKind::ALL {
+            assert!(kinds.contains(kind), "no state of kind {kind:?}");
+        }
     }
 
     #[test]
@@ -1559,63 +1561,52 @@ pub enum ForcedToolRetirement {
     Observed,
 }
 
-/// The `type` tag of a [`ConvState`], as clients receive it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ConvStateKind {
-    Idle,
-    LlmRequesting,
-    ServerOverloadRetrying,
-    ToolExecuting,
-    CancellingTool,
-    AwaitingSubAgents,
-    CancellingSubAgents,
-    Error,
-    AwaitingContinuation,
-    RecoverableContinuationFailure,
-    AwaitingRecovery,
-    AwaitingTaskApproval,
-    AwaitingUserResponse,
-    ContextExhausted,
-    HandedOff,
-    Terminal,
-    Completed,
-    Failed,
-    Provisioning,
-    CreationFailed,
-    CreationCancelled,
-    SeededLlmRequesting,
+macro_rules! conv_state_kinds {
+    ($($kind:ident => $tag:literal,)+) => {
+        /// The `type` tag of a [`ConvState`], as clients receive it.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+        #[serde(rename_all = "snake_case")]
+        #[ts(export, export_to = "../../../ui/src/generated/")]
+        pub enum ConvStateKind {
+            $($kind,)+
+        }
+
+        impl ConvStateKind {
+            pub const ALL: &'static [Self] = &[$(Self::$kind,)+];
+
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$kind => $tag,)+
+                }
+            }
+        }
+    };
 }
 
-impl ConvStateKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::LlmRequesting => "llm_requesting",
-            Self::ServerOverloadRetrying => "server_overload_retrying",
-            Self::ToolExecuting => "tool_executing",
-            Self::CancellingTool => "cancelling_tool",
-            Self::AwaitingSubAgents => "awaiting_sub_agents",
-            Self::CancellingSubAgents => "cancelling_sub_agents",
-            Self::Error => "error",
-            Self::AwaitingContinuation => "awaiting_continuation",
-            Self::RecoverableContinuationFailure => "recoverable_continuation_failure",
-            Self::AwaitingRecovery => "awaiting_recovery",
-            Self::AwaitingTaskApproval => "awaiting_task_approval",
-            Self::AwaitingUserResponse => "awaiting_user_response",
-            Self::ContextExhausted => "context_exhausted",
-            Self::HandedOff => "handed_off",
-            Self::Terminal => "terminal",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Provisioning => "provisioning",
-            Self::CreationFailed => "creation_failed",
-            Self::CreationCancelled => "creation_cancelled",
-            Self::SeededLlmRequesting => "seeded_llm_requesting",
-        }
-    }
+conv_state_kinds! {
+    Idle => "idle",
+    LlmRequesting => "llm_requesting",
+    ServerOverloadRetrying => "server_overload_retrying",
+    ToolExecuting => "tool_executing",
+    CancellingTool => "cancelling_tool",
+    AwaitingSubAgents => "awaiting_sub_agents",
+    CancellingSubAgents => "cancelling_sub_agents",
+    Error => "error",
+    AwaitingContinuation => "awaiting_continuation",
+    RecoverableContinuationFailure => "recoverable_continuation_failure",
+    AwaitingRecovery => "awaiting_recovery",
+    AwaitingTaskApproval => "awaiting_task_approval",
+    AwaitingUserResponse => "awaiting_user_response",
+    ContextExhausted => "context_exhausted",
+    HandedOff => "handed_off",
+    Terminal => "terminal",
+    Completed => "completed",
+    Failed => "failed",
+    Provisioning => "provisioning",
+    CreationFailed => "creation_failed",
+    CreationCancelled => "creation_cancelled",
+    SeededLlmRequesting => "seeded_llm_requesting",
 }
 
 impl ConvState {

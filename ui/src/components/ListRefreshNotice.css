@@ -63,7 +63,7 @@
   }
 
   .list-refresh-notice__retry {
-    min-width: 44px;
+    min-width: max(44px, calc(5em + 20px));
     min-height: 44px;
     padding: 0 10px;
   }

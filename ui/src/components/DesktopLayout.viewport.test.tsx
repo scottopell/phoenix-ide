@@ -169,7 +169,7 @@ describe('app viewport ownership', () => {
     );
     expect(ruleFor('.app-viewport')).not.toMatch(/padding-top/);
     expect(appCss).not.toMatch(/\.app-viewport:not\(\.desktop-layout\)\s*\{[^}]*padding-top:/s);
-    expect(appCss).toMatch(/\.app-viewport:not\(\.desktop-layout\) \.product-conversation-page,[^{]*\.app-viewport:not\(\.desktop-layout\) \.coordinator-page\s*\{[^}]*height:\s*100%;/s);
+    expect(appCss).toMatch(/\.app-viewport:not\(\.desktop-layout\) \.product-conversation-page,[^{]*\.app-viewport:not\(\.desktop-layout\) \.coordinator-page,[^{]*\.app-viewport:not\(\.desktop-layout\) \.conversation-alias-fallback\s*\{[^}]*height:\s*100%;/s);
     expect(appCss).not.toMatch(/\.list-page #main-area\s*\{[^}]*padding-top:\s*env\(safe-area-inset-top/s);
     expect(appCss).not.toMatch(/#conversation-nav\s*\{[^}]*padding-top:\s*env\(safe-area-inset-top/s);
     expect(appCss).toMatch(/body:not\(\.app-viewport-active\) \.list-page #main-area\s*\{[^}]*padding-top:\s*var\(--app-safe-area-top\);/s);

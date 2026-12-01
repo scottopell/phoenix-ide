@@ -162,7 +162,7 @@ describe('useProductConversationList', () => {
     vi.useFakeTimers();
     const recovery = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }>();
     const hungRequest = (signal?: AbortSignal) => new Promise<never>((_resolve, reject) => {
-      signal?.addEventListener('abort', () => reject(new Error('the server did not answer in time')), { once: true });
+      signal?.addEventListener('abort', () => reject(new DOMException('signal is aborted without reason', 'AbortError')), { once: true });
     });
     const list = vi.spyOn(api, 'listProductConversations')
       .mockImplementationOnce(hungRequest)
@@ -307,6 +307,26 @@ describe('useProductConversationList', () => {
     list.mockRejectedValueOnce(new Error('offline again'));
     await act(() => refreshProductConversationList());
     expect(result.current.retryOutcome).toBeNull();
+  });
+
+  it('stops saying a retry succeeded after a few seconds, unless a newer retry has', async () => {
+    vi.useFakeTimers();
+    const answer = { product_conversations: [], coordinator: null, history_count: 0 };
+    vi.spyOn(api, 'listProductConversations').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(answer);
+    const { result } = renderHook(() => useProductConversationList());
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const retry = () => act(async () => { retryProductConversationList(); await vi.advanceTimersByTimeAsync(0); });
+    const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+    await retry();
+    await wait(3_000);
+    expect(result.current.retryOutcome?.succeeded).toBe(true);
+    await retry();
+    await wait(3_000);
+    expect(result.current.retryOutcome?.succeeded).toBe(true);
+    await wait(2_000);
+    expect(result.current.retryOutcome).toBeNull();
+    expect(result.current.error).toBeNull();
   });
 
   it('keeps the failure shown through a refresh the user did not ask for', async () => {

@@ -5,6 +5,7 @@ import { setMonitoredConversationLookup, subscribeProductConversationListRevisio
 
 const CACHE_KEY = 'phoenix:product-conversation-list:v1';
 const REQUEST_TIMEOUT_MS = 15_000;
+const RETRY_SUCCESS_MS = 5_000;
 
 export interface ProductConversationListSnapshot {
   rows: readonly ProductConversationListRow[];
@@ -13,7 +14,7 @@ export interface ProductConversationListSnapshot {
   error: string | null;
   /** The user asked to retry and no request has answered since. */
   retrying: boolean;
-  /** How the last answered retry ended. A success outlives the refreshes that follow it. */
+  /** How the last answered retry ended. A success is cleared after `RETRY_SUCCESS_MS`. */
   retryOutcome: { succeeded: boolean; attempt: number } | null;
   /** True once the server has answered at least once in this page session. */
   fresh: boolean;
@@ -121,7 +122,15 @@ function refreshFailure(error: unknown, signal: AbortSignal): string {
 let retryAttempts = 0;
 
 function answered(succeeded: boolean): ProductConversationListSnapshot['retryOutcome'] {
-  if (snapshot.retrying) return { succeeded, attempt: ++retryAttempts };
+  if (snapshot.retrying) {
+    const outcome = { succeeded, attempt: ++retryAttempts };
+    if (succeeded) {
+      window.setTimeout(() => {
+        if (snapshot.retryOutcome === outcome) publish({ ...snapshot, retryOutcome: null });
+      }, RETRY_SUCCESS_MS);
+    }
+    return outcome;
+  }
   return succeeded && snapshot.retryOutcome?.succeeded ? snapshot.retryOutcome : null;
 }
 

@@ -21,5 +21,7 @@
   .conversation-alias-fallback {
     height: 100vh;
     height: 100dvh;
+    padding-right: env(safe-area-inset-right, 0);
+    padding-left: env(safe-area-inset-left, 0);
   }
 }
