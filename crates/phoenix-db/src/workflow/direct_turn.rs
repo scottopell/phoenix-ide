@@ -1263,7 +1263,9 @@ impl WorkflowRepository {
         &self,
         conversation: &ConversationAuthority,
     ) -> DbResult<Option<DurableTurn>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx =
+            crate::settlement_acquire::begin_settlement_read(&self.pool, &self.pool_observer)
+                .await?;
         let turn = load_active_runtime_turn_tx(&self.pool, &mut tx, conversation).await?;
         tx.rollback().await?;
         Ok(turn)
@@ -8292,6 +8294,72 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].status, AttemptStatus::AuthorityLost);
         assert_eq!(attempts[1].status, AttemptStatus::Begun);
+    }
+
+    /// A runtime paused past its claim's lease resumes with the clock it read before
+    /// the pause, by which its own lease is still live. Only one attempt may win.
+    #[tokio::test]
+    async fn an_attempt_reclaimed_while_its_runtime_was_paused_cannot_run_the_turn() {
+        for reclaimed_runs_first in [false, true] {
+            let repo = repo().await;
+            let created = repo
+                .accept_authoritative_turn(&input("conv-a", "paused", 7))
+                .await
+                .established()
+                .expect("acceptance durability is established")
+                .unwrap();
+            let TurnOutcome::Created { turn_id, .. } = created.outcome else {
+                panic!("expected created turn")
+            };
+            let workflow_id = repo.workflow_id_for_turn(turn_id).await.unwrap().unwrap();
+            let paused = repo
+                .claim_authoritative_turn(&claim_input(workflow_id, turn_id, 20))
+                .await
+                .unwrap()
+                .authority
+                .unwrap();
+            let current = repo
+                .claim_authoritative_turn(&claim_input(workflow_id, turn_id, 40))
+                .await
+                .unwrap()
+                .authority
+                .unwrap();
+            let before_pause =
+                materialize_input(turn_id, paused.clone(), 1, 1, "message-conv-a-paused", 21);
+            let after = materialize_input(turn_id, current, 1, 1, "message-conv-a-paused", 41);
+            if reclaimed_runs_first {
+                let won = repo.materialize_authoritative_turn(&after).await;
+                assert!(matches!(
+                    won.established(),
+                    Some(MaterializeAuthoritativeTurnOutcome::Materialized(_))
+                ));
+            }
+            let lost = repo.materialize_authoritative_turn(&before_pause).await;
+            assert!(!matches!(
+                lost.established(),
+                None | Some(
+                    MaterializeAuthoritativeTurnOutcome::Materialized(_)
+                        | MaterializeAuthoritativeTurnOutcome::ClassifiedCommitted(_)
+                )
+            ));
+            let eligibility = repo
+                .preflight_direct_turn_materialization(&preflight_input(
+                    turn_id,
+                    paused,
+                    "message-conv-a-paused",
+                    21,
+                ))
+                .await
+                .unwrap();
+            assert_ne!(eligibility, DirectTurnMaterializationEligibility::Fresh);
+            if !reclaimed_runs_first {
+                let won = repo.materialize_authoritative_turn(&after).await;
+                assert!(matches!(
+                    won.established(),
+                    Some(MaterializeAuthoritativeTurnOutcome::Materialized(_))
+                ));
+            }
+        }
     }
 
     #[tokio::test]

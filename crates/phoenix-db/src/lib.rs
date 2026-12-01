@@ -10,7 +10,9 @@ use phoenix_core::domain::tool_round::{
 };
 
 mod pool_observer;
+mod settlement_acquire;
 pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, PROBE};
+pub use settlement_acquire::{reads_before_the_save, settling, SettlementWait};
 mod slack_gateway;
 pub use slack_gateway::*;
 mod coordinator_authority;
@@ -144,9 +146,9 @@ pub use product_conversation_read::{
     ProductConversationAggregate, ProductConversationCloseAvailability,
     ProductConversationCloseUnavailableReason, ProductConversationHandoff,
     ProductConversationListLifecycle, ProductConversationListProjection,
-    ProductConversationListScope, ProductConversationSegment, ProductConversationSegmentCeiling,
-    ProductConversationSnapshotRead, ProductConversationSource, ProductConversationSourceKind,
-    ProductConversationTranscriptRow, ProductConversationWorkIdentity, ResolvedProductConversation,
+    ProductConversationListScope, ProductConversationSegment, ProductConversationSnapshotRead,
+    ProductConversationSource, ProductConversationSourceKind, ProductConversationTranscriptRow,
+    ProductConversationWorkIdentity, ResolvedProductConversation,
 };
 pub use retrieval::{
     ChunkRef, Fts5Retriever, MessageRetriever, ReconcileStats, RetrievalError, RetrievalGrouping,
@@ -2017,12 +2019,14 @@ impl Database {
 
     #[must_use]
     pub fn workflow_repository(&self) -> workflow::WorkflowRepository {
-        workflow::WorkflowRepository::with_sqlite_workload_collector(
+        let mut repository = workflow::WorkflowRepository::with_sqlite_workload_collector(
             self.pool.clone(),
             self.sqlite_workload_collector.clone(),
             self.goal_control_installation,
             self.goal_execution_installation,
-        )
+        );
+        repository.pool_observer = self.pool_observer.clone();
+        repository
     }
 
     #[cfg(test)]
@@ -7710,7 +7714,7 @@ impl Database {
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> DbResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         let previous_kind: String =
             sqlx::query_scalar("SELECT state_kind FROM conversations WHERE id = ?1")
                 .bind(id)
@@ -8434,7 +8438,7 @@ impl Database {
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         let mut statuses = Vec::with_capacity(messages.len());
         require_product_conversation_admission_tx(&mut tx, id).await?;
 
@@ -8604,7 +8608,8 @@ impl Database {
         use phoenix_core::domain::skill_invocation::SkillInvocation;
         use phoenix_core::domain::sm_event::SteerEntry;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx =
+            settlement_acquire::begin_settlement_read(&self.pool, &self.pool_observer).await?;
 
         let rows = sqlx::query(
             "SELECT message_id, text, llm_text, user_agent, skill_name, skill_body, skill_dir,
@@ -10585,7 +10590,7 @@ impl Database {
                 provider_replay::validate_goal_round_replay(assistant, update)?;
             }
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         if let round::ToolRoundWrite::Pending { execution, .. } = &input {
             if i64::try_from(obligation.turn_id.0).ok() != Some(execution.turn_id()) {
                 return Err(DbError::Serialization("goal terminal turn differs".into()));
@@ -13477,6 +13482,21 @@ impl Database {
         .map_err(Into::into)
     }
 
+    async fn choose_orphan_repair_pass(&self, now: DateTime<Utc>) -> DbResult<OrphanRepairPass> {
+        let recorded = self.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY).await?;
+        let pass = OrphanRepairPass::choose(recorded.as_deref(), now);
+        tracing::info!(?pass, "choosing how much history orphan repair reads");
+        Ok(pass)
+    }
+
+    async fn record_full_orphan_repair_pass(&self, now: DateTime<Utc>) -> DbResult<()> {
+        self.set_app_setting(
+            ORPHAN_REPAIR_FULL_PASS_KEY,
+            &format!("{ORPHAN_REPAIR_FULL_PASS_VERSION} {}", now.to_rfc3339()),
+        )
+        .await
+    }
+
     /// Repair missing tool-result rows outside the frozen continuation and
     /// approval states. The child lifecycle can prove an accepted submission.
     async fn repair_orphaned_tool_use(
@@ -13486,17 +13506,20 @@ impl Database {
     ) -> DbResult<()> {
         use phoenix_core::domain::llm_types::ContentBlock;
 
+        let full_pass = self.choose_orphan_repair_pass(*now).await?.is_full();
         let targets = self.orphan_tool_repair_targets().await?;
         step.count("conversations", targets.len());
+        step.count("full_pass", usize::from(full_pass));
         let mut scanned_messages = 0_usize;
         for (scanned, (conv_id, terminal_state, terminal_cause, terminal_at)) in
             targets.into_iter().enumerate()
         {
-            // Get all messages for this conversation in order
-            let messages: Vec<OrphanToolHistoryRow> = sqlx::query_as(
+            let messages: Vec<OrphanToolHistoryRow> = sqlx::query_as(if full_pass {
                 "SELECT message_id, sequence_id, message_type, content, created_at
-                 FROM messages WHERE conversation_id = ?1 ORDER BY sequence_id ASC",
-            )
+                 FROM messages WHERE conversation_id = ?1 ORDER BY sequence_id ASC"
+            } else {
+                NEWEST_ROUND_SQL
+            })
             .bind(&conv_id)
             .fetch_all(&self.pool)
             .await?;
@@ -13580,6 +13603,9 @@ impl Database {
             }
             step.count("conversations_scanned", scanned + 1);
             step.count("messages_scanned", scanned_messages);
+        }
+        if full_pass {
+            self.record_full_orphan_repair_pass(*now).await?;
         }
 
         Ok(())
@@ -16272,6 +16298,60 @@ impl MaterializedToolResult<'_> {
     }
 }
 
+const ORPHAN_REPAIR_FULL_PASS_KEY: &str = "orphan_tool_repair_full_pass";
+const ORPHAN_REPAIR_FULL_PASS_VERSION: &str = "v1";
+const ORPHAN_REPAIR_FULL_PASS_PERIOD: chrono::Duration = chrono::Duration::days(30);
+
+/// The newest agent message of a conversation and everything after it.
+const NEWEST_ROUND_SQL: &str = "SELECT message_id, sequence_id, message_type, content, created_at
+     FROM messages
+     WHERE conversation_id = ?1 AND sequence_id >= (
+         SELECT sequence_id FROM messages
+         WHERE conversation_id = ?1 AND message_type = 'agent'
+         ORDER BY sequence_id DESC LIMIT 1
+     )
+     ORDER BY sequence_id ASC";
+
+/// How much history one orphan repair reads, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrphanRepairPass {
+    NewestRounds,
+    FullNeverRecorded,
+    FullUnreadableRecord,
+    FullOtherVersion,
+    FullRecordInTheFuture,
+    FullRecordExpired,
+}
+
+impl OrphanRepairPass {
+    fn choose(recorded: Option<&str>, now: DateTime<Utc>) -> Self {
+        let Some(recorded) = recorded else {
+            return Self::FullNeverRecorded;
+        };
+        let Some((version, at)) = recorded.split_once(' ') else {
+            return Self::FullUnreadableRecord;
+        };
+        if version != ORPHAN_REPAIR_FULL_PASS_VERSION {
+            return Self::FullOtherVersion;
+        }
+        let Ok(at) = DateTime::parse_from_rfc3339(at) else {
+            return Self::FullUnreadableRecord;
+        };
+        let age = now.signed_duration_since(at);
+        if age < chrono::Duration::zero() {
+            Self::FullRecordInTheFuture
+        } else if age >= ORPHAN_REPAIR_FULL_PASS_PERIOD {
+            Self::FullRecordExpired
+        } else {
+            Self::NewestRounds
+        }
+    }
+
+    fn is_full(self) -> bool {
+        self != Self::NewestRounds
+    }
+}
+
 type OrphanToolRepairTarget = (String, Option<String>, Option<String>, Option<i64>);
 type OrphanToolHistoryRow = (String, i64, String, String, String);
 
@@ -16281,13 +16361,8 @@ fn recover_sub_agent_terminal_acknowledgement<'a>(
     terminal_cause: Option<&str>,
     terminal_at: Option<i64>,
 ) -> Option<(&'a str, String, &'static str)> {
-    use phoenix_core::domain::llm_types::ContentBlock;
-    use phoenix_core::domain::sm_state::{SubmitErrorInput, SubmitResultInput};
-
     let terminal_at = terminal_at?;
-    let state: ConvState = serde_json::from_str(terminal_state?).ok()?;
-    let cause = SubAgentTerminalCause::from_db_str(terminal_cause?).ok()?;
-    let (message_id, _, _, content, created_at) = messages
+    let (_, _, _, _, created_at) = messages
         .iter()
         .rfind(|(_, _, message_type, _, _)| message_type == "agent")?;
     if DateTime::parse_from_rfc3339(created_at)
@@ -16297,6 +16372,24 @@ fn recover_sub_agent_terminal_acknowledgement<'a>(
     {
         return None;
     }
+    sub_agent_submission(messages, terminal_state?, terminal_cause?)
+}
+
+/// The newest assistant message's submitting call, when it carries exactly the
+/// terminal's outcome, and the text that answers it.
+fn sub_agent_submission<'a>(
+    messages: &'a [OrphanToolHistoryRow],
+    terminal_state: &str,
+    terminal_cause: &str,
+) -> Option<(&'a str, String, &'static str)> {
+    use phoenix_core::domain::llm_types::ContentBlock;
+    use phoenix_core::domain::sm_state::{SubmitErrorInput, SubmitResultInput};
+
+    let state: ConvState = serde_json::from_str(terminal_state).ok()?;
+    let cause = SubAgentTerminalCause::from_db_str(terminal_cause).ok()?;
+    let (message_id, _, _, content, _) = messages
+        .iter()
+        .rfind(|(_, _, message_type, _, _)| message_type == "agent")?;
     let blocks = serde_json::from_str::<Vec<ContentBlock>>(content).ok()?;
     let mut calls = blocks
         .iter()
@@ -17140,30 +17233,7 @@ fn parse_datetime(s: &str) -> DateTime<Utc> {
 }
 
 pub(crate) const fn conv_state_kind(state: &ConvState) -> &'static str {
-    match state {
-        ConvState::Idle => "idle",
-        ConvState::LlmRequesting { .. } => "llm_requesting",
-        ConvState::ServerOverloadRetrying { .. } => "server_overload_retrying",
-        ConvState::ToolExecuting { .. } => "tool_executing",
-        ConvState::CancellingTool { .. } => "cancelling_tool",
-        ConvState::AwaitingSubAgents { .. } => "awaiting_sub_agents",
-        ConvState::CancellingSubAgents { .. } => "cancelling_sub_agents",
-        ConvState::Error { .. } => "error",
-        ConvState::AwaitingContinuation { .. } => "awaiting_continuation",
-        ConvState::RecoverableContinuationFailure { .. } => "recoverable_continuation_failure",
-        ConvState::AwaitingRecovery { .. } => "awaiting_recovery",
-        ConvState::AwaitingTaskApproval { .. } => "awaiting_task_approval",
-        ConvState::AwaitingUserResponse { .. } => "awaiting_user_response",
-        ConvState::ContextExhausted { .. } => "context_exhausted",
-        ConvState::HandedOff { .. } => "handed_off",
-        ConvState::Terminal => "terminal",
-        ConvState::Completed { .. } => "completed",
-        ConvState::Failed { .. } => "failed",
-        ConvState::Provisioning { .. } => "provisioning",
-        ConvState::CreationFailed { .. } => "creation_failed",
-        ConvState::CreationCancelled { .. } => "creation_cancelled",
-        ConvState::SeededLlmRequesting { .. } => "seeded_llm_requesting",
-    }
+    state.kind().as_str()
 }
 
 #[cfg(test)]
@@ -19701,13 +19771,12 @@ mod tests {
             "SELECT aliased_token FROM auth_session_view",
             "SELECT (SELECT token FROM auth_sessions) AS nested_token",
         ] {
-            assert!(
-                matches!(
-                    db.coordinator_query(sql).await,
-                    Err(CoordinatorQueryError::Denied(_))
-                ),
-                "{sql}"
-            );
+            let outcome = match db.coordinator_query(sql).await {
+                Err(CoordinatorQueryError::Denied(_)) => continue,
+                Err(error) => format!("failed otherwise: {error:?}"),
+                Ok(result) => format!("returned {} rows", result.rows.len()),
+            };
+            panic!("{sql} was not denied; it {outcome}");
         }
 
         for sql in [
@@ -25968,6 +26037,214 @@ mod tests {
             assert_eq!(priority, phoenix_core::task_source::Priority::P1);
             assert_eq!(plan, "Step 1: read code\nStep 2: fix bug");
         }
+    }
+
+    async fn orphan_fixture(name: &str, db: &Database, shape: &[&str]) {
+        use phoenix_core::domain::llm_types::ContentBlock;
+        db.create_conversation(name, name, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        for (index, message) in shape.iter().enumerate() {
+            let content = match message.split_once(':') {
+                Some(("call", ids)) => MessageContent::agent(
+                    ids.split(',')
+                        .map(|id| ContentBlock::tool_use(id, "bash", serde_json::json!({})))
+                        .collect(),
+                ),
+                Some(("result", id)) => MessageContent::tool(id, "done", false),
+                Some(("say", text)) => MessageContent::agent(vec![ContentBlock::text(text)]),
+                _ => MessageContent::user(*message),
+            };
+            db.add_message(&format!("{name}-{index}"), name, &content, None, None)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn repaired(db: &Database, name: &str) -> Vec<String> {
+        db.get_messages(name)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|row| {
+                let MessageContent::Tool(result) = &row.content else {
+                    return None;
+                };
+                result
+                    .content()
+                    .contains("interrupted")
+                    .then(|| result.tool_use_id.clone())
+            })
+            .collect()
+    }
+
+    async fn record_full_pass(db: &Database, at: DateTime<Utc>) {
+        db.record_full_orphan_repair_pass(at).await.unwrap();
+    }
+
+    #[test]
+    fn a_full_orphan_pass_runs_unless_a_recent_one_is_recorded() {
+        use OrphanRepairPass as Pass;
+        let now = Utc::now();
+        let at = |age: chrono::Duration| format!("v1 {}", (now - age).to_rfc3339());
+        let day = chrono::Duration::days;
+        for (recorded, pass) in [
+            (None, Pass::FullNeverRecorded),
+            (Some(String::new()), Pass::FullUnreadableRecord),
+            (Some("v1".into()), Pass::FullUnreadableRecord),
+            (Some("v1 yesterday".into()), Pass::FullUnreadableRecord),
+            (Some(at(day(0)).replace("v1", "v0")), Pass::FullOtherVersion),
+            (Some(at(day(-1))), Pass::FullRecordInTheFuture),
+            (Some(at(day(30))), Pass::FullRecordExpired),
+            (Some(at(day(29))), Pass::NewestRounds),
+            (Some(at(day(0))), Pass::NewestRounds),
+        ] {
+            let chosen = OrphanRepairPass::choose(recorded.as_deref(), now);
+            assert_eq!(chosen, pass, "{recorded:?}");
+            assert_eq!(chosen.is_full(), pass != Pass::NewestRounds);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_orphan_pass_reads_whole_histories_and_is_recorded() {
+        let db = Database::open_in_memory().await.unwrap();
+        orphan_fixture("buried", &db, &["go", "call:a", "say:later"]).await;
+        db.reset_all_to_idle().await.unwrap();
+        assert_eq!(repaired(&db, "buried").await, ["a"]);
+        let recorded = db
+            .get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
+            .await
+            .unwrap();
+        assert_eq!(
+            OrphanRepairPass::choose(recorded.as_deref(), Utc::now()),
+            OrphanRepairPass::NewestRounds
+        );
+
+        orphan_fixture("late", &db, &["go", "call:b", "say:later"]).await;
+        db.reset_all_to_idle().await.unwrap();
+        assert!(repaired(&db, "late").await.is_empty());
+        assert_eq!(
+            db.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
+                .await
+                .unwrap(),
+            recorded,
+            "a newest-round pass must not count as a full one"
+        );
+
+        record_full_pass(&db, Utc::now() - ORPHAN_REPAIR_FULL_PASS_PERIOD).await;
+        db.reset_all_to_idle().await.unwrap();
+        assert_eq!(repaired(&db, "late").await, ["b"]);
+    }
+
+    #[tokio::test]
+    async fn a_newest_round_orphan_pass_repairs_every_shape_of_the_newest_round() {
+        let db = Database::open_in_memory().await.unwrap();
+        record_full_pass(&db, Utc::now()).await;
+        for (name, shape, expected) in [
+            ("open", &["go", "call:a"][..], &["a"][..]),
+            ("steered", &["go", "call:a", "also"], &["a"]),
+            ("parallel", &["go", "call:a,b,c", "result:b"], &["a", "c"]),
+            (
+                "parallel-steered",
+                &["go", "call:a,b", "also", "result:a", "more"],
+                &["b"],
+            ),
+            (
+                "second-round",
+                &["go", "call:a", "result:a", "call:b"],
+                &["b"],
+            ),
+            ("same-id", &["go", "call:a", "result:a", "call:a"], &["a"]),
+            ("answered", &["go", "call:a", "result:a"], &[]),
+            ("said", &["go", "call:a", "result:a", "say:done"], &[]),
+            ("no-agent", &["go"], &[]),
+        ] {
+            orphan_fixture(name, &db, shape).await;
+            let before = db.get_messages(name).await.unwrap();
+            db.reset_all_to_idle().await.unwrap();
+            assert_eq!(repaired(&db, name).await, expected, "{name}");
+            let after = db.get_messages(name).await.unwrap();
+            assert_eq!(after.len(), before.len() + expected.len(), "{name}");
+            assert!(
+                after
+                    .windows(2)
+                    .all(|pair| pair[0].sequence_id < pair[1].sequence_id),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_full_orphan_pass_is_not_recorded() {
+        let db = Database::open_in_memory().await.unwrap();
+        orphan_fixture("open", &db, &["go", "call:a"]).await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_repair BEFORE INSERT ON messages
+             WHEN NEW.message_type = 'tool' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(db.reset_all_to_idle().await.is_err());
+        assert_eq!(
+            db.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newest_round_orphan_pass_does_not_grow_with_history() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const ROUNDS: u64 = 200;
+        let db = Database::open_in_memory().await.unwrap();
+        assert_eq!(db.pool().options().get_max_connections(), 1);
+        orphan_fixture("long", &db, &["go", "call:a", "result:a"]).await;
+        let steps = async |at: DateTime<Utc>| {
+            record_full_pass(&db, at).await;
+            let steps = std::sync::Arc::new(AtomicU64::new(0));
+            let observed = std::sync::Arc::clone(&steps);
+            {
+                let mut connection = db.pool().acquire().await.unwrap();
+                connection
+                    .lock_handle()
+                    .await
+                    .unwrap()
+                    .set_progress_handler(1, move || {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        true
+                    });
+            }
+            db.repair_orphaned_tool_use(&Utc::now(), &StartupObserver::disabled().step("test"))
+                .await
+                .unwrap();
+            let mut connection = db.pool().acquire().await.unwrap();
+            connection
+                .lock_handle()
+                .await
+                .unwrap()
+                .remove_progress_handler();
+            steps.load(Ordering::Relaxed)
+        };
+        let before = steps(Utc::now()).await;
+        for round in 0..ROUNDS {
+            for (kind, content) in [
+                ("agent", MessageContent::agent(vec![])),
+                (
+                    "tool",
+                    MessageContent::tool(format!("r{round}"), "done", false),
+                ),
+            ] {
+                db.add_message(&format!("{kind}-{round}"), "long", &content, None, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let after = steps(Utc::now()).await;
+        assert!(after <= before + ROUNDS, "{before} then {after} steps");
+        let full = steps(Utc::now() - ORPHAN_REPAIR_FULL_PASS_PERIOD).await;
+        assert!(full > after + ROUNDS * 5, "{after} against a full {full}");
     }
 
     #[tokio::test]

@@ -70,6 +70,22 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    func testStreamingTextIsShownAtOnce() {
+        launchFixture(.normal)
+        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        let text = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Streaming tail with fixed timing'")).firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+    }
+
+    func testScrollingUpPastTheStreamingTextStaysThere() {
+        launchFixture(.normal)
+        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        XCTAssertTrue(scrollTranscript(to: element("message.user")))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(element("message.user").isHittable)
+    }
+
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
         for (name, dark, size) in [
             ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),
@@ -322,10 +338,144 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     private static let largestSize = "UICTContentSizeCategoryAccessibilityXXXL"
 
+    func testMarkdownCapturesInEachAppearanceAndSize() throws {
+        for (name, arguments) in [
+            ("light", []), ("dark", ["-fixture-dark"]),
+            ("XXXL", ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]),
+        ] {
+            app.terminate()
+            app.launchArguments = ["-fixture", FixtureID.markdown.rawValue] + arguments
+            app.launch()
+            XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("markdown.code").exists || name == "XXXL")
+            for page in 1...(name == "XXXL" ? 14 : 6) {
+                attachScreenshot(named: "fixture-markdown-\(name)-\(page)")
+                app.swipeUp()
+            }
+        }
+    }
+
+    func testALongPressSelectsWithinABlock() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let paragraph = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'First paragraph'")).firstMatch
+        XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+        paragraph.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.2)).press(forDuration: 1)
+        XCTAssertTrue(app.menuItems["Copy"].waitForExistence(timeout: 5))
+        attachScreenshot(named: "fixture-markdown-selection")
+    }
+
+    /// A marker is drawn beside the text that speaks it, and is no element itself.
+    func testMarkersAreSpokenOnceWithTheirText() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let spoken = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == 'Bullet'")).firstMatch
+        XCTAssertTrue(spoken.waitForExistence(timeout: 5))
+        let boxes = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == 'Completed'")).firstMatch
+        for _ in 0..<4 where !boxes.exists { app.swipeUp() }
+        XCTAssertTrue(boxes.exists)
+        let markers = ["\u{2022}", "\u{25E6}", "\u{25AA}", "1.", "3.", "4."]
+        XCTAssertEqual(
+            app.staticTexts.matching(NSPredicate(format: "label IN %@", markers)).count, 0,
+            app.debugDescription)
+        let images = ["square", "checkmark.square.fill"]
+        XCTAssertEqual(
+            app.images.matching(NSPredicate(format: "identifier IN %@", images)).count, 0,
+            app.debugDescription)
+    }
+
+    /// What the query above counts, against what VoiceOver would stop at: the query
+    /// also counts texts that are hidden from VoiceOver. The controls are a hidden
+    /// text and a shown one. A stop is `label|value`, and a text has no value.
+    func testVoiceOverStopsAtNoMarker() throws {
+        launchFixture(.markdown, ["-fixture-spoken"])
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        element("fixture.spoken.read").tap()
+        let panel = element("fixture.spoken")
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        let spoken = try XCTUnwrap(panel.value as? String).split(separator: "\n").map(String.init)
+        let listed = { (text: String) in
+            self.app.staticTexts.matching(NSPredicate(format: "label == %@", text)).count
+        }
+        let markers = ["\u{2022}", "\u{25E6}", "\u{25AA}", "1.", "3.", "4."]
+        let counts = (markers + ["\u{2023}", "\u{2043}"]).map { "\($0)=\(listed($0))" }
+        let report = "MARKERS listed \(counts) spoken \(spoken)"
+        print(report)
+        print(app.debugDescription)
+        let attachment = XCTAttachment(string: report + "\n" + app.debugDescription)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertTrue(spoken.contains("\u{2043}|"), "the shown control was not found: \(report)")
+        XCTAssertFalse(spoken.contains("\u{2023}|"), "the hidden control was found: \(report)")
+        XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|control row") }, report)
+        XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|one") }, report)
+        XCTAssertTrue(spoken.contains("3.|third"), report)
+        let from = try XCTUnwrap(spoken.firstIndex { $0.hasPrefix("samples begin|") }, report)
+        let to = try XCTUnwrap(spoken.firstIndex { $0.hasPrefix("samples end|") }, report)
+        // All of it, so that neither a marker nor a task box can be a stop.
+        XCTAssertEqual(Array(spoken[(from + 1)..<to]), [
+            "Bullet|only|link", "Completed|done|link", "Not completed|open",
+            "Bullet|part linked text", "linked||link", "Bullet|hard\u{23CE}break",
+            "3.|third|link", "Quote|quoted|link", "|Plain|header", "|Go here|header",
+            "here||link", "Bullet|",
+            "|Name", "|Link", "Name|a", "Link, a|cell|link",
+            "Name|b", "Link, b|go there now", "there||link", "Copy table|",
+            "Bullet|H", "H|v", "Copy table|",
+            "Summary of it|Collapsed", "See that first|Expanded", "that||link", "|shown",
+            "Bullet|let a",
+        ])
+        for marker in markers { XCTAssertFalse(spoken.contains(marker + "|"), report) }
+    }
+
+    func testAWideTableScrollsToItsLastColumnWithoutMovingThePage() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let last = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Additional content'")).firstMatch
+        for _ in 0..<8 where !(last.exists && last.frame.maxY < app.frame.maxY - 40) { app.swipeUp() }
+        XCTAssertTrue(last.exists)
+        attachScreenshot(named: "fixture-markdown-table-start")
+        XCTAssertGreaterThan(last.frame.maxX, app.frame.maxX)
+        let copy = element("markdown.copyTable").frame
+        let top = last.frame.minY
+        let y = last.frame.midY / app.frame.height
+        let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: y))
+        let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: y))
+        for _ in 0..<3 where last.frame.maxX > app.frame.maxX { from.press(forDuration: 0.05, thenDragTo: to) }
+        XCTAssertLessThanOrEqual(last.frame.maxX, app.frame.maxX)
+        XCTAssertEqual(last.frame.minY, top, accuracy: 2, "the page moved")
+        XCTAssertEqual(element("markdown.copyTable").frame.minX, copy.minX, accuracy: 2, "the page moved")
+        attachScreenshot(named: "fixture-markdown-table-end")
+    }
+
+    func testADisclosureOpensAndCloses() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        let button = app.buttons.matching(identifier: "markdown.disclosure").element(boundBy: 0)
+        for _ in 0..<16 where !(button.exists && button.isHittable) { app.swipeUp() }
+        XCTAssertTrue(button.isHittable)
+        XCTAssertEqual(button.value as? String, "Collapsed")
+        XCTAssertEqual(button.label, "Closed, with emphasis and code")
+        XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        let body = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Hidden until'")).firstMatch
+        XCTAssertFalse(body.exists)
+        attachScreenshot(named: "fixture-markdown-disclosure-closed")
+        button.tap()
+        XCTAssertTrue(body.waitForExistence(timeout: 5))
+        XCTAssertEqual(button.value as? String, "Expanded")
+        attachScreenshot(named: "fixture-markdown-disclosure-open")
+        button.tap()
+        XCTAssertTrue(body.waitForNonExistence(timeout: 5))
+    }
+
     private func launchFixture(
-        _ fixture: FixtureID, contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
+        _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
-        app.launchArguments = ["-fixture", fixture.rawValue]
+        app.launchArguments = ["-fixture", fixture.rawValue] + arguments
         if dark { app.launchArguments.append("-fixture-dark") }
         if let wrapper { app.launchArguments += ["-fixture-wrapper", wrapper] }
         if let contentSize {
@@ -389,5 +539,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case readOnly = "read-only"
         case boundedCard = "bounded-card"
         case list
+        case markdown
     }
 }

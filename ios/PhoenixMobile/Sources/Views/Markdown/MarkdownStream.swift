@@ -1,0 +1,238 @@
+import SwiftUI
+
+/// Text that is still arriving, parsed at most ten times a second. The last
+/// text to arrive is always parsed.
+@MainActor @Observable
+final class MarkdownStream {
+    private(set) var content: MarkdownContent?
+    @ObservationIgnored private var latest = ""
+    @ObservationIgnored private var pending: Timer?
+    /// When the next text may be parsed.
+    @ObservationIgnored private var due = Date.distantPast
+    @ObservationIgnored private let interval: TimeInterval
+
+    /// How many times the text has been parsed, for the performance gates.
+    @ObservationIgnored private(set) var parseCount = 0
+
+    /// How long the last text took to be parsed and drawn.
+    @ObservationIgnored private(set) var lastCost: TimeInterval = 0
+
+    init(interval: TimeInterval = 0.1) {
+        self.interval = interval
+    }
+
+    func update(_ text: String) {
+        guard !text.isEmpty else { return cancel() }
+        // A text that does not continue the one shown is another request's.
+        let continues = text.utf8.starts(with: latest.utf8)
+        latest = text
+        let wait = due.timeIntervalSinceNow
+        guard continues, wait > 0 else { return parse() }
+        guard pending == nil else { return }
+        schedule(after: wait)
+    }
+
+    private func schedule(after wait: TimeInterval) {
+        // Fires while the transcript is being scrolled, too.
+        let timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.fire() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pending = timer
+    }
+
+    /// A text that arrived before the last one was drawn did not know what that cost.
+    private func fire() {
+        pending = nil
+        let wait = due.timeIntervalSinceNow
+        if wait > 0.001 { schedule(after: wait) } else { parse() }
+    }
+
+    /// Keeps what is drawn. `update` goes on from it.
+    func pause() { stop() }
+
+    static func parsed(_ text: String) -> MarkdownContent? {
+        guard !text.isEmpty else { return nil }
+        return MarkdownContent(ordinal: 0, document: MarkdownParser.parse(text, firstBlockIndex: 0))
+    }
+
+    /// Nothing is parsed after this until there is new text.
+    func cancel() {
+        stop()
+        latest = ""
+        due = .distantPast
+        content = nil
+    }
+
+    private func stop() {
+        pending?.invalidate()
+        pending = nil
+    }
+
+    private func parse() {
+        stop()
+        parseCount += 1
+        let parse = parseCount
+        let start = Date()
+        content = Self.parsed(latest)
+        guard interval > 0 else { return }
+        due = Date().addingTimeInterval(interval)
+        // Core Animation commits, and SwiftUI draws the rows, in observers before the
+        // run loop waits. This one comes after them. What it all took is also left
+        // free, so that a long text takes at most half of the main thread.
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Self.afterCommit
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.parseCount == parse, self.content != nil else { return }
+                self.lastCost = -start.timeIntervalSinceNow
+                self.due = max(self.due, Date().addingTimeInterval(max(self.interval, self.lastCost)))
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    /// Core Animation's own observer has 2,000,000.
+    private static let afterCommit = 3_000_000
+}
+
+/// In-flight LLM text from token events.
+struct StreamingBubble: View {
+    let text: String
+    var requestID: String?
+    /// Called when the end of the bubble has moved down, and was in view before.
+    var follow: () -> Void = {}
+    @State private var stream = MarkdownStream()
+
+    /// What decides whether to follow, as of one layout.
+    private struct Drawn: Equatable {
+        var parses: Int
+        var height: CGFloat
+        var viewport: CGFloat
+        /// How far the bubble's end is below the transcript's bottom edge.
+        var below: CGFloat
+
+        static let threshold: CGFloat = 100
+
+        /// Not for a disclosure the user opens, nor for a bubble that comes into view.
+        func moved(to next: Drawn) -> Bool {
+            let grew = next.parses != parses && next.height > height
+            return below <= Self.threshold && (grew || next.viewport < viewport)
+        }
+    }
+
+    var body: some View {
+        // A container of its own: the modifiers of a `Group` are its children's,
+        // and it has none until the text is parsed.
+        VStack(alignment: .leading, spacing: 0) {
+            // Before the stream has any, so that the bubble never has no height.
+            if let content = stream.content ?? MarkdownStream.parsed(text) {
+                MarkdownView(content: content, isStreaming: true)
+                    .modifier(AgentBubble())
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.markdownMessageID, MarkdownExpansion.streamingID(requestID))
+        .onChange(of: text, initial: true) { stream.update(text) }
+        .onDisappear { stream.pause() }
+        .onAppear { stream.update(text) }
+        .background(GeometryReader { geometry in
+            let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
+            let drawn = Drawn(
+                parses: stream.parseCount, height: geometry.size.height,
+                viewport: bounds.height, below: geometry.size.height - bounds.maxY)
+            Color.clear.onChange(of: drawn) { old, new in
+                if old.moved(to: new) { follow() }
+            }
+        })
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("message.streaming")
+    }
+}
+
+/// The last text of a streaming message when it is long: a long text view that is
+/// laid out again for every token is too slow, so this is `Text`, with the same
+/// attributes. It may wrap a word differently from the finished text.
+struct MarkdownTailText: View {
+    let text: MarkdownText
+    let role: MarkdownRole
+    let metrics: MarkdownMetrics
+    var label: String?
+
+    /// Up to here a text view is quick enough, and wraps as the finished one will.
+    static let textViewLimit = 4_000
+
+    var body: some View {
+        Text(Self.attributed(text, role, metrics))
+            .lineSpacing(MarkdownStyleSpacing.line(role, metrics))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("markdown.tail")
+            .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
+    }
+
+    static func attributed(
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
+    ) -> AttributedString {
+        var result = AttributedString()
+        let string = text.string as NSString
+        func append(_ range: NSRange, _ span: MarkdownText.Span?) {
+            guard range.length > 0 else { return }
+            var part = AttributedString(string.substring(with: range))
+            part.font = Font(role.font(metrics, style: span?.style ?? []))
+            part.foregroundColor = Color(uiColor: role.color)
+            if let span {
+                if span.style.contains(.strikethrough) { part.strikethroughStyle = .single }
+                if span.style.contains(.code), role.kind != .code {
+                    part.backgroundColor = Color(uiColor: MarkdownColor.codeBackground)
+                }
+                switch span.target {
+                case .link(let url):
+                    part.link = url
+                    part.underlineStyle = .single
+                    part.foregroundColor = Color(uiColor: MarkdownColor.link)
+                case .footnote:
+                    let size = role.fontSize(metrics)
+                    part.font = .system(size: size * 0.75)
+                    part.baselineOffset = size * 0.33
+                    part.foregroundColor = Color(uiColor: MarkdownColor.link)
+                case nil:
+                    break
+                }
+            }
+            result += part
+        }
+        var cursor = 0
+        for span in text.spans {
+            append(NSRange(location: cursor, length: span.range.location - cursor), nil)
+            append(span.range, span)
+            cursor = NSMaxRange(span.range)
+        }
+        append(NSRange(location: cursor, length: string.length - cursor), nil)
+        return result
+    }
+}
+
+/// A `Text` is spoken as the text view is that will take its place. One with a label
+/// is a single stop until then, without stops for its links.
+struct MarkdownTailSpeech: ViewModifier {
+    let text: String
+    let role: MarkdownRole
+    let label: String?
+
+    private var isHeading: Bool {
+        if case .heading = role.kind { true } else { false }
+    }
+
+    func body(content: Content) -> some View {
+        if let label {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+                .accessibilityValue(text)
+                .accessibilityAddTraits(isHeading ? .isHeader : [])
+        } else {
+            content.accessibilityAddTraits(isHeading ? .isHeader : [])
+        }
+    }
+}

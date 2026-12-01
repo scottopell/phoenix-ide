@@ -170,6 +170,19 @@ async fn records_hold_only_labels_and_numbers_and_are_private() {
 }
 
 #[tokio::test]
+async fn a_connection_out_of_the_pool_without_an_owner_is_unlisted() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = database(directory.path()).await;
+    let held = hold_every_connection(&db).await;
+    let listed = db.pool_observer().holders().len();
+    db.pool_observer().forget_one_owner_for_test();
+    let record = record(&db, &Pulse::new(), Trigger::SlowAcquire, None);
+    assert_eq!(record.holders.len(), listed - 1);
+    assert_eq!(record.unlisted, 1);
+    drop(held);
+}
+
+#[tokio::test]
 async fn files_rotate_within_the_bound_continue_after_restart_and_leave_no_staging() {
     let directory = tempfile::tempdir().unwrap();
     let db = database(directory.path()).await;

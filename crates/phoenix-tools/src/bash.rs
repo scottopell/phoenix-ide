@@ -30,6 +30,8 @@ pub mod sandbox;
 pub use handle::FinalCause;
 pub use handle::HandleId;
 pub use handle::{exact_stop_supported, BashLaunchIdentity, BASH_LAUNCH_UUID_ENV_VAR};
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use operations::native_launcher_available;
 pub use operations::{stop_exact_handle_for_scope, BashError};
 pub use reaper::{install_reaper, shutdown_kill_tree, shutdown_kill_tree_until};
 pub use registry::{

@@ -120,7 +120,7 @@ async fn each_migration_backfill_and_recovery_scan_is_timed_without_content() {
     );
     assert_eq!(
         scan["counts"],
-        "conversations=1 conversations_scanned=1 messages_scanned=2"
+        "conversations=1 conversations_scanned=1 full_pass=1 messages_scanned=2"
     );
     assert!(!format!("{events:?}").contains("private-sentinel"));
 }

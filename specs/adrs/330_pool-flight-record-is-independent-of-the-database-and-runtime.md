@@ -38,7 +38,9 @@ sqlx's ping before each acquire is off: the hook asks the connection's worker fo
 its identity instead, which answers the same liveness question, and the owner is
 recorded before that first await.
 
-A watcher thread writes episode records and one line a minute. A second thread only
+A watcher thread writes episode records and one line a minute. An episode ends after
+four quiet seconds, longer than the gap the probe leaves when its own acquire times
+out, so one long starvation stays one episode and keeps its onset record. A second thread only
 writes the fatal record, so nothing the watcher does can delay it. Host state is
 read only with an episode record, so REQ-DEPLOY-007a's limit on recurring host
 sampling stands.
@@ -57,7 +59,8 @@ sampling stands.
   connection from being reaped as idle. A fatal exit waits up to two seconds.
 - **Negative:** sqlx does not expose its wait queue, so waiters are not listed.
   Migrations precede the watcher and are not observed. A single blocked worker,
-  with others running, is not detected.
+  with others running, is not detected. The unlisted count compares two numbers
+  read apart, so a single non-zero value means little.
 - **Neutral:** no history, API, UI, metric export, alert or general monitoring
   framework.
 

@@ -84,6 +84,8 @@ struct State {
     slots: [Slot; SLOTS],
     acquiring: [Option<(u64, Hold)>; MAX_CONNECTIONS],
     window: PoolWindow,
+    /// Since the process started: extra waits begun, and those under way now.
+    settlement_retries: (u64, u64),
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +97,12 @@ pub struct ConnectionHolder {
     pub held_for: Duration,
     pub acquiring: bool,
     pub operation: &'static str,
+}
+
+impl std::fmt::Debug for PoolObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PoolObserver")
+    }
 }
 
 /// Lives in the connection's `SQLite` context, so closing the connection, however
@@ -189,6 +197,7 @@ impl PoolObserver {
 
     /// Lists the acquiring task. Call before the first await of an acquire.
     pub(crate) fn begin(&self) -> Acquiring {
+        crate::settlement_acquire::connection_taken();
         let hold = Hold {
             since: Instant::now(),
             operation: current_operation(),
@@ -231,10 +240,35 @@ impl PoolObserver {
         Ok(())
     }
 
+    pub(crate) fn settlement_retry_began(&self) {
+        let mut state = self.lock();
+        state.settlement_retries.0 += 1;
+        state.settlement_retries.1 += 1;
+    }
+
+    pub(crate) fn settlement_retry_ended(&self) {
+        self.lock().settlement_retries.1 -= 1;
+    }
+
+    /// Times a settlement waited again for a connection since the process started,
+    /// and how many are waiting now.
+    #[must_use]
+    pub fn settlement_retries(&self) -> (u64, u64) {
+        self.lock().settlement_retries
+    }
+
     /// The window since the last call, and starts the next one.
     #[must_use]
     pub fn take_window(&self) -> PoolWindow {
         std::mem::take(&mut self.lock().window)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_one_owner_for_test(&self) {
+        let mut state = self.lock();
+        if let Some(slot) = state.slots.iter_mut().find(|slot| slot.hold.is_some()) {
+            slot.hold = None;
+        }
     }
 
     /// Current owners, oldest first; at most one per slot and admitted acquire.

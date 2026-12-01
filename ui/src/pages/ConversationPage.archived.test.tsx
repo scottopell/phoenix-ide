@@ -793,7 +793,7 @@ describe('ConversationPage route focus', () => {
     anchor.focus();
 
     const { store } = renderPage(makeConversation({ state: { type: 'awaiting_continuation', attempt: 1 } }));
-    await screen.findByRole('status');
+    await waitFor(() => expect(screen.getAllByRole('status').some((region) => region.textContent)).toBe(true));
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(anchor).toHaveFocus();
 
@@ -1020,6 +1020,19 @@ describe('ConversationPage message delivery reconciliation', () => {
     fireEvent.click(await screen.findByRole('button', { name: /retry.*continue/i }));
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
     expect(sendMessage.mock.calls[0]?.[1]).toBe('continue');
+  });
+
+  it.each([
+    [{ type: 'completed' }, null],
+    [{ type: 'failed', message: 'could not finish' }, 'could not finish'],
+  ] as const)('shows a finished sub-agent without an error about its state (%o)', async (state, reason) => {
+    renderPage(makeConversation({ state, parent_conversation_id: 'parent' }));
+    await screen.findByText('keep this history visible');
+    expect(screen.queryByText('Unable to read conversation state')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByTestId('terminal-panel')).toBeNull();
+    if (reason) expect(screen.getByText('Sub-agent failed').parentElement).toHaveTextContent(reason);
+    else expect(screen.queryByText('Sub-agent failed')).toBeNull();
   });
 
   it('shows unreadable state without provider recovery actions or composer', async () => {

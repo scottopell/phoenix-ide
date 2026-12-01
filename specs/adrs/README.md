@@ -66,18 +66,23 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [305](305_compact-annotations-use-a-chip-and-sheet.md) | Compact annotations use a chip and sheet | Accepted; partially supersedes 255; partially superseded by 311 | REQ-PF-019 |
 | [306](306_question-resolutions-are-a-persisted-relation.md) | Question resolutions are a persisted relation | Accepted | REQ-AUQ-014, REQ-CONV-023, REQ-CONV-026, REQ-CONV-007; `question_resolutions`, `AwaitingUserResponse` |
 | [308](308_browser-launches-are-bound-to-their-owner.md) | Browser launches are bound to their owner | Accepted | REQ-BROWSER-000–001 |
+| [331](331_opening-history-does-not-read-all-of-it.md) | Opening history does not read all of it | Accepted | REQ-API-030/034, REQ-CONV-023 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [338](338_retire-retained-close-attempt-records.md) | Retire retained Close attempt records | Proposed | REQ-GR-015, REQ-WL-002c, REQ-BED-031B, REQ-BED-032, REQ-DWF-CHAT-015, REQ-CR-018 |
 | [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
+| [335](335_accepting-a-submission-answers-its-call.md) | Accepting a submission answers its call | Accepted | REQ-SA-003 |
+| [337](337_startup-repairs-newest-rounds.md) | Startup repairs newest rounds | Accepted | REQ-BED-007, REQ-SA-003 |
 | [313](313_task-approval-performs-no-git-operations.md) | Task approval performs no Git operations | Accepted; supersedes approval-time Git in 023 | REQ-PROJ-004/006, REQ-BED-028/046, REQ-TAT-003/006 |
 | [334](334_closed-conversations-are-never-unread.md) | Closed conversations are never unread | Accepted | REQ-CONV-027, REQ-API-001 |
 | [333](333_closed-conversations-load-when-shown.md) | Closed conversations load when a surface shows them | Proposed | REQ-API-001, REQ-CONV-001, REQ-CONV-011 |
 | [330](330_pool-flight-record-is-independent-of-the-database-and-runtime.md) | The pool flight record is independent of the database and the runtime | Proposed | REQ-DEPLOY-007a, REQ-DEPLOY-007b, REQ-DEPLOY-007e |
+| [336](336_a-settlement-may-wait-again-for-a-connection.md) | A settlement may wait again for a connection it never got | Proposed | REQ-DWF-043 |
 | [311](311_desktop-annotations-sit-in-the-conversation-margin.md) | Desktop annotations sit in the conversation margin | Accepted; partially supersedes 255, 304 and 305 | REQ-PF-019, REQ-CONV-014, REQ-CONV-023 |
 | [310](310_bash-and-mcp-children-get-an-explicit-environment.md) | Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant | Proposed | REQ-BASH-019, REQ-MCP-021 |
 | [309](309_ios-feedback-starts-from-durable-transcript-annotations.md) | iOS feedback starts from durable transcript annotations | Accepted | REQ-IOS-010, REQ-IOS-011, REQ-IOS-024–026 |
-| [312](312_native-markdown-is-parsed-in-rust.md) | Native conversation Markdown is parsed in Rust | Accepted | REQ-IOS-010, REQ-IOS-025 |
+| [339](339_native-markdown-shows-unreferenced-footnotes.md) | Native Markdown shows footnotes that nothing refers to | Accepted; amends ADR-312 | REQ-IOS-010, REQ-IOS-025 |
+| [312](312_native-markdown-is-parsed-in-rust.md) | Native conversation Markdown is parsed in Rust | Accepted; amended by 339 | REQ-IOS-010, REQ-IOS-025 |
 | [290](290_compact-model-visible-tool-output.md) | Compact model-visible tool output, separate from typed displays | Accepted | REQ-BASH-002, REQ-BASH-004, REQ-BASH-017, REQ-RQD-010 |
 | [291](291_clearable-previews-in-state-changing-results.md) | Clearable previews inside state-changing tool results | Accepted | REQ-STR-002, REQ-STR-004, REQ-STR-013, REQ-PATCH-007 |
 | [292](292_caller-relative-cleared-result-locator.md) | Cleared-result markers name their source relative to the caller | Accepted | REQ-STR-004, REQ-STR-012 |

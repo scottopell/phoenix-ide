@@ -26,6 +26,9 @@ fn texts(blocks: &[Block]) -> Vec<&Text> {
                 .chain(table.rows.iter().flatten())
                 .collect(),
             Block::Footnotes(notes) => notes.iter().flat_map(|note| texts(&note.blocks)).collect(),
+            Block::Details {
+                summary, blocks, ..
+            } => std::iter::once(summary).chain(texts(blocks)).collect(),
             Block::Rule => vec![],
         })
         .collect()
@@ -301,6 +304,64 @@ fn a_reference_before_a_bracket_never_loses_its_note() {
 }
 
 #[test]
+fn a_disclosure_holds_its_summary_and_body() {
+    let source = "<details open class=x><summary>S *e*  \nb[^1]</summary>\n\n- a\n\n[^1]: n\n\n</details>\n\n[^1]";
+    let document = parse(source, 2);
+    check_structure(&document, 2);
+    let [Block::Details {
+        open,
+        summary,
+        blocks,
+    }, Block::Paragraph(after), Block::Footnotes(_)] = &document.blocks[..]
+    else {
+        panic!("{document:?}");
+    };
+    assert!(open);
+    assert_eq!(summary.string, "S e\nb1");
+    assert_eq!((summary.block_index, after.block_index), (Some(2), Some(4)));
+    assert!(matches!(blocks[..], [Block::List { .. }]));
+}
+
+#[test]
+fn what_marks_a_disclosure_is_never_shown() {
+    // A fence that takes the rest of the message also takes the markers.
+    let source = "<https://a.b/<details><summary>T</summary> </summary>\n</details>```\n```\n<details><summary>t</summary>b</details>`";
+    for source in [
+        source,
+        "``w<details><summary>x``",
+        "`<details *a*>` <details *a*>",
+    ] {
+        let document = parse(source, 0);
+        check_structure(&document, 0);
+        for text in texts(&document.blocks) {
+            let shown = text.string.chars();
+            assert!(
+                !shown
+                    .clone()
+                    .any(|c| ('\u{fdd0}'..='\u{fdef}').contains(&c)),
+                "{source}"
+            );
+            assert!(!text.string.contains("\\<"), "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_message_that_uses_every_marking_character_keeps_its_text() {
+    let all: String = ('\u{fdd0}'..='\u{fdef}').collect();
+    let source =
+        format!("{all}\n\n<details><summary>T</summary>b</details>\n\nt[^1](x)\n\n[^1]: n");
+    let document = parse(&source, 0);
+    check_structure(&document, 0);
+    let shown: String = texts(&document.blocks)
+        .iter()
+        .map(|t| t.string.as_str())
+        .collect();
+    assert!(shown.contains(&all));
+    assert!(shown.contains("<summary>T</summary>"));
+}
+
+#[test]
 fn a_line_ending_reference_shows_no_line_ending() {
     let document = parse("a&#13;b&#10;c&#13;&#10;d", 0);
     assert!(texts(&document.blocks)[0]
@@ -322,6 +383,45 @@ fn a_note_past_the_depth_limit_is_not_numbered() {
         let document = parse(&source, 0);
         assert_eq!(texts(&document.blocks)[0].string, shown, "{depth}");
     }
+}
+
+#[test]
+fn a_note_nothing_refers_to_is_shown_where_it_stands() {
+    let shown = |source: &str| -> Vec<(Option<u32>, String)> {
+        let document = parse(source, 0);
+        check_structure(&document, 0);
+        texts(&document.blocks)
+            .into_iter()
+            .map(|text| (text.block_index, text.string.clone()))
+            .collect()
+    };
+    for (source, expected) in [
+        ("a\n\n[^N]: n\n\nb", &["a", "[^N]: n", "b"][..]),
+        ("[^n]: a\n\n    b", &["[^n]: a", "b"]),
+        ("[^n]:", &["[^n]:"]),
+        ("[^n]: - a", &["[^n]:", "a"]),
+        ("[^a b]: n", &["[^a b]: n"]),
+        ("[^n]: a\n\n[^n]: b", &["[^n]: a", "[^n]: b"]),
+        ("t[^n]\n\n[^n]: a\n\n[^n]: b", &["t1", "a"]),
+        ("[^a]: x[^b]\n\n[^b]: y", &["[^a]: x[^b]", "[^b]: y"]),
+        ("[^a]: x[^a]", &["[^a]: x[^a]"]),
+        (
+            "t[^b]\n\n[^a]: x\n\n[^b]: y\n\nz",
+            &["t1", "[^a]: x", "z", "y"],
+        ),
+        ("[^a]: [^b]: x", &["[^a]:", "[^b]: x"]),
+    ] {
+        let expected: Vec<(Option<u32>, String)> = (0..)
+            .map(Some)
+            .zip(expected.iter().map(|text| (*text).to_owned()))
+            .collect();
+        assert_eq!(shown(source), expected, "{source:?}");
+    }
+    let document = parse("[^é👩]: **b** [l](https://x.y)", 0);
+    let text = texts(&document.blocks)[0];
+    assert_eq!(text.string, "[^é👩]: b l");
+    let ranges: Vec<(u32, u32)> = text.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(ranges, [(8, 9), (10, 11)]);
 }
 
 #[test]
@@ -383,13 +483,11 @@ fn nesting_past_the_limit_stays_visible_without_overflowing_a_small_stack() {
             for depth in [10, 100, 1_000, 10_000] {
                 let document = parse(&format!("{}needle", unit.repeat(depth)), 0);
                 check_structure(&document, 0);
-                if unit != "[^a]: " {
-                    let shown: String = texts(&document.blocks)
-                        .iter()
-                        .map(|text| text.string.as_str())
-                        .collect();
-                    assert!(shown.contains("needle"), "{unit:?} x {depth}");
-                }
+                let shown: String = texts(&document.blocks)
+                    .iter()
+                    .map(|text| text.string.as_str())
+                    .collect();
+                assert!(shown.contains("needle"), "{unit:?} x {depth}");
             }
         }
         for unit in [
@@ -401,8 +499,34 @@ fn nesting_past_the_limit_stays_visible_without_overflowing_a_small_stack() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn hostile_input_stays_linear() {
+    let time = |source: &str| {
+        let started = Instant::now();
+        let _ = parse(source, 0);
+        started.elapsed()
+    };
+    let ordinary = "- **bold** and [a link](https://x.y) with `code`\n".repeat(3_000);
+    for (name, source) in hostile_shapes() {
+        // Measured beside each, so that a busy machine slows both.
+        let limit = || {
+            let usual = time(&ordinary).min(time(&ordinary));
+            usual
+                * if name.contains("at the limit") || name.contains(" markers") {
+                    45
+                } else {
+                    12
+                }
+        };
+        let fast = (0..4).any(|_| {
+            let limit = limit();
+            time(&source) < limit
+        });
+        assert!(fast, "{name}: {:?}, limit {:?}", time(&source), limit());
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn hostile_shapes() -> Vec<(String, String)> {
     const SIZE: usize = 150_000;
     let units = [
         "^[",
@@ -445,6 +569,14 @@ fn hostile_input_stays_linear() {
         ("\n[^", "\n\\é"),
         ("\n[^", "\né"),
         ("[^a]: n\n", "\né"),
+        ("<details>", "</details>"),
+        ("<details><summary>", "x"),
+        ("<details><summary>T</summary>", "\n"),
+        ("<details a=\"", "\""),
+        ("<details a='b' ", "<details "),
+        ("[r]: /u \"t\n", "\n<details>"),
+        ("<details><summary>`", "``"),
+        ("<details>\n\n```\n", "x\n"),
     ] {
         let count = head.split_whitespace().count().max(1);
         for repeat in [SIZE / 2 / head.len(), MAX_LINE_DEPTH / count, 250 / count] {
@@ -482,6 +614,35 @@ fn hostile_input_stays_linear() {
             ));
         }
     }
+    // Envelopes whose rest of the line could be read again after each of them.
+    for unit in [
+        "<details><summary>T</summary>b</details>",
+        "<details><summary>T</summary>*b*</details>",
+        "<details><summary>T</summary>|b|</details>",
+        "<details><summary>[a](b \"</summary>x</details>",
+        "<details><summary><a b='</summary>x</details>",
+        "<details><summary>T</summary>\n\nb\n\n</details>\n\n",
+        "x <details> y </details> ",
+        "- <details>\n",
+        "```\n<details>\n```\n",
+        "[a](<details> \"",
+        "</summary>",
+        "<details broken!",
+    ] {
+        shapes.push((unit.to_owned(), unit.repeat(SIZE / unit.len())));
+    }
+    // Each opener's terminator lies past the end of its paragraph.
+    for (open, close) in [
+        ("<?", "?>"),
+        ("<!--a", "-->"),
+        ("<![CDATA[", "]]>"),
+        ("<!a ", ">"),
+    ] {
+        shapes.push((
+            format!("{open:?} closed after the paragraph"),
+            format!("x {} <details >\n\n{close}", open.repeat(SIZE / open.len())),
+        ));
+    }
     shapes.push((
         "references in a note with a long label".to_owned(),
         format!(
@@ -498,21 +659,7 @@ fn hostile_input_stays_linear() {
             ));
         }
     }
-    let time = |source: &str| {
-        let started = Instant::now();
-        let _ = parse(source, 0);
-        started.elapsed()
-    };
-    // Measured beside each shape, so that a busy machine slows both.
-    let ordinary = "- **bold** and [a link](https://x.y) with `code`\n".repeat(3_000);
-    for (name, source) in shapes {
-        let capped = name.contains("at the limit") || name.contains(" markers");
-        let slow = (0..4).all(|_| {
-            let usual = time(&ordinary).min(time(&ordinary));
-            time(&source) > usual * if capped { 45 } else { 12 }
-        });
-        assert!(!slow, "{name}");
-    }
+    shapes
 }
 
 /// Prose words are unique; every one must be shown exactly once.
@@ -545,6 +692,9 @@ fn document() -> impl Strategy<Value = String> {
         "www.u.v W",
         "a@u.vw W",
         "W[^1]",
+        // Labels differ: of two notes with one label, a reference hides the later.
+        "[^nW]: W W",
+        "- [^mW]: W W",
         "| W |",
         "W `W` W",
         "***W***",

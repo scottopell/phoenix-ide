@@ -38,6 +38,20 @@ impl<T> LocalAuthorityResult<T> {
         }
     }
 }
+
+impl<T, E> LocalAuthorityResult<Result<T, E>> {
+    pub(crate) fn map_established<U>(
+        self,
+        map: impl FnOnce(T) -> U,
+    ) -> LocalAuthorityResult<Result<U, E>> {
+        match self {
+            Self::DurableFactEstablished(result) => {
+                LocalAuthorityResult::DurableFactEstablished(result.map(map))
+            }
+            Self::DurableFactUnclassified => LocalAuthorityResult::DurableFactUnclassified,
+        }
+    }
+}
 use sqlx::{Sqlite, Transaction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,6 +438,7 @@ pub struct CompleteScheduleOccurrenceInput {
 #[derive(Debug, Clone)]
 pub struct WorkflowRepository {
     pool: SqlitePool,
+    pub(crate) pool_observer: crate::PoolObserver,
     goal_control_installation: crate::conversation_goals::control::GoalControlInstallation,
     #[allow(dead_code)]
     goal_execution_installation: crate::conversation_goals::execution::GoalExecutionInstallation,
@@ -1274,6 +1289,7 @@ impl WorkflowRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
+            pool_observer: crate::PoolObserver::default(),
             sqlite_workload_collector: None,
             goal_control_installation:
                 crate::conversation_goals::control::GoalControlInstallation::Disabled,
@@ -1290,6 +1306,7 @@ impl WorkflowRepository {
     ) -> Self {
         Self {
             pool,
+            pool_observer: crate::PoolObserver::default(),
             goal_control_installation,
             goal_execution_installation,
             sqlite_workload_collector: Some(sqlite_workload_collector),

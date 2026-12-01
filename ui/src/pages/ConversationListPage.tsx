@@ -12,11 +12,11 @@ import { NewConversationPage } from './NewConversationPage';
 import { ConversationList } from '../components/ConversationList';
 import { coordinatorUnread } from '../conversation/readState';
 import {
-  refreshProductConversationList,
   useProductConversationHistory,
   useProductConversationList,
 } from '../conversation/productConversationList';
 import { EmberEntry } from '../components/EmberEntry';
+import { ListRefreshNotice } from '../components/ListRefreshNotice';
 import { ProductConversationActionDialogs } from '../components/ProductConversationActionDialogs';
 import { useProductConversationActions } from '../hooks/useProductConversationActions';
 import { StorageStatus } from '../components/StorageStatus';
@@ -60,7 +60,7 @@ export function ConversationListPage() {
   const productListAvailable = productList.fresh || productList.fromCache;
   const listAvailability = productListAvailable
     ? 'available'
-    : productListError
+    : productListError && !productList.retrying
       ? 'error'
       : 'loading';
   const coordinatorUnreadState = coordinatorUnread(productList);
@@ -279,24 +279,13 @@ export function ConversationListPage() {
           </section>
         ) : (
           <>
-            {productListError && (
-              <div role="status" className="coordinator-error">
-                <span>{showArchived && !productList.historyLoaded
-                  ? `Unable to load closed conversations — ${productListError}`
-                  : productList.fromCache
-                  ? `Showing cached conversations — ${productListError}`
-                  : productList.fresh
-                    ? `Showing last loaded conversations — ${productListError}`
-                    : `Unable to load conversations — ${productListError}`}</span>
-                <button type="button" onClick={() => void refreshProductConversationList()}>Retry</button>
-              </div>
-            )}
             <ConversationList
               coordinatorUnread={coordinatorUnreadState}
               listAvailability={showArchived && !productList.historyLoaded
-                ? (productListError ? 'error' : 'loading')
+                ? (productListError && !productList.retrying ? 'error' : 'loading')
                 : listAvailability}
               historyCount={productList.historyCount}
+              refreshNotice={<ListRefreshNotice list={productList} showsHistory={showArchived} />}
               productConversations={openProductConversations}
               archivedProductConversations={archivedProductConversations}
               showArchived={showArchived}

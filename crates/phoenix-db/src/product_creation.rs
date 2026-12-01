@@ -5832,7 +5832,7 @@ mod product_creation_tests {
                 Err(DbError::ConversationNotFound(_))
             ));
             assert!(matches!(
-                db.read_ordinary_product_conversation_snapshot(reference, None, None, 10)
+                db.read_ordinary_product_conversation_snapshot(reference, None, 10)
                     .await,
                 Err(DbError::ConversationNotFound(_))
             ));
@@ -6274,7 +6274,7 @@ mod product_creation_tests {
                 Err(DbError::ConversationNotFound(_))
             ));
             assert!(matches!(
-                db.read_ordinary_product_conversation_snapshot(reference, None, None, 10)
+                db.read_ordinary_product_conversation_snapshot(reference, None, 10)
                     .await,
                 Err(DbError::ConversationNotFound(_))
             ));
@@ -6309,7 +6309,7 @@ mod product_creation_tests {
             .await
             .is_ok());
         assert!(db
-            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, None, 10)
+            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, 10)
             .await
             .is_ok());
         assert!(db

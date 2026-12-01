@@ -393,6 +393,8 @@ export function useConversationInlineStream(conversationId: string, enabled: boo
           if (raw === null) return;
           const res = v.safeParse(SseErrorDataSchema, raw);
           if (res.success) {
+            // First: applying an event to the atom also clears the shown error.
+            consumeSequencedEvent(event, SseErrorDataSchema, dispatch);
             dispatch({ type: 'error', error: res.output.message });
           }
           return;

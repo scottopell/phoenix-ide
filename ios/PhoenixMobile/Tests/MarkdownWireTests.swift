@@ -34,7 +34,7 @@ final class MarkdownWireTests: XCTestCase {
     }
 
     private func document(next: UInt32, blocks: [UInt8]...) -> [UInt8] {
-        var bytes = join([1], word(next), word(UInt32(blocks.count)))
+        var bytes = join([2], word(next), word(UInt32(blocks.count)))
         for block in blocks { bytes.append(contentsOf: block) }
         return bytes
     }
@@ -59,13 +59,14 @@ final class MarkdownWireTests: XCTestCase {
             join([4, 1], word(3), word(0), word(1), [2], word(1), [0], text("ab", index: 3)),
             join([5], word(1), [2], word(1), text("h", index: 4), text("c", index: 5)),
             [6],
-            join([8], word(1), word(1), word(1), [0], note))
+            join([8], word(1), word(1), word(1), [0], note),
+            join([9, 1], text("S", index: 7), word(1), [0], text("B", index: 8)))
     }
 
     func testSampleDecodes() throws {
         let document = try MarkdownWire.decode(sample)
         XCTAssertEqual(document.nextBlockIndex, 9)
-        XCTAssertEqual(document.blocks.count, 8)
+        XCTAssertEqual(document.blocks.count, 9)
         guard case .paragraph(let text) = document.blocks[0] else { return XCTFail("paragraph") }
         XCTAssertEqual(text.string, "👩 b1")
         XCTAssertEqual(text.spans.map(\.range), [
@@ -103,7 +104,7 @@ final class MarkdownWireTests: XCTestCase {
             return UInt8(truncatingIfNeeded: state >> 33)
         }
         for length in 0..<3_000 {
-            var bytes: [UInt8] = [1]
+            var bytes: [UInt8] = [2]
             for _ in 0..<length % 200 { bytes.append(next() % 12) }
             _ = try? MarkdownWire.decode(bytes)
         }
@@ -162,6 +163,11 @@ final class MarkdownWireTests: XCTestCase {
             try decode(join([4, 1], low, high, items)), .list(start: 0x0807_0605_0403_0201, decoded))
         XCTAssertEqual(try decode(join([4, 1], word(0), word(0), items)), .list(start: 0, decoded))
         XCTAssertEqual(try decode(join([4, 0], low, high, items)), .list(start: nil, decoded))
+        for (flag, open) in [(0, false), (1, true)] as [(UInt8, Bool)] {
+            let body = join(a, word(1), [6])
+            XCTAssertEqual(
+                try decode(join([9, flag], body)), .details(open: open, summary: expected, [.rule]))
+        }
         let empty = text("", index: nil)
         let row = join(empty, a, empty, empty)
         let cells = [MarkdownText(string: ""), expected, MarkdownText(string: ""), MarkdownText(string: "")]
@@ -200,7 +206,7 @@ final class MarkdownWireTests: XCTestCase {
     }
 
     func testOtherVersionsAreRefused() {
-        for version in [0, 2, 255] as [UInt8] {
+        for version in [0, 1, 3, 255] as [UInt8] {
             refuses([version] + sample.dropFirst(), .version)
         }
     }
@@ -217,7 +223,8 @@ final class MarkdownWireTests: XCTestCase {
 
     func testUnknownValuesAreRefused() {
         let a = text("a", index: 0)
-        refuses(block: [9], .tag)
+        refuses(block: [10], .tag)
+        refuses(block: join([9, 2], a, word(0)), .tag)
         for level in [0, 7, 255] as [UInt8] { refuses(block: join([1, level], a), .tag) }
         refuses(block: join([2, 2], string("x"), a), .tag)
         refuses(block: join([4, 2], word(0), word(0), word(0)), .tag)
@@ -242,7 +249,7 @@ final class MarkdownWireTests: XCTestCase {
     }
 
     func testEveryCountIsBoundedByTheBytesLeft() {
-        refuses(join([1], word(0), word(1)), .truncated)
+        refuses(join([2], word(0), word(1)), .truncated)
         refuses(block: join([0], word(5), [0x61]), .truncated)
         refuses(block: join([4, 0], word(0), word(0), word(2), [0], word(0)), .truncated)
         refuses(block: join([8], word(2), word(1), word(0)), .truncated)
@@ -270,7 +277,7 @@ final class MarkdownWireTests: XCTestCase {
     func testEveryCountKnowsTheSizeOfItsElements() {
         let pad = [UInt8](repeating: 0, count: 8)
         refuses(block: join([4, 0], word(0), word(0), word(2), [3], pad), .truncated)
-        refuses(block: join([8], word(2), word(1), word(1), [9], [0, 0, 0, 0, 0, 0]), .truncated)
+        refuses(block: join([8], word(2), word(1), word(1), [10], [0, 0, 0, 0, 0, 0]), .truncated)
         let noLinks = join(string("a"), [0], word(0))
         refuses(block: join([0], noLinks, word(2), word(1), [0xFF, 0, 0]), .truncated)
         let backwards = span(2, 1, style: 0, kind: 0, 0)
@@ -283,13 +290,13 @@ final class MarkdownWireTests: XCTestCase {
     func testAClaimTakesTheBytesOfItsElements() {
         let size = 1_000
         let list = join([4, 0], word(0), word(0), word(120), [0], word(1))
-        let head = join([1], word(0), word(1), list, list)
-        refuses(head + [UInt8](repeating: 9, count: size - head.count), .claims)
+        let head = join([2], word(0), word(1), list, list)
+        refuses(head + [UInt8](repeating: 10, count: size - head.count), .claims)
     }
 
     /// Counts that each fit in what is left may not claim it again and again.
     func testNestedCountsCannotClaimTheSameBytes() {
-        var bytes: [UInt8] = [1, 0, 0, 0, 0]
+        var bytes: [UInt8] = [2, 0, 0, 0, 0]
         let size = 1 << 20
         bytes.append(contentsOf: word(1))
         for _ in 0..<100 {
@@ -313,6 +320,7 @@ final class MarkdownWireTests: XCTestCase {
             join([3], word(1)),
             join([4, 0], word(0), word(0), word(1), [0], word(1)),
             join([8], word(1), word(1), word(1)),
+            join([9, 1], text("s", index: 0), word(1)),
         ]
         let done = expectation(description: "decoded on a small stack")
         let thread = Thread {
@@ -338,13 +346,15 @@ final class MarkdownWireTests: XCTestCase {
                 case .quote(let inner): 1 + depth(inner)
                 case .list(_, let items): 1 + depth(items.flatMap(\.blocks))
                 case .footnotes(let notes): 1 + depth(notes.flatMap(\.blocks))
+                case .details(_, _, let inner): 1 + depth(inner)
                 case .paragraph, .heading, .code, .table, .rule, .source: 0
                 }
             }.max() ?? 0
         }
         for unit in ["> ", "- ", "> - ", "1. "] {
-            for lead in ["", "t[^a]\n\n[^a]: "] {
-                let source = lead + String(repeating: unit, count: 80) + "x"
+            for lead in ["", "t[^a]\n\n[^a]: ", "<details><summary>s</summary>\n\n"] {
+                let tail = lead.hasPrefix("<") ? "x\n\n</details>" : "x"
+                let source = lead + String(repeating: unit, count: 80) + tail
                 let blocks = MarkdownParser.document(source, firstBlockIndex: 0)?.blocks ?? []
                 XCTAssertGreaterThan(depth(blocks), 60)
                 XCTAssertLessThan(depth(blocks), 70)
@@ -354,7 +364,7 @@ final class MarkdownWireTests: XCTestCase {
 
     func testClaimedCountsCannotOverAllocate() {
         for huge in [UInt32.max, 1 << 30] {
-            let blocks = join([1], word(0), word(huge))
+            let blocks = join([2], word(0), word(huge))
             XCTAssertThrowsError(try MarkdownWire.decode(blocks))
             let table = join([5], word(1), [0], word(huge))
             XCTAssertThrowsError(try MarkdownWire.decode(document(next: 0, blocks: table)))

@@ -8,7 +8,7 @@ struct MarkdownWire {
         case truncated, claims, version, tag, text, span, depth, trailing
     }
 
-    static let version: UInt8 = 1
+    static let version: UInt8 = 2
     /// Above the parser's own nesting limit: each container is at most two levels.
     static let maxDepth = 128
 
@@ -131,6 +131,10 @@ struct MarkdownWire {
             return .footnotes(try (0..<total).map { _ in
                 MarkdownFootnote(number: try word(), blocks: try blocks(depth: depth + 1))
             })
+        case 9:
+            let open = try flag()
+            let summary = try text()
+            return .details(open: open, summary: summary, try blocks(depth: depth + 1))
         default:
             throw Failure.tag
         }

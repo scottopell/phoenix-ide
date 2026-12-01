@@ -198,6 +198,9 @@ async fn observe_native_overlap(
 
 #[tokio::test]
 async fn registered_bash_fast_sibling_finishes_before_held_foreground_call() {
+    if !crate::tools::bash::native_launcher_available() {
+        return;
+    }
     let executable = std::path::PathBuf::from(
         std::env::var_os("PHOENIX_BASH_LAUNCH_TEST_EXE")
             .expect("run with dev.py's built native Bash launcher fixture"),

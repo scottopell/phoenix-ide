@@ -45,7 +45,7 @@ export function CommandPalette({ conversations, productConversations = [], activ
   const [state, setState] = useState<PaletteState>(initialState);
   const isDesktop = useIsDesktop();
   useProductConversationHistory(state.status === 'open');
-  const { historyFresh, historyLoaded, error: listError } = useProductConversationList();
+  const { historyFresh, historyLoaded, error: listError, retrying } = useProductConversationList();
   const navigate = useNavigate();
   const location = useLocation();
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -460,7 +460,7 @@ export function CommandPalette({ conversations, productConversations = [], activ
         />
         {state.mode === 'search' && state.scope !== 'conversation-content' && !historyFresh && (
           <div className="cp-results-note" role="status">
-            {listError === null
+            {listError === null || retrying
               ? 'Loading closed conversations…'
               : historyLoaded
                 ? `Closed conversations may be out of date — ${listError}`

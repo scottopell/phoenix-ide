@@ -2671,6 +2671,38 @@ fn display_label(handle: &Arc<Handle>, kind: ResponseKind) -> String {
     }
 }
 
+/// Whether a test may use the native launcher, for which the test binary cannot stand
+/// in. Says so and returns false when dev.py supplied none, unless one is required.
+///
+/// # Panics
+/// Panics when a launcher is required or named but is not an executable file.
+#[cfg(all(unix, any(test, feature = "test-support")))]
+#[must_use]
+pub fn native_launcher_available() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(executable) = std::env::var_os("PHOENIX_BASH_LAUNCH_TEST_EXE") else {
+        assert!(
+            std::env::var_os("PHOENIX_BASH_LAUNCH_TEST_REQUIRED").is_none(),
+            "PHOENIX_BASH_LAUNCH_TEST_EXE is required but unset"
+        );
+        eprintln!(
+            "explicitly skipping native launcher test: PHOENIX_BASH_LAUNCH_TEST_EXE is unset"
+        );
+        return false;
+    };
+    let executable = std::path::PathBuf::from(executable);
+    let metadata = std::fs::metadata(&executable)
+        .unwrap_or_else(|error| panic!("PHOENIX_BASH_LAUNCH_TEST_EXE is invalid: {error}"));
+    assert!(metadata.is_file(), "native launcher path is not a file");
+    assert_ne!(
+        metadata.permissions().mode() & 0o111,
+        0,
+        "native launcher is not executable"
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2815,32 +2847,6 @@ mod tests {
         response_json(
             &terminal_or_panic_response(&handle, &ReadArgs::default(), true, false, None).await,
         )
-    }
-
-    #[cfg(unix)]
-    fn native_launcher_available() -> bool {
-        use std::os::unix::fs::PermissionsExt;
-
-        let Some(executable) = std::env::var_os("PHOENIX_BASH_LAUNCH_TEST_EXE") else {
-            assert!(
-                std::env::var_os("PHOENIX_BASH_LAUNCH_TEST_REQUIRED").is_none(),
-                "PHOENIX_BASH_LAUNCH_TEST_EXE is required but unset"
-            );
-            eprintln!(
-                "explicitly skipping native launcher test: PHOENIX_BASH_LAUNCH_TEST_EXE is unset"
-            );
-            return false;
-        };
-        let executable = std::path::PathBuf::from(executable);
-        let metadata = std::fs::metadata(&executable)
-            .unwrap_or_else(|error| panic!("PHOENIX_BASH_LAUNCH_TEST_EXE is invalid: {error}"));
-        assert!(metadata.is_file(), "native launcher path is not a file");
-        assert_ne!(
-            metadata.permissions().mode() & 0o111,
-            0,
-            "native launcher is not executable"
-        );
-        true
     }
 
     #[cfg(unix)]

@@ -5,14 +5,37 @@ import Foundation
 struct MarkdownRowID: Hashable, Sendable {
     var content: Int
     var ordinal: Int
+    /// Notes are numbered by themselves, so that they stay the same rows while
+    /// the body before them grows.
+    var isNote = false
 }
 
-/// What encloses a row. `starts` is true for the first row of an item or note,
-/// which carries the marker.
+/// What encloses a row. `starts` is true for the first row inside it, which
+/// carries an item's or note's marker.
 enum MarkdownContainer: Equatable, Sendable {
-    case quote
-    case item(ordinal: UInt64?, task: Bool?, starts: Bool)
+    case quote(starts: Bool)
+    /// `opensList` is true in the first item of its list.
+    case item(ordinal: UInt64?, task: Bool?, starts: Bool, opensList: Bool)
     case note(number: UInt32, starts: Bool)
+    /// A disclosure: its summary's row, then its body's.
+    case details(starts: Bool)
+
+    var starts: Bool {
+        switch self {
+        case .quote(let starts), .item(_, _, let starts, _), .note(_, let starts),
+             .details(let starts): starts
+        }
+    }
+
+    var continued: MarkdownContainer {
+        switch self {
+        case .quote: .quote(starts: false)
+        case .item(let ordinal, let task, _, let opensList):
+            .item(ordinal: ordinal, task: task, starts: false, opensList: opensList)
+        case .note(let number, _): .note(number: number, starts: false)
+        case .details: .details(starts: false)
+        }
+    }
 }
 
 /// One row of a message: a leaf block with the containers around it, outermost
@@ -25,6 +48,8 @@ struct MarkdownRow: Equatable, Identifiable, Sendable {
         case source(MarkdownText)
         case table(MarkdownTable)
         case rule
+        /// What a disclosure shows when it is closed.
+        case summary(MarkdownText, open: Bool)
         /// An item or quote with no content, which still shows its marker.
         case empty
     }
@@ -32,10 +57,13 @@ struct MarkdownRow: Equatable, Identifiable, Sendable {
     var id: MarkdownRowID
     var containers: [MarkdownContainer]
     var kind: Kind
+    /// For a row in a disclosure's body, the position of its summary's row.
+    var summary: Int?
 
     var texts: [MarkdownText] {
         switch kind {
-        case .paragraph(let text), .heading(_, let text), .code(_, let text), .source(let text):
+        case .paragraph(let text), .heading(_, let text), .code(_, let text), .source(let text),
+             .summary(let text, _):
             [text]
         case .table(let table): table.rows.flatMap { $0 }
         case .rule, .empty: []
@@ -71,17 +99,26 @@ struct MarkdownContent: Equatable, Sendable {
         case .rule: add(.rule, containers)
         case .quote(let blocks):
             // An empty quote still carries the marker of the item around it.
-            if blocks.isEmpty { add(.empty, containers + [.quote]) }
+            if blocks.isEmpty { add(.empty, containers + [.quote(starts: true)]) }
             for (index, block) in blocks.enumerated() {
-                append(block, in: (index == 0 ? containers : continued(containers)) + [.quote])
+                append(
+                    block,
+                    in: (index == 0 ? containers : continued(containers))
+                        + [.quote(starts: index == 0)])
             }
         case .list(let start, let items):
             for (index, item) in items.enumerated() {
                 let ordinal = start.map { $0 &+ UInt64(index) }
                 enclose(item.blocks, in: index == 0 ? containers : continued(containers)) {
-                    .item(ordinal: ordinal, task: item.task, starts: $0)
+                    .item(ordinal: ordinal, task: item.task, starts: $0, opensList: index == 0)
                 }
             }
+        case .details(let open, let text, let blocks):
+            let position = rows.count
+            add(.summary(text, open: open), containers + [.details(starts: true)])
+            let body = continued(containers) + [.details(starts: false)]
+            for block in blocks { append(block, in: body) }
+            for row in rows.indices.dropFirst(position + 1) { rows[row].summary = position }
         case .footnotes(let notes):
             for note in notes {
                 enclose(note.blocks, in: containers) { .note(number: note.number, starts: $0) }
@@ -103,18 +140,13 @@ struct MarkdownContent: Equatable, Sendable {
 
     /// The same containers, whose markers an earlier row has already shown.
     private func continued(_ containers: [MarkdownContainer]) -> [MarkdownContainer] {
-        containers.map { container in
-            switch container {
-            case .quote: .quote
-            case .item(let ordinal, let task, _): .item(ordinal: ordinal, task: task, starts: false)
-            case .note(let number, _): .note(number: number, starts: false)
-            }
-        }
+        containers.map(\.continued)
     }
 
     private mutating func add(_ kind: MarkdownRow.Kind, _ containers: [MarkdownContainer]) {
         rows.append(MarkdownRow(
-            id: MarkdownRowID(content: ordinal, ordinal: rows.count),
+            id: MarkdownRowID(
+                content: ordinal, ordinal: rows.count - (notesStart ?? 0), isNote: notesStart != nil),
             containers: containers, kind: kind))
     }
 }
@@ -148,7 +180,7 @@ enum MarkdownMessage {
         init(_ content: MarkdownContent) { self.content = content }
     }
 
-    static let cacheLimit = 4 * 1024 * 1024
+    static let cacheLimit = 16 * 1024 * 1024
     /// What the cache was given, for the tests.
     static var cacheCostLimit: Int { cache.totalCostLimit }
 
@@ -157,6 +189,16 @@ enum MarkdownMessage {
         cache.totalCostLimit = cacheLimit
         return cache
     }()
+
+    /// About how many bytes an entry keeps. Markers alone make rows, so the
+    /// source's length says little.
+    static func cost(_ source: String, _ content: MarkdownContent) -> Int {
+        content.rows.reduce(source.utf8.count) { total, row in
+            row.texts.reduce(total + 192 + 32 * row.containers.count) { total, text in
+                total + 64 + text.string.utf8.count + 96 * text.spans.count
+            }
+        }
+    }
 
     /// How many sources have been parsed, for the performance gates.
     @MainActor private(set) static var parseCount = 0
@@ -183,7 +225,7 @@ enum MarkdownMessage {
         let content = MarkdownContent(
             ordinal: ordinal,
             document: MarkdownParser.parse(source, firstBlockIndex: firstBlockIndex))
-        cache.setObject(Value(content), forKey: key, cost: source.utf8.count)
+        cache.setObject(Value(content), forKey: key, cost: cost(source, content))
         return content
     }
 

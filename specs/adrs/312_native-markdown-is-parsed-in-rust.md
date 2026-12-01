@@ -1,6 +1,6 @@
 # ADR-312: Native conversation Markdown is parsed in Rust
 
-- **Status:** Accepted
+- **Status:** Accepted; unreferenced footnotes amended by ADR-339
 - **Date:** 2026-11-30
 - **Affects:** REQ-IOS-010, REQ-IOS-025; `phoenix-markdown`
 
@@ -34,7 +34,9 @@ Option 3. The user approved shipping Rust in the iOS app. `phoenix-markdown` hol
 - **Negative:** pulldown-cmark takes more text for footnote definitions than the web does, and a note that nothing refers to is hidden. Most of the text loss that remains comes from this; the parity document lists every known case.
 - **Negative:** Building the iOS app needs a Rust toolchain. Parsing crosses a foreign-function boundary.
 - **Negative:** The two parsers differ on rare inputs, chiefly a bare URL with markup directly against it. A pulldown-cmark upgrade can move block indexes; the vectors must show it, and the upgrade then needs a decision about stored anchors.
-- **Negative:** The web's disclosure recognizer depends on its tokenizer and is rewritten rather than reused.
+- **Negative:** The web's disclosure recognizer depends on its tokenizer and is rewritten rather than reused: root blocks come from pulldown-cmark and the inline rules are the web's, ported. Accepted envelopes are marked in the source with noncharacters the message does not have, so one parse shares definitions and footnotes; unless every marker is read back, the message is parsed again without disclosures.
+- **Negative:** A single line with more than 256 container marks and steps of indentation, even inside a code block, shows its whole message as source, and link targets with control, invisible or reordering characters are refused. Both are stricter than the web and accepted.
+- **Neutral:** An ordered list directly after indented code is a list here, as CommonMark has it, and a paragraph on the web. It is kept as a listed difference.
 - **Neutral:** Syntax highlighting and diagrams are outside the parser.
 
 ## References

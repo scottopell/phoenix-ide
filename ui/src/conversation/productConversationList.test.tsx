@@ -6,6 +6,7 @@ import { notifyProductConversationListMayHaveChanged } from '../notifications';
 import {
   __testing,
   refreshProductConversationList,
+  retryProductConversationList,
   updateProductConversationRows,
   useProductConversationHistory,
   useProductConversationList,
@@ -82,7 +83,7 @@ describe('useProductConversationList', () => {
     expect(result.current.fromCache).toBe(false);
   });
 
-  it('clears an initial failure for retry while retaining its unverified provenance until success', async () => {
+  it('keeps an initial failure and its unverified provenance until a refresh succeeds', async () => {
     const retry = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }>();
     const list = vi.spyOn(api, 'listProductConversations')
       .mockRejectedValueOnce(new Error('offline'))
@@ -95,7 +96,7 @@ describe('useProductConversationList', () => {
 
     let retryPromise!: Promise<void>;
     act(() => { retryPromise = refreshProductConversationList(); });
-    expect(result.current.error).toBeNull();
+    expect(result.current.error).toBe('offline');
     expect(result.current.fresh).toBe(false);
     expect(result.current.fromCache).toBe(false);
     expect(list).toHaveBeenCalledTimes(2);
@@ -161,7 +162,7 @@ describe('useProductConversationList', () => {
     vi.useFakeTimers();
     const recovery = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }>();
     const hungRequest = (signal?: AbortSignal) => new Promise<never>((_resolve, reject) => {
-      signal?.addEventListener('abort', () => reject(new Error('list timed out')), { once: true });
+      signal?.addEventListener('abort', () => reject(new DOMException('signal is aborted without reason', 'AbortError')), { once: true });
     });
     const list = vi.spyOn(api, 'listProductConversations')
       .mockImplementationOnce(hungRequest)
@@ -171,13 +172,13 @@ describe('useProductConversationList', () => {
     const invalidations = window.setInterval(notifyProductConversationListMayHaveChanged, 5_000);
     await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
     expect(list).toHaveBeenCalledTimes(2);
-    expect(result.current.error).toBe('list timed out');
+    expect(result.current.error).toBe('the server did not answer in time');
     expect(result.current.fresh).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     window.clearInterval(invalidations);
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     expect(list).toHaveBeenCalledTimes(3);
-    expect(result.current.error).toBe('list timed out');
+    expect(result.current.error).toBe('the server did not answer in time');
     expect(result.current.fresh).toBe(false);
     await act(async () => recovery.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(result.current.error).toBeNull();
@@ -271,6 +272,73 @@ describe('useProductConversationList', () => {
     act(() => updateProductConversationRows((rows) => rows.filter((r) => r.product_conversation_id !== 'a')));
     expect(first.result.current.rows.map((r) => r.product_conversation_id)).toEqual(['b']);
     expect(second.result.current.rows.map((r) => r.product_conversation_id)).toEqual(['b']);
+  });
+
+  it('hands a retry to the refresh that supersedes it, and ends it when one answers', async () => {
+    const list = vi.spyOn(api, 'listProductConversations').mockRejectedValueOnce(new Error('offline'));
+    const { result } = renderHook(() => useProductConversationList());
+    await waitFor(() => expect(result.current.error).toBe('offline'));
+    expect(result.current.retrying).toBe(false);
+
+    const first = deferred<Awaited<ReturnType<typeof api.listProductConversations>>>();
+    const second = deferred<Awaited<ReturnType<typeof api.listProductConversations>>>();
+    list.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    act(() => { retryProductConversationList(); retryProductConversationList(); });
+    expect(list).toHaveBeenCalledTimes(2);
+    act(() => { void refreshProductConversationList(); });
+    await act(async () => first.reject(new Error('aborted')));
+    expect([result.current.retrying, result.current.error]).toEqual([true, 'offline']);
+
+    await act(async () => second.reject(new Error('still offline')));
+    expect([result.current.retrying, result.current.error]).toEqual([false, 'still offline']);
+    const failed = result.current.retryOutcome;
+    expect(failed?.succeeded).toBe(false);
+
+    list.mockResolvedValueOnce({ product_conversations: [], coordinator: null, history_count: 0 });
+    act(() => { retryProductConversationList(); });
+    await waitFor(() => expect([result.current.retrying, result.current.error]).toEqual([false, null]));
+    expect(result.current.retryOutcome?.succeeded).toBe(true);
+    expect(result.current.retryOutcome?.attempt).not.toBe(failed?.attempt);
+
+    const succeeded = result.current.retryOutcome;
+    list.mockResolvedValueOnce({ product_conversations: [], coordinator: null, history_count: 0 });
+    await act(() => refreshProductConversationList());
+    expect(result.current.retryOutcome).toBe(succeeded);
+    list.mockRejectedValueOnce(new Error('offline again'));
+    await act(() => refreshProductConversationList());
+    expect(result.current.retryOutcome).toBeNull();
+  });
+
+  it('stops saying a retry succeeded after a few seconds, unless a newer retry has', async () => {
+    vi.useFakeTimers();
+    const answer = { product_conversations: [], coordinator: null, history_count: 0 };
+    vi.spyOn(api, 'listProductConversations').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(answer);
+    const { result } = renderHook(() => useProductConversationList());
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const retry = () => act(async () => { retryProductConversationList(); await vi.advanceTimersByTimeAsync(0); });
+    const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+    await retry();
+    await wait(3_000);
+    expect(result.current.retryOutcome?.succeeded).toBe(true);
+    await retry();
+    await wait(3_000);
+    expect(result.current.retryOutcome?.succeeded).toBe(true);
+    await wait(2_000);
+    expect(result.current.retryOutcome).toBeNull();
+    expect(result.current.error).toBeNull();
+  });
+
+  it('keeps the failure shown through a refresh the user did not ask for', async () => {
+    const list = vi.spyOn(api, 'listProductConversations').mockRejectedValueOnce(new Error('offline'));
+    const { result } = renderHook(() => useProductConversationList());
+    await waitFor(() => expect(result.current.error).toBe('offline'));
+    const pending = deferred<Awaited<ReturnType<typeof api.listProductConversations>>>();
+    list.mockReturnValueOnce(pending.promise);
+    act(() => { void refreshProductConversationList(); });
+    expect([result.current.error, result.current.retrying, result.current.retryOutcome]).toEqual(['offline', false, null]);
+    await act(async () => pending.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
+    expect(result.current.error).toBeNull();
   });
 
   describe('closed conversations', () => {

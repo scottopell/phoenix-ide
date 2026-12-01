@@ -55,6 +55,8 @@ function phaseFocusDisposition(state: ConversationState): PhaseFocusDisposition 
     case 'creation_failed':
     case 'creation_cancelled':
     case 'terminal':
+    case 'completed':
+    case 'failed':
       return 'preserve-owner';
     default:
       state satisfies never;

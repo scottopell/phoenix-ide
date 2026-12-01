@@ -50,7 +50,7 @@ final class ConversationSession {
     private(set) var toolUseIndex: [String: ToolUseRef] = [:]
 
     private var lastSequenceId: Int64 = 0
-    private var streamingRequestId: String?
+    private(set) var streamingRequestId: String?
     private var api: PhoenixAPI
     private let connectivity: ConnectivityMonitor
     private var connectivityToken: UUID?
@@ -659,6 +659,7 @@ final class ConversationSession {
                 messages: snap.messages)
             agentWorking = snap.agentWorking
             presentationMode = snap.presentationMode
+            let interrupted = streamingRequestId
             if mustReplayFromAnchor || previousSequenceFloor == 0 || !generationMatches
                 || !snap.agentWorking || snap.pendingTruncated {
                 streamingText = ""
@@ -683,6 +684,10 @@ final class ConversationSession {
                     }
                 }
             }
+            // The replay may have brought its text back, or its message.
+            if let interrupted, interrupted != streamingRequestId {
+                MarkdownExpansion.shared.finish(interrupted, as: nil)
+            }
             lastSequenceId = max(lastSequenceId, snap.lastSequenceId)
             hasStreamSnapshot = true
             rebuildToolUseIndex()
@@ -702,6 +707,13 @@ final class ConversationSession {
         default:
             applyLive(event)
         }
+    }
+
+    /// The text that was arriving is now the message, or is dropped.
+    private func endStreaming(as messageID: String?) {
+        if let streamingRequestId { MarkdownExpansion.shared.finish(streamingRequestId, as: messageID) }
+        streamingText = ""
+        streamingRequestId = nil
     }
 
     /// Sequence-guarded application of non-init events. Events at or below
@@ -727,8 +739,7 @@ final class ConversationSession {
                 onConversationUpdate?(conversation)
             }
             if message.message_type == "agent" {
-                streamingText = ""
-                streamingRequestId = nil
+                endStreaming(as: message.message_id)
                 rebuildToolUseIndex()
             }
             // Snapshot before outbox prune — see the init branch.
@@ -816,8 +827,8 @@ final class ConversationSession {
             // while a turn is actually running.
             guard agentWorking else { return }
             if streamingRequestId != requestId {
+                endStreaming(as: nil)
                 streamingRequestId = requestId
-                streamingText = ""
             }
             streamingText += text
 
@@ -826,8 +837,7 @@ final class ConversationSession {
             // agent_done follows the turn's final commit, so all transcript
             // rows observed before this boundary are durable.
             durableMessageSequenceCeiling = max(durableMessageSequenceCeiling, seq)
-            streamingText = ""
-            streamingRequestId = nil
+            endStreaming(as: nil)
             agentWorking = false
             // agent_done can close a turn without a trailing idle
             // state_change; leave resting/needs-action states alone but
@@ -924,8 +934,7 @@ final class ConversationSession {
         durableMessageSequenceCeiling = 0
         presentationMode = "done"
         agentWorking = false
-        streamingText = ""
-        streamingRequestId = nil
+        endStreaming(as: nil)
         pendingMessagePatches.removeAll()
         toolUseIndex = [:]
         actionAttempt = nil

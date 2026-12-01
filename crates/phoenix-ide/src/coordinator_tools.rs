@@ -2105,6 +2105,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn coordinator_research_bash_uses_explicit_scope_without_ambient_directory() {
+        if !crate::tools::bash::native_launcher_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         let db = crate::db::Database::open_in_memory().await.unwrap();
@@ -4380,6 +4383,9 @@ mod tests {
 
     #[tokio::test]
     async fn coordinator_bash_executes_owned_home_with_zero_ordinary_conversations() {
+        if !crate::tools::bash::native_launcher_available() {
+            return;
+        }
         let (tool, context, db, fixture) = tool_and_context().await;
         let home = fixture.path().join("home");
         std::fs::create_dir(&home).unwrap();

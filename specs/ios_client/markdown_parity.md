@@ -17,7 +17,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Soft and hard break | soft break is a space, two spaces or backslash a line | rendered | same | golden |
 | Strikethrough | `~~x~~` and `~x~` | PM "detects %s and preserves full GFM AST parity"; MC "keeps finalized agent message strikethrough and email autolinks enabled" | both forms | golden |
 | Inline code | tinted rounded box; `short-atomic` when 1-12 characters without space, else `breakable` | MC "classifies finalized table columns and inline code at the renderer boundary"; ST; `index.css` | box; token kind applies in cells | shared vectors |
-| Lists, nested, start, loose | native markers, start number kept, 24px indent, empty item kept | rendered | same; an empty item shows its marker | golden |
+| Lists, nested, start, loose | native markers, start number kept, 24px indent, empty item kept | rendered | same, except the spacing of a loose list; an empty item shows its marker | golden |
 | Task lists | disabled checkbox for `-`, `+` and ordered items | MC "keeps finalized agent message task lists enabled for plus and ordered markers"; PM | drawn box, "Completed"/"Not completed" | golden, label |
 | Quote | accent bar, tint, nests; an empty quote is an empty box | `index.css` blockquote (CSS); rendered | same; an empty quote has the height of a line and keeps the marker of the item around it | golden, capture |
 | Rule | line | `index.css` hr (CSS) | same | golden |
@@ -57,7 +57,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Column kinds | numeric, atomic, compact, prose, label from body text | MC "classifies finalized table columns and inline code at the renderer boundary"; ST expects atomic, atomic, label | port `classifyTableColumn` | shared vectors |
 | Column widths | numeric and atomic never wrap; compact 5.5rem/26vw to 11rem/42vw; label 5.5rem/24vw to 16rem/48vw; prose 10rem/44vw to 30rem/76vw | `index.css` `[data-column-kind]` (CSS) | same limits, scaled by Dynamic Type | layout |
 | Alignment | left, center, right from the delimiter row; unspecified is left | rendered, `index.css` (CSS) | same, natural leading when unspecified | golden, layout |
-| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; VoiceOver header | capture, accessibility |
+| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; a cell is spoken after its column's and row's headers | capture, accessibility |
 | Inline formatting in cells | bold, code, links | ST (`strong`, `code` token kinds) | same | golden, capture |
 | Short row | padded with empty cells | rendered | same | golden |
 | Too many cells | extra cells are dropped | rendered | dropped, as on the web; copying the message keeps them | golden |
@@ -93,6 +93,15 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | An incomplete disclosure is not promoted | SD "does not promote an incomplete disclosure containing real unfinished quote code" | shared vectors |
 | Containers and disclosures are not split | SD "keeps complete root containers and disclosures together" | golden |
 
+- The last text of a reply that is arriving is bounded as a finished one is, and shows
+  its end, whose start moves a quarter of the bound at a time. A finished text shows its
+  start, with "Show all". An arriving text over 4,000 characters that has a label is one
+  VoiceOver stop, without its links.
+- A row is drawn again when it is no longer the last one, so a selection in the last
+  row, made while the reply arrives, is lost.
+- Of what was opened in a reply that is arriving, a disclosure with an empty summary is
+  closed again when the reply is finished.
+
 ## Known parser differences
 
 The native parser is pulldown-cmark; the web's is micromark. Names in parentheses
@@ -118,32 +127,36 @@ Links and addresses:
   (`email-after-letter`).
 - A `www.` URL directly after a link or image may end elsewhere
   (`www-after-link-before-star`).
+- A link target with a control character, as from `&#13;`, is refused natively.
 - A bare URL after an escaped or markup-hidden `[` may link on one side only.
 - A paragraph of nothing but an empty link is an empty paragraph on the web and no
   block natively; neither has text (`empty-link-paragraph`).
 
 Footnotes:
 
-- A definition with a label the web does not accept is a note natively. A note is
-  shown only where something refers to it, so these lose text as well as differ.
-  The web hides a note that nothing refers to as well, but only for what it takes
-  as a note.
-- **Text is lost** natively: a label with spaces is a note natively, and never one
+- A note that nothing refers to is hidden on the web and shown where it stands
+  natively, its first text after `[^label]:` (ADR-339; `lone-unreferenced-note`,
+  `unreferenced-note-in-item`, `unreferenced-note-with-list-first`,
+  `unreferenced-note-that-refers`, `unreferenced-note-beside-referenced`,
+  `note-before-paren-image`, `note-before-paren-escaped`, `disclosure-62`). A
+  reference inside such a note does not count. A later definition of a label that
+  is referred to is hidden on both.
+- Text: a label with spaces is a note natively, and never one
   on the web. There the line is ordinary text, unless it is a whole, valid link
   definition that does not continue a paragraph, as a body of one word makes it
   (`[^Note 1]: see`, `footnote-label-with-space`): then it is hidden on the web too.
   Where it is text on the web and nothing refers to it, which is usual for text that
-  was not meant as a note, the line and what continues it are not shown natively (`unreferenced-spaced-label`, `unreferenced-spaced-label-after-text`).
-- **Text is lost** natively: on the line directly after a note's text, one complete
+  was not meant as a note, the line and what continues it are natively a paragraph of their own, which differs after a line of text (`unreferenced-spaced-label-after-text`).
+- Text: on the line directly after a note's text, one complete
   tag alone that cannot interrupt a paragraph (`<t>`, `</t>`, `<t a="b">`, but not
   `<div>`, a comment or `<t> x`) ends the note on the web after that line. Natively
   the tag and what follows stay in the note as its paragraph, until a blank line or
   a line that ends a paragraph, such as a heading, list, quote or fence. `[^1]: Note text`, `<instructions>`, `Do the work`,
   `</instructions>` is ordinary in a prompt, and when nothing refers to the note
-  **none of it is shown**, where the web shows the lines after the tag
+  all of it is one paragraph, where the web shows the lines after the tag
   (`html-line-after-unreferenced-note`). When something does, the lines are shown
-  in the note instead (`html-line-after-referenced-note`). A label defined twice
-  shows only its first note, so what a later one takes in is lost even when it is
+  in the note instead (`html-line-after-referenced-note`). **Text is lost** natively
+  when a label that is referred to is defined twice: only its first note is shown, so what a later one takes in is lost even when it is
   referred to (`html-line-after-repeated-note`).
 - Text: a footnote reference inside link text or image alternative text makes the
   outer markup literal natively (`footnote-in-link`, `footnote-in-image-alt`,
@@ -155,8 +168,8 @@ Footnotes:
   reference, is that image on the web. Natively it is `!`, the note and a link
   (`image-of-note-label-reference`).
 - Text: labels that match only under full case folding, such as `ß` and `SS`, match
-  on the web only (`footnote-label-sharp-s`). **The note's text is lost** natively,
-  because nothing then refers to it (`unreferenced-sharp-s-label`).
+  on the web only (`footnote-label-sharp-s`). Natively nothing then refers to the
+  note, and it is shown where it stands (`unreferenced-sharp-s-label`).
 
 Other:
 
@@ -174,6 +187,8 @@ Other:
   `empty-item-after-indented-code`, `ordered-list-after-indented-code-in-quote`).
 - Text: a definition in a later nested item after indented code may be used on one
   side only (`definition-in-item-after-indented-code`).
+- Text: an empty item nested in a list that interrupts a paragraph is its marker's
+  text on the web (`empty-item-in-list-after-paragraph`).
 - Text: an empty nested item in a list that interrupts a paragraph takes the next
   line on the web (`text-after-nested-item-in-paragraph`,
   `setext-after-nested-empty-item`).
@@ -195,7 +210,8 @@ Other:
   (`task-on-a-later-line`). A hard break directly after a task marker leaves a line
   break on the web (`task-before-hard-break`).
 - Text: a fence left open inside a list item keeps a trailing newline natively
-  (`fence-left-open-in-item`, `open-fence-in-task`, `indented-code-in-task-item`),
+  (`fence-left-open-in-item`, `open-fence-in-task`, `indented-code-in-task-item`,
+  `disclosure-77`),
   as does one in a quote (`fence-left-open-in-quote-with-blanks`).
 - Text: a table whose header ends in a backslash, has only an escaped pipe, or has
   one column and follows a line of text or a delimiter without a pipe is a paragraph
@@ -215,8 +231,31 @@ Other:
   table's header on both sides. Copying the message keeps the text.
 - Text: such table lines in a footnote's paragraph. The web ends the table, and so
   the note, at the first line that is not indented. Natively that line stays in the
-  note (`table-like-lines-in-referenced-note`), so when nothing refers to the note
-  **the line is not shown** (`table-like-lines-in-note`).
+  note (`table-like-lines-in-referenced-note`), whether or not anything refers to it
+  (`table-like-lines-in-note`).
+- A loose list has a tight list's spacing natively: the block model does not record
+  which a list is.
+- Text is bounded in the transcript: at most about 3,500 points of one paragraph,
+  heading, summary, code block or source block are drawn, and a line of code at most as wide.
+  "Show all" opens the whole text, where it scrolls and can be selected and copied.
+  The web draws everything.
+- A form feed takes no space natively.
+- VoiceOver hears a marker with its text and not as an element of its own.
+- Tables: a column is never narrower than its longest word. On the web the column's
+  `max-width` wins, and a longer word is drawn over the next cell.
+- Tables: a date such as `2024-11-30` can break at its hyphens on the web and not
+  natively. Between ends of lines the system's rules apply: a long address may break
+  after a slash, which the web does not do.
+- Tables: at most 100 rows, 400 cells, 40 columns, 20,000 characters and 2,000 of one
+  cell (fewer at larger text sizes) are drawn. "Show all" opens the whole table as
+  Markdown text. The web draws everything. The column kinds are those of the part drawn.
+- Tables: the web's own table background and its row hover are absent, so stripes are
+  seen here. Padding grows with the text, up to 1.4 times; the web's is 8 and 12 pixels.
+- Tables: without a label or prose column, the spare width is shared equally, as on
+  the web.
+- Tables: with several windows on iPad, `vw` is the width of the first one.
+- Tables: a cell copied with its table has no inline styles, and characters Markdown
+  would read are escaped, except in addresses.
 - Text: a vertical tab or form feed at the end of a line is space natively, and is
   dropped (`vertical-tab-in-text`).
 - **Text is lost** natively: a line like a link definition with a vertical tab or
@@ -248,4 +287,23 @@ Other:
   feed or vertical tab (`definition-in-item-then-blanks`,
   `form-feed-after-definition`).
 
-Disclosures are shown as source where the native recognizer does not accept them.
+Disclosures:
+
+- A tag the web recognizes but does not accept is literal text on both sides.
+  A line ending inside it is a space on both, with the spaces beside it. Text: a tab
+  beside one is dropped natively (`rejected-tag-tab-after-line-ending`), and so are
+  spaces before a line that does not begin with a letter. The web drops the spaces of a
+  tag that runs to the end of its block (`rejected-tag-to-the-end-of-its-lines`).
+- Only the chevron opens and closes a disclosure. On the web the whole summary does;
+  natively its text can be selected instead. VoiceOver reads the summary as the
+  chevron's label, and after it only the links in it. Of a summary over 200 characters
+  the chevron speaks the start, and the text after it all.
+- What the user opened or closed stays so for the life of the app, or until its cached
+  data is cleared, also when the message is scrolled away or parsed again. On the web it does not.
+- Random malformed combinations of tags, fences, unfinished code spans and unfinished
+  titles may be accepted on one side only.
+- A message whose envelopes and surrounding text disagree about what owns a tag, or
+  that would take more than 32 times its length (at least 1 MiB) to search for root
+  blocks, shows its disclosures as source.
+- Text: a comment left open keeps its last line ending on the web
+  (`comment-left-open`).

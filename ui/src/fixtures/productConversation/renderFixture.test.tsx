@@ -210,6 +210,10 @@ describe('ProductConversationFixture', () => {
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, top: 0, left: 0, right: 390, bottom: 844, width: 390, height: 844, toJSON: () => ({}) });
     render(<ProductConversationFixture scenario={makeMobileContinuationScenario(kind)} />);
     const composer = await screen.findByPlaceholderText('Type a message...');
+    await waitFor(() => {
+      expect(composer).toBeEnabled();
+      expect(Number(document.documentElement.dataset['productConversationFixtureActiveTranscriptSubscriptions'])).toBeGreaterThan(0);
+    });
     const route = document.documentElement.dataset['sourceFixtureLocation'];
     fireEvent.change(composer, { target: { value: 'Retain across successful stale readback' } });
     composer.focus();

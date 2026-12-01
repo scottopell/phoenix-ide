@@ -30,6 +30,7 @@ phoenix-svg = { workspace = true }
 # Database
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 sqlx-core = { workspace = true }
+tokio-util = { workspace = true }
 libsqlite3-sys = { workspace = true, features = ["bundled"] }
 
 # Serialization (JSON-in-TEXT columns + derives on persisted row types)

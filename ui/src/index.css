@@ -164,7 +164,8 @@ body.app-viewport-active #root {
   }
 
   .app-viewport:not(.desktop-layout) .product-conversation-page,
-  .app-viewport:not(.desktop-layout) .coordinator-page {
+  .app-viewport:not(.desktop-layout) .coordinator-page,
+  .app-viewport:not(.desktop-layout) .conversation-alias-fallback {
     height: 100%;
   }
 }

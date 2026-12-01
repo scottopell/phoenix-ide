@@ -16,14 +16,16 @@ final class MarkdownRowsTests: XCTestCase {
 
     private func show(_ container: MarkdownContainer) -> String {
         switch container {
-        case .quote:
-            return ">"
-        case .item(let ordinal, let task, let starts):
+        case .quote(let starts):
+            return starts ? ">" : "."
+        case .item(let ordinal, let task, let starts, _):
             let marker = ordinal.map { "\($0)." } ?? "-"
             let box = task.map { $0 ? "[x]" : "[ ]" } ?? ""
             return (starts ? marker : "~") + box
         case .note(let number, let starts):
             return starts ? "^\(number)" : "~"
+        case .details(let starts):
+            return starts ? "v" : "|"
         }
     }
 
@@ -39,6 +41,7 @@ final class MarkdownRowsTests: XCTestCase {
             case .table(let table):
                 let lines = table.rows.map { $0.map { show($0) }.joined(separator: " | ") }
                 body = "table " + lines.joined(separator: " / ")
+            case .summary(let text, let open): body = (open ? "open " : "shut ") + show(text)
             case .rule: body = "rule"
             case .empty: body = "empty"
             }
@@ -74,6 +77,14 @@ final class MarkdownRowsTests: XCTestCase {
         check("- > a\n  > b\n\n  c", ["- > p 0:a b", "~ p 1:c"])
     }
 
+    func testOnlyTheFirstItemOpensItsList() {
+        let opens = rows("- a\n- b\n\n1. c\n2. d").map { row -> Bool in
+            guard case .item(_, _, _, let opens)? = row.containers.first else { return false }
+            return opens
+        }
+        XCTAssertEqual(opens, [true, false, true, false])
+    }
+
     func testTaskItems() throws {
         check("- [ ] todo **b**\n- [x] done\n- \\[ ] literal", [
             "-[ ] p 0:todo b", "-[x] p 1:done", "- p 2:[ ] literal",
@@ -105,7 +116,7 @@ final class MarkdownRowsTests: XCTestCase {
 
     func testQuotes() {
         check("> q\n>\n> > nested\n>\n> - item", [
-            "> p 0:q", "> > p 1:nested", "> - p 2:item",
+            "> p 0:q", ". > p 1:nested", ". - p 2:item",
         ])
     }
 
@@ -115,7 +126,15 @@ final class MarkdownRowsTests: XCTestCase {
         check("- >\n\n  text", ["- > empty", "~ p 0:text"])
         check("- a\n- >\n- b", ["- p 0:a", "- > empty", "- p 1:b"])
         check("3. >\n4. b", ["3. > empty", "4. p 0:b"])
-        check("> >\n>\n> a", ["> > empty", "> p 0:a"])
+        check("> >\n>\n> a", ["> > empty", ". p 0:a"])
+    }
+
+    func testAnEmptyQuoteKeepsItsListOpen() {
+        let opens = rows("- >\n- b").map { row -> Bool in
+            guard case .item(_, _, _, let opens)? = row.containers.first else { return false }
+            return opens
+        }
+        XCTAssertEqual(opens, [true, false])
     }
 
     /// The task box of an item whose only content is an empty quote, which the
@@ -129,7 +148,7 @@ final class MarkdownRowsTests: XCTestCase {
 
     func testTheCacheIsBounded() {
         XCTAssertEqual(MarkdownMessage.cacheCostLimit, MarkdownMessage.cacheLimit)
-        XCTAssertEqual(MarkdownMessage.cacheLimit, 4 * 1024 * 1024)
+        XCTAssertEqual(MarkdownMessage.cacheLimit, 16 * 1024 * 1024)
     }
 
     func testInlineStylesAndOffsetsAreUTF16() {
@@ -157,10 +176,23 @@ final class MarkdownRowsTests: XCTestCase {
             "p 0:text1", "p 1:end", "^1 p 2:note", "~ p 3:more",
         ])
         check("a[^1]", ["p 0:a[^1]"])
+        check("a\n\n[^n]: note\n\n    more\n\nend", [
+            "p 0:a", "p 1:[^n]: note", "p 2:more", "p 3:end",
+        ])
         let content = MarkdownContent(
             ordinal: 0, document: MarkdownParser.parse("a[^1]\n\n[^1]: n"))
         XCTAssertEqual(content.notesStart, 1)
         XCTAssertNil(MarkdownContent(ordinal: 0, document: MarkdownParser.parse("a")).notesStart)
+    }
+
+    func testDisclosuresHoldTheirBodiesRows() {
+        check("<details><summary>S *e*</summary>\n\n- a\n\nb\n\n</details>\n\nend", [
+            "v shut 0:S e", "| - p 1:a", "| p 2:b", "p 3:end",
+        ])
+        check("<details open><summary></summary>b</details>", ["v open nil:", "| p 0:b"])
+        check("a\n<details><summary>S", ["p 0:a <details><summary>S"])
+        let rows = rows("x\n\n<details><summary>S</summary>b</details>\n\ny")
+        XCTAssertEqual(rows.map(\.summary), [nil, nil, 1, nil])
     }
 
     func testDefinitions() {
@@ -175,7 +207,8 @@ final class MarkdownRowsTests: XCTestCase {
         check("- one\n\n  two\n\n  - nested\n- last", [
             "- p 0:one", "~ p 1:two", "~ - p 2:nested", "- p 3:last",
         ])
-        check("> - a\n> - b\n\nend", ["> - p 0:a", "> - p 1:b", "p 2:end"])
+        check("> - a\n> - b\n\nend", ["> - p 0:a", ". - p 1:b", "p 2:end"])
+        check("> a\n\n<!-- -->\n\n> b", ["> p 0:a", "src 1:<!-- -->", "> p 2:b"])
         check("a\n\n<div>x</div>\n\nb", ["p 0:a", "src 1:<div>x</div>", "p 2:b"])
         check("| a | b |\n|-|-|\n|  | 2 |", ["table 0:a | 1:b / nil: | 2:2"])
         check("![](https://x.y/i.png) t", ["p 0:Image t"])
@@ -212,7 +245,8 @@ final class MarkdownRowsTests: XCTestCase {
         let rows = MarkdownContent(ordinal: 3, document: document).rows
         let indexes = rows.flatMap { $0.texts.compactMap(\.blockIndex) }
         XCTAssertEqual(indexes, Array(5..<document.nextBlockIndex))
-        XCTAssertEqual(rows.map(\.id.ordinal), Array(rows.indices))
+        XCTAssertEqual(rows.map(\.id.ordinal), Array(rows.indices.dropLast()) + [0])
+        XCTAssertEqual(rows.map(\.id.isNote), rows.indices.map { $0 == rows.count - 1 })
         XCTAssertEqual(Set(rows.map(\.id.content)), [3])
     }
 
@@ -294,7 +328,47 @@ final class MarkdownRowsTests: XCTestCase {
         return index
     }
 
+    func testNotesKeepTheirIdentityWhileTheBodyGrows() {
+        let head = "a[^1] b[^2]\n\n[^1]: one\n\n[^2]: two\n\n"
+        let body = "# More\n\ntext\n\n- x\n- y\n\nlast"
+        var previous: [MarkdownRow] = []
+        for end in body.indices {
+            let all = rows(head + body[...end])
+            let notes = all.filter(\.id.isNote)
+            XCTAssertEqual(notes.map(\.id), [
+                .init(content: 0, ordinal: 0, isNote: true),
+                .init(content: 0, ordinal: 1, isNote: true),
+            ])
+            XCTAssertEqual(notes.map(\.texts[0].string), ["one", "two"])
+            let shown = all.filter { !$0.id.isNote }
+            let settled = settledCount(previous)
+            XCTAssertEqual(Array(shown.prefix(settled)), Array(previous.prefix(settled)))
+            XCTAssertEqual(Set(all.map(\.id)).count, all.count)
+            previous = shown
+        }
+        XCTAssertGreaterThan(previous.count, 4)
+    }
+
     // MARK: - Cache
+
+    func testTheCacheCountsWhatItKeepsAndEvicts() {
+        let source = String(repeating: "-\n", count: 10_000)
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(source))
+        let cost = MarkdownMessage.cost(source, content)
+        XCTAssertGreaterThan(cost, 100 * content.rows.count)
+        MarkdownMessage.removeAllCached()
+        let parsed = { (ordinal: Int) -> Int in
+            let before = MarkdownMessage.parseCount
+            _ = MarkdownMessage.contents([(ordinal, source)])
+            return MarkdownMessage.parseCount - before
+        }
+        XCTAssertEqual(parsed(0), 1)
+        XCTAssertEqual(parsed(0), 0)
+        let fill = 3 * MarkdownMessage.cacheLimit / cost
+        for ordinal in 1...fill { XCTAssertEqual(parsed(ordinal), 1) }
+        XCTAssertEqual((0...fill).map(parsed).contains(1), true, "nothing was evicted")
+        MarkdownMessage.removeAllCached()
+    }
 
     func testACachedSourceIsNotParsedAgain() {
         MarkdownMessage.removeAllCached()
@@ -303,7 +377,13 @@ final class MarkdownRowsTests: XCTestCase {
         let count = MarkdownMessage.parseCount
         XCTAssertEqual(MarkdownMessage.contents(sources), first)
         XCTAssertEqual(MarkdownMessage.parseCount, count)
-        // The same text at another position has other indexes and identities.
+        // The same text elsewhere in the message has another identity.
+        for ordinal in [1, 3] {
+            let row = MarkdownMessage.contents([(ordinal, "c")])[0].rows[0]
+            XCTAssertEqual(row.id, MarkdownRowID(content: ordinal, ordinal: 0))
+            XCTAssertEqual(row.texts[0].blockIndex, 0)
+        }
+        // After another text it has other indexes.
         XCTAssertEqual(
             MarkdownMessage.contents([(0, "x"), (2, "c")])[1].rows[0].texts[0].blockIndex, 1)
     }

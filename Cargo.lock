@@ -2975,6 +2975,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -3177,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix_ide"
-version = "0.13.2-rc.32"
+version = "0.13.2-rc.33"
 dependencies = [
  "async-trait",
  "axum",
