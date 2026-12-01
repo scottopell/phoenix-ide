@@ -226,6 +226,18 @@ describe('archived rows between polls', () => {
     expect(order).toEqual(['active', 'active answered', 'archived']);
   });
 
+  it('shows active rows while archived ones are still being read', async () => {
+    const pending = makeDeferred();
+    listConversations.mockImplementation(() => Promise.resolve([{ ...row('a'), updated_at: '2026-11-02T00:00:00Z' }]));
+    listArchivedConversations.mockImplementation(() => pending.promise);
+    const refresh = __testing.refreshOnce(store);
+    await flushMicrotasks();
+    expect(store.getSnapshot('a').conversation?.updated_at).toBe('2026-11-02T00:00:00Z');
+    pending.reject(new Error('offline'));
+    await refresh;
+    expect(store.getSnapshot('a').conversation?.updated_at).toBe('2026-11-02T00:00:00Z');
+  });
+
   it.each(['full', 'poll'] as const)('looks again on the next poll when a %s refresh found a row in neither answer', async (kind) => {
     serve([row('a')], [gone]);
     await __testing.refreshOnce(store, kind);

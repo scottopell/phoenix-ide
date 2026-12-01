@@ -130,11 +130,13 @@ export function subscribeToAggregateDeletionEvents(): () => void {
  * the server's `listConversations` / `listArchivedConversations`
  * endpoints in this order:
  *
- *   1. Cache-first hydrate via `cacheDB.getAllConversations()`. The
- *      monotonic guard inside `upsertSnapshot` keeps stale cache rows
- *      from clobbering data SSE has already pushed into a live atom.
- *   2. Network refresh of both list endpoints when online; persist
- *      successful fetches back to the cache.
+ *   1. Until a read has filled the store, hydrate it from
+ *      `cacheDB.getAllConversations()`. The monotonic guard inside
+ *      `upsertSnapshot` keeps stale cache rows from clobbering data SSE
+ *      has already pushed into a live atom.
+ *   2. When online, read the active rows and write them to the store, then
+ *      reuse or read the archived rows ({@link loadRows}); persist both to
+ *      the cache.
  *
  * In-flight coalescing: a `__refreshInFlight` flag on the store
  * prevents concurrent refreshes from stacking up. Pokes that arrive
@@ -197,8 +199,9 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
 
     if (!navigator.onLine) return;
 
-    const { freshActive, freshArchived, archivedRead, loaded } = await loadRows(f.__refreshLoaded);
-    store.upsertSnapshots(freshActive, { allowEqualTimestampSlugMove: true });
+    const { freshActive, freshArchived, archivedRead, loaded } = await loadRows(f.__refreshLoaded, (rows) => {
+      store.upsertSnapshots(rows, { allowEqualTimestampSlugMove: true });
+    });
     if (archivedRead) store.upsertSnapshots(freshArchived, { allowEqualTimestampSlugMove: true });
     f.__refreshLoaded = loaded;
     try {
@@ -236,13 +239,17 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
  * are read first: a chat archived between the two reads is then in both
  * answers rather than neither.
  */
-async function loadRows(previous: LoadedRows | undefined): Promise<{
+async function loadRows(
+  previous: LoadedRows | undefined,
+  onActive: (rows: Conversation[]) => void,
+): Promise<{
   freshActive: Conversation[];
   freshArchived: Conversation[];
   archivedRead: boolean;
   loaded: LoadedRows;
 }> {
   const freshActive = await api.listConversations();
+  onActive(freshActive);
   const activeIds = new Set(freshActive.map((row) => row.id));
   const gone = [...previous?.activeIds ?? []].filter((id) => !activeIds.has(id));
   if (previous && gone.length === 0 && mayReuseArchived(previous.archivedAt)) {
