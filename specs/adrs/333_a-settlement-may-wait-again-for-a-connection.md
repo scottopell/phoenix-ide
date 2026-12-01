@@ -31,9 +31,10 @@ reads before the save wait too: the last settlement of every round makes them, s
 without them every single-tool round would still stop the process. The pool's hooks
 report every other connection the settlement takes, and after one nothing waits. One
 settlement waits again at most twice within thirty seconds, shared by all its
-writes. Shutdown and a closed fence end the wait. A user's Stop does not: it is
-observed and interrupts the batch's resources at once, and applies when the write
-settles, before any launch.
+writes and both reads. Shutdown and a closed fence end the wait. A user's Stop does
+not. During the save's wait it is observed and interrupts the batch's resources at
+once; during a read's wait nothing polls for it, so it is observed by the save that
+follows. Either way it applies when the write settles, before any launch.
 
 ## Consequences
 
@@ -44,6 +45,13 @@ settles, before any launch.
 - **Negative:** only these writes and those two reads are covered. Other settlement
   reads, a completed cancellation's writes and the direct-turn terminal write still
   fail at the first timeout, and each disables later waits of its settlement.
+- **Negative:** the hooks see the settlement's own task only. A connection taken by a
+  task the settlement spawned or asked does not stop it waiting. Such tasks were
+  found by reading the code: the next calls' preparations, model request and its
+  accounting rows, tool metrics, sub-agent admission and fresh-task handoff. Each
+  writes its own facts, under its own error handling. Direct-turn materialization
+  writes in a spawned task that its caller awaits, but only the direct-turn worker
+  sends the event that reaches it, and no settlement generates that event.
 - **Neutral:** authority-loss rules for anything after acquisition are unchanged.
 
 ## References

@@ -485,9 +485,20 @@ async fn a_stop_during_a_reads_wait_asks_the_model_nothing() {
             .is_some_and(|inbox| inbox.try_recv().is_ok());
     assert!(seen_or_queued, "the Stop is still owed");
     assert!(
-        llm.recorded_requests().is_empty(),
+        runtime.llm_task_handle.is_none() && llm.recorded_requests().is_empty(),
         "the model was asked although a Stop was already waiting"
     );
+}
+
+/// The control for the test above: the same settlement without a Stop asks.
+#[tokio::test]
+async fn the_same_wait_without_a_stop_asks_the_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut runtime, db) = last_settlement(directory.path(), "read-control").await;
+    settle_while_starved(&mut runtime, &db, async {})
+        .await
+        .unwrap();
+    assert!(runtime.llm_task_handle.is_some());
 }
 
 #[tokio::test]

@@ -84,9 +84,11 @@ included in the flight record. When attempts or budget are spent, the failure
 SHALL stand as if no further wait had been made.
 
 Process shutdown and a closed authority fence SHALL end the wait at once. A
-user's Stop SHALL be observed at once and SHALL NOT end the wait, because ending
-it fails the settlement and with it the process; the Stop SHALL apply when the
-write settles, before any subsequent launch, refill or model request. An absolute
+user's Stop SHALL NOT end the wait, because ending it fails the settlement and with
+it the process. A Stop during the save's wait SHALL be observed at once. A Stop
+during the wait of a read before the save SHALL be observed no later than the save.
+Either SHALL apply when the write settles, before any subsequent launch, refill or
+model request. An absolute
 settlement cutoff that applies to the write SHALL bound the wait as well.
 
 This local classification boundary SHALL NOT replace the recovery policy for a
