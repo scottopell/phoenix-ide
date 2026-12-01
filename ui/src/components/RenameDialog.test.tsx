@@ -58,6 +58,7 @@ describe('RenameDialog', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /generate with ai/i }));
     fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.mouseDown(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
     fireEvent.click(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
     fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
 
@@ -86,6 +87,7 @@ describe('RenameDialog', () => {
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'renamed' } });
     fireEvent.click(screen.getByRole('button', { name: /^rename$/i }));
     fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.mouseDown(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
     fireEvent.click(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
     fireEvent.submit(screen.getByRole('button', { name: /^rename$/i }).closest('form')!);
 

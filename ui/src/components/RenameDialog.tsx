@@ -29,6 +29,7 @@ export function RenameDialog({
   const [name, setName] = useState(currentName);
   const [generating, setGenerating] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pressedOverlay = useRef(false);
   useRegisterFocusScope(visible ? 'rename-conversation' : null);
 
   useEffect(() => {
@@ -85,7 +86,11 @@ export function RenameDialog({
   if (!visible) return null;
 
   return (
-    <div className="modal-overlay" onClick={handleCancel}>
+    <div
+      className="modal-overlay"
+      onMouseDown={(e) => { pressedOverlay.current = e.target === e.currentTarget; }}
+      onClick={() => { if (pressedOverlay.current) handleCancel(); }}
+    >
       <div
         className="modal rename-dialog"
         role="dialog"
