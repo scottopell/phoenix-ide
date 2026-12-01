@@ -10,7 +10,9 @@ use phoenix_core::domain::tool_round::{
 };
 
 mod pool_observer;
+mod settlement_acquire;
 pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, PROBE};
+pub use settlement_acquire::{reads_before_the_save, settling, SettlementWait};
 mod slack_gateway;
 pub use slack_gateway::*;
 mod coordinator_authority;
@@ -2017,12 +2019,14 @@ impl Database {
 
     #[must_use]
     pub fn workflow_repository(&self) -> workflow::WorkflowRepository {
-        workflow::WorkflowRepository::with_sqlite_workload_collector(
+        let mut repository = workflow::WorkflowRepository::with_sqlite_workload_collector(
             self.pool.clone(),
             self.sqlite_workload_collector.clone(),
             self.goal_control_installation,
             self.goal_execution_installation,
-        )
+        );
+        repository.pool_observer = self.pool_observer.clone();
+        repository
     }
 
     #[cfg(test)]
@@ -7710,7 +7714,7 @@ impl Database {
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
     ) -> DbResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         let previous_kind: String =
             sqlx::query_scalar("SELECT state_kind FROM conversations WHERE id = ?1")
                 .bind(id)
@@ -8434,7 +8438,7 @@ impl Database {
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         let mut statuses = Vec::with_capacity(messages.len());
         require_product_conversation_admission_tx(&mut tx, id).await?;
 
@@ -8604,7 +8608,8 @@ impl Database {
         use phoenix_core::domain::skill_invocation::SkillInvocation;
         use phoenix_core::domain::sm_event::SteerEntry;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx =
+            settlement_acquire::begin_settlement_read(&self.pool, &self.pool_observer).await?;
 
         let rows = sqlx::query(
             "SELECT message_id, text, llm_text, user_agent, skill_name, skill_body, skill_dir,
@@ -10585,7 +10590,7 @@ impl Database {
                 provider_replay::validate_goal_round_replay(assistant, update)?;
             }
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         if let round::ToolRoundWrite::Pending { execution, .. } = &input {
             if i64::try_from(obligation.turn_id.0).ok() != Some(execution.turn_id()) {
                 return Err(DbError::Serialization("goal terminal turn differs".into()));

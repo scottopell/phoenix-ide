@@ -30,8 +30,10 @@ pub(super) enum Trigger {
     FatalStop,
 }
 
-/// Quiet ticks that end an episode, so one starvation is not counted as several.
-const QUIET_TICKS: u32 = 8;
+/// Quiet ticks that end an episode. Longer than the probe's blind spot, which looks
+/// quiet but is not recovery: after its acquire times out it pauses, and its next
+/// wait has to reach the slow threshold again before it counts.
+const QUIET_TICKS: u32 = 16;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Window {
@@ -145,6 +147,26 @@ mod tests {
         assert_eq!((window.slow_acquires, window.stalls), (1, 0));
     }
 
+    /// What the probe really reports during one long starvation: it waits out its
+    /// 30 s acquire timeout, pauses for 1 s, and starts waiting from nothing.
+    #[test]
+    fn a_starvation_longer_than_the_probes_timeout_is_one_episode() {
+        let mut policy = Policy::new(Thresholds::PRODUCTION);
+        let cycle = Duration::from_secs(31);
+        let mut written = Vec::new();
+        for tick in 0..4 * 60 * 10 {
+            let into = Duration::from_nanos(
+                u64::try_from(at(tick).as_nanos() % cycle.as_nanos()).unwrap(),
+            );
+            let wait = (into < Duration::from_secs(30)).then(|| millis(into));
+            if policy.step(at(tick), 0, wait, 10).is_some() {
+                written.push(at(tick));
+            }
+        }
+        assert_eq!(written, [Duration::from_secs(2)]);
+        assert_eq!(policy.window.slow_acquires, 1);
+    }
+
     #[test]
     fn brief_gaps_do_not_split_an_episode_but_a_quiet_spell_ends_it() {
         let mut policy = Policy::new(Thresholds::PRODUCTION);
@@ -156,7 +178,7 @@ mod tests {
         for tick in 40..40 + QUIET_TICKS {
             policy.step(at(tick), 0, None, 0);
         }
-        policy.step(at(60), 0, SLOW, 10);
+        policy.step(at(40 + QUIET_TICKS), 0, SLOW, 10);
         assert_eq!(policy.window.slow_acquires, 2);
     }
 
@@ -165,15 +187,18 @@ mod tests {
         let mut policy = Policy::new(Thresholds::PRODUCTION);
         let mut written = Vec::new();
         for tick in 0..480 {
-            // Two seconds of trouble, then two and a half of quiet.
-            let wait = (tick % 18 < 8).then_some(2_000);
+            // Two seconds of trouble, then a quiet spell that ends the episode.
+            let wait = (tick % (8 + QUIET_TICKS) < 8).then_some(2_000);
             if policy.step(at(tick), 0, wait, 10).is_some() {
                 written.push(at(tick));
             }
         }
         assert_eq!(written.len(), 2, "{written:?}");
         assert!(written[1].saturating_sub(written[0]) >= Duration::from_secs(60));
-        assert!(policy.window.slow_acquires > 20);
+        assert_eq!(
+            policy.window.slow_acquires,
+            480 / (8 + u64::from(QUIET_TICKS))
+        );
     }
 
     /// First episode at 0 s; second from 30 s, inside the first one's interval.

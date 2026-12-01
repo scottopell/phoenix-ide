@@ -942,6 +942,22 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
 
 #[cfg(test)]
 impl ForegroundDispatch {
+    pub(in super::super) fn every_preparation_finished_or_unissued(&self) -> bool {
+        let Self::OrdinaryBatch(batch) = self else {
+            return false;
+        };
+        batch.calls.iter().all(|call| match &call.phase {
+            CallPhase::Preparing(preparation) => preparation.is_finished(),
+            phase => matches!(phase, CallPhase::Unissued | CallPhase::Retired),
+        })
+    }
+
+    pub(in super::super) fn any_preparing(&self) -> bool {
+        matches!(self, Self::OrdinaryBatch(batch) if batch.calls.iter()
+            .any(|call| matches!(&call.phase, CallPhase::Preparing(preparation)
+                if !matches!(preparation.phase, super::PreparationPhase::Interrupted))))
+    }
+
     pub(in super::super) fn every_preparation_finished(&self) -> bool {
         match self {
             Self::Serial(serial) => serial
