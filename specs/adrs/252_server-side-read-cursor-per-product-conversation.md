@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-11-12
 - **Affects:** REQ-CONV-027
+- **Related:** ADR-334 (closed conversations are never unread)
 
 ## Context
 
