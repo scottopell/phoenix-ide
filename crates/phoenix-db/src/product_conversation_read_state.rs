@@ -588,7 +588,7 @@ mod tests {
     #[test]
     fn explicit_mark_wins_over_cursor() {
         assert_eq!(
-            derive_read_state(true, Some("m1"), Some("m1"), Some("agent")),
+            derive_read_state(false, true, Some("m1"), Some("m1"), Some("agent")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked)
         );
     }
@@ -596,11 +596,11 @@ mod tests {
     #[test]
     fn non_user_message_after_cursor_is_new_activity() {
         assert_eq!(
-            derive_read_state(false, Some("m1"), Some("m2"), Some("agent")),
+            derive_read_state(false, false, Some("m1"), Some("m2"), Some("agent")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity)
         );
         assert_eq!(
-            derive_read_state(false, None, Some("m2"), Some("error")),
+            derive_read_state(false, false, None, Some("m2"), Some("error")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity)
         );
     }
@@ -608,15 +608,15 @@ mod tests {
     #[test]
     fn caught_up_user_authored_or_empty_is_read() {
         assert_eq!(
-            derive_read_state(false, Some("m2"), Some("m2"), Some("agent")),
+            derive_read_state(false, false, Some("m2"), Some("m2"), Some("agent")),
             ProductConversationReadState::Read
         );
         assert_eq!(
-            derive_read_state(false, Some("m1"), Some("m2"), Some("user")),
+            derive_read_state(false, false, Some("m1"), Some("m2"), Some("user")),
             ProductConversationReadState::Read
         );
         assert_eq!(
-            derive_read_state(false, None, None, None),
+            derive_read_state(false, false, None, None, None),
             ProductConversationReadState::Read
         );
     }
