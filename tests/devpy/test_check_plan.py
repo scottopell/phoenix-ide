@@ -942,6 +942,41 @@ class CheckPlanTests(unittest.TestCase):
         self.assertTrue(groups["ui"])
         self.assertTrue(groups["fast"])
 
+    def test_architecture_anchor_lane_follows_every_path_an_anchor_can_break_through(self):
+        for path in (
+            "docs/architecture/evidence.json",
+            "crates/phoenix-ide/src/lib.rs",
+            "specs/bedrock/requirements.md",
+            "ui/src/api.ts",
+        ):
+            with self.subTest(path=path), \
+                 mock.patch.dict(os.environ, GATED_CI_ENV, clear=False), \
+                 mock.patch.object(self.dev, "_changed_paths_vs_base", return_value={path}):
+                active, _skipped = self.dev._resolve_check_lanes()
+            self.assertIn("arch-docs", active)
+            self.assertTrue(self.dev._ci_groups_for_active_lanes(active)["ui"])
+
+    def test_architecture_doc_change_runs_only_the_anchor_lane_among_ui_lanes(self):
+        with mock.patch.dict(os.environ, GATED_CI_ENV, clear=False), \
+             mock.patch.object(self.dev, "_changed_paths_vs_base", return_value={"docs/architecture/README.md"}):
+            active, _skipped = self.dev._resolve_check_lanes()
+
+        self.assertIn("arch-docs", active)
+        self.assertFalse(active & {"tsc", "ui-lint", "vitest", "pkglock", "clippy", "rust"})
+
+    def test_unrelated_change_skips_the_anchor_lane(self):
+        with mock.patch.dict(os.environ, GATED_CI_ENV, clear=False), \
+             mock.patch.object(self.dev, "_changed_paths_vs_base", return_value={"tasks/example.md"}):
+            active, skipped = self.dev._resolve_check_lanes()
+
+        self.assertNotIn("arch-docs", active)
+        self.assertIn("arch-docs", skipped)
+
+    def test_anchor_lane_runs_the_real_map_test_in_the_ui_package(self):
+        source = (ROOT / "dev.py").read_text()
+        self.assertIn('"scripts/architectureDocs.test.ts"', source)
+        self.assertTrue((ROOT / "ui" / "scripts" / "architectureDocs.test.ts").is_file())
+
     def test_devpy_change_runs_every_ci_group(self):
         with mock.patch.dict(os.environ, GATED_CI_ENV, clear=False), \
              mock.patch.object(self.dev, "_changed_paths_vs_base", return_value={"dev.py"}):
@@ -1168,7 +1203,7 @@ def workflow_order(group):
         "clippy": ["clippy", "deps"],
         "e2e": ["e2e"],
         "devpy": ["devpy"],
-        "ui": ["tsc", "ui-lint", "vitest", "ast-grep", "allium", "spec-shape", "spec-anchors", "pkglock"],
+        "ui": ["tsc", "ui-lint", "vitest", "ast-grep", "allium", "spec-shape", "spec-anchors", "pkglock", "arch-docs"],
     }[group]
 
 
