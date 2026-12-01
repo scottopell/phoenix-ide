@@ -1035,6 +1035,9 @@ class CheckPlanTests(unittest.TestCase):
         split = workflow.split("  check-rust-split:\n", 1)[1].split("  check-rust-musl:\n", 1)[0]
         upload = build.split("- name: Upload test archive\n", 1)[1].split("      - name:", 1)[0]
         download = split.split("- name: Download test archive\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn(
+            "      RUST_TEST_ARCHIVE: rust-test-archive-${{ github.run_id }}-${{ github.run_attempt }}\n", build
+        )
         self.assertIn("      test_archive: ${{ env.RUST_TEST_ARCHIVE }}\n", build)
         self.assertIn("          name: ${{ env.RUST_TEST_ARCHIVE }}\n", upload)
         self.assertIn("          name: ${{ needs.check-rust-build.outputs.test_archive }}\n", download)
