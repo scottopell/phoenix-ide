@@ -136,6 +136,18 @@ WHEN the device reports no network path
 THE SYSTEM SHALL suspend reconnect attempts until the path returns rather
 than burning backoff cycles
 
+WHEN the device's network path moves to another interface without being lost
+OR the app returns to the foreground
+THE SYSTEM SHALL at once connect anew the stream of an open conversation, on
+connections made after the change
+AND SHALL NOT make reading wait for the list, or for delivery to be allowed
+
+WHEN the server does not answer a stream request within a bounded time
+THE SYSTEM SHALL abandon the attempt and reconnect as after a drop
+
+WHEN a stream attempt is abandoned for a newer one, or paused
+THE SYSTEM SHALL NOT report a lost connection on its account
+
 WHEN a conversation is no longer open
 THE SYSTEM SHALL stop its live stream and reconnect loop
 AND retain delivery ownership for any queued messages
@@ -185,6 +197,7 @@ AND show, on the send control, that submission will queue rather than send
 
 WHEN the stream is disconnected but the device is online
 THE SYSTEM SHALL show a reconnecting indicator inline with the conversation
+AND, while waiting to retry, let the user reconnect at once from the indicator
 
 **Rationale:** Trust in the queue requires always knowing which mode the
 app is in. Indicators are inline and quiet when everything is healthy.

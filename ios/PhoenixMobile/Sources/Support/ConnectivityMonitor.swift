@@ -10,7 +10,10 @@ final class ConnectivityMonitor {
     private(set) var isOnline = true
     private(set) var isConstrained = false
 
-    /// Callbacks fired when the path transitions offline -> online.
+    private var interface: String?
+
+    /// Callbacks fired when the path transitions offline -> online, or to
+    /// another interface while online.
     /// Weakly-held observation would be nicer, but the set of listeners is
     /// tiny (list store + active session) and they unregister on teardown.
     private var onRestore: [UUID: () -> Void] = [:]
@@ -28,11 +31,18 @@ final class ConnectivityMonitor {
     }
 
     private func apply(_ path: NWPath) {
-        let nowOnline = path.status == .satisfied
         isConstrained = path.isConstrained || path.isExpensive
+        apply(online: path.status == .satisfied, interface: path.availableInterfaces.first?.name)
+    }
+
+    private func apply(online nowOnline: Bool, interface nowInterface: String?) {
         let wasOnline = isOnline
         isOnline = nowOnline
-        if !wasOnline && nowOnline {
+        // Cellular to Wi-Fi need not pass through offline, and what was
+        // connected over the first does not move to the second.
+        let moved = nowOnline && interface != nil && nowInterface != nil && interface != nowInterface
+        interface = nowInterface ?? interface
+        if nowOnline && (!wasOnline || moved) {
             for callback in onRestore.values { callback() }
         } else if wasOnline && !nowOnline {
             for callback in onLoss.values { callback() }
@@ -68,13 +78,11 @@ final class ConnectivityMonitor {
 
     #if DEBUG
     func setOnlineForTesting(_ online: Bool) {
-        let wasOnline = isOnline
-        isOnline = online
-        if !wasOnline && online {
-            for callback in onRestore.values { callback() }
-        } else if wasOnline && !online {
-            for callback in onLoss.values { callback() }
-        }
+        apply(online: online, interface: interface)
+    }
+
+    func setInterfaceForTesting(_ name: String) {
+        apply(online: isOnline, interface: name)
     }
     #endif
 }

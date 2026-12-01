@@ -203,12 +203,13 @@ struct ConnectionStateBar: View {
     let session: ConversationSession
 
     var body: some View {
-        ConnectionStateBody(connection: session.connection)
+        ConnectionStateBody(connection: session.connection, onRetry: session.reconnectNow)
     }
 }
 
 struct ConnectionStateBody: View {
     let connection: ConversationSession.ConnectionState
+    var onRetry: () -> Void = {}
 
     var body: some View {
         switch connection {
@@ -219,7 +220,15 @@ struct ConnectionStateBody: View {
         case .offline:
             EmptyView()
         case .waitingToRetry:
-            bar { Text("Connection lost — reconnecting…") }
+            Button(action: onRetry) {
+                bar {
+                    Text("Connection lost — reconnecting…  ") + Text(Image(systemName: "arrow.clockwise"))
+                }
+                .contentShape(Rectangle().inset(by: -12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Connection lost, reconnecting")
+            .accessibilityHint("Tries again now")
         }
     }
 

@@ -491,11 +491,14 @@ final class AppModel {
             withIdentifiers: ["attention-\(notificationId)"])
     }
 
+    private struct AggregateReconciliationIncomplete: Error {}
+
     private func restartAggregateEventStreamAfterConnectivityRestore() {
         aggregateEventTask?.cancel()
         aggregateEventTask = nil
         aggregateEventTaskId = nil
-        guard let api else { return }
+        guard let api, isForeground else { return }
+        api.abandonConnections()
         startAggregateEventStream(
             api: api,
             generation: apiGeneration,
@@ -527,7 +530,17 @@ final class AppModel {
                 }
                 var streamWasHealthy = false
                 do {
+                    // The list does not wait for the stream, whose first byte can
+                    // be as late as the server's keep-alive: delivery waits for it.
+                    let reconciliation = reconciliationRequired
+                        ? self.startAggregateReconciliation() : nil
                     let bytes = try await api.openProductConversationEventStream()
+                    if Task.isCancelled { return }
+                    if reconciliationRequired {
+                        guard let reconciliation, await reconciliation.value
+                        else { throw AggregateReconciliationIncomplete() }
+                        reconciliationRequired = false
+                    }
                     var parser = SSEParser()
                     var previousByteWasNewline = false
                     for try await byte in bytes {
@@ -541,12 +554,6 @@ final class AppModel {
                             previousByteWasNewline = false
                         }
                         if let frame = parser.consume(byte) {
-                            if reconciliationRequired {
-                                guard await self.reconcileAfterAggregateStreamDisconnect(
-                                    generation: generation)
-                                else { return }
-                                reconciliationRequired = false
-                            }
                             if let deletion = ProductConversationDeletionEvent.decode(frame: frame) {
                                 await self.handleAggregateHardDeleted(
                                     deletion,
@@ -1816,8 +1823,13 @@ final class AppModel {
     }
 
     func foregrounded() {
+        let returned = !isForeground
         isForeground = true
         if let api {
+            if returned {
+                api.abandonConnections()
+                for session in sessions.values { session.resumeReading() }
+            }
             startAggregateEventStream(
                 api: api,
                 generation: apiGeneration,
@@ -1917,15 +1929,6 @@ final class AppModel {
         }
         aggregateReconciliationTask = task
         return task
-    }
-
-    private func reconcileAfterAggregateStreamDisconnect(generation: Int) async -> Bool {
-        guard apiGeneration == generation, isForeground, connectivity.isOnline else { return false }
-        guard let task = startAggregateReconciliation() else { return false }
-        return await task.value
-            && apiGeneration == generation
-            && isForeground
-            && connectivity.isOnline
     }
 
     private func cancelAggregateReconciliation() {

@@ -1,0 +1,277 @@
+import Network
+import XCTest
+
+@testable import PhoenixMobile
+
+/// Coming back to an open conversation (REQ-IOS-005), against a local HTTP server
+/// whose streams stay silent unless told otherwise.
+@MainActor
+final class ForegroundReconnectTests: XCTestCase {
+    private var server: StreamServer!
+    private var model: AppModel!
+
+    override func setUp() async throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-foreground-\(UUID().uuidString)")
+        UserDefaults.standard.removeObject(forKey: "phoenix.coordinatorConversationId")
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+        server = try await StreamServer.start()
+        model = AppModel()
+        model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
+    }
+
+    override func tearDown() async throws {
+        model.backgrounded()
+        model = nil
+        server.stop()
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+    }
+
+    @discardableResult
+    private func eventually(
+        _ what: String, within seconds: Double = 20, file: StaticString = #filePath, line: UInt = #line,
+        _ condition: () -> Bool
+    ) async -> Double {
+        let start = ContinuousClock.now
+        while !condition(), ContinuousClock.now < start + .seconds(seconds) {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(condition(), "never: \(what); \(server.log)", file: file, line: line)
+        let taken = ContinuousClock.now - start
+        return Double(taken.components.seconds) + Double(taken.components.attoseconds) / 1e18
+    }
+
+    private func settle(_ seconds: Double = 0.5) async { try? await Task.sleep(for: .seconds(seconds)) }
+
+    private func open(_ row: String = "X") async throws -> ConversationSession {
+        let session = try XCTUnwrap(model.session(for: row))
+        session.start()
+        await eventually("live") { session.showsLatest }
+        return session
+    }
+
+    /// The events stream sends its first frame after 15 s, its keep-alive.
+    func testTheOpenConversationIsLiveAtOnceThoughNoEventArrives() async throws {
+        let session = try await open()
+        model.backgrounded()
+        await settle()
+        server.forget()
+        model.foregrounded()
+        let taken = await eventually("live again") { session.showsLatest }
+        XCTAssertLessThan(taken, 3, "\(server.log)")
+    }
+
+    /// A cancelled loop can still be waiting for its last bytes.
+    func testGoingToTheBackgroundIsNotALostConnection() async throws {
+        let session = try await open()
+        model.backgrounded()
+        for _ in 0..<40 {
+            XCTAssertEqual(session.connection, .idle)
+            await settle(0.025)
+        }
+    }
+
+    /// The list is read once the events stream is open, and delivery waits for it.
+    func testQueuedMessagesAreSentAfterTheListThoughNoEventArrives() async throws {
+        let session = try await open()
+        model.backgrounded()
+        _ = await session.outbox.enqueue(text: "queued")
+        server.forget()
+        server.holdsList = true
+        model.foregrounded()
+        await eventually("live") { session.showsLatest }
+        await settle(1)
+        XCTAssertFalse(server.log.contains { $0.contains("/chat") }, "\(server.log)")
+        server.holdsList = false
+        await eventually("sent", within: 5) { self.server.log.contains { $0.contains("/chat") } }
+    }
+
+    /// The server answers the list with an error once; nothing else starts it again.
+    func testAListThatFailsIsAskedForAgain() async throws {
+        let session = try await open()
+        model.backgrounded()
+        _ = await session.outbox.enqueue(text: "queued")
+        server.forget()
+        server.listStatus = "404 Not Found"
+        server.answersEvents = true
+        model.foregrounded()
+        await eventually("list") { self.server.count("GET /api/product-conversations/events") == 1 && self.server.log.contains("GET /api/product-conversations") }
+        server.listStatus = "200 OK"
+        await eventually("sent", within: 8) { self.server.count("/chat") > 0 }
+    }
+
+    func testAnotherInterfaceReconnectsAtOnce() async throws {
+        let session = try await open()
+        model.foregrounded()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        await eventually("live") { session.showsLatest }
+        await settle()
+        server.forget()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        await settle()
+        XCTAssertEqual(server.count("/stream"), 0)
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("new stream", within: 2) { self.server.count("/stream") == 1 }
+        await eventually("live") { session.showsLatest }
+    }
+
+    func testThePathChangingInTheBackgroundConnectsNothing() async throws {
+        let session = try await open()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        await eventually("live") { session.showsLatest }
+        model.backgrounded()
+        await settle()
+        server.forget()
+        model.connectivity.setInterfaceForTesting("en0")
+        await settle()
+        XCTAssertEqual(server.log, [])
+        XCTAssertEqual(session.connection, .idle)
+        model.foregrounded()
+        await eventually("live again", within: 3) { session.showsLatest }
+    }
+
+    /// The stream is accepted and never answered.
+    func testReconnectNowLeavesAnUnansweredAttempt() async throws {
+        let session = try await open()
+        model.backgrounded()
+        server.stalls = 1
+        model.foregrounded()
+        await settle(1)
+        XCTAssertEqual(session.connection, .connecting)
+        session.reconnectNow()
+        await eventually("live", within: 3) { session.showsLatest }
+    }
+
+    func testAnUnansweredAttemptEndsByItself() async throws {
+        let session = try await open()
+        model.backgrounded()
+        server.stalls = 1
+        model.foregrounded()
+        let taken = await eventually("live", within: 20) { session.showsLatest }
+        XCTAssertGreaterThan(taken, 8)
+    }
+}
+
+private final class StreamServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "stream-server")
+    private let lock = NSLock()
+    private var connections: [NWConnection] = []
+    private var storedLog: [String] = []
+    private var storedHoldsList = false
+    private var heldLists: [NWConnection] = []
+    private var storedStalls = 0
+    private var storedAnswersEvents = false
+    private var storedListStatus = "200 OK"
+
+    var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
+    var log: [String] { lock.withLock { storedLog } }
+    func forget() { lock.withLock { storedLog = [] } }
+    func count(_ part: String) -> Int { log.filter { $0.contains(part) }.count }
+
+    /// How many conversation streams are to be accepted and never answered.
+    var stalls: Int {
+        get { lock.withLock { storedStalls } }
+        set { lock.withLock { storedStalls = newValue } }
+    }
+
+    var answersEvents: Bool {
+        get { lock.withLock { storedAnswersEvents } }
+        set { lock.withLock { storedAnswersEvents = newValue } }
+    }
+
+    var listStatus: String {
+        get { lock.withLock { storedListStatus } }
+        set { lock.withLock { storedListStatus = newValue } }
+    }
+
+    var holdsList: Bool {
+        get { lock.withLock { storedHoldsList } }
+        set {
+            let held: [NWConnection] = lock.withLock {
+                storedHoldsList = newValue
+                defer { if !newValue { heldLists = [] } }
+                return newValue ? [] : heldLists
+            }
+            for connection in held { answer(connection, list) }
+        }
+    }
+
+    private init() throws { listener = try NWListener(using: .tcp, on: .any) }
+
+    static func start() async throws -> StreamServer {
+        let server = try StreamServer()
+        server.listener.newConnectionHandler = { [weak server] in server?.serve($0) }
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            server.listener.stateUpdateHandler = { state in
+                if case .ready = state {
+                    server.listener.stateUpdateHandler = nil
+                    ready.resume()
+                }
+            }
+            server.listener.start(queue: server.queue)
+        }
+        return server
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.withLock { connections.forEach { $0.cancel() } }
+    }
+
+    private func serve(_ connection: NWConnection) {
+        lock.withLock { connections.append(connection) }
+        connection.start(queue: queue)
+        receive(connection, Data())
+    }
+
+    private func receive(_ connection: NWConnection, _ received: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
+            guard let self, let data else { return connection.cancel() }
+            let all = received + data
+            guard all.range(of: Data("\r\n\r\n".utf8)) != nil else { return receive(connection, all) }
+            let head = String(decoding: all, as: UTF8.self).prefix { $0 != "\r\n" && $0 != "\r" && $0 != "\n" }
+            route(connection, head.split(separator: " ").prefix(2).joined(separator: " "))
+        }
+    }
+
+    private var list: String {
+        #"{"product_conversations":[{"product_conversation_id":"product-X","canonical_route":"/product-conversations/product-X","canonical_root":{"transcript_row_id":"X","slug":null,"title":"X"},"latest_transcript_row_id":"X","updated_at":"2026-01-01T00:00:00Z","lifecycle":{"state":"open","close_action":{"availability":"available"}},"presentation":{"kind":"state","display_name":"X","presentation_mode":"idle"},"read_state":{"state":"read"},"cached_pr":null}],"coordinator":null}"#
+    }
+
+    private func route(_ connection: NWConnection, _ request: String) {
+        lock.withLock { storedLog.append(request) }
+        if request.hasSuffix("/api/product-conversations/events") {
+            // Open, and silent unless asked.
+            send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + (answersEvents ? "event: ping\ndata: {}\n\n" : ""))
+        } else if request.hasSuffix("/stream") {
+            let stalls: Bool = lock.withLock {
+                defer { storedStalls = max(0, storedStalls - 1) }
+                return storedStalls > 0
+            }
+            if stalls { return }
+            let start = #"{"type":"init","sequence_id":1,"conversation":{"id":"X"},"messages":[],"agent_working":false,"presentation_mode":"idle","last_sequence_id":1,"pending_anchor_sequence_id":1,"pending_events":[],"pending_truncated":false}"#
+            send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: init\ndata: \(start)\n\n")
+        } else if request == "GET /api/product-conversations" {
+            let status: String = lock.withLock {
+                if storedHoldsList { heldLists.append(connection) }
+                return storedHoldsList ? "" : storedListStatus
+            }
+            if !status.isEmpty { answer(connection, list, status) }
+        } else if request.hasSuffix("/chat") {
+            answer(connection, #"{"queued":true}"#)
+        } else {
+            answer(connection, "{}", "503 Service Unavailable")
+        }
+    }
+
+    private func answer(_ connection: NWConnection, _ body: String, _ status: String = "200 OK") {
+        send(connection, "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)") {
+            connection.cancel()
+        }
+    }
+
+    private func send(_ connection: NWConnection, _ text: String, then: @escaping @Sendable () -> Void = {}) {
+        connection.send(content: Data(text.utf8), completion: .contentProcessed { _ in then() })
+    }
+}

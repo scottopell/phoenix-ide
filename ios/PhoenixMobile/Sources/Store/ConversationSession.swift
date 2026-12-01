@@ -65,6 +65,7 @@ final class ConversationSession {
     private var onConversationUpdate: ((Conversation) -> Void)?
     private var onHardDeleted: (String) -> Void
     private var viewIsActive = false
+    private var isInBackground = false
     private var replayFromPendingAnchor = false
     private var streamBlockedUntilConfigurationChange = false
     private let snapshotWriter: VersionedDiskWriter
@@ -223,6 +224,7 @@ final class ConversationSession {
     /// Background suspension preserves whether the view is open so a later
     /// foreground transition resumes only that conversation's live stream.
     func pauseForBackground() {
+        isInBackground = true
         pauseLiveTasks()
         deliveryAllowed = false
         drainTask?.cancel()
@@ -239,7 +241,7 @@ final class ConversationSession {
     }
 
     private func resumeLiveTasks() {
-        guard viewIsActive, !isHardDeleted,
+        guard viewIsActive, !isHardDeleted, !isInBackground,
               !streamBlockedUntilConfigurationChange
         else { return }
         if streamTask == nil {
@@ -256,22 +258,38 @@ final class ConversationSession {
         drainTask = nil
     }
 
-    /// Called on scenePhase -> .active: the stream task was likely torn down
-    /// while backgrounded; restart it and drain anything queued.
+    /// Reading does not wait for the list; delivery does (`resyncAfterForeground`).
+    func resumeReading() {
+        isInBackground = false
+        resumeLiveTasks()
+    }
+
+    /// The list is known to be current: deliver, and read if nothing does yet.
     func resyncAfterForeground() {
         guard !isHardDeleted else { return }
         deliveryAllowed = true
-        resumeLiveTasks()
+        resumeReading()
         drainOutbox()
+    }
+
+    /// Ends an attempt or a wait between attempts, and tries at once.
+    func reconnectNow() {
+        guard connectivity.isOnline else { return }
+        api.abandonConnections()
+        restartReading()
+    }
+
+    private func restartReading() {
+        guard !streamBlockedUntilConfigurationChange else { return }
+        streamTask?.cancel()
+        streamTask = nil
+        resumeLiveTasks()
     }
 
     private func connectivityRestored() {
         guard !isHardDeleted else { return }
-        if viewIsActive, !streamBlockedUntilConfigurationChange {
-            // Wake the stream loop out of its backoff sleep by restarting it.
-            streamTask?.cancel()
-            streamTask = Task { await streamLoop() }
-        }
+        guard !isInBackground else { return }
+        restartReading()
         drainOutbox()
     }
 
@@ -583,7 +601,10 @@ final class ConversationSession {
 
             connection = .connecting
             do {
-                let (bytes, _) = try await api.openStream(conversationId: conversationId)
+                let (bytes, _) = try await api.openStream(
+                    conversationId: conversationId,
+                    within: max(PhoenixAPI.streamOpenDeadline, retryDelay * 3))
+                if Task.isCancelled { return }
                 connection = .live
                 for try await event in Self.decodedEvents(from: bytes) {
                     if Task.isCancelled { return }
@@ -612,6 +633,9 @@ final class ConversationSession {
                 if Task.isCancelled { return }
             }
 
+            // The events also end when this loop is cancelled, and the
+            // connection is then its successor's to report.
+            if Task.isCancelled { return }
             persistSnapshot()
             let jitter = Double.random(in: 0...0.3) * retryDelay
             connection = .waitingToRetry(nextAttempt: Date().addingTimeInterval(retryDelay + jitter))
