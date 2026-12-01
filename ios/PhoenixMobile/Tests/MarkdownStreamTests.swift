@@ -53,6 +53,28 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(MarkdownMessage.parseCount, before + 1)
     }
 
+    /// Drawing happens after parsing, when the run loop is about to wait.
+    func testTheTimeItTakesToDrawIsCounted() {
+        struct Slow: UIViewRepresentable {
+            let text: String
+            func makeUIView(context: Context) -> UIView { UIView() }
+            func updateUIView(_ view: UIView, context: Context) { Thread.sleep(forTimeInterval: 0.08) }
+        }
+        struct Screen: View {
+            let stream: MarkdownStream
+            var body: some View { Slow(text: stream.content?.rows.first?.texts.first?.string ?? "") }
+        }
+        let stream = MarkdownStream(interval: 0.02)
+        _ = host(Screen(stream: stream).frame(height: 20), width: 100, size: .large)
+        stream.update("a")
+        settle(0.3)
+        XCTAssertGreaterThanOrEqual(stream.lastCost, 0.07)
+        let parses = stream.parseCount
+        stream.update("a b")
+        settle(0.005)
+        XCTAssertEqual(stream.parseCount, parses + 1, "long since free")
+    }
+
     func testAClearedTextIsNotDrawnLater() {
         let stream = MarkdownStream(interval: 0.05)
         stream.update("a")
@@ -199,8 +221,10 @@ final class MarkdownStreamTests: XCTestCase {
             XCTAssertNil(end.blockIndex)
             let start = try XCTUnwrap(MarkdownBounds.prefix(
                 MarkdownText(string: words), MarkdownRole(kind: .body), metrics))
-            XCTAssertEqual(
-                Double(end.string.utf16.count) / Double(start.string.utf16.count), 1, accuracy: 0.2)
+            let share = Double(end.string.utf16.count) / Double(start.string.utf16.count)
+            XCTAssertGreaterThan(share, 0.6)
+            XCTAssertLessThan(share, 1.15)
+            XCTAssertTrue(words.hasPrefix(end.string) || words.contains(" " + end.string), "a whole word")
         }
     }
 
@@ -213,6 +237,41 @@ final class MarkdownStreamTests: XCTestCase {
         let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse("```\n" + code))
         let height = host(MarkdownView(content: content, isStreaming: true), width: 390, size: .large).0
         XCTAssertLessThanOrEqual(height, MarkdownBounds.size + 100)
+    }
+
+    /// Otherwise every line is wrapped again for every token.
+    func testASuffixKeepsItsStartWhileTheTextGrowsUntilItSteps() {
+        let units = [
+            (MarkdownRole(kind: .body), "word "), (MarkdownRole(kind: .heading(1)), "a long heading "),
+            (MarkdownRole(kind: .code), "let a = 1\n"), (MarkdownRole(kind: .body), "nospace"),
+            (MarkdownRole(kind: .code), "nolineend"), (MarkdownRole(kind: .body), "line\n"),
+            (MarkdownRole(kind: .body), "\u{4e2d}\u{6587}"),
+        ]
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let metrics = MarkdownMetrics(size, legibility: nil)
+            for (role, unit) in units {
+                var text = ""
+                var starts: [Int] = []
+                var bound = 0
+                while starts.count < 6, text.utf16.count < 120_000 {
+                    text += unit
+                    guard let shown = MarkdownBounds.suffix(MarkdownText(string: text), role, metrics) else {
+                        bound = text.utf16.count
+                        continue
+                    }
+                    XCTAssertTrue(text.hasSuffix(shown.string))
+                    let start = text.utf16.count - shown.string.utf16.count
+                    if start != starts.last { starts.append(start) }
+                }
+                let name = "\(unit.prefix(6)) \(role.kind) \(size)"
+                XCTAssertEqual(starts.count, 6, name)
+                XCTAssertEqual(starts, starts.sorted(), name)
+                for (one, next) in zip(starts, starts.dropFirst()) {
+                    XCTAssertGreaterThan(
+                        Double(next - one), Double(bound) * 0.15, "\(name): steps at \(starts), bound \(bound)")
+                }
+            }
+        }
     }
 
     func testASuffixMovesItsSpansAndKeepsCharactersWhole() throws {

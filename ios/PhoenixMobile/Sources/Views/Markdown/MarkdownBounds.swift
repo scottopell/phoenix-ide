@@ -51,8 +51,12 @@ enum MarkdownBounds {
         return nil
     }
 
-    /// The end of `text` that is as large as `prefix` would draw, or nil for all of
-    /// it. A part of its own: its ranges are not the whole text's.
+    /// The end of `text` that is at most as large as `prefix` would draw, or nil for
+    /// all of it. A part of its own: its ranges are not the whole text's.
+    ///
+    /// Its start moves by a quarter of the bound at a time, to after a space, so that
+    /// the lines of a growing text stay as they are in between. Lines are counted
+    /// from the text's start, which growing does not change.
     static func suffix(
         _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics,
         column: CGFloat = MarkdownBounds.column
@@ -62,32 +66,61 @@ enum MarkdownBounds {
         let isCode = role.kind == .code
         let fontSize = role.fontSize(metrics)
         let lineHeight = isCode ? MarkdownCodeSize.lineHeight(metrics) : fontSize * 1.4
-        let maxLines = Int(size / lineHeight)
+        let maxLines = max(1, Int(size / lineHeight))
         let advance = isCode ? MarkdownCodeSize.advance(metrics) : fontSize * 0.55
-        let perLine = Int((isCode ? size : column) / advance)
+        let perLine = max(1, Int((isCode ? size : column) / advance))
+        let step = max(1, maxLines / 4)
+        // A line of code does not wrap, so one that is too wide is cut itself.
+        let wideStep = max(1, perLine / 4)
+        var starts = [0]
+        var wideStarts: [Int] = []
+        var wideStart = 0
         var lines = 1
         var used = 0
-        var index = string.length
-        while index > 0 {
-            let unit = string.character(at: index - 1)
+        for index in 0..<string.length {
+            let unit = string.character(at: index)
             if isLineEnd(unit) {
                 lines += 1
                 used = 0
-            } else {
-                used += unit == 0x09 ? 8 : unit < 0x80 ? 1 : 2
-                if used > perLine {
-                    // A line of code that is too wide is all that is drawn.
-                    if isCode { break }
-                    lines += 1
-                    used = unit == 0x09 ? 8 : unit < 0x80 ? 1 : 2
-                }
+                wideStarts = []
+                if lines % step == 1 || step == 1 { starts.append(index + 1) }
+                continue
             }
-            if lines > maxLines { break }
-            index -= 1
+            let cost = unit == 0x09 ? 8 : unit < 0x80 ? 1 : 2
+            used += cost
+            guard isCode else {
+                if used > perLine {
+                    lines += 1
+                    used = cost
+                    if lines % step == 1 || step == 1 { starts.append(index) }
+                }
+                continue
+            }
+            if used > wideStep * (wideStarts.count + 1) { wideStarts.append(index) }
+            if used > perLine {
+                let hidden = (used - perLine + wideStep - 1) / wideStep
+                wideStart = wideStarts[min(hidden, wideStarts.count) - 1]
+            }
         }
-        guard index > 0 else { return nil }
-        let character = string.rangeOfComposedCharacterSequence(at: index - 1)
-        let start = NSMaxRange(character)
+        let hidden = (max(0, lines - maxLines) + step - 1) / step
+        let start = max(starts[min(hidden, starts.count - 1)], wideStart)
+        guard start > 0 else { return nil }
+        return cut(text, from: wholeStart(string, start, within: isCode ? 0 : perLine))
+    }
+
+    /// `start`, or after the first space that follows it in the next `limit` units.
+    private static func wholeStart(_ string: NSString, _ start: Int, within limit: Int) -> Int {
+        if start == string.length || isLineEnd(string.character(at: start - 1)) { return start }
+        for index in start..<min(string.length, start + limit) {
+            let unit = string.character(at: index)
+            if unit == 0x20 || unit == 0x09 || isLineEnd(unit) { return index + 1 }
+        }
+        let character = string.rangeOfComposedCharacterSequence(at: start)
+        return character.location == start ? start : NSMaxRange(character)
+    }
+
+    private static func cut(_ text: MarkdownText, from start: Int) -> MarkdownText? {
+        let string = text.string as NSString
         let kept = NSRange(location: start, length: string.length - start)
         guard kept.length > 0 else { return nil }
         return MarkdownText(

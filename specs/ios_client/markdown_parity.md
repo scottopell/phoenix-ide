@@ -94,7 +94,9 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Containers and disclosures are not split | SD "keeps complete root containers and disclosures together" | golden |
 
 - The last text of a reply that is arriving is bounded as a finished one is, and shows
-  its end. A finished text shows its start, with "Show all".
+  its end, whose start moves a quarter of the bound at a time. A finished text shows its
+  start, with "Show all". An arriving text over 4,000 characters that has a label is one
+  VoiceOver stop, without its links.
 - A row is drawn again when it is no longer the last one, so a selection in the last
   row, made while the reply arrives, is lost.
 - Of what was opened in a reply that is arriving, a disclosure with an empty summary is

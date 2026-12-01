@@ -266,8 +266,9 @@ struct MarkdownRowView: View, Equatable {
         let role = MarkdownRole(kind: kind, muted: muted)
         // Its end is what is arriving.
         let shown = MarkdownBounds.suffix(text, role, metrics, column: column) ?? text
-        if shown.string.utf16.count > MarkdownTailText.textViewLimit {
-            MarkdownTailText(text: shown, role: role, metrics: metrics)
+        // By the whole text, as what is shown of it grows and shrinks.
+        if text.string.utf16.count > MarkdownTailText.textViewLimit {
+            MarkdownTailText(text: shown, role: role, metrics: metrics, label: label)
         } else {
             SelectableTextBlock(text: shown, role: role, label: label, isTail: true)
         }
@@ -525,6 +526,7 @@ struct MarkdownCodeBlock: View {
                 .font(Font(role.font(metrics)))
                 .lineSpacing(MarkdownCodeSize.lineHeight(metrics) - role.font(metrics).lineHeight)
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
         } else {
             SelectableTextBlock(text: text, role: role, sizing: .fixed(size), label: label)
         }

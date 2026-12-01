@@ -14,6 +14,9 @@ final class MarkdownStream {
     /// How many times the text has been parsed, for the performance gates.
     @ObservationIgnored private(set) var parseCount = 0
 
+    /// How long the last text took to be parsed and drawn.
+    @ObservationIgnored private(set) var lastCost: TimeInterval = 0
+
     init(interval: TimeInterval = 0.1) {
         self.interval = interval
     }
@@ -56,13 +59,23 @@ final class MarkdownStream {
             ordinal: 0, document: MarkdownParser.parse(latest, firstBlockIndex: 0))
         guard interval > 0 else { return }
         due = Date().addingTimeInterval(interval)
-        // Runs once this pass has drawn the rows. What that took is also left
+        // Core Animation commits, and SwiftUI draws the rows, in observers before the
+        // run loop waits. This one comes after them. What it all took is also left
         // free, so that a long text takes at most half of the main thread.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, parseCount == parse, content != nil else { return }
-            due = max(due, Date().addingTimeInterval(max(interval, -start.timeIntervalSinceNow)))
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Self.afterCommit
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.parseCount == parse, self.content != nil else { return }
+                self.lastCost = -start.timeIntervalSinceNow
+                self.due = max(self.due, Date().addingTimeInterval(max(self.interval, self.lastCost)))
+            }
         }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
+
+    /// Core Animation's own observer has 2,000,000.
+    private static let afterCommit = 3_000_000
 }
 
 /// In-flight LLM text from token events.
@@ -97,6 +110,7 @@ struct MarkdownTailText: View {
     let text: MarkdownText
     let role: MarkdownRole
     let metrics: MarkdownMetrics
+    var label: String?
 
     /// Up to here a text view is quick enough, and wraps as the finished one will.
     static let textViewLimit = 4_000
@@ -107,6 +121,7 @@ struct MarkdownTailText: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("markdown.tail")
+            .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
     }
 
     static func attributed(
@@ -148,5 +163,29 @@ struct MarkdownTailText: View {
         }
         append(NSRange(location: cursor, length: string.length - cursor), nil)
         return result
+    }
+}
+
+/// A `Text` is spoken as the text view is that will take its place. One with a label
+/// is a single stop until then, without stops for its links.
+struct MarkdownTailSpeech: ViewModifier {
+    let text: String
+    let role: MarkdownRole
+    let label: String?
+
+    private var isHeading: Bool {
+        if case .heading = role.kind { true } else { false }
+    }
+
+    func body(content: Content) -> some View {
+        if let label {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+                .accessibilityValue(text)
+                .accessibilityAddTraits(isHeading ? .isHeader : [])
+        } else {
+            content.accessibilityAddTraits(isHeading ? .isHeader : [])
+        }
     }
 }
