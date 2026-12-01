@@ -542,10 +542,14 @@ for identity_path in [
     if macos_workflow.count(f'"{identity_path}"') != 2:
         raise SystemExit(f'macOS workflow must trigger on {identity_path} for pull requests and pushes')
 pull_request_paths, main_paths = macos_workflow.split('\nconcurrency:', 1)[0].split('\n  push:\n', 1)
-for main_only in ['crates/phoenix-ide/Cargo.toml', 'crates/phoenix-ide/src/lib.rs']:
+for main_only in ['crates/phoenix-ide/Cargo.toml', 'crates/phoenix-ide/src/lib.rs',
+                  '.github/workflows/main-failure-issue.yml']:
     if f'"{main_only}"' in pull_request_paths or f'"{main_only}"' not in main_paths:
         raise SystemExit(f'macOS workflow must trigger on {main_only} for main only')
 report = macos_workflow.split('  report-main:\n', 1)[1].split('\n\n', 1)[0]
+assert '      title: macOS app failing on main\n' in report
+assert "  group: macos-app-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}\n" in macos_workflow
+assert "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" in macos_workflow
 assert '    needs: build-and-test\n' in report and 'result: ${{ needs.build-and-test.result }}' in report
 assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in report
 

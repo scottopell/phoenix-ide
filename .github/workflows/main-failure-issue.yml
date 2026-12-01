@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       result:
-        description: The check's job result
+        description: The check's job result. Anything but success is reported.
         required: true
         type: string
 
@@ -19,10 +19,10 @@ permissions:
 jobs:
   issue:
     name: Report ${{ inputs.title }}
-    if: ${{ inputs.result == 'failure' || inputs.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: write
     steps:
       - name: Open, update or close the issue
@@ -34,13 +34,25 @@ jobs:
           TITLE: ${{ inputs.title }}
           RESULT: ${{ inputs.result }}
         run: |
+          set -euo pipefail
           number=$(gh issue list --repo "$REPO" --state open --search "$TITLE in:title" \
             --json number,title | jq -r --arg title "$TITLE" 'map(select(.title == $title)) | .[0].number // empty')
-          if [ "$RESULT" = failure ] && [ -n "$number" ]; then
-            gh issue comment "$number" --repo "$REPO" --body "Still failing at \`$SHA\`: $RUN_URL"
-          elif [ "$RESULT" = failure ]; then
-            gh issue create --repo "$REPO" --title "$TITLE" --body "First seen at \`$SHA\`: $RUN_URL"
+          if [ "$RESULT" != success ]; then
+            # GitHub also reports a timeout, or a runner that never came, as cancelled.
+            outcome="Failed"
+            if [ "$RESULT" != failure ]; then outcome="Did not run to completion ($RESULT)"; fi
+            body="$outcome at \`$SHA\`: $RUN_URL"
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --repo "$REPO" --body "$body"
+            else
+              gh issue create --repo "$REPO" --title "$TITLE" --body "$body"
+            fi
           elif [ -n "$number" ]; then
-            gh issue comment "$number" --repo "$REPO" --body "Green again at \`$SHA\`. Closing."
-            gh issue close "$number" --repo "$REPO"
+            head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+            if [ "$head" != "$SHA" ]; then
+              echo "main has moved to $head; leaving #$number open"
+            else
+              gh issue comment "$number" --repo "$REPO" --body "Green again at \`$SHA\`. Closing."
+              gh issue close "$number" --repo "$REPO"
+            fi
           fi

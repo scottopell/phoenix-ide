@@ -1071,32 +1071,52 @@ class CheckPlanTests(unittest.TestCase):
         self.assertIn("    needs: qualify-release-helper\n", report)
         self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", report)
         self.assertIn("result: ${{ needs.qualify-release-helper.result }}", report)
+        self.assertIn("      title: Release helper qualification failing on main\n", report)
         for job in ("notify-main-failure", "close-main-failure"):
             needs = workflow.split(f"  {job}:\n", 1)[1].split("needs: ", 1)[1].splitlines()[0]
             self.assertNotIn("qualify-release-helper", needs)
 
     def test_main_failure_issue_opens_updates_and_closes_by_result(self):
         workflow = (ROOT / ".github" / "workflows" / "main-failure-issue.yml").read_text()
-        script = textwrap.dedent(workflow.split("        run: |\n", 1)[1])
-        self.assertIn("inputs.result == 'failure' || inputs.result == 'success'", workflow)
-        listed = '[{"number":7,"title":"X failing on main"},{"number":8,"title":"X failing on main too"}]'
-        for result, issues, expected in [
-            ("failure", "[]", ["issue create"]), ("failure", listed, ["issue comment 7"]),
-            ("success", listed, ["issue comment 7", "issue close 7"]), ("success", "[]", []),
+        job = workflow.split("\njobs:\n", 1)[1]
+        self.assertNotIn("\n    if:", job)
+        script = textwrap.dedent(job.split("        run: |\n", 1)[1])
+        listed = '[{"number":8,"title":"X failing on main too"},{"number":7,"title":"X failing on main"}]'
+        sha, newer = "a" * 40, "b" * 40
+        failed = f"Failed at `{sha}`: u"
+        unfinished = f"Did not run to completion (cancelled) at `{sha}`: u"
+        green = f"Green again at `{sha}`. Closing."
+        for result, issues, head, expected in [
+            ("failure", "[]", sha, [f"issue create --repo o/r --title X failing on main --body {failed}"]),
+            ("failure", listed, sha, [f"issue comment 7 --repo o/r --body {failed}"]),
+            ("cancelled", "[]", sha, [f"issue create --repo o/r --title X failing on main --body {unfinished}"]),
+            ("cancelled", listed, newer, [f"issue comment 7 --repo o/r --body {unfinished}"]),
+            ("success", listed, sha, [f"issue comment 7 --repo o/r --body {green}", "issue close 7 --repo o/r"]),
+            ("success", listed, newer, []),
+            ("success", "[]", sha, []),
+            ("failure", None, sha, None),
+            ("success", None, sha, None),
+            ("success", listed, None, None),
         ]:
-            with self.subTest(result=result, issues=issues), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(result=result, issues=issues, head=head), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 fake = root / "gh"
-                fake.write_text('#!/bin/sh\nif [ "$2" = list ]; then printf %s "$ISSUES"; '
-                                'else printf "%s %s %s\\n" "$1" "$2" "$3" >> "$CALLS"; fi\n')
+                fake.write_text("""#!/bin/sh
+case "$1 $2" in
+"issue list") [ -n "$ISSUES" ] || exit 1; printf %s "$ISSUES" ;;
+"api repos/o/r/commits/main") [ -n "$MAIN_HEAD" ] || exit 1; echo "$MAIN_HEAD" ;;
+*) echo "$*" >> "$CALLS" ;;
+esac
+""")
                 fake.chmod(0o755)
                 calls = root / "calls"
                 calls.write_text("")
-                subprocess.run(["bash", "-e", "-c", script], check=True, env=dict(
-                    os.environ, PATH=f"{root}:{os.environ['PATH']}", ISSUES=issues, CALLS=str(calls), REPO="o/r",
-                    SHA="a" * 40, RUN_URL="u", TITLE="X failing on main", RESULT=result))
-                actual = [line.replace(" --repo", "") for line in calls.read_text().splitlines()]
-                self.assertEqual(expected, actual)
+                completed = subprocess.run(["bash", "-e", "-c", script], capture_output=True, env=dict(
+                    os.environ, PATH=f"{root}:{os.environ['PATH']}", ISSUES=issues or "", MAIN_HEAD=head or "",
+                    CALLS=str(calls), REPO="o/r", SHA=sha, RUN_URL="u", TITLE="X failing on main", RESULT=result))
+                # A failed lookup must fail the job rather than open a duplicate or skip closing.
+                self.assertEqual(expected is None, completed.returncode != 0, completed.stderr)
+                self.assertEqual(expected or [], calls.read_text().splitlines())
 
     def test_devpy_ci_job_installs_ast_grep_before_running_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
