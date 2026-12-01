@@ -814,6 +814,16 @@ async fn approved_compaction_is_admitted_when_auto_continue_is_off() {
             .await
             .unwrap();
         assert!(matches!(outcome, crate::ContinueOutcome::Created(_)));
+        let sealed_close_rules: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name IN (
+                 'conversations_reject_continuation_change_during_close',
+                 'conversations_reject_captured_work_scope_insert_after_close_settlement'
+             )",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(sealed_close_rules, Vec::<String>::new());
     }
 }
 
