@@ -355,10 +355,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(boxes.exists)
         let markers = ["\u{2022}", "\u{25E6}", "\u{25AA}", "1.", "3.", "4."]
         XCTAssertEqual(
-            app.staticTexts.matching(NSPredicate(format: "label IN %@", markers)).count, 0)
+            app.staticTexts.matching(NSPredicate(format: "label IN %@", markers)).count, 0,
+            app.debugDescription)
         let images = ["square", "checkmark.square.fill"]
         XCTAssertEqual(
-            app.images.matching(NSPredicate(format: "identifier IN %@", images)).count, 0)
+            app.images.matching(NSPredicate(format: "identifier IN %@", images)).count, 0,
+            app.debugDescription)
     }
 
     private func launchFixture(

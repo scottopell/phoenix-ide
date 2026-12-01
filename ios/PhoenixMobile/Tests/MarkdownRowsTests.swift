@@ -320,7 +320,13 @@ final class MarkdownRowsTests: XCTestCase {
         let count = MarkdownMessage.parseCount
         XCTAssertEqual(MarkdownMessage.contents(sources), first)
         XCTAssertEqual(MarkdownMessage.parseCount, count)
-        // The same text at another position has other indexes and identities.
+        // The same text elsewhere in the message has another identity.
+        for ordinal in [1, 3] {
+            let row = MarkdownMessage.contents([(ordinal, "c")])[0].rows[0]
+            XCTAssertEqual(row.id, MarkdownRowID(content: ordinal, ordinal: 0))
+            XCTAssertEqual(row.texts[0].blockIndex, 0)
+        }
+        // After another text it has other indexes.
         XCTAssertEqual(
             MarkdownMessage.contents([(0, "x"), (2, "c")])[1].rows[0].texts[0].blockIndex, 1)
     }
