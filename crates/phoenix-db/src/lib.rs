@@ -13520,6 +13520,21 @@ impl Database {
         .map_err(Into::into)
     }
 
+    async fn choose_orphan_repair_pass(&self, now: DateTime<Utc>) -> DbResult<OrphanRepairPass> {
+        let recorded = self.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY).await?;
+        let pass = OrphanRepairPass::choose(recorded.as_deref(), now);
+        tracing::info!(?pass, "choosing how much history orphan repair reads");
+        Ok(pass)
+    }
+
+    async fn record_full_orphan_repair_pass(&self, now: DateTime<Utc>) -> DbResult<()> {
+        self.set_app_setting(
+            ORPHAN_REPAIR_FULL_PASS_KEY,
+            &format!("{ORPHAN_REPAIR_FULL_PASS_VERSION} {}", now.to_rfc3339()),
+        )
+        .await
+    }
+
     /// Repair missing tool-result rows outside the frozen continuation and
     /// approval states. The child lifecycle can prove an accepted submission.
     async fn repair_orphaned_tool_use(
@@ -13529,14 +13544,7 @@ impl Database {
     ) -> DbResult<()> {
         use phoenix_core::domain::llm_types::ContentBlock;
 
-        let pass = OrphanRepairPass::choose(
-            self.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
-                .await?
-                .as_deref(),
-            *now,
-        );
-        let full_pass = pass.is_full();
-        tracing::info!(?pass, "choosing how much history orphan repair reads");
+        let full_pass = self.choose_orphan_repair_pass(*now).await?.is_full();
         let targets = self.orphan_tool_repair_targets().await?;
         step.count("conversations", targets.len());
         step.count("full_pass", usize::from(full_pass));
@@ -13635,11 +13643,7 @@ impl Database {
             step.count("messages_scanned", scanned_messages);
         }
         if full_pass {
-            self.set_app_setting(
-                ORPHAN_REPAIR_FULL_PASS_KEY,
-                &format!("{ORPHAN_REPAIR_FULL_PASS_VERSION} {}", now.to_rfc3339()),
-            )
-            .await?;
+            self.record_full_orphan_repair_pass(*now).await?;
         }
 
         Ok(())
@@ -26124,22 +26128,20 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .filter_map(|row| match &row.content {
-                MessageContent::Tool(result) if result.content().contains("interrupted") => {
-                    Some(result.tool_use_id.clone())
-                }
-                _ => None,
+            .filter_map(|row| {
+                let MessageContent::Tool(result) = &row.content else {
+                    return None;
+                };
+                result
+                    .content()
+                    .contains("interrupted")
+                    .then(|| result.tool_use_id.clone())
             })
             .collect()
     }
 
     async fn record_full_pass(db: &Database, at: DateTime<Utc>) {
-        db.set_app_setting(
-            ORPHAN_REPAIR_FULL_PASS_KEY,
-            &format!("{ORPHAN_REPAIR_FULL_PASS_VERSION} {}", at.to_rfc3339()),
-        )
-        .await
-        .unwrap();
+        db.record_full_orphan_repair_pass(at).await.unwrap();
     }
 
     #[test]
