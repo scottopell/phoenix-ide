@@ -7248,6 +7248,9 @@ async fn discard_unfinished_creation_inner(
         .request_conversation_creation_deletion(&id, chrono::Utc::now())
         .await
     {
+        if !matches!(error, DbError::Sqlx(sqlx::Error::RowNotFound)) {
+            return Err(AppError::Internal(error.to_string()));
+        }
         // The job refuses a second request and one that raced creation to
         // completion. The row says which.
         let current = state

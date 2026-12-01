@@ -631,10 +631,8 @@ rule UserOpensTerminalWithoutTmux {
 -- archived conversation does not count as a live owner even while its state row
 -- still reads non-terminal, because archiving a chain archives earlier members
 -- before the leaf's cascade runs. The
--- ending conversation is excluded from that enumeration: the cascade runs
--- before its terminal-state write, so it still reads non-terminal, and
--- excluding it is what makes teardown reachable when it is the last live
--- owner. Tear down only when the signal is absent — kill, unlink, and drop the
+-- ending conversation is excluded from that enumeration, so the decision does
+-- not depend on whether its terminal state is already written. Tear down only when the signal is absent — kill, unlink, and drop the
 -- entry.
 rule ServerKilledByTerminalCleanup {
     when: CleanupCascadeRunFor(conversation, inheritor_scope)
@@ -694,7 +692,7 @@ rule ServerPreservedForLiveOwner {
 -- non-rule in this spec — there is no `ConversationSoftStateChanged`
 -- event in bedrock, and modeling soft state as a no-op rule that
 -- listens to a non-existent event was previously a dangling reference.
--- The contract that "tmux servers survive archive/close-tab" is
+-- The contract that "tmux servers survive close-tab and blur" is
 -- enforced structurally by the absence of any rule that destroys a
 -- TmuxServer except ServerKilledByTerminalCleanup (which fires on
 -- CleanupCascadeRunFor only). The requirements text REQ-TMUX-008

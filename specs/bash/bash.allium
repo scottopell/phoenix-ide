@@ -1239,9 +1239,8 @@ rule HandleKillNotFound {
 -- as a live owner even while its state row still reads non-terminal, because
 -- archiving a chain archives earlier members before the leaf's cascade runs.
 -- The ending conversation is excluded from that
--- enumeration: the cascade runs before its terminal-state write, so it still
--- reads non-terminal, and excluding it is what lets the scope tear down when it
--- is the last live owner. The cascade tears down only when the signal is absent —
+-- enumeration, so the decision does not depend on whether its terminal state is
+-- already written. The cascade tears down only when the signal is absent —
 -- kills any live handles and drops every handle (live or tombstoned) in the
 -- table. Mirrors cascade_terminal_on_delete / cascade_browser_on_delete.
 rule HandlesTornDownWhenNoInheritor {
@@ -1279,9 +1278,11 @@ rule HandlesPreservedOnScopeMatch {
     requires: inheritor_scope = Some(owner_scope)
 
     ensures: not KillSignalSentForAllLiveHandles
-        -- The ResourceScope's running processes are left alive for the inheritor.
-    ensures: exists Handle{owner_scope: owner_scope}
-        -- Handles and tombstones are left intact.
+        -- The ResourceScope's running processes are left alive for the inheritor,
+        -- except Restricted handles the ending conversation created: those are
+        -- killed and removed.
+    ensures: RestrictedHandlesCreatedByRemoved(conversation)
+        -- Every other handle and tombstone is left intact.
 
     @guidance
         -- The skip is observable only as a `debug` log line — the absence of

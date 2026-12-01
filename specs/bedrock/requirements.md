@@ -1427,7 +1427,7 @@ AND SHALL render that Follow-up relationship visibly from the source conversatio
 
 ### REQ-BED-031B: An Established Conversation Has No Permanent Delete
 
-THE SYSTEM SHALL NOT provide a user, API, or offline-queue action that permanently deletes an Open or History conversation
+THE SYSTEM SHALL NOT provide a user, API, or offline-queue action that permanently deletes a conversation whose creation finished
 
 WHEN a client requests deletion of a conversation
 WHERE its creation never finished (provisioning, failed, or cancelled)

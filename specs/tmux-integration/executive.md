@@ -56,7 +56,7 @@ mechanism is mostly plumbing.
 | Tool name | `tmux` | Matches what the tool literally is |
 | Server spawn timing | Lazy on first operation | No idle servers for unused conversations |
 | Default session name | `main` | Tmux's most-recent-session rule resolves argless `-t` to `main` |
-| Lifetime | Close, or sub-agent end with no other owner | Soft state (archive, close-tab) does not kill the server |
+| Lifetime | Close, or sub-agent end with no other owner | Soft state (close-tab, blur) does not kill the server |
 | Phoenix restart | Server survives | Core value-prop. The OS keeps tmux processes alive |
 | System reboot | Detect + silent recreate | Stale socket file unlinked; no breadcrumb (would corrupt pane input) |
 | In-app terminal | Auto-attach when tmux available; direct-PTY fallback otherwise | Free scrollback + persistence; preserves v1 behaviour where tmux is absent |
