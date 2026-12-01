@@ -782,6 +782,12 @@ class CheckPlanTests(unittest.TestCase):
                 self.assertIn("devpy", active)
                 self.assertNotIn("spec-shape", active)
 
+    def test_markdown_parity_vectors_run_rust_and_web_tests(self):
+        path = "crates/phoenix-markdown/tests/parity.json"
+        cats = self.dev._categorize_changed_paths({path})
+        self.assertIn("RUST", cats)
+        self.assertIn("UI", cats)
+
     def test_devpy_dependency_changes_run_devpy_tests(self):
         paths = (
             "tests/devpy/test_check_plan.py",

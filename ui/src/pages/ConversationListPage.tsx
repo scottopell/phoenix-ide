@@ -100,7 +100,8 @@ export function ConversationListPage() {
     };
   }, [isReady, refresh]);
   const loading = !productListAvailable && productListError === null;
-  const productActions = useProductConversationActions();
+  const refreshAfterMutate = useCallback(() => { void refresh(); }, [refresh]);
+  const productActions = useProductConversationActions({ onAfterMutate: refreshAfterMutate });
 
   const { credentialStatus } = useModels();
   const { showAuthPanel, setShowAuthPanel } = useAutoAuth(credentialStatus);

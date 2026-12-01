@@ -9,6 +9,7 @@ mod host;
 mod inspect;
 #[cfg(test)]
 mod tests;
+mod writer_scan;
 
 use std::path::{Path, PathBuf};
 

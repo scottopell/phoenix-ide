@@ -12,7 +12,6 @@ on:
       - 'crates/phoenix-tools/src/bash.rs'
       - 'crates/phoenix-tools/src/bash/**'
       - 'crates/phoenix-ide/src/main.rs'
-      - 'crates/phoenix-ide/src/runtime/close_retirement.rs'
       - '.github/workflows/bash-launch.yml'
   push:
     branches: [main]
@@ -22,7 +21,6 @@ on:
       - 'crates/phoenix-tools/src/bash.rs'
       - 'crates/phoenix-tools/src/bash/**'
       - 'crates/phoenix-ide/src/main.rs'
-      - 'crates/phoenix-ide/src/runtime/close_retirement.rs'
       - '.github/workflows/bash-launch.yml'
   workflow_dispatch:
 

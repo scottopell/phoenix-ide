@@ -28,7 +28,6 @@ fn target_is_unavailable(error: &phoenix_db::DbError) -> bool {
         error,
         phoenix_db::DbError::ConversationNotFound(_)
             | phoenix_db::DbError::ProductConversationUnavailable(_)
-            | phoenix_db::DbError::CloseAdmissionFenced(_)
     )
 }
 

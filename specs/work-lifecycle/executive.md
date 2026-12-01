@@ -18,7 +18,7 @@ The governing decision is [ADR-300](../adrs/300_close-is-a-rerunnable-inspect-th
 
 ## Implementation and Qualification Status
 
-Every Close entry point runs the ADR-300 core (`runtime/close_simple`). A retained-operation (ADR-286) attempt no longer fences Close: the next Close runs from current state and supersedes it. The ADR-286 tables, the admission fence that reads them, and the native retry/observe machinery remain in the tree until the second deletion slice.
+Every Close entry point runs the ADR-300 core (`runtime/close_simple`). The retained-operation (ADR-286) machinery, its code-level admission checks, and its CI qualification are deleted. The ADR-286 tables and their triggers remain in the schema until the second deletion slice drops them; rows in them neither start nor resume work.
 
 | Area | Contract | Status |
 |---|---|---|
