@@ -602,6 +602,34 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('open');
   });
 
+  it('requests no closed conversations once a revealed one is left for an open one', async () => {
+    const opened = makeProductConversation('pc-open');
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => ({
+      product_conversations: lifecycle === 'all'
+        ? [opened, makeProductConversation('pc-history', { lifecycle: { state: 'history' } })] : [opened],
+      coordinator: null, history_count: 1,
+    }));
+    apiMock.getProductConversationSnapshot.mockResolvedValueOnce({
+      product_conversation_id: 'pc-history', ordinary_lifecycle: 'history', segments: [],
+    });
+    const sidebar = (slug: string) => (
+      <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug={slug} onConversationCreated={vi.fn()} />
+      </MemoryRouter>
+    );
+    const { rerender } = render(sidebar('pc-history'));
+    await waitFor(() => expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all'));
+    // An open route the list cannot place until its snapshot answers.
+    let answer!: (snapshot: unknown) => void;
+    apiMock.getProductConversationSnapshot.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    apiMock.listProductConversations.mockClear();
+    rerender(sidebar('middle-of-open'));
+    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => answer({ product_conversation_id: 'pc-open', ordinary_lifecycle: 'open', segments: [] }));
+    await act(async () => { await refreshProductConversationList(); });
+    expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
+  });
+
   it('keeps the route\'s snapshot while a list refresh rereads it', async () => {
     const row = makeProductConversation('pc-history', { lifecycle: { state: 'history' } });
     apiMock.listProductConversations.mockResolvedValue({ product_conversations: [row], coordinator: null, history_count: 1 });

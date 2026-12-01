@@ -37,7 +37,8 @@ which can come from two responses.
 - **Positive:** the work of opening a page no longer grows with a transcript lookup per
   closed conversation.
 - **Negative:** closed rows can be out of date until History is shown. One closed or
-  deleted elsewhere is missing or left over until then; the count is current.
+  deleted elsewhere is missing or left over until then, in this browser's cache too; the
+  count is current.
 - **Negative:** while History or the command palette is open, each refresh lists all.
 - **Negative:** reconciling after an event stream connects sees only open
   conversations, so a page showing a closed one rereads itself.

@@ -375,6 +375,16 @@ describe('useProductConversationList', () => {
       expect([result.current.historyCount, result.current.historyLoaded]).toEqual([1, true]);
     });
 
+    it('have an unknown count when the cache kept no count', () => {
+      localStorage.setItem(__testing.cacheKey, JSON.stringify({
+        product_conversations: [row('open')], coordinator: null, history_loaded: false,
+      }));
+      reload();
+      vi.spyOn(api, 'listProductConversations').mockReturnValue(new Promise(() => {}));
+      const { result } = renderHook(useBoth, { initialProps: { wanted: false } });
+      expect([result.current.historyCount, result.current.historyLoaded]).toEqual([null, false]);
+    });
+
     it('drop out when a full answer no longer lists them', async () => {
       const list = serve();
       const { result } = renderHook(useBoth, { initialProps: { wanted: true } });

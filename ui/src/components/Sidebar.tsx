@@ -100,7 +100,6 @@ export function Sidebar({
   const { codexPreflight, refetchCodexPreflight } = useCodexPreflight();
   const [showArchived, setShowArchived] = useState(false);
   const productList = useProductConversationList();
-  useProductConversationHistory(showArchived && !collapsed);
   const productConversations = productList.rows;
   const productConversationsError = productList.error;
   const productListAvailable = productList.fresh || productList.fromCache;
@@ -162,7 +161,7 @@ export function Sidebar({
   const lastArchiveRevealKeyRef = useRef<string | null>(null);
   const snapshotSlugRef = useRef<string | null>(null);
   /** History was opened by a closed conversation's route, not by the user. */
-  const revealedHistoryRef = useRef(false);
+  const [historyRevealed, setHistoryRevealed] = useState(false);
   const openProductConversations = productConversations.filter((row) => row.lifecycle.state === 'open');
   const archivedProductConversations = productConversations.filter((row) => row.lifecycle.state === 'history');
   useEffect(() => {
@@ -203,11 +202,18 @@ export function Sidebar({
   const scopedArchivedCount = productList.historyCount;
   const activeProductRouteIdentity = activeProductSnapshot?.product_conversation_id ?? activeSlug;
 
+  const activeIsClosed = activeSlug !== null && (
+    archivedProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
+    || activeProductSnapshot?.ordinary_lifecycle === 'history'
+  );
+  // A revealed History asks for closed rows only while the route that revealed it is shown.
+  useProductConversationHistory(showArchived && !collapsed && (!historyRevealed || activeIsClosed));
+
   useEffect(() => {
     if (!activeSlug) {
       lastArchiveRevealKeyRef.current = null;
-      if (revealedHistoryRef.current) setShowArchived(false);
-      revealedHistoryRef.current = false;
+      if (historyRevealed) setShowArchived(false);
+      setHistoryRevealed(false);
       return;
     }
     const inOpenProductList = openProductConversations.some(
@@ -226,14 +232,14 @@ export function Sidebar({
     if (lastArchiveRevealKeyRef.current === revealKey) return;
 
     if (inArchivedList && !inActiveList && !showArchived) {
-      revealedHistoryRef.current = true;
+      setHistoryRevealed(true);
       setShowArchived(true);
     } else if (inActiveList && showArchived) {
-      revealedHistoryRef.current = false;
+      setHistoryRevealed(false);
       setShowArchived(false);
     }
     lastArchiveRevealKeyRef.current = revealKey;
-  }, [activeSlug, activeProductRouteIdentity, activeProductSnapshot, archivedConversations, archivedProductConversations, conversations, openProductConversations, showArchived]);
+  }, [activeSlug, activeProductRouteIdentity, activeProductSnapshot, archivedConversations, archivedProductConversations, conversations, historyRevealed, openProductConversations, showArchived]);
 
   const handleNewClick = useCallback(() => {
     navigate('/new');
@@ -249,7 +255,7 @@ export function Sidebar({
   );
 
   const handleToggleArchived = useCallback(() => {
-    revealedHistoryRef.current = false;
+    setHistoryRevealed(false);
     setShowArchived((prev) => !prev);
   }, []);
 

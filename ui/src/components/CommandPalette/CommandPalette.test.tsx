@@ -159,6 +159,96 @@ describe('CommandPalette lifecycle availability', () => {
       expect(screen.queryByText('Loading closed conversations…')).toBeNull();
     });
 
+    const row = (id: string, title: string, state: 'open' | 'history', updated: string) => ({
+      ...closedRow, product_conversation_id: `pc-${id}`, canonical_route: `/c/${id}`,
+      canonical_root: { transcript_row_id: `root-${id}`, slug: id, title }, latest_transcript_row_id: `latest-${id}`,
+      updated_at: updated, presentation: { ...closedRow.presentation, display_name: title },
+      lifecycle: state === 'history' ? { state } : { state, close_action: { availability: 'available' } },
+    }) as ProductConversationListRow;
+    const openRows = [row('work-a', 'work alpha', 'open', '2026-01-01T00:00:00Z'), row('work-b', 'work beta', 'open', '2026-01-01T00:00:00Z')];
+    const serveOpen = () => mocks.listProductConversations.mockImplementation((_signal: unknown, lifecycle: string) => (
+      lifecycle === 'all'
+        ? new Promise((resolve, reject) => { answer = resolve; fail = reject; })
+        : Promise.resolve({ product_conversations: openRows, coordinator: null, history_count: 1 })
+    ));
+    const arrive = async () => {
+      await act(async () => answer({
+        product_conversations: [row('work', 'work', 'history', '2026-02-01T00:00:00Z'), ...openRows],
+        coordinator: null, history_count: 1,
+      }));
+      await settle();
+    };
+    const openAfterList = async () => {
+      renderPalette(makeConversation(), [], <PaletteWithList />);
+      await settle();
+      fireEvent.keyDown(window, { key: 'p', metaKey: true });
+      await settle();
+    };
+    const selected = () => document.querySelector('.cp-result.selected .cp-result-title')?.textContent;
+
+    it.each(['keyboard', 'mouse'])('join the results without moving a %s highlight, and Enter opens it', async (how) => {
+      serveOpen();
+      await openAfterList();
+
+      const input = screen.getByRole('textbox');
+      fireEvent.change(input, { target: { value: 'work' } });
+      await settle();
+      const titles = () => [...document.querySelectorAll('.cp-result-title')].map((node) => node.textContent);
+      const before = titles();
+      expect(before.length).toBeGreaterThan(1);
+      if (how === 'keyboard') fireEvent.keyDown(input, { key: 'ArrowDown' });
+      else fireEvent.mouseMove(document.querySelectorAll('.cp-result')[1]!);
+      const highlighted = selected();
+      expect(highlighted).toBe(before[1]);
+
+      await arrive();
+      expect(titles()).toHaveLength(before.length + 1);
+      expect(titles().indexOf(highlighted!)).not.toBe(1);
+      expect(selected()).toBe(highlighted);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(screen.getByTestId('location')).toHaveTextContent(highlighted === 'work alpha' ? '/c/work-a' : '/c/work-b');
+    });
+
+    it('do not repeat the file and code searches', async () => {
+      serveOpen();
+      await openAfterList();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'work' } });
+      await settle();
+      const searches = () => [mocks.searchConversationFiles.mock.calls.length, mocks.searchConversationCode.mock.calls.length];
+      const before = searches();
+      await arrive();
+      expect(searches()).toEqual(before);
+    });
+
+    it('neither abort nor repeat a conversation content search', async () => {
+      serveOpen();
+      let signal: AbortSignal | undefined;
+      mocks.searchConversationContent.mockImplementation((...args: unknown[]) => {
+        signal = args.find((arg): arg is AbortSignal => arg instanceof AbortSignal);
+        return new Promise(() => {});
+      });
+      await openAfterList();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'c needle' } });
+      await settle();
+      expect(mocks.searchConversationContent).toHaveBeenCalledTimes(1);
+      await arrive();
+      expect(mocks.searchConversationContent).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(false);
+    });
+
+    it('are included when they arrive while the search is running', async () => {
+      serveOpen();
+      let files!: (value: unknown) => void;
+      mocks.searchConversationFiles.mockImplementation(() => new Promise((resolve) => { files = resolve; }));
+      await openAfterList();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'work' } });
+      await settle();
+      await arrive();
+      await act(async () => files({ items: [] }));
+      await settle();
+      expect([...document.querySelectorAll('.cp-result-title')].map((node) => node.textContent)).toContain('work');
+    });
+
     it('say so when they cannot be loaded', async () => {
       open();
       await settle();

@@ -42,7 +42,8 @@ function readCache(): CachedList | null {
     return {
       rows,
       coordinator: parsed.coordinator ?? null,
-      historyCount: parsed.history_count ?? rows.filter(isClosed).length,
+      historyCount: parsed.history_count
+        ?? (parsed.history_loaded === undefined ? rows.filter(isClosed).length : null),
       historyLoaded: parsed.history_loaded ?? parsed.history_count === undefined,
     };
   } catch {
