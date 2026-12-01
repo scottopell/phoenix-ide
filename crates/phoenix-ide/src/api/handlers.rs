@@ -9,9 +9,7 @@ use super::assets::{
     get_index_response, serve_favicon, serve_root_asset, serve_service_worker, serve_static,
     PUBLIC_ROOT_ASSETS,
 };
-use super::chains::{
-    archive_chain_handler, delete_chain_handler, get_chain, stream_chain, submit_chain_question,
-};
+use super::chains::{archive_chain_handler, get_chain, stream_chain, submit_chain_question};
 use super::event_presentation::{enrich_messages, EventPresentations};
 use super::git_handlers::{
     create_pr_auto_fix_context, get_active_pr_diff, get_conversation_diff,
@@ -341,15 +339,16 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/conversations/{id}/abandon-task", post(abandon_task))
         // Mark as merged (REQ-PROJ-026)
         .route("/api/conversations/{id}/mark-merged", post(mark_merged))
-        // Lifecycle (REQ-API-006). Archive and delete are both terminal
-        // transitions that run the resource-cleanup cascade (REQ-BED-032);
-        // archive preserves the row, delete removes it. There is no
-        // unarchive — archive is not reversible.
+        // Lifecycle (REQ-API-006). Archive closes into History; delete only
+        // discards a creation that never finished.
         .route(
             "/api/conversations/{id}/archive",
             post(archive_conversation),
         )
-        .route("/api/conversations/{id}/delete", post(delete_conversation))
+        .route(
+            "/api/conversations/{id}/delete",
+            post(discard_unfinished_creation),
+        )
         // Token usage (Phase 4)
         .route(
             "/api/conversations/{id}/usage",
@@ -417,10 +416,6 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/chains/{rootId}/qa", post(submit_chain_question))
         .route("/api/chains/{rootId}/stream", get(stream_chain))
         .route("/api/chains/{rootId}/archive", post(archive_chain_handler))
-        .route(
-            "/api/chains/{rootId}",
-            axum::routing::delete(delete_chain_handler),
-        )
         // Directory browser (REQ-API-008)
         .route("/api/validate-cwd", get(validate_cwd))
         .route("/api/list-directory", get(list_directory))
@@ -6265,44 +6260,11 @@ pub(crate) fn map_ordinary_mutation_admission(
     }
 }
 
-pub(super) fn map_hard_delete_admission(
-    admission: &phoenix_db::MessageTargetAdmission,
-) -> Result<(), AppError> {
-    match admission {
-        phoenix_db::MessageTargetAdmission::Aggregate(
-            phoenix_db::ProductConversationAdmission::History(_),
-        )
-        | phoenix_db::MessageTargetAdmission::StandaloneArchived => Ok(()),
-        phoenix_db::MessageTargetAdmission::Aggregate(
-            phoenix_db::ProductConversationAdmission::Accepted { .. },
-        )
-        | phoenix_db::MessageTargetAdmission::StandaloneAvailable => {
-            Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                "Only a History conversation can be permanently deleted",
-                "target_unavailable",
-            ))))
-        }
-    }
-}
-
 pub(crate) fn map_admission_db_error(error: DbError) -> AppError {
     match error {
         DbError::ConversationNotFound(id) => AppError::NotFound(id),
         error => AppError::Internal(error.to_string()),
     }
-}
-
-pub(super) async fn require_hard_delete_admission(
-    state: &AppState,
-    id: &str,
-) -> Result<(), AppError> {
-    let admission = state
-        .runtime
-        .db()
-        .message_target_admission(id)
-        .await
-        .map_err(map_admission_db_error)?;
-    map_hard_delete_admission(&admission)
 }
 
 pub(super) async fn require_ordinary_mutation_admission(
@@ -7019,74 +6981,6 @@ async fn archive_conversation_inner(
     super::product_conversations::close_for_user(&state, &id).await
 }
 
-/// Archive cascade: same resource cleanup as hard-delete (bash kill, tmux
-/// kill) but flips `archived = 1` instead of
-/// deleting the row. "Done-but-keep-history": the conversation, its
-/// messages, and tool calls remain queryable; live resources are gone.
-///
-/// Rejects busy conversations with the same `cancel_first` 409 as
-/// hard-delete — cleanup would race in-flight tool execution otherwise.
-/// Resource cleanup failures (bash / tmux / worktree) log WARN and
-/// continue; only the final `archived = 1` write is fatal.
-#[cfg(test)]
-pub(super) async fn run_archive_cascade(state: &AppState, id: &str) -> Result<(), AppError> {
-    refuse_if_coordinator(state, id, "archive").await?;
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
-
-    if matches!(conv.state, ConvState::AwaitingContinuation { .. }) {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Cannot archive while a continuation summary is pending",
-            "cancel_first",
-        ))));
-    }
-
-    if conv.state.is_busy() {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Cannot archive a busy conversation. Cancel the in-flight \
-             operation first, then retry.",
-            "cancel_first",
-        ))));
-    }
-
-    cancel_active_direct_turn(state, id).await?;
-    let post_fence = state
-        .runtime
-        .db()
-        .get_conversation(id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
-    if post_fence.state.is_busy() {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Cannot archive a busy conversation. Cancel the in-flight operation first, then retry.",
-            "cancel_first",
-        ))));
-    }
-
-    let deleting_conversation_ids = std::collections::HashSet::from([conv.id.clone()]);
-    let cleanup =
-        run_runtime_resource_cleanup_cascade(&state.runtime, &conv, &deleting_conversation_ids)
-            .await?;
-
-    if let Err(error) = state
-        .runtime
-        .db()
-        .set_legacy_conversation_archived(id)
-        .await
-    {
-        reopen_bash_after_failed_lifecycle_mutation(state, &conv, &cleanup).await;
-        return Err(AppError::Internal(format!(
-            "Failed to set archived flag: {error}"
-        )));
-    }
-
-    Ok(())
-}
-
 /// Decide whether `work_scope` is still owned by a live conversation OTHER
 /// THAN `conv` once `conv` goes away — the preservation signal shared by every
 /// scope-keyed cascade (bash, tmux, terminal, browser). True when EITHER a
@@ -7184,37 +7078,7 @@ async fn cleanup_browser_with_retry(
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ResourceCleanupReceipt {
-    work_scope: crate::work_scope::ResourceScopeKey,
-    bash_teardown_generation: Option<phoenix_tools::bash::registry::BashTeardownGeneration>,
-}
-
-pub(super) async fn reopen_bash_after_failed_lifecycle_mutation(
-    state: &AppState,
-    conversation: &crate::db::Conversation,
-    cleanup: &ResourceCleanupReceipt,
-) {
-    let Ok(persisted) = state.runtime.db().get_conversation(&conversation.id).await else {
-        return;
-    };
-    if !crate::runtime::conversation_attachment_retains_work_scope(&persisted) {
-        return;
-    }
-    let Some(generation) = cleanup.bash_teardown_generation else {
-        return;
-    };
-    if conversation_resource_scope(&persisted) != cleanup.work_scope {
-        return;
-    }
-    state
-        .runtime
-        .bash_handles()
-        .reopen_spawn_admission(&cleanup.work_scope, generation)
-        .await;
-}
-
-/// REQ-BED-032 steps 2-5 (bash + tmux + terminal + browser cleanup). Failures
+/// REQ-BED-032 (bash + tmux + terminal + browser cleanup). Failures
 /// log WARN with the fields needed for manual cleanup. Worktrees and branches
 /// are never touched. Callers own the final DB write and any state-machine
 /// transition.
@@ -7240,7 +7104,7 @@ pub(crate) async fn run_runtime_resource_cleanup_cascade(
     runtime: &crate::runtime::RuntimeManager,
     conv: &crate::db::Conversation,
     deleting_conversation_ids: &std::collections::HashSet<String>,
-) -> Result<ResourceCleanupReceipt, AppError> {
+) -> Result<(), AppError> {
     let id = conv.id.as_str();
     let resolved_authority =
         crate::resource_authority::resolve_resource_authority(runtime.db(), conv)
@@ -7328,47 +7192,35 @@ pub(crate) async fn run_runtime_resource_cleanup_cascade(
     )
     .await;
 
-    Ok(ResourceCleanupReceipt {
-        work_scope,
-        bash_teardown_generation: bash_report.teardown_generation,
-    })
+    Ok(())
 }
 
-/// REQ-BED-032: Hard-delete cascade orchestrator.
-///
-/// Sequence (matching the Allium @guidance on
-/// `UserHardDeletesConversationRule`):
-///   1. Reject if busy (`RejectHardDeleteWhileBusy`) — 409 with
-///      `error_type: "cancel_first"`. v1 is reject-only; the cancel-and-
-///      wait branch is deferred. The `is_busy` derivation is the single
-///      source of truth in `ConvState::is_busy`.
-///   2. `cascade_bash_on_delete` — kill live handles, drop tombstones.
-///   3. `cascade_tmux_on_delete` — kill-server, unlink socket, drop
-///      registry entry.
-///   4. Terminal and browser cleanup for the scope. Worktrees and branches
-///      stay in place.
-///   5. `db.delete_conversation` — `SQLite` ON DELETE CASCADE removes
-///      messages, tool calls, and other dependent rows. This is the only
-///      step whose failure is surfaced to the user as a 5xx; the
-///      cleanups in 2-4 log WARN and continue.
-///   6. Broadcast `ConversationHardDeleted` on the conversation's
-///      channel (if a runtime handle exists). Subscribers refresh
-///      sidebar / navigation. Task 02697 wires the typed wire variant
-///      through to the UI; this handler emits the in-process
-///      `SseEvent::ConversationHardDeleted` today.
-///
-/// Failure isolation: cascades log structured WARN fields sufficient
-/// for an operator to manually clean up orphans. Phoenix does NOT
-/// attempt automatic recovery on subsequent startup — see REQ-BED-032
-/// rationale.
-fn delete_conversation(
+fn is_unfinished_creation(conversation: &crate::db::Conversation) -> bool {
+    matches!(
+        conversation.state,
+        ConvState::Provisioning { .. }
+            | ConvState::CreationCancelled { .. }
+            | ConvState::CreationFailed { .. }
+    )
+}
+
+fn delete_removed() -> AppError {
+    AppError::Conflict(Box::new(ConflictErrorResponse::new(
+        "Delete was removed. Closed conversations stay in History.",
+        "target_unavailable",
+    )))
+}
+
+/// Discard a creation that never finished (REQ-API-006). Established
+/// conversations are refused; Close is their only way out.
+fn discard_unfinished_creation(
     state: State<AppState>,
     id: Path<String>,
 ) -> BoxFuture<'static, Result<Json<SuccessResponse>, AppError>> {
-    Box::pin(delete_conversation_inner(state, id))
+    Box::pin(discard_unfinished_creation_inner(state, id))
 }
 
-async fn delete_conversation_inner(
+async fn discard_unfinished_creation_inner(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
@@ -7378,285 +7230,51 @@ async fn delete_conversation_inner(
         .await
         .map_err(map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
+    let _owner = state.runtime.acquire_local_authority_pass().map_err(|()| {
+        AppError::Internal("runtime admission closed after fatal local authority loss".to_string())
+    })?;
     let conv = state
         .runtime
         .db()
         .get_conversation(&id)
         .await
         .map_err(|error| AppError::NotFound(error.to_string()))?;
-    if !matches!(
-        conv.state,
-        ConvState::Provisioning { .. }
-            | ConvState::CreationCancelled { .. }
-            | ConvState::CreationFailed { .. }
-    ) {
-        require_hard_delete_admission(&state, &id).await?;
+    if !is_unfinished_creation(&conv) {
+        return Err(delete_removed());
     }
-    refuse_if_chain_member(&state, &id, "delete").await?;
-    run_hard_delete_cascade(&state, &id).await?;
-    Ok(Json(SuccessResponse { success: true }))
-}
-
-/// Body of the [`delete_conversation`] handler, factored out so tests can
-/// drive it directly without going through axum routing. Returns `Ok(())`
-/// on success. Loss of fatal-authority admission or DB row deletion fails the
-/// request; bash / tmux cleanup failures log WARN and continue per
-/// REQ-BED-032.
-pub(super) enum PreparedHardDelete {
-    AlreadyDeleted,
-    Ready {
-        conversation: Box<crate::db::Conversation>,
-        cleanup: ResourceCleanupReceipt,
-        _authority: crate::runtime::AdmittedOperation,
-    },
-}
-
-impl PreparedHardDelete {
-    pub(super) fn release_authority(self) -> Option<Box<crate::db::Conversation>> {
-        match self {
-            Self::AlreadyDeleted => None,
-            Self::Ready { conversation, .. } => Some(conversation),
-        }
-    }
-}
-
-pub(super) async fn prepare_hard_delete_cascade(
-    state: &AppState,
-    id: &str,
-    deleting_conversation_ids: &std::collections::HashSet<String>,
-) -> Result<PreparedHardDelete, AppError> {
-    let owner = state.runtime.acquire_local_authority_pass().map_err(|()| {
-        AppError::Internal("runtime admission closed after fatal local authority loss".to_string())
-    })?;
-    #[cfg(test)]
-    state.runtime.wait_at_hard_delete_barrier().await;
-    refuse_if_coordinator(state, id, "delete").await?;
-    // Step 1: reject-if-busy. Read the conversation's persisted state
-    // (the DB is updated before any side effect per persist-before-broadcast,
-    // so DB state is the authoritative answer to "is this conversation busy?").
-    let conv = state
+    if let Err(error) = state
         .runtime
         .db()
-        .get_conversation(id)
+        .request_conversation_creation_deletion(&id, chrono::Utc::now())
         .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
-
-    if matches!(
-        conv.state,
-        ConvState::Provisioning { .. }
-            | ConvState::CreationCancelled { .. }
-            | ConvState::CreationFailed { .. }
-    ) {
-        state
+    {
+        if !matches!(error, DbError::Sqlx(sqlx::Error::RowNotFound)) {
+            return Err(AppError::Internal(error.to_string()));
+        }
+        // The job refuses a second request and one that raced creation to
+        // completion. The row says which.
+        let current = state
             .runtime
             .db()
-            .request_conversation_creation_deletion(id, chrono::Utc::now())
+            .get_conversation(&id)
             .await
-            .map_err(|error| AppError::Internal(error.to_string()))?;
-        state
-            .runtime
-            .evict_runtime(id, crate::runtime::EvictionReason::CreationProvisioned)
-            .await;
-        delete_conversation_attachments(id).await;
-        broadcast_conversation_hard_deleted(state, id).await;
-        state.runtime.kick_creation_worker();
-        return Ok(PreparedHardDelete::AlreadyDeleted);
+            .map_err(map_admission_db_error)?;
+        if !is_unfinished_creation(&current) {
+            return Err(delete_removed());
+        }
+        if current.archived {
+            return Ok(Json(SuccessResponse { success: true }));
+        }
+        return Err(AppError::Internal(error.to_string()));
     }
-
-    if conv.state.is_busy() {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Cannot hard-delete a busy conversation. Cancel the in-flight \
-             operation first, then retry.",
-            "cancel_first",
-        ))));
-    }
-    if matches!(conv.state, ConvState::AwaitingContinuation { .. }) {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Cannot hard-delete while a continuation summary is pending",
-            "cancel_first",
-        ))));
-    }
-
-    cancel_active_direct_turn(state, id).await?;
-    let post_fence = state
+    state
         .runtime
-        .db()
-        .get_conversation(id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
-    if post_fence.state.is_busy() {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Cannot hard-delete a busy conversation. Cancel the in-flight operation first, then retry.",
-            "cancel_first",
-        ))));
-    }
-
-    // Steps 2-5: bash handles, tmux server, terminal, browser session.
-    // Cleanup-step failures log WARN and continue; a continuation-row DB
-    // lookup failure is returned as 500 so the user can retry.
-    let cleanup =
-        run_runtime_resource_cleanup_cascade(&state.runtime, &conv, deleting_conversation_ids)
-            .await?;
-
-    Ok(PreparedHardDelete::Ready {
-        conversation: Box::new(conv),
-        cleanup,
-        _authority: owner,
-    })
-}
-
-pub(super) async fn reopen_prepared_hard_delete(state: &AppState, prepared: &PreparedHardDelete) {
-    if let PreparedHardDelete::Ready {
-        conversation,
-        cleanup,
-        ..
-    } = prepared
-    {
-        reopen_bash_after_failed_lifecycle_mutation(state, conversation, cleanup).await;
-    }
-}
-
-pub(super) async fn finalize_hard_deleted_conversation_resources(
-    state: &AppState,
-    conversation: &crate::db::Conversation,
-) {
-    retire_work_scope_after_hard_delete(state, conversation).await;
-    delete_conversation_attachments(&conversation.id).await;
-}
-
-pub(super) async fn run_hard_delete_cascade(state: &AppState, id: &str) -> Result<(), AppError> {
-    let member_ids = state
-        .db
-        .conversation_delete_member_ids(id)
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?;
-    if member_ids.is_empty() {
-        let deleting_conversation_ids = std::collections::HashSet::new();
-        prepare_hard_delete_cascade(state, id, &deleting_conversation_ids).await?;
-        return Ok(());
-    }
-    let deleting_conversation_ids = member_ids.iter().cloned().collect();
-    let mut prepared = Vec::with_capacity(member_ids.len());
-    for member_id in &member_ids {
-        match prepare_hard_delete_cascade(state, member_id, &deleting_conversation_ids).await {
-            Ok(member) => prepared.push(member),
-            Err(error) => {
-                for member in &prepared {
-                    reopen_prepared_hard_delete(state, member).await;
-                }
-                return Err(error);
-            }
-        }
-    }
-    if !prepared.is_empty()
-        && prepared
-            .iter()
-            .all(|member| matches!(member, PreparedHardDelete::AlreadyDeleted))
-    {
-        return Ok(());
-    }
-    if prepared
-        .iter()
-        .any(|member| matches!(member, PreparedHardDelete::AlreadyDeleted))
-    {
-        for member in &prepared {
-            reopen_prepared_hard_delete(state, member).await;
-        }
-        return Err(AppError::Internal(
-            "aggregate members disagreed on creation cleanup state".to_string(),
-        ));
-    }
-    let aggregate_deleted = match state
-        .runtime
-        .db()
-        .delete_conversation_with_aggregate_result(id)
-        .await
-    {
-        phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(
-            aggregate_deleted,
-        )) => aggregate_deleted,
-        phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
-            for member in &prepared {
-                reopen_prepared_hard_delete(state, member).await;
-            }
-            return Err(AppError::Internal(format!(
-                "Failed to delete conversation row: {error}"
-            )));
-        }
-        phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified => {
-            state
-                .runtime
-                .signal_fatal_local_authority("conversation_hard_delete_commit");
-            return Err(AppError::Internal(
-                "conversation deletion lost local commit authority".to_string(),
-            ));
-        }
-    };
-    let conversations = prepared
-        .into_iter()
-        .filter_map(PreparedHardDelete::release_authority)
-        .collect::<Vec<_>>();
-    for conversation in &conversations {
-        finalize_hard_deleted_conversation_resources(state, conversation).await;
-    }
-    broadcast_conversation_hard_deleted(state, id).await;
-    if aggregate_deleted {
-        let product_conversation_id = conversations
-            .first()
-            .map(|conversation| conversation.product_conversation_id.to_string())
-            .ok_or_else(|| {
-                AppError::Internal("deleted aggregate had no prepared members".to_string())
-            })?;
-        broadcast_aggregate_hard_deleted(state, id, &product_conversation_id, member_ids).await;
-    }
-    Ok(())
-}
-
-async fn retire_work_scope_after_hard_delete(state: &AppState, deleted: &crate::db::Conversation) {
-    use phoenix_core::domain::work_scope_inventory::{BrowserSessionLiveness, TmuxServerStatus};
-
-    let Some(scope_id) = deleted.attached_work_scope_id.clone() else {
-        return;
-    };
-    let scope = crate::work_scope::ResourceScopeKey::Work(scope_id.clone());
-    let inventory = phoenix_tools::work_scope_inventory::assemble_inventory(
-        &scope,
-        None,
-        true,
-        state.runtime.bash_handles(),
-        state.runtime.tmux_registry(),
-        state.runtime.browser_sessions(),
-    )
-    .await;
-    let live_resource = inventory.bash.iter().any(|handle| handle.state.is_live())
-        || inventory
-            .tmux
-            .is_some_and(|tmux| tmux.status != TmuxServerStatus::Gone)
-        || inventory
-            .browser
-            .is_some_and(|browser| browser.state != BrowserSessionLiveness::TornDown)
-        || state.terminals.get(&scope).is_some();
-    if live_resource {
-        tracing::debug!(work_scope = %scope_id, "work scope retirement blocked by live runtime resource");
-        return;
-    }
-
-    let proof = phoenix_core::work_scope::WorkScopeRetirementPrecondition::after_runtime_inventory_found_no_live_resource(scope_id.clone());
-    match state
-        .db
-        .retire_work_scope(proof, "last owner hard-deleted after resource teardown")
-        .await
-    {
-        Ok(phoenix_core::work_scope::WorkScopeRetirementOutcome::Retired) => {
-            tracing::debug!(work_scope = %scope_id, "retired unowned work scope");
-        }
-        Ok(outcome) => {
-            tracing::debug!(work_scope = %scope_id, ?outcome, "work scope retirement CAS declined");
-        }
-        Err(error) => {
-            tracing::warn!(work_scope = %scope_id, %error, "work scope retirement CAS failed");
-        }
-    }
+        .evict_runtime(&id, crate::runtime::EvictionReason::CreationProvisioned)
+        .await;
+    delete_conversation_attachments(&id).await;
+    broadcast_conversation_hard_deleted(&state, &id).await;
+    state.runtime.kick_creation_worker();
+    Ok(Json(SuccessResponse { success: true }))
 }
 
 async fn broadcast_conversation_hard_deleted(state: &AppState, id: &str) {
@@ -7667,26 +7285,6 @@ async fn broadcast_conversation_hard_deleted(state: &AppState, id: &str) {
     }
     if let Some(tx) = state.runtime.take_evicted_broadcaster(id).await {
         let _ = tx.send_hard_deleted_and_close(id.to_string(), vec![id.to_string()]);
-    }
-}
-
-pub(super) async fn broadcast_aggregate_hard_deleted(
-    state: &AppState,
-    _root_id: &str,
-    product_conversation_id: &str,
-    deleted_conversation_ids: Vec<String>,
-) {
-    state.runtime.publish_aggregate_hard_deleted(
-        product_conversation_id.to_string(),
-        deleted_conversation_ids.clone(),
-    );
-    for member_id in deleted_conversation_ids {
-        if let Some(handle) = state.runtime.try_get_handle(&member_id).await {
-            handle.broadcast_tx.close_publication();
-        }
-        if let Some(tx) = state.runtime.take_evicted_broadcaster(&member_id).await {
-            tx.close_publication();
-        }
     }
 }
 
@@ -10771,20 +10369,13 @@ pub(crate) mod hard_delete_cascade_tests {
         let conversation = state.db.get_conversation(id).await.expect("conversation");
 
         let deleting_conversation_ids = std::collections::HashSet::from([conversation.id.clone()]);
-        let receipt = super::run_runtime_resource_cleanup_cascade(
+        super::run_runtime_resource_cleanup_cascade(
             &state.runtime,
             &conversation,
             &deleting_conversation_ids,
         )
         .await
         .expect("lifecycle cleanup");
-        assert_eq!(
-            receipt.work_scope,
-            crate::resource_authority::resolve_resource_authority(&state.db, &conversation)
-                .await
-                .expect("authority")
-                .scope
-        );
     }
 
     fn bump_generation_after_next_stable_read_value(conversation_id: &'static str) {
@@ -13360,7 +12951,7 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn coordinator_cannot_be_archived_or_hard_deleted() {
+    async fn coordinator_cannot_be_deleted() {
         let state = make_test_state().await;
         let coordinator = state
             .db
@@ -13368,12 +12959,12 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .expect("coordinator");
 
-        assert!(super::run_archive_cascade(&state, &coordinator.id)
-            .await
-            .is_err());
-        assert!(super::run_hard_delete_cascade(&state, &coordinator.id)
-            .await
-            .is_err());
+        assert!(super::discard_unfinished_creation(
+            State(state.clone()),
+            Path(coordinator.id.clone())
+        )
+        .await
+        .is_err());
         let preserved = state
             .db
             .get_conversation(&coordinator.id)
@@ -14189,7 +13780,7 @@ pub(crate) mod hard_delete_cascade_tests {
         assert!(matches!(cancel_error, AppError::NotFound(_)));
 
         let delete_error =
-            delete_conversation(State(state), Path("missing-delete-target".to_string()))
+            discard_unfinished_creation(State(state), Path("missing-delete-target".to_string()))
                 .await
                 .expect_err("missing delete target");
         assert!(matches!(delete_error, AppError::NotFound(_)));
@@ -14215,64 +13806,11 @@ pub(crate) mod hard_delete_cascade_tests {
                     .await
                     .expect_err("cancellation storage failure")
             } else {
-                delete_conversation(State(state), Path(id))
+                discard_unfinished_creation(State(state), Path(id))
                     .await
                     .expect_err("delete storage failure")
             };
             assert!(matches!(error, AppError::Internal(_)));
-        }
-    }
-
-    #[test]
-    fn ordinary_and_hard_delete_admission_outcomes_are_complementary() {
-        use phoenix_core::domain::product_conversation::ProductConversationId;
-        use phoenix_db::{MessageTargetAdmission, ProductConversationAdmission};
-
-        let product_id = ProductConversationId::parse("product-admission").expect("product id");
-        let cases = [
-            (
-                MessageTargetAdmission::Aggregate(ProductConversationAdmission::Accepted {
-                    product_conversation_id: product_id.clone(),
-                }),
-                None,
-                Some("target_unavailable"),
-            ),
-            (
-                MessageTargetAdmission::Aggregate(ProductConversationAdmission::History(
-                    product_id,
-                )),
-                Some("target_unavailable"),
-                None,
-            ),
-            (
-                MessageTargetAdmission::StandaloneAvailable,
-                None,
-                Some("target_unavailable"),
-            ),
-            (
-                MessageTargetAdmission::StandaloneArchived,
-                Some("target_unavailable"),
-                None,
-            ),
-        ];
-
-        for (admission, ordinary_error, delete_error) in cases {
-            let ordinary = map_ordinary_mutation_admission(&admission, "test mutation");
-            assert_eq!(
-                ordinary.err().and_then(|error| match error {
-                    AppError::Conflict(detail) => Some(detail.error_type),
-                    _ => None,
-                }),
-                ordinary_error.map(str::to_string)
-            );
-            let deletion = map_hard_delete_admission(&admission);
-            assert_eq!(
-                deletion.err().and_then(|error| match error {
-                    AppError::Conflict(detail) => Some(detail.error_type),
-                    _ => None,
-                }),
-                delete_error.map(str::to_string)
-            );
         }
     }
 
@@ -14550,30 +14088,6 @@ pub(crate) mod hard_delete_cascade_tests {
         })
         .await
         .expect("later idle cancellation repairs deferred steering wake");
-    }
-
-    #[tokio::test]
-    async fn hard_delete_fences_unmaterialized_direct_turn() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-delete-turn", "delete", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        accept_unmaterialized_direct_turn(&state, "c-delete-turn").await;
-
-        run_hard_delete_cascade(&state, "c-delete-turn")
-            .await
-            .expect("delete conversation with pending turn");
-
-        assert!(state.db.get_conversation("c-delete-turn").await.is_err());
-        let discoverable = state
-            .db
-            .workflow_repository()
-            .list_discoverable_accepted_runtime_direct_turns(None, 10)
-            .await
-            .expect("discover turns");
-        assert!(discoverable.candidates.is_empty());
     }
 
     #[tokio::test]
@@ -14972,54 +14486,6 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn rejects_when_busy_and_succeeds_after_idle() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-1", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-
-        // Move to a busy state directly via the DB layer. ToolExecuting
-        // is the heavy variant; LlmRequesting is the smallest busy state
-        // and exercises the same `is_busy()` predicate.
-        state
-            .db
-            .update_conversation_state("c-1", &ConvState::LlmRequesting { attempt: 0 })
-            .await
-            .expect("update state");
-
-        let err = run_hard_delete_cascade(&state, "c-1")
-            .await
-            .expect_err("must reject while busy");
-        match err {
-            AppError::Conflict(detail) => {
-                assert_eq!(detail.error_type, "cancel_first");
-                assert!(detail.error.contains("Cancel"));
-            }
-            other => panic!("expected 409 Conflict, got {other:?}"),
-        }
-
-        // Conversation row still present.
-        assert!(state.db.get_conversation("c-1").await.is_ok());
-
-        // Settle to idle, retry — must succeed.
-        state
-            .db
-            .update_conversation_state("c-1", &ConvState::Idle)
-            .await
-            .expect("settle");
-
-        run_hard_delete_cascade(&state, "c-1")
-            .await
-            .expect("delete");
-        assert!(
-            state.db.get_conversation("c-1").await.is_err(),
-            "row must be gone after successful cascade"
-        );
-    }
-
-    #[tokio::test]
     async fn delete_endpoint_admits_non_ready_creation_cleanup() {
         for (index, state_kind) in [
             ConvState::Provisioning {
@@ -15096,7 +14562,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 .await
                 .expect("set creation state");
 
-            let _ = delete_conversation(State(state.clone()), Path(id.clone()))
+            let _ = discard_unfinished_creation(State(state.clone()), Path(id.clone()))
                 .await
                 .expect("non-ready creation cleanup remains available");
             let shell = state.db.get_conversation(&id).await.expect("reload shell");
@@ -15108,11 +14574,15 @@ pub(crate) mod hard_delete_cascade_tests {
                     .await
                     .expect("reload job status");
             assert_eq!(job_status, "deletion_pending");
+
+            let _ = discard_unfinished_creation(State(state.clone()), Path(id.clone()))
+                .await
+                .expect("a repeated discard is already accepted");
         }
     }
 
     #[tokio::test]
-    async fn delete_endpoint_requires_history_before_running_cascade() {
+    async fn delete_endpoint_refuses_open_and_history_conversations() {
         let state = make_test_state().await;
         state
             .db
@@ -15120,222 +14590,25 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .expect("create");
 
-        let error = delete_conversation(State(state.clone()), Path("delete-open".to_string()))
+        for lifecycle in ["open", "history"] {
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = ?1
+                 WHERE id = (SELECT product_conversation_id FROM conversations
+                             WHERE id = 'delete-open')",
+            )
+            .bind(lifecycle)
+            .execute(state.db.pool())
             .await
-            .expect_err("Open aggregate cannot be permanently deleted");
-        assert!(matches!(
-            error,
-            AppError::Conflict(detail) if detail.error_type == "target_unavailable"
-        ));
-        assert!(state.db.get_conversation("delete-open").await.is_ok());
-
-        let conversation = state
-            .db
-            .get_conversation("delete-open")
-            .await
-            .expect("load");
-        sqlx::query(
-            "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
-        )
-        .bind(conversation.product_conversation_id.as_str())
-        .execute(state.db.pool())
-        .await
-        .expect("mark history");
-        let _ = delete_conversation(State(state.clone()), Path("delete-open".to_string()))
-            .await
-            .expect("History aggregate can be permanently deleted");
-        assert!(state.db.get_conversation("delete-open").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn deletes_idle_conversation_and_drops_bash_registry_entry() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-2", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-
-        // Pre-seed the bash registry with an entry for this conversation
-        // (no actual handles — just the per-conv table). The cascade must
-        // drop it.
-        let scope = conversation_scope(&state, "c-2").await;
-        let _ = state.runtime.bash_handles().get_or_create(&scope).await;
-
-        run_hard_delete_cascade(&state, "c-2")
-            .await
-            .expect("delete");
-
-        assert!(
-            state
-                .runtime
-                .bash_handles()
-                .owner_handles(&scope)
-                .await
-                .is_empty(),
-            "delete cascade must leave no owned bash handles"
-        );
-        assert!(
-            matches!(
-                state.runtime.bash_handles().reserve_spawn(&scope).await,
-                Err(phoenix_tools::bash::BashHandleError::SpawnFenced)
-            ),
-            "delete cascade must preserve the teardown fence"
-        );
-        assert!(state.db.get_conversation("c-2").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn broadcasts_hard_deleted_event_to_existing_subscribers() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-3", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-
-        // Force a runtime handle so the broadcaster exists. Subscribe
-        // BEFORE the cascade runs; the SseEvent::ConversationHardDeleted
-        // should arrive on the channel.
-        let mut rx = state.runtime.subscribe("c-3").await.expect("subscribe");
-
-        run_hard_delete_cascade(&state, "c-3")
-            .await
-            .expect("delete");
-
-        // Drain a few events; the cascade event should be the only one
-        // a freshly-subscribed receiver sees (no Init, no StateChange).
-        let mut saw_hard_deleted = false;
-        while let Ok(event) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-        {
-            match event {
-                Ok(SseEvent::ConversationHardDeleted {
-                    conversation_id, ..
-                }) if conversation_id == "c-3" => {
-                    saw_hard_deleted = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-        assert!(
-            saw_hard_deleted,
-            "ConversationHardDeleted SSE event must be broadcast"
-        );
-    }
-
-    #[tokio::test]
-    async fn cascade_continues_when_tmux_socket_dir_missing() {
-        // The default tmux registry's socket_dir lives under
-        // PHOENIX_DATA_DIR/HOME; cascade_tmux_on_delete tries
-        // `tmux -S <path> kill-server` (best-effort) and `unlink(path)`
-        // (NotFound is swallowed). With no prior server and no socket
-        // file, this is a no-op success path — verifying that absence-of-
-        // resource does not turn into a cascade-blocking error.
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-4", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-
-        run_hard_delete_cascade(&state, "c-4")
-            .await
-            .expect("delete");
-        assert!(state.db.get_conversation("c-4").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn terminal_state_is_not_busy() {
-        // Terminal-state conversations are deletable: hard-delete is the
-        // user saying "remove this conversation entirely" and the row
-        // must go regardless of how it reached terminal.
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-5", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        state
-            .db
-            .update_conversation_state("c-5", &ConvState::Terminal)
-            .await
-            .expect("settle");
-
-        run_hard_delete_cascade(&state, "c-5")
-            .await
-            .expect("delete");
-        assert!(state.db.get_conversation("c-5").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn idempotent_on_repeated_calls() {
-        // The first call deletes the row; the second call must surface
-        // a NotFound (the row is gone) rather than panicking on a half-
-        // cleaned registry.
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-6", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let scope = conversation_scope(&state, "c-6").await;
-        let _ = state.runtime.bash_handles().get_or_create(&scope).await;
-
-        run_hard_delete_cascade(&state, "c-6")
-            .await
-            .expect("first delete");
-
-        let err = run_hard_delete_cascade(&state, "c-6")
-            .await
-            .expect_err("second delete must 404");
-        assert!(matches!(err, AppError::NotFound(_)));
-    }
-
-    /// Hand-rolled property-style sweep: across a small set of arbitrary
-    /// (id, mode) combinations, every successful cascade leaves the in-
-    /// memory bash and tmux registries clean of any reference to the
-    /// deleted conversation.
-    #[tokio::test]
-    async fn registries_never_leak_after_cascade() {
-        let state = make_test_state().await;
-        let ids = ["c-a", "c-b", "c-c", "c-d", "c-e"];
-        let mut scopes = Vec::new();
-        for id in ids {
-            state
-                .db
-                .create_conversation(id, id, "/tmp", true, None, None)
-                .await
-                .expect("create");
-            let scope = conversation_scope(&state, id).await;
-            let _ = state.runtime.bash_handles().get_or_create(&scope).await;
-            scopes.push(scope);
-        }
-
-        for id in ids {
-            run_hard_delete_cascade(&state, id).await.expect("delete");
-        }
-
-        for (id, scope) in ids.into_iter().zip(scopes) {
-            assert!(
-                state
-                    .runtime
-                    .bash_handles()
-                    .owner_handles(&scope)
+            .expect("set lifecycle");
+            let error =
+                discard_unfinished_creation(State(state.clone()), Path("delete-open".to_string()))
                     .await
-                    .is_empty(),
-                "bash registry retained handles for {id}"
-            );
-            assert!(
-                matches!(
-                    state.runtime.bash_handles().reserve_spawn(&scope).await,
-                    Err(phoenix_tools::bash::BashHandleError::SpawnFenced)
-                ),
-                "bash registry lost teardown fence for {id}"
-            );
-            assert!(state.db.get_conversation(id).await.is_err());
+                    .expect_err("an established conversation cannot be deleted");
+            assert!(matches!(
+                error,
+                AppError::Conflict(detail) if detail.error_type == "target_unavailable"
+            ));
+            assert!(state.db.get_conversation("delete-open").await.is_ok());
         }
     }
 
@@ -15423,297 +14696,6 @@ pub(crate) mod hard_delete_cascade_tests {
         }
     }
 
-    async fn mark_chain_history(state: &AppState, member_id: &str) {
-        let conversation = state
-            .db
-            .get_conversation(member_id)
-            .await
-            .expect("load chain member");
-        sqlx::query(
-            "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
-        )
-        .bind(conversation.product_conversation_id.as_str())
-        .execute(state.db.pool())
-        .await
-        .expect("mark chain History");
-    }
-
-    /// Per-conversation `delete` must refuse a chain member with a 409
-    /// pointing at the chain root. Solo conversations remain deletable.
-    #[tokio::test]
-    async fn delete_refuses_chain_member_with_409() {
-        let state = make_test_state().await;
-        build_chain_for_test(&state, &["chn-a", "chn-b"]).await;
-
-        // Refused for the root of a chain.
-        let err = run_hard_delete_for_router("chn-a", &state)
-            .await
-            .expect_err("must refuse chain root");
-        match err {
-            AppError::Conflict(detail) => {
-                assert_eq!(detail.error_type, "chain_member");
-                assert_eq!(detail.conflict_slug.as_deref(), Some("slug-chn-a"));
-            }
-            other => panic!("expected 409, got {other:?}"),
-        }
-
-        // Refused for a non-root member, with the same root slug.
-        let err = run_hard_delete_for_router("chn-b", &state)
-            .await
-            .expect_err("must refuse mid/leaf chain member");
-        match err {
-            AppError::Conflict(detail) => {
-                assert_eq!(detail.error_type, "chain_member");
-                assert_eq!(detail.conflict_slug.as_deref(), Some("slug-chn-a"));
-            }
-            other => panic!("expected 409, got {other:?}"),
-        }
-
-        // Both rows still present.
-        assert!(state.db.get_conversation("chn-a").await.is_ok());
-        assert!(state.db.get_conversation("chn-b").await.is_ok());
-    }
-
-    /// Mirror of the per-conversation `delete_conversation` axum handler
-    /// body so the test exercises the chain-member guard + cascade pair
-    /// without hitting the router.
-    async fn run_hard_delete_for_router(id: &str, state: &AppState) -> Result<(), AppError> {
-        refuse_if_chain_member(state, id, "delete").await?;
-        run_hard_delete_cascade(state, id).await
-    }
-
-    /// `delete_chain_handler` walks the chain leaf-first and removes
-    /// every member, leaving no rows behind.
-    #[tokio::test]
-    async fn chain_delete_handler_removes_every_member() {
-        let state = make_test_state().await;
-        build_chain_for_test(&state, &["cd-a", "cd-b", "cd-c"]).await;
-        let root = state.db.get_conversation("cd-a").await.expect("root");
-        let subordinate = state
-            .db
-            .create_conversation_with_project(
-                "cd-agent",
-                "cd-agent",
-                "/tmp",
-                false,
-                Some("cd-a"),
-                None,
-                None,
-                &crate::db::ConvMode::Explore {
-                    worktree_path: None,
-                    next_taskmd_id_hint: None,
-                },
-                None,
-                None,
-                None,
-                phoenix_core::llm_language::LlmLanguage::default(),
-            )
-            .await
-            .expect("subordinate participant");
-        assert_eq!(
-            subordinate.product_conversation_id,
-            root.product_conversation_id
-        );
-        mark_chain_history(&state, "cd-a").await;
-        let mut events = state.runtime.subscribe_aggregate_events();
-
-        let response = crate::api::chains::delete_chain_handler(
-            axum::extract::State(state.clone()),
-            axum::extract::Path("cd-a".to_string()),
-        )
-        .await
-        .expect("chain delete");
-        assert_eq!(
-            response.0.outcome,
-            crate::api::types::ChainDeleteOutcome::Deleted {
-                deleted_conversation_ids: vec![
-                    "cd-agent".to_string(),
-                    "cd-a".to_string(),
-                    "cd-b".to_string(),
-                    "cd-c".to_string(),
-                ],
-            }
-        );
-
-        for id in ["cd-a", "cd-b", "cd-c", "cd-agent"] {
-            assert!(
-                state.db.get_conversation(id).await.is_err(),
-                "{id} must be gone after chain delete"
-            );
-        }
-        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
-            .await
-            .expect("aggregate hard-delete event timeout")
-            .expect("aggregate hard-delete event");
-        assert!(matches!(
-            event,
-            SseEvent::ConversationHardDeleted {
-                conversation_id,
-                deleted_conversation_ids,
-                ..
-            } if conversation_id == root.product_conversation_id.as_str()
-                && deleted_conversation_ids
-                    == vec!["cd-agent", "cd-a", "cd-b", "cd-c"]
-        ));
-        assert!(
-            events.try_recv().is_err(),
-            "aggregate deletion must emit exactly one hard-delete event"
-        );
-    }
-
-    #[tokio::test]
-    async fn chain_delete_retry_after_success_is_idempotent_success() {
-        let state = make_test_state().await;
-        build_chain_for_test(&state, &["retry-a", "retry-b"]).await;
-        mark_chain_history(&state, "retry-a").await;
-
-        let _ = crate::api::chains::delete_chain_handler(
-            axum::extract::State(state.clone()),
-            axum::extract::Path("retry-a".to_string()),
-        )
-        .await
-        .expect("first delete");
-        let retry = crate::api::chains::delete_chain_handler(
-            axum::extract::State(state),
-            axum::extract::Path("retry-a".to_string()),
-        )
-        .await
-        .expect("missing aggregate is an idempotent success");
-
-        assert!(retry.0.success);
-        assert_eq!(
-            retry.0.outcome,
-            crate::api::types::ChainDeleteOutcome::AlreadyAbsent
-        );
-    }
-
-    #[tokio::test]
-    async fn overlapping_chain_deletes_recheck_absence_after_admission_serialization() {
-        let state = make_test_state().await;
-        build_chain_for_test(&state, &["overlap-a", "overlap-b"]).await;
-        mark_chain_history(&state, "overlap-a").await;
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        state
-            .runtime
-            .install_hard_delete_barrier(Arc::clone(&barrier))
-            .await;
-
-        let first = {
-            let state = state.clone();
-            tokio::spawn(async move {
-                crate::api::chains::delete_chain_handler(
-                    axum::extract::State(state),
-                    axum::extract::Path("overlap-a".to_string()),
-                )
-                .await
-            })
-        };
-        barrier.wait().await;
-        let second = {
-            let state = state.clone();
-            tokio::spawn(async move {
-                crate::api::chains::delete_chain_handler(
-                    axum::extract::State(state),
-                    axum::extract::Path("overlap-a".to_string()),
-                )
-                .await
-            })
-        };
-        tokio::task::yield_now().await;
-        barrier.wait().await;
-
-        assert!(
-            first
-                .await
-                .expect("first delete task")
-                .expect("first delete")
-                .0
-                .success
-        );
-        assert!(
-            second
-                .await
-                .expect("second delete task")
-                .expect("overlap is idempotent")
-                .0
-                .success
-        );
-        assert!(state.db.get_conversation("overlap-a").await.is_err());
-        assert!(state.db.get_conversation("overlap-b").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn chain_delete_propagates_root_database_failure() {
-        let state = make_test_state().await;
-        state.db.pool().close().await;
-
-        let error = crate::api::chains::delete_chain_handler(
-            axum::extract::State(state),
-            axum::extract::Path("unreadable-root".to_string()),
-        )
-        .await
-        .expect_err("database failure must not become idempotent success");
-
-        assert!(matches!(error, AppError::Internal(_)));
-    }
-
-    #[tokio::test]
-    async fn chain_delete_propagates_root_decode_failure() {
-        let state = make_test_state().await;
-        build_chain_for_test(&state, &["decode-a", "decode-b"]).await;
-        sqlx::query("UPDATE conversations SET user_initiated = 'not-a-bool' WHERE id = 'decode-a'")
-            .execute(state.db.pool())
-            .await
-            .expect("corrupt persisted state");
-
-        let error = crate::api::chains::delete_chain_handler(
-            axum::extract::State(state),
-            axum::extract::Path("decode-a".to_string()),
-        )
-        .await
-        .expect_err("decode failure must not become idempotent success");
-
-        assert!(matches!(error, AppError::Internal(_)));
-    }
-
-    #[tokio::test]
-    async fn chain_delete_rejects_open_aggregates_without_cleanup() {
-        for (prefix, expected_error) in [("open-chain", "target_unavailable")] {
-            let state = make_test_state().await;
-            let root_id = format!("{prefix}-a");
-            let leaf_id = format!("{prefix}-b");
-            build_chain_for_test(&state, &[&root_id, &leaf_id]).await;
-            let root_scope = conversation_scope(&state, &root_id).await;
-            let _ = state
-                .runtime
-                .bash_handles()
-                .get_or_create(&root_scope)
-                .await;
-
-            let error = crate::api::chains::delete_chain_handler(
-                axum::extract::State(state.clone()),
-                axum::extract::Path(root_id.clone()),
-            )
-            .await
-            .expect_err("chain admission must reject delete");
-            assert!(matches!(
-                error,
-                AppError::Conflict(detail) if detail.error_type == expected_error
-            ));
-            assert!(state.db.get_conversation(&root_id).await.is_ok());
-            assert!(state.db.get_conversation(&leaf_id).await.is_ok());
-            assert!(
-                state
-                    .runtime
-                    .bash_handles()
-                    .reserve_spawn(&root_scope)
-                    .await
-                    .is_ok(),
-                "rejected chain delete must not start resource cleanup"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn chain_rejects_coordinator_role_in_ordinary_aggregate_before_delete() {
         let state = make_test_state().await;
@@ -15740,177 +14722,6 @@ pub(crate) mod hard_delete_cascade_tests {
         .is_err());
         assert!(!state.db.get_conversation("ca-a").await.unwrap().archived);
         assert!(!state.db.get_conversation("ca-b").await.unwrap().archived);
-    }
-
-    /// If any member of a chain is busy, `delete_chain_handler` refuses
-    /// the whole operation up-front — no rows removed.
-    #[tokio::test]
-    async fn chain_delete_refuses_if_any_member_busy() {
-        let state = make_test_state().await;
-        build_chain_for_test(&state, &["cb-a", "cb-b"]).await;
-        mark_chain_history(&state, "cb-a").await;
-        state
-            .db
-            .update_conversation_state("cb-b", &ConvState::LlmRequesting { attempt: 0 })
-            .await
-            .expect("set busy");
-
-        let err = crate::api::chains::delete_chain_handler(
-            axum::extract::State(state.clone()),
-            axum::extract::Path("cb-a".to_string()),
-        )
-        .await
-        .expect_err("must refuse while busy");
-        match err {
-            AppError::Conflict(detail) => assert_eq!(detail.error_type, "cancel_first"),
-            other => panic!("expected 409, got {other:?}"),
-        }
-
-        // Both rows still present.
-        assert!(state.db.get_conversation("cb-a").await.is_ok());
-        assert!(state.db.get_conversation("cb-b").await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn hard_delete_rejects_server_overload_retry() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-overload-delete", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let now = chrono::Utc::now();
-        let retrying = ConvState::ServerOverloadRetrying {
-            retry: phoenix_core::domain::sm_state::ServerOverloadRetry {
-                target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
-                phase: phoenix_core::domain::sm_state::ServerOverloadPhase::Waiting {
-                    retry_at: now + chrono::Duration::seconds(4),
-                },
-                attempt: 2,
-                started_at: now,
-                deadline_at: now + chrono::Duration::seconds(120),
-
-                logical_request_id: "logical-request".to_string(),
-                model_id: "test-model".to_string(),
-            },
-        };
-        state
-            .db
-            .update_conversation_state("c-overload-delete", &retrying)
-            .await
-            .expect("set overload retry");
-
-        let error = run_hard_delete_cascade(&state, "c-overload-delete")
-            .await
-            .expect_err("overload retry must remain owned");
-
-        assert!(matches!(
-            error,
-            AppError::Conflict(detail) if detail.error_type == "cancel_first"
-        ));
-        assert!(state.db.get_conversation("c-overload-delete").await.is_ok());
-    }
-
-    /// Archive cascade rejects a busy conversation with the same
-    /// `cancel_first` 409 as hard-delete, leaves the row unarchived,
-    /// then succeeds once the conversation settles to idle.
-    #[tokio::test]
-    async fn archive_rejects_busy_with_409_then_succeeds() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-arc-1", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-
-        state
-            .db
-            .update_conversation_state("c-arc-1", &ConvState::LlmRequesting { attempt: 0 })
-            .await
-            .expect("set busy");
-
-        let err = run_archive_cascade(&state, "c-arc-1")
-            .await
-            .expect_err("must reject while busy");
-        match err {
-            AppError::Conflict(detail) => {
-                assert_eq!(detail.error_type, "cancel_first");
-                assert!(detail.error.contains("Cancel"));
-            }
-            other => panic!("expected 409 Conflict, got {other:?}"),
-        }
-
-        let conv = state
-            .db
-            .get_conversation("c-arc-1")
-            .await
-            .expect("row still present");
-        assert!(
-            !conv.archived,
-            "archived flag must NOT be set after refused archive"
-        );
-
-        state
-            .db
-            .update_conversation_state("c-arc-1", &ConvState::Idle)
-            .await
-            .expect("settle");
-
-        run_archive_cascade(&state, "c-arc-1")
-            .await
-            .expect("archive");
-
-        let conv = state
-            .db
-            .get_conversation("c-arc-1")
-            .await
-            .expect("row preserved");
-        assert!(conv.archived, "archived flag must be set after archive");
-    }
-
-    #[tokio::test]
-    async fn archive_rejects_server_overload_retry() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-overload-archive", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let now = chrono::Utc::now();
-        let retrying = ConvState::ServerOverloadRetrying {
-            retry: phoenix_core::domain::sm_state::ServerOverloadRetry {
-                target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
-                phase: phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight,
-                attempt: 2,
-                started_at: now,
-                deadline_at: now + chrono::Duration::seconds(120),
-
-                logical_request_id: "logical-request".to_string(),
-                model_id: "test-model".to_string(),
-            },
-        };
-        state
-            .db
-            .update_conversation_state("c-overload-archive", &retrying)
-            .await
-            .expect("set overload retry");
-
-        let error = run_archive_cascade(&state, "c-overload-archive")
-            .await
-            .expect_err("overload retry must remain owned");
-
-        assert!(matches!(
-            error,
-            AppError::Conflict(detail) if detail.error_type == "cancel_first"
-        ));
-        assert!(
-            !state
-                .db
-                .get_conversation("c-overload-archive")
-                .await
-                .expect("row remains")
-                .archived
-        );
     }
 
     #[allow(clippy::too_many_lines)]
@@ -16084,80 +14895,6 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn archive_fences_unmaterialized_direct_turn() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-archive-turn", "archive", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        accept_unmaterialized_direct_turn(&state, "c-archive-turn").await;
-
-        run_archive_cascade(&state, "c-archive-turn")
-            .await
-            .expect("archive conversation with pending turn");
-
-        assert!(
-            state
-                .db
-                .get_conversation("c-archive-turn")
-                .await
-                .expect("conversation")
-                .archived
-        );
-        let discoverable = state
-            .db
-            .workflow_repository()
-            .list_discoverable_accepted_runtime_direct_turns(None, 10)
-            .await
-            .expect("discover turns");
-        assert!(discoverable.candidates.is_empty());
-    }
-
-    /// Archive cascade preserves the conversation row + messages (done-but-
-    /// keep-history) while running the same resource cleanup as hard-delete
-    /// — verified here via the bash registry, which the cascade must drop.
-    #[tokio::test]
-    async fn archive_sets_flag_and_drops_bash_registry() {
-        let state = make_test_state().await;
-        state
-            .db
-            .create_conversation("c-arc-2", "test", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let scope = conversation_scope(&state, "c-arc-2").await;
-        let _ = state.runtime.bash_handles().get_or_create(&scope).await;
-
-        run_archive_cascade(&state, "c-arc-2")
-            .await
-            .expect("archive");
-
-        let conv = state
-            .db
-            .get_conversation("c-arc-2")
-            .await
-            .expect("row preserved");
-        assert!(conv.archived, "archived flag must be set");
-
-        assert!(
-            state
-                .runtime
-                .bash_handles()
-                .owner_handles(&scope)
-                .await
-                .is_empty(),
-            "archive cascade must drain owned bash handles"
-        );
-        assert!(
-            matches!(
-                state.runtime.bash_handles().reserve_spawn(&scope).await,
-                Err(phoenix_tools::bash::BashHandleError::SpawnFenced)
-            ),
-            "archive cascade must preserve the teardown admission fence"
-        );
-    }
-
-    #[tokio::test]
     async fn archive_chain_handler_completes_one_aggregate_close() {
         let state = make_test_state().await;
         build_chain_for_test(&state, &["ca-a", "ca-b", "ca-c"]).await;
@@ -16246,193 +14983,6 @@ pub(crate) mod hard_delete_cascade_tests {
             assert!(
                 !conv.archived,
                 "{id} must NOT be archived after refused chain archive"
-            );
-        }
-    }
-
-    /// Build a 3-member Work-mode chain (A -> A2 -> A3) sharing a real git
-    /// worktree + branch on disk. Returns the tempdir guard (kept alive by
-    /// caller), the repo path, the worktree path, and the branch name so
-    /// the test can assert against the filesystem after a chain operation.
-    #[allow(clippy::too_many_lines)]
-    async fn build_workmode_chain_with_shared_worktree(
-        state: &AppState,
-        ids: &[&str; 3],
-    ) -> (
-        tempfile::TempDir,
-        std::path::PathBuf,
-        std::path::PathBuf,
-        String,
-    ) {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo).expect("repo dir");
-
-        // Initial commit so `git worktree add <path> <branch>` has a
-        // commit to base the new branch on.
-        crate::git_ops::run_git(&repo, &["init", "--initial-branch=main"]).expect("git init");
-        crate::git_ops::run_git(&repo, &["config", "user.email", "test@phoenix"])
-            .expect("git config email");
-        crate::git_ops::run_git(&repo, &["config", "user.name", "phoenix-test"])
-            .expect("git config name");
-        crate::git_ops::run_git(&repo, &["commit", "--allow-empty", "-m", "init"])
-            .expect("initial commit");
-
-        let branch = format!("task-{}", ids[0]);
-        let worktree = tmp.path().join("worktree");
-        crate::git_ops::run_git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &branch,
-                worktree.to_str().unwrap(),
-                "main",
-            ],
-        )
-        .expect("worktree add");
-
-        let project = state
-            .db
-            .find_or_create_project(repo.to_str().unwrap())
-            .await
-            .expect("project");
-        let mode = crate::db::ConvMode::Work {
-            branch_name: crate::db::NonEmptyString::new(branch.clone()).unwrap(),
-            worktree_path: crate::db::NonEmptyString::new(worktree.to_string_lossy().to_string())
-                .unwrap(),
-            base_branch: crate::db::NonEmptyString::new("main").unwrap(),
-            task_id: crate::db::NonEmptyString::new("00001").unwrap(),
-            task_title: crate::db::NonEmptyString::new("test chain").unwrap(),
-        };
-
-        let root_id = ids[0];
-        let root = state
-            .db
-            .create_conversation_with_project(
-                root_id,
-                &format!("slug-{root_id}"),
-                worktree.to_str().unwrap(),
-                true,
-                None,
-                None,
-                Some(&project.id),
-                &mode,
-                None,
-                None,
-                None,
-                crate::llm_language::LlmLanguage::default(),
-            )
-            .await
-            .expect("create root conv");
-        for pair in ids.windows(2) {
-            let predecessor_id = pair[0];
-            let id = pair[1];
-            let mut tx = state
-                .db
-                .pool()
-                .begin()
-                .await
-                .expect("begin continuation fixture");
-            sqlx::query("PRAGMA defer_foreign_keys = ON")
-                .execute(&mut *tx)
-                .await
-                .expect("defer fixture foreign keys");
-            sqlx::query(
-                "INSERT INTO product_continuation_reservations (
-                     predecessor_conversation_id, successor_conversation_id, product_conversation_id
-                 ) VALUES (?1, ?2, ?3)",
-            )
-            .bind(predecessor_id)
-            .bind(id)
-            .bind(root.product_conversation_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .expect("reserve continuation edge");
-            sqlx::query("UPDATE conversations SET continued_in_conv_id = ?1 WHERE id = ?2")
-                .bind(id)
-                .bind(predecessor_id)
-                .execute(&mut *tx)
-                .await
-                .expect("link");
-            sqlx::query(
-                "INSERT INTO conversations (
-                     id, product_conversation_id, slug, title, user_initiated,
-                     state, state_kind, state_updated_at, created_at, updated_at,
-                     archived, model, project_id, desired_base_branch,
-                     cm_kind, cm_task_id, cm_task_title, runtime_role, work_scope_id
-                 )
-                 SELECT ?1, product_conversation_id, ?2, ?3, 1,
-                        state, state_kind, ?4, ?4, ?4,
-                        0, model, project_id, desired_base_branch,
-                        cm_kind, cm_task_id, cm_task_title, 'user', work_scope_id
-                 FROM conversations WHERE id = ?5",
-            )
-            .bind(id)
-            .bind(format!("slug-{id}"))
-            .bind(format!("Title {id}"))
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(&root.id)
-            .execute(&mut *tx)
-            .await
-            .expect("create continuation member");
-            sqlx::query(
-                "DELETE FROM product_continuation_reservations
-                 WHERE predecessor_conversation_id = ?1",
-            )
-            .bind(predecessor_id)
-            .execute(&mut *tx)
-            .await
-            .expect("consume continuation reservation");
-            tx.commit().await.expect("commit continuation fixture");
-        }
-
-        (tmp, repo, worktree, branch)
-    }
-
-    /// Hard delete removes rows and runtime resources. The worktree, its
-    /// uncommitted files and its branch stay on disk.
-    #[tokio::test]
-    async fn delete_chain_keeps_worktree_files_and_branch() {
-        let state = make_test_state().await;
-        let ids = ["dc-a", "dc-a2", "dc-a3"];
-        let (_tmp, repo, worktree, branch) =
-            build_workmode_chain_with_shared_worktree(&state, &ids).await;
-
-        std::fs::write(worktree.join("uncommitted.txt"), "unsaved work").unwrap();
-        let root = state.db.get_conversation(ids[0]).await.expect("load root");
-        sqlx::query(
-            "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
-        )
-        .bind(root.product_conversation_id.as_str())
-        .execute(state.db.pool())
-        .await
-        .expect("mark chain history");
-
-        let _ = crate::api::chains::delete_chain_handler(
-            axum::extract::State(state.clone()),
-            axum::extract::Path("dc-a".to_string()),
-        )
-        .await
-        .expect("chain delete");
-
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-            "unsaved work"
-        );
-        assert!(
-            crate::git_ops::run_git(&worktree, &["status", "--porcelain"]).is_ok(),
-            "worktree must stay a usable checkout"
-        );
-        assert!(
-            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_ok(),
-            "shared task branch must survive chain delete"
-        );
-        for id in ids {
-            assert!(
-                state.db.get_conversation(id).await.is_err(),
-                "{id} row must be gone after chain delete"
             );
         }
     }
@@ -16555,9 +15105,14 @@ pub(crate) mod hard_delete_cascade_tests {
 
         // Delete the sub-agent. Its cascade resolves the shared scope; the
         // parent is a live sibling, so the scope is still owned → preserve.
-        run_hard_delete_cascade(&state, "sa-child")
-            .await
-            .expect("delete sub-agent");
+        let conv = state.db.get_conversation("sa-child").await.expect("load");
+        run_runtime_resource_cleanup_cascade(
+            &state.runtime,
+            &conv,
+            &std::collections::HashSet::from([conv.id.clone()]),
+        )
+        .await
+        .expect("cleanup");
 
         assert!(
             !state
@@ -16576,10 +15131,6 @@ pub(crate) mod hard_delete_cascade_tests {
                 .await
                 .is_ok(),
             "live parent must keep the shared scope open for new bash spawns"
-        );
-        assert!(
-            state.db.get_conversation("sa-child").await.is_err(),
-            "sub-agent row must be gone"
         );
         assert!(
             state.db.get_conversation("sa-parent").await.is_ok(),
@@ -16614,9 +15165,14 @@ pub(crate) mod hard_delete_cascade_tests {
         // The conversation being deleted is the only live owner. It still
         // reads non-terminal in the DB at cascade time, but it is excluded
         // from the enumeration, so the scope is NOT still owned → tear down.
-        run_hard_delete_cascade(&state, "solo")
-            .await
-            .expect("delete");
+        let conv = state.db.get_conversation("solo").await.expect("load");
+        run_runtime_resource_cleanup_cascade(
+            &state.runtime,
+            &conv,
+            &std::collections::HashSet::from([conv.id.clone()]),
+        )
+        .await
+        .expect("cleanup");
 
         assert!(
             state
@@ -16778,65 +15334,6 @@ pub(crate) mod hard_delete_cascade_tests {
             matches!(result, Err(AppError::Internal(_))),
             "an unreadable DB during the sibling-liveness lookup must fail the \
              cascade, not silently preserve-and-archive; got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn admitted_hard_delete_remains_owned_through_cascade_settlement() {
-        let state = make_test_state().await;
-        let origin = "admitted-hard-delete-origin";
-        state
-            .db
-            .create_conversation(origin, origin, "/tmp", false, None, None)
-            .await
-            .expect("create origin");
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        state
-            .runtime
-            .install_hard_delete_barrier(Arc::clone(&barrier))
-            .await;
-
-        let cascade = {
-            let state = state.clone();
-            tokio::spawn(async move { run_hard_delete_cascade(&state, origin).await })
-        };
-        barrier.wait().await;
-        state
-            .runtime
-            .signal_fatal_local_authority("test_hard_delete_cascade");
-        assert_eq!(
-            state.runtime.fatal_authority_owners_at_first_close(),
-            Some(1)
-        );
-        barrier.wait().await;
-
-        cascade.await.unwrap().expect("admitted cascade settles");
-        assert!(state.db.get_conversation(origin).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn hard_delete_stops_after_fatal_authority_loss() {
-        let state = make_test_state().await;
-        let origin = "fatal-hard-delete-origin";
-        state
-            .db
-            .create_conversation(origin, origin, "/tmp", false, None, None)
-            .await
-            .expect("create origin");
-        state
-            .runtime
-            .signal_fatal_local_authority("test_hard_delete_admission");
-
-        let result = run_hard_delete_cascade(&state, origin).await;
-
-        assert!(matches!(
-            result,
-            Err(AppError::Internal(message))
-                if message.contains("fatal local authority loss")
-        ));
-        assert!(
-            state.db.get_conversation(origin).await.is_ok(),
-            "rejected admission must stop before deleting the conversation row"
         );
     }
 }
@@ -17078,6 +15575,22 @@ mod regenerate_conversation_name_tests {
                 "obsolete route was registered: {method} {uri}"
             );
         }
+        // Clients read 404 here as "already deleted" and drop their copy.
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/chains/old")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 
     #[tokio::test]

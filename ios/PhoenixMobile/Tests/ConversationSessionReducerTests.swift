@@ -232,8 +232,7 @@ final class ConversationSessionReducerTests: XCTestCase {
     func testWhatWasOpenedInAStreamingReplyMovesToItsMessageOrIsDropped() throws {
         let expansion = MarkdownExpansion.shared
         let session = makeSession()
-        let row = MarkdownRowID(content: 0, ordinal: 0)
-        func key(_ id: String) -> MarkdownExpansion.Key { .init(messageID: id, blockIndex: 0, row: row) }
+        func key(_ id: String) -> MarkdownExpansion.Key { .init(messageID: id, number: 0) }
         func isOpen(_ id: String) -> Bool { expansion.isOpen(key(id), by: false) }
         func stream(_ request: String, _ seq: Int64) {
             session.receive(.token(seq: seq, text: "a", requestId: request))

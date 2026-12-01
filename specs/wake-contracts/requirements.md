@@ -81,10 +81,7 @@ omitted from provider prompts unless `display_data.adopted` is explicitly true.
 Accepted historical results SHALL remain ordinary prompt history; this policy
 SHALL NOT adopt an unaccepted result or create a new wake execution capability.
 
-Preservation by the retirement migration SHALL NOT prevent explicit permanent
-Delete from removing solely-owned historical wake workflows and their child rows
-under `specs/bedrock/requirements.md` REQ-BED-031B. Retirement itself SHALL NOT purge
-those rows.
+Retirement itself SHALL NOT purge historical wake workflows or their child rows.
 
 Wake retirement SHALL NOT replace direct-turn, child, tool, shared-`WorkScope`,
 or lifecycle settlement machinery. Ordinary Bash `peek`, `wait`, and `kill`, tmux

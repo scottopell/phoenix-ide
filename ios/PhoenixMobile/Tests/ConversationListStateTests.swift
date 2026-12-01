@@ -149,6 +149,22 @@ final class ConversationListStateTests: XCTestCase {
         XCTAssertEqual(try target(archived: nil), "pc-idle")
     }
 
+    func testOnlyAnOpenConversationCanBeClosedFromItsRow() throws {
+        func offers(
+            archived: Bool?, _ action: ProductConversationCloseAction?, coordinator: Bool = false
+        ) throws -> Bool {
+            var conversation = try XCTUnwrap(FixtureListRow.all.first).conversation
+            conversation.archived = archived
+            conversation.product_close_action = action
+            return ConversationListView.offersClose(for: conversation, isCoordinator: coordinator)
+        }
+        XCTAssertTrue(try offers(archived: false, .available))
+        XCTAssertTrue(try offers(archived: nil, .available))
+        XCTAssertFalse(try offers(archived: true, .available))
+        XCTAssertFalse(try offers(archived: false, nil))
+        XCTAssertFalse(try offers(archived: false, .available, coordinator: true))
+    }
+
     // MARK: - Appearance
 
     func testEveryIndicatorHasADistinctSilhouette() throws {

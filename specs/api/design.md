@@ -244,11 +244,9 @@ Response 200:
 }
 ```
 
-Both are terminal lifecycle transitions and both run the
-resource-cleanup cascade (REQ-BED-032). Archive preserves the DB row
-and message history for retrospection; delete removes them via SQLite
-`ON DELETE CASCADE`. There is no `unarchive` — archive is not
-reversible (see REQ-API-006 / REQ-BED-032 rationale).
+Archive closes the conversation into History and preserves its rows and
+messages. Delete discards a conversation whose creation never finished and
+refuses every other one (REQ-BED-031B). There is no `unarchive`.
 
 ### Rename (REQ-API-006)
 

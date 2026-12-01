@@ -107,6 +107,10 @@ const KNOWN_DIFFERENCES: &[&str] = &[
     "unreferenced-note-with-list-first",
     "unreferenced-note-that-refers",
     "unreferenced-note-beside-referenced",
+    "unreferenced-note-in-quote",
+    "unreferenced-note-first-in-quote",
+    "unreferenced-note-after-blocks-in-disclosure",
+    "reference-in-a-hidden-repeated-note",
 ];
 
 fn text(text: &Text) -> Value {

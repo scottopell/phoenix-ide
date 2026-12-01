@@ -236,18 +236,6 @@ final class AppModelProductConversationTests: XCTestCase {
         XCTAssertNil(model.aggregateReconciliationId)
     }
 
-    func testProductConversationDeleteOutcomeCarriesEveryAuthoritativeMember() throws {
-        let response = try JSONDecoder().decode(
-            PhoenixAPI.ProductConversationDeleteResponse.self,
-            from: Data("""
-            {"success":true,"outcome":{"type":"deleted","deleted_conversation_ids":["root","agent"]}}
-            """.utf8))
-
-        XCTAssertEqual(
-            response.outcome,
-            .deleted(conversationIds: ["root", "agent"]))
-    }
-
     func testForegroundRestoreDefersReconciliationUntilStreamIsReady() {
         let model = AppModel()
         model.installAPIForTesting()
@@ -1064,38 +1052,6 @@ final class AppModelProductConversationTests: XCTestCase {
 
         XCTAssertFalse(tracker.isCurrent(productA, productConversationId: "product-a"))
         XCTAssertTrue(tracker.isCurrent(productB, productConversationId: "product-b"))
-    }
-
-    func testLegacyCachedHistoryResolvesCanonicalRootBeforeDelete() async throws {
-        let legacy = conversation(id: "latest", aggregateId: "product", archived: true)
-        var fetchedReferences: [String] = []
-
-        let root = try await AppModel.resolveProductHistoryRoot(
-            conversation: legacy,
-            fetch: { reference in
-                fetchedReferences.append(reference)
-                return self.historySnapshot(aggregateId: "product", segments: [])
-            })
-
-        XCTAssertEqual(root, "root")
-        XCTAssertEqual(fetchedReferences, ["latest"])
-    }
-
-    func testPersistedHistoryRootSkipsCanonicalLookupBeforeDelete() async throws {
-        let migrated = conversation(
-            id: "latest",
-            aggregateId: "product",
-            archived: true,
-            chainRootId: "persisted-root")
-
-        let root = try await AppModel.resolveProductHistoryRoot(
-            conversation: migrated,
-            fetch: { _ in
-                XCTFail("A persisted canonical root must not be looked up again")
-                throw APIError.invalidURL
-            })
-
-        XCTAssertEqual(root, "persisted-root")
     }
 
     func testProductHistoryHandoffDisplaySummaryCoversBothKinds() {

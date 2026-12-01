@@ -80,8 +80,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 iOS vNext first establishes an independent deterministic native fixture
 harness, then migrates the client to the shipped ProductConversation REST
 aggregate while preserving ordinary transcript-row sessions as the sole owners
-of live SSE, cache, reducer, and outbox behavior. Permanent delete,
-follow-up/source retrieval, grounding, and comments are later capabilities and
+of live SSE, cache, reducer, and outbox behavior. Follow-up/source retrieval, grounding, and comments are later capabilities and
 do not block that migration.
 
 | Section | Status | Task |

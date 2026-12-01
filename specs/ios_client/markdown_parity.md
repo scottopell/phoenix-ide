@@ -42,7 +42,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | File paths | open the file viewer | CM "preserves local file-path viewer behavior"; MC "opens a dot-relative Markdown file href through the conversation file viewer" | text: no viewer (REQ-IOS-019 deferred) | - |
 | References | full, collapsed, shortcut; first definition wins | CM "resolves full, collapsed, and shortcut reference links without promoting shared image definitions"; IN "uses source-order first wins and keeps definition node identity" | same | golden |
 | Unused definition | hidden | rendered | hidden, as on the web | golden |
-| Footnotes | superscript links, one "Footnotes" section, first definition wins | MC "keeps finalized agent message footnotes enabled when GFM syntax is present"; SD "couples cross-code late footnotes with global order, duplicate refs, first definition wins and one footer" | the same: number, notes at the end | golden |
+| Footnotes | superscript links, one "Footnotes" section, first definition wins | MC "keeps finalized agent message footnotes enabled when GFM syntax is present"; SD "couples cross-code late footnotes with global order, duplicate refs, first definition wins and one footer" | the same for a note that is referred to; one that is not is shown where it stands (see below) | shared vectors, golden |
 | Undefined footnote | literal `[^9]` | rendered | same | golden |
 | Remote image | loaded | MC "keeps finalized agent remote Markdown image URLs unchanged" | alt text, link, never loaded (REQ-IOS-010) | structural |
 | Local and screenshot images | via `/preview` | MC "renders finalized agent local Markdown images through the preview allowlist path", "renders finalized browser screenshot attachment images through the bounded preview path" | alt text | - |
@@ -99,8 +99,6 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
   VoiceOver stop, without its links.
 - A row is drawn again when it is no longer the last one, so a selection in the last
   row, made while the reply arrives, is lost.
-- Of what was opened in a reply that is arriving, a disclosure with an empty summary is
-  closed again when the reply is finished.
 
 ## Known parser differences
 
@@ -138,8 +136,13 @@ Footnotes:
   natively, its first text after `[^label]:` (ADR-339; `lone-unreferenced-note`,
   `unreferenced-note-in-item`, `unreferenced-note-with-list-first`,
   `unreferenced-note-that-refers`, `unreferenced-note-beside-referenced`,
-  `note-before-paren-image`, `note-before-paren-escaped`, `disclosure-62`). A
-  reference inside such a note does not count. A later definition of a label that
+  `note-before-paren-image`, `note-before-paren-escaped`, `disclosure-62`,
+  `unreferenced-note-in-quote`, `unreferenced-note-first-in-quote`,
+  `unreferenced-note-after-blocks-in-disclosure`,
+  `reference-in-a-hidden-repeated-note`). A
+  reference inside such a note does not count. While a
+  message arrives, a reference that comes later moves its note to the end, and a
+  repeated definition of that label disappears. A later definition of a label that
   is referred to is hidden on both.
 - Text: a label with spaces is a note natively, and never one
   on the web. There the line is ordinary text, unless it is a whole, valid link

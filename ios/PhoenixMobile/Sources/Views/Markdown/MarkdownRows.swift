@@ -57,6 +57,9 @@ struct MarkdownRow: Equatable, Identifiable, Sendable {
     var id: MarkdownRowID
     var containers: [MarkdownContainer]
     var kind: Kind
+    /// For a summary, how many disclosures of the message come before it. What else
+    /// arrives does not change it, as it can change a `block_index`.
+    var disclosure: Int?
     /// For a row in a disclosure's body, the position of its summary's row.
     var summary: Int?
 
@@ -78,9 +81,11 @@ struct MarkdownContent: Equatable, Sendable {
     /// Where the footnotes begin in `rows`, when there are any.
     var notesStart: Int?
     var nextBlockIndex: UInt32
+    var nextDisclosure: Int
 
-    init(ordinal: Int, document: MarkdownDocument) {
+    init(ordinal: Int, document: MarkdownDocument, firstDisclosure: Int = 0) {
         self.ordinal = ordinal
+        nextDisclosure = firstDisclosure
         nextBlockIndex = document.nextBlockIndex
         rows = []
         for block in document.blocks {
@@ -116,6 +121,8 @@ struct MarkdownContent: Equatable, Sendable {
         case .details(let open, let text, let blocks):
             let position = rows.count
             add(.summary(text, open: open), containers + [.details(starts: true)])
+            rows[position].disclosure = nextDisclosure
+            nextDisclosure += 1
             let body = continued(containers) + [.details(starts: false)]
             for block in blocks { append(block, in: body) }
             for row in rows.indices.dropFirst(position + 1) { rows[row].summary = position }
@@ -157,11 +164,13 @@ enum MarkdownMessage {
         let source: String
         let ordinal: Int
         let first: UInt32
+        let firstDisclosure: Int
 
-        init(_ source: String, _ ordinal: Int, _ first: UInt32) {
+        init(_ source: String, _ ordinal: Int, _ first: UInt32, _ firstDisclosure: Int) {
             self.source = source
             self.ordinal = ordinal
             self.first = first
+            self.firstDisclosure = firstDisclosure
         }
 
         override var hash: Int { source.hashValue ^ ordinal ^ Int(first) }
@@ -171,6 +180,7 @@ enum MarkdownMessage {
             // Swift compares strings by canonical equivalence, and equivalent
             // sources differ in their UTF-16 offsets.
             return ordinal == other.ordinal && first == other.first
+                && firstDisclosure == other.firstDisclosure
                 && source.utf8.elementsEqual(other.source.utf8)
         }
     }
@@ -208,23 +218,27 @@ enum MarkdownMessage {
     @MainActor
     static func contents(_ sources: [(ordinal: Int, source: String)]) -> [MarkdownContent] {
         var next: UInt32 = 0
+        var disclosure = 0
         return sources.map { ordinal, source in
-            let content = content(source, ordinal: ordinal, firstBlockIndex: next)
+            let content = content(
+                source, ordinal: ordinal, firstBlockIndex: next, firstDisclosure: disclosure)
             next = content.nextBlockIndex
+            disclosure = content.nextDisclosure
             return content
         }
     }
 
     @MainActor
     private static func content(
-        _ source: String, ordinal: Int, firstBlockIndex: UInt32
+        _ source: String, ordinal: Int, firstBlockIndex: UInt32, firstDisclosure: Int
     ) -> MarkdownContent {
-        let key = Key(source, ordinal, firstBlockIndex)
+        let key = Key(source, ordinal, firstBlockIndex, firstDisclosure)
         if let hit = cache.object(forKey: key) { return hit.content }
         parseCount += 1
         let content = MarkdownContent(
             ordinal: ordinal,
-            document: MarkdownParser.parse(source, firstBlockIndex: firstBlockIndex))
+            document: MarkdownParser.parse(source, firstBlockIndex: firstBlockIndex),
+            firstDisclosure: firstDisclosure)
         cache.setObject(Value(content), forKey: key, cost: cost(source, content))
         return content
     }
