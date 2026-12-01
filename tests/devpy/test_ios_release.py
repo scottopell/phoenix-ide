@@ -534,6 +534,33 @@ class XcodebuildTests(unittest.TestCase):
             self.run_fake("sleep 60 & echo $! >&2; exit 0")
         self.assertLess(time.monotonic() - start, 30)
 
+    def test_output_that_cannot_be_shown_fails_the_run_without_hanging_it(self):
+        def broken(*_, **__):
+            raise BrokenPipeError("closed")
+
+        # More than a pipe holds, so a reader that stopped would hang the command.
+        command = ["/bin/sh", "-c", "i=0; while [ $i -lt 4000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"]
+        with self.assertRaisesRegex(release.ReleaseError, "could not be shown: closed"):
+            release.supervise(command, broken)
+
+    def test_a_group_that_is_already_gone_does_not_hide_why_we_stopped(self):
+        for gone in (ProcessLookupError, PermissionError):
+            real, calls = release.subprocess.Popen.wait, []
+
+            def wait(process, timeout=None):
+                calls.append(timeout)
+                if len(calls) == 1:
+                    raise SystemExit(143)
+                return real(process, timeout)
+
+            with self.subTest(gone), mock.patch.object(release.subprocess.Popen, "wait", wait), \
+                    mock.patch.object(release.os, "killpg", side_effect=gone), self.assertRaises(SystemExit):
+                release.supervise(["/bin/sh", "-c", "exit 0"])
+
+    def test_a_step_outlasts_the_command_it_stops(self):
+        default = release.supervise.__defaults__[1]
+        self.assertGreater(release.STEP_GRACE, 2 * default)
+
     def test_being_stopped_stops_the_whole_group(self):
         with tempfile.TemporaryDirectory() as directory:
             pid_file = Path(directory) / "pid"
@@ -580,7 +607,8 @@ class LocalTests(unittest.TestCase):
             if name in fails:
                 raise release.ReleaseError(f"{name} failed")
 
-        def supervise(command, env, **_):
+        def supervise(command, env, grace, **_):
+            self.assertEqual(grace, release.STEP_GRACE)
             step = command[3]
             self.assertEqual(Path(command[2]).parts[-3:], ("source", "scripts", "ios_release.py"))
             events.append((step, sorted(set(KEY) & set(env)), "CARGO_TARGET_DIR" in env))
@@ -641,12 +669,41 @@ class LocalTests(unittest.TestCase):
     def test_a_main_that_moved_during_the_tests_is_not_shipped(self):
         events, error, kept = self.local(fails=("head",))
         self.assertEqual(events[-1], "head")
+        self.assertNotIn("ios_release.py upload", error)
         self.assertEqual(kept, ["PhoenixMobile.xcarchive"])
 
     def test_a_failed_upload_keeps_the_archive_and_says_how_to_go_on(self):
         _, error, kept = self.local(fails=("upload",))
         self.assertEqual(kept, ["PhoenixMobile.xcarchive"])
-        self.assertRegex(error, r"ios_release.py upload \S+/PhoenixMobile.xcarchive")
+        self.assertRegex(error, rf"APPLE_TEAM_ID={TEAM} python3 scripts/ios_release.py upload \S+/PhoenixMobile.xcarchive")
+
+    def test_removing_the_checkout_leaves_every_other_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "repo"
+            identity = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]
+
+            def git(*arguments, cwd=root):
+                return release.subprocess.run(
+                    ["git", *identity, *arguments], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+            root.mkdir()
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "x")
+            for name in ("missing", "present", "source"):
+                git("worktree", "add", "-q", "--detach", str(root.parent / name))
+            missing = root.parent / "missing"
+            (missing / "staged").write_text("only in the index")
+            git("add", "staged", cwd=missing)
+            missing.rename(root.parent / "elsewhere")
+            with mock.patch.object(release, "ROOT", root):
+                release.remove_checkout(root.parent / "source")
+            self.assertEqual(sorted(p.name for p in (root / ".git/worktrees").iterdir()), ["missing", "present"])
+            (root.parent / "elsewhere").rename(missing)
+            self.assertIn("A  staged", git("status", "--porcelain", cwd=missing))
+
+    def test_nothing_prunes_worktrees(self):
+        source = (ROOT / "scripts/ios_release.py").read_text()
+        self.assertNotIn('"prune"', source)
 
     def test_a_real_new_checkout_has_no_ignored_or_edited_files(self):
         with tempfile.TemporaryDirectory() as directory:

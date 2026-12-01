@@ -21,6 +21,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -73,6 +74,7 @@ DEBUG_MARKERS = (b"FixtureAppLaunch", b"FixtureScenario", b"-ui-testing-reset")
 # Export runs rsync by name against Apple's own: a MacPorts or Homebrew one first in PATH breaks it.
 XCODE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 READ_AFTER_EXIT = 5
+STEP_GRACE = 180  # a step first stops its own command, for up to 60, then deletes its simulator
 RELEASES = Path.home() / "Library/Developer/PhoenixReleases"
 
 
@@ -87,12 +89,22 @@ def run(command, **options):
         raise ReleaseError(f"{command[0]} {command[1]} failed: {error}") from error
 
 
-def supervise(command, on_line=None, **options):
+def supervise(command, on_line=None, grace=30, **options):
     """Run a command in a process group of its own, and take the group down with us."""
     reading = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "errors": "replace"}
     process = subprocess.Popen(
         command, start_new_session=True, **(reading if on_line else {}), **options)
-    reader = threading.Thread(target=lambda: [on_line(line) for line in process.stdout], daemon=True)
+    failures = []
+
+    def read():
+        for line in process.stdout:  # to the end whatever happens: a full pipe would hang the command
+            try:
+                if not failures:
+                    on_line(line)
+            except Exception as error:
+                failures.append(error)
+
+    reader = threading.Thread(target=read, daemon=True)
     try:
         if on_line:
             reader.start()
@@ -101,17 +113,20 @@ def supervise(command, on_line=None, **options):
         for kill in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(process.pid, kill)
-                process.wait(timeout=30)
+            except (ProcessLookupError, PermissionError):  # gone, or only a zombie is left
+                pass
+            try:
+                process.wait(timeout=grace)
                 break
             except subprocess.TimeoutExpired:
                 continue
-            except ProcessLookupError:
-                break
         raise
     if on_line:
         reader.join(timeout=READ_AFTER_EXIT)  # a process it left behind can hold the pipe open
         if not reader.is_alive():
             process.stdout.close()
+        if failures:
+            raise ReleaseError(f"the output of {command[0]} could not be shown: {failures[0]}") from failures[0]
     return process.returncode
 
 
@@ -692,8 +707,15 @@ def step(source, command, target, keep_key=False):
         if name != "CARGO_TARGET_DIR" and (keep_key or name not in KEY_VARIABLES)
     }
     script = source / "scripts/ios_release.py"
-    if supervise([sys.executable, "-I", str(script), command, str(target)], env=environment):
+    if supervise([sys.executable, "-I", str(script), command, str(target)], env=environment, grace=STEP_GRACE):
         raise ReleaseError(f"{command} failed, see above")
+
+
+def remove_checkout(source):
+    """Never `git worktree prune`: it also drops the record, index and reflog of every other
+    worktree that is missing at the moment."""
+    shutil.rmtree(source, ignore_errors=True)
+    subprocess.run(["git", "worktree", "remove", "--force", str(source)], cwd=ROOT, capture_output=True)
 
 
 def local(mode):
@@ -704,7 +726,8 @@ def local(mode):
     """
     if mode not in ("validate", "upload"):
         raise ReleaseError("local takes validate or upload")
-    if not re.fullmatch(r"[A-Z0-9]{10}", os.environ.get("APPLE_TEAM_ID", "")):
+    team = os.environ.get("APPLE_TEAM_ID", "")
+    if not re.fullmatch(r"[A-Z0-9]{10}", team):
         raise ReleaseError("APPLE_TEAM_ID must be the 10-character team ID")  # before a long build
     sha = git_output("rev-parse", "HEAD").strip()
     gate(sha)
@@ -716,18 +739,16 @@ def local(mode):
         step(source, "test", directory / "DerivedData")
         step(source, "archive", path)
         print(f"archive kept at {path}")
+        require_head(sha)
         try:
-            require_head(sha)
             step(source, mode, path, keep_key=True)
         except ReleaseError as error:
             raise ReleaseError(
                 f"{error}\nTo go on from the archive, which skips the gate and the tests:\n"
-                f"  python3 scripts/ios_release.py {mode} {path}") from error
+                f"  APPLE_TEAM_ID={team} python3 scripts/ios_release.py {mode} {shlex.quote(str(path))}") from error
     finally:
-        subprocess.run(["git", "worktree", "remove", "--force", str(source)], cwd=ROOT, capture_output=True)
-        for folder in (source, directory / "DerivedData"):
-            shutil.rmtree(folder, ignore_errors=True)
-        subprocess.run(["git", "worktree", "prune"], cwd=ROOT, capture_output=True)
+        remove_checkout(source)
+        shutil.rmtree(directory / "DerivedData", ignore_errors=True)
         if not path.exists():
             shutil.rmtree(directory, ignore_errors=True)
     print(f"built from {sha}; for What to Test, run: ios_release.py notes SHA_OF_THE_LAST_BUILD")

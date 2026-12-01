@@ -105,8 +105,9 @@ It requires the head of `main` and a passing iOS CI run for the same sources, an
 from a new checkout of that commit, so this one can change meanwhile. It runs the unit
 and fixture UI tests on a simulator it creates and deletes, which needs the simulator of
 Xcode's iOS SDK installed, then archives, checks, signs, checks again and uploads. The
-archive stays in `~/Library/Developer/PhoenixReleases`; a failure after it prints the
-command that goes on from there. `local validate` stops before the
+archive stays in `~/Library/Developer/PhoenixReleases`, and a failure to sign or upload it
+prints the command that goes on from there. Nothing deletes these archives: they
+accumulate until you do. `local validate` stops before the
 upload. App Store Connect's "What to Test" is typed there, not uploaded; this prints a
 draft from the commits since the last build:
 
