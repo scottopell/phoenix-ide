@@ -18,6 +18,8 @@ enum MarkdownShown {
             case .source(let content): ["source", text(content)]
             case .footnotes(let notes):
                 ["footnotes", notes.map { [$0.number, Self.blocks($0.blocks)] as [Any] }]
+            case .details(let open, let summary, let inner):
+                ["details", open ? "open" : "closed", text(summary), Self.blocks(inner)]
             }
         }
     }

@@ -37,7 +37,7 @@ struct MarkdownMetrics: Hashable {
 /// What a text is, as far as its look is concerned.
 struct MarkdownRole: Hashable {
     enum Kind: Hashable {
-        case body, heading(Int), code, cell, headerCell
+        case body, heading(Int), code, cell, headerCell, summary
     }
 
     var kind: Kind
@@ -46,7 +46,7 @@ struct MarkdownRole: Hashable {
 
     func fontSize(_ metrics: MarkdownMetrics) -> CGFloat {
         switch kind {
-        case .body: metrics.body
+        case .body, .summary: metrics.body
         case .heading(1): metrics.rem(24)
         case .heading(2): metrics.rem(20.8)
         case .heading(3): metrics.rem(18.4)
@@ -59,7 +59,7 @@ struct MarkdownRole: Hashable {
 
     var weight: UIFont.Weight {
         switch kind {
-        case .heading, .headerCell: .semibold
+        case .heading, .headerCell, .summary: .semibold
         case .body, .code, .cell: .regular
         }
     }

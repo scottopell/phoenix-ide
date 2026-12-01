@@ -19,6 +19,10 @@ impl Marks {
         }
     }
 
+    pub(crate) fn take(&mut self) -> Option<char> {
+        self.unused.pop()
+    }
+
     /// Goes between what the parser would read as one construct.
     pub(crate) fn separator(&mut self) -> Option<char> {
         self.separator = self.separator.or_else(|| self.unused.pop());

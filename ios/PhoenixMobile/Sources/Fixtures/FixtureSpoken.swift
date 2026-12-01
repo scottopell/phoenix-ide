@@ -77,6 +77,18 @@ struct FixtureSpokenPanel: View {
         - | H |
           |---|
           | v |
+
+        <details><summary>Summary of it</summary>
+
+        not shown
+
+        </details>
+
+        <details open><summary>See [that](https://x.y/i) first</summary>
+
+        shown
+
+        </details>
         """
 
     var body: some View {

@@ -41,7 +41,7 @@ fn check(block: Block, expected: &[Vec<u8>]) {
         blocks: vec![block],
         next_block_index: 0x0403_0201,
     };
-    let expected = [vec![1, 1, 2, 3, 4], word(1), expected.concat()].concat();
+    let expected = [vec![2, 1, 2, 3, 4], word(1), expected.concat()].concat();
     assert_eq!(encode::document(&document), expected);
 }
 
@@ -132,6 +132,16 @@ fn every_block_is_laid_out_as_stated() {
             [word(0x0102_0304), word(1), vec![0], bytes()].concat(),
         ],
     );
+    for (open, flag) in [(false, 0), (true, 1)] {
+        let summary = text("s", Some(0));
+        let details = Block::Details {
+            open,
+            summary,
+            blocks: vec![Block::Rule],
+        };
+        let head = [vec![9, flag], plain("s", Some(0))].concat();
+        check(details, &[head, word(1), vec![6]]);
+    }
 }
 
 #[test]
@@ -244,6 +254,14 @@ fn shown(blocks: &[Block]) -> Vec<Value> {
                     .map(|note| json!([note.number, shown(&note.blocks)]))
                     .collect();
                 json!(["footnotes", notes])
+            }
+            Block::Details {
+                open,
+                summary,
+                blocks: inner,
+            } => {
+                let open = if *open { "open" } else { "closed" };
+                json!(["details", open, shown_text(summary), shown(inner)])
             }
         })
         .collect()
