@@ -21,7 +21,12 @@ const ARCHIVED_REUSE_MS = 60_000;
 
 /** A poll may reuse archived rows; every other refresh reads them. */
 type RefreshKind = 'poll' | 'full';
-interface LoadedRows { activeIds: ReadonlySet<string>; archived: Conversation[]; archivedAt: number }
+interface LoadedRows {
+  activeIds: ReadonlySet<string>;
+  archived: Conversation[];
+  /** When the archived answer arrived; null when a poll may not reuse it. */
+  archivedAt: number | null;
+}
 const AGGREGATE_EVENT_RETRY_MAX_MS = 30_000;
 
 /** The list carries the Coordinator beside its rows; both are authoritative. */
@@ -175,25 +180,27 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     return f.__refreshPendingPromise!;
   }
   f.__refreshInFlight = true;
+  // Survives a failed or offline full refresh, so a later poll completes it.
+  if (kind === 'full' && f.__refreshLoaded) f.__refreshLoaded = { ...f.__refreshLoaded, archivedAt: null };
   try {
-    try {
-      const cached = await cacheDB.getAllConversations();
-      if (cached.length > 0) {
-        store.upsertSnapshots(cached);
+    // The cache can hold older reused rows, so it only seeds a store no read has filled.
+    if (!f.__refreshLoaded) {
+      try {
+        const cached = await cacheDB.getAllConversations();
+        if (cached.length > 0) {
+          store.upsertSnapshots(cached);
+        }
+      } catch {
+        // Cache failures are non-fatal — we'll fall through to network.
       }
-    } catch {
-      // Cache failures are non-fatal — we'll fall through to network.
     }
 
     if (!navigator.onLine) return;
 
-    const { freshActive, freshArchived, archivedRead } = await loadRows(kind, f.__refreshLoaded);
-    const loadedAt = archivedRead ? Date.now() : f.__refreshLoaded!.archivedAt;
+    const { freshActive, freshArchived, archivedRead, loaded } = await loadRows(f.__refreshLoaded);
     store.upsertSnapshots(freshActive, { allowEqualTimestampSlugMove: true });
     if (archivedRead) store.upsertSnapshots(freshArchived, { allowEqualTimestampSlugMove: true });
-    f.__refreshLoaded = {
-      activeIds: new Set(freshActive.map((row) => row.id)), archived: freshArchived, archivedAt: loadedAt,
-    };
+    f.__refreshLoaded = loaded;
     try {
       await cacheDB.syncConversations([...freshActive, ...freshArchived]);
     } catch {
@@ -224,28 +231,40 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
 }
 
 /**
- * A chat that is archived leaves the active rows, so a poll rereads the
- * archived ones when an active row is gone, and otherwise once a minute.
+ * A chat that is archived leaves the active rows, so the archived rows are
+ * reread when an active row is gone, and otherwise once a minute. Active rows
+ * are read first: a chat archived between the two reads is then in both
+ * answers rather than neither.
  */
-async function loadRows(kind: RefreshKind, loaded: LoadedRows | undefined): Promise<{
+async function loadRows(previous: LoadedRows | undefined): Promise<{
   freshActive: Conversation[];
   freshArchived: Conversation[];
   archivedRead: boolean;
+  loaded: LoadedRows;
 }> {
-  if (kind === 'poll' && loaded && Date.now() - loaded.archivedAt < ARCHIVED_REUSE_MS) {
-    const freshActive = await api.listConversations();
-    const present = new Set(freshActive.map((row) => row.id));
-    if ([...loaded.activeIds].every((id) => present.has(id))) {
-      const archived = loaded.archived.filter((row) => !present.has(row.id));
-      return { freshActive, freshArchived: archived, archivedRead: false };
-    }
-    return { freshActive, freshArchived: await api.listArchivedConversations(), archivedRead: true };
+  const freshActive = await api.listConversations();
+  const activeIds = new Set(freshActive.map((row) => row.id));
+  const gone = [...previous?.activeIds ?? []].filter((id) => !activeIds.has(id));
+  if (previous && gone.length === 0 && mayReuseArchived(previous.archivedAt)) {
+    const archived = previous.archived.filter((row) => !activeIds.has(row.id));
+    return {
+      freshActive, freshArchived: archived, archivedRead: false, loaded: { ...previous, activeIds, archived },
+    };
   }
-  const [freshActive, freshArchived] = await Promise.all([
-    api.listConversations(),
-    api.listArchivedConversations(),
-  ]);
-  return { freshActive, freshArchived, archivedRead: true };
+  const freshArchived = await api.listArchivedConversations();
+  const archivedIds = new Set(freshArchived.map((row) => row.id));
+  // A row in neither answer moved between the reads or was deleted: the next poll looks again.
+  const settled = gone.every((id) => archivedIds.has(id));
+  return {
+    freshActive, freshArchived, archivedRead: true,
+    loaded: { activeIds, archived: freshArchived, archivedAt: settled ? Date.now() : null },
+  };
+}
+
+function mayReuseArchived(archivedAt: number | null): boolean {
+  if (archivedAt === null) return false;
+  const age = Date.now() - archivedAt;
+  return age >= 0 && age < ARCHIVED_REUSE_MS;
 }
 
 /** Test-only handle on the private refresh implementation. Not part of

@@ -218,6 +218,57 @@ describe('archived rows between polls', () => {
     expect(reads()).toBe(3);
   });
 
+  it('reads active rows before archived ones', async () => {
+    const order: string[] = [];
+    listConversations.mockImplementation(async () => { order.push('active'); await Promise.resolve(); order.push('active answered'); return []; });
+    listArchivedConversations.mockImplementation(async () => { order.push('archived'); return []; });
+    await __testing.refreshOnce(store);
+    expect(order).toEqual(['active', 'active answered', 'archived']);
+  });
+
+  it.each(['full', 'poll'] as const)('looks again on the next poll when a %s refresh found a row in neither answer', async (kind) => {
+    serve([row('a')], [gone]);
+    await __testing.refreshOnce(store, kind);
+    expect(reads()).toBe(2);
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(3);
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(3);
+  });
+
+  it.each(['fails', 'is skipped offline'])('finishes a full refresh on the next poll when it %s', async (how) => {
+    const onLine = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(how === 'fails');
+    listConversations.mockImplementation(() => Promise.reject(new Error('offline')));
+    await __testing.refreshOnce(store);
+    onLine.mockRestore();
+    expect(reads()).toBe(1);
+    serve([row('a'), row('b')], []);
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(2);
+    expect(vi.mocked(cacheDB.syncConversations).mock.lastCall![0].map((c) => c.id)).toEqual(['a', 'b']);
+  });
+
+  it('rereads them when the clock was set back', async () => {
+    vi.setSystemTime(Date.now() - 1);
+    await __testing.refreshOnce(store, 'poll');
+    expect(reads()).toBe(2);
+  });
+
+  it('does not put an older cached row back over a newer one', async () => {
+    vi.mocked(cacheDB.getAllConversations).mockClear();
+    vi.mocked(cacheDB.getAllConversations).mockResolvedValueOnce([
+      { ...gone, cached_pr: { number: 1 } },
+    ] as unknown as Awaited<ReturnType<typeof cacheDB.getAllConversations>>);
+    store.upsertSnapshot('old', {
+      ...gone, cached_pr: { number: 2 },
+    } as unknown as Parameters<typeof store.upsertSnapshot>[1]);
+    await __testing.refreshOnce(store, 'poll');
+    expect(store.getSnapshot('old').conversation?.cached_pr).toEqual({ number: 2 });
+    expect(cacheDB.getAllConversations).not.toHaveBeenCalled();
+    vi.mocked(cacheDB.getAllConversations).mockReset();
+    vi.mocked(cacheDB.getAllConversations).mockResolvedValue([]);
+  });
+
   it('does not keep a row archived once it is active again', async () => {
     serve([row('a'), row('b'), row('old')]);
     await __testing.refreshOnce(store, 'poll');
