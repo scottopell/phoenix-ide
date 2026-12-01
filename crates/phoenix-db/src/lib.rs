@@ -13529,12 +13529,14 @@ impl Database {
     ) -> DbResult<()> {
         use phoenix_core::domain::llm_types::ContentBlock;
 
-        let full_pass = orphan_repair_full_pass_due(
+        let pass = OrphanRepairPass::choose(
             self.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
                 .await?
                 .as_deref(),
             *now,
         );
+        let full_pass = pass.is_full();
+        tracing::info!(?pass, "choosing how much history orphan repair reads");
         let targets = self.orphan_tool_repair_targets().await?;
         step.count("conversations", targets.len());
         step.count("full_pass", usize::from(full_pass));
@@ -16344,18 +16346,44 @@ const NEWEST_ROUND_SQL: &str = "SELECT message_id, sequence_id, message_type, co
      )
      ORDER BY sequence_id ASC";
 
-/// Whether startup must read whole histories rather than newest rounds: no pass
-/// of this version is recorded, or the recorded one is not recent.
-fn orphan_repair_full_pass_due(recorded: Option<&str>, now: DateTime<Utc>) -> bool {
-    let Some((ORPHAN_REPAIR_FULL_PASS_VERSION, at)) =
-        recorded.and_then(|value| value.split_once(' '))
-    else {
-        return true;
-    };
-    DateTime::parse_from_rfc3339(at).map_or(true, |at| {
+/// How much history one orphan repair reads, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrphanRepairPass {
+    NewestRounds,
+    FullNeverRecorded,
+    FullUnreadableRecord,
+    FullOtherVersion,
+    FullRecordInTheFuture,
+    FullRecordExpired,
+}
+
+impl OrphanRepairPass {
+    fn choose(recorded: Option<&str>, now: DateTime<Utc>) -> Self {
+        let Some(recorded) = recorded else {
+            return Self::FullNeverRecorded;
+        };
+        let Some((version, at)) = recorded.split_once(' ') else {
+            return Self::FullUnreadableRecord;
+        };
+        if version != ORPHAN_REPAIR_FULL_PASS_VERSION {
+            return Self::FullOtherVersion;
+        }
+        let Ok(at) = DateTime::parse_from_rfc3339(at) else {
+            return Self::FullUnreadableRecord;
+        };
         let age = now.signed_duration_since(at);
-        age < chrono::Duration::zero() || age >= ORPHAN_REPAIR_FULL_PASS_PERIOD
-    })
+        if age < chrono::Duration::zero() {
+            Self::FullRecordInTheFuture
+        } else if age >= ORPHAN_REPAIR_FULL_PASS_PERIOD {
+            Self::FullRecordExpired
+        } else {
+            Self::NewestRounds
+        }
+    }
+
+    fn is_full(self) -> bool {
+        self != Self::NewestRounds
+    }
 }
 
 type OrphanToolRepairTarget = (String, Option<String>, Option<String>, Option<i64>);
@@ -26102,26 +26130,25 @@ mod tests {
     }
 
     #[test]
-    fn a_full_orphan_pass_is_due_unless_a_recent_one_is_recorded() {
+    fn a_full_orphan_pass_runs_unless_a_recent_one_is_recorded() {
+        use OrphanRepairPass as Pass;
         let now = Utc::now();
         let at = |age: chrono::Duration| format!("v1 {}", (now - age).to_rfc3339());
         let day = chrono::Duration::days;
-        for (recorded, due) in [
-            (None, true),
-            (Some(String::new()), true),
-            (Some("v1".into()), true),
-            (Some("v1 yesterday".into()), true),
-            (Some(at(day(0)).replace("v1", "v0")), true),
-            (Some(at(day(-1))), true),
-            (Some(at(day(30))), true),
-            (Some(at(day(29))), false),
-            (Some(at(day(0))), false),
+        for (recorded, pass) in [
+            (None, Pass::FullNeverRecorded),
+            (Some(String::new()), Pass::FullUnreadableRecord),
+            (Some("v1".into()), Pass::FullUnreadableRecord),
+            (Some("v1 yesterday".into()), Pass::FullUnreadableRecord),
+            (Some(at(day(0)).replace("v1", "v0")), Pass::FullOtherVersion),
+            (Some(at(day(-1))), Pass::FullRecordInTheFuture),
+            (Some(at(day(30))), Pass::FullRecordExpired),
+            (Some(at(day(29))), Pass::NewestRounds),
+            (Some(at(day(0))), Pass::NewestRounds),
         ] {
-            assert_eq!(
-                orphan_repair_full_pass_due(recorded.as_deref(), now),
-                due,
-                "{recorded:?}"
-            );
+            let chosen = OrphanRepairPass::choose(recorded.as_deref(), now);
+            assert_eq!(chosen, pass, "{recorded:?}");
+            assert_eq!(chosen.is_full(), pass != Pass::NewestRounds);
         }
     }
 
@@ -26135,10 +26162,10 @@ mod tests {
             .get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
             .await
             .unwrap();
-        assert!(!orphan_repair_full_pass_due(
-            recorded.as_deref(),
-            Utc::now()
-        ));
+        assert_eq!(
+            OrphanRepairPass::choose(recorded.as_deref(), Utc::now()),
+            OrphanRepairPass::NewestRounds
+        );
 
         orphan_fixture("late", &db, &["go", "call:b", "say:later"]).await;
         db.reset_all_to_idle().await.unwrap();
