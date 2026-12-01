@@ -863,7 +863,7 @@ mod random_walk {
                 },
                 1 => Event::TaskApprovalDecided {
                     outcome: TaskApprovalOutcome::Approved {
-                        handoff: crate::state::TaskApprovalHandoff::StartFreshWorkConversation,
+                        handoff: crate::state::TaskApprovalHandoff::CompactAndContinue,
                     },
                 },
                 2 => Event::TaskApprovalDecided {
