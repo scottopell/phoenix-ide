@@ -73,7 +73,9 @@ final class ReadCursorTests: XCTestCase {
     private func eventually(
         _ what: String, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool
     ) async {
-        for _ in 0..<400 where !condition() { try? await Task.sleep(for: .milliseconds(25)) }
+        // A bound on a hang, not on speed: hosted runners stall for many seconds.
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
         XCTAssertTrue(condition(), "never: \(what); requests: \(server.advances)", file: file, line: line)
     }
 
@@ -113,7 +115,9 @@ final class ReadCursorTests: XCTestCase {
         await model.refreshList()
         let session = try await open("X")
         await assertAcknowledgedOnce("product-X")
-        XCTAssertEqual(model.listStore.readState(forAggregateId: "product-X"), .read)
+        await eventually("the list shows it read") {
+            self.model.listStore.readState(forAggregateId: "product-X") == .read
+        }
         try await assertNextMessageIsObserved("product-X", in: session)
     }
 
@@ -349,35 +353,37 @@ final class ReadCursorTests: XCTestCase {
         }
         cursor.appeared()
         trigger()
+        await eventually("two attempts") { sent.count == 2 }
         await settle()
         XCTAssertEqual(sent, [.acknowledged, .observed])
     }
 
-    /// Opened, then one later message, `wait` before leaving the screen.
-    private func attempts(
-        debounce: Duration, leavingAfter wait: Duration
-    ) async -> [ProductConversationReadAdvance] {
-        ReadCursor.debounce = debounce
-        ReadCursor.floor = .seconds(60)
+    func testAMessageIsReadOnceItsDebounceHasPassedThoughTheFloorHasNot() async {
+        ReadCursor.floor = .seconds(600)
         let cursor = ReadCursor()
         var sent: [ProductConversationReadAdvance] = []
         cursor.appeared()
         cursor.trigger(rowId: "X") { sent.append($0) }
         await eventually("the opening attempt") { sent.count == 1 }
         cursor.trigger(rowId: "X") { sent.append($0) }
-        try? await Task.sleep(for: wait)
+        await eventually("the message was read") { sent.count == 2 }
         cursor.disappeared()
         await settle()
-        return sent
-    }
-
-    func testAMessageIsReadOnceItsDebounceHasPassedThoughTheFloorHasNot() async {
-        let sent = await attempts(debounce: .milliseconds(20), leavingAfter: .seconds(1))
         XCTAssertEqual(sent, [.acknowledged, .observed])
     }
 
     func testLeavingBeforeTheDebounceSendsNothingAfterwards() async {
-        let sent = await attempts(debounce: .milliseconds(400), leavingAfter: .milliseconds(1))
+        ReadCursor.debounce = .milliseconds(400)
+        ReadCursor.floor = .seconds(600)
+        let cursor = ReadCursor()
+        var sent: [ProductConversationReadAdvance] = []
+        cursor.appeared()
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        await eventually("the opening attempt") { sent.count == 1 }
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        await Task.yield()
+        cursor.disappeared()
+        try? await Task.sleep(for: .seconds(1))
         XCTAssertEqual(sent, [.acknowledged])
     }
 
@@ -419,7 +425,7 @@ final class ReadCursorTests: XCTestCase {
         await settle()
         XCTAssertEqual(sent, [])
         cursor.trigger(rowId: "X") { sent.append($0) }
-        await settle()
+        await eventually("the opening attempt") { !sent.isEmpty }
         XCTAssertEqual(sent, [.acknowledged])
     }
 
@@ -436,6 +442,7 @@ final class ReadCursorTests: XCTestCase {
         await eventually("X opened") { sent.count == 1 }
         trigger("X")
         trigger("Y")
+        await eventually("Y opened") { sent.count == 2 }
         await settle()
         XCTAssertEqual(sent, ["X acknowledged", "Y acknowledged"])
     }

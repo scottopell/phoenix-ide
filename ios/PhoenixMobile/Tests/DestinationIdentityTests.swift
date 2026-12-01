@@ -47,7 +47,9 @@ final class DestinationIdentityTests: XCTestCase {
     private func eventually(
         _ what: String, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool
     ) async {
-        for _ in 0..<200 where !condition() { try? await Task.sleep(for: .milliseconds(25)) }
+        // A bound on a hang, not on speed: hosted runners stall for many seconds.
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
         XCTAssertTrue(condition(), "never: \(what)", file: file, line: line)
     }
 
@@ -75,15 +77,13 @@ final class DestinationIdentityTests: XCTestCase {
         let composer = try XCTUnwrap(composers().first)
         XCTAssertTrue(composer.becomeFirstResponder())
         composer.insertText(draft)
-        await settle()
-        XCTAssertEqual(composers().map(\.text), [draft])
+        await eventually("\(row)'s composer holds the draft") { self.composers().map(\.text) == [draft] }
     }
 
     func testADraftIsNotLeftInTheComposerOfTheConversationOpenedOverIt() async throws {
         try await openAndType("for A only", in: "A")
         tapNotification(for: "B")
-        await settle()
-        XCTAssertEqual(composers().map(\.text), [""])
+        await eventually("B's composer is empty") { self.composers().map(\.text) == [""] }
     }
 
     func testTheConversationOpenedOverAnotherStartsAndTheOtherStops() async throws {
