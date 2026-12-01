@@ -15,6 +15,9 @@ final class DestinationIdentityTests: XCTestCase {
     private var previousDirectory: URL!
 
     override func setUp() async throws {
+        let automation = try XCTUnwrap(Self.automation)
+        previousAutomation = automation.get()
+        automation.set(1)
         previousDirectory = DiskStore.baseDirectory
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-destination-identity-\(UUID().uuidString)")
@@ -42,20 +45,66 @@ final class DestinationIdentityTests: XCTestCase {
         model = nil
         server.stop()
         DiskStore.baseDirectory = previousDirectory
+        Self.automation?.set(previousAutomation)
+    }
+
+    /// SwiftUI builds no accessibility elements in a process that nothing inspects.
+    private static let automation: (get: @convention(c) () -> Int32, set: @convention(c) (Int32) -> Void)? = {
+        guard let library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+              let get = dlsym(library, "_AXSAutomationEnabled"),
+              let set = dlsym(library, "_AXSSetAutomationEnabled")
+        else { return nil }
+        return (
+            unsafeBitCast(get, to: (@convention(c) () -> Int32).self),
+            unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self))
+    }()
+    private var previousAutomation: Int32 = 0
+
+    private func element(_ identifier: String, in object: NSObject) -> NSObject? {
+        if (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == identifier
+            || (object.value(forKey: "accessibilityIdentifier") as? String) == identifier
+        {
+            return object
+        }
+        var children = (object.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+        let count = object.accessibilityElementCount()
+        if children.isEmpty, count != NSNotFound, count > 0 {
+            children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+        }
+        children += (object as? UIView)?.subviews ?? []
+        for child in children {
+            if let found = element(identifier, in: child) { return found }
+        }
+        return nil
+    }
+
+    /// The Send button, once it is enabled: the app, not only the text field, holds a draft.
+    private var enabledSend: NSObject? {
+        element("conversation.send", in: window)
+            .flatMap { $0.accessibilityTraits.contains(.notEnabled) ? nil : $0 }
     }
 
     private func eventually(
         _ what: String, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool
     ) async {
         // A bound on a hang, not on speed: hosted runners stall for many seconds.
-        let deadline = ContinuousClock.now + .seconds(60)
-        while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
-        XCTAssertTrue(condition(), "never: \(what)", file: file, line: line)
+        let start = ContinuousClock.now
+        let deadline = start + .seconds(60)
+        var met = condition()
+        while !met, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+            met = condition()
+        }
+        print("waited \(ContinuousClock.now - start) for: \(what)")
+        XCTAssertTrue(met, "never: \(what)", file: file, line: line)
     }
 
     private func settle() async { try? await Task.sleep(for: .milliseconds(800)) }
 
-    private func tapNotification(for row: String) { model.pendingOpenConversationId = row }
+    private func tapNotification(for row: String) async {
+        model.pendingOpenConversationId = row
+        await eventually("the tap for \(row) was handled") { self.model.pendingOpenConversationId == nil }
+    }
 
     private func session(_ row: String) throws -> ConversationSession {
         try XCTUnwrap(model.session(for: row))
@@ -70,27 +119,29 @@ final class DestinationIdentityTests: XCTestCase {
     }
 
     private func openAndType(_ draft: String, in row: String) async throws {
-        tapNotification(for: row)
+        await tapNotification(for: row)
         let opened = try session(row)
         await eventually("\(row) is live") { opened.connection == .live && opened.conversation != nil }
         await eventually("\(row)'s composer") { self.composers().count == 1 }
         let composer = try XCTUnwrap(composers().first)
         XCTAssertTrue(composer.becomeFirstResponder())
         composer.insertText(draft)
-        await eventually("\(row)'s composer holds the draft") { self.composers().map(\.text) == [draft] }
+        await eventually("\(row)'s composer holds the draft") {
+            self.composers().map(\.text) == [draft] && self.enabledSend != nil
+        }
     }
 
     func testADraftIsNotLeftInTheComposerOfTheConversationOpenedOverIt() async throws {
         try await openAndType("for A only", in: "A")
-        tapNotification(for: "B")
+        await tapNotification(for: "B")
         await eventually("B's composer is empty") { self.composers().map(\.text) == [""] }
     }
 
     func testTheConversationOpenedOverAnotherStartsAndTheOtherStops() async throws {
-        tapNotification(for: "A")
+        await tapNotification(for: "A")
         let first = try session("A")
         await eventually("A is live") { first.connection == .live && first.conversation != nil }
-        tapNotification(for: "B")
+        await tapNotification(for: "B")
         let second = try session("B")
         await eventually("B is live") { second.connection == .live && second.conversation != nil }
         await eventually("A's stream closed and B's is open") { self.server.streams == ["B"] }
@@ -98,7 +149,7 @@ final class DestinationIdentityTests: XCTestCase {
 
     func testANotificationForTheConversationOnScreenKeepsItsDraft() async throws {
         try await openAndType("still for A", in: "A")
-        tapNotification(for: "A")
+        await tapNotification(for: "A")
         await settle()
         XCTAssertEqual(composers().map(\.text), ["still for A"])
     }
