@@ -4,7 +4,6 @@ import { DraftContext } from './DraftContext';
 import type { ConversationStore } from './ConversationStore';
 import { api } from '../api';
 import type { ProductConversationListResponse } from '../api';
-import { beginProductConversationListRead } from './productConversationList';
 import { cacheDB } from '../cache';
 import { clearLastViewer } from '../storage/lastViewerStorage';
 import { clearTerminalPaneStorage } from '../storage/terminalPaneStorage';
@@ -37,12 +36,11 @@ export function subscribeToAggregateDeletionEvents(): () => void {
     const openedSource = new EventSource('/api/product-conversations/events');
     source = openedSource;
     openedSource.onopen = () => {
-      const adopt = beginProductConversationListRead();
       void api.listProductConversations()
         .then((response) => {
           if (stopped) return;
           notifyProductConversationsReconciled(authoritativeIdentities(response));
-          adopt(response);
+          notifyProductConversationListMayHaveChanged();
         })
         .catch(() => {
           if (source !== openedSource) return;
@@ -89,12 +87,11 @@ export function subscribeToAggregateDeletionEvents(): () => void {
     if (stopped || retryTimer !== null) return;
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
-      const adopt = beginProductConversationListRead();
       void api.listProductConversations()
         .then((response) => {
           if (stopped) return;
           notifyProductConversationsReconciled(authoritativeIdentities(response));
-          adopt(response);
+          notifyProductConversationListMayHaveChanged();
           connect();
         })
         .catch(() => {
