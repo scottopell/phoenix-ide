@@ -7,7 +7,7 @@ import {
 import { act, render, fireEvent, waitFor } from '@testing-library/react';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { refreshProductConversationList } from '../conversation/productConversationList';
-import { ApiResponseError, ConflictError } from '../api';
+import { ConflictError } from '../api';
 import type { Conversation, ProductConversationListRow } from '../api';
 
 const { apiMock } = vi.hoisted(() => ({
@@ -428,16 +428,14 @@ describe('Sidebar — ProductConversation navigation', () => {
       })],
     });
 
-    const { getByRole, queryByRole, container } = render(
+    const { queryByRole, container } = render(
       <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
         <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="pc-history" onConversationCreated={vi.fn()} />
       </MemoryRouter>,
     );
 
     await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-history"]')).not.toBeNull());
-    fireEvent.click(getByRole('button', { name: /^Actions for conversation/ }));
-    expect(queryByRole('button', { name: /Rename conversation/ })).toBeNull();
-    expect(queryByRole('button', { name: /Close conversation/ })).toBeNull();
+    expect(queryByRole('button', { name: /^Actions for conversation/ })).toBeNull();
   });
 
   it('reveals a closed conversation that the open list does not hold', async () => {
@@ -453,12 +451,12 @@ describe('Sidebar — ProductConversation navigation', () => {
       ordinary_lifecycle: 'history',
       segments: [{ transcript_row_id: 'history-root', slug: 'history-root' }],
     });
-    const { findByRole } = render(
+    const { findByTitle } = render(
       <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
         <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="pc-history" onConversationCreated={vi.fn()} />
       </MemoryRouter>,
     );
-    expect(await findByRole('button', { name: 'Actions for conversation History Product' })).toBeInTheDocument();
+    expect(await findByTitle(/^Open conversation "History Product"/)).toBeInTheDocument();
     expect(apiMock.listProductConversations.mock.calls[0]?.[1]).toBe('open');
     expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all');
   });

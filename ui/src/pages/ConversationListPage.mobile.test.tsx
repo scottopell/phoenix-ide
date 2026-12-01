@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProductConversationListRow } from '../api';
-import { ApiResponseError, api } from '../api';
+import { api } from '../api';
 import { __testing, refreshProductConversationList } from '../conversation/productConversationList';
 import { ConversationListPage } from './ConversationListPage';
 

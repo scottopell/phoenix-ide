@@ -239,22 +239,20 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
             aria-label={`Actions for conversation ${displayTitle}`} aria-expanded={isMenuOpen}
             onClick={(event) => onToggleMenu(event, row.product_conversation_id)}>⋮</button>
           {isMenuOpen && <div className="conv-item-actions" aria-label={`Actions for ${displayTitle}`}>
-          {!closed && (
-            <button
-              type="button"
-              className="conv-action-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                onCloseMenu();
-                const action = unread ? markProductConversationRead : markProductConversationUnread;
-                void action(row.product_conversation_id).catch(() => { /* list refresh shows the authoritative state */ });
-              }}
-              aria-label={`${unread ? 'Mark as read' : 'Mark as unread'}: ${displayTitle}`}
-              title={unread ? 'Mark as read' : 'Mark as unread to revisit later'}
-            >
-              {unread ? 'Mark as read' : 'Mark as unread'}
-            </button>
-          )}
+          <button
+            type="button"
+            className="conv-action-btn"
+            onClick={(event) => {
+              event.stopPropagation();
+              onCloseMenu();
+              const action = unread ? markProductConversationRead : markProductConversationUnread;
+              void action(row.product_conversation_id).catch(() => { /* list refresh shows the authoritative state */ });
+            }}
+            aria-label={`${unread ? 'Mark as read' : 'Mark as unread'}: ${displayTitle}`}
+            title={unread ? 'Mark as read' : 'Mark as unread to revisit later'}
+          >
+            {unread ? 'Mark as read' : 'Mark as unread'}
+          </button>
           {canRename && onProductConversationRename && (
             <button
               type="button"

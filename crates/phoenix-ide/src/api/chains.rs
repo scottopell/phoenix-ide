@@ -17,7 +17,6 @@
 //! Single-member roots and non-root members are not chains.
 
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -38,7 +37,6 @@ use super::wire::ChainSseWireEvent;
 use super::AppState;
 use crate::chain_qa::ChainQaError;
 use crate::db::{ChainQaRow, Conversation, DbError};
-use crate::state_machine::ConvState;
 
 // ---------------------------------------------------------------------------
 // Response/request shapes

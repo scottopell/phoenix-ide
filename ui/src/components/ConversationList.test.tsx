@@ -322,18 +322,14 @@ describe('ProductConversation row actions', () => {
     expect(onOpen).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['open', { state: 'open', close_action: { availability: 'available' } }, false, true, true, false],
-    ['history', { state: 'history' }, true, false, false, true],
-  ] as const)('preserves %s lifecycle action guards', (_name, lifecycle, history, rename, close, remove) => {
-    const row = makeProductConversation('guards', { lifecycle });
-    const view = render(<MemoryRouter><ConversationList {...defaultProps} productConversations={history ? [] : [row]}
-      archivedProductConversations={history ? [row] : []} showArchived={history}
-      onProductConversationRename={vi.fn()} onProductConversationClose={vi.fn()} onProductConversationDelete={vi.fn()} /></MemoryRouter>);
+  it('offers an open row Rename and Close', () => {
+    const row = makeProductConversation('guards', { lifecycle: { state: 'open', close_action: { availability: 'available' } } });
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} productConversations={[row]}
+      onProductConversationRename={vi.fn()} onProductConversationClose={vi.fn()} /></MemoryRouter>);
     fireEvent.click(view.getByRole('button', { name: 'Actions for conversation Root guards' }));
-    expect(!!view.queryByRole('button', { name: 'Rename conversation Root guards' })).toBe(rename);
-    expect(!!view.queryByRole('button', { name: /^Close conversation/ })).toBe(close);
-    expect(!!view.queryByRole('button', { name: 'Delete conversation Root guards' })).toBe(remove);
+    expect(view.getByRole('button', { name: 'Rename conversation Root guards' })).toBeInTheDocument();
+    expect(view.getByRole('button', { name: /^Close conversation/ })).toBeInTheDocument();
+    expect(view.queryByRole('button', { name: /^Delete conversation/ })).toBeNull();
   });
 
   it('does not introduce destructive actions when offline callbacks are absent', () => {
