@@ -2938,7 +2938,7 @@ mod product_creation_acceptance_tests {
             conversation.model = job.intent.model.clone();
             conversation.effort = job.intent.effort;
             conversation.llm_language = job.intent.llm_language;
-            conversation.conv_mode = crate::db::ConvMode::Direct;
+            conversation.conv_mode = ConvMode::Direct;
             conversation.runtime_role = RuntimeRole::User;
             conversation.attached_work_scope_id = Some(WorkScopeId::new());
             assert!(state
