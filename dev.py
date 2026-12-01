@@ -4409,6 +4409,9 @@ def _categorize_changed_paths(paths) -> set:
             cats.add("RUST")
         if p.startswith("ui/") and not p.startswith("ui/dist/"):
             cats.add("UI")
+        # The web renderer's vectors are asserted by vitest and by the native crate.
+        if p == "crates/phoenix-markdown/tests/parity.json":
+            cats.add("UI")
         if p.startswith("tasks/"):
             cats.add("TASKS")
         if p.startswith("specs/"):
