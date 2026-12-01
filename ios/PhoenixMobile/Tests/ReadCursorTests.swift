@@ -355,11 +355,11 @@ final class ReadCursorTests: XCTestCase {
         server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
         try makeModel()
         await model.refreshList()
-        try await open("A", "B")
+        // A is acknowledged before it is covered, which would cancel that.
+        let covered = try await open("A")
+        await assertAcknowledgedOnce("product-A")
+        screen.path = ["A", "B"]
         await eventually("B was acknowledged") { self.server.advances.contains("product-B acknowledged") }
-        XCTAssertTrue(server.advances.contains("product-A acknowledged"))
-
-        let covered = try XCTUnwrap(model.session(for: "A"))
         await eventually("A is covered") { !covered.showsLatest }
         server.forgetAdvances()
         screen.path = ["A"]
