@@ -2052,51 +2052,6 @@ mod tests {
     }
 
     #[test]
-    fn teardown_branch_selector_selects_explore_temp_branch() {
-        let mut conv = conversation(
-            "abcdef123456",
-            "/repo/.phoenix/worktrees/abcdef123456",
-            phoenix_core::domain::sm_state::ConvState::Terminal,
-        );
-        conv.conv_mode = ConvMode::Explore {
-            worktree_path: Some(
-                NonEmptyString::new("/repo/.phoenix/worktrees/abcdef123456").unwrap(),
-            ),
-            next_taskmd_id_hint: None,
-        };
-
-        assert_eq!(
-            crate::runtime::cleanup_branch_for_unretained_work_scope(
-                Path::new("/repo/.phoenix/worktrees/abcdef123456"),
-                [&conv],
-            ),
-            Some("task-pending-abcdef12".to_string())
-        );
-    }
-
-    #[test]
-    fn teardown_branch_selector_preserves_branch_mode_branch() {
-        let mut conv = conversation(
-            "branchy",
-            "/repo/.phoenix/worktrees/branchy",
-            phoenix_core::domain::sm_state::ConvState::Terminal,
-        );
-        conv.conv_mode = ConvMode::Branch {
-            branch_name: NonEmptyString::new("user-branch").unwrap(),
-            worktree_path: NonEmptyString::new("/repo/.phoenix/worktrees/branchy").unwrap(),
-            base_branch: NonEmptyString::new("main").unwrap(),
-        };
-
-        assert_eq!(
-            crate::runtime::cleanup_branch_for_unretained_work_scope(
-                Path::new("/repo/.phoenix/worktrees/branchy"),
-                [&conv],
-            ),
-            None
-        );
-    }
-
-    #[test]
     fn pr_context_aggregate_dedupes_worktree_paths() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");

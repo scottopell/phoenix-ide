@@ -7022,7 +7022,7 @@ async fn archive_conversation_inner(
 }
 
 /// Archive cascade: same resource cleanup as hard-delete (bash kill, tmux
-/// kill, worktree/branch removal) but flips `archived = 1` instead of
+/// kill) but flips `archived = 1` instead of
 /// deleting the row. "Done-but-keep-history": the conversation, its
 /// messages, and tool calls remain queryable; live resources are gone.
 ///
@@ -7216,14 +7216,9 @@ pub(super) async fn reopen_bash_after_failed_lifecycle_mutation(
         .await;
 }
 
-/// REQ-BED-032 steps 2-5 (bash + tmux + projects + browser cleanup),
-/// factored out so hard-delete, archive, abandon, and mark-merged share the
-/// exact same resource teardown. Authoritative failures (worktree-removal,
-/// bash kill, tmux kill-server, browser kill) log WARN with the fields
-/// needed for manual cleanup; best-effort branch deletion inside
-/// `cascade_projects_on_delete` logs at DEBUG and does NOT populate
-/// `project_report.error` — branch cleanup is opportunistic, not
-/// authoritative. Callers own the final DB write and any state-machine
+/// REQ-BED-032 steps 2-5 (bash + tmux + terminal + browser cleanup). Failures
+/// log WARN with the fields needed for manual cleanup. Worktrees and branches
+/// are never touched. Callers own the final DB write and any state-machine
 /// transition.
 ///
 /// Returns `Err` only when the continuation `ResourceScopeKey` cannot be
@@ -7325,22 +7320,7 @@ pub(crate) async fn run_runtime_resource_cleanup_cascade(
     crate::terminal::cascade_terminal_on_delete(&runtime.terminals, &work_scope, inheritor_scope)
         .await;
 
-    // Step 5: project worktree. Preserve iff the scope is still owned by a
-    // live conversation other than this one — a Work sub-agent inherits the
-    // parent's `worktree_path`, so removing the worktree / deleting the
-    // branch here would destroy the live parent's checkout (REQ-PROJ-029).
-    let project_report = cascade_projects_on_delete(runtime, conv, inheritor_scope).await;
-    if let Some(err) = &project_report.error {
-        tracing::warn!(
-            conv_id = %id,
-            worktree_path = ?project_report.worktree_path,
-            branch_name = ?project_report.branch_name,
-            error = %err,
-            "project cleanup failed; orphan worktree/branch may remain"
-        );
-    }
-
-    // Step 6: browser session. Same any-live-owner rule as tmux
+    // Step 5: browser session. Same any-live-owner rule as tmux
     // (REQ-BROWSER-WS-002, REQ-BROWSER-WS-003).
     cleanup_browser_with_retry(
         runtime,
@@ -7368,9 +7348,8 @@ pub(crate) async fn run_runtime_resource_cleanup_cascade(
 ///   2. `cascade_bash_on_delete` — kill live handles, drop tombstones.
 ///   3. `cascade_tmux_on_delete` — kill-server, unlink socket, drop
 ///      registry entry.
-///   4. `cascade_projects_on_delete` — worktree/branch removal for
-///      Work / Branch / Explore-with-worktree conversations. Direct mode
-///      is a no-op.
+///   4. Terminal and browser cleanup for the scope. Worktrees and branches
+///      stay in place.
 ///   5. `db.delete_conversation` — `SQLite` ON DELETE CASCADE removes
 ///      messages, tool calls, and other dependent rows. This is the only
 ///      step whose failure is surfaced to the user as a 5xx; the
@@ -7424,7 +7403,7 @@ async fn delete_conversation_inner(
 /// Body of the [`delete_conversation`] handler, factored out so tests can
 /// drive it directly without going through axum routing. Returns `Ok(())`
 /// on success. Loss of fatal-authority admission or DB row deletion fails the
-/// request; bash / tmux / projects cleanup failures log WARN and continue per
+/// request; bash / tmux cleanup failures log WARN and continue per
 /// REQ-BED-032.
 pub(super) enum PreparedHardDelete {
     AlreadyDeleted,
@@ -7515,12 +7494,9 @@ pub(super) async fn prepare_hard_delete_cascade(
         ))));
     }
 
-    // Steps 2-5: bash handles, tmux server, project worktree, browser
-    // session. Cleanup-step failures log WARN and continue; a
-    // continuation-row DB lookup failure is returned as 500 so the user can
-    // retry. Shared with archive /
-    // abandon / mark-merged so the resource teardown is byte-for-byte
-    // identical.
+    // Steps 2-5: bash handles, tmux server, terminal, browser session.
+    // Cleanup-step failures log WARN and continue; a continuation-row DB
+    // lookup failure is returned as 500 so the user can retry.
     let cleanup =
         run_runtime_resource_cleanup_cascade(&state.runtime, &conv, deleting_conversation_ids)
             .await?;
@@ -7715,251 +7691,6 @@ pub(super) async fn broadcast_aggregate_hard_deleted(
             tx.close_publication();
         }
     }
-}
-
-/// Best-effort report from [`cascade_projects_on_delete`]. The orchestrator
-/// logs partial failures at WARN with these fields.
-#[derive(Debug, Clone, Default)]
-struct CascadeProjectsReport {
-    /// Absolute worktree path that was (attempted to be) removed.
-    /// `None` when the conversation has no worktree (Direct mode).
-    worktree_path: Option<String>,
-    /// Branch left in place. `None` for Direct/Explore-
-    /// without-worktree.
-    branch_name: Option<String>,
-    /// Set when the worktree-removal flow returned an error after
-    /// exhausting fallbacks.
-    error: Option<String>,
-}
-
-/// REQ-BED-032 step 4 / `WorktreeRemovedByConversationDelete`: clean
-/// up the conversation's worktree on
-/// hard-delete. Reuses the same git incantations as `abandon_task`'s
-/// step 2c — but explicitly NOT abandon: no diff snapshot, no system
-/// message, no state-machine transition. The conversation row is about
-/// to be deleted entirely; uncommitted work in the worktree is lost
-/// per spec.
-///
-/// No-op cases:
-///   - `ConvMode::Direct` — no worktree was ever created.
-///   - `ConvMode::Explore { worktree_path: None }` — sub-agent Explore;
-///     no worktree of its own (REQ-PROJ-008 sub-agents share the parent's).
-///
-/// Explore-with-worktree (top-level managed): this delete cascade removes the
-/// worktree and leaves the planning branch, which may hold approved work.
-///
-/// `inheritor_scope = Some(_)` means a live conversation OTHER THAN `conv`
-/// still owns the same `ResourceScopeKey` (e.g. a Work-mode sub-agent inherits the
-/// parent's `worktree_path`, so the parent shares the scope). In that case
-/// the worktree is still in use — removing it would
-/// destroy the live owner's checkout — so this cascade is a no-op and
-/// reports no worktree work (REQ-PROJ-029). When `None`, the conversation
-/// being deleted is the last owner and the worktree is reaped as
-/// usual.
-/// The `(branch_name, worktree_path)` cleanup target for a conversation, or
-/// `None` when there is no worktree to reap (Direct, or Explore with no
-/// worktree). Branches are never deleted.
-async fn cascade_project_target(
-    runtime: &crate::runtime::RuntimeManager,
-    conv: &crate::db::Conversation,
-) -> Result<Option<(String, String)>, crate::db::DbError> {
-    let target = match &conv.conv_mode {
-        ConvMode::Work {
-            branch_name,
-            worktree_path,
-            ..
-        }
-        | ConvMode::Branch {
-            branch_name,
-            worktree_path,
-            ..
-        } => Some((branch_name.to_string(), worktree_path.to_string())),
-        ConvMode::Explore {
-            worktree_path: Some(wt),
-            ..
-        } => {
-            let mut conversations = runtime
-                .db()
-                .list_conversations_for_worktree(wt.as_str())
-                .await?;
-            if !conversations
-                .iter()
-                .any(|candidate| candidate.id == conv.id)
-            {
-                conversations.push(conv.clone());
-            }
-            crate::runtime::cleanup_branch_for_unretained_work_scope(
-                std::path::Path::new(wt.as_str()),
-                &conversations,
-            )
-            .map(|branch| (branch, wt.to_string()))
-        }
-        ConvMode::DetachedProductCreation { worktree_path, .. }
-        | ConvMode::DetachedApprovedTask { worktree_path, .. } => {
-            Some((String::new(), worktree_path.to_string()))
-        }
-        ConvMode::Direct
-        | ConvMode::AttachedWorkChild
-        | ConvMode::Explore {
-            worktree_path: None,
-            ..
-        } => None,
-    };
-    Ok(target)
-}
-
-#[allow(clippy::too_many_lines)]
-async fn cascade_projects_on_delete(
-    runtime: &crate::runtime::RuntimeManager,
-    conv: &crate::db::Conversation,
-    inheritor_scope: Option<&crate::work_scope::ResourceScopeKey>,
-) -> CascadeProjectsReport {
-    if inheritor_scope.is_some() {
-        tracing::debug!(
-            conv_id = %conv.id,
-            "skipping worktree/branch cleanup -- scope still owned by a live conversation"
-        );
-        return CascadeProjectsReport::default();
-    }
-
-    // Chain-member preservation: if this conversation has a successor in
-    // a continuation chain, the worktree + branch are shared with that
-    // successor -- only the leaf (continued_in_conv_id = None) actually
-    // owns them. Skip cleanup here; the leaf's cascade will handle it.
-    // Mirrors the tmux preservation logic at tools/tmux/registry.rs:456,
-    // making chain delete/archive correct by construction: no redundant
-    // worktree-remove or branch-D calls walking the chain, and no race
-    // window where root's cascade tears down resources the leaf is using.
-    //
-    // Per-conv archive/delete/unarchive are gated by `refuse_if_chain_member`
-    // so for those callers `continued_in_conv_id` is None and this check
-    // is a no-op. Abandon and mark-merged are gated by `reject_if_continued`
-    // (leaf-only), so this is also a no-op there.
-    if conv.continued_in_conv_id.is_some() {
-        tracing::debug!(
-            conv_id = %conv.id,
-            continuation = %conv.continued_in_conv_id.as_deref().unwrap_or(""),
-            "skipping worktree/branch cleanup -- transferred to continuation"
-        );
-        return CascadeProjectsReport::default();
-    }
-
-    let target = match cascade_project_target(runtime, conv).await {
-        Ok(target) => target,
-        Err(error) => {
-            return CascadeProjectsReport {
-                error: Some(format!(
-                    "failed to resolve worktree cleanup target: {error}"
-                )),
-                ..CascadeProjectsReport::default()
-            };
-        }
-    };
-    let Some((branch_name, worktree_path)) = target else {
-        return CascadeProjectsReport::default();
-    };
-
-    match runtime.db().coordinator_work_scope().await {
-        Ok(Some(home)) => {
-            let crate::work_scope::EnvironmentContext::CoordinatorHome { cwd } = home.context
-            else {
-                return CascadeProjectsReport {
-                    error: Some("Invalid Coordinator home ownership".into()),
-                    ..Default::default()
-                };
-            };
-            let worker = PathBuf::from(&worktree_path);
-            let worker = worker.canonicalize().unwrap_or(worker);
-            let home = PathBuf::from(cwd);
-            if home.starts_with(&worker) || worker.starts_with(&home) {
-                return CascadeProjectsReport {
-                    error: Some("Cleanup refused: worker path overlaps Coordinator home".into()),
-                    ..Default::default()
-                };
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            return CascadeProjectsReport {
-                error: Some(format!(
-                    "Cannot establish Coordinator home retention: {error}"
-                )),
-                ..Default::default()
-            }
-        }
-    }
-    let mut report = CascadeProjectsReport {
-        worktree_path: Some(worktree_path.clone()),
-        branch_name: Some(branch_name.clone()),
-        error: None,
-    };
-
-    // Resolve repo root from the project; if the conversation is not
-    // project-scoped, we can't run `git worktree remove` against the
-    // correct repo. The worktree path is still removable from disk.
-    let repo_root: Option<PathBuf> = if let Some(project_id) = conv.project_id.as_deref() {
-        match runtime.db().get_project(project_id).await {
-            Ok(p) => Some(PathBuf::from(p.canonical_path)),
-            Err(e) => {
-                tracing::debug!(
-                    conv_id = %conv.id,
-                    project_id = %project_id,
-                    error = %e,
-                    "project lookup failed during cascade; falling back to fs-only worktree cleanup"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let Ok(cleanup_admission) = runtime.acquire_local_authority_pass() else {
-        report.error =
-            Some("worktree cleanup rejected after fatal local authority closure".to_string());
-        return report;
-    };
-    let outcome = crate::runtime::creation_worker::run_admitted_blocking(
-        cleanup_admission,
-        move || -> Result<(), String> {
-            let worktree_dir = PathBuf::from(&worktree_path);
-
-            if let Some(repo) = repo_root.as_ref() {
-                if let Err(e) = run_git(repo, &["worktree", "remove", &worktree_path, "--force"]) {
-                    tracing::debug!(
-                        error = %e,
-                        worktree = %worktree_path,
-                        "git worktree remove failed; trying filesystem fallback"
-                    );
-                    if worktree_dir.exists() {
-                        if let Err(rm_err) = std::fs::remove_dir_all(&worktree_dir) {
-                            return Err(format!(
-                                "git worktree remove failed: {e}; fs fallback also failed: {rm_err}"
-                            ));
-                        }
-                    }
-                    let _ = run_git(repo, &["worktree", "prune"]);
-                }
-            } else if worktree_dir.exists() {
-                if let Err(rm_err) = std::fs::remove_dir_all(&worktree_dir) {
-                    return Err(format!(
-                        "no project context; fs-only worktree cleanup failed: {rm_err}"
-                    ));
-                }
-            }
-
-            Ok(())
-        },
-    )
-    .await;
-
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(msg)) => report.error = Some(msg),
-        Err(join_err) => report.error = Some(format!("worktree-cleanup task panicked: {join_err}")),
-    }
-
-    report
 }
 
 pub(crate) fn title_from_text(text: &str) -> String {
@@ -16663,21 +16394,16 @@ pub(crate) mod hard_delete_cascade_tests {
         (tmp, repo, worktree, branch)
     }
 
-    /// Chain hard-delete must tear down the chain's shared worktree +
-    /// branch exactly once and remove every row. Root-first iteration
-    /// (FK on `continued_in_conv_id` requires it) plus the in-cascade
-    /// continuation-preservation check together ensure the worktree is
-    /// only touched at the leaf -- no race where root's cascade pulls
-    /// the worktree out from under the leaf's row before the leaf row
-    /// is even deleted.
+    /// Hard delete removes rows and runtime resources. The worktree, its
+    /// uncommitted files and its branch stay on disk.
     #[tokio::test]
-    async fn delete_chain_cleans_shared_worktree_once_and_keeps_branch() {
+    async fn delete_chain_keeps_worktree_files_and_branch() {
         let state = make_test_state().await;
         let ids = ["dc-a", "dc-a2", "dc-a3"];
         let (_tmp, repo, worktree, branch) =
             build_workmode_chain_with_shared_worktree(&state, &ids).await;
 
-        assert!(worktree.exists(), "precondition: worktree must exist");
+        std::fs::write(worktree.join("uncommitted.txt"), "unsaved work").unwrap();
         let root = state.db.get_conversation(ids[0]).await.expect("load root");
         sqlx::query(
             "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
@@ -16694,9 +16420,13 @@ pub(crate) mod hard_delete_cascade_tests {
         .await
         .expect("chain delete");
 
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
+            "unsaved work"
+        );
         assert!(
-            !worktree.exists(),
-            "shared worktree must be removed after chain delete"
+            crate::git_ops::run_git(&worktree, &["status", "--porcelain"]).is_ok(),
+            "worktree must stay a usable checkout"
         );
         assert!(
             crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_ok(),
@@ -16708,38 +16438,6 @@ pub(crate) mod hard_delete_cascade_tests {
                 "{id} row must be gone after chain delete"
             );
         }
-    }
-
-    /// Per-conversation cascade on a chain root must NOT touch the worktree
-    /// -- it belongs to the leaf. Pure invariant test for the new
-    /// `continued_in_conv_id` guard in `cascade_projects_on_delete`. Drives
-    /// the cascade directly (bypassing the chain-member API gate) so the
-    /// preservation logic is exercised in isolation.
-    #[tokio::test]
-    async fn cascade_skips_worktree_when_continuation_exists() {
-        let state = make_test_state().await;
-        let ids = ["pc-a", "pc-a2"];
-        let (_tmp, _repo, worktree, _branch) =
-            build_workmode_chain_with_shared_worktree(&state, &[ids[0], ids[1], "pc-a3"]).await;
-
-        let root_conv = state.db.get_conversation("pc-a").await.expect("root");
-        let report = cascade_projects_on_delete(&state.runtime, &root_conv, None).await;
-        assert!(
-            report.worktree_path.is_none(),
-            "cascade on chain root must report no worktree work (continuation owns it), got {report:?}"
-        );
-        assert!(
-            report.branch_name.is_none(),
-            "cascade on chain root must not name branch for deletion"
-        );
-        assert!(
-            report.error.is_none(),
-            "skip path must not surface an error"
-        );
-        assert!(
-            worktree.exists(),
-            "worktree must remain intact after non-leaf cascade"
-        );
     }
 
     /// Create a single Work-mode conversation bound to `worktree`. No
@@ -17004,107 +16702,27 @@ pub(crate) mod hard_delete_cascade_tests {
         (tmp, repo, worktree, branch)
     }
 
-    /// REQ-PROJ-029: deleting a Work-mode sub-agent that shares its live
-    /// parent's worktree must PRESERVE the worktree on disk and the task
-    /// branch. The sub-agent inherits the parent's `worktree_path`, so the
-    /// project cascade would `git worktree remove --force` + `branch -D`
-    /// the parent's still-in-use checkout — destructive data loss against a
-    /// live conversation. The any-live-owner signal must suppress it.
+    /// Terminal cleanup of the last owner of a scope, as at sub-agent end,
+    /// keeps the worktree even when the stored mode names it.
     #[tokio::test]
-    async fn delete_subagent_sharing_parent_scope_preserves_worktree_and_branch() {
+    async fn terminal_cleanup_keeps_a_stored_work_child_worktree() {
         let state = make_test_state().await;
-        let (_tmp, repo, worktree, branch) =
-            build_parent_subagent_on_shared_worktree(&state, "wp-parent", "wp-child").await;
+        let (_tmp, _repo, worktree, _branch) =
+            build_parent_subagent_on_shared_worktree(&state, "wk-parent", "wk-child").await;
+        std::fs::write(worktree.join("uncommitted.txt"), "unsaved work").unwrap();
+        let child = state.db.get_conversation("wk-child").await.unwrap();
 
-        assert!(worktree.exists(), "precondition: worktree must exist");
-        assert!(
-            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_ok(),
-            "precondition: branch must exist"
-        );
+        super::run_runtime_resource_cleanup_cascade(
+            &state.runtime,
+            &child,
+            &std::collections::HashSet::from(["wk-parent".to_string(), "wk-child".to_string()]),
+        )
+        .await
+        .expect("cleanup");
 
-        // Register a live runtime handle for the parent so it counts as a
-        // live owner of the scope during the sub-agent's cascade.
-        let _parent_rx = state
-            .runtime
-            .subscribe("wp-parent")
-            .await
-            .expect("subscribe");
-
-        run_hard_delete_cascade(&state, "wp-child")
-            .await
-            .expect("delete sub-agent");
-
-        assert!(
-            worktree.exists(),
-            "REQ-PROJ-029: parent's worktree must survive the sub-agent's deletion \
-             (scope still owned by the live parent)"
-        );
-        assert!(
-            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_ok(),
-            "parent's task branch must survive the sub-agent's deletion"
-        );
-        assert!(
-            state.db.get_conversation("wp-child").await.is_err(),
-            "sub-agent row must be gone"
-        );
-        assert!(
-            state.db.get_conversation("wp-parent").await.is_ok(),
-            "parent row must remain"
-        );
-    }
-
-    /// Counterpart: deleting the LAST live owner of the worktree scope (the
-    /// parent here, with no live sibling) must still reap the worktree and
-    /// the task branch as a normal solo Work conversation would.
-    #[tokio::test]
-    async fn delete_last_owner_removes_worktree_and_keeps_branch() {
-        let state = make_test_state().await;
-        let (_tmp, repo, worktree, branch) =
-            build_parent_subagent_on_shared_worktree(&state, "wl-parent", "wl-child").await;
-
-        // Keep the parent live (registered runtime handle) while the
-        // sub-agent is deleted, so the sub-agent's cascade preserves the
-        // shared worktree.
-        let parent_rx = state
-            .runtime
-            .subscribe("wl-parent")
-            .await
-            .expect("subscribe");
-        run_hard_delete_cascade(&state, "wl-child")
-            .await
-            .expect("delete sub-agent");
-
-        assert!(
-            worktree.exists(),
-            "worktree must still exist after sub-agent delete (parent owns it)"
-        );
-
-        // Drop the parent's runtime handle so it is no longer a live owner:
-        // evicting removes it from the `runtimes` map that
-        // `scope_has_live_conversation_excluding` enumerates. The parent is
-        // now the sole, last owner and its cascade tears down.
-        drop(parent_rx);
-        state
-            .runtime
-            .evict_runtime(
-                "wl-parent",
-                crate::runtime::EvictionReason::ModelUpgrade {
-                    model_changed: false,
-                },
-            )
-            .await;
-
-        run_hard_delete_cascade(&state, "wl-parent")
-            .await
-            .expect("delete parent");
-
-        assert!(
-            !worktree.exists(),
-            "worktree must be removed when its last owner is deleted"
-        );
-        assert!(
-            crate::git_ops::run_git(&repo, &["rev-parse", "--verify", &branch]).is_ok(),
-            "task branch must survive deletion of its last owner"
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
+            "unsaved work"
         );
     }
 
@@ -22278,39 +21896,6 @@ mod detached_task_worktree_tests {
         assert_eq!(
             std::fs::read_to_string(target.join("untracked.txt")).unwrap(),
             "keep this"
-        );
-    }
-
-    #[test]
-    fn detached_task_cleanup_reaps_worktree_without_deleting_source_branch() {
-        let repo = tempfile::tempdir().unwrap();
-        git(repo.path(), &["init", "-b", "main"]);
-        git(repo.path(), &["config", "user.email", "test@example.com"]);
-        git(repo.path(), &["config", "user.name", "Test"]);
-        std::fs::write(repo.path().join("task.md"), "approved").unwrap();
-        git(repo.path(), &["add", "task.md"]);
-        git(repo.path(), &["commit", "-m", "approved"]);
-        let approved_oid = git(repo.path(), &["rev-parse", "HEAD"]).trim().to_string();
-        git(repo.path(), &["branch", "task-approved", &approved_oid]);
-        let target = repo.path().join(".phoenix/worktrees/detached-target");
-        create_detached_task_worktree_blocking(
-            repo.path().to_str().unwrap(),
-            &target,
-            &approved_oid,
-        )
-        .unwrap_or_else(|_| panic!("create detached target"));
-        let conversation = detached_work_conversation(&target);
-        assert_eq!(
-            crate::runtime::cleanup_branch_for_unretained_work_scope(&target, [&conversation]),
-            None
-        );
-        git(
-            repo.path(),
-            &["worktree", "remove", "--force", target.to_str().unwrap()],
-        );
-        assert_eq!(
-            git(repo.path(), &["rev-parse", "--verify", "task-approved"]).trim(),
-            approved_oid
         );
     }
 

@@ -147,6 +147,5 @@ conversation dated April 2026 and confirmed by the panel review (see the
   constraint applies on both the tmux-attach and direct-PTY paths; this
   spec does not require any edit to the terminal spec.
 - `specs/bedrock/`: REQ-BED-032 owns the cascade orchestrator that calls
-  `cascade_tmux_on_delete` (this spec), `cascade_bash_on_delete`
-  (specs/bash/), and `cascade_projects_on_delete` (specs/projects/) in
-  order. No new bedrock states.
+  `cascade_tmux_on_delete` (this spec) and `cascade_bash_on_delete`
+  (specs/bash/) in order. No new bedrock states.

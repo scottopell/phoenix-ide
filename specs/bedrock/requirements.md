@@ -1500,29 +1500,28 @@ following sequence of direct calls in order:
    `tmux kill-server` against the scope's socket, unlinks the socket
    file, removes the registry entry, unless another still-live owner retains
    the same `WorkScope` (REQ-TMUX-007, REQ-TMUX-WS-002)
-4. `cascade_projects_on_delete(conversation, inheritor_scope)` —
-   worktree cleanup only when no other live conversation still has the same
-   attached `WorkScope`; hard delete does not create, move, or delete branches
-   as part of cleanup (REQ-PROJ-015)
-5. `cascade_browser_on_delete(work_scope, inheritor_scope)` — drops the
+4. `cascade_browser_on_delete(work_scope, inheritor_scope)` — drops the
    Chrome session for the scope unless another still-live owner retains the
    same `WorkScope` (REQ-BROWSER-WS-003)
-6. `db.delete_product_conversation(product_conversation_id)` — permanent Delete removes the complete History ProductConversation aggregate, including every transcript row plus solely-owned lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows, while retaining typed tombstones for surviving provenance links and leaving related but
+5. `db.delete_product_conversation(product_conversation_id)` — permanent Delete removes the complete History ProductConversation aggregate, including every transcript row plus solely-owned lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows, while retaining typed tombstones for surviving provenance links and leaving related but
    separately-owned conversations, branches, and pull requests untouched
-7. Broadcast `ConversationHardDeleted` for UI consumers
+6. Broadcast `ConversationHardDeleted` for UI consumers
+
+THE SYSTEM SHALL NOT remove a worktree, Git worktree registration, or branch
+during permanent Delete or sub-agent terminal cleanup
 
 THE handler SHALL invoke each cascade step on its own; there is no
 event bus, no subscriber registration, and no dynamic dispatch. The
 "subscribers first, row last" ordering is a property of the call sequence
 in the handler. Each cascade function reads whatever conversation state
-it needs before the row delete in step 6.
+it needs before the row delete in step 5.
 
 WHEN a cascade step fails (subprocess error, file system error,
 registry-state inconsistency)
 THE SYSTEM SHALL log the failure at WARN level with structured fields
 sufficient for an operator to manually clean up — at minimum the
 process group ids of any surviving processes and the absolute paths
-of any surviving sockets or worktrees
+of any surviving sockets
 AND continue to the next cascade step — failing steps SHALL NOT block
 the conversation row deletion
 AND THE SYSTEM SHALL NOT attempt automatic recovery on a subsequent
@@ -1540,17 +1539,17 @@ browser side).
 History after Close is NOT reversible in place. Close moves the conversation to History through the separate Close lifecycle; permanent Delete later removes that retained aggregate entirely. There is
 no `unarchive` operation because Archive is not a normative lifecycle concept.
 
-THE `ConversationHardDeleted` SSE wire event (step 7) SHALL be emitted
+THE `ConversationHardDeleted` SSE wire event (step 6) SHALL be emitted
 exactly once per hard-delete operation, after all cascade steps have
 completed. UI consumers use it to refresh sidebar, navigation, and
 related views. It is NOT a subscriber-dispatch hook for cleanup logic;
 cleanup runs synchronously inside the handler.
 
-**Rationale:** Bash handles live in-process; tmux servers and project
-worktrees live outside Phoenix. Without an explicit hard-delete cascade, deleting a
+**Rationale:** Bash handles live in-process; tmux servers live outside
+Phoenix. Worktrees can hold work that exists nowhere else, so only Close,
+which inspects before removing, removes them (REQ-WL-002b). Without an explicit hard-delete cascade, deleting a
 conversation aggregate leaves these resources orphaned: the OS-visible processes
-keep running, socket files accumulate in `~/.phoenix-ide/tmux-sockets/`,
-worktrees stay on disk. A direct-call orchestrator in the hard-delete
+keep running, socket files accumulate in `~/.phoenix-ide/tmux-sockets/`. A direct-call orchestrator in the hard-delete
 handler is the simplest shape that satisfies the cleanup contract — a
 lifecycle-event/subscriber-bus pattern was considered and rejected as
 overengineering for three known callsites in one binary, with no third-

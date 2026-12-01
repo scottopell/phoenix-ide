@@ -3758,11 +3758,9 @@ rule UserHardDeletesConversationRule {
         --   2. cascade_bash_on_delete — kill live handles, drop tombstones.
         --   3. cascade_tmux_on_delete — kill-server, unlink socket, drop
         --      registry entry.
-        --   4. cascade_projects_on_delete — aggregate-scoped worktree cleanup if
-        --      applicable.
-        --   5. cascade_browser_on_delete — drop aggregate-scoped browser sessions
+        --   4. cascade_browser_on_delete — drop aggregate-scoped browser sessions
         --      unless another live owner retains the same WorkScope.
-        --   6. db.delete_product_conversation(product_conversation_id) — remove
+        --   5. db.delete_product_conversation(product_conversation_id) — remove
         --      every transcript row and solely-owned child row in the History
         --      aggregate, including Close obligations/members/evidence,
         --      lineage Q&A, message rows, tool-call rows, approval rows,
@@ -3772,12 +3770,12 @@ rule UserHardDeletesConversationRule {
         --      pull-request relations untouched.
         --      Re-running the same delete after rows are already gone still
         --      returns the same idempotent success post-state.
-        --   7. Broadcast ConversationHardDeleted SSE wire event.
-        --   8. Return success to the user.
+        --   6. Broadcast ConversationHardDeleted SSE wire event.
+        --   7. Return success to the user.
         --
         -- Each cascade step (2-4) logs failures at WARN with structured
-        -- fields sufficient for manual cleanup (pids, socket paths,
-        -- worktree paths) and continues. Phoenix does NOT attempt
+        -- fields sufficient for manual cleanup (pids, socket paths) and
+        -- continues. Worktrees and branches are never touched. Phoenix does NOT attempt
         -- automatic recovery on subsequent startup; orphans created by
         -- failed cleanup are the operator's problem (deliberate v1 scope
         -- decision — see REQ-BED-032 rationale).
