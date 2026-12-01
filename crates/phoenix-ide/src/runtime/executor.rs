@@ -20,7 +20,6 @@ use super::traits::{
 use super::{
     AcknowledgedEventOutcome, AcknowledgedRuntimeRequest, SseBroadcaster, SseEvent,
     SteeringWakeOutcome, SubAgentCancelRequest, SubAgentSpawnRequest, TaskApprovalHandoffData,
-    TaskApprovalHandoffRequest,
 };
 use phoenix_core::domain::request_capacity::{
     InputReductionAction, RequestPlanKind, RequestPlanOutcome,
@@ -154,13 +153,6 @@ enum AuthoritativeEffect {
         summary: String,
     },
     ApproveTask {
-        task_file: String,
-        title: String,
-        priority: crate::task_source::Priority,
-        plan: String,
-        reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
-    },
-    ApproveTaskFreshHandoff {
         task_file: String,
         title: String,
         priority: crate::task_source::Priority,
@@ -379,19 +371,6 @@ impl ClassifiedEffect {
                 plan,
                 reviewed_proposal,
             } => Self::Authoritative(Box::new(AuthoritativeEffect::ApproveTask {
-                task_file,
-                title,
-                priority,
-                plan,
-                reviewed_proposal,
-            })),
-            Effect::ApproveTaskFreshHandoff {
-                task_file,
-                title,
-                priority,
-                plan,
-                reviewed_proposal,
-            } => Self::Authoritative(Box::new(AuthoritativeEffect::ApproveTaskFreshHandoff {
                 task_file,
                 title,
                 priority,
@@ -2595,7 +2574,6 @@ where
     spawn_tx: Option<mpsc::Sender<SubAgentSpawnRequest>>,
     /// Channel to request sub-agent cancellation (parent only)
     cancel_tx: Option<mpsc::Sender<SubAgentCancelRequest>>,
-    handoff_tx: Option<mpsc::Sender<TaskApprovalHandoffRequest>>,
     /// Buffer for `SubAgentResult` events received before entering `AwaitingSubAgents`.
     /// Pre-allocated with capacity = sub-agent count when spawning (FM-6 prevention).
     sub_agent_result_buffer: Vec<Event>,
@@ -2661,11 +2639,10 @@ where
     direct_turn_cancellation_initiated: bool,
     direct_turn_materialization_aborted: bool,
     proposed_direct_turn_state: Option<ProposedDirectTurnState>,
+    proposed_approval_state: Option<ConvState>,
     fatal_local_authority_fence: Arc<crate::runtime::FatalLocalAuthorityFence>,
     svg_publication_lifetime: Arc<super::svg_artifacts::SvgPublicationLifetime>,
-    handoff_completion_authority: Option<crate::runtime::AdmittedOperation>,
     required_settlement_authority: Option<RequiredSettlementScope>,
-    handoff_completion_timestamp: Option<DateTime<Utc>>,
     continuation_effect_disposition: ContinuationEffectDisposition,
     recovery_disposition: RuntimeRecoveryDisposition,
     /// Cap on `parent_tool_cycle_count` before the runtime halts and emits
@@ -2850,7 +2827,6 @@ where
             parent_dispatch: None,
             spawn_tx: None,
             cancel_tx: None,
-            handoff_tx: None,
             sub_agent_result_buffer: Vec::new(),
             sub_agent_round_gen: 0,
             steering_queue: Vec::new(),
@@ -2873,11 +2849,10 @@ where
             parent_tool_cycle_count: 0,
             direct_turn_materialization_aborted: false,
             proposed_direct_turn_state: None,
+            proposed_approval_state: None,
             fatal_local_authority_fence,
             svg_publication_lifetime: super::svg_artifacts::SvgPublicationLifetime::new(),
-            handoff_completion_authority: None,
             required_settlement_authority: None,
-            handoff_completion_timestamp: None,
             continuation_effect_disposition: ContinuationEffectDisposition::Continue,
             recovery_disposition: RuntimeRecoveryDisposition::Continue,
             active_direct_turn: None,
@@ -2947,20 +2922,7 @@ where
         self
     }
 
-    fn retain_handoff_completion_authority(
-        &mut self,
-        completion: Option<&Event>,
-        authority: Option<crate::runtime::AdmittedOperation>,
-    ) {
-        if completion.is_some() {
-            self.handoff_completion_authority = authority;
-        }
-    }
-
     fn live_state_owner(&mut self) -> Result<Option<crate::runtime::AdmittedOperation>, String> {
-        if self.handoff_completion_authority.is_some() {
-            return Ok(None);
-        }
         if self
             .fatal_local_authority_fence
             .fatal_authority_loss_is_latched()
@@ -3114,14 +3076,6 @@ where
     ) -> Self {
         self.spawn_tx = Some(spawn_tx);
         self.cancel_tx = Some(cancel_tx);
-        self
-    }
-
-    pub fn with_task_handoff_channel(
-        mut self,
-        handoff_tx: mpsc::Sender<TaskApprovalHandoffRequest>,
-    ) -> Self {
-        self.handoff_tx = Some(handoff_tx);
         self
     }
 
@@ -4352,7 +4306,6 @@ where
         authority: TransitionAuthority,
     ) -> Result<(), String> {
         if self.fatal_local_authority_fence.is_closed()
-            && self.handoff_completion_authority.is_none()
             && (self
                 .fatal_local_authority_fence
                 .fatal_authority_loss_is_latched()
@@ -4544,7 +4497,6 @@ where
         let mut events_to_process = vec![event];
 
         while let Some(current_event) = events_to_process.pop() {
-            let settles_handoff = matches!(current_event, Event::TaskHandoffComplete { .. });
             let accepted_sub_agent = match &current_event {
                 Event::SubAgentResult { agent_id, .. } => Some(agent_id.clone()),
                 _ => None,
@@ -4706,10 +4658,6 @@ where
                     return Err(error);
                 }
             };
-            if settles_handoff {
-                self.handoff_completion_authority = None;
-                self.handoff_completion_timestamp = None;
-            }
             self.commit_foreground_membership();
             self.fill_ordinary_batch();
             events_to_process.extend(generated);
@@ -5022,6 +4970,7 @@ where
         } else if is_task_approval_adoption {
             // Approval persists the proposed state atomically with its objective and
             // WorkScope authority before this state becomes live.
+            self.proposed_approval_state = Some(result.new_state.clone());
         } else {
             let state_changed = result.new_state != old_state;
             if self.pending_provider_replay_update.is_none()
@@ -5043,7 +4992,7 @@ where
             };
             let next_state_updated_at = durable_retry_timestamp.unwrap_or_else(|| {
                 if state_changed {
-                    self.handoff_completion_timestamp.unwrap_or_else(Utc::now)
+                    Utc::now()
                 } else {
                     self.state_updated_at
                 }
@@ -5268,13 +5217,6 @@ where
                         | Effect::MaterializeCreation { .. }
                 ) || checkpoint_commits_state;
                 if redundant_approval_state_persist {
-                    continue;
-                }
-                if matches!(effect, Effect::PersistState)
-                    && self.handoff_completion_authority.is_some()
-                    && matches!(self.state, ConvState::HandedOff { .. })
-                {
-                    state_committed = true;
                     continue;
                 }
                 let settles_question = matches!(effect, Effect::SettleQuestion { .. });
@@ -7795,7 +7737,6 @@ where
         if let Some(handle) = self.retry_timer_handle.take() {
             handle.abort();
         }
-        self.handoff_completion_authority = None;
         if let Some(attempt_capture) = self.active_llm_attempt.take() {
             let _ = attempt_capture.finalize_cancelled();
         }
@@ -7808,7 +7749,6 @@ where
         if let Some(handle) = self.retry_timer_handle.take() {
             handle.abort();
         }
-        self.handoff_completion_authority = None;
         if let Some(attempt_capture) = self.active_llm_attempt.take() {
             if let Some(metrics) = attempt_capture.finalize_cancelled() {
                 if let Err(error) = self.storage.upsert_llm_request_metrics(&metrics).await {
@@ -7824,19 +7764,9 @@ where
         match ClassifiedEffect::classify(effect) {
             ClassifiedEffect::Control(effect) => self.execute_control_effect(effect).await,
             ClassifiedEffect::Authoritative(effect) => {
-                let retained = self.handoff_completion_authority.take();
-                let restore_retained = retained.is_some();
-                let mut admitted = match retained {
-                    Some(admitted) => admitted,
-                    None => self.admit_authoritative_effect()?,
-                };
-                let result = self
-                    .execute_authoritative_effect(*effect, &mut admitted)
-                    .await;
-                if restore_retained {
-                    self.handoff_completion_authority = Some(admitted);
-                }
-                result
+                let mut admitted = self.admit_authoritative_effect()?;
+                self.execute_authoritative_effect(*effect, &mut admitted)
+                    .await
             }
         }
     }
@@ -8992,6 +8922,10 @@ where
                 plan,
                 reviewed_proposal,
             } => {
+                let approved_state = self
+                    .proposed_approval_state
+                    .take()
+                    .ok_or_else(|| "task approval had no proposed state".to_string())?;
                 self.execute_approve_task(
                     TaskApprovalInput {
                         task_file,
@@ -9000,39 +8934,11 @@ where
                         plan,
                         reviewed_proposal,
                     },
+                    approved_state,
                     admitted,
                 )
                 .await?;
                 Ok(None)
-            }
-
-            AuthoritativeEffect::ApproveTaskFreshHandoff {
-                task_file,
-                title,
-                priority,
-                plan,
-                reviewed_proposal,
-            } => {
-                let authority = admitted.reborrow();
-                let completion = self
-                    .execute_approve_task_fresh_handoff(
-                        task_file,
-                        title,
-                        priority,
-                        plan,
-                        reviewed_proposal,
-                        authority,
-                    )
-                    .await?;
-                self.retain_handoff_completion_authority(
-                    completion.as_ref(),
-                    if completion.is_some() {
-                        Some(admitted.transfer())
-                    } else {
-                        None
-                    },
-                );
-                Ok(completion)
             }
 
             AuthoritativeEffect::ResolveTask {
@@ -12180,6 +12086,11 @@ where
                 }));
             }
         };
+        let approved_task_pointer = self
+            .storage
+            .approved_task_for_continuation(&conv_id, &operation_id)
+            .await?
+            .map(|task| approved_task_handoff_pointer(&task));
         let policy = CompactionPolicy::for_coordinator(self.context.is_coordinator);
         let mut continuation_prompt = policy.instruction(&rejected_tool_calls);
         continuation_prompt.push_str(&history.selection_notice(&conv_id));
@@ -12189,7 +12100,13 @@ where
             .saturating_add(CONTINUATION_MIN_HEADROOM_TOKENS)
             .saturating_add(CONTINUATION_SAFETY_MARGIN_TOKENS * 2);
         let next_compaction_input_budget = context_window.saturating_sub(next_compaction_overhead);
-        let handoff_target = handoff_target.min(next_compaction_input_budget);
+        let handoff_target = handoff_target
+            .min(next_compaction_input_budget)
+            .saturating_sub(
+                approved_task_pointer
+                    .as_deref()
+                    .map_or(0, estimate_text_tokens),
+            );
         if handoff_target == 0 {
             let evidence = capacity::InputAccounting::local(
                 successor_request.clone(),
@@ -12544,7 +12461,7 @@ where
                     }
 
                     // Extract the text content as summary
-                    let summary = response
+                    let mut summary = response
                         .content
                         .iter()
                         .filter_map(|block| {
@@ -12577,6 +12494,10 @@ where
                             }
                         }
                         return;
+                    }
+
+                    if let Some(pointer) = &approved_task_pointer {
+                        summary.push_str(pointer);
                     }
 
                     let projected_handoff_tokens = estimate_successor_handoff_tokens(&summary);
@@ -12787,6 +12708,7 @@ where
     async fn execute_approve_task(
         &mut self,
         approval: TaskApprovalInput,
+        approved_state: ConvState,
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<(), String> {
         let cwd = self.context.filesystem_root();
@@ -12823,7 +12745,6 @@ where
             ..
         } = approval;
         let message = self.approved_plan_message(&title, priority, &plan);
-        let approved_state = ConvState::LlmRequesting { attempt: 1 };
         let state_updated_at = Utc::now();
         let establishment = match self
             .storage
@@ -13053,75 +12974,6 @@ where
                 ),
             });
         Ok(())
-    }
-    #[allow(clippy::too_many_lines)]
-    async fn execute_approve_task_fresh_handoff(
-        &mut self,
-        task_file: String,
-        title: String,
-        priority: crate::task_source::Priority,
-        plan: String,
-        reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
-        authority: crate::runtime::AdmittedOperation,
-    ) -> Result<Option<Event>, String> {
-        let mut authority = authority;
-        let approval = match reread_reviewed_task_handoff_snapshot_at_exact_path(
-            self.context.filesystem_root(),
-            &self.context.tasks_dir_name,
-            &task_file,
-            &title,
-            priority,
-            &plan,
-        ) {
-            Ok(reviewed) => reviewed,
-            Err(error) => {
-                tracing::error!(%error, "Fresh task approval artifact verification failed");
-                self.restore_retryable_task_approval(
-                    TaskApprovalInput {
-                        task_file,
-                        title,
-                        priority,
-                        plan,
-                        reviewed_proposal,
-                    },
-                    &error,
-                    &mut authority,
-                )?;
-                return Ok(None);
-            }
-        };
-
-        let Some(handoff_tx) = &self.handoff_tx else {
-            return Err(
-                "fresh task approval unavailable: runtime handoff channel missing".to_string(),
-            );
-        };
-        let (response_tx, response_rx) = oneshot::channel();
-        let request = TaskApprovalHandoffRequest {
-            parent_conversation_id: self.context.conversation_id.clone(),
-            approval: TaskApprovalHandoffData {
-                task_id: approval.task_id,
-                task_title: approval.task_title,
-                title,
-                priority,
-                plan,
-                task_file: approval.task_file,
-                artifact_body: approval.artifact_body,
-            },
-            authority,
-            response_tx,
-        };
-        handoff_tx
-            .send(request)
-            .await
-            .map_err(|e| format!("failed to request fresh task handoff: {e}"))?;
-        let response = response_rx
-            .await
-            .map_err(|e| format!("fresh task handoff response dropped: {e}"))??;
-        self.handoff_completion_timestamp = Some(response.state_updated_at);
-        Ok(Some(Event::TaskHandoffComplete {
-            successor_conv_id: response.successor_conv_id,
-        }))
     }
 }
 
@@ -14429,6 +14281,16 @@ pub(crate) fn promote_task_status_to_in_progress(
 
 /// Global mutex serializing fork-resolution Git work.
 pub(crate) static TASK_APPROVAL_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Names the approved task in a handoff. The task file carries the exact plan.
+fn approved_task_handoff_pointer(
+    task: &phoenix_core::task_handoff::ApprovedTaskSnapshot,
+) -> String {
+    format!(
+        "\n\nThe user approved this task and asked to continue with it now: {} ({}). Read that task file for the exact approved plan; its status segment may now read in-progress.",
+        task.title, task.task_file
+    )
+}
 
 fn rename_without_replacing(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -17731,6 +17593,61 @@ mod authoritative_user_message_effect_tests {
     }
 
     #[tokio::test]
+    async fn approved_compaction_names_the_task_in_its_handoff() {
+        for (operation_id, names_task) in [("approved", true), ("unrelated", false)] {
+            let (mut rt, storage, _rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            storage.set_approval_continuation(
+                "approved",
+                phoenix_core::task_handoff::ApprovedTaskSnapshot {
+                    task_id: "72004".to_string(),
+                    task_title: "Follow up".to_string(),
+                    title: "Follow up".to_string(),
+                    priority: crate::task_source::Priority::P1,
+                    plan: "Plan".to_string(),
+                    task_file: "tasks/72004-p1-ready--follow-up.md".to_string(),
+                    artifact_body: "Plan".to_string(),
+                },
+            );
+            rt.llm_client.queue_response(phoenix_llm::LlmResponse {
+                provider_replay: None,
+                content: vec![ContentBlock::text("summary".to_string())],
+                end_turn: true,
+                usage: phoenix_llm::Usage::default(),
+                usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+                stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+            });
+            let (tx, rx) = mpsc::channel(16);
+            rt.event_tx = tx;
+            rt.event_rx = rx;
+            let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                operation_id: operation_id.into(),
+                rejected_tool_calls: vec![],
+                attempt: 1,
+            };
+            rt.state = ConvState::AwaitingContinuation {
+                request: request.clone(),
+            };
+            rt.execute_effect(Effect::RequestContinuation { request })
+                .await
+                .unwrap();
+            rt.llm_task_handle.take().unwrap().await.unwrap();
+
+            let Event::ContinuationResponse { summary, .. } = rt.event_rx.try_recv().unwrap()
+            else {
+                panic!("expected a committed summary");
+            };
+            assert!(summary.starts_with("summary"));
+            assert_eq!(
+                summary.contains("tasks/72004-p1-ready--follow-up.md"),
+                names_task
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn generated_handoff_that_crowds_successor_is_not_published_ready() {
         let (mut rt, storage, _rx) = runtime(
             DirectTurnMaterializationEligibility::StaleAuthority,
@@ -18618,58 +18535,6 @@ mod authoritative_user_message_effect_tests {
             assert_eq!(settlements[0].terminal, expected);
             assert_eq!(settlements[0].state, new_state);
         }
-    }
-
-    #[tokio::test]
-    async fn handoff_completion_retains_authority_through_state_publication() {
-        let (mut rt, _storage, _broadcast_rx) = runtime(
-            DirectTurnMaterializationEligibility::StaleAuthority,
-            AuthoritativeUserMessageMaterialization::StaleAuthority,
-        );
-        rt.state = ConvState::AwaitingTaskApproval {
-            task_file: "tasks/12345-p1-ready--handoff-completion.md".to_string(),
-            title: "Handoff completion".to_string(),
-            priority: crate::task_source::Priority::P1,
-            plan: "Complete the handoff".to_string(),
-            reviewed_proposal: None,
-        };
-        let (state_tx, state_rx) = watch::channel(rt.state.clone());
-        rt.state_watcher = Some(state_tx);
-        let fence = crate::runtime::FatalLocalAuthorityFence::new();
-        let owner = fence.try_acquire().unwrap();
-        rt = rt.with_fatal_local_authority_fence(Arc::clone(&fence));
-        rt.handoff_completion_authority = Some(owner);
-        let persisted_timestamp = Utc::now() - chrono::Duration::seconds(5);
-        rt.handoff_completion_timestamp = Some(persisted_timestamp);
-        fence.close("test_handoff_completion");
-        assert_eq!(fence.owners_at_first_close(), Some(1));
-
-        rt.process_event(Event::TaskHandoffComplete {
-            successor_conv_id: "successor-conv".to_string(),
-        })
-        .await
-        .unwrap();
-
-        assert!(matches!(&*state_rx.borrow(), ConvState::Idle));
-        assert_eq!(rt.state_updated_at, persisted_timestamp);
-        assert!(rt.handoff_completion_authority.is_none());
-    }
-
-    #[tokio::test]
-    async fn failed_handoff_without_completion_does_not_retain_authority() {
-        let (mut rt, _storage, _broadcast_rx) = runtime(
-            DirectTurnMaterializationEligibility::StaleAuthority,
-            AuthoritativeUserMessageMaterialization::StaleAuthority,
-        );
-        let fence = crate::runtime::FatalLocalAuthorityFence::new();
-        let owner = fence.try_acquire().unwrap();
-        rt = rt.with_fatal_local_authority_fence(Arc::clone(&fence));
-
-        rt.retain_handoff_completion_authority(None, Some(owner));
-        fence.close("test_failed_handoff");
-
-        assert!(rt.handoff_completion_authority.is_none());
-        assert_eq!(fence.owners_at_first_close(), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
@@ -20710,6 +20575,7 @@ mod approved_explore_follow_up_tests {
                     plan: plan.to_string(),
                     reviewed_proposal: None,
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -20780,6 +20646,7 @@ mod approved_explore_follow_up_tests {
                     plan: plan.to_string(),
                     reviewed_proposal: None,
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -20887,6 +20754,7 @@ mod approved_explore_follow_up_tests {
                     plan: plan.to_string(),
                     reviewed_proposal: None,
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -20938,6 +20806,7 @@ mod approved_explore_follow_up_tests {
                     plan: reviewed_plan.to_string(),
                     reviewed_proposal: Some(reviewed.clone()),
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -20991,6 +20860,7 @@ mod approved_explore_follow_up_tests {
                     plan: plan.to_string(),
                     reviewed_proposal: None,
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -21020,6 +20890,7 @@ mod approved_explore_follow_up_tests {
                     plan: plan.to_string(),
                     reviewed_proposal: None,
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -21068,6 +20939,7 @@ mod approved_explore_follow_up_tests {
                     plan: plan.to_string(),
                     reviewed_proposal: None,
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -21123,6 +20995,7 @@ mod approved_explore_follow_up_tests {
                     plan: plan.to_string(),
                     reviewed_proposal: None,
                 },
+                ConvState::LlmRequesting { attempt: 1 },
                 &mut admitted,
             )
             .await
@@ -21560,80 +21433,12 @@ mod approve_task_failure_effect_tests {
     use super::test_git_helpers::{add_explore_worktree, init_repo};
     use super::*;
     use crate::runtime::testing::{InMemoryStorage, MockLlmClient, MockToolExecutor};
-    use crate::runtime::TaskApprovalHandoffResponse;
     use crate::state_machine::state::{TaskApprovalHandoff, TaskApprovalOutcome};
     use crate::state_machine::{ConvContext, ConvState, Event};
     use crate::tools::BrowserSessionManager;
     use phoenix_llm::ModelRegistry;
     use std::sync::Arc;
     use tokio::sync::mpsc;
-
-    #[tokio::test]
-    async fn fresh_handoff_approval_sends_parent_conversation_id_to_handoff_worker() {
-        let (_tmp, repo_root) = init_repo();
-        let conv_id = "fresh-handoff-parent";
-        let explore_wt = add_explore_worktree(&repo_root, conv_id, "main");
-        let tasks_dir = explore_wt.join("tasks");
-        std::fs::create_dir_all(&tasks_dir).unwrap();
-        let task_filename = "12345-p2-ready--fresh-handoff.md";
-        std::fs::write(tasks_dir.join(task_filename), "Plan\n").unwrap();
-
-        let context = ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
-        let (_event_tx, event_rx) = mpsc::channel(32);
-        let event_tx_dup = mpsc::channel::<Event>(1).0;
-        let llm = Arc::new(MockLlmClient::new("test-model"));
-        let (handoff_tx, mut handoff_rx) = mpsc::channel(1);
-        let mut rt = ConversationRuntime::new(
-            context,
-            ConvState::AwaitingTaskApproval {
-                task_file: format!("tasks/{task_filename}"),
-                title: "Fresh handoff".to_string(),
-                priority: crate::task_source::Priority::P2,
-                plan: "Plan\n".to_string(),
-                reviewed_proposal: None,
-            },
-            Arc::new(InMemoryStorage::new()),
-            llm,
-            Arc::new(MockToolExecutor::new()),
-            Arc::new(BrowserSessionManager::default()),
-            Arc::new(crate::tools::BashHandleRegistry::new()),
-            Arc::new(crate::tools::TmuxRegistry::new()),
-            Arc::new(ModelRegistry::new_empty()),
-            crate::terminal::ActiveTerminals::new(),
-            event_rx,
-            event_tx_dup,
-            SseBroadcaster::new(128, 0),
-        )
-        .with_fatal_local_authority_fence(crate::runtime::FatalLocalAuthorityFence::new())
-        .with_task_handoff_channel(handoff_tx);
-
-        let waiter = tokio::spawn(async move {
-            let request =
-                tokio::time::timeout(std::time::Duration::from_secs(5), handoff_rx.recv())
-                    .await
-                    .expect("handoff request timeout")
-                    .expect("handoff request");
-            let observed_parent_id = request.parent_conversation_id.clone();
-            request
-                .response_tx
-                .send(Ok(TaskApprovalHandoffResponse {
-                    successor_conv_id: "successor-1".to_string(),
-                    state_updated_at: chrono::Utc::now(),
-                }))
-                .expect("reply to runtime");
-            observed_parent_id
-        });
-
-        Box::pin(rt.process_event(Event::TaskApprovalDecided {
-            outcome: TaskApprovalOutcome::Approved {
-                handoff: TaskApprovalHandoff::StartFreshWorkConversation,
-            },
-        }))
-        .await
-        .expect("fresh handoff approval should succeed");
-
-        assert_eq!(waiter.await.unwrap(), conv_id);
-    }
 
     #[tokio::test]
     async fn first_restricted_approval_adopts_work_before_the_next_request() {
@@ -21704,6 +21509,178 @@ mod approve_task_failure_effect_tests {
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].tool_availability.is_callable("patch"));
         assert!(format!("{:?}", recorded[0].messages).contains("Unique reviewed plan."));
+    }
+
+    async fn database_runtime(
+        worktree: &Path,
+        state: ConvState,
+        db: &crate::db::Database,
+        llm: Arc<MockLlmClient>,
+    ) -> (
+        ConversationRuntime<
+            crate::runtime::traits::DatabaseStorage,
+            Arc<MockLlmClient>,
+            Arc<MockToolExecutor>,
+        >,
+        mpsc::Receiver<Event>,
+    ) {
+        let last_sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence_id), 0) FROM messages
+             WHERE conversation_id = 'compact-e2e'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let mut context = ConvContext::new(
+            "compact-e2e",
+            worktree.to_path_buf(),
+            "test-model",
+            200_000,
+            16_384,
+        );
+        context.mode_context = Some(ModeContext::Explore {
+            next_taskmd_id_hint: None,
+        });
+        context.work_scope_worktree = Some(worktree.to_path_buf());
+        let (_unused_tx, event_rx) = mpsc::channel(8);
+        let (event_tx, delivered) = mpsc::channel(8);
+        let runtime = ConversationRuntime::new(
+            context,
+            state,
+            crate::runtime::traits::DatabaseStorage::new(db.clone()),
+            llm,
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx,
+            SseBroadcaster::new(128, last_sequence),
+        )
+        .with_fatal_local_authority_fence(crate::runtime::FatalLocalAuthorityFence::new());
+        (runtime, delivered)
+    }
+
+    async fn compact_fixture(worktree: &Path, pending: &ConvState) -> crate::db::Database {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let conversation = db
+            .create_conversation_with_project(
+                "compact-e2e",
+                "compact-e2e",
+                worktree.to_str().unwrap(),
+                true,
+                None,
+                Some("test-model"),
+                None,
+                &crate::db::ConvMode::Explore {
+                    worktree_path: Some(
+                        crate::db::NonEmptyString::new(worktree.display().to_string()).unwrap(),
+                    ),
+                    next_taskmd_id_hint: None,
+                },
+                None,
+                None,
+                None,
+                phoenix_core::llm_language::LlmLanguage::default(),
+            )
+            .await
+            .unwrap();
+        db.set_auto_continue_on_context_exhaustion(
+            &conversation.product_conversation_id,
+            phoenix_core::domain::product_conversation::AutoContinueOnContextExhaustion::Disabled,
+        )
+        .await
+        .unwrap();
+        db.update_conversation_state("compact-e2e", pending)
+            .await
+            .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn compact_and_continue_survives_restart_and_admits_the_chosen_operation() {
+        let (_tmp, repo_root) = init_repo();
+        let worktree = add_explore_worktree(&repo_root, "compact-e2e", "main");
+        std::fs::create_dir_all(worktree.join("tasks")).unwrap();
+        let task_file = "tasks/12345-p2-ready--compact.md";
+        std::fs::write(worktree.join(task_file), "# Compact\n").unwrap();
+        let pending = ConvState::AwaitingTaskApproval {
+            task_file: task_file.to_string(),
+            title: "Compact".to_string(),
+            priority: crate::task_source::Priority::P2,
+            plan: "# Compact\n".to_string(),
+            reviewed_proposal: None,
+        };
+        let db = compact_fixture(&worktree, &pending).await;
+
+        let (mut approving, _) = database_runtime(
+            &worktree,
+            pending,
+            &db,
+            Arc::new(MockLlmClient::new("test-model")),
+        )
+        .await;
+        Box::pin(approving.process_event(Event::TaskApprovalDecided {
+            outcome: TaskApprovalOutcome::Approved {
+                handoff: TaskApprovalHandoff::CompactAndContinue,
+            },
+        }))
+        .await
+        .expect("approval");
+        let ConvState::AwaitingContinuation { request } = approving.state.clone() else {
+            panic!("compaction replaces the next ordinary turn");
+        };
+        drop(approving);
+
+        let persisted = db.get_conversation("compact-e2e").await.unwrap().state;
+        assert_eq!(
+            persisted,
+            ConvState::AwaitingContinuation {
+                request: request.clone()
+            }
+        );
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        llm.queue_response(phoenix_llm::LlmResponse {
+            provider_replay: None,
+            content: vec![phoenix_llm::ContentBlock::text("summary".to_string())],
+            end_turn: true,
+            usage: phoenix_llm::Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+        let (mut resumed, mut delivered) =
+            database_runtime(&worktree, persisted, &db, llm.clone()).await;
+        Box::pin(resumed.execute_effect(Effect::RequestContinuation {
+            request: request.clone(),
+        }))
+        .await
+        .unwrap();
+        resumed.llm_task_handle.take().unwrap().await.unwrap();
+        let event = delivered.try_recv().unwrap();
+        assert!(
+            matches!(event, Event::ContinuationResponse { .. }),
+            "{event:?}"
+        );
+        Box::pin(resumed.process_event(event))
+            .await
+            .expect("summary commit");
+
+        assert_eq!(llm.recorded_requests().len(), 1);
+        let committed = db.get_conversation("compact-e2e").await.unwrap().state;
+        let ConvState::ContextExhausted { summary } = committed else {
+            panic!("summary must commit: {committed:?}");
+        };
+        assert!(summary.contains(task_file));
+        let admitted: String = sqlx::query_scalar(
+            "SELECT operation_id FROM automatic_continuation_admissions
+             WHERE predecessor_conversation_id = 'compact-e2e'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(admitted, request.operation_id);
     }
 
     #[tokio::test]
@@ -34542,15 +34519,10 @@ mod tool_generation_guard_tests {
 
     #[tokio::test]
     async fn queued_tool_outcomes_are_rejected_after_fatal_authority_close() {
-        assert_queued_tool_outcomes_rejected(false).await;
+        assert_queued_tool_outcomes_rejected().await;
     }
 
-    #[tokio::test]
-    async fn queued_tool_outcomes_cannot_borrow_retained_handoff_authority() {
-        assert_queued_tool_outcomes_rejected(true).await;
-    }
-
-    async fn assert_queued_tool_outcomes_rejected(retain_handoff_owner: bool) {
+    async fn assert_queued_tool_outcomes_rejected() {
         let mut rt = runtime_tool_executing("X");
         let generation = rt
             .serial_dispatch_mut()
@@ -34562,10 +34534,6 @@ mod tool_generation_guard_tests {
             .clone()
             .with_fatal_local_authority_fence(Arc::clone(&fence));
         let mut broadcast_rx = rt.broadcast_tx.subscribe();
-        if retain_handoff_owner {
-            // Construct a retained owner beside a tool round to test the entry boundary.
-            rt.handoff_completion_authority = Some(fence.try_acquire().unwrap());
-        }
         let (state_tx, state_rx) = watch::channel(rt.state.clone());
         rt.state_watcher = Some(state_tx);
 
@@ -34608,14 +34576,7 @@ mod tool_generation_guard_tests {
             broadcast_rx.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(
-            rt.handoff_completion_authority.is_some(),
-            retain_handoff_owner
-        );
-        assert_eq!(
-            fence.owners_at_first_close(),
-            Some(usize::from(retain_handoff_owner))
-        );
+        assert_eq!(fence.owners_at_first_close(), Some(0));
     }
 
     #[tokio::test]

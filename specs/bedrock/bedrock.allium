@@ -235,7 +235,7 @@ enum RecoveryKind { credential }
 enum RecoveryResumeTarget { conversation_turn | continuation_summary | server_overload_retry }
 enum TaskApprovalDecision {
     approved_continue_current
-    | approved_start_fresh
+    | approved_compact_and_continue
     | request_changes
     | rejected
 }
@@ -574,6 +574,8 @@ entity Conversation {
     forced_tool_retirement_observed: Boolean when core_status = cancelling_sub_agents
     rejected_tool_calls: List<ToolCall> when core_status = awaiting_continuation | recoverable_continuation_failure
     continuation_operation_id: String when core_status = awaiting_continuation | recoverable_continuation_failure
+    -- The continuation operation chosen by Compact and continue, if any.
+    approved_continuation_operation_id: String?
     continuation_error_message: String when core_status = recoverable_continuation_failure
     continuation_error_class: ErrorClass when core_status = recoverable_continuation_failure
     error_message: String when core_status = error
@@ -685,8 +687,9 @@ variant Parent : Conversation {
     -- the Allium v3 grammar does not currently support transitions or
     -- invariants inside `variant` bodies — see the triage note below):
     --
-    --   awaiting_task_approval -> idle            (approve here / request changes / reject)
-    --   awaiting_task_approval -> idle            (approve into fresh conversation exits source)
+    --   awaiting_task_approval -> llm_requesting  (Continue / request changes)
+    --   awaiting_task_approval -> idle            (reject)
+    --   awaiting_task_approval -> awaiting_continuation (Compact and continue)
     --   awaiting_user_response -> idle            (user question exits)
     --   awaiting_recovery      -> idle            (conversation-turn recovery exits)
     --   awaiting_recovery      -> server_overload_retrying (overload recovery succeeds before its deadline and attempt cap)
@@ -1485,7 +1488,7 @@ rule ProposeTaskIntercepted {
 rule ApprovalSnapshotMismatchRequiresRequestChanges {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
-    requires: decision in { approved_continue_current, approved_start_fresh }
+    requires: decision in { approved_continue_current, approved_compact_and_continue }
     requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.repo_relative_path
         or reread_task_kind(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.task_kind
         or reread_task_digest(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.content_digest
@@ -1842,7 +1845,7 @@ rule UserApprovesTaskCurrentConversation {
     ensures: LlmRequestDispatched(conversation)
 
     @guidance
-        -- Continue here resolves the blocking approval inside the same
+        -- Continue resolves the blocking approval inside the same
         -- conversation. It durably establishes typed approved-task objective and
         -- write authority on the existing Git-backed scope before resume, but does
         -- not transition product lifecycle, product mode, work-scope attachment,
@@ -1877,12 +1880,10 @@ rule UserApprovesTaskCurrentConversation {
         -- wins and approval is blocked until a fresh review snapshot is captured.
 }
 
-rule UserApprovesTaskNewConversation {
+rule UserApprovesTaskCompactAndContinue {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
-    requires: decision = approved_start_fresh
-    requires: conversation.environment_kind = git_backed
-    requires: attached_git_work_scope_id(conversation.product_conversation) != absent
+    requires: decision = approved_compact_and_continue
     requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.repo_relative_path
     requires: reread_task_kind(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.task_kind
     requires: reread_task_digest(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.content_digest
@@ -1908,34 +1909,46 @@ rule UserApprovesTaskNewConversation {
         content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
     )
-    let fresh_work_conversation = created_fresh_work_conversation(conversation)
-    let target_product_conversation = fresh_work_conversation.product_conversation
-    ensures: FreshWorkConversationCreated(conversation, fresh_work_conversation)
-    ensures: fresh_work_conversation.product_conversation != conversation.product_conversation
-    ensures: fresh_work_conversation.continued_in_conv_id = absent
-    ensures: FreshWorkConversationProvisioningRequested(
-        source_conversation: conversation,
-        target_conversation: fresh_work_conversation,
-        target_product_conversation: target_product_conversation,
-        source_work_scope_id: attached_git_work_scope_id(conversation.product_conversation)
-    )
-    ensures: conversation.core_status = idle
+    ensures: conversation.approved_task_objective = ApprovedTaskObjective {
+        source: ApprovedTaskSource {
+            task_path: conversation.proposal_snapshot.task_file,
+            title: conversation.proposal_snapshot.title,
+            priority: conversation.proposal_snapshot.priority,
+            body: reread_task_body(conversation.proposal_snapshot.task_file),
+            identity: approved_task_identity(conversation.proposal_snapshot.task_file),
+            reviewed_snapshot: ReviewedProposalSnapshotIdentity {
+                repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+                task_kind: conversation.proposal_snapshot.task_kind,
+                content_digest: conversation.proposal_snapshot.content_digest
+            },
+            kind: approved_task_kind(conversation.proposal_snapshot.task_file)
+        }
+    }
+    ensures: conversation.approved_task_write_authority = ApprovedTaskWriteAuthority {
+        objective: conversation.approved_task_objective
+    }
+    ensures: WriteAuthorityPersistedBeforeResume(conversation)
+    ensures: ApprovalAdoptionPersistedAtomically(conversation)
+    ensures: RuntimeCapabilitiesMatchPersistedAuthority(conversation)
+    ensures: NoPostApprovalExecutionUsesRestrictedAuthority(conversation)
+    ensures: conversation.core_status = awaiting_continuation
+    ensures: conversation.retry_attempt = 1
+    ensures: conversation.rejected_tool_calls = {}
+    ensures: conversation.approved_continuation_operation_id = conversation.continuation_operation_id
+    ensures: ContinuationRequested(conversation, conversation.rejected_tool_calls)
 
     @guidance
-        -- Starting fresh for approved task work creates a separate product
-        -- conversation boundary. It is not a continuation: the source returns to
-        -- ordinary Open/idle, no continuation edge is written, and no handed_off
-        -- row condition is introduced.
-        -- Typed provisioning owns when the spawned conversation becomes runnable:
-        -- approval requests fresh provisioning, and only a later successful durable
-        -- provisioning-completed event may dispatch the first LLM request. Failed
-        -- provisioning never dispatches the fresh conversation.
+        -- Compact and continue records the same approval as continuing, in one
+        -- transaction that also records which continuation operation the user
+        -- chose. It composes the ordinary continuation: the summary commits into
+        -- context_exhausted and that commit admits automatic successor work for
+        -- the recorded operation whatever the aggregate's automatic-continuation
+        -- setting. No ordinary model turn runs before the compaction, and retry or
+        -- restart keeps the same operation. The successor keeps the same
+        -- ProductConversation, WorkScope, files, and scope-owned resources.
         --
-        -- Approval remains bound to the reviewed snapshot identity here too; Phoenix
-        -- cannot seed a new conversation from arbitrary current file contents after a
-        -- post-review swap or edit. Repository context is resolved through the source
-        -- ProductConversation's attached WorkScope by the provisioning boundary; this
-        -- event does not copy repository identity onto ProductConversation.
+        -- The committed handoff names the approved task and its file. The file
+        -- carries the exact plan; the handoff text grants no authority.
 }
 
 rule UserRequestsTaskChanges {
@@ -1962,10 +1975,9 @@ rule CancelDuringTaskApproval {
     ensures: AgentDone(conversation)
 }
 
--- Approved-task placement never writes continuation topology. Start in new
--- conversation creates a separate top-level lineage while the source stays Open.
--- Continue here resumes the same ProductConversation, transcript context, attached
+-- Continue resumes the same ProductConversation, transcript context, attached
 -- WorkScope, and mode with typed approved-task objective/write-authority state.
+-- Compact and continue does the same and then follows ordinary continuation.
 -- A fork proposal is resolved entirely in the surviving task-source workflow authority and leaves its origin untouched.
 
 -- ===========================================================
@@ -2069,14 +2081,16 @@ rule ContinuationSummaryReceived {
 }
 
 -- REQ-BED-021: automatic continuation is admitted only at the atomic edge into
--- context_exhausted. The stable aggregate setting is sampled in that commit;
--- changing it later cannot create or revoke this admission.
+-- context_exhausted, when the stable aggregate setting sampled in that commit is
+-- on or the user chose this operation while approving a task. Changing the
+-- setting later cannot create or revoke this admission.
 rule ContextExhaustionAdmitsAutomaticContinuation {
     when: ContinuationSummaryReady(conversation, operation_id, summary)
     requires: conversation.core_status = awaiting_continuation
     requires: conversation.continuation_operation_id = operation_id
     requires: conversation.kind = Parent
     requires: conversation.product_conversation.auto_continue_on_context_exhaustion = true
+        or conversation.approved_continuation_operation_id = operation_id
     requires: conversation.product_conversation.kind = coordinator
         or conversation.product_lifecycle = open
     ensures: exists AutoContinuationAdmission{
@@ -2100,6 +2114,7 @@ rule ContextExhaustionDoesNotAdmitAutomaticContinuation {
     requires: conversation.continuation_operation_id = operation_id
     requires: conversation.kind = Parent
     requires: conversation.product_conversation.auto_continue_on_context_exhaustion = false
+    requires: conversation.approved_continuation_operation_id != operation_id
     ensures: not exists AutoContinuationAdmission{predecessor: conversation}
 }
 

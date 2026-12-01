@@ -484,7 +484,7 @@ extension FixtureBoundedCardScreen {
             TaskApprovalCardBody(
                 title: title, priority: priority, plan: plan, isOnline: true,
                 acceptsActions: true, busy: false, onReject: {}, onFeedback: { _ in },
-                onApproveHere: {}, onApproveFresh: {})
+                onApproveHere: {}, onApproveCompact: {})
         default:
             EmptyView()
         }

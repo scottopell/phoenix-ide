@@ -263,8 +263,8 @@ struct StateDetailBody: View {
                 onApproveHere: {
                     onAction(.approveTask(handoff: .continueInCurrentConversation))
                 },
-                onApproveFresh: {
-                    onAction(.approveTask(handoff: .startFreshWorkConversation))
+                onApproveCompact: {
+                    onAction(.approveTask(handoff: .compactAndContinue))
                 })
         case .needsAction(let icon, let title, let detail, let footnote):
             NeedsActionStateCard(icon: icon, title: title, detail: detail, footnote: footnote)
@@ -361,8 +361,8 @@ struct TaskApprovalCard: View {
             onApproveHere: {
                 session.perform(.approveTask(handoff: .continueInCurrentConversation))
             },
-            onApproveFresh: {
-                session.perform(.approveTask(handoff: .startFreshWorkConversation))
+            onApproveCompact: {
+                session.perform(.approveTask(handoff: .compactAndContinue))
             })
     }
 }
@@ -377,7 +377,7 @@ struct TaskApprovalCardBody: View {
     let onReject: () -> Void
     let onFeedback: (TaskFeedback) -> Void
     let onApproveHere: () -> Void
-    let onApproveFresh: () -> Void
+    let onApproveCompact: () -> Void
 
     @State private var planExpanded = false
     @State private var showFeedbackField = false
@@ -466,7 +466,7 @@ struct TaskApprovalCardBody: View {
 
                 Menu {
                     Button(StateCardText.approveHere, action: onApproveHere)
-                    Button(StateCardText.approveFresh, action: onApproveFresh)
+                    Button(StateCardText.approveCompact, action: onApproveCompact)
                 } label: {
                     Label(StateCardText.approve, systemImage: "checkmark")
                 }
