@@ -11,12 +11,16 @@ permissions:
 on:
   pull_request:
     paths:
+      - "scripts/ios_release.py"
+      - ".github/workflows/ios-testflight.yml"
       - "ios/**"
       - ".github/workflows/ios.yml"
   push:
     branches:
       - main
     paths:
+      - "scripts/ios_release.py"
+      - ".github/workflows/ios-testflight.yml"
       - "ios/**"
       - ".github/workflows/ios.yml"
 
@@ -83,3 +87,11 @@ jobs:
           path: ios/PhoenixMobile/PhoenixMobileFixtures.xcresult
           if-no-files-found: error
           retention-days: 14
+
+      # Last, so that a Release-only problem never hides a test result. Uploads need
+      # the iOS 26 SDK, which this image's default Xcode does not have.
+      - name: Archive Release unsigned and check that it can ship
+        working-directory: .
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: python3 scripts/ios_release.py archive "$RUNNER_TEMP/PhoenixMobile.xcarchive"

@@ -246,7 +246,7 @@ impl BudgetWindow {
     }
 }
 pub(crate) fn start(state: crate::api::AppState) {
-    tokio::spawn(async move {
+    tokio::spawn(phoenix_db::operation("slack_gateway", async move {
         let mut recovered = false;
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -333,5 +333,5 @@ pub(crate) fn start(state: crate::api::AppState) {
                 );
             }
         }
-    });
+    }));
 }
