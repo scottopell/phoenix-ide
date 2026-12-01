@@ -38,3 +38,9 @@ days old.
   the result at the end of the history, not next to its call, as a full pass always has.
 - **Negative:** a restored database carries its own record, so a start after a restore may
   repeat the full pass.
+- **Negative:** a row whose content does not decode is skipped, and a full pass that skipped
+  one is still recorded. A change that makes such rows decode should raise
+  `ORPHAN_REPAIR_FULL_PASS_VERSION`, so the next start reads everything again.
+- **Neutral:** a build from before this decision ignores the record and reads everything at
+  each start. Returning to this one keeps the record, so it reads newest rounds again unless
+  the record has expired.
