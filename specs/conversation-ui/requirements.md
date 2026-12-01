@@ -901,12 +901,8 @@ AND SHALL NOT clear the mark because that or any other client keeps the conversa
 WHEN the user marks an unread conversation read from the list
 THE SYSTEM SHALL show it as read without opening it
 
-WHILE an ordinary ProductConversation is closed
-THE SYSTEM SHALL report and show it as read, whatever output or unread mark it holds
-AND SHALL NOT offer to mark it unread
-
 WHEN a client asks to mark a closed ordinary ProductConversation unread
 THE SYSTEM SHALL store nothing and answer that it is read
 
-Read state SHALL be stored by the server per ProductConversation so every client sees the same state and continuation does not reset it. A conversation whose latest message is user-authored SHALL NOT be unread solely because of that message. The list SHALL distinguish an explicit unread mark from new activity.
+Read state SHALL be stored by the server per ProductConversation so every client sees the same state and continuation does not reset it. A conversation whose latest message is user-authored SHALL NOT be unread solely because of that message. The list SHALL distinguish an explicit unread mark from new activity. A closed conversation SHALL never be shown as unread or offer to be marked unread.
 
