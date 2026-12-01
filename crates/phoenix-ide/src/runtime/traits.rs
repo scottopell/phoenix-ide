@@ -557,7 +557,8 @@ pub trait StateStore: Send + Sync {
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
-    ) -> Result<(), String>;
+        receipt_sequence: i64,
+    ) -> Result<Option<crate::db::Message>, String>;
 
     async fn update_state_and_accept_sub_agent(
         &self,
@@ -1390,7 +1391,8 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
-    ) -> Result<(), String> {
+        receipt_sequence: i64,
+    ) -> Result<Option<crate::db::Message>, String> {
         (**self)
             .update_state_and_record_sub_agent_terminal(
                 conv_id,
@@ -1398,6 +1400,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 state_updated_at,
                 cause,
                 terminal_at,
+                receipt_sequence,
             )
             .await
     }
@@ -2910,15 +2913,17 @@ impl StateStore for DatabaseStorage {
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
-    ) -> Result<(), String> {
+        receipt_sequence: i64,
+    ) -> Result<Option<crate::db::Message>, String> {
         match self
             .db
-            .update_child_state_and_record_sub_agent_terminal(
+            .record_sub_agent_terminal_with_receipt(
                 conv_id,
                 state,
                 state_updated_at,
                 cause,
                 terminal_at,
+                receipt_sequence,
             )
             .await
         {

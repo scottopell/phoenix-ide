@@ -5899,15 +5899,23 @@ where
             activation.validate_membership(&self.state)?;
         }
         let state_persisted = if let Some(cause) = self.pending_sub_agent_terminal.take() {
-            self.storage
+            let receipt = self
+                .storage
                 .update_state_and_record_sub_agent_terminal(
                     &self.context.conversation_id,
                     &self.state,
                     self.state_updated_at,
                     cause,
                     Utc::now(),
+                    self.broadcast_tx.next_seq(),
                 )
                 .await?;
+            if let Some(receipt) = receipt {
+                let _ = self
+                    .broadcast_tx
+                    .admitted_publication(admitted)
+                    .persisted_message(receipt);
+            }
             true
         } else if let Some(child_id) = self.pending_sub_agent_acceptance.as_deref() {
             if self.context.is_coordinator {
@@ -28162,6 +28170,7 @@ mod steer_drain_detector_tests {
                     Utc::now(),
                     phoenix_db::SubAgentTerminalCause::Cancelled,
                     Utc::now(),
+                    0,
                 )
                 .await
                 .unwrap();
@@ -28199,6 +28208,130 @@ mod steer_drain_detector_tests {
             assert_eq!(storage.sub_agent_acceptance_count(), 1);
             assert_cancellation_fan_in(&storage, "coordinator-controller-parent");
             assert!(registry.reserve_spawn(&owner).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_submission_is_answered_in_the_childs_own_history() {
+        use crate::state_machine::state::{
+            SubmitErrorInput, SubmitResultInput, ToolCall, ToolInput,
+        };
+        use phoenix_llm::ContentBlock;
+        for (tool, input, call, expected_outcome, text) in [
+            (
+                "submit_result",
+                serde_json::json!({"result": "done"}),
+                ToolInput::SubmitResult(SubmitResultInput {
+                    result: "done".into(),
+                }),
+                SubAgentOutcome::Success {
+                    result: "done".into(),
+                },
+                "Sub-agent result recorded.",
+            ),
+            (
+                "submit_error",
+                serde_json::json!({"error": "stuck"}),
+                ToolInput::SubmitError(SubmitErrorInput {
+                    error: "stuck".into(),
+                }),
+                SubAgentOutcome::Failure {
+                    error: "stuck".into(),
+                    error_kind: crate::db::ErrorKind::SubAgentError,
+                },
+                "Sub-agent error report recorded.",
+            ),
+        ] {
+            let db = crate::db::Database::open_in_memory().await.unwrap();
+            db.create_conversation("parent", "parent", "/tmp", true, None, None)
+                .await
+                .unwrap();
+            db.create_conversation("child", "child", "/tmp", false, Some("parent"), None)
+                .await
+                .unwrap();
+            db.admit_sub_agent_batch(&phoenix_db::SubAgentBatchAdmission {
+                batch_id: "batch".into(),
+                parent_conversation_id: "parent".into(),
+                parallel_work_qualified: false,
+                runs: vec![phoenix_db::SubAgentRunAdmission {
+                    child_conversation_id: "child".into(),
+                    execution_authority: phoenix_db::SubAgentExecutionAuthority::ReadOnly,
+                }],
+            })
+            .await
+            .unwrap();
+            let (event_tx, event_rx) = mpsc::channel(16);
+            let broadcaster = SseBroadcaster::new(128, 40);
+            let mut events = broadcaster.subscribe();
+            let mut child = ConversationRuntime::new(
+                ConvContext::sub_agent(
+                    "child",
+                    PathBuf::from("/tmp"),
+                    "test-model",
+                    200_000,
+                    16_384,
+                    "parent",
+                ),
+                ConvState::LlmRequesting { attempt: 1 },
+                crate::runtime::traits::DatabaseStorage::new(db.clone()),
+                Arc::new(MockLlmClient::new("test-model")),
+                Arc::new(MockToolExecutor::new()),
+                Arc::new(BrowserSessionManager::default()),
+                Arc::new(crate::tools::BashHandleRegistry::new()),
+                Arc::new(crate::tools::TmuxRegistry::new()),
+                Arc::new(ModelRegistry::new_empty()),
+                crate::terminal::ActiveTerminals::new(),
+                event_rx,
+                event_tx,
+                broadcaster,
+            );
+            let (parent_tx, mut parent_rx) = mpsc::channel(4);
+            child.parent_dispatch = Some((
+                "parent".into(),
+                Arc::new(crate::runtime::TestConversationEventDispatcher::new(
+                    parent_tx,
+                )),
+            ));
+            child
+                .process_event(Event::LlmResponse {
+                    content: vec![ContentBlock::tool_use("call", tool, input)],
+                    tool_calls: vec![ToolCall::new("call", call)],
+                    end_turn: true,
+                    usage: phoenix_llm::Usage::default(),
+                    request_id: "submission".into(),
+                })
+                .await
+                .unwrap();
+
+            let rows = db.get_messages("child").await.unwrap();
+            assert_eq!(rows.len(), 2, "{tool}");
+            assert!(rows[0].sequence_id < rows[1].sequence_id, "{tool}");
+            let history = render_messages(&rows, &std::collections::HashSet::new());
+            assert!(
+                matches!(&history[0].content[..], [ContentBlock::ToolUse { id, .. }] if id == "call")
+            );
+            assert!(matches!(
+                &history[1].content[..],
+                [ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }]
+                    if tool_use_id == "call" && content == text
+            ));
+            assert!(
+                matches!(parent_rx.try_recv(), Ok(Event::SubAgentResult { outcome, .. }) if outcome == expected_outcome)
+            );
+            assert!(parent_rx.try_recv().is_err());
+            let mut published = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let SseEvent::Message { message, .. } = event {
+                    published.push(message.message_id.clone());
+                }
+            }
+            assert_eq!(
+                published,
+                rows.iter()
+                    .map(|row| row.message_id.clone())
+                    .collect::<Vec<_>>(),
+                "{tool}"
+            );
         }
     }
 

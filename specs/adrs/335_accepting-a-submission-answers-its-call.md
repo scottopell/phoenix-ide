@@ -1,0 +1,38 @@
+# ADR-335: Accepting a submission answers its call
+
+- **Status:** Accepted
+- **Date:** 2026-12-01
+- **Affects:** REQ-SA-003
+
+## Context
+
+A sub-agent that submits a result or an error ends with an assistant message whose
+tool call had no result. The next startup found the open call and wrote one. In a
+retained production copy that was 9,388 of the 9,393 results startup repair had ever
+written, so a repair meant for interrupted work ran for every sub-agent that finished
+normally, and until a restart the child's history could not be replayed to a model.
+
+## Options considered
+
+1. **Persist the round with its result, then the terminal.** Reuses the round writer,
+   but a crash between the two leaves a receipt for a submission nothing accepted, and
+   that writer also commits the terminal state before the terminal cause.
+2. **Write the receipt when accepting the submission.** One transaction holds the
+   child's state, its terminal cause and the receipt.
+3. **Keep repairing at startup.** No change, and every start pays for it.
+
+## Decision
+
+Option 2. The transaction that records the terminal reads the child's newest assistant
+message and, when it carries exactly the accepted submission, writes the receipt startup
+repair would have written, with the same identity. The runtime allocates its sequence
+and publishes it.
+
+## Consequences
+
+- **Positive:** a receipt exists exactly when the acceptance does, and a finished child's
+  history is complete at once.
+- **Positive:** a crash before acceptance still leaves an open call, and startup repair
+  still marks it interrupted.
+- **Negative:** children that ended any other way while a call was open, and children
+  accepted outside the runtime, still depend on startup repair.
