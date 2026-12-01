@@ -316,6 +316,9 @@ final class AppModel {
     private(set) var aggregateReconciliationId: UUID?
     /// Set while sessions may not deliver, until a list has been applied.
     private var deliveryAwaitsList = false
+    #if DEBUG
+    private(set) var aggregateReconciliationStartsForTesting = 0
+    #endif
     private var isForeground = true
 
     /// Sessions for conversations the user has opened, kept alive so their
@@ -1845,6 +1848,9 @@ final class AppModel {
     private func startAggregateReconciliation() -> Task<Bool, Never>? {
         guard isForeground, connectivity.isOnline, api != nil else { return nil }
         aggregateReconciliationTask?.cancel()
+        #if DEBUG
+        aggregateReconciliationStartsForTesting += 1
+        #endif
         deliveryAwaitsList = true
         for session in sessions.values { session.suspendDeliveryForReconciliation() }
         for session in drainSessions.values { session.suspendDeliveryForReconciliation() }

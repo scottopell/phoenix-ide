@@ -173,9 +173,12 @@ final class ForegroundReconnectTests: XCTestCase {
         server.answersEvents = true
         await eventually("open, and waiting") { self.server.count("/events") == 2 }
         await settle()
+        // Not the requests: a list that is started over at once never sends one.
+        let starts = model.aggregateReconciliationStartsForTesting
         model.connectivity.setInterfaceForTesting("en0")
         await eventually("the move's list", within: 20) { lists() == 2 }
         await settle()
+        XCTAssertEqual(model.aggregateReconciliationStartsForTesting, starts + 1)
         XCTAssertEqual(lists(), 2, "\(server.log)")
         server.holdsList = false
         await eventually("sent, by that list") { self.server.count("/chat") > 0 }
