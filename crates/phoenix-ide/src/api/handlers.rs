@@ -9611,7 +9611,7 @@ mod conversation_cwd_validation_tests {
         let id = uuid::Uuid::new_v4().to_string();
         let mut req = create_request(repo.to_string_lossy().to_string());
         req.conversation_id = Some(id.clone());
-        create_conversation_with_id(state.clone(), req, Vec::new())
+        let _ = create_conversation_with_id(state.clone(), req, Vec::new())
             .await
             .expect("accept");
         sqlx::query(
@@ -9645,7 +9645,7 @@ mod conversation_cwd_validation_tests {
             panic!("job must be claimed")
         };
         let worktree = repo.join(".phoenix/worktrees").join(&id);
-        let branch = format!("task-pending-{}", &id[..8]);
+        let branch = format!("task-pending-{}", id.chars().take(8).collect::<String>());
         let path = worktree.to_str().unwrap().to_string();
         let reserved = state
             .db
