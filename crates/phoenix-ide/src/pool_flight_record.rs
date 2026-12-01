@@ -55,6 +55,8 @@ struct Record {
     /// How long the probe has waited so far. sqlx does not expose its queue.
     probe_wait_ms: Option<u64>,
     runtime_silent_ms: u64,
+    settlement_retries: u64,
+    settlements_waiting: u64,
     holders: Vec<Holder>,
     wal_bytes: Option<u64>,
     host: Option<Host>,
@@ -104,6 +106,7 @@ fn record(
     boundary: Option<&'static str>,
 ) -> Record {
     let holders: Vec<_> = db.pool_observer().holders().iter().map(holder).collect();
+    let (settlement_retries, settlements_waiting) = db.pool_observer().settlement_retries();
     Record {
         version: 1,
         trigger,
@@ -117,6 +120,8 @@ fn record(
         unlisted: in_use(db).saturating_sub(holders.len()),
         probe_wait_ms: pulse.probe_wait(),
         runtime_silent_ms: pulse.silence(),
+        settlement_retries,
+        settlements_waiting,
         holders,
         wal_bytes: None,
         host: None,
@@ -222,6 +227,7 @@ fn prepare(data_dir: &Path) -> std::io::Result<PathBuf> {
 /// labels only.
 fn report(db: &Database, pulse: &Pulse, policy: &policy::Window, window: &PoolWindow) {
     let holders = db.pool_observer().holders();
+    let (settlement_retries, settlements_waiting) = db.pool_observer().settlement_retries();
     let oldest = holders.iter().find(|holder| holder.operation != PROBE);
     tracing::info!(
         target: "phoenix_ide::pool_health",
@@ -236,6 +242,8 @@ fn report(db: &Database, pulse: &Pulse, policy: &policy::Window, window: &PoolWi
         slow_acquires = policy.slow_acquires,
         longest_runtime_silence_ms = policy.longest_silence_ms,
         runtime_stalls = policy.stalls,
+        settlement_retries,
+        settlements_waiting,
         checkouts = window.checkouts,
         unlabeled_checkouts = window.unlabeled,
         untracked_checkouts = window.untracked,

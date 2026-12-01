@@ -1711,7 +1711,7 @@ impl Database {
             }
         };
         let state_kind = crate::conv_state_kind(state);
-        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut tx = match self.begin_settlement_write().await {
             Ok(tx) => tx,
             Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
         };
@@ -1930,7 +1930,7 @@ impl Database {
         child_conversation_id: &str,
         accepted_at: DateTime<Utc>,
     ) -> DbResult<(Transaction<'a, Sqlite>, SubAgentParentAcceptanceOutcome)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         let updated = sqlx::query(

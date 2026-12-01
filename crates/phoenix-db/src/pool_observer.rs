@@ -84,6 +84,8 @@ struct State {
     slots: [Slot; SLOTS],
     acquiring: [Option<(u64, Hold)>; MAX_CONNECTIONS],
     window: PoolWindow,
+    /// Since the process started: extra waits begun, and those under way now.
+    settlement_retries: (u64, u64),
 }
 
 #[derive(Clone, Default)]
@@ -229,6 +231,23 @@ impl PoolObserver {
             state.window.count(&hold);
         }
         Ok(())
+    }
+
+    pub(crate) fn settlement_retry_began(&self) {
+        let mut state = self.lock();
+        state.settlement_retries.0 += 1;
+        state.settlement_retries.1 += 1;
+    }
+
+    pub(crate) fn settlement_retry_ended(&self) {
+        self.lock().settlement_retries.1 -= 1;
+    }
+
+    /// Times a settlement waited again for a connection since the process started,
+    /// and how many are waiting now.
+    #[must_use]
+    pub fn settlement_retries(&self) -> (u64, u64) {
+        self.lock().settlement_retries
     }
 
     /// The window since the last call, and starts the next one.

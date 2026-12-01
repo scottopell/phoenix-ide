@@ -69,6 +69,23 @@ exact query is unavailable or returns `DurableFactUnclassified`, THE owning
 execution boundary SHALL fail stop rather than create durable workflow or
 conversation state for epistemic uncertainty.
 
+WHEN a write that settles a required completion obtains no pool connection
+THE SYSTEM MAY wait again for one before failing, because no connection was
+acquired and therefore no statement of that write was issued. The wait SHALL be
+inside acquiring the connection and nowhere else: a failed or busy transaction
+start, and any failure after a connection is acquired, SHALL NOT be retried. One
+settlement SHALL wait again at most twice, within one budget of thirty seconds
+that every attempt and every write of that settlement shares and that no attempt
+renews. Each such wait SHALL be logged, counted in the pool health line, and
+included in the flight record. When attempts or budget are spent, the failure
+SHALL stand as if no further wait had been made.
+
+Process shutdown and a closed authority fence SHALL end the wait at once. A
+user's Stop SHALL be observed at once and SHALL NOT end the wait, because ending
+it fails the settlement and with it the process; the Stop SHALL apply when the
+write settles, before any subsequent launch, refill or model request. An absolute
+settlement cutoff that applies to the write SHALL bound the wait as well.
+
 This local classification boundary SHALL NOT replace the recovery policy for a
 genuine external outcome. Genuine external outcomes remain governed by their
 feature-owned normative recovery contract.

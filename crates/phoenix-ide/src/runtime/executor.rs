@@ -4476,6 +4476,10 @@ where
             owner: Some(owner),
             abandoned_reason: boundary.owner_disappeared(),
         };
+        let wait = phoenix_db::SettlementWait::new(
+            self.fatal_local_authority_fence
+                .external_effect_cancellation(),
+        );
         let settlement = async {
             let mut events = match completion {
                 RequiredCompletion::Tool(transition) => {
@@ -4503,8 +4507,8 @@ where
                 .await?;
             }
             Ok::<(), String>(())
-        }
-        .await;
+        };
+        let settlement = phoenix_db::settling(wait, settlement).await;
         let settlement = match settlement {
             Ok(()) if owns_scope => self.publish_required_cancellation_notice().await,
             other => other,
