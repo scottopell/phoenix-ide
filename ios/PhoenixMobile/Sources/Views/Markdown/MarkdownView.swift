@@ -147,7 +147,7 @@ struct MarkdownView: View {
                     row: row,
                     previous: index > 0 ? rows[index - 1] : nil,
                     next: index + 1 < rows.count ? rows[index + 1] : nil,
-                    startsNotes: content.notesStart == row.id.ordinal,
+                    startsNotes: row.id.isNote && row.id.ordinal == 0,
                     isTail: isStreaming && index + 1 == rows.count)
                     .equatable()
             }

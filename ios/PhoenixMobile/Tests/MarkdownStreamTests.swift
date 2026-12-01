@@ -42,6 +42,17 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stream.parseCount, 3)
     }
 
+    /// Prefixes would push finished messages out of the cache.
+    func testStreamingTextIsNotCached() {
+        MarkdownMessage.removeAllCached()
+        let before = MarkdownMessage.parseCount
+        let stream = MarkdownStream(interval: 0)
+        stream.update("a prefix")
+        XCTAssertEqual(MarkdownMessage.parseCount, before)
+        _ = MarkdownMessage.contents([(0, "a prefix")])
+        XCTAssertEqual(MarkdownMessage.parseCount, before + 1)
+    }
+
     func testAClearedTextIsNotDrawnLater() {
         let stream = MarkdownStream(interval: 0.05)
         stream.update("a")
