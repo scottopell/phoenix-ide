@@ -378,7 +378,7 @@
       },
       {
         "path": "crates/phoenix-ide/src/lib.rs",
-        "symbol": "reconcile_worktrees_with_terminalized"
+        "symbol": "reconcile_worktrees_excluding"
       },
       {
         "path": "crates/phoenix-ide/src/api/deployment.rs",
