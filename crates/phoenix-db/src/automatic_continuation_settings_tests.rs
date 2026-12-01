@@ -803,6 +803,17 @@ async fn approved_compaction_is_admitted_when_auto_continue_is_off() {
                 .is_some(),
             admitted
         );
+        let (outcome, _) = db
+            .continue_conversation_with_intent(
+                &parent.id,
+                crate::NewContinuationDispatchIntent::generated_predecessor_context(
+                    phoenix_workflow::ClientTurnKey::try_from("opening").unwrap(),
+                    "summary".into(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, crate::ContinueOutcome::Created(_)));
     }
 }
 

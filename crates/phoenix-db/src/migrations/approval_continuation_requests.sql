@@ -39,3 +39,20 @@ FOR EACH ROW WHEN NOT EXISTS (
 BEGIN
     SELECT RAISE(ABORT, 'automatic continuation admission requires eligible opted-in or approved context exhaustion');
 END;
+
+DROP TRIGGER conversations_reject_continuation_change_during_close;
+DROP TRIGGER conversations_reject_captured_work_scope_insert_after_close_settlement;
+
+DROP TRIGGER conversations_reject_participant_insert_during_close;
+CREATE TRIGGER conversations_reject_participant_insert_during_close
+BEFORE INSERT ON conversations
+WHEN NEW.product_conversation_id IS NOT NULL
+ AND EXISTS (
+      SELECT 1 FROM product_conversations product
+      WHERE product.id = NEW.product_conversation_id
+        AND product.kind = 'ordinary'
+        AND product.ordinary_lifecycle = 'history'
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'non-writable ProductConversation rejects new aggregate participants');
+END;
