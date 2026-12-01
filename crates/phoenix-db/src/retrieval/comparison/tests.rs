@@ -374,3 +374,48 @@ async fn pages_writes_and_pruning_are_each_admitted_without_overlap() {
     // One page, three writes, one prune; none overlaps another.
     assert_eq!(*taken.lock().unwrap(), [2; 5]);
 }
+
+#[tokio::test]
+async fn equal_counts_of_different_rows_need_a_repair() {
+    let db = seed().await;
+    add(&db, "m").await;
+    let retriever = db.fts_retriever();
+    assert!(!retriever.locator_repair_required().await.unwrap());
+    sqlx::query("UPDATE message_fts_rows SET fts_rowid = fts_rowid + 1")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(retriever.locator_repair_required().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_denied_locator_repair_changes_nothing() {
+    let db = seed().await;
+    add(&db, "m").await;
+    sqlx::query("DELETE FROM message_fts")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let retriever = Arc::new(db.fts_retriever());
+    let result = retriever
+        .reconcile_with_admission(|| {
+            Err::<(), _>(RetrievalError::Db(sqlx::Error::Protocol("closed".into())))
+        })
+        .unwrap()
+        .await;
+    assert!(result.is_err());
+    let crate::retrieval::ReconciliationStatus::Failed { progress, .. } =
+        retriever.reconciliation_status()
+    else {
+        panic!("a denied pass must not be ready");
+    };
+    assert_eq!(
+        progress.phase,
+        crate::retrieval::ReconciliationPhase::LocatorRepair
+    );
+    let locators: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_fts_rows")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(locators, 1);
+}
