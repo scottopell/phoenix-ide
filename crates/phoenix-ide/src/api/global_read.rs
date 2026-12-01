@@ -2791,7 +2791,13 @@ async fn resolve_message(
         .db
         .get_message_by_id(message_id)
         .await
-        .map_err(|_| AppError::NotFound("message reference target not found".to_string()))?;
+        .map_err(|error| {
+            if matches!(error, DbError::MessageNotFound(_)) {
+                AppError::NotFound("message reference target not found".to_string())
+            } else {
+                error.into()
+            }
+        })?;
     if message.conversation_id != conv.id {
         return Err(AppError::NotFound(
             "message reference target not found".to_string(),

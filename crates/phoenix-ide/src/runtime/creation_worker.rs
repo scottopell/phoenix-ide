@@ -6022,9 +6022,9 @@ fn app_error_to_kind(error: AppError) -> (String, ErrorKind) {
             ..
         })
         | AppError::NotFound(message) => (message, ErrorKind::InvalidRequest),
-        AppError::Internal(message) | AppError::TypedInternal { message, .. } => {
-            (message, ErrorKind::ServerError)
-        }
+        AppError::Internal(message)
+        | AppError::Unavailable(message)
+        | AppError::TypedInternal { message, .. } => (message, ErrorKind::ServerError),
         AppError::TranscriptSnapshotChanged => (
             "transcript changed during opening observation read".to_string(),
             ErrorKind::ServerError,
