@@ -882,6 +882,10 @@ AND SHALL refuse it when its version, bundle identifier, SDK, export-compliance 
 
 THE SYSTEM SHALL offer a validate mode that archives, signs and exports without uploading
 
+WHEN the local release command builds a commit
+THE SYSTEM SHALL apply the hosted gate, build from a new checkout of that commit, run the unit and fixture UI tests before archiving, and require the commit to still be the head of `main` before signing
+AND keep the archive, with the command that goes on from it, when signing or uploading fails
+
 Uploaded builds SHALL be restricted to internal testing.
 
 **Rationale:** The app holds the server password and messages that exist nowhere

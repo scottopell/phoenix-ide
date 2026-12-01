@@ -6,8 +6,9 @@
   ios_release.py archive ARCHIVE       build an unsigned Release archive and check it
   ios_release.py validate ARCHIVE      sign and export it, check the result, upload nothing
   ios_release.py upload ARCHIVE        validate, then upload to TestFlight
+  ios_release.py test DERIVED_DATA     run the unit and fixture UI schemes on a simulator of their own
   ios_release.py local validate        gate, run the unit and fixture tests, archive and validate the
-  ios_release.py local upload          head of main from a clean checkout, and upload it
+  ios_release.py local upload          head of main in a new checkout, and upload it
   ios_release.py notes SINCE           what changed in the app between two commits, SINCE and HEAD
 
 Signing needs APPLE_TEAM_ID. With APP_STORE_CONNECT_KEY_ID, APP_STORE_CONNECT_ISSUER_ID and
@@ -20,11 +21,14 @@ import json
 import os
 import plistlib
 import re
+import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 import urllib.parse
 import zipfile
@@ -68,6 +72,8 @@ DEBUG_MARKERS = (b"FixtureAppLaunch", b"FixtureScenario", b"-ui-testing-reset")
 
 # Export runs rsync by name against Apple's own: a MacPorts or Homebrew one first in PATH breaks it.
 XCODE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+READ_AFTER_EXIT = 5
+RELEASES = Path.home() / "Library/Developer/PhoenixReleases"
 
 
 class ReleaseError(Exception):
@@ -81,22 +87,61 @@ def run(command, **options):
         raise ReleaseError(f"{command[0]} {command[1]} failed: {error}") from error
 
 
+def supervise(command, on_line=None, **options):
+    """Run a command in a process group of its own, and take the group down with us."""
+    reading = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "errors": "replace"}
+    process = subprocess.Popen(
+        command, start_new_session=True, **(reading if on_line else {}), **options)
+    reader = threading.Thread(target=lambda: [on_line(line) for line in process.stdout], daemon=True)
+    try:
+        if on_line:
+            reader.start()
+        process.wait()
+    except BaseException:
+        for kill in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, kill)
+                process.wait(timeout=30)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+            except ProcessLookupError:
+                break
+        raise
+    if on_line:
+        reader.join(timeout=READ_AFTER_EXIT)  # a process it left behind can hold the pipe open
+        if not reader.is_alive():
+            process.stdout.close()
+    return process.returncode
+
+
 def xcodebuild(arguments, **options):
     """Shows the output as it comes. A failure carries its last errors, not the command line."""
-    environment = os.environ | {"PATH": XCODE_PATH}
     lines = []
-    with subprocess.Popen(
-        ["/usr/bin/xcodebuild", *arguments], env=environment, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, errors="replace", **options,
-    ) as process:
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            lines.append(line.rstrip("\n"))
-    if process.returncode:
+
+    def show(line):
+        print(line, end="", flush=True)
+        lines.append(line.rstrip("\n"))
+
+    environment = os.environ | {"PATH": XCODE_PATH}
+    if supervise(["/usr/bin/xcodebuild", *arguments], show, env=environment, **options):
         raise ReleaseError(xcodebuild_failure(arguments[0], lines))
 
 
+def without_invocation(lines):
+    """xcodebuild first repeats its command line, the key ID included, in an indented block."""
+    kept, inside = [], False
+    for line in lines:
+        if line.startswith("Command line invocation:"):
+            inside = True
+        elif not inside or not line.startswith(" "):
+            inside = False
+            kept.append(line)
+    return kept
+
+
 def xcodebuild_failure(action, lines):
+    lines = without_invocation(lines)
     errors = [line.strip() for line in lines if re.search(r"\berror:", line)] or [line.strip() for line in lines[-5:]]
     message = [f"xcodebuild {action} failed:", *(f"  {line}" for line in list(dict.fromkeys(errors))[-8:])]
     if any("No Accounts" in line or "missing Xcode-Token" in line for line in lines):
@@ -560,8 +605,8 @@ def ship(path, upload):
     # Extended attributes are not part of what was checked, and codesign refuses some.
     run(["/usr/bin/xattr", "-cr", str(path)])
     check_app(archived_app(path), number)
-    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
-        work = Path(directory)
+    work = Path(tempfile.mkdtemp(dir=os.environ.get("RUNNER_TEMP")))
+    try:
         packages = list(export(path, team, key, "export", work).glob("*.ipa"))
         if len(packages) != 1:
             raise ReleaseError(f"expected one IPA, found {len(packages)}")
@@ -581,6 +626,9 @@ def ship(path, upload):
         if upload:
             export(path, team, key, "upload", work)
             print(f"build {number} uploaded; App Store Connect now processes it")
+    finally:
+        # Not a reason to fail: the key is already gone, and the upload may have succeeded.
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # --- by hand ------------------------------------------------------------------------------------
@@ -599,25 +647,28 @@ def notes(since):
     return subjects.strip() or "No app changes."
 
 
-def simulator_runtime(listing):
-    """The newest installed iOS runtime and its plain iPhone, from `simctl list -j`."""
-    runtimes = [item for item in listing["runtimes"] if item.get("isAvailable") and item.get("platform") == "iOS"]
-    if not runtimes:
-        raise ReleaseError("no iOS simulator runtime is installed: Xcode > Settings > Components")
-    newest = max(runtimes, key=lambda item: [int(part) for part in item["version"].split(".")])
-    phones = [
-        (int(model[1]), bool(model[2]), item["identifier"]) for item in newest["supportedDeviceTypes"]
-        if (model := re.fullmatch(r"iPhone (\d+)( Pro)?", item["name"]))
-    ]
-    if not phones:
-        raise ReleaseError(f"{newest['name']} supports no iPhone")
-    return newest["identifier"], max(phones)[2]
+def simulator_runtime(listing, sdk):
+    """The installed iOS runtime of Xcode's SDK and its newest plain iPhone, from `simctl list -j`."""
+    for runtime in listing["runtimes"]:
+        version = ".".join(runtime.get("version", "").split(".")[:2])
+        if runtime.get("isAvailable") and runtime.get("platform") == "iOS" and version == sdk:
+            phones = [
+                (int(model[1]), bool(model[2]), item["identifier"]) for item in runtime["supportedDeviceTypes"]
+                if (model := re.fullmatch(r"iPhone (\d+)( Pro)?", item["name"]))
+            ]
+            if phones:
+                return runtime["identifier"], max(phones)[2]
+    raise ReleaseError(f"the iOS {sdk} simulator is not installed: Xcode > Settings > Components")
 
 
 def test(derived_data):
     """Both schemes iOS CI runs, on a simulator made for this: the tests clear the app's settings."""
+    generate()
+    sdk = run(
+        ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], capture_output=True, text=True)
     runtime, phone = simulator_runtime(json.loads(
-        run(["/usr/bin/xcrun", "simctl", "list", "-j", "runtimes"], capture_output=True, text=True).stdout))
+        run(["/usr/bin/xcrun", "simctl", "list", "-j", "runtimes"], capture_output=True, text=True).stdout),
+        sdk.stdout.strip())
     name = f"phoenix-release-{uuid.uuid4()}"
     created = run(
         ["/usr/bin/xcrun", "simctl", "create", name, phone, runtime], capture_output=True, text=True)
@@ -634,28 +685,61 @@ def test(derived_data):
             subprocess.run(["/usr/bin/xcrun", "simctl", command, device], capture_output=True)
 
 
+def step(source, command, target, keep_key=False):
+    """Run one command of the built commit's own script. Only shipping gets the key."""
+    environment = {
+        name: value for name, value in os.environ.items()
+        if name != "CARGO_TARGET_DIR" and (keep_key or name not in KEY_VARIABLES)
+    }
+    script = source / "scripts/ios_release.py"
+    if supervise([sys.executable, "-I", str(script), command, str(target)], env=environment):
+        raise ReleaseError(f"{command} failed, see above")
+
+
 def local(mode):
-    """The hosted workflow's checks and steps, signed with the Xcode account."""
+    """The hosted workflow's gate and steps, signed with the Xcode account.
+
+    Everything is built from a new checkout of the commit: the one this runs in can
+    change during the tests, and holds ignored files that the commit does not.
+    """
     if mode not in ("validate", "upload"):
         raise ReleaseError("local takes validate or upload")
     if not re.fullmatch(r"[A-Z0-9]{10}", os.environ.get("APPLE_TEAM_ID", "")):
         raise ReleaseError("APPLE_TEAM_ID must be the 10-character team ID")  # before a long build
-    if git_output("status", "--porcelain").strip():
-        raise ReleaseError("the checkout has uncommitted changes")
     sha = git_output("rev-parse", "HEAD").strip()
     gate(sha)
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "PhoenixMobile.xcarchive"
-        generate()
-        test(Path(directory) / "DerivedData")
-        archive(path)
-        ship(path, upload=mode == "upload")
+    directory = RELEASES / f"{build_number()}-{sha[:9]}-{uuid.uuid4().hex[:6]}"
+    directory.mkdir(parents=True)
+    source, path = directory / "source", directory / "PhoenixMobile.xcarchive"
+    try:
+        git_output("-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(source), sha)
+        step(source, "test", directory / "DerivedData")
+        step(source, "archive", path)
+        print(f"archive kept at {path}")
+        try:
+            require_head(sha)
+            step(source, mode, path, keep_key=True)
+        except ReleaseError as error:
+            raise ReleaseError(
+                f"{error}\nTo go on from the archive, which skips the gate and the tests:\n"
+                f"  python3 scripts/ios_release.py {mode} {path}") from error
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", str(source)], cwd=ROOT, capture_output=True)
+        for folder in (source, directory / "DerivedData"):
+            shutil.rmtree(folder, ignore_errors=True)
+        subprocess.run(["git", "worktree", "prune"], cwd=ROOT, capture_output=True)
+        if not path.exists():
+            shutil.rmtree(directory, ignore_errors=True)
     print(f"built from {sha}; for What to Test, run: ios_release.py notes SHA_OF_THE_LAST_BUILD")
+
+
+def stop(number, _):
+    sys.exit(128 + number)
 
 
 def main(arguments):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["gate", "head", "archive", "validate", "upload", "local", "notes"])
+    parser.add_argument("command", choices=["gate", "head", "archive", "validate", "upload", "test", "local", "notes"])
     parser.add_argument("target", help="a commit SHA for gate and head, validate or upload for local, an .xcarchive path otherwise")
     options = parser.parse_args(arguments)
     if options.command == "gate":
@@ -666,6 +750,9 @@ def main(arguments):
         return
     if options.command == "local":
         local(options.target)
+        return
+    if options.command == "test":
+        test(Path(os.path.abspath(options.target)))
         return
     if options.command == "notes":
         print(notes(options.target))
@@ -680,6 +767,8 @@ def main(arguments):
 
 
 if __name__ == "__main__":
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, stop)
     try:
         main(sys.argv[1:])
     except ReleaseError as error:

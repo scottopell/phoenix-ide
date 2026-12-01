@@ -7,6 +7,7 @@ import re
 import stat
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -381,7 +382,7 @@ class SigningTests(unittest.TestCase):
             self.assertFalse((Path(directory) / "key.p8").exists())
         self.assertEqual(modes, [0o600, 0o600])
 
-    def ship(self, upload, spoil=lambda archive: None, payload=("Payload/PhoenixMobile.app/x",)):
+    def ship(self, upload, spoil=lambda archive: None, payload=("Payload/PhoenixMobile.app/x",), leftovers=False):
         with tempfile.TemporaryDirectory() as directory:
             archive = make_archive(Path(directory))
             spoil(archive)
@@ -411,7 +412,9 @@ class SigningTests(unittest.TestCase):
                     release.ship(archive, upload)
                 except release.ReleaseError:
                     return destinations, False
-            self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["PhoenixMobile.xcarchive"])
+            if not leftovers:
+                names = sorted(path.name for path in Path(directory).iterdir())
+                self.assertEqual(names, ["PhoenixMobile.xcarchive"])
             return destinations, True
 
     def test_a_refused_archive_never_reaches_the_export(self):
@@ -424,6 +427,28 @@ class SigningTests(unittest.TestCase):
             with self.subTest(extra):
                 payload = ("Payload/PhoenixMobile.app/x", extra)
                 self.assertEqual(self.ship(upload=True, payload=payload), (["export"], False))
+
+    def test_extended_attributes_are_cleared_after_the_archive_is_checked(self):
+        events = []
+        with mock.patch.object(release, "check_archive", lambda *_: events.append("checked")):
+            def run(command, **_):
+                events.append(command[:2])
+                raise release.ReleaseError("far enough")
+
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(release, "run", run), \
+                    mock.patch.dict(os.environ, {"APPLE_TEAM_ID": TEAM} | KEY), \
+                    self.assertRaises(release.ReleaseError):
+                release.ship(make_archive(Path(directory)), False)
+        self.assertEqual(events, ["checked", ["/usr/bin/xattr", "-cr"]])
+
+    def test_a_cleanup_that_fails_does_not_undo_an_upload(self):
+        def broken(*_, ignore_errors=False, **__):
+            if not ignore_errors:
+                raise OSError("busy")
+
+        with mock.patch.object(release, "shutil", mock.Mock(rmtree=broken)):
+            destinations, shipped = self.ship(upload=True, leftovers=True)
+        self.assertEqual((destinations, shipped), (["export", "upload"], True))
 
     def test_validate_never_uploads(self):
         self.assertEqual(self.ship(upload=False), (["export"], True))
@@ -497,6 +522,46 @@ class XcodebuildTests(unittest.TestCase):
     def test_without_an_error_line_the_last_lines_are_shown(self):
         self.assertIn("  line 9", release.xcodebuild_failure("archive", [f"line {n}" for n in range(10)]))
 
+    def test_the_command_line_block_is_not_shown(self):
+        lines = ["Command line invocation:", "    /usr/bin/xcodebuild -authenticationKeyID KEYID12345", "", "stopped"]
+        message = release.xcodebuild_failure("archive", lines)
+        self.assertNotIn("KEYID12345", message)
+        self.assertIn("stopped", message)
+
+    def test_a_process_left_holding_the_pipe_does_not_hang_it(self):
+        with mock.patch.object(release, "READ_AFTER_EXIT", 0.2):
+            start = time.monotonic()
+            self.run_fake("sleep 60 & echo $! >&2; exit 0")
+        self.assertLess(time.monotonic() - start, 30)
+
+    def test_being_stopped_stops_the_whole_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+
+            def stopped(*_):
+                while not pid_file.exists() or not pid_file.read_text().strip():
+                    time.sleep(0.01)
+                raise SystemExit(143)
+
+            real = release.subprocess.Popen.wait
+            calls = []
+
+            def wait(process, timeout=None):
+                calls.append(timeout)
+                return stopped() if len(calls) == 1 else real(process, timeout)
+
+            with mock.patch.object(release.subprocess.Popen, "wait", wait), self.assertRaises(SystemExit):
+                release.supervise(["/bin/sh", "-c", f"sleep 600 & echo $! > {pid_file}; wait"])
+            child = int(pid_file.read_text())
+            for _ in range(500):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("the grandchild is still running")
+
     def test_a_missing_account_says_to_open_xcode(self):
         for line in ("error: exportArchive No Accounts", "missing Xcode-Token"):
             self.assertIn("Open Xcode once", release.xcodebuild_failure("-exportArchive", [line]))
@@ -504,32 +569,96 @@ class XcodebuildTests(unittest.TestCase):
 
 
 class LocalTests(unittest.TestCase):
-    def local(self, mode="upload", status="", team=TEAM, gate=None, tests=None):
-        steps = []
+    SHA = "a" * 40
 
-        def git_output(command, *_):
-            return {"status": status, "rev-parse": "a" * 40 + "\n"}[command]
+    def local(self, mode="upload", team=TEAM, fails=(), cleanup_fails=False, environment=None):
+        """Runs local() on a stand-in for git and the steps, and says what happened."""
+        events = []
 
-        with mock.patch.dict(os.environ, {"APPLE_TEAM_ID": team}), mock.patch("builtins.print"), \
+        def happen(name):
+            events.append(name)
+            if name in fails:
+                raise release.ReleaseError(f"{name} failed")
+
+        def supervise(command, env, **_):
+            step = command[3]
+            self.assertEqual(Path(command[2]).parts[-3:], ("source", "scripts", "ios_release.py"))
+            events.append((step, sorted(set(KEY) & set(env)), "CARGO_TARGET_DIR" in env))
+            if step == "archive" and step not in fails:
+                Path(command[4]).mkdir()
+            return 1 if step in fails else 0
+
+        def git_output(*arguments):
+            if arguments[0] == "rev-parse":
+                return self.SHA + "\n"
+            happen("worktree")
+            self.assertEqual(arguments[-1], self.SHA)
+            self.assertIn("--detach", arguments)
+            Path(arguments[-2]).mkdir()
+            return ""
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(os.environ, {"APPLE_TEAM_ID": team, "CARGO_TARGET_DIR": "/shared"} | KEY), \
+                mock.patch.object(release, "RELEASES", Path(directory)), \
                 mock.patch.object(release, "git_output", git_output), \
-                mock.patch.object(release, "gate", gate or (lambda sha: steps.append(("gate", sha)))), \
-                mock.patch.object(release, "generate", lambda: steps.append("generate")), \
-                mock.patch.object(release, "test", tests or (lambda path: steps.append("test"))), \
-                mock.patch.object(release, "archive", lambda path: steps.append("archive")), \
-                mock.patch.object(release, "ship", lambda path, upload: steps.append(("ship", upload))):
-            release.local(mode)
-        return steps
+                mock.patch.object(release, "gate", lambda sha: happen("gate")), \
+                mock.patch.object(release, "require_head", lambda sha: happen("head")), \
+                mock.patch.object(release, "supervise", supervise), \
+                mock.patch.object(release.subprocess, "run", lambda *_, **__: mock.Mock(returncode=1)), \
+                mock.patch("builtins.print"):
+            error = None
+            try:
+                release.local(mode)
+            except release.ReleaseError as raised:
+                error = str(raised)
+            kept = sorted(path.name for build in Path(directory).iterdir() for path in build.iterdir())
+        return events, error, kept
 
-    def test_a_failing_test_stops_before_the_archive(self):
-        steps = []
+    ALL_KEYS = sorted(KEY)
 
-        def failing(_):
-            raise release.ReleaseError("xcodebuild test failed")
+    def test_it_gates_tests_archives_checks_the_head_and_ships_the_checkout(self):
+        for mode in ("upload", "validate"):
+            events, error, kept = self.local(mode)
+            self.assertEqual(events, [
+                "gate", "worktree", ("test", [], False), ("archive", [], False), "head", (mode, self.ALL_KEYS, False)])
+            self.assertIsNone(error)
+            self.assertEqual(kept, ["PhoenixMobile.xcarchive"])
 
-        with mock.patch.object(release, "archive", lambda path: steps.append("archive")), \
-                self.assertRaisesRegex(release.ReleaseError, "test failed"):
-            self.local(tests=failing)
-        self.assertEqual(steps, [])
+    def test_it_refuses_before_building(self):
+        for arguments in ({"mode": "archive"}, {"team": ""}, {"fails": ("gate",)}):
+            with self.subTest(arguments):
+                events, error, kept = self.local(**arguments)
+                self.assertTrue(error)
+                self.assertNotIn("worktree", events)
+                self.assertEqual(kept, [])
+
+    def test_failing_tests_stop_before_the_archive_and_leave_nothing(self):
+        events, error, kept = self.local(fails=("test",))
+        self.assertEqual(events[-1], ("test", [], False))
+        self.assertIn("test failed", error)
+        self.assertEqual(kept, [])
+
+    def test_a_main_that_moved_during_the_tests_is_not_shipped(self):
+        events, error, kept = self.local(fails=("head",))
+        self.assertEqual(events[-1], "head")
+        self.assertEqual(kept, ["PhoenixMobile.xcarchive"])
+
+    def test_a_failed_upload_keeps_the_archive_and_says_how_to_go_on(self):
+        _, error, kept = self.local(fails=("upload",))
+        self.assertEqual(kept, ["PhoenixMobile.xcarchive"])
+        self.assertRegex(error, r"ios_release.py upload \S+/PhoenixMobile.xcarchive")
+
+    def test_a_real_new_checkout_has_no_ignored_or_edited_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            sha = release.git_output("rev-parse", "HEAD").strip()
+            release.git_output("-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(source), sha)
+            try:
+                state = release.subprocess.run(
+                    ["git", "status", "--porcelain", "--ignored"], cwd=source, capture_output=True, text=True)
+                self.assertEqual(state.stdout, "")
+            finally:
+                release.git_output("worktree", "remove", "--force", str(source))
 
     RUNTIMES = {"runtimes": [
         {"identifier": f"iOS-{version}", "name": f"iOS {version}", "version": version, "isAvailable": available,
@@ -543,7 +672,8 @@ class LocalTests(unittest.TestCase):
 
         def run(command, **_):
             calls.append(command[2])
-            return mock.Mock(stdout=json.dumps(self.RUNTIMES) if command[2] == "list" else "UDID\n")
+            return mock.Mock(stdout={
+                "list": json.dumps(self.RUNTIMES), "iphonesimulator": "18.4\n"}.get(command[2], "UDID\n"))
 
         def xcodebuild(arguments, **_):
             scheme = arguments[arguments.index("-scheme") + 1]
@@ -553,6 +683,7 @@ class LocalTests(unittest.TestCase):
                 raise release.ReleaseError("xcodebuild test failed")
 
         with mock.patch.object(release, "run", run), mock.patch.object(release, "xcodebuild", xcodebuild), \
+                mock.patch.object(release, "generate"), \
                 mock.patch.object(release.subprocess, "run", lambda command, **_: calls.append(command[2:])):
             try:
                 release.test(Path("dd"))
@@ -563,28 +694,16 @@ class LocalTests(unittest.TestCase):
     def test_both_schemes_run_on_a_simulator_of_their_own(self):
         cleanup = [["shutdown", "UDID"], ["delete", "UDID"]]
         self.assertEqual(
-            self.run_tests(), ["list", "create", "PhoenixMobile", "PhoenixMobileFixtures", *cleanup])
+            self.run_tests(), ["iphonesimulator", "list", "create", "PhoenixMobile", "PhoenixMobileFixtures", *cleanup])
         self.assertEqual(
-            self.run_tests(fail="PhoenixMobile"), ["list", "create", "PhoenixMobile", *cleanup, "failed"])
+            self.run_tests(fail="PhoenixMobile"), ["iphonesimulator", "list", "create", "PhoenixMobile", *cleanup, "failed"])
         self.assertEqual(self.run_tests(fail="PhoenixMobileFixtures")[-1], "failed")
 
-    def test_the_newest_installed_ios_runtime_is_used(self):
-        self.assertEqual(release.simulator_runtime(self.RUNTIMES), ("iOS-18.4", "iPhone 16 Pro"))
-        with self.assertRaisesRegex(release.ReleaseError, "no iOS simulator runtime"):
-            release.simulator_runtime({"runtimes": []})
-
-    def test_it_gates_then_builds_then_ships(self):
-        self.assertEqual(self.local(), [("gate", "a" * 40), "generate", "test", "archive", ("ship", True)])
-        self.assertEqual(self.local("validate")[-1], ("ship", False))
-
-    def test_it_refuses_before_building(self):
-        def closed(_):
-            raise release.ReleaseError("main is now")
-
-        for arguments in ({"mode": "archive"}, {"status": " M ios/x"}, {"team": ""}, {"gate": closed}):
-            with self.subTest(arguments), self.assertRaises(release.ReleaseError), \
-                    mock.patch.object(release, "xcodebuild", side_effect=AssertionError):
-                self.local(**arguments)
+    def test_the_simulator_is_the_one_of_xcode_s_sdk(self):
+        self.assertEqual(release.simulator_runtime(self.RUNTIMES, "18.4"), ("iOS-18.4", "iPhone 16 Pro"))
+        for sdk in ("26.5", "27.0", "18.5"):  # not available, another platform, not installed
+            with self.assertRaisesRegex(release.ReleaseError, f"iOS {sdk} simulator is not installed"):
+                release.simulator_runtime(self.RUNTIMES, sdk)
 
     def test_notes_take_a_commit_and_only_what_ci_covers(self):
         for since in ("--output=x", "main", "HEAD~1"):
