@@ -135,7 +135,7 @@ Links and addresses:
 Footnotes:
 
 - A note that nothing refers to is hidden on the web and shown where it stands
-  natively, its first text after `[^label]:` (ADR-332; `lone-unreferenced-note`,
+  natively, its first text after `[^label]:` (ADR-339; `lone-unreferenced-note`,
   `unreferenced-note-in-item`, `unreferenced-note-with-list-first`,
   `unreferenced-note-that-refers`, `unreferenced-note-beside-referenced`,
   `note-before-paren-image`, `note-before-paren-escaped`, `disclosure-62`). A

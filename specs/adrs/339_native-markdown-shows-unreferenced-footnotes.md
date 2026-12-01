@@ -1,4 +1,4 @@
-# ADR-332: Native Markdown shows footnotes that nothing refers to
+# ADR-339: Native Markdown shows footnotes that nothing refers to
 
 - **Status:** Accepted; amends ADR-312
 - **Date:** 2026-11-30
