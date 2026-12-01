@@ -1849,6 +1849,16 @@ async fn provision_conversation(
         )
             .into());
     };
+    let requested_mode = intent.mode.as_deref().unwrap_or("direct");
+    if requested_mode != "direct" {
+        return Err((
+            format!(
+                "Mode '{requested_mode}' was removed. Discard this and start a new conversation."
+            ),
+            ErrorKind::InvalidRequest,
+        )
+            .into());
+    }
     let valid_cwd = crate::conversation_cwd::validate_conversation_cwd(&intent.cwd)
         .map_err(|e| (e.to_string(), ErrorKind::InvalidRequest))?;
     checkpoint_creation_stage(
@@ -1860,7 +1870,6 @@ async fn provision_conversation(
     .await?;
     let initial_cwd = valid_cwd.into_raw();
     let repo_root = phoenix_core::git::detect_git_repo_root(Path::new(&initial_cwd));
-    let requested_mode = intent.mode.as_deref().unwrap_or("direct");
 
     let resolved_model = resolve_creation_model(&manager.llm_registry, intent.model.as_deref())
         .map_err(|error| (error, ErrorKind::InvalidRequest))?;
@@ -1886,16 +1895,6 @@ async fn provision_conversation(
                 );
             }
         }
-    }
-
-    if requested_mode != "direct" {
-        return Err((
-            format!(
-                "Mode '{requested_mode}' was removed. Discard this and start a new conversation."
-            ),
-            ErrorKind::InvalidRequest,
-        )
-            .into());
     }
 
     let files = manager

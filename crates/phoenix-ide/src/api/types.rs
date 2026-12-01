@@ -27,7 +27,7 @@ pub struct CreateConversationRequest {
     /// Omit or "direct"; every other value is refused.
     #[serde(default)]
     pub mode: Option<String>,
-    /// Desired base branch for Managed mode. If None, uses currently checked-out branch.
+    /// Recorded on the conversation as its base branch; nothing is checked out.
     #[serde(default)]
     pub base_branch: Option<String>,
     #[serde(default)]

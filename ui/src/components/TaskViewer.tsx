@@ -60,6 +60,7 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
     setLoading(true);
     setError(null);
     setContent(null);
+    setRawContent(null);
 
     fetch(`/api/files/read?path=${encodeURIComponent(filePath)}`)
       .then(async (resp) => {

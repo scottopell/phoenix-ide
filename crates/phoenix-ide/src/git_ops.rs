@@ -1,8 +1,5 @@
-//! Consolidated git operations for worktree management.
-//!
-//! Previously scattered across `api::handlers` and `runtime::executor`,
-//! these functions implement the fetch + materialize + worktree-create
-//! pipeline used by Branch mode, Managed mode, and task approval.
+//! Shared git operations: bounded command runners, diff capture, and worktree
+//! registration helpers.
 
 use std::path::Path;
 
@@ -484,12 +481,8 @@ pub(crate) fn run_git_capped(
 /// Returns `"origin/<base>"` when the remote-tracking ref exists, falling
 /// back to bare `"<base>"` for local-only repos with no remote.
 ///
-/// Diff comparisons in this codebase (abandon snapshot, the conversation
-/// diff endpoint) historically used bare `<base>`. The local ref is only
-/// fast-forwarded at lifecycle events via `materialize_branch`, so bare
-/// `<base>` drifts stale for any task that lives across upstream advances.
-/// Routing all diff-comparison call sites through this helper makes them
-/// prefer the remote-tracking ref when one exists.
+/// Phoenix never moves local branches, so a bare `<base>` drifts stale while
+/// upstream advances; every diff comparison goes through this helper.
 pub(crate) fn effective_base_ref(cwd: &Path, base_branch: &str) -> String {
     crate::git_start::effective_base_ref(cwd, base_branch)
 }

@@ -901,10 +901,7 @@ mod tests {
 
     #[test]
     fn resolve_tree_ref_keeps_checked_out_branch_even_when_behind_origin() {
-        // The base branch is checked out in the clone's primary worktree, so
-        // creation cannot fast-forward it — the worktree is built from the stale
-        // local tip, and discovery must match that (managed mode builds a temp
-        // branch from this ref). Mirrors materialize_branch's worktree exception.
+        // A base branch checked out in a worktree resolves to its local tip.
         let upstream = TempDir::new().unwrap();
         git(upstream.path(), &["init", "-q", "-b", "main"]);
         std::fs::write(upstream.path().join("a.txt"), "1").unwrap();

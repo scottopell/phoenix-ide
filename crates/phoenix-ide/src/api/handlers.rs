@@ -9602,6 +9602,112 @@ mod conversation_cwd_validation_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_managed_job_fails_cleans_its_worktree_and_can_be_discarded() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().canonicalize().expect("repo");
+        init_git_repo(&repo);
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut req = create_request(repo.to_string_lossy().to_string());
+        req.conversation_id = Some(id.clone());
+        create_conversation_with_id(state.clone(), req, Vec::new())
+            .await
+            .expect("accept");
+        sqlx::query(
+            "UPDATE conversation_creation_jobs
+             SET intent_json = json_set(intent_json, '$.mode', 'managed', '$.base_branch', 'main')
+             WHERE conversation_id = ?1",
+        )
+        .bind(&id)
+        .execute(state.db.pool())
+        .await
+        .expect("store an old-mode job");
+
+        // The worker that materialized the worktree stopped; its lease expired.
+        let then = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let crate::db::CreationClaimOutcome::Claimed(job) = state
+            .db
+            .claim_next_conversation_creation_job(
+                &phoenix_core::domain::creation_protocol::CreationWorkerId("old".into()),
+                &phoenix_core::domain::creation_protocol::CreationClaimToken("old".into()),
+                then,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+        else {
+            panic!("job must be claimable")
+        };
+        let phoenix_core::domain::creation_protocol::CreationStatus::Claimed(claim) =
+            job.protocol.status.clone()
+        else {
+            panic!("job must be claimed")
+        };
+        let worktree = repo.join(".phoenix/worktrees").join(&id);
+        let branch = format!("task-pending-{}", &id[..8]);
+        let path = worktree.to_str().unwrap().to_string();
+        let reserved = state
+            .db
+            .reserve_conversation_creation_resource(
+                "old:worktree",
+                &job.id,
+                &claim,
+                repo.to_str().unwrap(),
+                &path,
+                then,
+            )
+            .await
+            .expect("reserve");
+        assert!(!matches!(
+            reserved,
+            crate::db::CreationCasOutcome::ClaimLost
+        ));
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        crate::git_ops::run_git(&repo, &["worktree", "add", "-b", &branch, &path, "main"])
+            .expect("worktree");
+        let present = state
+            .db
+            .mark_creation_resource_present(&job.id, &claim, &path, then)
+            .await
+            .expect("present");
+        assert!(!matches!(present, crate::db::CreationCasOutcome::ClaimLost));
+
+        for _ in 0..2 {
+            crate::runtime::creation_worker::drain_pending_jobs(&state.runtime)
+                .await
+                .expect("drain");
+        }
+
+        let conversation = state.db.get_conversation(&id).await.expect("shell");
+        assert!(
+            matches!(
+                &conversation.state,
+                ConvState::CreationFailed { error, .. } if error.contains("was removed")
+            ),
+            "{:?}",
+            conversation.state
+        );
+        assert!(!worktree.exists());
+        let refs = crate::git_ops::run_git(&repo, &["for-each-ref", "refs/heads"]).unwrap();
+        assert!(!refs.contains(&branch), "{refs}");
+        assert!(refs.contains("refs/heads/main"), "{refs}");
+        let listed = crate::git_ops::run_git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!listed.contains(&id), "{listed}");
+
+        let _ = discard_unfinished_creation(State(state.clone()), Path(id.clone()))
+            .await
+            .expect("discard");
+        assert!(
+            state
+                .db
+                .get_conversation(&id)
+                .await
+                .expect("shell")
+                .archived
+        );
+    }
+
     #[tokio::test]
     async fn retry_existing_creation_shell_bypasses_git_preflight() {
         let tmp = tempfile::tempdir().expect("tempdir");
