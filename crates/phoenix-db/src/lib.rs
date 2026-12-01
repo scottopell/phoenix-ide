@@ -11392,34 +11392,6 @@ impl Database {
         product_conversation_id: &str,
     ) -> DbResult<bool> {
         sqlx::query(
-            "DELETE FROM close_worktree_cleanup_plans
-             WHERE attempt_id IN (
-                 SELECT attempt_id FROM close_obligations
-                 WHERE product_conversation_id = ?1
-             )
-               AND NOT EXISTS (
-                   SELECT 1 FROM conversations
-                   WHERE product_conversation_id = ?1
-               )",
-        )
-        .bind(product_conversation_id)
-        .execute(&mut *connection)
-        .await?;
-        sqlx::query(
-            "DELETE FROM close_retirement_resource_dispatches
-             WHERE attempt_id IN (
-                 SELECT attempt_id FROM close_obligations
-                 WHERE product_conversation_id = ?1
-             )
-               AND NOT EXISTS (
-                   SELECT 1 FROM conversations
-                   WHERE product_conversation_id = ?1
-               )",
-        )
-        .bind(product_conversation_id)
-        .execute(&mut *connection)
-        .await?;
-        sqlx::query(
             "DELETE FROM approved_task_creation_bindings
              WHERE source_product_conversation_id = ?1
                AND NOT EXISTS (
@@ -11585,21 +11557,6 @@ impl Database {
         .bind(conversation_id)
         .execute(&mut *connection)
         .await?;
-        if creation_cleanup_claim.is_some() {
-            sqlx::query(
-                "UPDATE close_attempt_participants
-                 SET settlement_state = 'deleted'
-                 WHERE conversation_id = ?1 AND settlement_state = 'live'
-                   AND EXISTS (
-                     SELECT 1 FROM close_obligations obligation
-                     WHERE obligation.attempt_id = close_attempt_participants.attempt_id
-                       AND obligation.phase <> 'completed'
-                   )",
-            )
-            .bind(conversation_id)
-            .execute(&mut *connection)
-            .await?;
-        }
         let deleted = if let Some((cleanup, generation, now_str)) = creation_cleanup_claim {
             sqlx::query(
                 "DELETE FROM conversations

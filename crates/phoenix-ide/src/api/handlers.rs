@@ -16300,14 +16300,6 @@ pub(crate) mod hard_delete_cascade_tests {
         assert!(
             matches!(result, Err(AppError::Conflict(detail)) if detail.error_type == "close_already_history")
         );
-        let attempts: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM close_obligations WHERE product_conversation_id = ?1",
-        )
-        .bind(root.product_conversation_id.as_str())
-        .fetch_one(state.db.pool())
-        .await
-        .unwrap();
-        assert_eq!(attempts, 0);
     }
 
     #[tokio::test]

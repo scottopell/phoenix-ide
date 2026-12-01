@@ -57,36 +57,3 @@ async fn finish_moves_to_history_with_outcome_once() {
         RerunnableCloseFinish::AlreadyHistory
     );
 }
-
-#[tokio::test]
-async fn retained_operation_attempt_is_superseded() {
-    let db = Database::open_in_memory().await.unwrap();
-    let product = open_conversation(&db, "close-legacy").await;
-    let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "INSERT INTO close_obligations (attempt_id, product_conversation_id, phase, created_at, updated_at)
-         VALUES ('legacy-attempt', ?1, 'awaiting_blocker_resolution', ?2, ?2)",
-    )
-    .bind(product.as_str())
-    .bind(&now)
-    .execute(db.pool())
-    .await
-    .unwrap();
-    assert!(matches!(
-        db.rerunnable_close_target(&product).await.unwrap(),
-        RerunnableCloseLookup::Open(_)
-    ));
-    assert!(matches!(
-        db.finish_rerunnable_close(&product, "close-legacy", "Closed.")
-            .await
-            .unwrap(),
-        RerunnableCloseFinish::Closed { .. }
-    ));
-    assert!(db.get_conversation("close-legacy").await.unwrap().archived);
-    assert!(matches!(
-        db.product_conversation_admission("close-legacy")
-            .await
-            .unwrap(),
-        crate::ProductConversationAdmission::History(_)
-    ));
-}

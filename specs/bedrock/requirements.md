@@ -1429,7 +1429,7 @@ AND SHALL render that Follow-up relationship visibly from the source conversatio
 
 WHEN the user permanently deletes a History conversation
 THE SYSTEM SHALL remove the complete ProductConversation aggregate that is solely owned by that History conversation, including every transcript row in that aggregate plus every solely-owned normalized child row required by that aggregate
-AND SHALL explicitly delete solely-owned Close-obligation, Close-attempt-member, inspection, inventory, loss, retirement-evidence, lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows for that aggregate rather than relying on an unspecified catch-all such as "messages deleted"
+AND SHALL explicitly delete solely-owned lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows for that aggregate rather than relying on an unspecified catch-all such as "messages deleted"
 AND SHALL preserve typed tombstone-grade source identity needed by surviving provenance consumers
 AND SHALL NOT cascade the deletion into related but separately-owned conversations, branches, or pull requests
 
@@ -1507,7 +1507,7 @@ following sequence of direct calls in order:
 5. `cascade_browser_on_delete(work_scope, inheritor_scope)` — drops the
    Chrome session for the scope unless another still-live owner retains the
    same `WorkScope` (REQ-BROWSER-WS-003)
-6. `db.delete_product_conversation(product_conversation_id)` — permanent Delete removes the complete History ProductConversation aggregate, including every transcript row plus solely-owned Close-obligation, Close-attempt-member, inspection, inventory, loss, retirement-evidence, lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows, while retaining typed tombstones for surviving provenance links and leaving related but
+6. `db.delete_product_conversation(product_conversation_id)` — permanent Delete removes the complete History ProductConversation aggregate, including every transcript row plus solely-owned lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows, while retaining typed tombstones for surviving provenance links and leaving related but
    separately-owned conversations, branches, and pull requests untouched
 7. Broadcast `ConversationHardDeleted` for UI consumers
 

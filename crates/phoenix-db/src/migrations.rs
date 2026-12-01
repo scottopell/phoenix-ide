@@ -31,6 +31,11 @@ mod question_resolutions;
 mod retire_commission_review;
 mod settle_historical_continuation;
 
+mod drop_close_attempts;
+
+#[cfg(test)]
+mod drop_close_attempts_tests;
+
 #[cfg(test)]
 mod native_close_origin_owner_cleanup_tests;
 
@@ -1021,6 +1026,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 195,
         name: "approval_continuation_requests",
         sql: include_str!("migrations/approval_continuation_requests.sql"),
+    },
+    Migration {
+        version: 196,
+        name: "drop_close_attempts",
+        sql: include_str!("migrations/drop_close_attempts.sql"),
     },
     Migration {
         version: 197,
@@ -12634,6 +12644,9 @@ async fn apply_migration_body(
             .execute(&mut **tx)
             .await?;
     }
+    if migration.version == 196 {
+        drop_close_attempts::log_recorded_leftovers(tx).await?;
+    }
     if migration.version == 113 {
         let backfill = settle_historical_continuation::run(tx);
         startup
@@ -14426,7 +14439,9 @@ mod tests {
 
     #[tokio::test]
     async fn migration_119_retains_retry_pending_plan_outbox_trigger_after_table_rebuild() {
-        let db = crate::Database::open_in_memory().await.unwrap();
+        let db = crate::Database::open_in_memory_prefix_for_test(195)
+            .await
+            .unwrap();
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_schema
              WHERE type = 'trigger' AND name = 'close_retry_failure_event_requires_complete_pending_plan'",
@@ -17079,6 +17094,7 @@ mod tests {
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
             (197, "retire_fork_proposals"),
+            (196, "drop_close_attempts"),
             (195, "approval_continuation_requests"),
             (194, "question_resolutions"),
             (193, "sub_agent_task_origin"),
@@ -17887,7 +17903,9 @@ mod tests {
 
     #[tokio::test]
     async fn migration_123_replaces_strict_close_interruption_triggers_after_122() {
-        let db = crate::Database::open_in_memory().await.unwrap();
+        let db = crate::Database::open_in_memory_prefix_for_test(195)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             "DELETE FROM _migrations WHERE version = 123;
              DROP TRIGGER close_cleanup_failures_require_initial_authority;
@@ -17905,7 +17923,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(db.pool(), 195).await.unwrap(), 1);
         let triggers: Vec<String> = sqlx::query_scalar(
             "SELECT sql FROM sqlite_schema
              WHERE type = 'trigger' AND name IN (
@@ -17926,7 +17944,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(recorded, "allow_interrupted_active_close_snapshot_failure");
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
+        assert_eq!(run_through_for_test(db.pool(), 195).await.unwrap(), 0);
     }
 
     #[tokio::test]

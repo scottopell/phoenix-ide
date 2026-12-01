@@ -8352,21 +8352,16 @@ mod product_creation_tests {
 
     #[tokio::test]
     async fn delivery_completion_requires_current_claim_and_exact_acceptance() {
-        assert_delivery_completion_admission(None).await;
+        assert_delivery_completion_admission(false).await;
     }
 
     #[tokio::test]
     async fn delivery_completion_preserves_archived_history() {
-        assert_delivery_completion_admission(Some("archived")).await;
-    }
-
-    #[tokio::test]
-    async fn delivery_completion_preserves_archived_cleanup_attention_history() {
-        assert_delivery_completion_admission(Some("archived_cleanup_attention")).await;
+        assert_delivery_completion_admission(true).await;
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn assert_delivery_completion_admission(close_outcome: Option<&str>) {
+    async fn assert_delivery_completion_admission(closed: bool) {
         let db = Database::open_in_memory().await.unwrap();
         db.accept_product_creation("req-delivery-complete", &intent("/repo/a", "delivery"))
             .await
@@ -8483,9 +8478,8 @@ mod product_creation_tests {
             )
             .await
             .unwrap());
-        if let Some(outcome) = close_outcome {
-            let archived = outcome != "close_incomplete";
-            let lifecycle = if archived { "history" } else { "open" };
+        if closed {
+            let (archived, lifecycle) = (true, "history");
             sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = ?2 WHERE id = ?1")
                 .bind(accepted.product_conversation_id.as_str())
                 .bind(lifecycle)
@@ -8496,24 +8490,6 @@ mod product_creation_tests {
                 "UPDATE conversations SET archived = ?1 WHERE id = 'conv-delivery-complete'",
             )
             .bind(archived)
-            .execute(db.pool())
-            .await
-            .unwrap();
-            sqlx::query("DROP TRIGGER close_obligations_require_admission_phase_on_insert")
-                .execute(db.pool())
-                .await
-                .unwrap();
-            sqlx::query(
-                "INSERT INTO close_obligations (
-                     attempt_id, product_conversation_id, phase, created_at, updated_at,
-                     completed_at, close_outcome
-                 ) VALUES (
-                     'delivery-close-won', ?1, 'completed', '2025-01-01T00:00:02Z',
-                     '2025-01-01T00:00:02Z', '2025-01-01T00:00:02Z', ?2
-                 )",
-            )
-            .bind(accepted.product_conversation_id.as_str())
-            .bind(outcome)
             .execute(db.pool())
             .await
             .unwrap();
@@ -8550,13 +8526,6 @@ mod product_creation_tests {
                 .unwrap();
             assert_eq!(job.status, "delivery_pending");
             assert_eq!(job, delivery.job);
-            let actual_outcome: String = sqlx::query_scalar(
-                "SELECT close_outcome FROM close_obligations WHERE attempt_id = 'delivery-close-won'",
-            )
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-            assert_eq!(actual_outcome, outcome);
             return;
         }
 
