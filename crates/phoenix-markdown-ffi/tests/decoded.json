@@ -382,5 +382,15 @@
 {"name":"details-provisional-child","next":8,"blocks":[["paragraph",["<details> <details><summary>T</summary>b</details> <summary>S</summary>y",7,[]]]]},
 {"name":"details-root-child-of-unclosed","next":10,"blocks":[["paragraph",["<details><summary>T</summary>",7,[]]],["details","closed",["I",8,[]],[["paragraph",["b",9,[]]]]]]},
 {"name":"details-root-in-inline-unclosed","next":9,"blocks":[["paragraph",["<details><summary>T</summary>x <details><summary>I</summary>",7,[]]],["paragraph",["<details><summary>J</summary>b</details>",8,[]]]]},
-{"name":"details-rejected-between-backticks","next":8,"blocks":[["paragraph",["word<details><summary></summary> <details>word</details>",7,[[0,42,"c",null]]]]]}
+{"name":"details-rejected-between-backticks","next":8,"blocks":[["paragraph",["word<details><summary></summary> <details>word</details>",7,[[0,42,"c",null]]]]]},
+{"name":"rejected-tag-over-lines","next":10,"blocks":[["paragraph",["a",7,[]]],["paragraph",["<details n",8,[]]],["paragraph",["b",9,[]]]]},
+{"name":"rejected-tag-over-lines-inline","next":8,"blocks":[["paragraph",["x <details n> y",7,[]]]]},
+{"name":"rejected-tag-space-before-line-ending","next":8,"blocks":[["paragraph",["<details  n",7,[]]]]},
+{"name":"rejected-tag-spaces-before-line-ending","next":8,"blocks":[["paragraph",["x <details   n",7,[]]]]},
+{"name":"rejected-tag-closed-over-lines","next":8,"blocks":[["paragraph",["<details open x>t</details>",7,[]]]]},
+{"name":"rejected-summary-over-lines","next":8,"blocks":[["paragraph",["<summary   x y",7,[]]]]},
+{"name":"rejected-tag-quoted-line-ending","next":8,"blocks":[["paragraph",["<details a=\"b c\" !x",7,[]]]]},
+{"name":"rejected-tag-then-quote","next":9,"blocks":[["paragraph",["x <details",7,[]]],["quote",[["paragraph",["y",8,[]]]]]]},
+{"name":"rejected-tag-to-the-end-of-its-lines","next":9,"blocks":[["paragraph",["<details  n",7,[]]],["paragraph",["b",8,[]]]]},
+{"name":"rejected-tag-tab-after-line-ending","next":8,"blocks":[["paragraph",["<details open>",7,[]]]]}
 ]
