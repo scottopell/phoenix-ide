@@ -29,7 +29,8 @@ private struct HeightForWidth: UIViewRepresentable {
     func updateUIView(_ view: UIView, context: Context) {}
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
-        let width = proposal.width.map { $0.isFinite ? $0 : 0 } ?? 0
+        // Nothing is drawn at no width, and a table is not laid out to say so.
+        guard let width = proposal.width, width.isFinite, width > 0 else { return .zero }
         return CGSize(width: width, height: height(width))
     }
 }
@@ -64,9 +65,7 @@ struct MarkdownTableView: View {
         }
         .environment(\.layoutDirection, .leftToRight)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel([
-            label, "Table, \(table.alignments.count) columns, \(table.rows.count - 1) rows",
-        ].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel("Table, \(table.alignments.count) columns, \(table.rows.count - 1) rows")
         .accessibilityIdentifier("markdown.table")
     }
 
@@ -119,7 +118,8 @@ struct MarkdownTableView: View {
             role: shown,
             sizing: .fixed(CGSize(width: width, height: height)),
             alignment: alignment(table.alignments[column]),
-            label: table.label(row: row, column: column))
+            // A container's label is no stop, so the first cell speaks the item's marker.
+            label: row == 0 && column == 0 ? label : table.label(row: row, column: column))
             .frame(width: layout.widths[column], height: layout.heights[row])
     }
 

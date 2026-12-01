@@ -68,6 +68,15 @@ struct FixtureSpokenPanel: View {
         ## Go [here](https://x.y/f)
 
         - ***
+
+        | Name | Link |
+        |---|---|
+        | a | [cell](https://x.y/g) |
+        | b | go [there](https://x.y/h) now |
+
+        - | H |
+          |---|
+          | v |
         """
 
     var body: some View {

@@ -232,10 +232,15 @@ extension MarkdownTable {
         return lines.joined(separator: "\n")
     }
 
+    private static let address = try? NSRegularExpression(
+        pattern: "\\A(?:(?:https?://|www\\.)\\S+|[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)\\z",
+        options: .caseInsensitive)
+
     /// A word so that Markdown reads it as that word. An address is read as one
     /// with its punctuation, and would be changed by escapes.
     private static func escaped(_ word: String) -> String {
-        let isAddress = word.contains("://") || word.hasPrefix("www.") || word.contains("@")
+        let isAddress = address?.firstMatch(
+            in: word, range: NSRange(location: 0, length: word.utf16.count)) != nil
         let special: Set<Character> = isAddress ? ["|"] : ["\\", "`", "*", "_", "[", "]", "<", "&", "~", "!", "|"]
         return String(word.flatMap { special.contains($0) ? ["\\", $0] : [$0] })
     }

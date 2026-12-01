@@ -350,7 +350,7 @@ final class MarkdownTableTests: XCTestCase {
     }
 
     func testCopyKeepsCharactersMarkdownWouldRead() throws {
-        for cell in [#"a \*b\* \_c\_ \`d\` \\ e"#, #"\[x\](y) \<b> \&amp; \~s\~"#, "https://x.y/a_b_c", "`a*b`"] {
+        for cell in [#"a \*b\* \_c\_ \`d\` \\ e"#, #"\[x\](y) \<b> \&amp; \~s\~"#, "https://x.y/a_b_c", "`a*b`", #"x@\*y\*"#, #"a://\_b\_"#, "a_b@x.yz"] {
             let table = try table("| h |\n|---|\n| \(cell) |")
             let copied = try self.table(table.plainText)
             XCTAssertEqual(copied.rows.map { $0.map(\.string) }, table.rows.map { $0.map(\.string) }, cell)

@@ -57,7 +57,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Column kinds | numeric, atomic, compact, prose, label from body text | MC "classifies finalized table columns and inline code at the renderer boundary"; ST expects atomic, atomic, label | port `classifyTableColumn` | shared vectors |
 | Column widths | numeric and atomic never wrap; compact 5.5rem/26vw to 11rem/42vw; label 5.5rem/24vw to 16rem/48vw; prose 10rem/44vw to 30rem/76vw | `index.css` `[data-column-kind]` (CSS) | same limits, scaled by Dynamic Type | layout |
 | Alignment | left, center, right from the delimiter row; unspecified is left | rendered, `index.css` (CSS) | same, natural leading when unspecified | golden, layout |
-| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; VoiceOver header | capture, accessibility |
+| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; a cell is spoken after its column's and row's headers | capture, accessibility |
 | Inline formatting in cells | bold, code, links | ST (`strong`, `code` token kinds) | same | golden, capture |
 | Short row | padded with empty cells | rendered | same | golden |
 | Too many cells | extra cells are dropped | rendered | dropped, as on the web; copying the message keeps them | golden |

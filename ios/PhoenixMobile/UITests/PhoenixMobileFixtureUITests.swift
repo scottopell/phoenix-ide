@@ -397,6 +397,9 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             "Bullet|part linked text", "linked||link", "Bullet|hard\u{23CE}break",
             "3.|third|link", "Quote|quoted|link", "|Plain|header", "|Go here|header",
             "here||link", "Bullet|",
+            "|Name", "|Link", "Name|a", "Link, a|cell|link",
+            "Name|b", "Link, b|go there now", "there||link", "Copy table|",
+            "Bullet|H", "H|v", "Copy table|",
         ])
         for marker in markers { XCTAssertFalse(spoken.contains(marker + "|"), report) }
     }
