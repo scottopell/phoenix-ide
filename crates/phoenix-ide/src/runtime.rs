@@ -5321,15 +5321,15 @@ impl RuntimeManager {
             return Ok(handle);
         }
 
-        let (slot, mut result_rx, is_owner) = {
+        let (mut result_rx, is_owner) = {
             let mut creations = self.runtime_creations.lock().await;
             if let Some(slot) = creations.get(conversation_id) {
-                (Arc::clone(slot), slot.result_tx.subscribe(), false)
+                (slot.result_tx.subscribe(), false)
             } else {
                 let (result_tx, result_rx) = watch::channel(None);
                 let slot = Arc::new(RuntimeMaterializationSlot { result_tx });
-                creations.insert(conversation_id.to_string(), Arc::clone(&slot));
-                (slot, result_rx, true)
+                creations.insert(conversation_id.to_string(), slot);
+                (result_rx, true)
             }
         };
 
