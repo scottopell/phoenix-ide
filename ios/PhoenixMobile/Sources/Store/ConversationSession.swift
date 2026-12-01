@@ -288,7 +288,6 @@ final class ConversationSession {
 
     private func connectivityRestored() {
         guard !isHardDeleted else { return }
-        guard !isInBackground else { return }
         restartReading()
         drainOutbox()
     }
