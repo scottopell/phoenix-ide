@@ -29,6 +29,8 @@ final class ConversationCreationTests: XCTestCase {
         private(set) var asked = 0
         private(set) var cancelled: [String] = []
         private(set) var deleted: [String] = []
+        /// Answers about a request nobody made.
+        var answersForAnother = false
 
         private func fault() -> Fault { faults.isEmpty ? .none : faults.removeFirst() }
         private let lost = APIError.transport(underlying: URLError(.timedOut))
@@ -50,7 +52,7 @@ final class ConversationCreationTests: XCTestCase {
             jobs[sent.request_id] = body
             if case .lostAfter = fault { throw lost }
             if case .undecodable = fault { throw APIError.decoding(underlying: URLError(.cannotParseResponse)) }
-            return CreationAccepted(request_id: sent.request_id, product_conversation_id: "pc")
+            return CreationAccepted(request_id: answersForAnother ? "r-2" : sent.request_id, product_conversation_id: "pc")
         }
 
         func productCreation(requestId: String) async throws -> CreationStatus {
@@ -63,7 +65,7 @@ final class ConversationCreationTests: XCTestCase {
             }
             guard jobs[requestId] != nil else { throw APIError.http(status: 404, body: "") }
             return CreationStatus(
-                kind: kind, request_id: requestId, product_conversation_id: "pc",
+                kind: kind, request_id: answersForAnother ? "r-2" : requestId, product_conversation_id: "pc",
                 transcript_row_id: row, error: error, allowed_actions: actions)
         }
 
@@ -223,6 +225,36 @@ final class ConversationCreationTests: XCTestCase {
             XCTAssertEqual(creation.state, .none)
             XCTAssertNil(stored)
         }
+    }
+
+    /// Such an answer says nothing about this one, so nothing is adopted or opened.
+    func testAnAnswerForAnotherRequestIsNotAdopted() async {
+        let creation = make(), server = Server()
+        server.answersForAnother = true
+        server.kind = "published"
+        server.row = "another"
+        XCTAssertTrue(creation.start(request))
+        for _ in 0..<3 {
+            await creation.step(server)
+            XCTAssertTrue(creation.state.isWaiting)
+            XCTAssertNotNil(stored)
+            XCTAssertNil(stored?.productConversationId)
+        }
+        server.answersForAnother = false
+        server.row = "own"
+        await creation.step(server)
+        XCTAssertEqual(creation.state, .published(transcriptRowId: "own"))
+        XCTAssertEqual(server.posts.count, 1)
+    }
+
+    /// Otherwise the form could send it a second time under another id.
+    func testOnlyWhatFailedCanBeEdited() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        XCTAssertNil(creation.editAgain())
+        await creation.step(server)
+        XCTAssertNil(creation.editAgain())
+        XCTAssertNotNil(stored)
     }
 
     func testDiscardingWhatIsBeingCreatedCancelsIt() async {
