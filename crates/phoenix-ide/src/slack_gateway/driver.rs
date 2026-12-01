@@ -908,8 +908,7 @@ async fn admit(state: &AppState, c: &Config, request: &SlackRequest) -> Result<(
         Ok(value) => value,
         Err(
             e @ (crate::send_chat_service::SendChatServiceError::HistoryUnavailable
-            | crate::send_chat_service::SendChatServiceError::NotFound(_)
-            | crate::send_chat_service::SendChatServiceError::CloseAdmissionFenced),
+            | crate::send_chat_service::SendChatServiceError::NotFound(_)),
         ) => {
             return state
                 .db

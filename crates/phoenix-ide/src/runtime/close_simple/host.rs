@@ -283,7 +283,7 @@ impl RuntimeManager {
                 broadcasters.push(broadcaster);
             }
         }
-        Self::publish_close_retirement_updates(broadcasters, true);
+        publish_archived(broadcasters);
         Ok(())
     }
 }
@@ -509,12 +509,10 @@ struct HostWriterProbe;
 
 impl WriterProbe for HostWriterProbe {
     fn positive_writers(&self, path: &Path) -> Vec<WriterEvidence> {
-        use crate::db::CloseWriterObservation;
-        use crate::runtime::close_retirement::ExternalWriterEvidence;
+        use super::writer_scan::{CloseWriterObservation, ExternalWriterEvidence};
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        match crate::runtime::close_retirement::quarantine_has_external_writer_until(path, deadline)
-        {
+        match super::writer_scan::quarantine_has_external_writer_until(path, deadline) {
             Ok(ExternalWriterEvidence::Observed(CloseWriterObservation::Authority {
                 process,
                 matched_path,
@@ -538,6 +536,31 @@ impl WriterProbe for HostWriterProbe {
                 Vec::new()
             }
         }
+    }
+}
+
+fn publish_archived(broadcasters: Vec<crate::runtime::SseBroadcaster>) {
+    for broadcaster in broadcasters {
+        let _ = broadcaster.send_seq(|seq| crate::runtime::SseEvent::ConversationUpdate {
+            sequence_id: seq,
+            update: crate::runtime::ConversationMetadataUpdate {
+                slug: None,
+                title: None,
+                cwd: None,
+                project_id: None,
+                project_name: None,
+                updated_at: None,
+                branch_name: None,
+                worktree_path: None,
+                conv_mode_label: None,
+                base_branch: None,
+                task_title: None,
+                work_scope_key: None,
+                model: None,
+                archived: Some(true),
+                continued_in_conv_id: None,
+            },
+        });
     }
 }
 

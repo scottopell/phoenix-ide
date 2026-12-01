@@ -29,11 +29,13 @@ pub(crate) mod git_start;
 mod mcp_oauth_store;
 mod message_expander;
 mod phx_cli;
+mod pool_flight_record;
 mod project_opportunistic_build_warm;
 mod reminder_delivery;
 mod reminder_service;
 mod resolution_root;
 mod resource_authority;
+pub use pool_flight_record::finish_fatal_record;
 mod resource_flight_recorder;
 mod runtime;
 mod send_chat_service;
@@ -766,6 +768,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(path = %db_path, "Opening database");
     let db = open_database_with_migrations(&runtime_env, &mut startup).await?;
+    pool_flight_record::start(&db, runtime_env.data_dir());
     startup.enter("coordinator_home");
     coordinator_home::initialize(&db, &runtime_env)
         .await
@@ -1274,6 +1277,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => tracing::warn!("browser sessions timed out closing at shutdown"),
     }
 
+    pool_flight_record::stop();
     hot_restart::maybe_perform_hot_restart();
 
     Ok(())
@@ -2085,43 +2089,6 @@ mod reconcile_worktrees_tests {
             crate::git_ops::find_branch_in_worktree_list(&repo_root, "task-open-terminal")
                 .is_some()
         );
-    }
-
-    #[tokio::test]
-    async fn preserves_history_scope_while_close_recovery_remains_active() {
-        let (_git_tmp, repo_root) = init_repo();
-        let db = fresh_db().await;
-        let project = db
-            .find_or_create_project(repo_root.to_str().unwrap())
-            .await
-            .unwrap();
-        let (wt_path, mode) = work_mode_at(&repo_root, "close-recovery", "task-close-recovery");
-        add_worktree(&repo_root, &wt_path, "task-close-recovery");
-        seed_work_conv(
-            &db,
-            "close-recovery",
-            "close-recovery",
-            &wt_path,
-            &mode,
-            &project.id,
-        )
-        .await;
-        set_state(&db, "close-recovery", &ConvState::Terminal).await;
-        let conversation = db.get_conversation("close-recovery").await.unwrap();
-        db.begin_close_foundation(
-            &conversation.product_conversation_id,
-            &phoenix_core::domain::close::TranscriptConversationId::parse("close-recovery")
-                .unwrap(),
-            "startup-close-recovery",
-        )
-        .await
-        .unwrap();
-        move_product_conversation_to_history(&db, "close-recovery").await;
-
-        reconcile_worktrees(&db).await;
-
-        assert!(std::path::Path::new(&wt_path).exists());
-        assert!(branch_exists(&repo_root, "task-close-recovery"));
     }
 
     #[tokio::test]

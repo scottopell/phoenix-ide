@@ -98,8 +98,8 @@ once since the Mac started, and `gh` signed in, from a clean checkout of the hea
 APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py local upload
 ```
 
-It requires the head of `main` and a passing iOS CI run for the same sources, then
-archives, checks, signs, checks again and uploads. `local validate` stops before the
+It requires the head of `main` and a passing iOS CI run for the same sources, runs the
+unit and fixture UI tests on a simulator it creates and deletes, then archives, checks, signs, checks again and uploads. `local validate` stops before the
 upload. App Store Connect's "What to Test" is typed there, not uploaded; this prints a
 draft from the commits since the last build:
 

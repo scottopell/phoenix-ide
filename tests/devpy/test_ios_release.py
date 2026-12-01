@@ -1,5 +1,6 @@
 import datetime
 import importlib.util
+import json
 import plistlib
 import os
 import re
@@ -503,7 +504,7 @@ class XcodebuildTests(unittest.TestCase):
 
 
 class LocalTests(unittest.TestCase):
-    def local(self, mode="upload", status="", team=TEAM, gate=None):
+    def local(self, mode="upload", status="", team=TEAM, gate=None, tests=None):
         steps = []
 
         def git_output(command, *_):
@@ -512,13 +513,68 @@ class LocalTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"APPLE_TEAM_ID": team}), mock.patch("builtins.print"), \
                 mock.patch.object(release, "git_output", git_output), \
                 mock.patch.object(release, "gate", gate or (lambda sha: steps.append(("gate", sha)))), \
+                mock.patch.object(release, "generate", lambda: steps.append("generate")), \
+                mock.patch.object(release, "test", tests or (lambda path: steps.append("test"))), \
                 mock.patch.object(release, "archive", lambda path: steps.append("archive")), \
                 mock.patch.object(release, "ship", lambda path, upload: steps.append(("ship", upload))):
             release.local(mode)
         return steps
 
+    def test_a_failing_test_stops_before_the_archive(self):
+        steps = []
+
+        def failing(_):
+            raise release.ReleaseError("xcodebuild test failed")
+
+        with mock.patch.object(release, "archive", lambda path: steps.append("archive")), \
+                self.assertRaisesRegex(release.ReleaseError, "test failed"):
+            self.local(tests=failing)
+        self.assertEqual(steps, [])
+
+    RUNTIMES = {"runtimes": [
+        {"identifier": f"iOS-{version}", "name": f"iOS {version}", "version": version, "isAvailable": available,
+         "platform": platform, "supportedDeviceTypes": [
+             {"name": name, "identifier": name} for name in ("iPhone 9", "iPhone 16 Pro", "iPad", "iPhone 16", "iPhone Air", "iPhone 11")]}
+        for version, available, platform in (
+            ("9.3", True, "iOS"), ("18.4", True, "iOS"), ("26.5", False, "iOS"), ("27.0", True, "watchOS"))]}
+
+    def run_tests(self, fail=None):
+        calls = []
+
+        def run(command, **_):
+            calls.append(command[2])
+            return mock.Mock(stdout=json.dumps(self.RUNTIMES) if command[2] == "list" else "UDID\n")
+
+        def xcodebuild(arguments, **_):
+            scheme = arguments[arguments.index("-scheme") + 1]
+            self.assertIn("platform=iOS Simulator,id=UDID", arguments)
+            calls.append(scheme)
+            if scheme == fail:
+                raise release.ReleaseError("xcodebuild test failed")
+
+        with mock.patch.object(release, "run", run), mock.patch.object(release, "xcodebuild", xcodebuild), \
+                mock.patch.object(release.subprocess, "run", lambda command, **_: calls.append(command[2:])):
+            try:
+                release.test(Path("dd"))
+            except release.ReleaseError:
+                calls.append("failed")
+        return calls
+
+    def test_both_schemes_run_on_a_simulator_of_their_own(self):
+        cleanup = [["shutdown", "UDID"], ["delete", "UDID"]]
+        self.assertEqual(
+            self.run_tests(), ["list", "create", "PhoenixMobile", "PhoenixMobileFixtures", *cleanup])
+        self.assertEqual(
+            self.run_tests(fail="PhoenixMobile"), ["list", "create", "PhoenixMobile", *cleanup, "failed"])
+        self.assertEqual(self.run_tests(fail="PhoenixMobileFixtures")[-1], "failed")
+
+    def test_the_newest_installed_ios_runtime_is_used(self):
+        self.assertEqual(release.simulator_runtime(self.RUNTIMES), ("iOS-18.4", "iPhone 16 Pro"))
+        with self.assertRaisesRegex(release.ReleaseError, "no iOS simulator runtime"):
+            release.simulator_runtime({"runtimes": []})
+
     def test_it_gates_then_builds_then_ships(self):
-        self.assertEqual(self.local(), [("gate", "a" * 40), "archive", ("ship", True)])
+        self.assertEqual(self.local(), [("gate", "a" * 40), "generate", "test", "archive", ("ship", True)])
         self.assertEqual(self.local("validate")[-1], ("ship", False))
 
     def test_it_refuses_before_building(self):

@@ -4,6 +4,10 @@ import SwiftUI
 enum FixtureAppLaunch {
     static let flag = "-fixture"
 
+    static func isDark(in arguments: [String]) -> Bool {
+        arguments.contains("-fixture-dark")
+    }
+
     static func isRequested(in arguments: [String]) -> Bool {
         arguments.contains(flag)
     }
@@ -79,12 +83,37 @@ struct FixtureScenario: Identifiable {
         case offline
         case cached
         case readOnly = "read-only"
+        case boundedCard = "bounded-card"
+        case list
+    }
+
+    enum Payload {
+        case conversation(FixtureConversationScreenModel)
+        case boundedCard
+        case list
     }
 
     var id: ID
     var title: String
     var summary: String
-    var screen: FixtureConversationScreenModel
+    var payload: Payload
+
+    /// Nil for scenarios that are not a conversation screen.
+    var screen: FixtureConversationScreenModel? {
+        guard case .conversation(let screen) = payload else { return nil }
+        return screen
+    }
+
+    init(id: ID, title: String, summary: String, payload: Payload) {
+        self.id = id
+        self.title = title
+        self.summary = summary
+        self.payload = payload
+    }
+
+    init(id: ID, title: String, summary: String, screen: FixtureConversationScreenModel) {
+        self.init(id: id, title: title, summary: summary, payload: .conversation(screen))
+    }
 
     static let all: [FixtureScenario] = [
         .catalogScenario,
@@ -96,6 +125,16 @@ struct FixtureScenario: Identifiable {
         .offlineScenario,
         .cachedScenario,
         .readOnlyScenario,
+        .init(
+            id: .boundedCard,
+            title: "Bounded card",
+            summary: "Needs-action and error cards under a changing available height.",
+            payload: .boundedCard),
+        .init(
+            id: .list,
+            title: "List",
+            summary: "Every conversation row state, in color and grayscale.",
+            payload: .list),
     ]
 
     static func scenario(for id: ID) -> FixtureScenario {
@@ -118,8 +157,10 @@ struct FixtureRootView: View {
 
     var body: some View {
         NavigationStack {
-            FixtureConversationScreen(scenario: FixtureScenario.scenario(for: selection))
+            FixtureScenarioView(scenario: FixtureScenario.scenario(for: selection))
         }
+        .preferredColorScheme(
+            FixtureAppLaunch.isDark(in: ProcessInfo.processInfo.arguments) ? .dark : .light)
         .accessibilityIdentifier("fixture.root.\(selection.rawValue)")
     }
 }
@@ -141,7 +182,7 @@ struct FixtureCatalogView: View {
             }
             .navigationTitle("Fixtures")
             .navigationDestination(for: FixtureScenario.ID.self) { id in
-                FixtureConversationScreen(scenario: FixtureScenario.scenario(for: id))
+                FixtureScenarioView(scenario: FixtureScenario.scenario(for: id))
             }
         }
         .accessibilityIdentifier("fixture.catalog")
@@ -185,7 +226,7 @@ struct FixtureStateInspection: View {
                 presentationMode: presentationMode,
                 requiresAction: requiresAction,
                 stateType: stateType)
-            Text(stateType.replacingOccurrences(of: "_", with: " "))
+            Text("Fixture inspection: \(stateType.replacingOccurrences(of: "_", with: " "))")
                 .font(.caption.monospaced())
             Spacer()
             Text(presentationMode.replacingOccurrences(of: "_", with: " "))
@@ -199,12 +240,263 @@ struct FixtureStateInspection: View {
     }
 }
 
+struct FixtureScenarioView: View {
+    let scenario: FixtureScenario
+
+    var body: some View {
+        switch scenario.payload {
+        case .conversation(let screen):
+            FixtureConversationScreen(scenario: scenario, screen: screen)
+        case .boundedCard:
+            FixtureBoundedCardScreen()
+        case .list:
+            FixtureListScreen()
+        }
+    }
+}
+
+struct FixtureListRow: Identifiable {
+    var id: String
+    var conversation: Conversation
+    var readState: ProductConversationReadState = .read
+    var cachedPr: ProductConversationPr?
+
+    static let all: [FixtureListRow] = {
+        func row(
+            _ id: String, _ title: String, mode: String?, state: String? = nil,
+            requiresAction: Bool = false,
+            readState: ProductConversationReadState = .read,
+            pr: ProductConversationPr? = nil
+        ) -> FixtureListRow {
+            FixtureListRow(
+                id: id,
+                conversation: Conversation(
+                    id: id, product_conversation_id: "pc-\(id)", chain_root_id: nil, slug: nil,
+                    title: title, model: nil, cwd: nil, created_at: nil, updated_at: nil,
+                    message_count: nil, state: state.map { .string($0) }, state_updated_at: nil,
+                    branch_name: nil, task_title: nil, archived: false,
+                    product_close_action: nil, project_name: nil, conv_mode_label: nil,
+                    presentation_mode: mode, requires_action: requiresAction,
+                    transcript_generation: nil, runtime_role: nil),
+                readState: readState,
+                cachedPr: pr)
+        }
+        let pr = ProductConversationPr(
+            number: 12345, title: "Fixture", url: "https://example.invalid/pr",
+            display_state: .merged, base: "main", head: "fixture", feedback_status: .open)
+        return [
+            row("working", "Refactor the scheduler", mode: "working"),
+            row("needs-you", "Approve the migration plan", mode: "needs_action", requiresAction: true),
+            row("error", "Investigate the failed deploy", mode: "error"),
+            row("idle", "Tidy the fixtures", mode: "idle"),
+            row("done", "Ship the release notes", mode: "done"),
+            row("unknown", "A state from a newer server", mode: "hibernating"),
+            row("exhausted", "Context full, not continued", mode: "needs_action", state: "context_exhausted"),
+            row("exhausted-done", "Context full, continued", mode: "done", state: "context_exhausted"),
+            row("unread", "Unread with a merged pull request", mode: "idle",
+                readState: .unread(.newActivity), pr: pr),
+        ]
+    }()
+}
+
+struct FixtureListScreen: View {
+    var body: some View {
+        List {
+            Section("Color") { rows(prefix: "fixture.list") }
+            Section("Grayscale") { rows(prefix: "fixture.listGray").grayscale(1) }
+        }
+        .listStyle(.plain)
+        .navigationTitle("List")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("fixture.ready.list")
+    }
+
+    private func rows(prefix: String) -> some View {
+        ForEach(FixtureListRow.all) { row in
+            ConversationRow(
+                conversation: row.conversation,
+                readState: row.readState,
+                cachedPr: row.cachedPr)
+                .accessibilityIdentifier("\(prefix).\(row.id)")
+        }
+    }
+}
+
+enum FixtureBoundedCard: String, CaseIterable {
+    case questions, plan, error, question, shortPlan
+
+    var state: ConversationState {
+        switch self {
+        case .questions:
+            .awaitingUserResponse(
+                questions: (1...4).map { index in
+                    UserQuestion(
+                        question: "Fixture question number \(index)?",
+                        header: "Topic \(index)",
+                        options: [
+                            .init(label: "First \(index)", description: "The first choice"),
+                            .init(label: "Second \(index)", description: "The second choice"),
+                        ],
+                        multiSelect: false)
+                },
+                requestId: "fixture-request")
+        case .plan:
+            .awaitingTaskApproval(
+                title: "Bound the card", priority: "p1",
+                plan: String(repeating: "A long plan step that wraps over several lines. ", count: 12))
+        // These two fit the card's height limit on a phone, and overflow it
+        // once the available height shrinks.
+        case .question:
+            .awaitingUserResponse(
+                questions: [UserQuestion(
+                    question: "One fixture question?",
+                    header: "Topic",
+                    options: [.init(label: "Only", description: "The only choice")],
+                    multiSelect: true)],
+                requestId: "fixture-one")
+        case .shortPlan:
+            .awaitingTaskApproval(title: "A short task", priority: "p1", plan: "One step.")
+        case .error:
+            .error(
+                message: String(repeating: "A long error message from the server. ", count: 8),
+                kind: .unknown)
+        }
+    }
+}
+
+/// How the card is wrapped. The wrappers other than the product's drop what the
+/// user entered when the fit changes; the survival test proves it can tell.
+enum FixtureCardWrapper: String {
+    case product, conditional, fits
+
+    static let current: FixtureCardWrapper = {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "-fixture-wrapper"),
+              arguments.indices.contains(index + 1)
+        else { return .product }
+        return FixtureCardWrapper(rawValue: arguments[index + 1]) ?? .product
+    }()
+}
+
+struct FixtureBoundedCardScreen: View {
+    @State private var card = FixtureBoundedCard.questions
+    @State private var heightLimit: CGFloat = .infinity
+    @State private var draft = ""
+    @State private var cardHeight: CGFloat = 0
+    @State private var contentHeight: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { proxy in
+            screen(available: proxy.size.height)
+        }
+        // Without this the keyboard alone makes the control wrappers lose the
+        // field while it is being typed in, before the test gets to shrink.
+        .ignoresSafeArea(FixtureCardWrapper.current == .product ? [] : .keyboard)
+        .navigationTitle("Bounded card")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func screen(available: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                ForEach(FixtureBoundedCard.allCases, id: \.self) { value in
+                    Button(value.rawValue) {
+                        // Zero until the new card reports its own height, so
+                        // that a test cannot read the previous card's.
+                        if card != value { contentHeight = 0 }
+                        card = value
+                    }
+                        .accessibilityIdentifier("fixture.card.\(value.rawValue)")
+                }
+            }
+            .font(.system(size: 12))
+            HStack {
+                Button("shrink") { heightLimit = 260 }
+                    .accessibilityIdentifier("fixture.shrink")
+                Button("restore") { heightLimit = .infinity }
+                    .accessibilityIdentifier("fixture.restore")
+                Button("hide keyboard") {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
+                .accessibilityIdentifier("fixture.hideKeyboard")
+                // Verbatim: a localized number has a separator from 1,000 on.
+                Text(verbatim:
+                    "\(card.rawValue) \(Int(cardHeight.rounded()))/\(Int(contentHeight.rounded()))")
+                    .accessibilityIdentifier("fixture.cardHeights")
+            }
+            .font(.system(size: 12))
+            Spacer(minLength: 0)
+            wrapped(available: min(available, heightLimit))
+                .background(GeometryReader { geometry in
+                    Color.clear
+                        .onAppear { cardHeight = geometry.size.height }
+                        .onChange(of: geometry.size.height) { cardHeight = geometry.size.height }
+                })
+                .onPreferenceChange(StateCardHeightKey.self) { contentHeight = $0 }
+            ComposerInputRow(
+                draft: $draft, isOnline: true, canSend: false, showsCancel: false,
+                onSend: {}, onCancel: {}, attachmentControl: AnyView(EmptyView()))
+        }
+    }
+}
+
+extension FixtureBoundedCardScreen {
+    @ViewBuilder
+    func wrapped(available: CGFloat) -> some View {
+        let height = max(120, available * 0.5)
+        switch FixtureCardWrapper.current {
+        case .product:
+            StateDetailBody(
+                state: card.state,
+                presentationMode: card == .error ? "error" : "needs_action",
+                agentWorking: false,
+                isOnline: true,
+                acceptsActions: true,
+                busy: false,
+                convState: nil,
+                availableHeight: available,
+                resolveNavigation: FixtureNavigationResolver.resolve,
+                onAction: { _ in })
+        case .conditional:
+            if height > 130 {
+                rawCard
+            } else {
+                ScrollView { rawCard }.frame(height: height)
+            }
+        case .fits:
+            ViewThatFits(in: .vertical) {
+                rawCard
+                ScrollView { rawCard }
+            }
+            .frame(maxHeight: height)
+        }
+    }
+
+    @ViewBuilder
+    private var rawCard: some View {
+        switch card.state {
+        case .awaitingUserResponse(let questions, _):
+            QuestionCardBody(
+                questions: questions, isOnline: true, acceptsActions: true, busy: false,
+                onAnswer: { _ in }, onDismiss: {})
+        case .awaitingTaskApproval(let title, let priority, let plan):
+            TaskApprovalCardBody(
+                title: title, priority: priority, plan: plan, isOnline: true,
+                acceptsActions: true, busy: false, onReject: {}, onFeedback: { _ in },
+                onApproveHere: {}, onApproveFresh: {})
+        default:
+            EmptyView()
+        }
+    }
+}
+
 struct FixtureConversationScreen: View {
     let scenario: FixtureScenario
+    let screen: FixtureConversationScreenModel
     @State private var draft = "Deterministic draft"
 
     var body: some View {
-        let screen = scenario.screen
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
             if screen.showsOfflineBanner {

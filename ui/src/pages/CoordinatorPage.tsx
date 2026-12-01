@@ -24,6 +24,8 @@ function humanizeState(state: string): string {
 
 type ActivityCount = number | null;
 
+const WATCH_POLL_INTERVAL_MS = 12_000;
+
 function GlobalActiveWatches({ onCount }: { onCount: (count: ActivityCount) => void }) {
   const [watches, setWatches] = useState<ActiveCoordinatorWatch[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -31,21 +33,40 @@ function GlobalActiveWatches({ onCount }: { onCount: (count: ActivityCount) => v
   useEffect(() => {
     let cancelled = false;
     let inFlight = false;
+    // A resume or reconnect during a request may not trust its answer.
+    let pending = false;
     const refresh = async () => {
       if (inFlight) return;
       inFlight = true;
-      try {
-        const value = await api.listActiveCoordinatorWatches();
-        if (!cancelled) { setWatches(value); setError(null); onCount(value.length); }
-      } catch {
-        if (!cancelled) { setError('Could not refresh active watches'); onCount(null); }
-      } finally {
-        inFlight = false;
-      }
+      do {
+        pending = false;
+        try {
+          const value = await api.listActiveCoordinatorWatches();
+          if (!cancelled) { setWatches(value); setError(null); onCount(value.length); }
+        } catch {
+          if (!cancelled) { setError('Could not refresh active watches'); onCount(null); }
+        }
+      } while (pending && !cancelled && document.visibilityState === 'visible');
+      inFlight = false;
+    };
+    const poll = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    const resume = () => {
+      if (document.visibilityState !== 'visible') return;
+      pending = true;
+      void refresh();
     };
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 2_000);
-    return () => { cancelled = true; window.clearInterval(timer); };
+    const timer = window.setInterval(poll, WATCH_POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('online', resume);
+    };
   }, [onCount]);
 
   if (watches.length === 0 && !error) return null;

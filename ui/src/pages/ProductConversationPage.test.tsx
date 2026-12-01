@@ -41,7 +41,6 @@ import type { Location } from 'react-router-dom';
 import { ChainProvider } from '../chain';
 import { ApiResponseError, type ChainView, type Message, type ProductConversationHistorySnapshotView as ProductConversationSnapshotView } from '../api';
 import type { CoordinatorConversationSnapshotView } from '../generated/CoordinatorConversationSnapshotView';
-import type { ProductConversationCloseView } from '../generated/ProductConversationCloseView';
 import type { ConversationHistorySegmentView } from '../generated/ConversationHistorySegmentView';
 import type { ProductConversationHandoffView } from '../generated/ProductConversationHandoffView';
 import {
@@ -296,7 +295,6 @@ type SnapshotFixtureInput = Omit<ProductConversationSnapshotView, 'segments'> & 
 function makeSnapshot(overrides: Partial<SnapshotFixtureInput> = {}): ProductConversationSnapshotView {
   const snapshot: SnapshotFixtureInput = {
     product_conversation_id: 'pc-1',
-    close: null,
     boundaries: [],
     canonical_route: '/product-conversations/pc-1',
     requested_transcript_row_id: 'row-2',
@@ -810,11 +808,10 @@ describe('ProductConversationPage', () => {
     expect(embeddedConversationPageSpy.mock.lastCall?.[0]?.mutationEnabled).toBe(true);
   });
 
-  it.each(['history', 'closing'] as const)('does not grant newest readiness to a read-only %s aggregate', async lifecycle => {
+  it('does not grant newest readiness to a read-only history aggregate', async () => {
     const { api } = await import('../api');
     const snapshot = makeSnapshot({ latest_opening: pendingOpening(), writable_transcript_row_id: null, before: null, has_older: false,
-      ordinary_lifecycle: lifecycle === 'history' ? 'history' : 'open',
-      close: lifecycle === 'closing' ? { attempt_id: 'closing', phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null, confirmation_snapshot: null, inspections: [], losses: [], residuals: [] } : null });
+      ordinary_lifecycle: 'history' });
     vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(snapshot);
     renderPage('/product-conversations/pc-1');
     await waitForPageReady();
@@ -2593,321 +2590,36 @@ describe('ProductConversationPage', () => {
     });
   });
 
-  it.each([
-    ['archived_cleanup_attention', 'history', 'Closed — cleanup needs attention', 'tmux_server'],
-    ['close_incomplete', 'open', 'Close incomplete — shutdown could not be confirmed', 'bash_process_group'],
-    ['close_incomplete', 'open', 'Close incomplete — shutdown could not be confirmed', 'work_scope'],
-  ] as const)('retains %s status and read-only controls on cold load and remount (%s, %s, %s)', async (outcome, lifecycle, label, resourceKind) => {
+  it('background-refreshes after a Close notification without replacing the page with a skeleton', async () => {
     const { api } = await import('../api');
-    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({
-      ordinary_lifecycle: lifecycle,
-      writable_transcript_row_id: null,
-      close: {
-        attempt_id: 'stopped-close', phase: 'completed', outcome,
-        run_ordinal: '2', run_status: 'stopped',
-        confirmation_snapshot: null, inspections: [],
-        losses: [{ scope: 'scope-loss', generation: '3', category: 'modified', identity: 'src/retained.rs' }],
-        residuals: [{ scope: 'scope-residual', resource_kind: 'worktree', identity: 'tree:retained', reason: 'ownership_conflict', detail: 'still live' }],
-        failure: {
-          occurrence_id: 'close-failure:2:stopped-close',
-          reason: 'identity_not_proven', detail: 'Exact failure before inventory',
-          stop_certainty: lifecycle === 'history'
-            ? { kind: 'conversation_and_processes_stopped', confirmed_at_us: '1234567890123456' }
-            : { kind: 'shutdown_uncertain' },
-          remaining_resources: [
-            { scope: 'scope-1', resource_kind: resourceKind, identity: 'epoch:failed', disposition: 'failed' },
-            { scope: 'scope-2', resource_kind: 'worktree', identity: 'worktree:retained', disposition: 'unattempted' },
-            { scope: 'scope-1', resource_kind: 'pty_session', identity: 'epoch:unproven', disposition: 'unknown' },
-            { scope: 'scope-3', resource_kind: 'browser_session', identity: 'browser:residual', disposition: 'residual' },
-          ],
-        },
-      },
-    }));
-
-    const firstMount = renderPage();
-    for (const reload of [false, true]) {
-      if (reload) {
-        firstMount.unmount();
-        localStorage.clear();
-        renderPage();
-      }
-      const status = await screen.findByRole('alert', { name: 'Close status' });
-      expect(status).toHaveTextContent(label);
-      expect(status).toHaveTextContent('Run 2 · stopped. No automatic retry.');
-      expect(status).toHaveTextContent('identity not proven — Exact failure before inventory');
-      expect(status).toHaveTextContent('Failure close-failure:2:stopped-close');
-      expect(status).toHaveTextContent(lifecycle === 'history' ? 'Conversation and processes stopped.' : 'Shutdown uncertain.');
-      fireEvent.click(screen.getByText('Exact work items (1)'));
-      expect(screen.getByText('scope-loss: src/retained.rs')).toBeVisible();
-      expect(screen.getByText('scope-loss: src/retained.rs').closest('li')).toHaveTextContent('scope-loss: src/retained.rs · modified');
-      expect(status).toHaveTextContent('scope-residual: worktree · tree:retained · ownership conflict — still live');
-      fireEvent.click(screen.getByText('Residual resources (1)'));
-      fireEvent.click(screen.getByText('Remaining resources (4)'));
-      const resources = status.querySelectorAll('ol li');
-      expect(resources).toHaveLength(4);
-      for (const [index, text] of [
-        `scope-1: ${resourceKind.replaceAll('_', ' ')} · epoch:failed · failed`,
-        'scope-2: worktree · worktree:retained · unattempted',
-        'scope-1: pty session · epoch:unproven · unknown',
-        'scope-3: browser session · browser:residual · residual',
-      ].entries()) {
-        expect(resources[index]).toBeVisible();
-        expect(resources[index]).toHaveTextContent(text);
-      }
-      expect(screen.queryByTestId('product-conversation-composer')).not.toBeInTheDocument();
-      expect(screen.getByTestId('product-conversation-close-live-update-owner')).not.toBeVisible();
-      expect(embeddedConversationPageSpy).not.toHaveBeenCalled();
-      expect(screen.queryByRole('button', { name: /Retry exact Close/ })).not.toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: 'Recall' }));
-      await waitFor(() => expect(chainQaColumnSpy.mock.lastCall?.[0]?.['disabled']).toBe(true));
-      expect(conversationNavStackSpy.mock.lastCall?.[0]?.['convState']).toEqual({ type: 'idle' });
-      expect(screen.getByTestId(lifecycle === 'history'
-        ? 'product-conversation-history' : 'product-conversation-close-incomplete')).toBeVisible();
-    }
-    expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2);
-  });
-
-  it('renders completed Close loss identities from encoded git path bytes', async () => {
-    const { api } = await import('../api');
-    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({
-      ordinary_lifecycle: 'history',
-      writable_transcript_row_id: null,
-      close: {
-        attempt_id: 'completed-close-with-losses',
-        phase: 'completed',
-        outcome: 'archived_cleanup_attention',
-        run_ordinal: '3',
-        run_status: 'completed',
-        confirmation_snapshot: null,
-        inspections: [],
-        losses: [
-          { scope: 'repo', generation: '9', category: 'ignored', identity: 'git_path_bytes_hex_v1:7461726765742f63616368652f6974656d2e62696e' },
-          { scope: 'repo', generation: '9', category: 'modified', identity: 'git_path_bytes_hex_v1:626164ff' },
-        ],
-        residuals: [],
-        failure: null,
-      },
-    }));
-
-    renderPage();
-    const status = await screen.findByRole('alert', { name: 'Close status' });
-    fireEvent.click(screen.getByText('Exact work items (2)'));
-    expect(status).toHaveTextContent('repo: target/cache/item.bin · ignored');
-    expect(status).toHaveTextContent('repo: bad\\xff · modified');
-    expect(screen.queryByRole('button', { name: /Retry exact Close/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /discard exact items/i })).not.toBeInTheDocument();
-  });
-
-  it('keeps stopped content-blocked Close visibly shutdown-uncertain with exact ignored loss identity', async () => {
-    const { api } = await import('../api');
-    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({
-      ordinary_lifecycle: 'open',
-      writable_transcript_row_id: 'row-open',
-      close: {
-        attempt_id: 'content-blocked-close',
-        phase: 'completed',
-        outcome: 'close_incomplete',
-        run_ordinal: '2',
-        run_status: 'stopped',
-        confirmation_snapshot: null,
-        inspections: [],
-        losses: [{ scope: 'repo', generation: '9', category: 'ignored', identity: 'target/cache/item.bin' }],
-        residuals: [],
-        failure: {
-          occurrence_id: 'close-failure:2:content-blocked-close',
-          reason: 'identity_not_proven',
-          detail: 'Content blocked shutdown before closure could be confirmed',
-          stop_certainty: { kind: 'shutdown_uncertain' },
-          remaining_resources: [],
-        },
-      },
-    }));
-
-    renderPage();
-    const status = await screen.findByRole('alert', { name: 'Close status' });
-    expect(status).toHaveTextContent('Close incomplete — shutdown could not be confirmed');
-    expect(status).toHaveTextContent('Shutdown uncertain.');
-    fireEvent.click(screen.getByText('Exact work items (1)'));
-    expect(screen.getByText('repo: target/cache/item.bin')).toBeVisible();
-    expect(screen.getByText('repo: target/cache/item.bin').closest('li')).toHaveTextContent('repo: target/cache/item.bin · ignored');
-    expect(status).toHaveTextContent('Run 2 · stopped. No automatic retry.');
-    expect(status).not.toHaveTextContent('Closed — cleanup needs attention');
-    expect(screen.getByTestId('product-conversation-close-incomplete')).toBeVisible();
-    expect(screen.queryByTestId('product-conversation-composer')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Retry exact Close/ })).not.toBeInTheDocument();
-  });
-
-  it('refreshes cleanup-attention History to archived through the mounted conversation stream', async () => {
-    const { api } = await import('../api');
-    const failure = {
-      occurrence_id: 'close-failure:2:stopped-close',
-      reason: 'identity_not_proven' as const,
-      detail: 'Exact cleanup failure',
-      stop_certainty: {
-        kind: 'conversation_and_processes_stopped' as const,
-        confirmed_at_us: '1234567890123456',
-      },
-      remaining_resources: [
-        {
-          scope: 'scope-1',
-          resource_kind: 'worktree' as const,
-          identity: 'worktree:retained',
-          disposition: 'failed' as const,
-        },
-      ],
-    };
-    const cleanupAttention = makeSnapshot({
-      ordinary_lifecycle: 'history',
-      writable_transcript_row_id: null,
-      close: {
-        attempt_id: 'stopped-close',
-        phase: 'completed',
-        outcome: 'archived_cleanup_attention',
-        run_ordinal: '2',
-        run_status: 'stopped',
-        confirmation_snapshot: null,
-        inspections: [],
-        losses: [],
-        residuals: [],
-        failure,
-      },
-    });
-    const archived = makeSnapshot({
-      ordinary_lifecycle: 'history',
-      writable_transcript_row_id: null,
-      close: {
-        attempt_id: 'stopped-close',
-        phase: 'completed',
-        outcome: 'archived',
-        run_ordinal: '3',
-        run_status: 'completed',
-        confirmation_snapshot: null,
-        inspections: [],
-        losses: [],
-        residuals: [],
-        failure: null,
-      },
-    });
-    vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(cleanupAttention)
-      .mockResolvedValueOnce(archived);
-
-    renderPage();
-    expect(await screen.findByRole('alert', { name: 'Close status' }))
-      .toHaveTextContent('Closed — cleanup needs attention');
-    expect(screen.getByTestId('product-conversation-close-live-update-owner')).not.toBeVisible();
-    expect(embeddedConversationPageSpy).not.toHaveBeenCalled();
-    const stream = await waitFor(() => {
-      const attached = FakeCloseEventSource.instances.at(-1);
-      if (!attached) throw new Error('Close conversation stream has not attached');
-      const url = new URL(attached.url, 'https://phoenix.test');
-      expect(url.pathname).toBe('/api/conversation-reads/stream');
-      expect(url.searchParams.get('reference')).toBe('row-2');
-      return attached;
-    });
-
-    act(() => stream.emit('conversation_update', {
-      sequence_id: 1,
-      conversation: { archived: true },
-    }));
-
-    await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2));
-    await waitFor(() => {
-      expect(screen.queryByRole('alert', { name: 'Close status' })).not.toBeInTheDocument();
-      expect(screen.queryByTestId('product-conversation-close-live-update-owner')).not.toBeInTheDocument();
-      expect(screen.getByTestId('product-conversation-history')).toBeVisible();
-    });
-  });
-
-  it('disables the ordinary composer while Close is active', async () => {
-    const { api } = await import('../api');
-    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValueOnce(makeSnapshot({
-      close: {
-        attempt_id: 'close-active',
-        phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-        confirmation_snapshot: null,
-        inspections: [],
-        losses: [],
-        residuals: [],
-      },
-    }));
-
-    renderPage();
-    await waitForPageReady();
-
-    expect(embeddedConversationPageSpy.mock.lastCall?.[0]?.['mutationEnabled']).toBe(false);
-  });
-
-  it('does not expose aggregate note sending while Close makes the composer read-only', async () => {
-    const { api } = await import('../api');
-    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValueOnce(makeSnapshot({
-      close: {
-        attempt_id: 'close-active',
-        phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-        confirmation_snapshot: null,
-        inspections: [],
-        losses: [],
-        residuals: [],
-      },
-    }));
-
-    renderPage('/product-conversations/pc-1?viewer=message&presentation=pane&message=3&message_id=m-3');
-    await waitForPageReady();
-    act(() => emitLatestProjection({ appendReviewNotesToComposer: undefined }));
-
-    const viewerProps = viewerSpy.mock.lastCall?.[0] as Record<string, unknown> | undefined;
-    expect(viewerProps?.['onSendNotes']).toBeUndefined();
-  });
-
-  it('background-refreshes active Close phases without replacing the page with a skeleton', async () => {
-    const { api } = await import('../api');
-    const activeClose = {
-      attempt_id: 'close-active',
-      phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-      confirmation_snapshot: null,
-      inspections: [],
-      losses: [],
-      residuals: [],
-    } satisfies ProductConversationCloseView;
     let resolveRefresh!: (value: ProductConversationSnapshotView) => void;
     const refresh = new Promise<ProductConversationSnapshotView>((resolve) => { resolveRefresh = resolve; });
     vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(makeSnapshot({ close: activeClose }))
+      .mockResolvedValueOnce(makeSnapshot())
       .mockReturnValueOnce(refresh);
 
     renderPage();
     await waitForPageReady();
-    act(() => notifyCloseSnapshotChanged('row-2', 'stream'));
+    act(() => notifyCloseSnapshotChanged('row-2', 'close'));
 
     await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2));
     expect(screen.queryByTestId('skeleton')).not.toBeInTheDocument();
     expect(screen.getByTestId('message-order')).toHaveTextContent('m-1,m-2');
     await act(async () => resolveRefresh(makeSnapshot({
-      close: { ...activeClose, phase: 'awaiting_retirement_inspection' },
     })));
     expect(screen.getByTestId('message-order')).toHaveTextContent('m-1,m-2');
   });
 
-  it('preserves loaded history across active Close refreshes', async () => {
+  it('preserves loaded history across Close refreshes', async () => {
     const { api } = await import('../api');
-    const activeClose = {
-      attempt_id: 'close-active',
-      phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-      confirmation_snapshot: null,
-      inspections: [],
-      losses: [],
-      residuals: [],
-    } satisfies ProductConversationCloseView;
     vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(makeSnapshot({ close: activeClose }))
+      .mockResolvedValueOnce(makeSnapshot())
       .mockResolvedValueOnce(makeSnapshot({
-        close: activeClose,
         segments: [{ segment_ordinal: 0, transcript_row_id: 'row-old', slug: 'old', title: 'Old', messages: [makeMessage('old-message', 0)], handoff: null }],
         before: null,
         has_older: false,
       }))
       .mockResolvedValueOnce(makeSnapshot({
-        close: { ...activeClose, phase: 'awaiting_retirement_inspection' },
         segments: [
           {
             segment_ordinal: 1,
@@ -2939,29 +2651,19 @@ describe('ProductConversationPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'load older' }));
     await waitFor(() => expect(screen.getByTestId('message-order')).toHaveTextContent('old-message'));
 
-    act(() => notifyCloseSnapshotChanged('row-2', 'stream'));
+    act(() => notifyCloseSnapshotChanged('row-2', 'close'));
 
     await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(screen.getByTestId('message-order')).toHaveTextContent('old-message'));
     expect(screen.getByTestId('message-order')).toHaveTextContent('old-message,m-1,m-2,cont-1,m-3,m-4');
     expect(screen.getByTestId('message-order').textContent?.split(',').filter((id) => id === 'old-message')).toHaveLength(1);
     expect(conversationNavStackSpy.mock.lastCall?.[0]?.['transcriptPositioning']).toEqual(expect.objectContaining({ kind: 'idle' }));
-    expect(embeddedConversationPageSpy.mock.lastCall?.[0]?.['mutationEnabled']).toBe(false);
   });
 
   it('does not retain a removed segment inside the authoritative refreshed tail range', async () => {
     const { api } = await import('../api');
-    const activeClose = {
-      attempt_id: 'close-active',
-      phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-      confirmation_snapshot: null,
-      inspections: [],
-      losses: [],
-      residuals: [],
-    } satisfies ProductConversationCloseView;
     vi.mocked(api.getProductConversationHistorySnapshot)
       .mockResolvedValueOnce(makeSnapshot({
-        close: activeClose,
         latest_transcript_row_id: 'row-stale',
         writable_transcript_row_id: 'row-stale',
         segments: [
@@ -2984,7 +2686,6 @@ describe('ProductConversationPage', () => {
         ],
       }))
       .mockResolvedValueOnce(makeSnapshot({
-        close: { ...activeClose, phase: 'awaiting_retirement_inspection' },
         segments: [{
           segment_ordinal: 2,
           transcript_row_id: 'row-2',
@@ -2997,64 +2698,24 @@ describe('ProductConversationPage', () => {
     renderPage();
     await waitForPageReady();
 
-    act(() => notifyCloseSnapshotChanged('pc-1', 'stream'));
+    act(() => notifyCloseSnapshotChanged('pc-1', 'close'));
 
     await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByTestId('message-order')).not.toHaveTextContent('stale-message'));
     expect(screen.getByTestId('message-order')).toHaveTextContent('m-3,m-4');
   });
 
-  it('handles one Close stream notification at the active snapshot layout commit before passive resubscription', async () => {
-    const { api } = await import('../api');
-    renderPage();
-    await waitForPageReady();
-    vi.mocked(api.getProductConversationHistorySnapshot).mockReset();
-    const notifications = await import('../notifications');
-    const subscribe = vi.spyOn(notifications, 'subscribeCloseSnapshotChanged');
-    const activeClose = { attempt_id: 'layout-close', phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null, confirmation_snapshot: null, inspections: [], losses: [], residuals: [] } satisfies ProductConversationCloseView;
-    let resolveInitial!: (snapshot: ProductConversationSnapshotView) => void;
-    const initial = new Promise<ProductConversationSnapshotView>(resolve => { resolveInitial = resolve; });
-    vi.mocked(api.getProductConversationHistorySnapshot).mockReturnValueOnce(initial)
-      .mockResolvedValueOnce(makeSnapshot({ close: { ...activeClose, phase: 'awaiting_retirement_inspection' }, segments: [] }));
-    act(() => notifyCloseSnapshotChanged('pc-1', 'close'));
-    await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(1));
-    const registrationsBeforeSnapshot = subscribe.mock.calls.length;
-    let notificationsSent = 0;
-    let registrationsAtLayout = -1;
-    onHistoryLayoutCommit = () => {
-      onHistoryLayoutCommit = null;
-      registrationsAtLayout = subscribe.mock.calls.length;
-      notificationsSent += 1;
-      notifyCloseSnapshotChanged('pc-1', 'stream');
-    };
-    await act(async () => resolveInitial(makeSnapshot({ close: activeClose })));
-    expect(notificationsSent).toBe(1);
-    expect(registrationsAtLayout).toBe(registrationsBeforeSnapshot);
-    await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.getByTestId('message-count')).toHaveTextContent('0'));
-    subscribe.mockRestore();
-  });
-
   it('does not preserve stale cached segments when the refreshed tail is empty', async () => {
     const { api } = await import('../api');
-    const activeClose = {
-      attempt_id: 'close-active',
-      phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-      confirmation_snapshot: null,
-      inspections: [],
-      losses: [],
-      residuals: [],
-    } satisfies ProductConversationCloseView;
     vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(makeSnapshot({ close: activeClose }))
+      .mockResolvedValueOnce(makeSnapshot())
       .mockResolvedValueOnce(makeSnapshot({
-        close: { ...activeClose, phase: 'awaiting_retirement_inspection' },
         segments: [],
       }));
     renderPage();
     await waitForPageReady();
 
-    act(() => notifyCloseSnapshotChanged('pc-1', 'stream'));
+    act(() => notifyCloseSnapshotChanged('pc-1', 'close'));
 
     await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByTestId('message-count')).toHaveTextContent('0'));
@@ -3062,18 +2723,9 @@ describe('ProductConversationPage', () => {
 
   it('adopts a refreshed pagination boundary when no loaded prefix was retained', async () => {
     const { api } = await import('../api');
-    const activeClose = {
-      attempt_id: 'close-active',
-      phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-      confirmation_snapshot: null,
-      inspections: [],
-      losses: [],
-      residuals: [],
-    } satisfies ProductConversationCloseView;
     vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(makeSnapshot({ close: activeClose, before: null, has_older: false }))
+      .mockResolvedValueOnce(makeSnapshot({ before: null, has_older: false }))
       .mockResolvedValueOnce(makeSnapshot({
-        close: { ...activeClose, phase: 'awaiting_retirement_inspection' },
         before: 'm-3',
         has_older: true,
       }));
@@ -3081,7 +2733,7 @@ describe('ProductConversationPage', () => {
     await waitForPageReady();
     expect(conversationNavStackSpy.mock.lastCall?.[0]?.['hasOlderMessages']).toBe(false);
 
-    act(() => notifyCloseSnapshotChanged('pc-1', 'stream'));
+    act(() => notifyCloseSnapshotChanged('pc-1', 'close'));
 
     await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(conversationNavStackSpy.mock.lastCall?.[0]?.['hasOlderMessages']).toBe(true));
@@ -3097,29 +2749,6 @@ describe('ProductConversationPage', () => {
 
     expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('skeleton')).not.toBeInTheDocument();
-  });
-
-  it('discovers an explicitly-started Close while the loaded snapshot is Open', async () => {
-    const { api } = await import('../api');
-    vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(makeSnapshot())
-      .mockResolvedValueOnce(makeSnapshot({
-        close: {
-          attempt_id: 'close-started-elsewhere',
-          phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-          confirmation_snapshot: null,
-          inspections: [],
-          losses: [],
-          residuals: [],
-        },
-      }));
-    renderPage();
-    await waitForPageReady();
-
-    act(() => notifyCloseSnapshotChanged('row-2'));
-
-    await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(embeddedConversationPageSpy.mock.lastCall?.[0]?.['mutationEnabled']).toBe(false));
   });
 
   it('renders History as the aggregate transcript with no ordinary composer', async () => {
@@ -3203,14 +2832,7 @@ describe('ProductConversationPage', () => {
   it('gates task approval mutations behind liveControlsEnabled', async () => {
     const { api } = await import('../api');
     vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValueOnce(makeSnapshot({
-      close: {
-        attempt_id: 'attempt-1',
-        phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-        inspections: [],
-        losses: [],
-        residuals: [],
-        confirmation_snapshot: null,
-      },
+      latest_opening: pendingOpening(),
     }));
 
     renderPage();
@@ -3413,23 +3035,18 @@ describe('ProductConversationPage', () => {
 
   it('preserves multiple loaded pages through Close refresh and stale-cursor recovery', async () => {
     const { api } = await import('../api');
-    const activeClose = {
-      attempt_id: 'close-active', phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null, confirmation_snapshot: null,
-      inspections: [], losses: [], residuals: [],
-    } satisfies ProductConversationCloseView;
     const page = (id: string, ordinal: number, before: string | null, hasOlder: boolean) => makeSnapshot({
-      close: activeClose,
       segments: [{ segment_ordinal: ordinal, transcript_row_id: `row-${id}`, slug: `row-${id}`, title: id, messages: [makeMessage(id, ordinal)], handoff: null }],
       before,
       has_older: hasOlder,
     });
     vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(makeSnapshot({ close: activeClose, before: 'cursor-1', has_older: true }))
+      .mockResolvedValueOnce(makeSnapshot({ before: 'cursor-1', has_older: true }))
       .mockResolvedValueOnce(page('older-1', 0, 'cursor-0', true))
       .mockResolvedValueOnce(page('older-0', -1, 'stale-cursor', true))
-      .mockResolvedValueOnce(makeSnapshot({ close: { ...activeClose, phase: 'awaiting_retirement_inspection' }, before: 'fresh-cursor', has_older: true }))
+      .mockResolvedValueOnce(makeSnapshot({ before: 'fresh-cursor', has_older: true }))
       .mockRejectedValueOnce(new ApiResponseError('stale cursor', 400))
-      .mockResolvedValueOnce(makeSnapshot({ close: { ...activeClose, phase: 'awaiting_retirement_inspection' }, before: 'retry-cursor', has_older: true }))
+      .mockResolvedValueOnce(makeSnapshot({ before: 'retry-cursor', has_older: true }))
       .mockResolvedValueOnce(page('recovered', -2, null, false));
 
     renderPage();
@@ -3438,7 +3055,7 @@ describe('ProductConversationPage', () => {
     await waitFor(() => expect(screen.getByTestId('message-order')).toHaveTextContent('older-1'));
     fireEvent.click(screen.getByRole('button', { name: 'load older' }));
     await waitFor(() => expect(screen.getByTestId('message-order')).toHaveTextContent('older-0'));
-    act(() => notifyCloseSnapshotChanged('pc-1', 'stream'));
+    act(() => notifyCloseSnapshotChanged('pc-1', 'close'));
     await waitFor(() => expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(4));
     fireEvent.click(screen.getByRole('button', { name: 'load older' }));
 
@@ -3509,18 +3126,10 @@ describe('ProductConversationPage', () => {
     expect(conversationNavStackSpy.mock.lastCall?.[0]?.['loadingOlderMessages']).toBe(false);
   });
 
-  it('ignores an old stream Close invalidation after a new product route wins', async () => {
+  it('ignores an old Close invalidation after a new product route wins', async () => {
     const { api } = await import('../api');
-    const activeClose = {
-      attempt_id: 'close-active',
-      phase: 'settling_active_work', outcome: null, run_ordinal: '1', run_status: 'running', failure: null,
-      confirmation_snapshot: null,
-      inspections: [],
-      losses: [],
-      residuals: [],
-    } satisfies ProductConversationCloseView;
     vi.mocked(api.getProductConversationHistorySnapshot)
-      .mockResolvedValueOnce(makeSnapshot({ close: activeClose }))
+      .mockResolvedValueOnce(makeSnapshot())
       .mockResolvedValueOnce(makeSnapshot({
         product_conversation_id: 'pc-2',
         canonical_route: '/product-conversations/pc-2',
@@ -3536,7 +3145,7 @@ describe('ProductConversationPage', () => {
     await waitForPageReady();
     fireEvent.click(screen.getByRole('button', { name: 'open second product' }));
     await waitFor(() => expect(screen.getByTestId('message-order')).toHaveTextContent('beta-message'));
-    act(() => notifyCloseSnapshotChanged('row-2', 'stream'));
+    act(() => notifyCloseSnapshotChanged('row-2', 'close'));
     await act(async () => Promise.resolve());
 
     expect(api.getProductConversationHistorySnapshot).toHaveBeenCalledTimes(2);
