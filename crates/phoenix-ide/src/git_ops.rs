@@ -783,54 +783,17 @@ fn prepare_temp_index(worktree: &Path) -> Option<TempPath> {
     Some(TempPath(temp))
 }
 
-/// How a worktree-create call makes `.phoenix/` ignored in the repo it cuts the
-/// worktree from.
-///
-/// The two strategies are not interchangeable: one mutates and stages a tracked
-/// file, the other writes a local untracked file. Which one is correct depends
-/// on whether the caller is allowed to dirty the origin checkout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PhoenixIgnoreStrategy {
-    /// Append `.phoenix/` to the tracked `.gitignore` and `git add` it. Used by
-    /// Branch / Managed / Explore-gateway worktree creation, where staging the
-    /// ignore rule is the intended, durable behavior.
-    StageGitignore,
-    /// Append `.phoenix/` to the repo's local untracked exclude file
-    /// (`.git/info/exclude`), staging nothing. Used by fork resolution, which
-    /// MUST leave the originating checkout's index and tracked `.gitignore`
-    /// unaffected (REQ-PROJ-035).
-    LocalExclude,
-}
-
 /// Create a git worktree at `.phoenix/worktrees/{conv_id}`.
 ///
 /// If `create_branch` is `Some((new_branch, start_point))`, creates a new branch
 /// (`git worktree add -b <new_branch> <path> <start_point>`).
 /// If `None`, checks out the existing `branch_name` (`git worktree add <path> <branch>`).
-///
-/// `ignore_strategy` selects how `.phoenix/` is made ignored in `cwd`'s repo —
-/// see [`PhoenixIgnoreStrategy`].
 pub(crate) fn create_worktree(
     cwd: &Path,
     conv_id: &str,
     branch_name: &str,
     create_branch: Option<&str>, // start_point for -b mode
-    ignore_strategy: PhoenixIgnoreStrategy,
 ) -> Result<String, GitOpError> {
-    // For LocalExclude (fork resolution), make `.phoenix/` ignored via the repo's
-    // `.git/info/exclude` BEFORE creating the `.phoenix/worktrees` dir or running
-    // `git worktree add`. If the add later fails (occupied deterministic path, FS
-    // error), the exclude is already in place, so the partial `.phoenix/` dir never
-    // surfaces as `?? .phoenix/` in the originating checkout — the decoupling this
-    // strategy preserves (REQ-PROJ-035). StageGitignore keeps its post-add ordering
-    // below (staging a tracked file before the worktree exists has no benefit and
-    // would dirty the index on a failed add).
-    if ignore_strategy == PhoenixIgnoreStrategy::LocalExclude {
-        if let Err(e) = ensure_local_exclude_has_phoenix(cwd) {
-            tracing::warn!(error = %e, "Failed to ignore .phoenix/ via local exclude before worktree add (non-fatal)");
-        }
-    }
-
     // 1. Create .phoenix/worktrees/ directory
     let phoenix_dir = cwd.join(".phoenix").join("worktrees");
     std::fs::create_dir_all(&phoenix_dir)
@@ -881,13 +844,9 @@ pub(crate) fn create_worktree(
 
     prewarm_new_worktree(cwd, &worktree_path);
 
-    // 3. Stage `.phoenix/` into the tracked `.gitignore` for StageGitignore.
-    //    LocalExclude already wrote its exclude entry BEFORE the add (above), so
-    //    `.phoenix/` is ignored even if the add failed; nothing to do here.
-    if ignore_strategy == PhoenixIgnoreStrategy::StageGitignore {
-        if let Err(e) = ensure_gitignore_has_phoenix(cwd) {
-            tracing::warn!(error = %e, "Failed to ignore .phoenix/ (non-fatal)");
-        }
+    // 3. Stage `.phoenix/` into the tracked `.gitignore`.
+    if let Err(e) = ensure_gitignore_has_phoenix(cwd) {
+        tracing::warn!(error = %e, "Failed to ignore .phoenix/ (non-fatal)");
     }
 
     Ok(worktree_path_str)
@@ -1101,16 +1060,12 @@ fn phoenix_is_already_ignored(dir: &Path) -> bool {
 /// tracked `.gitignore` only when it is NOT already ignored by some other
 /// mechanism. Creates `.gitignore` if it doesn't exist.
 ///
-/// No-op when `git check-ignore` already reports `.phoenix/` ignored — e.g. a
-/// fork/refinement worktree created with `PhoenixIgnoreStrategy::LocalExclude`
-/// shares the main repo's `.git/info/exclude`, so `.phoenix/` is already covered.
-/// Re-staging the tracked `.gitignore` there would sweep an unrelated `.gitignore`
-/// edit onto the task branch when the refinement is later approved (Explore→Work).
+/// No-op when `git check-ignore` already reports `.phoenix/` ignored, for
+/// example through the repository's `.git/info/exclude`.
 pub(crate) fn ensure_gitignore_has_phoenix(dir: &Path) -> Result<(), String> {
     use std::io::Write as _;
 
-    // Already covered by `.git/info/exclude` (the fork strategy's shared
-    // exclude), a parent `.gitignore`, or anything else → touch nothing: no
+    // Already covered by `.git/info/exclude`, a parent `.gitignore`, or anything else → touch nothing: no
     // append, no staging.
     if phoenix_is_already_ignored(dir) {
         return Ok(());
@@ -1142,61 +1097,6 @@ pub(crate) fn ensure_gitignore_has_phoenix(dir: &Path) -> Result<(), String> {
         run_git(dir, &["add", ".gitignore"])?;
         tracing::info!(dir = %dir.display(), "Added .phoenix/ to .gitignore");
     }
-
-    Ok(())
-}
-
-/// Ensure `.phoenix/` is ignored via the repo's LOCAL untracked exclude file
-/// (`<git-common-dir>/info/exclude`), staging nothing and never touching the
-/// tracked `.gitignore`. Used by fork resolution so cutting a fork's worktree
-/// leaves the originating checkout's index and tracked files unaffected
-/// (REQ-PROJ-035).
-///
-/// `dir` may be the main checkout or a linked worktree; the exclude file lives
-/// in the MAIN repository's git dir, so the real common dir is resolved via
-/// `git rev-parse --git-common-dir` rather than assuming `dir/.git` is a
-/// directory (in a linked worktree `.git` is a file pointing elsewhere).
-pub(crate) fn ensure_local_exclude_has_phoenix(dir: &Path) -> Result<(), String> {
-    use std::io::Write as _;
-
-    let common_dir = run_git(dir, &["rev-parse", "--git-common-dir"])?;
-    let common_dir = {
-        let p = Path::new(common_dir.trim());
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            dir.join(p)
-        }
-    };
-
-    let info_dir = common_dir.join("info");
-    let exclude_path = info_dir.join("exclude");
-
-    let already_present = exclude_path.exists()
-        && std::fs::read_to_string(&exclude_path)
-            .map_err(|e| format!("Failed to read git exclude file: {e}"))?
-            .lines()
-            .any(|line| line.trim() == ".phoenix/");
-    if already_present {
-        return Ok(());
-    }
-
-    std::fs::create_dir_all(&info_dir)
-        .map_err(|e| format!("Failed to create git info dir: {e}"))?;
-    let needs_leading_newline = exclude_path.exists()
-        && std::fs::read(&exclude_path)
-            .ok()
-            .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"));
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&exclude_path)
-        .map_err(|e| format!("Failed to open git exclude file: {e}"))?;
-    if needs_leading_newline {
-        writeln!(f).map_err(|e| format!("Failed to write git exclude file: {e}"))?;
-    }
-    writeln!(f, ".phoenix/").map_err(|e| format!("Failed to write git exclude file: {e}"))?;
-    tracing::info!(dir = %dir.display(), "Added .phoenix/ to .git/info/exclude");
 
     Ok(())
 }
@@ -1481,15 +1381,7 @@ mod tests {
                     .borrow_mut()
                     .push((source_root.to_path_buf(), worktree_path.to_path_buf()));
             },
-            || {
-                create_worktree(
-                    tmp.path(),
-                    conv_id,
-                    "task-pending-feedface",
-                    Some("main"),
-                    PhoenixIgnoreStrategy::StageGitignore,
-                )
-            },
+            || create_worktree(tmp.path(), conv_id, "task-pending-feedface", Some("main")),
         )
         .unwrap();
 
@@ -1511,14 +1403,8 @@ mod tests {
         std::fs::write(tmp.path().join("target/debug/cache.txt"), "warm\n").unwrap();
 
         let conv_id = "feedface-3333-3333-3333-333333333333";
-        let result = create_worktree(
-            tmp.path(),
-            conv_id,
-            "task-pending-warm",
-            Some("main"),
-            PhoenixIgnoreStrategy::StageGitignore,
-        )
-        .unwrap();
+        let result =
+            create_worktree(tmp.path(), conv_id, "task-pending-warm", Some("main")).unwrap();
 
         assert!(Path::new(&result).join("tracked.txt").exists());
     }
@@ -1591,13 +1477,7 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("squatter"), "blocks the add\n").unwrap();
 
-        let res = create_worktree(
-            tmp.path(),
-            conv_id,
-            "task-pending-feedface",
-            Some("main"),
-            PhoenixIgnoreStrategy::StageGitignore,
-        );
+        let res = create_worktree(tmp.path(), conv_id, "task-pending-feedface", Some("main"));
         assert!(res.is_err(), "add into a non-empty dir should fail");
 
         let branches = run_git(tmp.path(), &["branch", "--list", "task-pending-*"]).unwrap();
@@ -1605,47 +1485,6 @@ mod tests {
             branches.trim(),
             "",
             "no task-pending branch may leak: {branches:?}"
-        );
-    }
-
-    #[test]
-    fn local_exclude_fork_failure_leaves_no_untracked_phoenix_in_origin() {
-        // F2: for the LocalExclude (fork) strategy, the `.git/info/exclude` entry
-        // is written BEFORE `git worktree add`. So even when the add FAILS (here,
-        // the deterministic target path is pre-occupied by a non-empty dir), the
-        // partial `.phoenix/` dir is already ignored and never surfaces as
-        // `?? .phoenix/` in the origin checkout — the decoupling forks must keep.
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        commit_file(tmp.path(), "tracked.txt", "content\n", "add tracked file");
-
-        let conv_id = "feedface-1111-1111-1111-111111111111";
-        let target = tmp.path().join(".phoenix/worktrees").join(conv_id);
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("squatter"), "blocks the add\n").unwrap();
-
-        let res = create_worktree(
-            tmp.path(),
-            conv_id,
-            "task-pending-feedface",
-            Some("main"),
-            PhoenixIgnoreStrategy::LocalExclude,
-        );
-        assert!(res.is_err(), "add into a non-empty dir should fail");
-
-        // The exclude entry was written first, so `.phoenix/` is ignored.
-        let exclude =
-            std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap_or_default();
-        assert!(
-            exclude.lines().any(|l| l.trim() == ".phoenix/"),
-            "`.phoenix/` must be in .git/info/exclude even on a failed add: {exclude:?}"
-        );
-
-        // The origin status shows NO untracked `.phoenix/` (and nothing staged).
-        let status = run_git(tmp.path(), &["status", "--porcelain"]).unwrap();
-        assert!(
-            !status.contains(".phoenix"),
-            "a failed fork worktree add must not leave `?? .phoenix/` in the origin: {status:?}"
         );
     }
 
@@ -1846,7 +1685,7 @@ mod tests {
     }
 
     /// Bug 2: when `.phoenix/` is ALREADY ignored (here via `.git/info/exclude`,
-    /// the shared exclude a fork/refinement worktree inherits), a later
+    /// the shared exclude a linked worktree inherits), a later
     /// Explore→Work approval that calls `ensure_gitignore_has_phoenix` must NOT
     /// touch the tracked `.gitignore` — no append, no `git add`. Otherwise an
     /// unrelated `.gitignore` edit is swept onto the task branch.
@@ -1854,7 +1693,7 @@ mod tests {
     fn ensure_gitignore_is_noop_when_phoenix_already_ignored_via_exclude() {
         let tmp = TempDir::new().unwrap();
         init_repo(tmp.path());
-        // Ignore `.phoenix/` via the local exclude (the fork strategy's path),
+        // Ignore `.phoenix/` via the local exclude,
         // not via the tracked `.gitignore`.
         let info_dir = tmp.path().join(".git/info");
         std::fs::create_dir_all(&info_dir).unwrap();
@@ -2141,53 +1980,6 @@ mod tests {
         assert!(
             matches!(err, GitOpError::BranchNotFound(ref b) if b == "ghost"),
             "got {err:?}"
-        );
-    }
-
-    // ---- ensure_local_exclude_has_phoenix: .git/info/exclude mutation ----
-
-    #[test]
-    fn ensure_local_exclude_appends_phoenix_when_absent() {
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        ensure_local_exclude_has_phoenix(tmp.path()).unwrap();
-        let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-        assert!(
-            exclude.lines().any(|l| l.trim() == ".phoenix/"),
-            "exclude was {exclude:?}"
-        );
-    }
-
-    #[test]
-    fn ensure_local_exclude_is_idempotent() {
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        ensure_local_exclude_has_phoenix(tmp.path()).unwrap();
-        ensure_local_exclude_has_phoenix(tmp.path()).unwrap();
-        let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-        let count = exclude.lines().filter(|l| l.trim() == ".phoenix/").count();
-        assert_eq!(count, 1, "the entry must not be duplicated: {exclude:?}");
-    }
-
-    #[test]
-    fn ensure_local_exclude_separates_from_unterminated_existing_content() {
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        let exclude_path = tmp.path().join(".git/info/exclude");
-        std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
-        // Pre-existing entry with NO trailing newline.
-        std::fs::write(&exclude_path, "*.tmp").unwrap();
-
-        ensure_local_exclude_has_phoenix(tmp.path()).unwrap();
-
-        let exclude = std::fs::read_to_string(&exclude_path).unwrap();
-        assert!(
-            exclude.contains("*.tmp\n.phoenix/"),
-            "entries must be newline-separated: {exclude:?}"
-        );
-        assert_eq!(
-            exclude.lines().filter(|l| l.trim() == ".phoenix/").count(),
-            1
         );
     }
 }

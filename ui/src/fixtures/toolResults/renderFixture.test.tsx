@@ -29,8 +29,7 @@ describe('ToolResultsFixture', () => {
     expect(screen.getByText(/Navigation complete — fixture page ready/)).toBeInTheDocument();
     expect(screen.getByText('resize 390x844')).toBeInTheDocument();
     expect(screen.getByText(/Which tool-result family should we refine next/)).toBeInTheDocument();
-    expect(await screen.findByText('Task fork proposed')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Review' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Task fork proposed')).not.toBeInTheDocument();
     expect(container.querySelector('[data-tool-results-fixture-ready="shell-full"]')).not.toBeNull();
     expect(screen.getByText(/1 more returned lines/)).toBeInTheDocument();
     expect(screen.getByText(/earlier click is a finalized missing result/)).toBeInTheDocument();

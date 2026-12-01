@@ -795,17 +795,9 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     startup.count("terminalized", terminalized.len());
 
     // Reconcile project main_ref to the resolved default branch (REQ-PROJ-034a):
-    // rows whose main_ref was defaulted to a literal `main` are corrected before
-    // forks (cut from main_ref) rely on them.
+    // rows whose main_ref was defaulted to a literal `main` are corrected.
     startup.enter("backfill_project_main_refs");
     reconcile_project_main_refs(&db).await;
-
-    // Retire fork proposals stranded `pending` against a terminal origin
-    // (REQ-PROJ-035): a crash after the origin went terminal but before its
-    // proposals were retired leaves a Review action that can never spawn/promote.
-    // This self-heals such rows to `dismissed` on restart.
-    startup.enter("reconcile_fork_proposals");
-    crate::runtime::fork_resolve::reconcile_terminal_origin_fork_proposals(&db).await;
 
     // REQ-CHN-005 startup sweep: any chain_qa row left in_flight from a
     // previous process has no live stream behind it; flip it to abandoned
@@ -1303,14 +1295,13 @@ pub(crate) async fn reconcile_worktrees(db: &Database) {
     let _ = reconcile_worktrees_excluding(db, &std::collections::HashSet::new(), &mut admit).await;
 }
 
-pub(crate) async fn reconcile_worktrees_with_terminalized<Admission, Guard>(
+pub(crate) async fn reconcile_worktrees_admitted<Admission, Guard>(
     db: &Database,
     mut admit: Admission,
-) -> Vec<Conversation>
-where
+) where
     Admission: FnMut() -> Result<Guard, ()>,
 {
-    reconcile_worktrees_excluding(db, &std::collections::HashSet::new(), &mut admit).await
+    let _ = reconcile_worktrees_excluding(db, &std::collections::HashSet::new(), &mut admit).await;
 }
 
 async fn reconcile_worktrees_excluding<Admission, Guard>(

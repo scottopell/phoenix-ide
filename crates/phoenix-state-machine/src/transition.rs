@@ -73,7 +73,7 @@ struct TaskFileSnapshot {
     title: String,
     priority: phoenix_core::task_source::Priority,
     /// The authoritative file bytes, exactly as read from disk (untrimmed).
-    /// A fork commits this verbatim, so it must equal the reviewed file
+    /// Review and approval use this verbatim, so it must equal the file
     /// byte-for-byte (REQ-PROJ-033).
     body_raw: String,
     source: phoenix_core::task_source::TaskSource,
@@ -2527,7 +2527,6 @@ fn creation_provisioned_transition(
             | Effect::ContinuationCommit { .. }
             | Effect::NotifyContextExhausted { .. }
             | Effect::ApproveTask { .. }
-            | Effect::PersistForkProposal { .. }
             | Effect::ResolveTask { .. }
             | Effect::PersistUserInputMessage { .. }
             | Effect::SettleQuestion { .. }
@@ -3321,58 +3320,8 @@ pub fn transition_parent(
                     });
                 }
 
-                if proposal_eligible {
-                    let tool_result = ToolResult::success(
-                        tool.id.clone(),
-                        "Plan submitted for review".to_string(),
-                    );
-                    let display_data = make_display_data(&content);
-                    let assistant_message = AssistantMessage::new(
-                        request_id.clone(),
-                        content,
-                        Some(usage_data),
-                        display_data,
-                    );
-                    let checkpoint =
-                        CheckpointData::tool_round(assistant_message, vec![tool_result])?;
-
-                    return Ok(
-                        ParentTransitionResult::new(ParentState::AwaitingTaskApproval {
-                            task_file: snapshot.task_file.clone(),
-                            title: snapshot.title.clone(),
-                            priority: snapshot.priority,
-                            plan: snapshot.body_raw.clone(),
-                            reviewed_proposal:
-                                phoenix_core::domain::task_approval::ProposalOccurrence::capture(
-                                    &request_id,
-                                    &tool.id,
-                                )
-                                .map(|occurrence| {
-                                    phoenix_core::domain::task_approval::ReviewedProposal::capture(
-                                        occurrence,
-                                        &snapshot.source,
-                                        &snapshot.body_raw,
-                                    )
-                                }),
-                        })
-                        .with_effect(Effect::PersistCheckpoint { data: checkpoint })
-                        .with_effect(Effect::PersistState)
-                        .with_effect(Effect::notify_state_change()),
-                    );
-                }
-
-                let proposal_id = uuid::Uuid::new_v4().to_string();
-                // The success ack carries ONLY the proposal_id as a discoverable
-                // handle (in display_data, UI-only — never replayed into the LLM
-                // transcript, which sees only the output text). The snapshot body
-                // is deliberately absent so the shed work cannot leak back into
-                // the origin's context on later turns (REQ-PROJ-035). The UI keys
-                // the Review affordance off `display_data.fork_proposal_id`.
-                let tool_result = ToolResult::success_with_display(
-                    tool.id.clone(),
-                    "Fork proposal recorded — pending your review; continue your work".to_string(),
-                    Some(serde_json::json!({ "fork_proposal_id": proposal_id })),
-                );
+                let tool_result =
+                    ToolResult::success(tool.id.clone(), "Plan submitted for review".to_string());
                 let display_data = make_display_data(&content);
                 let assistant_message = AssistantMessage::new(
                     request_id.clone(),
@@ -3382,23 +3331,29 @@ pub fn transition_parent(
                 );
                 let checkpoint = CheckpointData::tool_round(assistant_message, vec![tool_result])?;
 
-                // The conversation continues: LlmRequesting, parent_status
-                // untouched. One atomic persist (checkpoint + proposal row) via
-                // PersistForkProposal — no separate PersistCheckpoint on this arm.
-                return Ok(ParentTransitionResult::new(ParentState::Core(
-                    CoreState::LlmRequesting { attempt: 1 },
-                ))
-                .with_effect(Effect::PersistForkProposal {
-                    proposal_id,
-                    task_file: snapshot.task_file.clone(),
-                    title: snapshot.title.clone(),
-                    priority: snapshot.priority,
-                    body: snapshot.body_raw.clone(),
-                    checkpoint,
-                })
-                .with_effect(Effect::PersistState)
-                .with_effect(Effect::notify_state_change())
-                .with_effect(Effect::RequestLlm));
+                return Ok(
+                    ParentTransitionResult::new(ParentState::AwaitingTaskApproval {
+                        task_file: snapshot.task_file.clone(),
+                        title: snapshot.title.clone(),
+                        priority: snapshot.priority,
+                        plan: snapshot.body_raw.clone(),
+                        reviewed_proposal:
+                            phoenix_core::domain::task_approval::ProposalOccurrence::capture(
+                                &request_id,
+                                &tool.id,
+                            )
+                            .map(|occurrence| {
+                                phoenix_core::domain::task_approval::ReviewedProposal::capture(
+                                    occurrence,
+                                    &snapshot.source,
+                                    &snapshot.body_raw,
+                                )
+                            }),
+                    })
+                    .with_effect(Effect::PersistCheckpoint { data: checkpoint })
+                    .with_effect(Effect::PersistState)
+                    .with_effect(Effect::notify_state_change()),
+                );
             }
 
             // REQ-AUQ-001: ask_user_question interception. Same shape as
@@ -10250,13 +10205,12 @@ mod tests {
     }
 
     // ========================================================================
-    // Fork proposal interception (REQ-PROJ-033/036).
+    // Task proposal interception (REQ-PROJ-033/036).
     //
-    // Explore parks in the blocking review path, including when an approved
-    // objective has already granted write authority. Work/Branch take the fork
-    // path below; Direct parks like Explore when it has a WorkScope.
+    // Every eligible conversation parks for review, including one whose
+    // approved objective already granted write authority.
     // ========================================================================
-    mod fork_proposal {
+    mod task_proposal {
         use super::*;
         use crate::state::{ProposeTaskInput, ToolInput};
         use phoenix_core::domain::db_schema::ToolOutcome;
@@ -10269,11 +10223,7 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             std::fs::create_dir(tmp.path().join("tasks")).unwrap();
             let rel = "tasks/12345-p1-ready--fix-the-bug.md".to_string();
-            std::fs::write(
-                tmp.path().join(&rel),
-                "# Fix the bug\n\nplan body for the fork\n",
-            )
-            .unwrap();
+            std::fs::write(tmp.path().join(&rel), "# Fix the bug\n\nplan body\n").unwrap();
             (tmp, rel)
         }
 
@@ -10318,33 +10268,8 @@ mod tests {
             }
         }
 
-        fn fork_proposal_effect(
-            effects: &[Effect],
-        ) -> Option<(
-            &String,
-            &String,
-            &String,
-            phoenix_core::task_source::Priority,
-            &String,
-        )> {
-            // reason: selecting one Effect variant out of ~22; listing the rest just to
-            // map them all to None would obscure the single variant of interest.
-            #[allow(clippy::wildcard_enum_match_arm)]
-            effects.iter().find_map(|e| match e {
-                Effect::PersistForkProposal {
-                    proposal_id,
-                    task_file,
-                    title,
-                    priority,
-                    body,
-                    ..
-                } => Some((proposal_id, task_file, title, *priority, body)),
-                _ => None,
-            })
-        }
-
         #[test]
-        fn approved_explore_with_write_authority_parks_without_git_or_fork_effects() {
+        fn approved_explore_with_write_authority_parks_without_git_effects() {
             let (tmp, rel) = worktree_with_task();
             let mut ctx = ctx_for(
                 &tmp,
@@ -10383,10 +10308,6 @@ mod tests {
                 "approved Explore persists AwaitingTaskApproval"
             );
             assert!(
-                fork_proposal_effect(&result.effects).is_none(),
-                "approved Explore must not record a fork proposal"
-            );
-            assert!(
                 !result.effects.iter().any(|effect| matches!(
                     effect,
                     Effect::ApproveTask { .. } | Effect::ResolveTask { .. }
@@ -10419,7 +10340,6 @@ mod tests {
                 result.new_state,
                 ConvState::AwaitingTaskApproval { .. }
             ));
-            assert!(fork_proposal_effect(&result.effects).is_none());
             assert!(result
                 .effects
                 .iter()
@@ -10450,7 +10370,6 @@ mod tests {
                 result.new_state,
                 ConvState::AwaitingTaskApproval { .. }
             ));
-            assert!(fork_proposal_effect(&result.effects).is_none());
         }
 
         #[test]
@@ -10541,20 +10460,17 @@ mod tests {
             };
             assert_eq!(request.rejected_tool_calls.len(), 1);
             assert_eq!(request.rejected_tool_calls[0].name(), "propose_task");
-            assert!(fork_proposal_effect(&result.effects).is_none());
         }
 
-        /// REQ-PROJ-033: the fork snapshot is the authoritative file BYTES. A
+        /// REQ-PROJ-033: the plan snapshot is the authoritative file BYTES. A
         /// brief with significant leading/trailing whitespace and a trailing
-        /// newline must reach `Effect::PersistForkProposal { body }` unaltered —
-        /// it is the verbatim source for the approval checkpoint, not the
-        /// trimmed display plan.
+        /// newline must reach the approval state unaltered.
         #[test]
         fn approval_plan_preserves_raw_file_bytes() {
             let tmp = TempDir::new().unwrap();
             std::fs::create_dir(tmp.path().join("tasks")).unwrap();
             let rel = "tasks/12345-p1-ready--fix-the-bug.md".to_string();
-            let raw = "\n\n  # Fix the bug\n\nplan body for the fork\n\n  \n";
+            let raw = "\n\n  # Fix the bug\n\nplan body\n\n  \n";
             std::fs::write(tmp.path().join(&rel), raw).unwrap();
 
             let ctx = ctx_for(
@@ -10610,7 +10526,7 @@ mod tests {
         }
 
         #[test]
-        fn invalid_file_in_fork_mode_records_nothing() {
+        fn invalid_file_with_write_authority_does_not_park() {
             let tmp = TempDir::new().unwrap();
             std::fs::create_dir(tmp.path().join("tasks")).unwrap();
             // Closed `done` status — rejected by the shared validation.
@@ -10639,10 +10555,6 @@ mod tests {
                 result.new_state
             );
             assert!(
-                fork_proposal_effect(&result.effects).is_none(),
-                "an invalid file must NOT record a fork proposal"
-            );
-            assert!(
                 result
                     .effects
                     .iter()
@@ -10659,7 +10571,7 @@ mod tests {
         }
 
         #[test]
-        fn propose_task_with_second_tool_still_errors_in_fork_mode() {
+        fn propose_task_with_second_tool_errors_with_write_authority() {
             let (tmp, rel) = worktree_with_task();
             let ctx = ctx_for(
                 &tmp,
@@ -10704,10 +10616,6 @@ mod tests {
             let result = transition(&ConvState::LlmRequesting { attempt: 1 }, &ctx, event)
                 .expect("transition must succeed");
 
-            assert!(
-                fork_proposal_effect(&result.effects).is_none(),
-                "the 'must be the only tool' error pre-empts the fork path"
-            );
             assert!(
                 result
                     .effects
