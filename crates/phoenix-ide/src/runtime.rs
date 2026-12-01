@@ -2562,47 +2562,6 @@ async fn accepts_browser_scope_event(
         .is_ok_and(|authority| authority.authority == crate::work_scope::ResourceAuthority::Work)
 }
 
-fn deterministic_explore_branch_for_worktree(worktree_path: &std::path::Path) -> Option<String> {
-    let owner_id = worktree_path.file_name()?.to_str()?;
-    let id_prefix: String = owner_id.chars().take(8).collect();
-    Some(format!("task-pending-{id_prefix}"))
-}
-
-pub(crate) fn cleanup_branch_for_unretained_work_scope<'a>(
-    worktree_path: &std::path::Path,
-    conversations: impl IntoIterator<Item = &'a crate::db::Conversation>,
-) -> Option<String> {
-    use phoenix_core::domain::db_schema::ConvMode;
-
-    let conversations: Vec<_> = conversations.into_iter().collect();
-    if let Some(branch) = conversations.iter().find_map(|conv| match &conv.conv_mode {
-        ConvMode::Work { branch_name, .. } => Some(branch_name.as_str().to_string()),
-        ConvMode::Explore { .. }
-        | ConvMode::AttachedWorkChild
-        | ConvMode::Direct
-        | ConvMode::Branch { .. }
-        | ConvMode::DetachedProductCreation { .. }
-        | ConvMode::DetachedApprovedTask { .. } => None,
-    }) {
-        if crate::git_ops::run_git(worktree_path, &["symbolic-ref", "-q", "HEAD"]).is_err() {
-            return None;
-        }
-        return Some(branch);
-    }
-    if !conversations.iter().any(|conv| {
-        matches!(
-            conv.conv_mode,
-            ConvMode::Explore {
-                worktree_path: Some(_),
-                ..
-            }
-        )
-    }) {
-        return None;
-    }
-    deterministic_explore_branch_for_worktree(worktree_path)
-}
-
 impl RuntimeManager {
     pub(crate) fn live_materialized_handle_count(&self) -> Option<u64> {
         self.runtimes
