@@ -591,7 +591,7 @@ class XcodebuildTests(unittest.TestCase):
 
     def test_a_missing_account_says_to_open_xcode(self):
         for line in ("error: exportArchive No Accounts", "missing Xcode-Token"):
-            self.assertIn("Open Xcode once", release.xcodebuild_failure("-exportArchive", [line]))
+            self.assertIn("Open Xcode > Settings > Accounts, even if", release.xcodebuild_failure("-exportArchive", [line]))
         self.assertNotIn("Open Xcode", release.xcodebuild_failure("-exportArchive", self.FAILURE))
 
 
