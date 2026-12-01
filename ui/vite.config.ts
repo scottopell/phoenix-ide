@@ -171,7 +171,11 @@ const isLadle = process.env.PHOENIX_LADLE === '1';
 // https://vitejs.dev/config/
 export default defineConfig(isLadle ? {
   define: sourceDefines,
-  plugins: [gitkeep()],
+  plugins: [{
+    name: 'architecture-doc-url-ladle-stub',
+    resolveId(id) { return id === 'virtual:architecture-doc-url' ? '\0virtual:architecture-doc-url' : null; },
+    load(id) { return id === '\0virtual:architecture-doc-url' ? 'export default "/assets/architecture-ladle.html"' : null; },
+  }, gitkeep()],
   server: { fs: { allow: [resolve(__dirname), realpathSync(resolve(__dirname, 'node_modules'))] } },
 } : {
   define: sourceDefines,
