@@ -2010,6 +2010,15 @@ const PROMPT_TAIL_AFTER_SQL: &str =
      WHERE conversation_id = ?1 AND sequence_id > ?2
      ORDER BY sequence_id ASC";
 
+/// A conversation's state in a list: one already continued keeps its state but not its summary,
+/// which only the exact conversation read uses.
+macro_rules! listed_state {
+    () => {
+        "CASE WHEN c.continued_in_conv_id IS NOT NULL AND c.state_kind = 'context_exhausted'
+                         THEN '{\"type\":\"context_exhausted\",\"summary\":\"\"}' ELSE c.state END AS state"
+    };
+}
+
 impl Database {
     /// Returns whether these handles share the same database authority identity.
     ///
@@ -5335,8 +5344,10 @@ impl Database {
             .sqlite_workload_collector
             .start_read_family(SqliteReadFamily::ActiveList);
         let result = async {
-            let rows = sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            let rows = sqlx::query(concat!(
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, ",
+            listed_state!(),
+            ",
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5348,7 +5359,7 @@ impl Database {
              WHERE c.archived = 0 AND c.user_initiated = 1
                AND c.runtime_role = 'user'
              ORDER BY c.updated_at DESC",
-        )
+        ))
         .try_map(parse_conversation_row)
         .fetch_all(&self.pool)
             .await?;
@@ -5563,8 +5574,10 @@ impl Database {
             .sqlite_workload_collector
             .start_read_family(SqliteReadFamily::ArchivedList);
         let result = async {
-            let rows = sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            let rows = sqlx::query(concat!(
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, ",
+            listed_state!(),
+            ",
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5584,7 +5597,7 @@ impl Database {
                      AND product_job.status <> 'published'
                )
              ORDER BY c.updated_at DESC",
-        )
+        ))
         .try_map(parse_conversation_row)
         .fetch_all(&self.pool)
             .await?;
@@ -30049,6 +30062,43 @@ mod tests {
         assert!(!preview_roots.contains(&coordinator.cwd));
         assert!(!preview_roots.contains(&continuation.cwd));
         assert!(!preview_roots.contains(&second.cwd));
+    }
+
+    #[tokio::test]
+    async fn lists_drop_the_summary_of_continued_conversations_only() {
+        let db = Database::open_in_memory().await.unwrap();
+        let exhausted = |summary: &str| ConvState::ContextExhausted {
+            summary: summary.into(),
+        };
+        for name in ["continued", "live"] {
+            db.create_conversation(name, name, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            db.update_conversation_state(name, &exhausted("a long summary"))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            db.continue_conversation("continued").await.unwrap(),
+            ContinueOutcome::Created(_)
+        ));
+        let state_in = |rows: Vec<Conversation>, id: &str| {
+            rows.into_iter().find(|row| row.id == id).unwrap().state
+        };
+        let active = db.list_conversations().await.unwrap();
+        assert_eq!(state_in(active.clone(), "continued"), exhausted(""));
+        assert_eq!(state_in(active, "live"), exhausted("a long summary"));
+        sqlx::query("UPDATE conversations SET archived = 1 WHERE id IN ('continued', 'live')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let archived = db.list_archived_conversations().await.unwrap();
+        assert_eq!(state_in(archived.clone(), "continued"), exhausted(""));
+        assert_eq!(state_in(archived, "live"), exhausted("a long summary"));
+        assert_eq!(
+            db.get_conversation("continued").await.unwrap().state,
+            exhausted("a long summary")
+        );
     }
 
     // ------------------------------------------------------------------

@@ -11,6 +11,7 @@ As a frontend client, I need a well-defined HTTP API so that I can create conver
 WHEN client requests conversation list
 THE SYSTEM SHALL return active conversations ordered by last update
 AND include conversation ID, slug, working directory, state, and timestamps
+AND omit the continuation summary from the state of a conversation that has already continued, in both the active and archived lists
 
 WHEN the client requests History conversations
 THE SYSTEM SHALL return closed conversations separately from Open conversations
