@@ -177,7 +177,9 @@ final class TranscriptFollowTests: XCTestCase {
 
     func testWhatWasJustSentIsShownAlsoFarUp() async throws {
         let session = session()
-        await queue(session, 12)
+        // Few enough that the reply is still on screen at the bottom: a lazy stack
+        // may drop what is not.
+        await queue(session, 3)
         let view = try transcript(Model("Start."), session)
         view.contentOffset.y -= 900
         settle()
