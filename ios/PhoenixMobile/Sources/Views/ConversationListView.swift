@@ -264,7 +264,9 @@ struct ConversationListView: View {
                     }
                     .accessibilityIdentifier("conversationList.row.\(conversation.aggregateIdentity)")
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        if let productConversationId = conversation.product_conversation_id {
+                        if conversation.canBeUnread,
+                           let productConversationId = conversation.product_conversation_id
+                        {
                             let unread = model.listStore.readState(forAggregateId: productConversationId) != .read
                             Button {
                                 Task { await model.setUnread(!unread, productConversationId: productConversationId) }
@@ -331,6 +333,10 @@ struct ConversationRow: View {
     var readState: ProductConversationReadState = .read
     var cachedPr: ProductConversationPr?
 
+    private var shownReadState: ProductConversationReadState {
+        conversation.canBeUnread ? readState : .read
+    }
+
     var displayTitle: String { isCoordinator ? "Ember" : conversation.displayTitle }
 
     /// One line: state, title, unread, PR. Only when the PR badge cannot fit
@@ -358,7 +364,7 @@ struct ConversationRow: View {
                 requiresAction: conversation.requires_action ?? false,
                 stateType: conversation.stateType),
             title: displayTitle,
-            unread: readState.unreadReason,
+            unread: shownReadState.unreadReason,
             pr: cachedPr))
     }
 
@@ -387,13 +393,13 @@ struct ConversationRow: View {
                 .foregroundStyle(.tint)
         }
         Text(displayTitle)
-            .font(readState == .read ? .body : .body.weight(.semibold))
+            .font(shownReadState == .read ? .body : .body.weight(.semibold))
             .lineLimit(1)
             .truncationMode(.tail)
             // Ideal width is what ViewThatFits measures: a title may truncate
             // down to this before the PR badge is pushed to a second line.
             .frame(idealWidth: 96, alignment: .leading)
-        if let reason = readState.unreadReason {
+        if let reason = shownReadState.unreadReason {
             UnreadDot(reason: reason)
         }
     }

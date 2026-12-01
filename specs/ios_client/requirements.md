@@ -901,6 +901,10 @@ THE SYSTEM SHALL acknowledge it on open and observe new messages as they arrive,
 WHEN the user swipes a conversation row, or long-presses the Ember entry
 THE SYSTEM SHALL offer to mark it unread or read
 
+A closed conversation is never unread. WHEN a conversation row is closed
+THE SYSTEM SHALL show it as read whatever read state the server has for it
+AND SHALL NOT offer to mark it unread or read
+
 Read-state changes SHALL be online-only operations. The cached offline list SHALL NOT show read state rather than show a stale one.
 
 ---
