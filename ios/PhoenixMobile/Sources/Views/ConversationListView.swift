@@ -310,7 +310,9 @@ struct ConversationListView: View {
     private func consumePendingNavigation() {
         guard let id = model.pendingOpenConversationId else { return }
         model.pendingOpenConversationId = nil
-        navPath = [model.notificationNavigationId(for: id)]
+        let target = model.notificationNavigationId(for: id)
+        navPath = [target]
+        model.noteNotificationOpen(target)
     }
 
     /// Freshness note shown only when the cache is meaningfully stale.

@@ -30,6 +30,13 @@ final class ReadCursor {
         stop()
     }
 
+    /// The user opened this conversation again without leaving it, so the
+    /// next attempt acknowledges, at once.
+    func reopened() {
+        stop()
+        isOpening = true
+    }
+
     func stop() {
         task?.cancel()
         task = nil

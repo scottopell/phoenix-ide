@@ -778,6 +778,13 @@ final class AppModel {
     private(set) var nudgeAuthorizationHint: String?
     /// Set by a notification tap; the list view navigates and clears it.
     var pendingOpenConversationId: String?
+    /// How often a notification tap opened each conversation: a view that stays
+    /// on screen through one learns of it here.
+    private(set) var notificationOpens: [String: Int] = [:]
+
+    func noteNotificationOpen(_ conversationId: String) {
+        notificationOpens[conversationId, default: 0] += 1
+    }
 
     func resolvedNavigationConversationId(
         aggregateId: String?,

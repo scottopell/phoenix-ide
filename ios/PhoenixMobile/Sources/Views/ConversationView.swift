@@ -36,6 +36,10 @@ struct ConversationView: View {
             readCursor.disappeared()
             session.closeView()
         }
+        .onChange(of: model.notificationOpens[session.conversationId]) {
+            readCursor.reopened()
+            advanceRead()
+        }
         .onChange(of: session.showsLatest) { advanceRead() }
         .onChange(of: model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)) { advanceRead() }
         .onChange(of: session.messages.last?.message_id) { advanceRead() }

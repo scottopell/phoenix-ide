@@ -337,7 +337,34 @@ final class ReadCursorTests: XCTestCase {
         XCTAssertEqual(model.session(for: "A")?.showsLatest, false, "A's stream must not stay open")
     }
 
+    func testANotificationTapForTheConversationOnScreenAcknowledgesItAgain() async throws {
+        server.products = [(id: "product-A", row: "A", root: "A")]
+        try makeModel()
+        await model.refreshList()
+        try showApp()
+        try await tapNotification(for: "A")
+        await assertAcknowledgedOnce("product-A")
+        server.forgetAdvances()
+        try await tapNotification(for: "A")
+        await assertAcknowledgedOnce("product-A")
+    }
+
     // MARK: The cursor alone
+
+    func testReopeningAcknowledgesAndCancelsWhatWaited() async {
+        ReadCursor.debounce = .seconds(600)
+        ReadCursor.floor = .seconds(600)
+        let cursor = ReadCursor()
+        var sent: [ProductConversationReadAdvance] = []
+        cursor.appeared()
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        await eventually("the opening attempt") { sent.count == 1 }
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        cursor.reopened()
+        cursor.trigger(rowId: "X") { sent.append($0) }
+        await eventually("the second opening") { sent.count == 2 }
+        XCTAssertEqual(sent, [.acknowledged, .acknowledged])
+    }
 
     func testTriggersDuringAnAttemptBecomeOneObservation() async {
         let cursor = ReadCursor()
