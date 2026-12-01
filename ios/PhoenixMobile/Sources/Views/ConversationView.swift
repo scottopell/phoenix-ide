@@ -214,12 +214,14 @@ struct ConnectionStateBar: View {
     let session: ConversationSession
 
     var body: some View {
-        ConnectionStateBody(connection: session.connection, onRetry: session.reconnectNow)
+        ConnectionStateBody(
+            connection: session.connection, isUnavailable: session.isUnavailable, onRetry: session.reconnectNow)
     }
 }
 
 struct ConnectionStateBody: View {
     let connection: ConversationSession.ConnectionState
+    var isUnavailable = false
     var onRetry: () -> Void = {}
     @State private var connectingIsSlow = false
 
@@ -244,7 +246,11 @@ struct ConnectionStateBody: View {
         case .offline:
             EmptyView()
         case .waitingToRetry:
-            retryButton("Connection lost — reconnecting…", label: "Connection lost, reconnecting")
+            if isUnavailable {
+                retryButton("Chat unavailable on the server — trying again…", label: "Chat unavailable on the server, trying again")
+            } else {
+                retryButton("Connection lost — reconnecting…", label: "Connection lost, reconnecting")
+            }
         }
     }
 
