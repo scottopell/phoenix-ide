@@ -178,6 +178,114 @@ describe('CoordinatorPage', () => {
       expect(screen.getByRole('button', { name: /^Details/ })).toHaveAttribute('aria-expanded', 'true');
     });
 
+    it('polls watches at most every 12 seconds, only while visible, and at once on return', async () => {
+      vi.useFakeTimers();
+      let visibility: DocumentVisibilityState = 'visible';
+      const spy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+      try {
+        const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        const calls = () => apiMock.listActiveCoordinatorWatches.mock.calls.length;
+        renderPage();
+        await advance(100);
+        const opened = calls();
+        expect(opened).toBeGreaterThan(0);
+        await advance(11_000);
+        expect(calls()).toBe(opened);
+        await advance(1_000);
+        expect(calls()).toBe(opened + 1);
+        visibility = 'hidden';
+        await advance(60_000);
+        expect(calls()).toBe(opened + 1);
+        visibility = 'visible';
+        document.dispatchEvent(new Event('visibilitychange'));
+        await advance(0);
+        expect(calls()).toBe(opened + 2);
+      } finally {
+        spy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    describe('while a watch request is in flight', () => {
+      let visibility: DocumentVisibilityState;
+      let mounted = 0;
+      let visibilitySpy: { mockRestore: () => void };
+      const requests: Array<{ resolve: (value: unknown[]) => void; reject: (reason: Error) => void }> = [];
+      const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const show = (next: DocumentVisibilityState) => {
+        visibility = next;
+        fireEvent(document, new Event('visibilitychange'));
+      };
+      beforeEach(async () => {
+        vi.useFakeTimers();
+        visibility = 'visible';
+        requests.length = 0;
+        visibilitySpy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+        apiMock.listActiveCoordinatorWatches.mockReset();
+        apiMock.listActiveCoordinatorWatches.mockImplementation(() => new Promise((resolve, reject) => {
+          requests.push({ resolve, reject });
+        }));
+        renderPage();
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+        // The mounted instance owns the last request; earlier ones belong to discarded mounts.
+        mounted = requests.length;
+        expect(mounted).toBeGreaterThan(0);
+      });
+      afterEach(() => {
+        visibilitySpy.mockRestore();
+        apiMock.listActiveCoordinatorWatches.mockReset();
+        apiMock.listActiveCoordinatorWatches.mockResolvedValue([]);
+        vi.useRealTimers();
+      });
+
+      it.each([['succeeds', true], ['fails', false]])('refreshes once on return after that request %s', async (_, ok) => {
+        show('hidden');
+        show('visible');
+        show('hidden');
+        show('visible');
+        await flush();
+        expect(requests).toHaveLength(mounted);
+        if (ok) requests[mounted - 1]!.resolve([]); else requests[mounted - 1]!.reject(new Error('offline'));
+        await flush();
+        expect(requests).toHaveLength(mounted + 1);
+        requests[mounted]!.resolve([]);
+        await flush();
+        expect(requests).toHaveLength(mounted + 1);
+        expect(screen.queryByText('Could not refresh active watches')).not.toBeInTheDocument();
+      });
+
+      it('does not refresh while hidden again, and does on the next return', async () => {
+        show('hidden');
+        show('visible');
+        show('hidden');
+        requests[mounted - 1]!.resolve([]);
+        await flush();
+        expect(requests).toHaveLength(mounted);
+        show('visible');
+        await flush();
+        expect(requests).toHaveLength(mounted + 1);
+      });
+
+      it('does not queue a refresh for a poll tick', async () => {
+        await act(async () => { await vi.advanceTimersByTimeAsync(24_000); });
+        requests[mounted - 1]!.resolve([]);
+        await flush();
+        expect(requests).toHaveLength(mounted);
+      });
+
+      it('refreshes when the network returns', async () => {
+        requests[mounted - 1]!.reject(new Error('offline'));
+        await flush();
+        expect(screen.getByText('Could not refresh active watches')).toBeInTheDocument();
+        fireEvent(window, new Event('online'));
+        await flush();
+        expect(requests).toHaveLength(mounted + 1);
+        requests[mounted]!.resolve([]);
+        await flush();
+        expect(screen.queryByText('Could not refresh active watches')).not.toBeInTheDocument();
+      });
+    });
+
     describe('after the user closes it', () => {
       const failed = (row: string, message: string) => ({
         aggregate: { kind: 'coordinator', product_conversation_id: 'coordinator-product' },
@@ -257,6 +365,7 @@ describe('CoordinatorPage', () => {
           expectOpen(false);
           statusBarMode.generation += 1;
           apiMock.listActiveCoordinatorWatches.mockResolvedValue([]);
+          document.dispatchEvent(new Event('visibilitychange'));
           await settle(2_100);
           expectOpen(true);
           expect(screen.getByText('offline')).toBeVisible();
@@ -293,6 +402,7 @@ describe('CoordinatorPage', () => {
       .mockResolvedValue([]);
     renderPage();
     expect(await screen.findByRole('link', { name: 'Ending watch' })).toBeInTheDocument();
+    fireEvent(document, new Event('visibilitychange'));
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Active watches' })).not.toBeInTheDocument(), { timeout: 3_000 });
   });
 
@@ -305,6 +415,7 @@ describe('CoordinatorPage', () => {
       .mockRejectedValue(new Error('offline'));
     renderPage();
     expect(await screen.findByRole('link', { name: 'Retained watch' })).toBeInTheDocument();
+    fireEvent(document, new Event('visibilitychange'));
     expect(await screen.findByRole('status', {}, { timeout: 3_000 })).toHaveTextContent('Could not refresh active watches');
     expect(screen.getByRole('link', { name: 'Retained watch' })).toBeInTheDocument();
   });

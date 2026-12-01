@@ -112,6 +112,16 @@ enum QueueStatus {
 --   queue entry's submitted message id within the same conversation scope.
 --   The authoritative id may equal the submitted id or be its scoped
 --   canonical form.
+-- entry_is_withheld(entry) -> Boolean
+--   True while the client that composed the entry must not deliver it yet.
+--   Always false on the web. On iOS, for an entry with a DraftBoundEntry, true
+--   while the draft of its scope's row cannot be read or holds a submission with
+--   the entry's local_id; for any other entry, true while a memory_only
+--   submission with its scope and local_id exists, which lasts until the entry
+--   is durably queued. Evaluating it first tries to load that row's unread
+--   draft, unless an in-memory draft stands in for it, in which case the draft
+--   cannot be read; and withholding one entry never withholds another (see
+--   ../ios_client/ios_draft.allium).
 
 ------------------------------------------------------------
 -- Rules
@@ -144,6 +154,7 @@ rule PostUsesLocalIdAsMessageId {
     when: SendPostStarted(entry)
 
     requires: entry.status = pending
+    requires: not entry_is_withheld(entry)
     requires: not exists PostAttempt{entry: entry}
 
     ensures: PostAttempt.created(entry: entry, message_id: entry.local_id)

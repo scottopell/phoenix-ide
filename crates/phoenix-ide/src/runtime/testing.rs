@@ -215,24 +215,34 @@ type PreparationReadGate = (
 );
 
 #[derive(Default)]
-struct PreparationReadBarrier(Mutex<Option<PreparationReadGate>>);
+struct PreparationReadBarrier(Mutex<Option<(usize, PreparationReadGate)>>);
 
 impl PreparationReadBarrier {
     fn hold(
         &self,
+        after: usize,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
         let (started, entered) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
-        *self.0.lock().unwrap() = Some((started, wait));
+        *self.0.lock().unwrap() = Some((after, (started, wait)));
         (entered, release)
     }
 
     async fn wait(&self) -> Result<(), String> {
-        let gate = self.0.lock().unwrap().take();
-        if let Some((started, release)) = gate {
+        let gate = {
+            let mut slot = self.0.lock().unwrap();
+            match slot.as_mut() {
+                Some((after, _)) if *after > 0 => {
+                    *after -= 1;
+                    None
+                }
+                _ => slot.take(),
+            }
+        };
+        if let Some((_, (started, release))) = gate {
             let _ = started.send(());
             release
                 .await
@@ -295,7 +305,7 @@ impl MockToolExecutor {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.definitions_gate.hold()
+        self.definitions_gate.hold(0)
     }
 
     /// Add a tool with a predefined output
@@ -718,6 +728,7 @@ pub enum ToolRoundPersistenceFault {
 /// In-memory storage for testing
 #[allow(dead_code)]
 pub struct InMemoryStorage {
+    tool_preparation_admission: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     tracking_observation_gate: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<i64>,
@@ -861,13 +872,27 @@ impl InMemoryStorage {
             .insert(conversation_id.to_owned(), policy);
     }
 
+    pub fn set_tool_preparation_admission(&self, admission: Arc<tokio::sync::Semaphore>) {
+        *self.tool_preparation_admission.lock().unwrap() = Some(admission);
+    }
+
     pub fn hold_next_tool_policy_read(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.tool_policy_read_gate.hold()
+        self.tool_policy_read_gate.hold(0)
+    }
+
+    /// Hold the second read from now: the sibling after the first.
+    pub fn hold_second_tool_policy_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        self.tool_policy_read_gate.hold(1)
     }
 
     pub fn hold_next_tool_scope_read(
@@ -876,7 +901,17 @@ impl InMemoryStorage {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.tool_scope_read_gate.hold()
+        self.tool_scope_read_gate.hold(0)
+    }
+
+    /// Hold the second read from now: the sibling after the first.
+    pub fn hold_second_tool_scope_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        self.tool_scope_read_gate.hold(1)
     }
 
     pub fn hold_next_self_goal_read(
@@ -885,7 +920,7 @@ impl InMemoryStorage {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
-        self.self_goal_read_gate.hold()
+        self.self_goal_read_gate.hold(0)
     }
 
     pub fn gate_tracking_observation(
@@ -909,6 +944,7 @@ impl InMemoryStorage {
             handoff_candidates: Mutex::new(Vec::new()),
             svg_artifacts: Mutex::new(HashMap::new()),
             tool_admission_policies: Mutex::new(HashMap::new()),
+            tool_preparation_admission: Mutex::default(),
             tool_policy_read_gate: PreparationReadBarrier::default(),
             tool_scope_read_gate: PreparationReadBarrier::default(),
             self_goal_read_gate: PreparationReadBarrier::default(),
@@ -2917,6 +2953,10 @@ impl StateStore for InMemoryStorage {
     ) -> Result<Vec<phoenix_llm::ToolDefinition>, String> {
         Err("local tool discovery requires the durable SQLite test store".into())
     }
+    fn tool_preparation_admission(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.tool_preparation_admission.lock().unwrap().clone()
+    }
+
     async fn load_tool_admission_policy(
         &self,
         conversation_id: &str,

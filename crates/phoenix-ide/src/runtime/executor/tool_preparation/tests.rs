@@ -494,7 +494,7 @@ async fn rejected_cancel_checkpoint_revokes_read_without_false_completion_or_lat
     let call = bash("cancel-persist", "git status --short");
     let mut runtime = runtime_for(call.clone()).await;
     selected(&mut runtime, "original", &call);
-    let (entered, release) = runtime.storage.hold_next_tool_policy_read();
+    let (entered, mut release) = runtime.storage.hold_next_tool_policy_read();
     runtime
         .execute_effect(Effect::ExecuteTool { tool: call })
         .await
@@ -515,10 +515,9 @@ async fn rejected_cancel_checkpoint_revokes_read_without_false_completion_or_lat
         .unwrap_err();
     assert!(error.contains("injected state update failure"));
     assert!(matches!(runtime.state, ConvState::ToolExecuting { .. }));
-    assert!(
-        release.send(Ok(())).is_err(),
-        "read was revoked despite the rejected checkpoint"
-    );
+    tokio::time::timeout(Duration::from_secs(10), release.closed())
+        .await
+        .expect("read was revoked despite the rejected checkpoint");
     assert!(
         runtime
             .observe_tool_preparation_for_test()
@@ -715,3 +714,225 @@ async fn later_policy_read_failure_preserves_required_completion_fail_stop() {
 async fn later_scope_read_failure_preserves_required_completion_fail_stop() {
     required_read_failure_stops_the_owning_actor(RequiredRead::Scope).await;
 }
+
+/// Serial counterpart: EUNAVAIL and deny are typed results before the cancel.
+#[tokio::test]
+async fn cancelling_after_a_serial_preparation_finished_keeps_its_result() {
+    for (command, declared, expected) in [
+        ("git status --short", false, "EUNAVAIL"),
+        ("git add -A", true, ""),
+    ] {
+        let call = bash("finished", command);
+        let mut runtime = runtime_for(call.clone()).await;
+        selected(&mut runtime, "original", &call);
+        if !declared {
+            runtime
+                .storage
+                .seed_tool_admission_policy("conv-tool-gen", ToolAvailability::all(vec![]));
+        }
+        runtime
+            .execute_effect(Effect::ExecuteTool { tool: call })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !runtime.foreground_dispatch.every_preparation_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        runtime
+            .process_event(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::UserRequested,
+            })
+            .await
+            .unwrap();
+        let event = runtime
+            .observe_tool_preparation_for_test()
+            .await
+            .unwrap()
+            .expect("the finished result is still delivered");
+        let Event::ToolComplete { result, .. } = &event else {
+            panic!("{command}: a finished result became {event:?}")
+        };
+        assert!(result.output().starts_with(expected), "{}", result.output());
+        assert!(result.is_error());
+        runtime.process_event(event).await.unwrap();
+        assert!(matches!(runtime.state, ConvState::Idle));
+        assert!(runtime.tool_executor.recorded_executions().is_empty());
+    }
+}
+
+/// A Stop whose checkpoint is rejected parks the finished denial: nothing in the
+/// round runs or reaches the model until a Stop commits, and that one keeps it.
+#[allow(clippy::too_many_lines)]
+async fn rejected_stop_parks_a_finished_denial(queued_second_call: bool) {
+    let first = bash("denied", "git add -A");
+    let second = bash("queued", "git status --short");
+    let mut runtime = runtime_for(first.clone()).await;
+    selected(&mut runtime, "original", &first);
+    if queued_second_call {
+        let ConvState::ToolExecuting {
+            remaining_tools,
+            assistant_message,
+            ..
+        } = &mut runtime.state
+        else {
+            panic!("executing fixture")
+        };
+        remaining_tools.push(second.clone());
+        assistant_message.content.push(ContentBlock::tool_use(
+            &second.id,
+            second.name(),
+            second.input.to_value(),
+        ));
+        // A lifecycle-owned call keeps the whole round serial.
+        assistant_message.content.push(ContentBlock::tool_use(
+            "settled",
+            "spawn_agents",
+            serde_json::json!({"tasks": []}),
+        ));
+        let ConvState::ToolExecuting {
+            completed_results, ..
+        } = &mut runtime.state
+        else {
+            panic!("executing fixture")
+        };
+        completed_results.push(ToolResult::success("settled".into(), "done".into()).into());
+    }
+    runtime
+        .execute_effect(Effect::ExecuteTool { tool: first })
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime.foreground_dispatch,
+        ForegroundDispatch::Serial(_)
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !runtime.foreground_dispatch.every_preparation_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let stop = || Event::UserCancel {
+        reason: None,
+        cause: crate::state_machine::event::CancelCause::UserRequested,
+    };
+    runtime.storage.set_fail_state_update(true);
+    assert!(runtime
+        .process_event(stop())
+        .await
+        .unwrap_err()
+        .contains("injected state update failure"));
+    runtime.storage.set_fail_state_update(false);
+
+    // The runtime loop's foreground branch, for as long as it yields anything.
+    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let observation = runtime.foreground_dispatch.observe().await;
+            if let Some(event) = runtime.accept_foreground_observation(observation).unwrap() {
+                runtime.process_event(event).await.unwrap();
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err());
+    assert_eq!(
+        runtime.tool_executor.recorded_executions().len(),
+        0,
+        "a call ran after the rejected Stop"
+    );
+    assert_eq!(
+        runtime.llm_client.recorded_requests().len(),
+        0,
+        "the model was asked after the rejected Stop"
+    );
+    assert!(
+        matches!(
+            &runtime.state,
+            ConvState::ToolExecuting { current_tool, .. } if current_tool.id == "denied"
+        ),
+        "the round advanced after the rejected Stop: {:?}",
+        runtime.state.variant_name()
+    );
+
+    runtime.process_event(stop()).await.unwrap();
+    let event = tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.observe_tool_preparation_for_test(),
+    )
+    .await
+    .expect("the committed Stop delivers the parked result")
+    .unwrap()
+    .expect("a result, not silence");
+    assert!(
+        matches!(&event, Event::ToolComplete { tool_use_id, result }
+            if tool_use_id == "denied" && result.is_error()),
+        "{event:?}"
+    );
+    runtime.process_event(event).await.unwrap();
+    assert!(runtime.tool_executor.recorded_executions().is_empty());
+    assert!(runtime.llm_client.recorded_requests().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_stop_parks_a_finished_denial_ahead_of_a_queued_call() {
+    Box::pin(rejected_stop_parks_a_finished_denial(true)).await;
+}
+
+#[tokio::test]
+async fn rejected_stop_parks_a_finished_denial_of_the_last_call() {
+    Box::pin(rejected_stop_parks_a_finished_denial(false)).await;
+}
+
+/// Tool-server waits hold no admission: a permit's worth of preparations hung in
+/// `definitions()` must not delay another conversation's read.
+#[tokio::test]
+async fn preparations_waiting_on_tool_servers_leave_admission_to_other_batches() {
+    let admission = Arc::new(tokio::sync::Semaphore::new(
+        phoenix_db::TOOL_PREPARATION_READS,
+    ));
+    let mut hung = Vec::new();
+    for _ in 0..phoenix_db::TOOL_PREPARATION_READS {
+        let call = ToolCall::new(
+            "native",
+            ToolInput::from_name_and_value("spawn_agents", serde_json::json!({"tasks": []})),
+        );
+        let mut runtime = runtime_for(call.clone()).await;
+        selected(&mut runtime, "original", &call);
+        runtime
+            .storage
+            .set_tool_preparation_admission(Arc::clone(&admission));
+        let (entered, release) = runtime.tool_executor.hold_next_definitions();
+        runtime
+            .execute_effect(Effect::ExecuteTool { tool: call })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the preparation reaches its tool-server wait")
+            .unwrap();
+        hung.push((runtime, release));
+    }
+    let call = bash("idle", "git add -A");
+    let mut idle = runtime_for(call.clone()).await;
+    selected(&mut idle, "original", &call);
+    idle.storage
+        .set_tool_preparation_admission(Arc::clone(&admission));
+    idle.execute_effect(Effect::ExecuteTool { tool: call })
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(
+        Duration::from_secs(10),
+        idle.observe_tool_preparation_for_test(),
+    )
+    .await
+    .expect("other conversations' tool-server waits must not block this read")
+    .unwrap();
+    assert!(matches!(event, Some(Event::ToolComplete { .. })));
+    drop(hung);
+}
+
+mod read_task;

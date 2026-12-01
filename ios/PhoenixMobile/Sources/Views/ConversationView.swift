@@ -13,6 +13,31 @@ struct ConversationView: View {
     @State private var acknowledgedProductId: String?
 
     var body: some View {
+        GeometryReader { proxy in
+            screen(availableHeight: proxy.size.height)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .navigationTitle(navigationTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .alert(
+            "Server error",
+            isPresented: Binding(
+                get: { session.lastErrorToast != nil },
+                set: { if !$0 { session.clearErrorToast() } })
+        ) {
+            Button("OK") { session.clearErrorToast() }
+        } message: {
+            Text(session.lastErrorToast ?? "")
+        }
+        .onAppear { session.start() }
+        .onDisappear { session.closeView() }
+        .onChange(of: session.conversation?.product_conversation_id, initial: true) { advanceRead() }
+        .onChange(of: session.messages.last?.message_id) { advanceRead() }
+        .onChange(of: scenePhase) { if scenePhase == .active { advanceRead() } }
+        .onChange(of: model.connectivity.isOnline) { advanceRead() }
+    }
+
+    private func screen(availableHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             OfflineBanner()
             ConnectionStateBar(session: session)
@@ -56,28 +81,10 @@ struct ConversationView: View {
                     toolIndex: session.toolUseIndex,
                     streamingText: session.streamingText,
                     outboxSession: session)
-                StateDetailView(session: session)
+                StateDetailView(session: session, availableHeight: availableHeight)
                 ComposerView(session: session, draft: $draft)
             }
         }
-        .navigationTitle(navigationTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .alert(
-            "Server error",
-            isPresented: Binding(
-                get: { session.lastErrorToast != nil },
-                set: { if !$0 { session.clearErrorToast() } })
-        ) {
-            Button("OK") { session.clearErrorToast() }
-        } message: {
-            Text(session.lastErrorToast ?? "")
-        }
-        .onAppear { session.start() }
-        .onDisappear { session.closeView() }
-        .onChange(of: session.conversation?.product_conversation_id, initial: true) { advanceRead() }
-        .onChange(of: session.messages.last?.message_id) { advanceRead() }
-        .onChange(of: scenePhase) { if scenePhase == .active { advanceRead() } }
-        .onChange(of: model.connectivity.isOnline) { advanceRead() }
     }
 
     private func advanceRead() {
