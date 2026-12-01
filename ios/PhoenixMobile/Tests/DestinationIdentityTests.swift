@@ -89,7 +89,9 @@ final class DestinationIdentityTests: XCTestCase {
         window = nil
         model?.backgrounded()
         model = nil
-        server.stop()
+        server?.stop()
+        // Unset when setUp failed before it changed anything.
+        guard previousDirectory != nil else { return }
         DiskStore.baseDirectory = previousDirectory
         Self.automation?.set(previousAutomation)
         for key in keys { UserDefaults.standard.set(previousValues[key], forKey: key) }
