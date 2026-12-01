@@ -2021,10 +2021,10 @@ macro_rules! listed_state {
 
 fn parse_listed_conversation_row(row: SqliteRow) -> Result<ListedConversation, sqlx::Error> {
     let state = match row.try_get::<Option<String>, _>("state")? {
-        Some(json) => ListedConvState::Read(conv_state_from_json(
+        Some(json) => ListedConvState::Read(Box::new(conv_state_from_json(
             &row.try_get::<String, _>("id")?,
             &json,
-        )),
+        ))),
         None => ListedConvState::ContinuedContextExhausted,
     };
     conversation_from_row(row, state)
@@ -30111,7 +30111,10 @@ mod tests {
                 serde_json::to_value(continued).unwrap()["state"],
                 serde_json::json!({"type": "context_exhausted"})
             );
-            assert_eq!(find("live").state, ListedConvState::Read(exhausted()));
+            assert_eq!(
+                find("live").state,
+                ListedConvState::Read(Box::new(exhausted()))
+            );
         };
         check(db.list_conversations().await.unwrap());
         sqlx::query("UPDATE conversations SET archived = 1 WHERE id IN ('continued', 'live')")

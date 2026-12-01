@@ -486,7 +486,7 @@ pub struct ConversationCreationJob {
 /// A conversation's state as a list reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ListedConvState {
-    Read(ConvState),
+    Read(Box<ConvState>),
     /// Context-exhausted and already continued: its summary was not read.
     ContinuedContextExhausted,
 }
