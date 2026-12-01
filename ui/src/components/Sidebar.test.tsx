@@ -666,6 +666,8 @@ describe('Sidebar — ProductConversation navigation', () => {
     await act(async () => { await refreshProductConversationList(); });
     expect(getByRole('button', { name: /^Open \d/ })).toHaveAttribute('aria-pressed', 'true');
     expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
+    fireEvent.click(getByRole('button', { name: /History/ }));
+    await waitFor(() => expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all'));
   });
 
   it('keeps the route\'s snapshot while a list refresh rereads it', async () => {
