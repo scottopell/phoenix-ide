@@ -1321,7 +1321,8 @@ def scenario_coordinator_home(_base_url: str) -> None:
             assert binding() == (scope, cwd)
             assert sentinel.read_text() == 'separate-worker-bytes'
             deleted = httpx.post(f"{base_url}/api/conversations/{worker['id']}/delete", timeout=10)
-            deleted.raise_for_status()
+            assert deleted.status_code == 409, deleted.text
+            assert _get_conv(base_url, worker['id'])['conversation'].get('archived')
             assert binding() == (scope, cwd)
             assert Path(cwd, 'e2e-home-evidence.txt').read_text() == 'coordinator-home-proof'
             outside = root / 'data' / 'outside.txt'

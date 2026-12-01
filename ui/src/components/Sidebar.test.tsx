@@ -438,6 +438,32 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(queryByRole('button', { name: /^Actions for conversation/ })).toBeNull();
   });
 
+  it('keeps the route\'s snapshot while a list refresh rereads it', async () => {
+    const row = makeProductConversation('pc-history', { lifecycle: { state: 'history' } });
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => ({
+      product_conversations: lifecycle === 'all' ? [row] : [], coordinator: null, history_count: 1,
+    }));
+    apiMock.getProductConversationSnapshot.mockResolvedValueOnce({
+      product_conversation_id: 'pc-history', ordinary_lifecycle: 'history',
+      segments: [{ transcript_row_id: 'middle-id', slug: 'middle-slug' }],
+    });
+    const { container } = render(
+      <MemoryRouter initialEntries={['/product-conversations/middle-slug']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="middle-slug" onConversationCreated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    // Only the snapshot knows that middle-slug belongs to this History row.
+    const shownRow = () => container.querySelector('[data-product-conversation-id="pc-history"]');
+    await waitFor(() => expect(shownRow()).not.toBeNull());
+    const reads = apiMock.getProductConversationSnapshot.mock.calls.length;
+    apiMock.getProductConversationSnapshot.mockReturnValue(new Promise(() => {}));
+    act(() => { notifyProductConversationListMayHaveChanged(); });
+    await waitFor(() => expect(apiMock.getProductConversationSnapshot.mock.calls.length).toBeGreaterThan(reads));
+    await act(async () => { await refreshProductConversationList(); });
+    expect(shownRow()).not.toBeNull();
+    expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all');
+  });
+
   it('reveals a closed conversation that the open list does not hold', async () => {
     const row = makeProductConversation('pc-history', {
       lifecycle: { state: 'history' },

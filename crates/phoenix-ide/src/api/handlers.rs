@@ -7195,6 +7195,22 @@ pub(crate) async fn run_runtime_resource_cleanup_cascade(
     Ok(())
 }
 
+fn is_unfinished_creation(conversation: &crate::db::Conversation) -> bool {
+    matches!(
+        conversation.state,
+        ConvState::Provisioning { .. }
+            | ConvState::CreationCancelled { .. }
+            | ConvState::CreationFailed { .. }
+    )
+}
+
+fn delete_removed() -> AppError {
+    AppError::Conflict(Box::new(ConflictErrorResponse::new(
+        "Delete was removed. Closed conversations stay in History.",
+        "target_unavailable",
+    )))
+}
+
 /// Discard a creation that never finished (REQ-API-006). Established
 /// conversations are refused; Close is their only way out.
 fn discard_unfinished_creation(
@@ -7223,23 +7239,31 @@ async fn discard_unfinished_creation_inner(
         .get_conversation(&id)
         .await
         .map_err(|error| AppError::NotFound(error.to_string()))?;
-    if !matches!(
-        conv.state,
-        ConvState::Provisioning { .. }
-            | ConvState::CreationCancelled { .. }
-            | ConvState::CreationFailed { .. }
-    ) {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Delete was removed. Closed conversations stay in History.",
-            "target_unavailable",
-        ))));
+    if !is_unfinished_creation(&conv) {
+        return Err(delete_removed());
     }
-    state
+    if let Err(error) = state
         .runtime
         .db()
         .request_conversation_creation_deletion(&id, chrono::Utc::now())
         .await
-        .map_err(|error| AppError::Internal(error.to_string()))?;
+    {
+        // The job refuses a second request and one that raced creation to
+        // completion. The row says which.
+        let current = state
+            .runtime
+            .db()
+            .get_conversation(&id)
+            .await
+            .map_err(map_admission_db_error)?;
+        if !is_unfinished_creation(&current) {
+            return Err(delete_removed());
+        }
+        if current.archived {
+            return Ok(Json(SuccessResponse { success: true }));
+        }
+        return Err(AppError::Internal(error.to_string()));
+    }
     state
         .runtime
         .evict_runtime(&id, crate::runtime::EvictionReason::CreationProvisioned)
@@ -14547,6 +14571,10 @@ pub(crate) mod hard_delete_cascade_tests {
                     .await
                     .expect("reload job status");
             assert_eq!(job_status, "deletion_pending");
+
+            let _ = discard_unfinished_creation(State(state.clone()), Path(id.clone()))
+                .await
+                .expect("a repeated discard is already accepted");
         }
     }
 
