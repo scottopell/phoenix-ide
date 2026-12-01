@@ -332,28 +332,4 @@ mod tests {
         assert_eq!(generated.title.as_deref(), Some("Fresh Generated Name"));
         assert_eq!(generated.slug.as_deref(), Some("fresh-generated-name"));
     }
-
-    #[tokio::test]
-    async fn active_close_fences_name_and_projection_together() {
-        use phoenix_core::domain::close::TranscriptConversationId;
-        let db = crate::Database::open_in_memory().await.unwrap();
-        let root = db
-            .create_conversation("closing-id", "before-close", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        db.begin_close_foundation(
-            &root.product_conversation_id,
-            &TranscriptConversationId::parse(root.id.clone()).unwrap(),
-            "name-close-attempt",
-        )
-        .await
-        .unwrap();
-        assert!(db
-            .set_ordinary_product_conversation_title(&root.id, "Not Admitted")
-            .await
-            .is_err());
-        let stored = db.get_conversation(&root.id).await.unwrap();
-        assert_eq!(stored.title, root.title);
-        assert_eq!(stored.slug, root.slug);
-    }
 }

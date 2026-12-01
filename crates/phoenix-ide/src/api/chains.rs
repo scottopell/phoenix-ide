@@ -661,15 +661,6 @@ fn db_to_app(e: DbError) -> AppError {
                 "product_conversation_not_open",
             )))
         }
-        DbError::CloseAdmissionFenced(fence) => {
-            AppError::Conflict(Box::new(super::types::ConflictErrorResponse::new(
-                format!(
-                    "ProductConversation {} has an active Close attempt {} in phase {:?}",
-                    fence.product_conversation_id, fence.attempt_id, fence.phase
-                ),
-                "close_admission_fenced",
-            )))
-        }
         other => AppError::Internal(other.to_string()),
     }
 }

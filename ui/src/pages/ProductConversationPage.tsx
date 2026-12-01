@@ -4,7 +4,6 @@ import { useLocation, useParams } from 'react-router-dom';
 import { decodedRouteReference } from '../transcriptReference';
 import { ConversationNavStack } from '../components/ConversationNavStack';
 import { ChainWorkIdentityBlock } from '../components/ChainWorkIdentityBlock';
-import { displayLossIdentity } from '../components/closeLossIdentity';
 import { AutomaticContinuationControl } from '../components/AutomaticContinuationControl';
 import { PendingContinuationOpening } from '../components/PendingContinuationOpening';
 import { MessageListSkeleton } from '../components/Skeleton';
@@ -94,15 +93,6 @@ const ChainQaColumn = lazy(() =>
   import('../components/ChainQaColumn').then((m) => ({ default: m.ChainQaColumn })),
 );
 
-
-const discardCloseLiveUpdateAction = (_action: SSEAction): void => {
-  void _action;
-};
-
-function CloseLiveUpdateOwner({ conversationId }: { conversationId: string }) {
-  useConnection({ conversationId, dispatch: discardCloseLiveUpdateAction });
-  return null;
-}
 
 function RetryTranscriptHydrationOwner({ conversationId }: { conversationId: string }) {
   const store = useContext(ConversationContext);
@@ -978,8 +968,7 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
     ? latestProjection
     : null;
   const isOpen = !!baseSnapshot && (!baseOrdinarySnapshot || baseOrdinarySnapshot.ordinary_lifecycle === 'open');
-  const closeIncomplete = baseOrdinarySnapshot?.close?.outcome === 'close_incomplete';
-  const liveTranscriptRowId = isOpen && !closeIncomplete && transcriptAuthority?.kind === 'live'
+  const liveTranscriptRowId = isOpen && transcriptAuthority?.kind === 'live'
     ? baseSnapshot.latest_transcript_row_id : null;
   const memberTranscript = useConversationTranscriptView(liveTranscriptRowId);
   const currentMemberTranscript = liveTranscriptRowId && memberTranscript?.conversationId === liveTranscriptRowId
@@ -1272,19 +1261,14 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
     const refresh = (source: 'close' | 'stream') => {
       const current = ownedSnapshotRef.current;
       if (current && current.productConversationId !== productConversationId) return;
-      const close = current?.value.kind === 'ordinary' ? current.value.close : null;
-      const closeNeedsLiveRefresh = close != null
-        && (close.phase !== 'completed'
-          || close.outcome === 'close_incomplete'
-          || close.outcome === 'archived_cleanup_attention');
-      if (source === 'close' || closeNeedsLiveRefresh || observedContinuationId) {
+      if (source === 'close' || observedContinuationId) {
         setSnapshotRetry((retry) => retry + 1);
       }
     };
     const unsubscribes = [...notificationIds].map((id) =>
       subscribeCloseSnapshotChanged(id, refresh));
     return () => unsubscribes.forEach((unsubscribe) => unsubscribe());
-  }, [ordinarySnapshot?.close, productConversationId, snapshot, observedContinuationId]);
+  }, [productConversationId, snapshot, observedContinuationId]);
 
   useEffect(() => {
     if (currentLatestProjection?.conversationId !== snapshot?.latest_transcript_row_id) return;
@@ -1457,14 +1441,11 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
   }, [conversationStore, coordinator, historyGeneration, loadingOlder, productConversationId, snapshot]);
 
   const messages = aggregateMessages;
-  const cleanupAttention = ordinarySnapshot?.close?.outcome === 'archived_cleanup_attention';
-  const closeNeedsLiveUpdateOwner = closeIncomplete || cleanupAttention;
-  const closeInProgress = ordinarySnapshot?.close != null && (ordinarySnapshot.close.phase !== 'completed' || closeIncomplete);
   const convState = useMemo(
-    () => ordinarySnapshot?.ordinary_lifecycle === 'history' || closeInProgress
+    () => ordinarySnapshot?.ordinary_lifecycle === 'history'
       ? ({ type: 'idle' } satisfies ConversationState)
       : currentMemberTranscript?.phase ?? (snapshot ? aggregateConversationState(snapshot, loadingOlder, olderError) : { type: 'idle' } satisfies ConversationState),
-    [closeInProgress, currentMemberTranscript?.phase, loadingOlder, olderError, ordinarySnapshot?.ordinary_lifecycle, snapshot],
+    [currentMemberTranscript?.phase, loadingOlder, olderError, ordinarySnapshot?.ordinary_lifecycle, snapshot],
   );
   const latestSlug = snapshot?.latest_transcript_row_id ?? null;
   const latestWorkScopeKey = isOpen
@@ -1549,7 +1530,7 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
       ? { kind: 'idle', view: transcriptView }
       : desiredPositioning
   ), [desiredPositioning, desiredPositioningKey, jumpCompletion?.commandKey, transcriptView]);
-  const liveControlsEnabled = isOpen && !closeInProgress && snapshot?.latest_opening.status !== 'pending';
+  const liveControlsEnabled = isOpen && snapshot?.latest_opening.status !== 'pending';
   const initialSnapshotReady = snapshot !== null;
   useLayoutEffect(() => {
     journey.expectTarget(!!hashTargetMessageId || readerSelection.kind !== 'latest' || awaitingRouteTopology, positioningTargetMessageId ?? null);
@@ -1674,7 +1655,7 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
       {snapshot.latest_opening.status === 'pending' && <PendingContinuationOpening
         key={snapshot.latest_opening.edge.continuation_message_id}
         predecessorId={snapshot.latest_opening.edge.predecessor_transcript_row_id}
-        enabled={isOpen && !closeInProgress}
+        enabled={isOpen}
         onRecovered={() => setSnapshotRetry(retry => retry + 1)}
       />}
       {observedContinuationId && !error && (
@@ -1689,61 +1670,6 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
         messages={messages}
         recallDisabled={!liveControlsEnabled}
       />}
-      {ordinarySnapshot?.close && (ordinarySnapshot.close.outcome === 'archived_cleanup_attention' || closeIncomplete) && (
-        <section className="product-conversation-page__close-status" role="alert" aria-label="Close status">
-          <strong>{closeIncomplete
-            ? ordinarySnapshot.close.failure?.stop_certainty.kind === 'conversation_and_processes_stopped'
-              ? 'Close incomplete — cleanup not confirmed'
-              : 'Close incomplete — shutdown could not be confirmed'
-            : 'Closed — cleanup needs attention'}</strong>
-          <div>Run {ordinarySnapshot.close.run_ordinal} · {ordinarySnapshot.close.run_status}. No automatic retry.</div>
-          {ordinarySnapshot.close.losses.length > 0 && (
-            <details>
-              <summary>Exact work items ({ordinarySnapshot.close.losses.length})</summary>
-              <ul>
-                {ordinarySnapshot.close.losses.map((loss) => (
-                  <li key={`${loss.scope}:${loss.generation}:${loss.category}:${loss.identity}`}>
-                    <code>{loss.scope}: {displayLossIdentity(loss.identity)}</code> · {loss.category.replaceAll('_', ' ')}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {ordinarySnapshot.close.residuals.length > 0 && (
-            <details>
-              <summary>Residual resources ({ordinarySnapshot.close.residuals.length})</summary>
-              <ul>
-                {ordinarySnapshot.close.residuals.map((residual) => (
-                  <li key={`${residual.scope}:${residual.resource_kind}:${residual.identity}`}>
-                    <code>{residual.scope}: {residual.resource_kind.replaceAll('_', ' ')} · {residual.identity}</code>
-                    {' · '}{residual.reason.replaceAll('_', ' ')}
-                    {residual.detail ? ` — ${residual.detail}` : ''}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {ordinarySnapshot.close.failure && (
-            <>
-              <div>{ordinarySnapshot.close.failure.reason.replaceAll('_', ' ')} — {ordinarySnapshot.close.failure.detail}</div>
-              <div>{ordinarySnapshot.close.failure.stop_certainty.kind === 'conversation_and_processes_stopped'
-                ? 'Conversation and processes stopped.' : 'Shutdown uncertain.'}</div>
-              <div>Failure <code>{ordinarySnapshot.close.failure.occurrence_id}</code></div>
-              <details>
-                <summary>Remaining resources ({ordinarySnapshot.close.failure.remaining_resources.length})</summary>
-                <ol>
-                  {ordinarySnapshot.close.failure.remaining_resources.map((resource, ordinal) => (
-                    <li key={ordinal}>
-                      <code>{resource.scope}: {resource.resource_kind.replaceAll('_', ' ')} · {resource.identity}</code>
-                      {' · '}{resource.disposition}
-                    </li>
-                  ))}
-                </ol>
-              </details>
-            </>
-          )}
-        </section>
-      )}
       {(readerSelection.kind === 'unavailable' || transcriptTargetExhausted) && (
         <div className="error-message" role="alert">Original source transcript unavailable.</div>
       )}
@@ -1767,7 +1693,7 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
           onViewAnchorProbe={journey.registerAnchorProbe}
           viewAnchorIntent={viewAnchorIntent}
           historyBoundaries={snapshot.boundaries}
-          streamingRequestId={closeInProgress ? null : currentMemberTranscript?.streamingRequestId ?? null}
+          streamingRequestId={currentMemberTranscript?.streamingRequestId ?? null}
           pendingMessages={aggregatePendingMessages}
           convState={convState}
           onRetry={handleRetryPending}
@@ -1821,14 +1747,9 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
           />
         </div>
       )}
-      {closeNeedsLiveUpdateOwner && snapshot.latest_transcript_row_id && (
-        <div data-testid="product-conversation-close-live-update-owner" hidden>
-          <CloseLiveUpdateOwner conversationId={snapshot.latest_transcript_row_id} />
-        </div>
-      )}
-      {(!isOpen || closeIncomplete) && (
-        <div className="product-conversation-page__composer-placeholder" data-testid={closeIncomplete ? 'product-conversation-close-incomplete' : 'product-conversation-history'}>
-          {closeIncomplete ? 'Conversation controls are disabled until shutdown is resolved.' : 'History is read-only.'}
+      {!isOpen && (
+        <div className="product-conversation-page__composer-placeholder" data-testid="product-conversation-history">
+          History is read-only.
         </div>
       )}
 

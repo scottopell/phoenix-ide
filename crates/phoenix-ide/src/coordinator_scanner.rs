@@ -56,7 +56,10 @@ pub(crate) fn start(runtime: Arc<RuntimeManager>, wake: &ScannerWake) {
     };
     let supervisor = runtime.clone();
     tokio::spawn(async move {
-        let runner = tokio::spawn(run(runtime, notify));
+        let runner = tokio::spawn(phoenix_db::operation(
+            "coordinator_scanner",
+            run(runtime, notify),
+        ));
         if let Err(error) = runner.await {
             tracing::error!(%error, "Coordinator scanner task exited unexpectedly");
             supervisor.signal_fatal_local_authority("coordinator_scanner_supervisor");

@@ -2373,11 +2373,6 @@ impl Database {
                  WHERE product.id = product_creation_jobs.published_product_id
                    AND product.kind = 'ordinary'
                    AND product.ordinary_lifecycle = 'open'
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM close_obligations obligation
-                 WHERE obligation.product_conversation_id = product_creation_jobs.published_product_id
-                   AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
                )",
         )
         .bind(now)
@@ -2397,10 +2392,6 @@ impl Database {
                WHERE product.id = j.published_product_id
                  AND product.kind = 'ordinary'
                  AND product.ordinary_lifecycle = 'open'
-             ) AND NOT EXISTS (
-               SELECT 1 FROM close_obligations obligation
-               WHERE obligation.product_conversation_id = j.published_product_id
-                 AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
              ) THEN 1 ELSE 0 END
              FROM product_creation_jobs j
              WHERE j.request_id = ?1",
@@ -2423,10 +2414,6 @@ impl Database {
                       WHERE product.id = j.published_product_id
                         AND product.kind = 'ordinary'
                         AND product.ordinary_lifecycle = 'open'
-                    ) AND NOT EXISTS (
-                      SELECT 1 FROM close_obligations obligation
-                      WHERE obligation.product_conversation_id = j.published_product_id
-                        AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
                     ) THEN 1 ELSE 0 END AS delivery_retryable,
                     COALESCE((SELECT json_group_array(json_object('ordinal', ordered.ordinal, 'media_type', ordered.media_type, 'data', ordered.data))
                               FROM (SELECT ordinal, media_type, data FROM product_creation_job_images
@@ -2534,7 +2521,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         };
-        if !crate::close_foundation::admit_product_conversation_operation_tx(
+        if !crate::product_admission::admit_product_conversation_operation_tx(
             &mut tx,
             &published_conversation_id,
         )
@@ -8378,11 +8365,6 @@ mod product_creation_tests {
         assert_delivery_completion_admission(Some("archived_cleanup_attention")).await;
     }
 
-    #[tokio::test]
-    async fn delivery_completion_respects_open_close_incomplete_fence() {
-        assert_delivery_completion_admission(Some("close_incomplete")).await;
-    }
-
     #[allow(clippy::too_many_lines)]
     async fn assert_delivery_completion_admission(close_outcome: Option<&str>) {
         let db = Database::open_in_memory().await.unwrap();
@@ -9005,84 +8987,6 @@ mod product_creation_tests {
             row.intent.origin,
             ProductCreationOrigin::FederatedConversation { .. }
         )));
-    }
-
-    #[tokio::test]
-    async fn delivery_retryable_excludes_non_completed_close_obligations() {
-        let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
-        db.accept_product_creation("req-delivery-close", &intent("/repo/a", "delivery-close"))
-            .await
-            .unwrap();
-        let claimed = db
-            .claim_product_creation(
-                "req-delivery-close",
-                "worker",
-                "token",
-                now,
-                chrono::Duration::seconds(30),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let product_id = claimed.job.product_conversation_id.clone();
-        advance_to_metadata(&db, "req-delivery-close", &claimed.claim).await;
-        db.publish_product_creation_atomically(&ProductCreationPublishInput {
-            request_id: "req-delivery-close".to_string(),
-            claim: claimed.claim,
-            conversation: published_conversation(
-                "conv-delivery-close",
-                product_id.clone(),
-                WorkScopeId::new(),
-                "/repo/a",
-            ),
-            authority_kind: AuthorityKind::Work,
-            environment: EnvironmentContext::UnownedCwd {
-                cwd: "/repo/a".to_string(),
-            },
-            git_publication: Some(ProductCreationGitPublicationFacts {
-                repository_root: "/repo/a".to_string(),
-                exact_checkout_oid: "abc123".to_string(),
-            }),
-        })
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE product_creation_jobs
-             SET status = 'delivery_failed', delivery_retry_at_unix_micros = NULL,
-                 claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL
-             WHERE request_id = 'req-delivery-close'",
-        )
-        .execute(db.pool())
-        .await
-        .unwrap();
-        sqlx::query("DROP TRIGGER close_obligations_require_admission_phase_on_insert")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO close_obligations (
-                 attempt_id, product_conversation_id, phase, created_at, updated_at, topology_sealed
-             ) VALUES (
-                 'close-noncompleted', ?1, 'awaiting_retirement_inspection',
-                 '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', 1
-             )",
-        )
-        .bind(product_id.as_str())
-        .execute(db.pool())
-        .await
-        .unwrap();
-
-        assert!(!db
-            .retry_failed_product_creation_delivery("req-delivery-close")
-            .await
-            .unwrap());
-        let rows = db.list_product_creation_recovery_jobs(None).await.unwrap();
-        let delivery = rows
-            .iter()
-            .find(|row| row.request_id == "req-delivery-close")
-            .unwrap();
-        assert!(!delivery.delivery_retryable);
     }
 
     #[tokio::test]

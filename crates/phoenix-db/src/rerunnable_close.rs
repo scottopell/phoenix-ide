@@ -11,7 +11,7 @@ use phoenix_core::domain::db_schema::MessageContent;
 use phoenix_core::work_scope::WorkScopeId;
 use sqlx::{Row, Sqlite, Transaction};
 
-use crate::close_foundation::read_topology_tx;
+use crate::product_admission::read_topology_tx;
 use crate::{Database, DbError, DbResult};
 
 /// One active `WorkScope` attached to a participant of the aggregate.

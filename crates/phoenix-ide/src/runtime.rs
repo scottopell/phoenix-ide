@@ -18,7 +18,6 @@ pub use native_spawn::{
     NativeSpawnClosureReceipt, NativeSpawnControl, NativeSpawnTerminalEvidence,
     SubAgentAdmissionReceipt,
 };
-pub(crate) mod close_retirement;
 pub(crate) mod close_simple;
 pub(crate) mod creation_worker;
 pub mod deny_gate;
@@ -57,8 +56,6 @@ use crate::tools::{
     BashHandleRegistry, BashLifecycleEvent, BashTerminalEffect, BrowserSessionManager,
     ExploreToolPolicy, TmuxLifecycleEvent, TmuxRegistry, ToolRegistry,
 };
-#[cfg(test)]
-use phoenix_core::domain::close::TranscriptConversationId;
 #[cfg(test)]
 use phoenix_core::domain::llm_types::ServiceTier;
 use phoenix_core::work_scope::{ResourceScopeKey, WorkScopeId};
@@ -302,15 +299,7 @@ pub(crate) struct AcknowledgedEventRequest {
 
 pub(crate) enum AcknowledgedRuntimeRequest {
     Event(Box<AcknowledgedEventRequest>),
-    ExecuteNativeCloseInitial(Box<native_close_application::NativeCloseInitialRequest>),
-    ExecuteNativeCloseObserve(Box<native_close_application::NativeCloseObserveRequest>),
-    ExecuteNativeCloseRetry(Box<native_close_application::NativeCloseRetryRequest>),
 }
-
-mod native_close_application;
-pub(crate) use native_close_application::{
-    NativeCloseApplicationError, NativeCloseApplicationResult,
-};
 
 impl From<AcknowledgedEventRequest> for AcknowledgedRuntimeRequest {
     fn from(request: AcknowledgedEventRequest) -> Self {
@@ -321,12 +310,8 @@ impl From<AcknowledgedEventRequest> for AcknowledgedRuntimeRequest {
 #[cfg(test)]
 impl AcknowledgedRuntimeRequest {
     fn into_event(self) -> AcknowledgedEventRequest {
-        match self {
-            Self::Event(event) => *event,
-            Self::ExecuteNativeCloseInitial(_)
-            | Self::ExecuteNativeCloseObserve(_)
-            | Self::ExecuteNativeCloseRetry(_) => panic!("expected event request"),
-        }
+        let Self::Event(event) = self;
+        *event
     }
 }
 
@@ -617,6 +602,9 @@ impl FatalLocalAuthorityFence {
                     true
                 }
             });
+        if first_fatal_notification {
+            crate::pool_flight_record::fatal_stop(boundary);
+        }
         self.external_effect_cancellation.cancel();
         drop(state);
         if first_fatal_notification {
@@ -737,8 +725,6 @@ impl Drop for AdmittedOperation {
 pub enum SteeringAdmissionError {
     #[error("product creation delivery claim was lost")]
     ProductCreationClaimLost,
-    #[error("conversation is fenced by an active Close attempt")]
-    CloseAdmissionFenced,
     #[error("conversation is permanently unavailable in History")]
     HistoryUnavailable,
     #[error("federation send authority is no longer active")]
@@ -786,11 +772,6 @@ pub struct RuntimeManager {
     mcp_manager: Arc<crate::tools::mcp::McpClientManager>,
     /// Active PTY terminal sessions — threaded into `ToolContext` for `read_terminal`.
     pub terminals: crate::terminal::ActiveTerminals,
-    pub(crate) close_retirement_leases: AsyncMutex<close_retirement::CloseResourceLeaseStore>,
-    /// Isolates fake-tmux lifecycle fixtures from ambient host processes.
-    #[cfg(test)]
-    clean_close_writer_fixture: bool,
-    close_retirement_execution: ConversationMutexGates,
     runtimes: RwLock<HashMap<String, ConversationHandle>>,
     /// Per-conversation single-flight results for slow runtime materialization.
     /// The mutex protects only map admission/removal; unrelated conversations
@@ -2560,15 +2541,11 @@ pub(crate) async fn conversation_retains_work_scope_for_reclamation(
 ) -> Result<bool, crate::db::DbError> {
     match db.message_target_admission(&conv.id).await? {
         crate::db::MessageTargetAdmission::Aggregate(
-            crate::db::ProductConversationAdmission::Accepted { .. }
-            | crate::db::ProductConversationAdmission::Refused(_),
+            crate::db::ProductConversationAdmission::Accepted { .. },
         ) => Ok(true),
         crate::db::MessageTargetAdmission::Aggregate(
-            crate::db::ProductConversationAdmission::History(product_conversation_id),
-        ) => Ok(db
-            .get_active_close_projection_for_product(&product_conversation_id)
-            .await?
-            .is_some()),
+            crate::db::ProductConversationAdmission::History(_),
+        ) => Ok(false),
         crate::db::MessageTargetAdmission::StandaloneAvailable
         | crate::db::MessageTargetAdmission::StandaloneArchived => {
             Ok(conversation_attachment_retains_work_scope(conv))
@@ -2748,12 +2725,6 @@ impl RuntimeManager {
             tmux_registry: Arc::new(TmuxRegistry::with_lifecycle_sink(Some(tmux_lifecycle_tx))),
             mcp_manager,
             terminals,
-            close_retirement_leases: AsyncMutex::new(
-                close_retirement::CloseResourceLeaseStore::default(),
-            ),
-            #[cfg(test)]
-            clean_close_writer_fixture: false,
-            close_retirement_execution: ConversationMutexGates::default(),
             runtimes: RwLock::new(HashMap::new()),
             runtime_creations: AsyncMutex::new(HashMap::new()),
             conversation_admissions: AsyncMutex::new(HashMap::new()),
@@ -3301,15 +3272,6 @@ impl RuntimeManager {
                         }
                         BashLifecycleBridgeAction::Broadcast => {
                             manager.broadcast_work_scope_update(&event.owner).await;
-                            if event.phase == phoenix_tools::bash::BashLifecyclePhase::Terminal {
-                                if let Err(error) = manager.resume_pending_close_settlements().await
-                                {
-                                    tracing::warn!(
-                                        error = %error,
-                                        "failed to recheck Close settlement after bash exit"
-                                    );
-                                }
-                            }
                         }
                         BashLifecycleBridgeAction::Reconcile => {
                             manager.broadcast_work_scope_update(&event.owner).await;
@@ -3747,126 +3709,6 @@ impl RuntimeManager {
             }
         }
         Ok(completed)
-    }
-
-    async fn settle_close_direct_turn_targets(&self, attempt_id: &str) -> Result<(), String> {
-        let targets = self
-            .db
-            .list_unsettled_close_direct_turn_settlement_targets(attempt_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        for target in targets {
-            let live_runtime = {
-                let runtimes = self.runtimes.read().await;
-                runtimes
-                    .get(&target.conversation_id)
-                    .map(|handle| handle.event_tx.clone())
-            };
-            if let Some(event_tx) = live_runtime {
-                if event_tx
-                    .send(Event::UserCancel {
-                        reason: Some("active Close settlement".to_string()),
-                        cause: crate::state_machine::event::CancelCause::UserRequested,
-                    })
-                    .await
-                    .is_ok()
-                {
-                    continue;
-                }
-            }
-            match self
-                .db
-                .workflow_repository()
-                .terminate_authoritative_turn(phoenix_workflow::TurnCommand::Cancel {
-                    turn_id: phoenix_workflow::TurnAuthorityId(target.turn_id),
-                    expected_generation: target.expected_generation,
-                })
-                .await
-            {
-                Ok(_)
-                | Err(crate::db::DbError::DirectTurnConflict(
-                    phoenix_workflow::TurnConflict::StaleGeneration { .. }
-                    | phoenix_workflow::TurnConflict::AlreadyTerminal,
-                )) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-            self.db
-                .record_close_direct_turn_settlement_if_released(attempt_id, &target)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    }
-
-    pub async fn resume_pending_close_settlements(self: &Arc<Self>) -> Result<usize, String> {
-        let obligations = self
-            .db
-            .list_pending_generic_close_settlements()
-            .await
-            .map_err(|error| error.to_string())?;
-        let manager = Arc::clone(self);
-        self.run_authority_units(obligations, move |obligation| {
-            let manager = Arc::clone(&manager);
-            async move { manager.settle_close_obligation(obligation).await }
-        })
-        .await
-    }
-
-    async fn settle_close_obligation(
-        self: &Arc<Self>,
-        settlement: crate::db::GenericCloseSettlement,
-    ) -> Result<bool, String> {
-        let obligation = settlement.obligation();
-        if !matches!(
-            obligation.phase(),
-            phoenix_core::domain::close::ClosePhase::SettlingActiveWork
-                | phoenix_core::domain::close::ClosePhase::CancelRequestedDuringSettlement
-        ) {
-            return Ok(false);
-        }
-        if !self
-            .db
-            .validate_generic_close_settlement(&settlement)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(false);
-        }
-        let conversation_ids = self
-            .db
-            .list_close_settlement_conversation_ids(obligation.attempt_id().as_str())
-            .await
-            .map_err(|error| error.to_string())?;
-        for conversation_id in &conversation_ids {
-            match self
-                .db
-                .cancel_conversation_creation(conversation_id, Utc::now())
-                .await
-            {
-                Ok(()) | Err(crate::db::DbError::Sqlx(sqlx::Error::RowNotFound)) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        self.kick_creation_worker();
-        self.settle_close_direct_turn_targets(obligation.attempt_id().as_str())
-            .await?;
-        match self
-            .db
-            .advance_close_settlement_when_quiescent(obligation.attempt_id().as_str())
-            .await
-        {
-            Ok(advanced) => {
-                if advanced.phase()
-                    == phoenix_core::domain::close::ClosePhase::AwaitingRetirementInspection
-                {
-                    self.inspect_close_retirement(advanced.attempt_id().clone())
-                        .await?;
-                }
-                Ok(true)
-            }
-            Err(crate::db::DbError::CloseFoundationPrecondition(_)) => Ok(false),
-            Err(error) => Err(error.to_string()),
-        }
     }
 
     /// Materialize persisted continuation operations so restart recovery does
@@ -4759,8 +4601,9 @@ impl RuntimeManager {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let supervisor = Arc::clone(self);
         tokio::spawn(async move {
-            let task = tokio::spawn(crate::runtime::direct_turn_worker::run(
-                manager, rx, ready_tx,
+            let task = tokio::spawn(phoenix_db::operation(
+                "direct_turn_worker",
+                crate::runtime::direct_turn_worker::run(manager, rx, ready_tx),
             ));
             match task.await {
                 Ok(()) => {
@@ -6993,7 +6836,7 @@ impl RuntimeManager {
         }
 
         tokio::spawn(async move {
-            let disposition = runtime.run().await;
+            let disposition = phoenix_db::operation("conversation_runtime", runtime.run()).await;
             manager_for_cleanup
                 .handle_primary_runtime_exit(&cleanup_conversation, disposition)
                 .await;
@@ -7033,11 +6876,6 @@ impl RuntimeManager {
             }
             manager_for_cleanup
                 .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
-            if disposition != executor::RuntimeExitDisposition::FatalLocalAuthorityLoss {
-                if let Err(error) = manager_for_cleanup.resume_pending_close_settlements().await {
-                    tracing::error!(%error, conv_id = %conv_id, "failed to re-evaluate Close settlement after runtime exit");
-                }
-            }
             if let Some(broadcaster) = recreation_broadcaster {
                 manager_for_cleanup.schedule_runtime_recreation(conv_id, broadcaster);
             }
@@ -7718,9 +7556,6 @@ impl RuntimeManager {
             let queue_position = append_result.map_err(|error| match error {
                 crate::db::DbError::ProductCreationClaimLost => {
                     SteeringAdmissionError::ProductCreationClaimLost
-                }
-                crate::db::DbError::CloseAdmissionFenced(_) => {
-                    SteeringAdmissionError::CloseAdmissionFenced
                 }
                 crate::db::DbError::ProductConversationUnavailable(_) => {
                     SteeringAdmissionError::HistoryUnavailable
@@ -9621,7 +9456,6 @@ mod scope_liveness_tests {
     use super::*;
     use crate::platform::PlatformCapability;
     use crate::tools::mcp::McpClientManager;
-    use phoenix_core::domain::close::CloseAttemptId;
     use phoenix_core::domain::db_schema::{ConvMode, NonEmptyString};
     use phoenix_core::domain::sm_state::ConvState;
     use phoenix_llm::ModelRegistry;
@@ -9702,680 +9536,6 @@ mod scope_liveness_tests {
         assert_eq!(manager.live_materialized_handle_count(), None);
         drop(lock);
         assert_eq!(manager.live_materialized_handle_count(), Some(0));
-    }
-
-    #[tokio::test]
-    async fn close_settlement_sends_live_runtime_cancel_without_terminalizing_its_turn() {
-        let manager = Arc::new(test_manager().await);
-        let conversation_id = "live-close-settlement";
-        let conversation = manager
-            .db()
-            .create_conversation(conversation_id, "live", "/tmp", true, None, None)
-            .await
-            .expect("create conversation");
-        sqlx::query(
-            "INSERT INTO workflows (
-                 workflow_id, profile_kind, profile_version, runtime_acceptance_enabled,
-                 external_acceptance_enabled, version, generation, status,
-                 snapshot_codec_family, snapshot_codec_version, snapshot_payload, created_at, updated_at
-             ) VALUES (1, 'direct_turn', 1, 1, 0, 0, 0, 'Active', 'direct_turn', 1, X'00', 1, 1)",
-        )
-        .execute(manager.db().pool())
-        .await
-        .expect("insert workflow");
-        sqlx::query(
-            "INSERT INTO durable_turns (
-                 turn_id, workflow_id, conversation_id, client_turn_key, prepared_fingerprint,
-                 prepared_payload, disposition, generation, terminal_kind, terminal_reason,
-                 owns_conversation, canonical_message_id
-             ) VALUES (1, 1, ?1, 'turn-key', 'prepared', X'00', 'Runtime', 0, NULL, NULL, 1, NULL)",
-        )
-        .bind(conversation_id)
-        .execute(manager.db().pool())
-        .await
-        .expect("insert active turn");
-        manager
-            .db()
-            .begin_close_foundation(
-                &conversation.product_conversation_id,
-                &TranscriptConversationId::parse(conversation_id).unwrap(),
-                "live-attempt",
-            )
-            .await
-            .expect("begin close");
-        manager
-            .db()
-            .confirm_close_stop_work("live-attempt")
-            .await
-            .expect("confirm stop work");
-        manager
-            .db()
-            .begin_close_active_work_settlement("live-attempt")
-            .await
-            .expect("begin settlement");
-        let mut events = manager
-            .inject_handle_with_event_capture_for_test(
-                conversation_id,
-                ConvState::LlmRequesting { attempt: 1 },
-            )
-            .await;
-
-        assert_eq!(manager.resume_pending_close_settlements().await.unwrap(), 0);
-        assert!(matches!(
-            events.try_recv(),
-            Ok(Event::UserCancel {
-                reason: Some(reason),
-                cause: crate::state_machine::event::CancelCause::UserRequested,
-            }) if reason == "active Close settlement"
-        ));
-        let terminal_kind: Option<String> =
-            sqlx::query_scalar("SELECT terminal_kind FROM durable_turns WHERE turn_id = 1")
-                .fetch_one(manager.db().pool())
-                .await
-                .expect("read live turn");
-        assert!(
-            terminal_kind.is_none(),
-            "Close must leave live runtime terminalization to its executor"
-        );
-    }
-
-    async fn prepare_clean_close_with_tmux(
-        manager: &RuntimeManager,
-        conversation_id: &str,
-        attempt: &str,
-    ) -> (
-        tempfile::TempDir,
-        CloseAttemptId,
-        WorkScopeId,
-        std::path::PathBuf,
-        String,
-    ) {
-        let repository = tempfile::tempdir().unwrap();
-        let output = phoenix_core::git::command()
-            .args(["init", "--quiet"])
-            .current_dir(repository.path())
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        std::fs::write(repository.path().join("tracked"), "initial\n").unwrap();
-        let git = |arguments: &[&str]| {
-            let output = phoenix_core::git::command()
-                .args(arguments)
-                .current_dir(repository.path())
-                .env("GIT_AUTHOR_NAME", "Close Test")
-                .env("GIT_AUTHOR_EMAIL", "close@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Close Test")
-                .env("GIT_COMMITTER_EMAIL", "close@example.invalid")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {arguments:?}: {output:?}");
-        };
-        git(&["add", "tracked"]);
-        git(&["commit", "--quiet", "-m", "initial"]);
-        let worktree = repository.path().join("worktree");
-        git(&[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            &format!("test-{conversation_id}"),
-            worktree.to_str().unwrap(),
-        ]);
-        let resource_scope =
-            create_handleless_work_conv(manager, conversation_id, worktree.to_str().unwrap(), None)
-                .await;
-        let ResourceScopeKey::Work(scope) = resource_scope else {
-            unreachable!()
-        };
-        let server = manager
-            .tmux_registry()
-            .ensure_live(
-                &ResourceScopeKey::Work(scope.clone()),
-                &worktree,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let socket = server.read().await.socket_path.clone();
-        let token = server.read().await.server_token.clone();
-        let conversation = manager
-            .db()
-            .get_conversation(conversation_id)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE conversations SET user_initiated = 1 WHERE id = ?1")
-            .bind(conversation_id)
-            .execute(manager.db().pool())
-            .await
-            .unwrap();
-        let attempt_id = CloseAttemptId::parse(attempt).unwrap();
-        manager
-            .db()
-            .begin_close_foundation(
-                &conversation.product_conversation_id,
-                &TranscriptConversationId::parse(conversation_id).unwrap(),
-                attempt_id.as_str(),
-            )
-            .await
-            .unwrap();
-        manager
-            .db()
-            .confirm_close_stop_work(attempt_id.as_str())
-            .await
-            .unwrap();
-        manager
-            .db()
-            .begin_close_active_work_settlement(attempt_id.as_str())
-            .await
-            .unwrap();
-        manager
-            .db()
-            .advance_close_settlement_when_quiescent(attempt_id.as_str())
-            .await
-            .unwrap();
-        let snapshot = manager
-            .inspect_close_retirement_only(attempt_id.clone())
-            .await
-            .unwrap();
-        manager
-            .capture_close_retirement_inventory(attempt_id.clone(), snapshot)
-            .await
-            .unwrap();
-        (repository, attempt_id, scope, socket, token)
-    }
-
-    async fn prepare_close_attempt_ready_for_completion(
-        manager: &RuntimeManager,
-        conversation_id: &str,
-        attempt: &str,
-    ) -> CloseAttemptId {
-        let conversation = manager
-            .db()
-            .create_conversation(conversation_id, conversation_id, "/tmp", true, None, None)
-            .await
-            .expect("create conversation");
-        prepare_existing_close_attempt_ready_for_completion(manager, &conversation, attempt).await
-    }
-
-    async fn prepare_existing_close_attempt_ready_for_completion(
-        manager: &RuntimeManager,
-        conversation: &crate::db::Conversation,
-        attempt: &str,
-    ) -> CloseAttemptId {
-        let conversation_id = conversation.id.as_str();
-        let attempt_id = CloseAttemptId::parse(attempt).unwrap();
-        manager
-            .db()
-            .begin_close_foundation(
-                &conversation.product_conversation_id,
-                &TranscriptConversationId::parse(conversation_id).unwrap(),
-                attempt_id.as_str(),
-            )
-            .await
-            .expect("begin close");
-        manager
-            .db()
-            .confirm_close_stop_work(attempt_id.as_str())
-            .await
-            .expect("confirm stop work");
-        manager
-            .db()
-            .begin_close_active_work_settlement(attempt_id.as_str())
-            .await
-            .expect("begin settlement");
-        manager
-            .db()
-            .advance_close_settlement_when_quiescent(attempt_id.as_str())
-            .await
-            .expect("advance settlement to retirement inspection");
-        let snapshot = manager
-            .inspect_close_retirement_only(attempt_id.clone())
-            .await
-            .expect("inspect retirement");
-        manager
-            .capture_close_retirement_inventory(attempt_id.clone(), snapshot)
-            .await
-            .expect("capture retirement inventory");
-        attempt_id
-    }
-
-    #[tokio::test]
-    async fn complete_close_retirement_and_publish_persists_archive_before_emitting_update() {
-        use phoenix_core::domain::product_conversation::OrdinaryProductConversationLifecycle;
-
-        let manager = test_manager().await;
-        let conversation_id = "close-retirement-publish-success";
-        let attempt_id = prepare_close_attempt_ready_for_completion(
-            &manager,
-            conversation_id,
-            "close-retirement-publish-success-attempt",
-        )
-        .await;
-
-        let broadcaster = manager.conversation_broadcaster(conversation_id).await;
-        let mut receiver = broadcaster.subscribe();
-
-        manager
-            .retire_close_runtime_resources(attempt_id.clone())
-            .await
-            .expect("retire resources, complete Close, and publish");
-
-        let persisted = manager
-            .db()
-            .get_conversation(conversation_id)
-            .await
-            .expect("reload conversation");
-        assert!(
-            persisted.archived,
-            "conversation should be archived before SSE consumption"
-        );
-
-        let aggregate = manager
-            .db()
-            .get_ordinary_product_conversation(&persisted.product_conversation_id)
-            .await
-            .expect("read product conversation");
-        assert_eq!(
-            aggregate.product_conversation.ordinary_lifecycle(),
-            Some(OrdinaryProductConversationLifecycle::History),
-            "product conversation should already be in History before SSE consumption"
-        );
-
-        let mut published_history = false;
-        while let Ok(event) = receiver.try_recv() {
-            if matches!(
-                event,
-                SseEvent::ConversationUpdate {
-                    update: ConversationMetadataUpdate {
-                        archived: Some(true),
-                        ..
-                    },
-                    ..
-                }
-            ) {
-                published_history = true;
-            }
-        }
-        assert!(
-            published_history,
-            "completion must publish the History transition"
-        );
-    }
-
-    #[tokio::test]
-    async fn complete_close_retirement_and_publish_notifies_subordinate_participant() {
-        let manager = test_manager().await;
-        let parent = manager
-            .db()
-            .create_conversation(
-                "close-retirement-participant-parent",
-                "close-retirement-participant-parent",
-                "/tmp",
-                true,
-                None,
-                None,
-            )
-            .await
-            .expect("create parent");
-        let subordinate_id = "close-retirement-participant-subordinate";
-        manager
-            .db()
-            .create_subagent_conversation(
-                subordinate_id,
-                subordinate_id,
-                "/tmp",
-                &parent.id,
-                "gpt-5.4",
-                &ConvMode::Explore {
-                    worktree_path: None,
-                    next_taskmd_id_hint: None,
-                },
-                phoenix_core::llm_language::LlmLanguage::default(),
-                parent.attached_work_scope_id.as_ref(),
-                phoenix_db::SubAgentExecution {
-                    connection: "mock",
-                    effort: None,
-                    persona: None,
-                },
-            )
-            .await
-            .expect("create subordinate participant");
-        let attempt_id = prepare_existing_close_attempt_ready_for_completion(
-            &manager,
-            &parent,
-            "close-retirement-participant-attempt",
-        )
-        .await;
-        let broadcaster = manager.conversation_broadcaster(subordinate_id).await;
-        let mut receiver = broadcaster.subscribe();
-
-        manager
-            .retire_close_runtime_resources(attempt_id)
-            .await
-            .expect("retire resources, complete Close, and publish");
-
-        assert!(
-            manager
-                .db()
-                .get_conversation(subordinate_id)
-                .await
-                .expect("reload subordinate")
-                .archived
-        );
-        let mut published_history = false;
-        while let Ok(event) = receiver.try_recv() {
-            if matches!(
-                event,
-                SseEvent::ConversationUpdate {
-                    update: ConversationMetadataUpdate {
-                        archived: Some(true),
-                        ..
-                    },
-                    ..
-                }
-            ) {
-                published_history = true;
-            }
-        }
-        assert!(
-            published_history,
-            "subordinate participant must be notified"
-        );
-    }
-
-    #[tokio::test]
-    async fn complete_close_retirement_and_publish_failure_emits_no_update() {
-        use tokio::sync::broadcast::error::TryRecvError;
-
-        let manager = test_manager().await;
-        let conversation_id = "close-retirement-publish-failure";
-        manager
-            .db()
-            .create_conversation(conversation_id, conversation_id, "/tmp", true, None, None)
-            .await
-            .expect("create conversation");
-        let broadcaster = manager.conversation_broadcaster(conversation_id).await;
-        let mut receiver = broadcaster.subscribe();
-        let attempt_id = CloseAttemptId::parse("close-retirement-publish-failure-attempt").unwrap();
-
-        let error = manager
-            .complete_close_retirement_and_publish(&attempt_id)
-            .await
-            .expect_err("completion should fail before publication");
-        assert!(!error.is_empty());
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    /// The sealed server dies and a replacement with a new token starts at
-    /// the same socket path.
-    async fn replace_tmux_server(
-        manager: &RuntimeManager,
-        fake: &phoenix_tools::tmux::fake_backend::FakeTmuxBackend,
-        scope: &WorkScopeId,
-        socket: &std::path::Path,
-        stale_token: &str,
-    ) -> String {
-        let scope = ResourceScopeKey::Work(scope.clone());
-        manager.tmux_registry().reopen_after_repair(&scope).await;
-        fake.kill_server(socket);
-        let replacement = manager
-            .tmux_registry()
-            .ensure_live(&scope, std::path::Path::new("/"), None, None)
-            .await
-            .unwrap();
-        let replacement_token = replacement.read().await.server_token.clone();
-        assert_eq!(replacement.read().await.socket_path, socket);
-        assert_ne!(replacement_token, stale_token);
-        replacement_token
-    }
-
-    fn fake_tmux_registry(
-        socket_dir: &std::path::Path,
-        fake: &Arc<phoenix_tools::tmux::fake_backend::FakeTmuxBackend>,
-    ) -> Arc<TmuxRegistry> {
-        Arc::new(TmuxRegistry::with_backend(
-            socket_dir.to_path_buf(),
-            fake.clone(),
-            None,
-        ))
-    }
-
-    async fn assert_tmux_absence_proof(manager: &RuntimeManager, attempt_id: &CloseAttemptId) {
-        let proof_kind: String = sqlx::query_scalar(
-            "SELECT proof_kind FROM close_retirement_resources
-             WHERE attempt_id = ?1 AND resource_kind = 'tmux_server'",
-        )
-        .bind(attempt_id.as_str())
-        .fetch_one(manager.db().pool())
-        .await
-        .unwrap();
-        assert_eq!(proof_kind, "absence_adopted");
-    }
-
-    /// REQ-WL-002d: Close retirement of a sealed tmux identity whose server
-    /// was replaced persists an absence proof and leaves the replacement
-    /// registered and running.
-    #[tokio::test]
-    async fn live_tmux_replacement_persists_absence_proof_and_survives() {
-        let socket_dir = tempfile::tempdir().unwrap();
-        let fake = phoenix_tools::tmux::fake_backend::FakeTmuxBackend::new();
-        let mut manager = test_manager().await;
-        manager.tmux_registry = fake_tmux_registry(socket_dir.path(), &fake);
-        // These fixtures test tmux identity, not the runner's process inventory.
-        manager.clean_close_writer_fixture = true;
-        let (_repository, attempt_id, scope, socket, stale_token) =
-            prepare_clean_close_with_tmux(&manager, "live-tmux-close", "live-tmux-attempt").await;
-        let replacement_token =
-            replace_tmux_server(&manager, &fake, &scope, &socket, &stale_token).await;
-
-        manager
-            .retire_close_runtime_resources(attempt_id.clone())
-            .await
-            .unwrap();
-
-        assert_tmux_absence_proof(&manager, &attempt_id).await;
-        assert_eq!(
-            manager
-                .tmux_registry()
-                .get_existing(&ResourceScopeKey::Work(scope))
-                .await
-                .unwrap()
-                .read()
-                .await
-                .server_token,
-            replacement_token
-        );
-        let survivor = fake.server(&socket).unwrap();
-        assert!(survivor.live);
-        assert_eq!(survivor.token, Some(replacement_token));
-        assert_eq!(fake.kill_server_count(&socket), 0);
-    }
-
-    /// REQ-WL-002d: after a restart (fresh registry, no live lease), Close
-    /// rehydrates the sealed tmux identity, proves the original server
-    /// absent, persists that proof, and leaves the replacement untouched.
-    #[tokio::test]
-    async fn restarted_tmux_rehydration_persists_absence_proof_and_leaves_replacement_untouched() {
-        let socket_dir = tempfile::tempdir().unwrap();
-        let fake = phoenix_tools::tmux::fake_backend::FakeTmuxBackend::new();
-        let mut manager = test_manager().await;
-        manager.tmux_registry = fake_tmux_registry(socket_dir.path(), &fake);
-        // These fixtures test tmux identity, not the runner's process inventory.
-        manager.clean_close_writer_fixture = true;
-        let (_repository, attempt_id, scope, socket, stale_token) =
-            prepare_clean_close_with_tmux(&manager, "restart-tmux-close", "restart-tmux-attempt")
-                .await;
-        let replacement_token =
-            replace_tmux_server(&manager, &fake, &scope, &socket, &stale_token).await;
-        manager
-            .close_retirement_leases
-            .lock()
-            .await
-            .complete
-            .retain(|(lease_attempt, _), _| lease_attempt != attempt_id.as_str());
-        manager.tmux_registry = fake_tmux_registry(socket_dir.path(), &fake);
-
-        manager
-            .retire_close_runtime_resources(attempt_id.clone())
-            .await
-            .unwrap();
-
-        assert_tmux_absence_proof(&manager, &attempt_id).await;
-        let survivor = fake.server(&socket).unwrap();
-        assert!(survivor.live, "replacement was retired");
-        assert_eq!(survivor.token, Some(replacement_token));
-        assert_eq!(fake.kill_server_count(&socket), 0);
-    }
-
-    #[tokio::test]
-    async fn failed_pre_runtime_worktree_reinspection_persists_typed_residual() {
-        #![allow(clippy::too_many_lines)]
-        use phoenix_core::domain::close::{
-            CapturedWorktreeIdentity, CloseAttemptId, CloseCompletionOutcome, ClosePhase,
-            CloseRunRef, RetiredResourceKind, RetirementFailureReason, RetirementOutcome,
-        };
-
-        let manager = test_manager().await;
-        let repository = tempfile::tempdir().unwrap();
-        let git = |arguments: &[&str]| {
-            let output = phoenix_core::git::command()
-                .args(arguments)
-                .current_dir(repository.path())
-                .env("GIT_AUTHOR_NAME", "Close Test")
-                .env("GIT_AUTHOR_EMAIL", "close@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Close Test")
-                .env("GIT_COMMITTER_EMAIL", "close@example.invalid")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {arguments:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        git(&["init", "--quiet"]);
-        std::fs::write(repository.path().join("tracked"), "initial\n").unwrap();
-        git(&["add", "tracked"]);
-        git(&["commit", "--quiet", "-m", "initial"]);
-
-        let conversation_id = "failed-close-reinspection";
-        create_handleless_work_conv(
-            &manager,
-            conversation_id,
-            repository.path().to_str().unwrap(),
-            None,
-        )
-        .await;
-        sqlx::query("UPDATE conversations SET user_initiated = 1 WHERE id = ?1")
-            .bind(conversation_id)
-            .execute(manager.db().pool())
-            .await
-            .unwrap();
-        let conversation = manager
-            .db()
-            .get_conversation(conversation_id)
-            .await
-            .unwrap();
-        let attempt_id = CloseAttemptId::parse("failed-close-reinspection-attempt").unwrap();
-        manager
-            .db()
-            .begin_close_foundation(
-                &conversation.product_conversation_id,
-                &TranscriptConversationId::parse(conversation_id).unwrap(),
-                attempt_id.as_str(),
-            )
-            .await
-            .unwrap();
-        manager
-            .db()
-            .confirm_close_stop_work(attempt_id.as_str())
-            .await
-            .unwrap();
-        manager
-            .db()
-            .begin_close_active_work_settlement(attempt_id.as_str())
-            .await
-            .unwrap();
-        manager
-            .db()
-            .advance_close_settlement_when_quiescent(attempt_id.as_str())
-            .await
-            .unwrap();
-        manager
-            .inspect_close_retirement_only(attempt_id.clone())
-            .await
-            .unwrap();
-        let captured = manager
-            .db()
-            .list_close_attempt_scopes(attempt_id.as_str())
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        let CapturedWorktreeIdentity::Resolved(captured_worktree) =
-            captured.captured_worktree.unwrap()
-        else {
-            panic!("test worktree identity must be resolved");
-        };
-
-        std::fs::remove_dir_all(repository.path().join(".git")).unwrap();
-        let error = manager
-            .retire_close_runtime_resources(attempt_id.clone())
-            .await
-            .unwrap_err();
-        assert!(error.contains("worktree cannot be reinspected before live resource retirement"));
-
-        let obligation = manager
-            .db()
-            .get_close_obligation(attempt_id.as_str())
-            .await
-            .unwrap();
-        assert_eq!(obligation.phase(), ClosePhase::Completed);
-        assert_eq!(
-            obligation.close_outcome(),
-            Some(CloseCompletionOutcome::CloseIncomplete)
-        );
-        let failure_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM close_cleanup_failures WHERE attempt_id = ?1")
-                .bind(attempt_id.as_str())
-                .fetch_one(manager.db().pool())
-                .await
-                .unwrap();
-        assert_eq!(failure_count, 1);
-        let mandatory_event_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM coordinator_watch_events
-             WHERE mandatory_failure_occurrence_id = ?1",
-        )
-        .bind(CloseRunRef::initial(attempt_id.clone()).failure_occurrence_id())
-        .fetch_one(manager.db().pool())
-        .await
-        .unwrap();
-        assert_eq!(mandatory_event_count, 1);
-        let evidence = manager
-            .db()
-            .list_close_retirement_evidence(attempt_id.as_str())
-            .await
-            .unwrap();
-        assert_eq!(evidence.len(), 1);
-        let residual = &evidence[0];
-        assert_eq!(residual.scope, captured.scope);
-        assert_eq!(residual.resource.kind(), RetiredResourceKind::Worktree);
-        assert_eq!(
-            residual.resource.identity(),
-            &phoenix_core::domain::close::LossItemIdentity::Worktree(captured_worktree)
-        );
-        assert_eq!(
-            residual.outcome,
-            RetirementOutcome::Residual {
-                residual_reason: RetirementFailureReason::IdentityNotProven,
-            }
-        );
-        assert!(residual
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("worktree cannot be reinspected")));
     }
 
     #[tokio::test]
@@ -10707,6 +9867,18 @@ mod scope_liveness_tests {
         assert!(fence.try_acquire().is_err());
         drop(owner);
         fence.wait_for_owners().await;
+    }
+
+    #[test]
+    fn only_the_first_fatal_notification_captures_a_flight_record() {
+        let stops = || crate::pool_flight_record::tests::FATAL_STOPS.take();
+        let _ = stops();
+        let fence = FatalLocalAuthorityFence::new();
+        fence.close("record_first");
+        fence.close("record_second");
+        assert_eq!(stops(), ["record_first"]);
+        FatalLocalAuthorityFence::new().close_for_process_shutdown();
+        assert!(stops().is_empty(), "a coordinated shutdown is not fatal");
     }
 
     #[tokio::test(start_paused = true)]

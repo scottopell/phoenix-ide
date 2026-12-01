@@ -194,14 +194,12 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
   const closeUnavailableReason = closeAction?.availability === 'unavailable'
     ? ({
         history: 'This conversation is already in History',
-        active_close_attempt: 'Close is already in progress',
         awaiting_task_approval: 'Resolve the pending task approval before closing',
         awaiting_continuation: 'Resolve the pending continuation before closing',
         handed_off_without_continuation: 'Complete the continuation handoff before closing',
       } as const)[closeAction.reason]
     : undefined;
-  const canRename = !!onProductConversationRename && row.lifecycle.state === 'open'
-    && !(closeAction?.availability === 'unavailable' && closeAction.reason === 'active_close_attempt');
+  const canRename = !!onProductConversationRename && row.lifecycle.state === 'open';
   const canDelete = !!onProductConversationDelete && row.lifecycle.state === 'history';
   return (
     <li

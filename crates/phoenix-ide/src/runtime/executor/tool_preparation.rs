@@ -129,7 +129,9 @@ struct PreparationRead<P>(JoinHandle<Result<P, String>>);
 
 impl<P: Send + 'static> PreparationRead<P> {
     fn spawn(read: impl Future<Output = Result<P, String>> + Send + 'static) -> Self {
-        Self(tokio::spawn(read.in_current_span()))
+        Self(tokio::spawn(
+            phoenix_db::operation("tool_preparation", read).in_current_span(),
+        ))
     }
 
     /// The outcome, if the read has already produced one.

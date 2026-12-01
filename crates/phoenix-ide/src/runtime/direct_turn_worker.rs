@@ -676,14 +676,6 @@ impl TerminalObligationDispatcher for ProductionDirectTurnDispatcher {
             .manager
             .complete_database_terminal_recovery(conversation_id, recovery)
             .await;
-        if let Err(error) = self
-            .addressed
-            .manager
-            .resume_pending_close_settlements()
-            .await
-        {
-            tracing::error!(%error, %conversation_id, "failed to re-evaluate Close settlement after direct-turn terminal recovery");
-        }
         Ok(outcome)
     }
 }
