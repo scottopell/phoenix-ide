@@ -79,7 +79,7 @@ mechanism is mostly plumbing.
    to-end.
 4. **Hard-delete cascade** — wire `cascade_tmux_on_delete` into the
    bedrock hard-delete handler per REQ-BED-032, alongside the bash handle
-   cascade and projects worktree cleanup. Direct function call; no
+   cascade. Direct function call; no
    event-bus / subscriber pattern.
 5. **Terminal attach branching** — `build_pty_exec_argv` switches between
    `tmux attach` and `$SHELL -i`. Single-attach constraint preserved.
@@ -103,7 +103,7 @@ implementation is unblocked.
 | **REQ-TMUX-004:** In-App Terminal Auto-Attaches When Tmux Available | ✅ Complete | `crates/phoenix-ide/src/terminal/spawn.rs:3,27,51,283`; argv branching done before fork; outer-tmux nesting refusal handled |
 | **REQ-TMUX-005:** Server Survives Phoenix Process Restart | ✅ Complete | Probe-based reattach in `tools/tmux/probe.rs`; reused on operation per `terminal/ws.rs:319-322` |
 | **REQ-TMUX-006:** Stale Socket Detection (System Reboot Recovery) | ✅ Complete | `tools/tmux/probe.rs:3` (DeadSocket path); silent unlink + respawn |
-| **REQ-TMUX-007:** Server Termination on Conversation Hard-Delete | ✅ Complete | `runtime.rs:511-515` exposes registry to bedrock cascade; wired alongside bash + projects per REQ-BED-032 |
+| **REQ-TMUX-007:** Server Termination on Conversation Hard-Delete | ✅ Complete | `runtime.rs:511-515` exposes registry to bedrock cascade; wired alongside bash per REQ-BED-032 |
 | **REQ-TMUX-008:** Conversation Soft-State Does Not Affect Server | ✅ Complete | Implicit (no soft-delete hook exists for tmux registry); soft-archive paths in `runtime.rs` do not touch `tmux_registry` |
 | **REQ-TMUX-009:** Tool Description Communicates Two-Tier Persistence Model | ✅ Complete | Tool description text at `tools.rs:326` (referenced by `tools/tmux.rs:3`) |
 | **REQ-TMUX-010:** Tool Cancellation and Output Limits | ✅ Complete | `tools/tmux/invoke.rs:6-18,53` — timeout default + max, middle-truncate at 128 KB |

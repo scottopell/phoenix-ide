@@ -3775,7 +3775,7 @@ rule UserHardDeletesConversationRule {
         --
         -- Each cascade step (2-4) logs failures at WARN with structured
         -- fields sufficient for manual cleanup (pids, socket paths) and
-        -- continues. Worktrees and branches are never touched. Phoenix does NOT attempt
+        -- continues. This cascade never touches worktrees or branches. Phoenix does NOT attempt
         -- automatic recovery on subsequent startup; orphans created by
         -- failed cleanup are the operator's problem (deliberate v1 scope
         -- decision — see REQ-BED-032 rationale).

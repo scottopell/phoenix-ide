@@ -7235,8 +7235,7 @@ pub(super) async fn reopen_bash_after_failed_lifecycle_mutation(
 /// continuation that inherits the same scope, or a live sibling (e.g. a
 /// Work-mode sub-agent sharing its parent's scope, or vice versa). When the
 /// last live conversation on the scope is the one being deleted, every
-/// cascade tears down. Projects retains a conv-shaped API: it inspects
-/// `conv.conv_mode` for the branch/worktree mode discriminant.
+/// cascade tears down.
 pub(crate) async fn run_runtime_resource_cleanup_cascade(
     runtime: &crate::runtime::RuntimeManager,
     conv: &crate::db::Conversation,

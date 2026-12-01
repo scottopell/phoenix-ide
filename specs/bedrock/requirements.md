@@ -1508,7 +1508,9 @@ following sequence of direct calls in order:
 6. Broadcast `ConversationHardDeleted` for UI consumers
 
 THE SYSTEM SHALL NOT remove a worktree, Git worktree registration, or branch
-during permanent Delete or sub-agent terminal cleanup
+during permanent Delete of a History conversation or sub-agent terminal cleanup.
+Deleting a conversation whose creation never finished runs the creation
+compensation of REQ-DWF-CREATE-004 instead of this cascade
 
 THE handler SHALL invoke each cascade step on its own; there is no
 event bus, no subscriber registration, and no dynamic dispatch. The
@@ -1547,7 +1549,8 @@ cleanup runs synchronously inside the handler.
 
 **Rationale:** Bash handles live in-process; tmux servers live outside
 Phoenix. Worktrees can hold work that exists nowhere else, so only Close,
-which inspects before removing, removes them (REQ-WL-002b). Without an explicit hard-delete cascade, deleting a
+which inspects before removing, removes those of an established conversation
+(REQ-WL-002b). Without an explicit hard-delete cascade, deleting a
 conversation aggregate leaves these resources orphaned: the OS-visible processes
 keep running, socket files accumulate in `~/.phoenix-ide/tmux-sockets/`. A direct-call orchestrator in the hard-delete
 handler is the simplest shape that satisfies the cleanup contract — a

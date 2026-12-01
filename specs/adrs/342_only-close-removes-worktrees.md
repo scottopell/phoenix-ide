@@ -20,7 +20,7 @@ Choose option 3. The shared cascade stops processes and closes the tmux, termina
 
 ## Consequences
 
-- A worktree still present when its conversation is deleted stays on disk and registered with Git until the user removes it. About lists it as leftover.
+- A worktree still present when its conversation is deleted stays on disk and registered with Git until the user removes it. About counts its bytes; without a conversation row it does not list the path.
 - Creation still rolls back the worktree of its own failed attempt, and Close still removes worktrees it has inspected.
 
 ## References
