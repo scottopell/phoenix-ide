@@ -272,8 +272,6 @@ mod tests {
             .read_state
     }
 
-    const OPEN_STEPS_PER_CLOSED: u64 = 45;
-
     async fn product_with_output(db: &Database, name: &str) -> ProductConversationId {
         let conversation = db
             .create_conversation(name, name, "/tmp", true, None, None)
@@ -515,9 +513,19 @@ mod tests {
     #[tokio::test]
     async fn the_open_scope_leaves_out_closed_products_and_keeps_the_coordinator() {
         let db = Database::open_in_memory().await.unwrap();
-        db.get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+        let coordinator = db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
             .await
             .unwrap();
+        db.add_message(
+            "coordinator-output",
+            &coordinator.id,
+            &MessageContent::agent(vec![ContentBlock::text("output")]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let mut products = Vec::new();
         for name in ["open", "closed", "closed-marked"] {
             products.push(product_with_output(&db, name).await);
@@ -533,11 +541,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(open.len(), 2);
-        assert!(open
-            .iter()
-            .any(|entry| entry.kind == ProductConversationKind::Coordinator));
         let new_activity =
             ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity);
+        assert!(open
+            .iter()
+            .any(|entry| entry.kind == ProductConversationKind::Coordinator
+                && entry.read_state == new_activity));
         assert!(open
             .iter()
             .any(|entry| entry.product_conversation_id == products[0]
@@ -573,28 +582,68 @@ mod tests {
         assert_eq!(db.count_history_product_conversations().await.unwrap(), 1);
     }
 
-    /// A closed product may cost its index entries, not a transcript lookup.
+    /// Reading any message costs over `LOOKUP` steps here, so a lookup cannot
+    /// hide among the few steps a closed product's index entries cost.
     #[tokio::test]
     async fn the_open_scope_looks_up_no_latest_message_of_a_closed_product() {
         const CLOSED: u64 = 40;
+        const LOOKUP: u64 = 1_000;
         let db = Database::open_in_memory().await.unwrap();
+        assert_eq!(db.pool().options().get_max_connections(), 1);
         db.get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
             .await
             .unwrap();
         product_with_output(&db, "open").await;
-        let [open_before, all_before] = scope_steps(&db).await;
+        let mut closed = Vec::new();
         for index in 0..CLOSED {
-            let product = product_with_output(&db, &format!("closed-{index}")).await;
-            close(&db, &product).await;
+            closed.push(product_with_output(&db, &format!("closed-{index}")).await);
         }
-        let [open_after, all_after] = scope_steps(&db).await;
-        let per_closed = [
-            (open_after - open_before) / CLOSED,
-            (all_after - all_before) / CLOSED,
-        ];
-        println!("steps per closed product, open and all: {per_closed:?}");
-        assert!(per_closed[0] <= OPEN_STEPS_PER_CLOSED, "{per_closed:?}");
-        assert!(per_closed[1] > OPEN_STEPS_PER_CLOSED, "{per_closed:?}");
+        sqlx::query(
+            "CREATE TEMP VIEW messages AS
+             SELECT stored.* FROM main.messages stored
+             WHERE (WITH RECURSIVE n(i) AS (
+                        VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 400
+                    )
+                    SELECT count(*) FROM n WHERE i <> -stored.sequence_id) > 0",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let before = scope_steps(&db).await;
+        for product in &closed {
+            close(&db, product).await;
+        }
+        let after = scope_steps(&db).await;
+        println!("open and all, before and after closing: {before:?} {after:?}");
+        assert!(before[0] > CLOSED * LOOKUP, "{before:?}");
+        assert!(after[1] > CLOSED * LOOKUP, "{after:?}");
+        assert!(
+            after[0] + CLOSED * LOOKUP < before[0],
+            "{before:?} {after:?}"
+        );
+        let with_messages = after[0];
+        for product in &closed {
+            sqlx::query(
+                "DELETE FROM product_conversation_read_state WHERE product_conversation_id = ?1",
+            )
+            .bind(product.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "DELETE FROM main.messages WHERE conversation_id IN
+                         (SELECT id FROM conversations WHERE product_conversation_id = ?1)",
+            )
+            .bind(product.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let without_messages = scope_steps(&db).await[0];
+        assert!(
+            with_messages.abs_diff(without_messages) < LOOKUP,
+            "a closed product's messages were read: {with_messages} {without_messages}"
+        );
     }
 
     #[tokio::test]
