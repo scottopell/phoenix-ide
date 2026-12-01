@@ -664,7 +664,6 @@ struct PhoenixAPI: Sendable {
     /// `URLSession.bytes` returns with the first byte of the body, not with the
     /// headers: a conversation's stream starts with its snapshot, the events
     /// stream with a keep-alive after 15 s.
-    static let streamOpenDeadline: TimeInterval = 20
     static let eventStreamOpenDeadline: TimeInterval = 25
 
     /// Requests from now on use new connections: the network has changed, or may have
@@ -718,7 +717,8 @@ struct PhoenixAPI: Sendable {
     ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         var req = try request(path: "api/conversations/\(conversationId)/stream")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 45
+        // Also the limit between bytes once it streams, so not below that one.
+        req.timeoutInterval = max(45, deadline)
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, response) = try await openBytes(for: req, within: deadline)

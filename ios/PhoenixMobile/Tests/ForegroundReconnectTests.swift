@@ -171,7 +171,7 @@ final class ForegroundReconnectTests: XCTestCase {
     /// The stream is accepted and never answered.
     func testReconnectNowLeavesAnUnansweredAttempt() async throws {
         let session = try await open()
-        session.setOpenDeadlineForTesting(3_600)
+        session.setFirstOpenDeadlineForTesting(3_600)
         model.backgrounded()
         server.forget()
         server.stalls = 1
@@ -182,22 +182,44 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("live") { session.showsLatest }
     }
 
-    func testAnUnansweredAttemptEndsByItself() async throws {
+    /// A snapshot can take longer than the first attempt waits, on every return.
+    func testLaterAttemptsTakeLongerAndOnlyASnapshotStartsItOver() async throws {
         let session = try await open()
-        session.setOpenDeadlineForTesting(0.5)
+        session.setFirstOpenDeadlineForTesting(0.5)
         model.backgrounded()
-        server.stalls = 2
+        server.stalls = 4
         server.forget()
         model.foregrounded()
+        await eventually("the second timed out") { session.grownDeadline == 2 }
+        XCTAssertEqual(server.count("/stream"), 2)
+        // Not a return, nor the short attempt it starts with.
+        model.backgrounded()
+        model.foregrounded()
+        await eventually("the short one timed out") {
+            if case .waitingToRetry = session.connection { return true } else { return false }
+        }
+        XCTAssertEqual(session.grownDeadline, 2)
+        session.reconnectNow()
+        XCTAssertEqual(session.grownDeadline, 2)
         await eventually("live") { session.showsLatest }
-        XCTAssertEqual(server.count("/stream"), 3)
+        XCTAssertEqual(session.grownDeadline, 1)
+    }
+
+    /// The first attempt is too short for it, the next is not.
+    func testASlowSnapshotIsReached() async throws {
+        let session = try await open()
+        session.setFirstOpenDeadlineForTesting(1)
+        model.backgrounded()
+        server.snapshotDelay = 1.5
+        model.foregrounded()
+        await eventually("live") { session.showsLatest }
     }
 
     /// Left on one network, home on another: the attempt that is stuck on the first
     /// ends, and nothing it waited for is waited for again.
     func testAReturnAndAMoveEachLeaveAnAttemptThatIsStuck() async throws {
         let session = try await open()
-        session.setOpenDeadlineForTesting(3_600)
+        session.setFirstOpenDeadlineForTesting(3_600)
         model.connectivity.setInterfaceForTesting("pdp_ip0")
         model.backgrounded()
         server.stalls = 1
@@ -227,6 +249,7 @@ private final class StreamServer: @unchecked Sendable {
     private var storedHoldsList = false
     private var heldLists: [NWConnection] = []
     private var storedStalls = 0
+    private var storedDelay = 0.0
     private var storedAnswersEvents = false
     private var storedListStatus = "200 OK"
 
@@ -244,6 +267,11 @@ private final class StreamServer: @unchecked Sendable {
     var answersEvents: Bool {
         get { lock.withLock { storedAnswersEvents } }
         set { lock.withLock { storedAnswersEvents = newValue } }
+    }
+
+    var snapshotDelay: Double {
+        get { lock.withLock { storedDelay } }
+        set { lock.withLock { storedDelay = newValue } }
     }
 
     var listStatus: String {
@@ -317,7 +345,8 @@ private final class StreamServer: @unchecked Sendable {
             }
             if stalls { return }
             let start = #"{"type":"init","sequence_id":1,"conversation":{"id":"X"},"messages":[],"agent_working":false,"presentation_mode":"idle","last_sequence_id":1,"pending_anchor_sequence_id":1,"pending_events":[],"pending_truncated":false}"#
-            send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: init\ndata: \(start)\n\n")
+            let delay = snapshotDelay
+            queue.asyncAfter(deadline: .now() + delay) { self.send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: init\ndata: \(start)\n\n") }
         } else if request == "GET /api/product-conversations" {
             let status: String = lock.withLock {
                 if storedHoldsList { heldLists.append(connection) }

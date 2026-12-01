@@ -62,7 +62,14 @@ final class ConversationSession {
     /// of one entry (resending a *different* entry is always safe).
     private var inFlight: Set<String> = []
     private var retryDelay: TimeInterval = 1
-    private var openDeadline = PhoenixAPI.streamOpenDeadline
+    /// How long an attempt may take until the first byte of its snapshot, which the
+    /// server sends when it has read the transcript: until then a slow snapshot and a
+    /// dead network look the same. The first attempt after a return, a move or a tap
+    /// is short, since what it left may have been dead. Those after it use the grown
+    /// deadline, which only a snapshot resets, so that a slow one is reached.
+    static let firstOpenDeadline: TimeInterval = 20
+    private var firstDeadline = ConversationSession.firstOpenDeadline
+    private(set) var grownDeadline = ConversationSession.firstOpenDeadline * 2
     private var onConversationUpdate: ((Conversation) -> Void)?
     private var onHardDeleted: (String) -> Void
     private var viewIsActive = false
@@ -281,7 +288,10 @@ final class ConversationSession {
     }
 
     #if DEBUG
-    func setOpenDeadlineForTesting(_ deadline: TimeInterval) { openDeadline = deadline }
+    func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval) {
+        firstDeadline = deadline
+        grownDeadline = deadline * 2
+    }
     #endif
 
     private func restartReading() {
@@ -593,6 +603,7 @@ final class ConversationSession {
 
     private func streamLoop() async {
         retryDelay = 1
+        var isFirstAttempt = true
         while !Task.isCancelled {
             if !connectivity.isOnline {
                 connection = .offline
@@ -604,10 +615,11 @@ final class ConversationSession {
             }
 
             connection = .connecting
+            let deadline = isFirstAttempt ? firstDeadline : grownDeadline
             do {
                 let (bytes, _) = try await api.openStream(
                     conversationId: conversationId,
-                    within: openDeadline)
+                    within: deadline)
                 defer { bytes.task.cancel() }
                 if Task.isCancelled { return }
                 connection = .live
@@ -619,6 +631,10 @@ final class ConversationSession {
                 // promptly — the next init resyncs any missed state.
             } catch let error as APIError {
                 if Task.isCancelled { return }
+                if !isFirstAttempt, case .transport(let cause as URLError) = error,
+                   cause.code == .timedOut {
+                    grownDeadline = min(grownDeadline * 2, 90)
+                }
                 if error.isNotFound {
                     handleHardDeletion()
                     return
@@ -641,6 +657,7 @@ final class ConversationSession {
             // The events also end when this loop is cancelled, and the
             // connection is then its successor's to report.
             if Task.isCancelled { return }
+            isFirstAttempt = false
             persistSnapshot()
             let jitter = Double.random(in: 0...0.3) * retryDelay
             connection = .waitingToRetry(nextAttempt: Date().addingTimeInterval(retryDelay + jitter))
@@ -665,6 +682,7 @@ final class ConversationSession {
         switch event {
         case .initSnapshot(let snap):
             retryDelay = 1
+            grownDeadline = firstDeadline * 2
             let previousSequenceFloor = lastSequenceId
             let generationMatches = transcriptGeneration == snap.transcriptGeneration
             let mustReplayFromAnchor = replayFromPendingAnchor
