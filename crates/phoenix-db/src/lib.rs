@@ -13529,17 +13529,25 @@ impl Database {
     ) -> DbResult<()> {
         use phoenix_core::domain::llm_types::ContentBlock;
 
+        let full_pass = orphan_repair_full_pass_due(
+            self.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
+                .await?
+                .as_deref(),
+            *now,
+        );
         let targets = self.orphan_tool_repair_targets().await?;
         step.count("conversations", targets.len());
+        step.count("full_pass", usize::from(full_pass));
         let mut scanned_messages = 0_usize;
         for (scanned, (conv_id, terminal_state, terminal_cause, terminal_at)) in
             targets.into_iter().enumerate()
         {
-            // Get all messages for this conversation in order
-            let messages: Vec<OrphanToolHistoryRow> = sqlx::query_as(
+            let messages: Vec<OrphanToolHistoryRow> = sqlx::query_as(if full_pass {
                 "SELECT message_id, sequence_id, message_type, content, created_at
-                 FROM messages WHERE conversation_id = ?1 ORDER BY sequence_id ASC",
-            )
+                 FROM messages WHERE conversation_id = ?1 ORDER BY sequence_id ASC"
+            } else {
+                NEWEST_ROUND_SQL
+            })
             .bind(&conv_id)
             .fetch_all(&self.pool)
             .await?;
@@ -13623,6 +13631,13 @@ impl Database {
             }
             step.count("conversations_scanned", scanned + 1);
             step.count("messages_scanned", scanned_messages);
+        }
+        if full_pass {
+            self.set_app_setting(
+                ORPHAN_REPAIR_FULL_PASS_KEY,
+                &format!("{ORPHAN_REPAIR_FULL_PASS_VERSION} {}", now.to_rfc3339()),
+            )
+            .await?;
         }
 
         Ok(())
@@ -16313,6 +16328,34 @@ impl MaterializedToolResult<'_> {
             Self::Interrupted(result) => result,
         }
     }
+}
+
+const ORPHAN_REPAIR_FULL_PASS_KEY: &str = "orphan_tool_repair_full_pass";
+const ORPHAN_REPAIR_FULL_PASS_VERSION: &str = "v1";
+const ORPHAN_REPAIR_FULL_PASS_PERIOD: chrono::Duration = chrono::Duration::days(30);
+
+/// The newest agent message of a conversation and everything after it.
+const NEWEST_ROUND_SQL: &str = "SELECT message_id, sequence_id, message_type, content, created_at
+     FROM messages
+     WHERE conversation_id = ?1 AND sequence_id >= (
+         SELECT sequence_id FROM messages
+         WHERE conversation_id = ?1 AND message_type = 'agent'
+         ORDER BY sequence_id DESC LIMIT 1
+     )
+     ORDER BY sequence_id ASC";
+
+/// Whether startup must read whole histories rather than newest rounds: no pass
+/// of this version is recorded, or the recorded one is not recent.
+fn orphan_repair_full_pass_due(recorded: Option<&str>, now: DateTime<Utc>) -> bool {
+    let Some((ORPHAN_REPAIR_FULL_PASS_VERSION, at)) =
+        recorded.and_then(|value| value.split_once(' '))
+    else {
+        return true;
+    };
+    DateTime::parse_from_rfc3339(at).map_or(true, |at| {
+        let age = now.signed_duration_since(at);
+        age < chrono::Duration::zero() || age >= ORPHAN_REPAIR_FULL_PASS_PERIOD
+    })
 }
 
 type OrphanToolRepairTarget = (String, Option<String>, Option<String>, Option<i64>);
@@ -26011,6 +26054,217 @@ mod tests {
             assert_eq!(priority, phoenix_core::task_source::Priority::P1);
             assert_eq!(plan, "Step 1: read code\nStep 2: fix bug");
         }
+    }
+
+    async fn orphan_fixture(name: &str, db: &Database, shape: &[&str]) {
+        use phoenix_core::domain::llm_types::ContentBlock;
+        db.create_conversation(name, name, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        for (index, message) in shape.iter().enumerate() {
+            let content = match message.split_once(':') {
+                Some(("call", ids)) => MessageContent::agent(
+                    ids.split(',')
+                        .map(|id| ContentBlock::tool_use(id, "bash", serde_json::json!({})))
+                        .collect(),
+                ),
+                Some(("result", id)) => MessageContent::tool(id, "done", false),
+                Some(("say", text)) => MessageContent::agent(vec![ContentBlock::text(text)]),
+                _ => MessageContent::user(*message),
+            };
+            db.add_message(&format!("{name}-{index}"), name, &content, None, None)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn repaired(db: &Database, name: &str) -> Vec<String> {
+        db.get_messages(name)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|row| match &row.content {
+                MessageContent::Tool(result) if result.content().contains("interrupted") => {
+                    Some(result.tool_use_id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn record_full_pass(db: &Database, at: DateTime<Utc>) {
+        db.set_app_setting(
+            ORPHAN_REPAIR_FULL_PASS_KEY,
+            &format!("{ORPHAN_REPAIR_FULL_PASS_VERSION} {}", at.to_rfc3339()),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn a_full_orphan_pass_is_due_unless_a_recent_one_is_recorded() {
+        let now = Utc::now();
+        let at = |age: chrono::Duration| format!("v1 {}", (now - age).to_rfc3339());
+        let day = chrono::Duration::days;
+        for (recorded, due) in [
+            (None, true),
+            (Some(String::new()), true),
+            (Some("v1".into()), true),
+            (Some("v1 yesterday".into()), true),
+            (Some(at(day(0)).replace("v1", "v0")), true),
+            (Some(at(day(-1))), true),
+            (Some(at(day(30))), true),
+            (Some(at(day(29))), false),
+            (Some(at(day(0))), false),
+        ] {
+            assert_eq!(
+                orphan_repair_full_pass_due(recorded.as_deref(), now),
+                due,
+                "{recorded:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_orphan_pass_reads_whole_histories_and_is_recorded() {
+        let db = Database::open_in_memory().await.unwrap();
+        orphan_fixture("buried", &db, &["go", "call:a", "say:later"]).await;
+        db.reset_all_to_idle().await.unwrap();
+        assert_eq!(repaired(&db, "buried").await, ["a"]);
+        let recorded = db
+            .get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
+            .await
+            .unwrap();
+        assert!(!orphan_repair_full_pass_due(
+            recorded.as_deref(),
+            Utc::now()
+        ));
+
+        orphan_fixture("late", &db, &["go", "call:b", "say:later"]).await;
+        db.reset_all_to_idle().await.unwrap();
+        assert!(repaired(&db, "late").await.is_empty());
+        assert_eq!(
+            db.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
+                .await
+                .unwrap(),
+            recorded,
+            "a newest-round pass must not count as a full one"
+        );
+
+        record_full_pass(&db, Utc::now() - ORPHAN_REPAIR_FULL_PASS_PERIOD).await;
+        db.reset_all_to_idle().await.unwrap();
+        assert_eq!(repaired(&db, "late").await, ["b"]);
+    }
+
+    #[tokio::test]
+    async fn a_newest_round_orphan_pass_repairs_every_shape_of_the_newest_round() {
+        let db = Database::open_in_memory().await.unwrap();
+        record_full_pass(&db, Utc::now()).await;
+        for (name, shape, expected) in [
+            ("open", &["go", "call:a"][..], &["a"][..]),
+            ("steered", &["go", "call:a", "also"], &["a"]),
+            ("parallel", &["go", "call:a,b,c", "result:b"], &["a", "c"]),
+            (
+                "parallel-steered",
+                &["go", "call:a,b", "also", "result:a", "more"],
+                &["b"],
+            ),
+            (
+                "second-round",
+                &["go", "call:a", "result:a", "call:b"],
+                &["b"],
+            ),
+            ("same-id", &["go", "call:a", "result:a", "call:a"], &["a"]),
+            ("answered", &["go", "call:a", "result:a"], &[]),
+            ("said", &["go", "call:a", "result:a", "say:done"], &[]),
+            ("no-agent", &["go"], &[]),
+        ] {
+            orphan_fixture(name, &db, shape).await;
+            let before = db.get_messages(name).await.unwrap();
+            db.reset_all_to_idle().await.unwrap();
+            assert_eq!(repaired(&db, name).await, expected, "{name}");
+            let after = db.get_messages(name).await.unwrap();
+            assert_eq!(after.len(), before.len() + expected.len(), "{name}");
+            assert!(
+                after
+                    .windows(2)
+                    .all(|pair| pair[0].sequence_id < pair[1].sequence_id),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_full_orphan_pass_is_not_recorded() {
+        let db = Database::open_in_memory().await.unwrap();
+        orphan_fixture("open", &db, &["go", "call:a"]).await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_repair BEFORE INSERT ON messages
+             WHEN NEW.message_type = 'tool' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(db.reset_all_to_idle().await.is_err());
+        assert_eq!(
+            db.get_app_setting(ORPHAN_REPAIR_FULL_PASS_KEY)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newest_round_orphan_pass_does_not_grow_with_history() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const ROUNDS: u64 = 200;
+        let db = Database::open_in_memory().await.unwrap();
+        assert_eq!(db.pool().options().get_max_connections(), 1);
+        orphan_fixture("long", &db, &["go", "call:a", "result:a"]).await;
+        let steps = async |at: DateTime<Utc>| {
+            record_full_pass(&db, at).await;
+            let steps = std::sync::Arc::new(AtomicU64::new(0));
+            let observed = std::sync::Arc::clone(&steps);
+            {
+                let mut connection = db.pool().acquire().await.unwrap();
+                connection
+                    .lock_handle()
+                    .await
+                    .unwrap()
+                    .set_progress_handler(1, move || {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        true
+                    });
+            }
+            db.repair_orphaned_tool_use(&Utc::now(), &StartupObserver::disabled().step("test"))
+                .await
+                .unwrap();
+            let mut connection = db.pool().acquire().await.unwrap();
+            connection
+                .lock_handle()
+                .await
+                .unwrap()
+                .remove_progress_handler();
+            steps.load(Ordering::Relaxed)
+        };
+        let before = steps(Utc::now()).await;
+        for round in 0..ROUNDS {
+            for (kind, content) in [
+                ("agent", MessageContent::agent(vec![])),
+                (
+                    "tool",
+                    MessageContent::tool(format!("r{round}"), "done", false),
+                ),
+            ] {
+                db.add_message(&format!("{kind}-{round}"), "long", &content, None, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let after = steps(Utc::now()).await;
+        assert!(after <= before + ROUNDS, "{before} then {after} steps");
+        let full = steps(Utc::now() - ORPHAN_REPAIR_FULL_PASS_PERIOD).await;
+        assert!(full > after + ROUNDS * 5, "{after} against a full {full}");
     }
 
     #[tokio::test]
