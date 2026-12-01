@@ -61,16 +61,16 @@ const formatTaskApprovalContextPercent = (used: number, max: number): string => 
   return `${Math.round(percent)}%`;
 };
 
-type TaskApprovalContextRecommendation = 'continue-here' | 'new-conversation' | 'either';
+type TaskApprovalContextRecommendation = 'continue-here' | 'compact' | 'either';
 
 function getTaskApprovalContextRecommendation(percent: number): {
   kind: TaskApprovalContextRecommendation;
   label: string;
 } {
-  if (percent < 60) return { kind: 'continue-here', label: 'Continue here recommended' };
+  if (percent < 60) return { kind: 'continue-here', label: 'Continue recommended' };
   if (percent < 82) return { kind: 'either', label: 'Either path is fine' };
-  if (percent < 94) return { kind: 'new-conversation', label: 'Start in new conversation recommended' };
-  return { kind: 'new-conversation', label: 'Start in new conversation strongly recommended' };
+  if (percent < 94) return { kind: 'compact', label: 'Compact and continue recommended' };
+  return { kind: 'compact', label: 'Compact and continue strongly recommended' };
 }
 
 export interface TaskApprovalReaderProps {
@@ -792,7 +792,7 @@ export function TaskApprovalReader({
             {contextRecommendation.label}
           </span>
           <span className="task-approval-context-cue__hint">
-            Continue here keeps this discussion; Start in new conversation starts a summarized continuation.
+            Continue keeps this discussion; Compact and continue starts fresh from a summary. Both stay in this workspace.
           </span>
         </div>
       )}
@@ -837,7 +837,7 @@ export function TaskApprovalReader({
             .join(' ')}
           disabled={!mutationEnabled || approvingHandoff !== null}
           onClick={() => handleApprove('continue_in_current_conversation')}
-          aria-label="Continue here"
+          aria-label="Continue"
         >
           {approvingHandoff === 'continue_in_current_conversation' ? (
             <>
@@ -847,8 +847,8 @@ export function TaskApprovalReader({
           ) : (
             <>
               <Check size={18} />
-              <span className="task-approval-btn-label-full">Continue here</span>
-              <span className="task-approval-btn-label-compact">Continue here</span>
+              <span className="task-approval-btn-label-full">Continue</span>
+              <span className="task-approval-btn-label-compact">Continue</span>
             </>
           )}
         </button>
@@ -857,15 +857,15 @@ export function TaskApprovalReader({
             'task-approval-btn',
             'task-approval-btn--approve',
             hasUnsentNotes && 'task-approval-btn--subdued',
-            !hasUnsentNotes && contextRecommendation?.kind === 'new-conversation' && 'task-approval-btn--recommended-decision',
+            !hasUnsentNotes && contextRecommendation?.kind === 'compact' && 'task-approval-btn--recommended-decision',
           ]
             .filter(Boolean)
             .join(' ')}
           disabled={!mutationEnabled || approvingHandoff !== null}
-          onClick={() => handleApprove('start_fresh_work_conversation')}
-          aria-label="Start in new conversation"
+          onClick={() => handleApprove('compact_and_continue')}
+          aria-label="Compact and continue"
         >
-          {approvingHandoff === 'start_fresh_work_conversation' ? (
+          {approvingHandoff === 'compact_and_continue' ? (
             <>
               <Loader2 size={18} className="spinning" />
               Approving...
@@ -873,8 +873,8 @@ export function TaskApprovalReader({
           ) : (
             <>
               <Check size={18} />
-              <span className="task-approval-btn-label-full">Start in new conversation</span>
-              <span className="task-approval-btn-label-compact">Start in new conversation</span>
+              <span className="task-approval-btn-label-full">Compact and continue</span>
+              <span className="task-approval-btn-label-compact">Compact and continue</span>
             </>
           )}
         </button>

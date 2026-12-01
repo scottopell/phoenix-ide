@@ -1017,6 +1017,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "question_resolutions",
         sql: include_str!("migrations/question_resolutions.sql"),
     },
+    Migration {
+        version: 195,
+        name: "approval_continuation_requests",
+        sql: include_str!("migrations/approval_continuation_requests.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -16999,6 +17004,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (195, "approval_continuation_requests"),
             (194, "question_resolutions"),
             (193, "sub_agent_task_origin"),
             (192, "native_close_captured_retry_writer_observations"),

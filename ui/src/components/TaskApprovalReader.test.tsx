@@ -40,8 +40,8 @@ describe('TaskApprovalReader markdown rendering', () => {
 
     expect(screen.getByText('Visible context.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Discard task' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Continue here' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Start in new conversation' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Compact and continue' })).toBeDisabled();
     expect(screen.getByRole('button', { name: /Request changes/ })).toBeDisabled();
     expect(onApprove).not.toHaveBeenCalled();
     expect(onReject).not.toHaveBeenCalled();
@@ -98,8 +98,8 @@ describe('TaskApprovalReader feedback action emphasis', () => {
     const buttons = toolbarButtons();
     expect(buttons.map((button) => button.getAttribute('aria-label'))).toEqual([
       'Request changes (0)',
-      'Continue here',
-      'Start in new conversation',
+      'Continue',
+      'Compact and continue',
     ]);
     expect(screen.getByRole('button', { name: 'Discard task' })).toHaveClass('task-approval-header-discard');
 
@@ -131,8 +131,8 @@ describe('TaskApprovalReader feedback action emphasis', () => {
     const buttons = toolbarButtons();
     expect(buttons.map((button) => button.getAttribute('aria-label'))).toEqual([
       'Request changes (1)',
-      'Continue here',
-      'Start in new conversation',
+      'Continue',
+      'Compact and continue',
     ]);
 
     expect(buttons[0]).toBeEnabled();
@@ -157,8 +157,8 @@ describe('TaskApprovalReader feedback action emphasis', () => {
 
     expect(screen.getByText('Context')).toBeInTheDocument();
     expect(screen.getByText('48% used')).toBeInTheDocument();
-    expect(screen.getByText('Continue here recommended')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Continue here' }))
+    expect(screen.getByText('Continue recommended')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Continue' }))
       .toHaveClass('task-approval-btn--recommended-decision');
   });
 
@@ -170,7 +170,7 @@ describe('TaskApprovalReader feedback action emphasis', () => {
 
     const continueCue = container.querySelector('.task-approval-context-cue--continue-here');
     expect(continueCue).not.toBeNull();
-    expect(continueCue?.querySelector('.task-approval-context-cue__recommendation')).toHaveTextContent('Continue here recommended');
+    expect(continueCue?.querySelector('.task-approval-context-cue__recommendation')).toHaveTextContent('Continue recommended');
 
     rerender(
       <TaskApprovalReader
@@ -185,20 +185,20 @@ describe('TaskApprovalReader feedback action emphasis', () => {
       />
     );
 
-    const newConversationCue = container.querySelector('.task-approval-context-cue--new-conversation');
+    const newConversationCue = container.querySelector('.task-approval-context-cue--compact');
     expect(newConversationCue).not.toBeNull();
-    expect(newConversationCue?.querySelector('.task-approval-context-cue__recommendation')).toHaveTextContent('Start in new conversation recommended');
+    expect(newConversationCue?.querySelector('.task-approval-context-cue__recommendation')).toHaveTextContent('Compact and continue recommended');
   });
 
-  it('recommends a new chat when context pressure is high', () => {
+  it('recommends compaction when context pressure is high', () => {
     renderTaskApprovalReader('# Plan', vi.fn(), {
       contextWindowUsed: 176_000,
       modelContextWindow: 200_000,
     });
 
     expect(screen.getByText('88% used')).toBeInTheDocument();
-    expect(screen.getByText('Start in new conversation recommended')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start in new conversation' }))
+    expect(screen.getByText('Compact and continue recommended')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Compact and continue' }))
       .toHaveClass('task-approval-btn--recommended-decision');
   });
 
@@ -206,19 +206,25 @@ describe('TaskApprovalReader feedback action emphasis', () => {
     const onApprove = vi.fn();
     renderTaskApprovalReader(undefined, onApprove);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Continue here' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     expect(onApprove).toHaveBeenCalledWith('continue_in_current_conversation');
+  });
 
-    expect(screen.getByRole('button', { name: 'Start in new conversation' })).toBeInTheDocument();
+  it('calls onApprove with the compaction choice', () => {
+    const onApprove = vi.fn();
+    renderTaskApprovalReader(undefined, onApprove);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compact and continue' }));
+    expect(onApprove).toHaveBeenCalledExactlyOnceWith('compact_and_continue');
   });
 
   it('clears approving state and shows async approval errors', () => {
     const onApprove = vi.fn();
     const { rerender } = renderTaskApprovalReader(undefined, onApprove);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Continue here' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     expect(screen.getByText('Approving...')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start in new conversation' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Compact and continue' })).toBeDisabled();
 
     rerender(
       <TaskApprovalReader
@@ -234,8 +240,8 @@ describe('TaskApprovalReader feedback action emphasis', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('Target branch already exists');
     expect(screen.queryByText('Approving...')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Continue here' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Start in new conversation' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Compact and continue' })).toBeEnabled();
   });
 });
 
