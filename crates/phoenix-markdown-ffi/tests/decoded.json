@@ -398,5 +398,9 @@
 {"name":"unreferenced-note-in-item","next":10,"blocks":[["list",null,[["item",[["paragraph",["a",7,[]]],["paragraph",["[^1]: in item",8,[[9,13,"e",null]]]]]]]],["paragraph",["end",9,[]]]]},
 {"name":"unreferenced-note-with-list-first","next":10,"blocks":[["paragraph",["[^1]:",7,[]]],["list",null,[["item",[["paragraph",["item",8,[]]]]]]],["paragraph",["end",9,[]]]]},
 {"name":"unreferenced-note-that-refers","next":10,"blocks":[["paragraph",["[^a]: see[^b]",7,[]]],["paragraph",["[^b]: other",8,[]]],["paragraph",["end",9,[]]]]},
-{"name":"unreferenced-note-beside-referenced","next":11,"blocks":[["paragraph",["t1",7,[[1,2,"",1]]]],["paragraph",["[^a]: alone",8,[]]],["paragraph",["end",9,[]]],["footnotes",[[1,[["paragraph",["used",10,[]]]]]]]]}
+{"name":"unreferenced-note-beside-referenced","next":11,"blocks":[["paragraph",["t1",7,[[1,2,"",1]]]],["paragraph",["[^a]: alone",8,[]]],["paragraph",["end",9,[]]],["footnotes",[[1,[["paragraph",["used",10,[]]]]]]]]},
+{"name":"unreferenced-note-in-quote","next":10,"blocks":[["quote",[["paragraph",["a",7,[]]],["paragraph",["[^n]: b",8,[]]],["paragraph",["c",9,[]]]]]]},
+{"name":"unreferenced-note-first-in-quote","next":8,"blocks":[["quote",[["paragraph",["[^n]: b",7,[]]]]]]},
+{"name":"unreferenced-note-after-blocks-in-disclosure","next":11,"blocks":[["details","closed",["S",7,[]],[["paragraph",["a",8,[]]],["paragraph",["[^n]: b",9,[]]]]],["paragraph",["c",10,[]]]]},
+{"name":"reference-in-a-hidden-repeated-note","next":10,"blocks":[["paragraph",["t1",7,[[1,2,"",1]]]],["paragraph",["[^b]: z",8,[]]],["footnotes",[[1,[["paragraph",["x",9,[]]]]]]]]}
 ]

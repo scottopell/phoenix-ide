@@ -448,8 +448,8 @@ final class MarkdownLayoutTests: XCTestCase {
 
     func testForgettingWhatWasOpenedClosesIt() throws {
         let content = disclosure()
-        guard case .summary(let text, let open) = content.rows[1].kind else { return XCTFail("summary") }
-        let key = MarkdownExpansion.key(content.rows[1], text, messageID: "d-forget")
+        guard case .summary(_, let open) = content.rows[1].kind else { return XCTFail("summary") }
+        let key = MarkdownExpansion.key(content.rows[1], messageID: "d-forget")
         MarkdownExpansion.shared.set(key, open: true)
         XCTAssertTrue(MarkdownExpansion.shared.isOpen(key, by: open))
         MarkdownExpansion.shared.removeAll()
@@ -561,8 +561,8 @@ final class MarkdownLayoutTests: XCTestCase {
 
     func testOpeningIsKeptOutsideTheRow() throws {
         let content = disclosure()
-        guard case .summary(let text, _) = content.rows[1].kind else { return XCTFail("summary") }
-        let key = MarkdownExpansion.key(content.rows[1], text, messageID: "d-2")
+        guard case .summary = content.rows[1].kind else { return XCTFail("summary") }
+        let key = MarkdownExpansion.key(content.rows[1], messageID: "d-2")
         let shown = host(content, message: "d-2")
         MarkdownExpansion.shared.set(key, open: true)
         shown.settle()
@@ -579,8 +579,8 @@ final class MarkdownLayoutTests: XCTestCase {
         let one = "<details><summary>S</summary>b</details>"
         let content = content("\(one)\n\n<details><summary></summary>c</details>\n\n\(one)")
         let keys = content.rows.compactMap { row -> MarkdownExpansion.Key? in
-            guard case .summary(let text, _) = row.kind else { return nil }
-            return MarkdownExpansion.key(row, text, messageID: "d-4")
+            guard case .summary = row.kind else { return nil }
+            return MarkdownExpansion.key(row, messageID: "d-4")
         }
         XCTAssertEqual(Set(keys).count, 3)
     }

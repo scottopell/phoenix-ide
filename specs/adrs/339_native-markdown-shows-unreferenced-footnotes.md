@@ -16,14 +16,14 @@ ADR-312 has the web decide what is shown, and both renderers hide a footnote def
 
 ## Decision
 
-Option 2, which the user chose. The definition's blocks stand where it is written, the first preceded by `[^label]:`. A definition that a shown reference resolves to is unchanged: numbered, at the end. Only references from the body, and from notes it reaches, count, so a note referred to only by an unreferenced note is itself shown in place. A later definition of a label that is referred to stays hidden, as on the web: the first one wins.
+Option 2, which the user chose. The definition's blocks stand where it is written, the first preceded by `[^label]:`. A definition that a shown reference resolves to is unchanged: numbered, at the end. Only references from the body, and from notes it reaches, count, so a note referred to only by an unreferenced note is itself shown in place. A hidden repeated definition refers to nothing. A later definition of a label that is referred to stays hidden, as on the web: the first one wins.
 
 ## Consequences
 
 - **Positive:** A line taken as a note by mistake stays readable, and a reply that defines a note it never cites still shows it.
 - **Negative:** Native shows text the web hides. The parity document lists this.
 - **Negative:** Texts after such a note have a higher block index than the web's visible texts would give. No annotation anchor is stored yet, so nothing is migrated.
-- **Negative:** While a message streams, a note is shown in place until a reference to it arrives, and then moves to the end.
+- **Negative:** While a message streams, a note is shown in place until a reference to it arrives, and then moves to the end. A repeated definition of that label is shown in place until then, and disappears. Later block indexes change with both; what the user opened is kept by the disclosure's place among the message's disclosures, which does not.
 - **Neutral:** A repeated definition of a referred-to label is still lost with whatever it took in.
 
 ## References

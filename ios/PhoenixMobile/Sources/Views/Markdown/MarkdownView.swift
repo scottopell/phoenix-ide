@@ -101,9 +101,8 @@ final class MarkdownExpansion {
 
     struct Key: Hashable {
         var messageID: String
-        /// The summary's `block_index`, or for one without text its row.
-        var blockIndex: UInt32?
-        var row: MarkdownRowID
+        /// The summary's `disclosure`.
+        var number: Int
     }
 
     private var chosen: [Key: Bool] = [:]
@@ -115,13 +114,12 @@ final class MarkdownExpansion {
     /// What a text is called while it arrives: it is not yet a message.
     static func streamingID(_ requestID: String?) -> String { "streaming/\(requestID ?? "")" }
 
-    /// The text of `requestID` is now `messageID`, or will never be a message. A
-    /// block's index is the same in both; a row's place in the message may not be.
+    /// The text of `requestID` is now `messageID`, or will never be a message.
     func finish(_ requestID: String, as messageID: String?) {
         let streaming = Self.streamingID(requestID)
         for (key, open) in chosen where key.messageID == streaming {
             chosen[key] = nil
-            guard let messageID, key.blockIndex != nil else { continue }
+            guard let messageID else { continue }
             var moved = key
             moved.messageID = messageID
             chosen[moved] = open
@@ -130,10 +128,8 @@ final class MarkdownExpansion {
 
     func removeAll() { chosen.removeAll() }
 
-    static func key(_ row: MarkdownRow, _ text: MarkdownText, messageID: String) -> Key {
-        Key(
-            messageID: messageID, blockIndex: text.blockIndex,
-            row: text.blockIndex == nil ? row.id : MarkdownRowID(content: 0, ordinal: 0))
+    static func key(_ row: MarkdownRow, messageID: String) -> Key {
+        Key(messageID: messageID, number: row.disclosure ?? 0)
     }
 }
 
@@ -150,9 +146,9 @@ struct MarkdownView: View {
         guard content.rows.contains(where: { $0.summary != nil }) else { return content.rows }
         return content.rows.filter { row in
             guard let position = row.summary,
-                  case .summary(let text, let open) = content.rows[position].kind
+                  case .summary(_, let open) = content.rows[position].kind
             else { return true }
-            let key = MarkdownExpansion.key(content.rows[position], text, messageID: messageID)
+            let key = MarkdownExpansion.key(content.rows[position], messageID: messageID)
             return MarkdownExpansion.shared.isOpen(key, by: open)
         }
     }
@@ -591,7 +587,7 @@ struct MarkdownSummaryRow: View {
     private var column: CGFloat { max(80, MarkdownBounds.column - metrics.space(24) - 44) }
 
     private var key: MarkdownExpansion.Key {
-        MarkdownExpansion.key(row, text, messageID: messageID)
+        MarkdownExpansion.key(row, messageID: messageID)
     }
 
     var body: some View {
