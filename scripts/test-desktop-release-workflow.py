@@ -631,6 +631,8 @@ for intel_mac, capability, expected_count in [('false', 'false', 6), ('false', '
 
 # The source selects the macOS architectures: sources that package Intel keep their
 # published set on retry, and the current source builds Apple Silicon only.
+assert (workflow.index('      - name: Select protected macOS architecture matrix')
+        < workflow.index('      - name: Qualify exact ordinary release source CI')), 'refuse an unreadable source before the CI wait'
 matrix_step = workflow.split('      - name: Select protected macOS architecture matrix\n', 1)[1].split('      - name:', 1)[0]
 matrix_shell = '\n'.join(line[10:] for line in matrix_step.split('        run: |\n', 1)[1].splitlines())
 package_script = 'macos/Phoenix/scripts/package-desktop-release.sh'
@@ -651,7 +653,9 @@ with tempfile.TemporaryDirectory() as temporary:
     subprocess.run(['git', 'rm', '-q', package_script], cwd=repo, check=True)
     subprocess.run(['git', 'commit', '-qm', 'no packager'], cwd=repo, env=git_env, check=True)
     commits['no packager'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
-    for event, operation in [('push', ''), ('workflow_dispatch', 'prepare-main'), ('workflow_dispatch', 'retry-release')]:
+    for event, operation in [('push', '')] + [('workflow_dispatch', name) for name in (
+            'prepare-main', 'retry-release', 'prepare-frozen-rc8', 'prepare-frozen-rc9',
+            'release-frozen-rc7', 'release-frozen-rc8')]:
         for source, intel in [(commits['current'], False), (commits['historical'], True),
                               (commits['no packager'], None), ('f' * 40, None), ('', None)]:
             output = repo / 'outputs'
@@ -661,6 +665,7 @@ with tempfile.TemporaryDirectory() as temporary:
                                              SOURCE_COMMIT=source, GITHUB_OUTPUT=str(output)))
             if intel is None:
                 assert result.returncode != 0 and 'matrix=' not in output.read_text()
+                assert b'has no readable desktop packager' in result.stderr, result.stderr
                 continue
             assert result.returncode == 0, result.stderr
             outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
