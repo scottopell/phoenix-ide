@@ -144,13 +144,13 @@ final class TranscriptFollowTests: XCTestCase {
         let body = String(repeating: "A long body that is hidden at first. ", count: 30)
         let source = "Start.\n\n<details><summary>S</summary>\n\n\(body)\n\n</details>"
         let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(source))
-        guard case .summary(let text, _) = content.rows[1].kind else { return XCTFail("summary") }
+        guard case .summary = content.rows[1].kind else { return XCTFail("summary") }
         let view = try transcript(Model(source))
         view.contentOffset.y -= 60
         settle()
         let place = view.contentOffset.y
         let key = MarkdownExpansion.key(
-            content.rows[1], text, messageID: MarkdownExpansion.streamingID("follow"))
+            content.rows[1], messageID: MarkdownExpansion.streamingID("follow"))
         MarkdownExpansion.shared.set(key, open: true)
         settle()
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
