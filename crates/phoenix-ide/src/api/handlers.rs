@@ -3147,12 +3147,6 @@ async fn create_conversation_with_id(
         ));
     }
 
-    if let Some(mode) = req.mode.as_deref().filter(|mode| *mode != "direct") {
-        return Err(AppError::BadRequest(format!(
-            "Mode '{mode}' was removed. Omit it, or start a conversation from New."
-        )));
-    }
-
     if let Ok(conv) = state.runtime.db().get_conversation(&id).await {
         if let Some(existing_job) = state
             .runtime
@@ -3228,6 +3222,12 @@ async fn create_conversation_with_id(
                 }));
             }
         }
+    }
+
+    if let Some(mode) = req.mode.as_deref().filter(|mode| *mode != "direct") {
+        return Err(AppError::BadRequest(format!(
+            "Mode '{mode}' was removed. Omit it, or start a conversation from New."
+        )));
     }
 
     if state.llm_registry.get(&req.model).is_none() {
@@ -9523,7 +9523,7 @@ mod conversation_cwd_validation_tests {
         let conversation_id = uuid::Uuid::new_v4().to_string();
         let mut request = create_request("/".to_string());
         request.conversation_id = Some(conversation_id.clone());
-        request.mode = Some("managed".to_string());
+        request.mode = Some("direct".to_string());
 
         let _response = create_conversation_with_id(state.clone(), request, Vec::new())
             .await
@@ -9574,22 +9574,6 @@ mod conversation_cwd_validation_tests {
         );
     }
 
-    #[tokio::test]
-    async fn explicit_worktree_mode_outside_git_returns_provisioning_shell() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("managed".to_string());
-
-        let Json(response) = create_conversation_with_id(state, req, Vec::new())
-            .await
-            .expect("managed intent accepted before git validation");
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
-    }
-
     fn init_git_repo(path: &std::path::Path) {
         crate::git_ops::run_git(path, &["init", "--initial-branch=main"]).expect("git init");
         crate::git_ops::run_git(path, &["commit", "--allow-empty", "-m", "init"])
@@ -9597,20 +9581,25 @@ mod conversation_cwd_validation_tests {
     }
 
     #[tokio::test]
-    async fn managed_mode_without_base_branch_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("managed".to_string());
+    async fn new_creation_refuses_every_mode_but_direct() {
+        for mode in ["managed", "branch", "auto", "approved_task", "other"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            init_git_repo(tmp.path());
+            let state = hard_delete_cascade_tests::make_test_state().await;
+            let mut req = create_request(tmp.path().to_string_lossy().to_string());
+            let id = uuid::Uuid::new_v4().to_string();
+            req.conversation_id = Some(id.clone());
+            req.mode = Some(mode.to_string());
 
-        let Json(response) = create_conversation_with_id(state, req, Vec::new())
-            .await
-            .expect("managed intent accepted before base validation");
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
+            let error = create_conversation_with_id(state.clone(), req, Vec::new())
+                .await
+                .expect_err("removed mode");
+            assert!(
+                matches!(&error, AppError::BadRequest(message) if message.contains("was removed")),
+                "{mode}: {error:?}"
+            );
+            assert!(state.db.get_conversation(&id).await.is_err(), "{mode}");
+        }
     }
 
     #[tokio::test]
@@ -9669,60 +9658,6 @@ mod conversation_cwd_validation_tests {
             .expect("idempotent retry returns existing shell before git checks");
 
         assert_eq!(response.conversation["id"].as_str(), Some(conv_id.as_str()));
-    }
-
-    #[tokio::test]
-    async fn auto_mode_stale_checkout_ref_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("auto".to_string());
-        req.checkout_ref = Some("does-not-exist".to_string());
-
-        let Json(response) = create_conversation_with_id(state.clone(), req, Vec::new())
-            .await
-            .expect("auto create accepts shell before worker ref validation");
-
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
-        let conv_id = response.conversation["id"].as_str().expect("id");
-        let job = state
-            .db
-            .get_conversation_creation_job_for_conversation(conv_id)
-            .await
-            .expect("load job")
-            .expect("job");
-        assert_eq!(job.intent.checkout_ref.as_deref(), Some("does-not-exist"));
-    }
-
-    #[tokio::test]
-    async fn managed_mode_nonexistent_base_branch_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("managed".to_string());
-        req.base_branch = Some("does-not-exist".to_string());
-
-        let Json(response) = create_conversation_with_id(state.clone(), req, Vec::new())
-            .await
-            .expect("managed create accepts shell before worker ref validation");
-
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
-        let conv_id = response.conversation["id"].as_str().expect("id");
-        let job = state
-            .db
-            .get_conversation_creation_job_for_conversation(conv_id)
-            .await
-            .expect("load job")
-            .expect("job");
-        assert_eq!(job.intent.base_branch.as_deref(), Some("does-not-exist"));
     }
 
     #[tokio::test]
@@ -9825,24 +9760,6 @@ mod conversation_cwd_validation_tests {
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn branch_mode_nonexistent_branch_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("branch".to_string());
-        req.base_branch = Some("does-not-exist".to_string());
-
-        let Json(response) = create_conversation_with_id(state, req, Vec::new())
-            .await
-            .expect("branch intent accepted before git validation");
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
     }
 
     #[tokio::test]
