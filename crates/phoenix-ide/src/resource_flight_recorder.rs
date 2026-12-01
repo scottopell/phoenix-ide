@@ -1111,7 +1111,7 @@ mod tests {
                 let (root, paths, _) = fixture();
                 fs::write(&paths[0], frame(&record(100)).unwrap()).unwrap();
                 fs::write(&paths[1], frame(&record(1)).unwrap()).unwrap();
-                let (mut storage, mut sequence) = Storage::open(root.path()).unwrap();
+                let (mut storage, mut sequence) = reopen(root.path());
                 let next_frame = loop {
                     let bytes = frame(&record(sequence + 1)).unwrap();
                     if storage.length + bytes.len() as u64 > SEGMENT_BYTES {
@@ -1145,7 +1145,7 @@ mod tests {
                     .unwrap();
                 }
                 drop(storage);
-                let (mut reopened, recovered) = Storage::open(root.path()).unwrap();
+                let (mut reopened, recovered) = reopen(root.path());
                 let complete = cut == 2;
                 assert_eq!(recovered, sequence + u64::from(complete));
                 assert_eq!(reopened.active, usize::from(complete));
@@ -1160,7 +1160,25 @@ mod tests {
                 reopened.sync().unwrap();
                 assert_eq!(fs::read(&paths[0]).unwrap(), intact);
                 drop(reopened);
-                assert_eq!(Storage::open(root.path()).unwrap().1, recovered + 1);
+                assert_eq!(reopen(root.path()).1, recovered + 1);
+            }
+        }
+    }
+
+    /// Another test's `fork` copies the dropped storage's descriptor, and with it the
+    /// lock, until that child runs `exec`.
+    #[cfg(unix)]
+    fn reopen(data_directory: &std::path::Path) -> (Storage, u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match Storage::open(data_directory) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                opened => return opened.unwrap(),
             }
         }
     }
@@ -1196,7 +1214,7 @@ mod tests {
         let length = storage.length;
         storage.files[active].write_all(&[1, 2, 3]).unwrap();
         drop(storage);
-        let (mut reopened, recovered) = Storage::open(directory.path()).unwrap();
+        let (mut reopened, recovered) = reopen(directory.path());
         assert_eq!(recovered, sequence);
         assert_eq!(reopened.length, length);
         reopened
@@ -1204,7 +1222,7 @@ mod tests {
             .unwrap();
         reopened.sync().unwrap();
         drop(reopened);
-        assert_eq!(Storage::open(directory.path()).unwrap().1, sequence + 1);
+        assert_eq!(reopen(directory.path()).1, sequence + 1);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
