@@ -627,6 +627,7 @@ final class ConversationSession {
                 defer { bytes.task.cancel() }
                 if Task.isCancelled { return }
                 connection = .live
+                isUnavailable = false
                 for try await event in Self.decodedEvents(from: bytes) {
                     if Task.isCancelled { return }
                     receive(event)

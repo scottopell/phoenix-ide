@@ -16,13 +16,13 @@ The app took a 404 to a conversation's stream, or to a Product History request, 
 
 ## Decision
 
-Choose option 2. A 404 shows the conversation, or its history, as unavailable, and a stream is tried again as after any drop. The deletion event, and an applied server list that omits a conversation a list had supplied, still remove it.
+Choose option 2. A 404 shows the conversation, or its history, as unavailable, and a stream is tried again as after any drop. The deletion event, and an applied server list that omits a conversation a list had supplied, still remove it. A 404 counts only together with such an omission, for a conversation still being created: its row goes, and its data if a list had supplied its identity.
 
 ## Consequences
 
 - A deleted conversation that was open shows as unavailable until its event or the next list.
-- A chat that no list ever named keeps its snapshot and unsent messages on the device, with no row to reach them.
 - Unsent messages to it stay visible; sending them fails and shows why.
+- A chat that no list ever named keeps its snapshot and unsent messages on the device, with no row to reach them.
 
 ## References
 

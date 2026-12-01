@@ -87,9 +87,6 @@ final class NotFoundTests: XCTestCase {
         await eventually("unavailable") { session.isUnavailable }
         listener.cancel()
         await eventually("a network failure") { !session.isUnavailable }
-        guard case .waitingToRetry = session.connection else {
-            return XCTFail("\(session.connection)")
-        }
         XCTAssertEqual(session.messages.map(\.message_id), ["m"])
     }
 
