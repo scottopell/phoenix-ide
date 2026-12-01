@@ -249,7 +249,7 @@ Property tests live in `**/proptests.rs` files. Run with `cargo test proptests`.
 ./dev.py prod stop               # Stop service
 ```
 
-Builds a static `--release` binary with the UI embedded (debug symbols kept unless stripped); the size-optimized `release-min` download is ~50MB. Runs on port 8031, database at `~/.phoenix-ide/prod.db`.
+Builds a static `--release` binary with the UI embedded (debug symbols kept unless stripped); the size-optimized `release-min` download is ~40-55MB on Linux and ~60MB on macOS. Runs on port 8031, database at `~/.phoenix-ide/prod.db`.
 
 ---
 
