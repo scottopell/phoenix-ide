@@ -1059,7 +1059,7 @@ jobs:
         run: pnpm install --frozen-lockfile
         working-directory: ui
       - name: ./dev.py check (ui/specs)
-        run: ./dev.py check --lanes tsc,ui-lint,vitest,ast-grep,allium,spec-shape,spec-anchors,pkglock
+        run: ./dev.py check --lanes tsc,ui-lint,vitest,ast-grep,allium,spec-shape,spec-anchors,pkglock,arch-docs
 
   check-finalization-geometry:
     name: check (assistant finalization geometry)

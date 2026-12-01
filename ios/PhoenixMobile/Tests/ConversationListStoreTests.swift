@@ -134,6 +134,49 @@ final class ConversationListStoreTests: XCTestCase {
         XCTAssertEqual(store.conversations.first?.title, "SSE update")
     }
 
+    /// An open conversation that is busy would otherwise keep every list out.
+    @MainActor
+    func testALiveUpdateOfAListedRowDoesNotMakeAListStale() throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-list-tests-\(UUID().uuidString)")
+        let store = ConversationListStore()
+        func row(
+            _ mode: String, _ id: String = "one", title: String = "t", archived: Bool = false
+        ) throws -> Conversation {
+            var row = try conversation(id: id, aggregateId: "pc-1", title: title, archived: archived)
+            row.presentation_mode = mode
+            return row
+        }
+        func mode() -> String? { store.conversations.first { $0.id == "one" }?.presentation_mode }
+        XCTAssertTrue(store.applyExternal([try row("listed")], startedAt: store.externalRefreshToken()))
+
+        var token = store.externalRefreshToken()
+        store.upsert(try row("live"))
+        let other = try conversation(id: "two", aggregateId: "pc-2", title: "new")
+        var listed = try row("stale", title: "renamed")
+        listed.product_close_action = .available
+        XCTAssertTrue(store.applyExternal([listed, other], startedAt: token))
+        XCTAssertEqual(mode(), "live")
+        XCTAssertEqual(store.conversations.count, 2)
+        // What is the list's, the list has.
+        let kept = try XCTUnwrap(store.conversations.first { $0.id == "one" })
+        XCTAssertEqual(kept.title, "renamed")
+        XCTAssertEqual(kept.product_close_action, .available)
+
+        // And nothing more comes: the next list, and every later one, is newer.
+        for next in ["newer", "newest"] {
+            XCTAssertTrue(store.applyExternal([try row(next), other], startedAt: store.externalRefreshToken()))
+            XCTAssertEqual(mode(), next)
+        }
+
+        // A list that has the row closed, continued or not at all is read again.
+        for list in [[try row("x", archived: true)], [try row("x", "next")], [other]] {
+            token = store.externalRefreshToken()
+            store.upsert(try row("live"))
+            XCTAssertFalse(store.applyExternal(list, startedAt: token))
+        }
+    }
+
     @MainActor
     func testRemoveByTranscriptRowIdRemovesAggregateRow() throws {
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory

@@ -223,6 +223,12 @@ struct ConversationListView: View {
         conversation.canBeUnread ? conversation.product_conversation_id : nil
     }
 
+    /// A row's only trailing swipe is Close, for an open conversation.
+    static func offersClose(for conversation: Conversation, isCoordinator: Bool) -> Bool {
+        !isCoordinator && conversation.archived != true
+            && conversation.product_close_action == .available
+    }
+
     @ViewBuilder
     private var list: some View {
         if Self.ordinaryRows(from: model.listStore.conversations, coordinatorConversationId: model.coordinatorConversationId).isEmpty {
@@ -287,14 +293,7 @@ struct ConversationListView: View {
                         }
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if !isCoordinator && conversation.archived == true {
-                            Button(role: .destructive) {
-                                Task { await model.deleteHistoryConversation(conversation) }
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                            .disabled(!model.connectivity.isOnline)
-                        } else if !isCoordinator && conversation.product_close_action == .available {
+                        if Self.offersClose(for: conversation, isCoordinator: isCoordinator) {
                             Button {
                                 Task { await model.closeProductConversation(conversation) }
                             } label: {

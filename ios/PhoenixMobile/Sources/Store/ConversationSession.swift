@@ -462,7 +462,7 @@ final class ConversationSession {
             while !Task.isCancelled {
                 // Never POST an entry whose durable copy is missing. This
                 // retries the persistence point on every delivery trigger.
-                guard await outbox.prepareForDelivery() else { return }
+                guard await outbox.prepareForDelivery(), !Task.isCancelled else { return }
                 let sendable = outbox.entries.filter {
                     $0.status == .pending && !$0.acceptedByServer
                         && !inFlight.contains($0.localId)

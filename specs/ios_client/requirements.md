@@ -206,7 +206,8 @@ AND show, on the send control, that submission will queue rather than send
 
 WHEN the stream is disconnected but the device is online
 THE SYSTEM SHALL show a reconnecting indicator inline with the conversation
-AND, while waiting to retry, let the user reconnect at once from the indicator
+AND, while waiting to retry or connecting for long, let the user reconnect at
+once from the indicator
 
 **Rationale:** Trust in the queue requires always knowing which mode the
 app is in. Indicators are inline and quiet when everything is healthy.
@@ -404,7 +405,7 @@ THE SYSTEM SHALL render that summary in the needs-action card
 WHEN an ordinary conversation snapshot is in History
 THE SYSTEM SHALL keep its transcript readable
 AND SHALL disable chat and Open-only state-transition actions
-AND SHALL preserve online-only permanent Delete
+AND SHALL NOT offer to delete it
 
 WHEN a state variant is promoted from the catch-all to typed support
 THE SYSTEM SHALL update the typed case, wire parser, state-detail dispatcher,
@@ -646,7 +647,7 @@ WHEN the Coordinator appears in the conversation list
 THE SYSTEM SHALL badge it distinctly
 
 WHEN the user opens list actions for the Coordinator
-THE SYSTEM SHALL NOT offer Close conversation or Delete
+THE SYSTEM SHALL NOT offer Close conversation
 
 The remembered Coordinator id is per-server state and SHALL be cleared on
 sign-out or when the local cache is cleared.

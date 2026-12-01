@@ -314,6 +314,8 @@ final class AppModel {
     private var aggregateEventTaskId: UUID?
     private var aggregateReconciliationTask: Task<Bool, Never>?
     private(set) var aggregateReconciliationId: UUID?
+    /// Set while sessions may not deliver, until a list has been applied.
+    private var deliveryAwaitsList = false
     private var isForeground = true
 
     /// Sessions for conversations the user has opened, kept alive so their
@@ -430,36 +432,6 @@ final class AppModel {
         listStore.aggregateId(forTranscriptRowId: transcriptRowId)
     }
 
-    private func mergeAggregateProjection(
-        existing: Conversation,
-        liveUpdate: Conversation
-    ) -> Conversation {
-        Conversation(
-            id: existing.id == liveUpdate.id ? liveUpdate.id : existing.id,
-            product_conversation_id: existing.product_conversation_id,
-            chain_root_id: existing.chain_root_id,
-            slug: existing.slug,
-            title: existing.title,
-            model: liveUpdate.model,
-            cwd: liveUpdate.cwd,
-            created_at: liveUpdate.created_at,
-            updated_at: liveUpdate.updated_at,
-            message_count: liveUpdate.message_count,
-            state: liveUpdate.state,
-            state_updated_at: liveUpdate.state_updated_at,
-            branch_name: liveUpdate.branch_name,
-            task_title: existing.task_title,
-            archived: existing.archived,
-            product_close_action: existing.product_close_action,
-            project_name: liveUpdate.project_name,
-            conv_mode_label: liveUpdate.conv_mode_label,
-            presentation_mode: liveUpdate.presentation_mode,
-            requires_action: liveUpdate.requires_action,
-            transcript_generation: liveUpdate.transcript_generation,
-            runtime_role: existing.runtime_role ?? liveUpdate.runtime_role,
-            identity_source: existing.identity_source)
-    }
-
     private func handleSessionConversationUpdate(_ conversation: Conversation, transcriptRowId: String) {
         guard let aggregateIdentity = aggregateIdentity(forTranscriptRowId: transcriptRowId),
               let existing = listStore.conversations.first(where: { $0.aggregateIdentity == aggregateIdentity })
@@ -468,9 +440,7 @@ final class AppModel {
             return
         }
         listStore.upsert(
-            mergeAggregateProjection(
-                existing: existing,
-                liveUpdate: conversation))
+            existing.projecting(conversation))
     }
 
     private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
@@ -522,6 +492,7 @@ final class AppModel {
             }
             var backoff = AggregateEventStreamBackoff()
             var reconciliationRequired = reconcileOnOpen
+            var isFirstAttempt = true
             while !Task.isCancelled {
                 guard let self, self.apiGeneration == generation, self.isForeground else { return }
                 if !self.connectivity.isOnline {
@@ -530,15 +501,23 @@ final class AppModel {
                 }
                 var streamWasHealthy = false
                 do {
-                    // The list does not wait for the stream, whose first byte can
-                    // be as late as the server's keep-alive: delivery waits for it.
-                    let reconciliation = reconciliationRequired
-                        ? self.startAggregateReconciliation() : nil
+                    // After a return or a move the list does not wait for the stream,
+                    // whose first byte can be as late as the server's keep-alive:
+                    // delivery waits for it. A stream that does not open is no reason
+                    // to start it over.
+                    let startsNow = isFirstAttempt && reconcileOnOpen
+                        || self.deliveryAwaitsList && self.aggregateReconciliationTask == nil
+                    isFirstAttempt = false
+                    let started = startsNow ? self.startAggregateReconciliation() : nil
                     let bytes = try await api.openProductConversationEventStream()
                     defer { bytes.task.cancel() }
                     if Task.isCancelled { return }
                     if reconciliationRequired {
-                        guard let reconciliation, await reconciliation.value
+                        // A list that was asked for before this stream may lack what
+                        // came in between. It is let finish, and another one read.
+                        if started == nil { _ = await self.aggregateReconciliationTask?.value }
+                        guard let reconciliation = started ?? self.startAggregateReconciliation(),
+                              await reconciliation.value
                         else { throw AggregateReconciliationIncomplete() }
                         reconciliationRequired = false
                     }
@@ -1459,56 +1438,6 @@ final class AppModel {
                 actionGeneration, productConversationId: productConversationId)
     }
 
-    @discardableResult
-    func deleteHistoryConversation(_ conversation: Conversation) async -> Bool {
-        guard ClientOperation.delete.policy == .onlineOnly else { return false }
-        let startedGeneration = apiGeneration
-        guard let api, connectivity.isOnline else {
-            lastActionError = "Deleting needs a connection — it can't be queued."
-            return false
-        }
-        let cachedIds = cachedProductHistory(productConversationId: conversation.aggregateIdentity)?
-            .snapshot.segments.map(\.transcript_row_id) ?? []
-        let transcriptIds = Set(
-            listStore.transcriptRowIds(forAggregateId: conversation.aggregateIdentity)
-                + cachedIds
-                + [conversation.transcriptRowIdentity])
-        do {
-            let rootTranscriptRowId = try await Self.resolveProductHistoryRoot(
-                conversation: conversation,
-                fetch: { try await api.getProductConversation(reference: $0) })
-            guard apiGeneration == startedGeneration else { return false }
-            let outcome = try await api.deleteProductConversation(
-                rootTranscriptRowId: rootTranscriptRowId)
-            guard apiGeneration == startedGeneration else { return false }
-            let authoritativeIds = switch outcome {
-            case let .deleted(conversationIds): Set(conversationIds)
-            case .alreadyAbsent: Set<String>()
-            }
-            return await removeProductHistoryLocally(
-                productConversationId: conversation.aggregateIdentity,
-                transcriptIds: transcriptIds.union(authoritativeIds),
-                startedGeneration: startedGeneration)
-        } catch let error as APIError where error.isNotFound {
-            return await removeProductHistoryLocally(
-                productConversationId: conversation.aggregateIdentity,
-                transcriptIds: transcriptIds,
-                startedGeneration: startedGeneration)
-        } catch {
-            guard apiGeneration == startedGeneration else { return false }
-            lastActionError = error.localizedDescription
-            return false
-        }
-    }
-
-    nonisolated static func resolveProductHistoryRoot(
-        conversation: Conversation,
-        fetch: (String) async throws -> ProductConversationSnapshot
-    ) async throws -> String {
-        if let root = conversation.chain_root_id { return root }
-        return try await fetch(conversation.transcriptRowIdentity).canonical_root.transcript_row_id
-    }
-
     private func removeProductHistoryLocally(
         productConversationId: String,
         transcriptIds: Set<String>,
@@ -1894,6 +1823,7 @@ final class AppModel {
     private func startAggregateReconciliation() -> Task<Bool, Never>? {
         guard isForeground, connectivity.isOnline, api != nil else { return nil }
         aggregateReconciliationTask?.cancel()
+        deliveryAwaitsList = true
         for session in sessions.values { session.suspendDeliveryForReconciliation() }
         for session in drainSessions.values { session.suspendDeliveryForReconciliation() }
         let id = UUID()
@@ -1904,6 +1834,7 @@ final class AppModel {
             guard self.aggregateReconciliationId == id else { return false }
             self.aggregateReconciliationTask = nil
             self.aggregateReconciliationId = nil
+            if reconciled { self.deliveryAwaitsList = false }
             if reconciled, let api = self.api, self.isForeground, self.connectivity.isOnline {
                 self.startAggregateEventStream(api: api, generation: self.apiGeneration)
             }
@@ -2053,9 +1984,7 @@ final class AppModel {
 
     func integrateBackgroundConversationUpdate(existing: Conversation, update: Conversation) -> Conversation {
         if existing.product_conversation_id != nil {
-            return mergeAggregateProjection(
-                existing: existing,
-                liveUpdate: update)
+            return existing.projecting(update)
         }
         return update
     }
