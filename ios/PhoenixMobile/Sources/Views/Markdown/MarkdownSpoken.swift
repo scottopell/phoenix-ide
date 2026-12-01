@@ -62,8 +62,8 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
     }
 
     override func accessibilityActivate() -> Bool {
-        guard let view, let url else { return false }
-        view.follow(url)
+        // Otherwise a double tap is a touch at the text's center, where a link may be.
+        if let url { view?.follow(url) }
         return true
     }
 
