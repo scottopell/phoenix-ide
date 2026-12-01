@@ -398,7 +398,13 @@ jobs:
           test -z "$(git status --porcelain)"
       - name: Build Linux server
         run: |
-          cargo rustc -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}" -- -C link-arg=-Wl,--build-id=sha1
+          # Cargo would tell these build scripts about the debug information, and they
+          # would then compile C with frame pointers.
+          c_without_debug=()
+          for package in aws-lc-sys libsqlite3-sys ring sys-info zstd-sys; do
+            c_without_debug+=(--config "profile.release-min.package.$package.debug=false")
+          done
+          cargo rustc "${c_without_debug[@]}" -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}" -- -C link-arg=-Wl,--build-id=sha1
         env:
           CARGO_PROFILE_RELEASE_MIN_DEBUG: limited
           CARGO_PROFILE_RELEASE_MIN_STRIP: none
@@ -422,8 +428,10 @@ jobs:
           [[ "$id" =~ ^[0-9a-f]{40}$ ]] || { echo "linked server has no build-id"; exit 1; }
           [[ "$(build_id "$binary")" == "$id" && "$(build_id "$symbols")" == "$id" ]] ||
             { echo "server and symbol build-ids differ"; exit 1; }
-          text_sha() { objcopy -O binary --only-section=.text "$1" "$RUNNER_TEMP/text" && sha256sum < "$RUNNER_TEMP/text"; }
-          [[ "$(text_sha "$binary")" == "$(text_sha "$built")" ]] || { echo "stripping changed the code"; exit 1; }
+          text_sha() { rm -f "$RUNNER_TEMP/text" && objcopy -O binary --only-section=.text "$1" "$RUNNER_TEMP/text" && test -s "$RUNNER_TEMP/text" && sha256sum < "$RUNNER_TEMP/text"; }
+          built_text=$(text_sha "$built")
+          shipped_text=$(text_sha "$binary")
+          [[ "$built_text" =~ ^[0-9a-f]{64} && "$shipped_text" == "$built_text" ]] || { echo "stripping changed the code"; exit 1; }
           sections=$(readelf -SW "$binary")
           # .debug_gdb_scripts is loaded program data naming a script, so strip keeps it.
           leftover=$(grep -E ' \.(debug_|symtab)' <<< "$sections" | grep -vF .debug_gdb_scripts || true)
@@ -436,7 +444,7 @@ jobs:
           tried=$(wc -l < "$RUNNER_TEMP/addresses")
           resolved=$(grep -cE '\.rs:[1-9]' "$RUNNER_TEMP/resolved" || true)
           echo "$resolved of $tried Phoenix functions resolve to a source line"
-          [[ "$resolved" -gt 0 && $((resolved * 2)) -ge "$tried" ]] || { echo "symbols do not resolve to source lines"; exit 1; }
+          [[ "$tried" -ge 100 && $((resolved * 2)) -ge "$tried" ]] || { echo "symbols do not resolve to source lines"; exit 1; }
           "./$binary" --build-identity
           ls -l "$binary" "$symbols"
       - name: Build and smoke native Linux browser CLI

@@ -619,30 +619,93 @@ assert '          CARGO_PROFILE_RELEASE_MIN_DEBUG: limited\n          CARGO_PROF
 assert workflow.count('CARGO_PROFILE_') == 4
 # Each extra workspace binary repeats the LTO link, so server builds name the only one shipped.
 for section, command, suffix in [
-        (linux_job, 'rustc', ' -- -C link-arg=-Wl,--build-id=sha1'), (build_macos_job, 'build', '')]:
+        (linux_job, 'rustc "${c_without_debug[@]}"', ' -- -C link-arg=-Wl,--build-id=sha1'), (build_macos_job, 'build', '')]:
     builds = [line.strip() for line in section.splitlines()
               if line.strip().startswith('cargo ') and 'phoenix-browser' not in line]
     assert builds == [f'cargo {command} -p phoenix_ide --bin phoenix_ide --profile release-min '
                       '--features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"' + suffix], builds
+# Every locked package whose build script can run a C compiler, except the cmake helper
+# itself and one that only Haiku builds.
+c_packages = sorted(name for name, dependencies in re.findall(
+    r'\[\[package\]\]\nname = "([^"]+)"\n(?:[a-z].*\n)*?dependencies = \[\n((?: .*\n)*)\]', Path('Cargo.lock').read_text())
+    if re.search(r'^ "(cc|cmake)( [^"]*)?",$', dependencies, re.M) and name not in ('cmake', 'iana-time-zone-haiku'))
+assert f"for package in {' '.join(c_packages)}; do" in server_step, c_packages
+assert '"profile.release-min.package.$package.debug=false"' in server_step
+
 split_step = linux_job.split('      - name: Split and verify Linux server symbols\n', 1)[1].split('      - name: ', 1)[0]
-for fragment in [
-    'set -euo pipefail',
-    'binary="phoenix_ide-$TARGET"',
-    'symbols="$binary-debug"',
-    'objcopy --only-keep-debug --compress-debug-sections=zlib "$built" "$symbols"',
-    'strip --strip-all -o "$binary" "$built"',
-    'objcopy --add-gnu-debuglink="$symbols" "$binary"',
-    '[[ "$id" =~ ^[0-9a-f]{40}$ ]]',
-    '[[ "$(build_id "$binary")" == "$id" && "$(build_id "$symbols")" == "$id" ]]',
-    '[[ "$(text_sha "$binary")" == "$(text_sha "$built")" ]]',
-    "leftover=$(grep -E ' \\.(debug_|symtab)' <<< \"$sections\" | grep -vF .debug_gdb_scripts || true)",
-    '[[ -z "$leftover" ]]',
-    'addr2line -e "$symbols" < "$RUNNER_TEMP/addresses" > "$RUNNER_TEMP/resolved"',
-    '[[ "$resolved" -gt 0 && $((resolved * 2)) -ge "$tried" ]]',
-    '"./$binary" --build-identity',
-]:
-    assert fragment in split_step, fragment
+upload_step = linux_job.split('      - uses: actions/upload-artifact@', 1)[1]
+for step in (server_step, split_step, upload_step):
+    assert not re.search(r'^        (if|continue-on-error):', step, re.M), step
 assert 'scripts/' not in split_step, 'a retried tag has only its own scripts'
+split_shell = '\n'.join(line[10:] for line in split_step.split('        run: |\n', 1)[1].splitlines())
+fake_tool = r"""#!/usr/bin/env python3
+import hashlib, os, pathlib, sys
+tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+fault = os.environ['FAULT']
+kind = lambda path: 'symbols' if path.endswith('-debug') else 'built' if path.startswith('target/') else 'binary'
+def produce(path, text):
+    pathlib.Path(path).write_text(text)
+    os.chmod(path, 0o755)
+if tool == 'objcopy' and args[0] == '--only-keep-debug':
+    produce(args[-1], 'symbols')
+elif tool == 'objcopy' and args[0] == '--add-gnu-debuglink=' + os.environ['BINARY'] + '-debug':
+    pathlib.Path('linked').touch()
+elif tool == 'objcopy' and args[:3] == ['-O', 'binary', '--only-section=.text']:
+    if fault == 'text unreadable':
+        sys.exit(1)
+    text = 'other' if (fault, kind(args[3])) == ('text differs', 'binary') else 'code'
+    pathlib.Path(args[4]).write_text('' if fault == 'text empty' else text)
+elif tool == 'strip' and args[:2] == ['--strip-all', '-o']:
+    produce(args[2], '#!/bin/sh\necho ran > ran\n' + ('exit 1\n' if fault == 'server does not run' else ''))
+elif tool == 'readelf' and args[0] == '-n':
+    different = fault == kind(args[1]) + ' build-id differs'
+    if fault != 'no build-id':
+        print('    Build ID: ' + ('b' if different else 'a') * 40)
+elif tool == 'readelf' and args[0] == '-SW':
+    print('  [12] .debug_gdb_scripts PROGBITS')
+    if fault in ('.symtab', '.debug_info'):
+        print(f'  [30] {fault} PROGBITS')
+    if fault != 'no debug link':
+        print('  [31] .gnu_debuglink PROGBITS')
+elif tool == 'nm':
+    for index in range(99 if fault == 'few functions' else 300):
+        print(f'{index:016x} t _ZN11phoenix_ide{index}E')
+    print(f'{0:016x} T other')
+elif tool == 'addr2line' and args[0] == '-e' and kind(args[1]) == 'symbols':
+    for index, _ in enumerate(sys.stdin):
+        print('a.rs:7' if fault != 'no lines' and (fault != 'few lines' or index < 99) else 'cgu.0:?')
+elif tool == 'sha256sum':
+    print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest() + '  -')
+else:
+    sys.exit(f'unexpected {tool} {args}')
+"""
+for fault, message in [
+    ('', None), ('no build-id', 'no build-id'), ('binary build-id differs', 'build-ids differ'),
+    ('symbols build-id differs', 'build-ids differ'), ('text differs', 'changed the code'),
+    ('text unreadable', ''), ('text empty', ''), ('.symtab', 'has symbols'), ('.debug_info', 'has symbols'),
+    ('no debug link', ''), ('few functions', 'do not resolve'), ('few lines', 'do not resolve'),
+    ('no lines', 'do not resolve'), ('server does not run', ''),
+]:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        (root / 'bin').mkdir()
+        for tool in ['objcopy', 'strip', 'readelf', 'nm', 'addr2line', 'sha256sum']:
+            (root / 'bin' / tool).write_text(fake_tool)
+            (root / 'bin' / tool).chmod(0o755)
+        target = 'x86_64-unknown-linux-musl'
+        built = root / 'target' / target / 'release-min/phoenix_ide'
+        built.parent.mkdir(parents=True)
+        built.write_text('built')
+        result = subprocess.run(['bash', '-e', '-c', split_shell], cwd=root, capture_output=True, text=True, env=dict(
+            os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", TARGET=target, RUNNER_TEMP=str(root),
+            BINARY=f'phoenix_ide-{target}', FAULT=fault))
+        assert (result.returncode == 0) == (message is None), (fault, result.stdout, result.stderr)
+        assert (message or '') in result.stdout, (fault, result.stdout, result.stderr)
+        if message is None:
+            assert (root / 'ran').exists() and (root / 'linked').exists()
+            assert 'unexpected' not in result.stderr, result.stderr
+            assert '200 of 200 Phoenix functions' in re.sub(' +', ' ', result.stdout), result.stdout
+            assert (root / f'phoenix_ide-{target}-debug').read_text() == 'symbols'
 for section, step in [(linux_job, 'Build and smoke native Linux browser CLI'),
                       (build_macos_job, 'Build native macOS browser CLI')]:
     browser_step = section.split('      - name: ' + step + '\n', 1)[1].split('      - ', 1)[0]
