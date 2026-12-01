@@ -445,3 +445,67 @@ async fn shutdown_during_the_wait_ends_it_without_waiting_out_the_budget() {
         outcome.1
     );
 }
+
+/// A round whose other call has settled: what is left makes the reads before its
+/// save, and the first of them is where it waits.
+async fn last_settlement(
+    directory: &std::path::Path,
+    id: &str,
+) -> (PoolRuntime, crate::db::Database) {
+    let path = directory.join("last.db");
+    let db = crate::db::Database::open_for_settlement_wait_test(path.to_str().unwrap(), FIRST_WAIT)
+        .await;
+    let mut runtime = preparing(&db, id, 2).await;
+    assert!(settle_one(&mut runtime).await);
+    (runtime, db)
+}
+
+#[tokio::test]
+async fn a_stop_during_a_reads_wait_asks_the_model_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, db) = last_settlement(directory.path(), "read-stop").await;
+    let (acknowledged, _acknowledged) = mpsc::channel(4);
+    let (events, _acknowledged_events, inbox) =
+        crate::runtime::cancellation_inbox::channel(runtime.event_tx.clone(), acknowledged);
+    let mut runtime = runtime.with_cancellation_input_receiver(inbox);
+    let llm = Arc::clone(&runtime.llm_client);
+    settle_while_starved(&mut runtime, &db, async {
+        events.send(user_cancel()).await.unwrap();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!runtime.fatal_local_authority_fence.is_closed());
+    let seen_or_queued = runtime.has_pending_cancellation()
+        || runtime
+            .cancellation_input_rx
+            .as_mut()
+            .is_some_and(|inbox| inbox.try_recv().is_ok());
+    assert!(seen_or_queued, "the Stop is still owed");
+    assert!(
+        llm.recorded_requests().is_empty(),
+        "the model was asked although a Stop was already waiting"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_during_a_reads_wait_ends_it_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, db) = last_settlement(directory.path(), "read-shutdown").await;
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let mut runtime = runtime.with_fatal_local_authority_fence(Arc::clone(&fence));
+    let closed_at = std::cell::Cell::new(None);
+    let outcome = settle_while_starved(&mut runtime, &db, async {
+        fence.close_for_process_shutdown();
+        closed_at.set(Some(std::time::Instant::now()));
+        // Held on: only the closed fence can end the wait.
+        while db.pool_observer().settlement_retries() != (1, 0) {
+            tokio::task::yield_now().await;
+        }
+        assert!(closed_at.get().unwrap().elapsed() < Duration::from_secs(1));
+    })
+    .await;
+    assert!(outcome.is_err());
+}

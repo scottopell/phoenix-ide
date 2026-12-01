@@ -1275,6 +1275,7 @@ impl WorkflowRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
+            pool_observer: crate::PoolObserver::default(),
             sqlite_workload_collector: None,
             goal_control_installation:
                 crate::conversation_goals::control::GoalControlInstallation::Disabled,
