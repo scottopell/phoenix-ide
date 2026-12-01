@@ -1685,7 +1685,7 @@ mod tests {
     }
 
     /// Bug 2: when `.phoenix/` is ALREADY ignored (here via `.git/info/exclude`,
-    /// the shared exclude a fork/refinement worktree inherits), a later
+    /// the shared exclude a linked worktree inherits), a later
     /// Explore→Work approval that calls `ensure_gitignore_has_phoenix` must NOT
     /// touch the tracked `.gitignore` — no append, no `git add`. Otherwise an
     /// unrelated `.gitignore` edit is swept onto the task branch.
@@ -1693,7 +1693,7 @@ mod tests {
     fn ensure_gitignore_is_noop_when_phoenix_already_ignored_via_exclude() {
         let tmp = TempDir::new().unwrap();
         init_repo(tmp.path());
-        // Ignore `.phoenix/` via the local exclude (the fork strategy's path),
+        // Ignore `.phoenix/` via the local exclude,
         // not via the tracked `.gitignore`.
         let info_dir = tmp.path().join(".git/info");
         std::fs::create_dir_all(&info_dir).unwrap();
