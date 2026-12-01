@@ -141,6 +141,8 @@ OR the app returns to the foreground
 THE SYSTEM SHALL at once connect anew the stream of an open conversation, on
 connections made after the change
 AND SHALL NOT make reading wait for the list, or for delivery to be allowed
+AND SHALL request the list while the events stream is opening, because a stream
+that is open but has sent no byte of its body cannot be told from one that is not
 
 WHEN the server does not answer a stream request within a bounded time
 THE SYSTEM SHALL abandon the attempt and reconnect as after a drop
