@@ -51,9 +51,9 @@ server: "Phoenix server host" {
     scope: "WorkScope\nAuthority: Restricted Explore / Work / Direct\nLifecycle: Active / Retired" {class: record}
     environment: "One scope environment\nAllocatedWorktree OR UnownedCwd\nOR CoordinatorHome OR no filesystem" {class: record}
     identity: "Published worktree identity\nOne ID + administrative fingerprint per scope" {class: record}
-    approval: "Approved objective + scoped authority\nReviewed artifact content retained" {class: record}
+    approval: "Approved objective + scoped authority\nReviewed artifact content · optional compaction request" {class: record}
     reservation: "Creation job + resource reservation\nSource root · starting OID · ownership token" {class: record}
-    project: "Legacy Project\nOne canonical repository path + main_ref\nUsed by older creation paths" {class: legacy}
+    project: "Legacy Project\nOne canonical repository path + main_ref\nStill stored as project_id metadata · not authority" {class: legacy}
   }
   filesystem: "Server filesystem · ordinary Git-backed /new example" {
     repository: "Common Git anchor <repo>/ · main-checkout example" {

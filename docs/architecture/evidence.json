@@ -5,9 +5,18 @@
     "claim": "Conversation runtime state resolves a ResourceScopeKey, and ToolContext carries that scope, effective actor resource authority, frozen tool-search catalog, and the Bash, browser, and tmux registries used by tool execution.",
     "qualification": "This identifies runtime ownership and access plumbing, not proof that every resource creation or retirement path is correct. Coordinator and unattached runtime cases remain distinct, and browser launches are additionally bound to the Phoenix server process owner for crash/shutdown cleanup. No executed lifecycle coverage is claimed here.",
     "implementation": [
-      { "path": "crates/phoenix-ide/src/runtime.rs", "symbol": "conversation_resource_scope" },
-      { "path": "crates/phoenix-tools/src/lib.rs", "symbol": "ToolContext" },
-      { "path": "crates/phoenix-tools/src/lib.rs", "symbol": "new_with_resource_scope" }
+      {
+        "path": "crates/phoenix-ide/src/runtime.rs",
+        "symbol": "conversation_resource_scope"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "ToolContext"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "new_with_resource_scope"
+      }
     ],
     "contracts": [],
     "tests": []
@@ -124,8 +133,8 @@
   {
     "id": "approval",
     "title": "Task approval and Git effects",
-    "claim": "Approval persists reviewed task bytes and WorkScope authority. Initial and follow-up paths retain task-file/Git mutations; a detached approved-task checkpoint settles without them. The separate-environment option provisions a different ProductConversation and WorkScope and transfers the reviewed artifact.",
-    "qualification": "Initial and follow-up approval are not universally branch promotion. A detached-approved checkpoint settles approval without the initial branch-promotion path; separate-environment handoff is not same-scope continuation. AwaitingTaskApproval captures typed ReviewedProposal provenance, while HTTP approval remains the only exposed approval path.",
+    "claim": "Approval persists the reviewed task bytes and WorkScope authority in one transaction, then renames a taskmd file to in-progress on a best-effort basis; it performs no other Git operation. Continue keeps the same ProductConversation, WorkScope and files. Compact and continue additionally records an approval continuation request that composes the ordinary same-scope continuation. Approval does not require a Git repository.",
+    "qualification": "No approval path stages, commits, writes ignore configuration, or creates, renames or deletes a branch. A failed task-file rename is non-fatal and reported to the conversation. Approval needs an attached active WorkScope with a filesystem workspace; the separate-environment handoff is not an approval choice. Test anchors corroborate only the behaviors named.",
     "implementation": [
       {
         "path": "crates/phoenix-ide/src/runtime/executor.rs",
@@ -133,11 +142,15 @@
       },
       {
         "path": "crates/phoenix-ide/src/runtime/executor.rs",
-        "symbol": "approve_follow_up_in_existing_scope"
+        "symbol": "apply_approved_task_status"
       },
       {
         "path": "crates/phoenix-ide/src/runtime/executor.rs",
-        "symbol": "persist_fresh_approved_task_artifact_blocking"
+        "symbol": "promote_approved_task_file"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "approved_task_handoff_pointer"
       },
       {
         "path": "crates/phoenix-core/src/domain/task_approval.rs",
@@ -146,6 +159,14 @@
       {
         "path": "crates/phoenix-db/src/lib.rs",
         "symbol": "persist_approved_task_authority_inner"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "approved_task_for_continuation"
+      },
+      {
+        "path": "crates/phoenix-db/src/migrations/approval_continuation_requests.sql",
+        "symbol": "approval_continuation_requests"
       }
     ],
     "contracts": [
@@ -156,20 +177,40 @@
       {
         "path": "specs/bedrock/requirements.md",
         "symbol": "REQ-PROJ-007: Git-Backed Write Authority Is Scoped to the Conversation Worktree"
+      },
+      {
+        "path": "specs/adrs/313_task-approval-performs-no-git-operations.md",
+        "symbol": "# ADR-313"
+      },
+      {
+        "path": "specs/adrs/314_task-approval-offers-continue-or-compact-and-continue.md",
+        "symbol": "# ADR-314"
       }
     ],
     "tests": [
       {
         "path": "crates/phoenix-ide/src/runtime/executor.rs",
-        "symbol": "detached_checkpoint_atomically_settles_approval"
+        "symbol": "initial_approval_leaves_head_branch_and_index_unchanged"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "task_status_failure_keeps_the_approval_and_is_reported"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "approved_compaction_names_the_task_in_its_handoff"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "direct_conversation_outside_a_repository_approves_and_stays_active"
       }
     ]
   },
   {
     "id": "continuation",
     "title": "Same-scope context continuation",
-    "claim": "Context continuation appends a transcript segment to the continuing conversation and retains its product and WorkScope identities; new conversations default to automatic context continuation (ADR-256), and manual, Coordinator, and federated peer continuations share this same-scope model rather than creating a separate environment.",
-    "qualification": "The claim covers normal same-scope context continuation, not approved-task separate-environment handoff or every operation that can attach another scope during the product lifecycle. Existing conversations retain their saved preference and users may opt out.",
+    "claim": "Context continuation appends a transcript segment to the continuing conversation and retains its product and WorkScope identities; new conversations default to automatic context continuation (ADR-256), approval's Compact and continue admits the successor for its recorded request even when automatic continuation is off, and manual, Coordinator, and federated peer continuations share this same-scope model.",
+    "qualification": "The claim covers same-scope context continuation, not every operation that can attach another scope during the product lifecycle. Existing conversations retain their saved preference and users may opt out.",
     "implementation": [
       {
         "path": "crates/phoenix-core/src/domain/product_conversation.rs",
@@ -189,11 +230,15 @@
       },
       {
         "path": "crates/phoenix-ide/src/continuation_service/manual.rs",
-        "symbol": "continue_conversation"
+        "symbol": "continue_manual"
       },
       {
         "path": "crates/phoenix-ide/src/continuation_service/native.rs",
         "symbol": "continue_from_federated_coordinator"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "approved_task_for_continuation"
       }
     ],
     "contracts": [
@@ -224,7 +269,7 @@
   {
     "id": "delegation",
     "title": "Ordinary sub-agent delegation",
-    "claim": "Ordinary Explore and Work children accept explicit cwd overrides, including relative paths resolved from the parent. Work overrides stay within an allocated parent worktree; Explore overrides may leave it. Explore remains read-only; Work requires writable authority. Native spawn uses a two-phase admission/activation handoff so cancelled unactivated batches reconcile through exact parent fan-in, and restart recovery preserves already-committed child terminal submissions.",
+    "claim": "Ordinary Explore and Work children accept explicit cwd overrides, including relative paths resolved from the parent. Work overrides stay within an allocated parent worktree; Explore overrides may leave it. Explore remains read-only; Work requires writable authority. Native spawn uses a two-phase admission/activation handoff so cancelled unactivated batches reconcile through exact parent fan-in. Accepting a child's submit_result or submit_error records the call's receipt in the same transaction as its terminal state; startup repair (newest round by default) only answers submissions interrupted before acceptance, and restart recovery preserves committed child terminal submissions.",
     "qualification": "This is current behavior, not the proposed inherit-only design. Coordinator inline agents are a distinct no-filesystem path that rejects cwd overrides. Starting cwd is not a sandbox. Test anchors corroborate only the behaviors named; no full admission/permission coverage is claimed.",
     "implementation": [
       {
@@ -254,6 +299,14 @@
       {
         "path": "crates/phoenix-db/src/lib.rs",
         "symbol": "recover_sub_agent_terminal_acknowledgement"
+      },
+      {
+        "path": "crates/phoenix-db/src/sub_agent_lifecycle.rs",
+        "symbol": "record_sub_agent_terminal_with_receipt"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "repair_orphaned_tool_use"
       }
     ],
     "contracts": [
@@ -282,6 +335,10 @@
       {
         "path": "crates/phoenix-db/src/tool_round_materialization_tests.rs",
         "symbol": "restart_acknowledges_only_matching_durable_child_terminal_calls"
+      },
+      {
+        "path": "crates/phoenix-db/src/sub_agent_lifecycle.rs",
+        "symbol": "accepting_a_submission_answers_its_call"
       }
     ]
   },
@@ -289,7 +346,7 @@
     "id": "close",
     "title": "Close and resource retirement",
     "claim": "Close is a stateless, re-runnable inspect-then-retire loop shared by user HTTP routes (Close, Abandon, Mark-merged, Archive, Archive chain), Coordinator close_conversation, and an ordinary conversation's own self-close tool (which must be the sole tool call in its response). It inspects every attached worktree for anything it cannot reconstruct—including ignored/build paths, reported by ignored or untracked root—returning every blocker and running owned process with no side effects when blocked; otherwise it stops owned processes, moves the worktree aside, rechecks for positive-evidence external writers and late writes, deletes the moved worktree and its exact Git registration, and moves the conversation to History.",
-    "qualification": "Owned linked worktrees and unowned directories (or main checkouts) are distinct; Close never deletes a main checkout, mutates Git refs/PRs, or creates recovery artifacts, and retrying is calling Close again. Startup worktree reconciliation (ADR-298) and About → Disk inventory (ADR-299) are non-destructive and do not reclaim worktrees. Live Close still reuses the positive-evidence external-writer probe and broadcast helper from close_retirement.rs and topology lookup from close_foundation, while legacy retained-attempt tables/machinery await a second deletion slice; none of this makes dormant GitRepository records live authority.",
+    "qualification": "Owned linked worktrees and unowned directories (or main checkouts) are distinct; Close never deletes a main checkout, mutates Git refs/PRs, or creates recovery artifacts, and retrying is calling Close again. No per-attempt Close record is retained (ADR-338). Startup worktree reconciliation (ADR-298) and About → Disk inventory (ADR-299) are non-destructive and do not reclaim worktrees. Close reuses product admission/topology from product_admission.rs and the positive-evidence writer scan; none of this makes dormant GitRepository records live authority.",
     "implementation": [
       {
         "path": "crates/phoenix-ide/src/runtime/close_simple.rs",
@@ -326,6 +383,14 @@
       {
         "path": "crates/phoenix-ide/src/api/deployment.rs",
         "symbol": "managed_worktrees_disk"
+      },
+      {
+        "path": "crates/phoenix-db/src/product_admission.rs",
+        "symbol": "read_topology_tx"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/writer_scan.rs",
+        "symbol": "CloseWriterGap"
       }
     ],
     "contracts": [
@@ -348,6 +413,10 @@
       {
         "path": "specs/work-lifecycle/requirements.md",
         "symbol": "REQ-WL-002f: Callers and Repeated Requests"
+      },
+      {
+        "path": "specs/adrs/338_retire-retained-close-attempt-records.md",
+        "symbol": "# ADR-338"
       }
     ],
     "tests": [
@@ -425,7 +494,7 @@
     "id": "dormant-repository",
     "title": "Dormant GitRepository Foundation",
     "claim": "The GitRepository Foundation/table path is dormant for ordinary product creation; legacy Project remains a repository association used by older paths, not a named directory composition.",
-    "qualification": "Hidden repository storage and its singular nullable scope attachment are not evidence of a live ordinary creation authority. This card makes no claim that the legacy Project model is unused everywhere.",
+    "qualification": "Hidden repository storage and its singular nullable scope attachment are not evidence of a live ordinary creation authority. This card makes no claim that the legacy Project model is unused everywhere. Legacy Project is still found or created and stored as project_id metadata for Git-rooted creation; it is not execution authority and creation does not depend on it.",
     "implementation": [
       {
         "path": "crates/phoenix-db/src/lib.rs",
@@ -572,8 +641,8 @@
   {
     "id": "runtime-state",
     "title": "Conversation actor and pure event/effect decisions",
-    "claim": "RuntimeManager constructs ConversationRuntime with storage, LLM and tool adapters. The runtime feeds state, context and events to phoenix-state-machine transition, applies returned results, and dispatches effects—including cancellable tool preparation and an 8-slot bounded concurrent barrier for ordinary ForegroundExecution::Concurrent tool batches while keeping lifecycle/native operations serial and assembling one source-ordered round checkpoint.",
-    "qualification": "The reducer makes decisions without external I/O; runtime authority, persistence, cancellation custody, and effect execution surround it. Concurrency relies on model-declared independence with no conflict detection or locking; mixed lifecycle responses stay serial. Bidirectional arrows summarize inputs and returned outputs, not unrestricted callbacks into the reducer.",
+    "claim": "RuntimeManager constructs ConversationRuntime with storage, LLM and tool adapters. The runtime feeds state, context and events to phoenix-state-machine transition, applies returned results, and dispatches effects—including cancellable tool preparation (owned tasks whose storage reads are admitted a few at a time per database) and an 8-slot bounded concurrent barrier for ordinary ForegroundExecution::Concurrent tool batches while keeping lifecycle/native operations serial and assembling one source-ordered round checkpoint.",
+    "qualification": "The reducer makes decisions without external I/O; runtime authority, persistence, cancellation custody, and effect execution surround it. A preparation that had already finished when Stop arrived keeps its typed result. Concurrency relies on model-declared independence with no conflict detection or locking; mixed lifecycle responses stay serial. Bidirectional arrows summarize inputs and returned outputs, not unrestricted callbacks into the reducer.",
     "implementation": [
       {
         "path": "crates/phoenix-ide/src/runtime.rs",
@@ -614,6 +683,14 @@
       {
         "path": "crates/phoenix-core/src/domain/tool_round.rs",
         "symbol": "ToolRoundAssembly"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor/tool_preparation.rs",
+        "symbol": "admitted_read"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/traits.rs",
+        "symbol": "tool_preparation_admission"
       }
     ],
     "contracts": [],
@@ -653,7 +730,7 @@
     "id": "runtime-storage",
     "title": "Storage adapter and shared SQLite repositories",
     "claim": "DatabaseStorage supplies runtime state/message/artifact storage through adapter traits. phoenix-db owns SQLite access and schema migrations; workflow, chain, Coordinator tracking/scanner/question, federation, Slack gateway, and tool-discovery services also use database repositories.",
-    "qualification": "The database is not only a runtime write-behind sink. Different effects and application services have different transaction and authority boundaries; the diagram does not claim one universal commit transaction.",
+    "qualification": "The database is not only a runtime write-behind sink. Different effects and application services have different transaction and authority boundaries; the diagram does not claim one universal commit transaction. Settlement writes that fail to acquire a pool connection may wait again, bounded, before the process stops; startup tool-result repair reads newest rounds by default with a periodic full pass.",
     "implementation": [
       {
         "path": "crates/phoenix-ide/src/runtime/traits.rs",

@@ -106,4 +106,10 @@ Opened PR #1265 with the pre-rebase work as-is, then rebased onto `origin/main` 
 
 Validation on `fa8efa66d`: 57 focused tests pass, production UI build passes (`ui/dist/assets/architecture-84457512d8e8ffb8.html`), and Chrome + WebKit with JavaScript disabled verify all 8 content-hashed served artifacts, 36 flows (14 physical, 22 runtime), full SVG XML parsing, updated Close/LLM evidence panels, native two-axis wheel pan with pan preservation, and `allow-same-origin` sandbox iframe disclosure.
 
+## Second refresh onto `origin/main` (`5d5baca6e`)
+
+Rebased again after 63 more commits and resolved the `ui/vite.config.ts` import conflict. Source-diff-driven content changes: approval now persists in one transaction with a best-effort task-file rename, no Git operations or Git requirement, and Continue / Compact and continue only (ADR-313/314/315; the separate-environment handoff is no longer an approval choice); the `continuation`, `approval`, `close`, `delegation`, `runtime-state`, `runtime-storage` and `dormant-repository` cards and README/physical labels were updated accordingly. Close no longer retains attempt records or uses `close_foundation` / `close_retirement` (ADR-338; topology is in `product_admission.rs`, the writer scan in `close_simple/writer_scan.rs`). Child submissions record their receipt with their terminal state (ADR-335) and startup repair reads newest rounds (ADR-337). The unshipped `lifecycle.d2` source was deleted because its workflows no longer exist.
+
+Validation: 57 focused tests, production build, Chrome and WebKit (JavaScript disabled; 14 physical + 22 runtime flows, line-path click, source excerpts, pan retention, sandbox iframe, 8 served hashed artifacts), and `./dev.py check` (all 18 lanes) pass.
+
 Do not map the target state, schedule maintenance, commit, or deploy before the user's current-state review gate.

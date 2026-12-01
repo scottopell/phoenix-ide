@@ -4,7 +4,7 @@ This is the bounded brief for a future weekly LLM maintenance run. Run it once u
 
 ## Goal
 
-Keep the active `physical.d2`, `runtime.d2`, and `evidence.json` accurate, useful, and readable as implementation evolves. `lifecycle.d2` is an unshipped earlier source, not an active maintenance target. The published page and its click-to-evidence cards use these same artifacts. Current-state documentation must reflect the checked-out implementation, not the agreed future design.
+Keep the active `physical.d2`, `runtime.d2`, and `evidence.json` accurate, useful, and readable as implementation evolves. The published page and its click-to-evidence cards use these same artifacts. Current-state documentation must reflect the checked-out implementation, not the agreed future design.
 
 ## Inputs and authority
 
@@ -16,7 +16,7 @@ Keep the active `physical.d2`, `runtime.d2`, and `evidence.json` accurate, usefu
 ## Procedure
 
 - Select affected claims from changed code and evidence. Follow each relevant path through admission, execution, persistence, and consumption far enough to verify the claim. Keep this bounded to the selected software boundaries (client/API/SSE, admission, durable worker, pure reducer, runtime adapters, models/tools, host engines, terminal/chains and alternate CLI) and the physical ownership model (Project, ProductConversation, WorkScope, directories/worktrees and Close). Do not expand the master map into a complete import graph or reintroduce workflow timelines.
-- Check exceptions: ordinary versus older creation, allocated versus unowned cwd, approval versus normal continuation (now defaulting on for new conversations), initial/follow-up versus detached approval, live re-runnable Close (ignored paths block, non-destructive reconciliation and read-only Disk inventory) versus dormant GitRepository Foundation, explicit child environments for Work Bash / stdio MCP, owner-bound browser launches, deferred tool discovery, and the bounded concurrent foreground tool barrier.
+- Check exceptions: ordinary versus older creation, allocated versus unowned cwd, approval versus normal continuation (now defaulting on for new conversations), approval Continue versus Compact and continue (no Git operations, no Git requirement), live re-runnable Close (ignored paths block, non-destructive reconciliation and read-only Disk inventory) versus dormant GitRepository Foundation, explicit child environments for Work Bash / stdio MCP, owner-bound browser launches, deferred tool discovery, and the bounded concurrent foreground tool barrier.
 - Distinguish pure event/effect decisions from durable turn claims; the interactive terminal from tool Bash/tmux; the viewer browser from automation Chromium/CDP; and conversation SSE from the chain stream. Crate boundaries are not process boundaries. Keep shared-type dependencies visually distinct from runtime exchanges.
 - Correct inaccurate nodes/edges/qualifications and stale anchors. Add one clearly useful omission if found. Stable IDs should survive rewording. Prefer precise labels and small layout changes; do not churn styling to manufacture a weekly diff.
 - Keep diagram source and evidence synchronized. Cite edges that assert behavior, not only boxes that define types. Every newly introduced evidence link must resolve to a card; every anchor must exist. Record absent corroborating tests honestly.
