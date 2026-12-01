@@ -146,7 +146,7 @@ Footnotes:
   definition that does not continue a paragraph, as a body of one word makes it
   (`[^Note 1]: see`, `footnote-label-with-space`): then it is hidden on the web too.
   Where it is text on the web and nothing refers to it, which is usual for text that
-  was not meant as a note, the line and what continues it are natively a paragraph of their own (`unreferenced-spaced-label`, `unreferenced-spaced-label-after-text`).
+  was not meant as a note, the line and what continues it are natively a paragraph of their own, which differs after a line of text (`unreferenced-spaced-label-after-text`).
 - Text: on the line directly after a note's text, one complete
   tag alone that cannot interrupt a paragraph (`<t>`, `</t>`, `<t a="b">`, but not
   `<div>`, a comment or `<t> x`) ends the note on the web after that line. Natively

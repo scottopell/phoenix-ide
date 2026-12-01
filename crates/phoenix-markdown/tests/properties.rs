@@ -409,7 +409,7 @@ fn a_note_nothing_refers_to_is_shown_where_it_stands() {
             "t[^b]\n\n[^a]: x\n\n[^b]: y\n\nz",
             &["t1", "[^a]: x", "z", "y"],
         ),
-        ("[^a]: [^b]: x", &["[^a]: [^b]: x"]),
+        ("[^a]: [^b]: x", &["[^a]:", "[^b]: x"]),
     ] {
         let expected: Vec<(Option<u32>, String)> = (0..)
             .map(Some)

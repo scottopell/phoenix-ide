@@ -89,7 +89,6 @@ const KNOWN_DIFFERENCES: &[&str] = &[
     "vertical-tab-in-text",
     "form-feed-ends-definition",
     "form-feed-ends-title",
-    "unreferenced-spaced-label",
     "unreferenced-spaced-label-after-text",
     "indented-line-after-table-with-more-cells",
     "pipe-less-list-delimiter-with-more-cells",
