@@ -1315,11 +1315,12 @@ impl WorkflowRepository {
             "SELECT durable_turns.turn_id, durable_turns.workflow_id,
                     durable_turns.conversation_id, durable_turns.prepared_fingerprint,
                     durable_turns.prepared_payload
-             FROM durable_turns
+             FROM durable_turns INDEXED BY durable_turns_one_live_owner
              JOIN conversations ON conversations.id = durable_turns.conversation_id
              JOIN product_conversations product
                ON product.id = conversations.product_conversation_id
-             WHERE disposition = 'Runtime'
+             WHERE owns_conversation = 1
+               AND disposition = 'Runtime'
                AND (
                  (product.kind = 'ordinary' AND product.ordinary_lifecycle = 'open'
                    AND (
@@ -7961,6 +7962,125 @@ mod tests {
             .unwrap()
             .candidates
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_work_does_not_grow_with_settled_turns() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let repo = repo().await;
+        let accepted = repo
+            .accept_authoritative_turn(&input("conv-a", "live", 21))
+            .await
+            .established()
+            .expect("acceptance durability is established")
+            .unwrap();
+        let TurnOutcome::Created { turn_id, .. } = accepted.outcome else {
+            panic!("expected runtime turn")
+        };
+        let mut steps_by_history = Vec::new();
+        for settled in [10_i64, 1_000] {
+            let mut connection = repo.pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            sqlx::query(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT OR IGNORE INTO durable_turns (
+                     turn_id, workflow_id, conversation_id, client_turn_key, prepared_fingerprint,
+                     disposition, generation, terminal_kind, owns_conversation
+                 ) SELECT 1000000 + i, 1000000 + i, 'conv-a', 'settled-' || i, 'fingerprint',
+                          'Runtime', 1, 'Completed', 0 FROM n",
+            )
+            .bind(settled)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM durable_turns WHERE terminal_kind = 'Completed'",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+            assert_eq!(rows, settled);
+            let steps = std::sync::Arc::new(AtomicU64::new(0));
+            let observed = std::sync::Arc::clone(&steps);
+            connection
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            drop(connection);
+            let page = repo
+                .list_discoverable_accepted_runtime_direct_turns(None, 64)
+                .await
+                .unwrap();
+            repo.pool
+                .acquire()
+                .await
+                .unwrap()
+                .lock_handle()
+                .await
+                .unwrap()
+                .remove_progress_handler();
+            assert_eq!(
+                page.candidates
+                    .iter()
+                    .map(|row| row.turn_id)
+                    .collect::<Vec<_>>(),
+                vec![turn_id]
+            );
+            steps_by_history.push(steps.load(Ordering::Relaxed));
+        }
+        assert!(
+            steps_by_history[0] > 0 && steps_by_history[1] <= steps_by_history[0] + 64,
+            "discovery work grew with settled turns: {steps_by_history:?} VM steps"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_live_runtime_turn_owns_its_conversation() {
+        let repo = repo().await;
+        repo.accept_authoritative_turn(&input("conv-a", "live", 21))
+            .await
+            .established()
+            .expect("acceptance durability is established")
+            .unwrap();
+        for (conversation, disposition, terminal, owns, allowed) in [
+            ("conv-b", "Runtime", None, 1, true),
+            ("conv-c", "Runtime", None, 0, false),
+            ("conv-c", "Runtime", Some("Completed"), 1, false),
+            ("conv-c", "Runtime", Some("Completed"), 0, true),
+            ("conv-c", "Steering", None, 1, false),
+            ("conv-c", "Steering", None, 0, true),
+        ] {
+            let mut connection = repo.pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            let inserted = sqlx::query(
+                "INSERT INTO durable_turns (
+                     workflow_id, conversation_id, client_turn_key, prepared_fingerprint,
+                     disposition, generation, terminal_kind, owns_conversation
+                 ) SELECT 1 + MAX(workflow_id), ?1, 'key-' || hex(randomblob(8)), 'fingerprint',
+                          ?2, 1, ?3, ?4 FROM durable_turns",
+            )
+            .bind(conversation)
+            .bind(disposition)
+            .bind(terminal)
+            .bind(owns)
+            .execute(&mut *connection)
+            .await;
+            assert_eq!(
+                inserted.is_ok(),
+                allowed,
+                "{disposition} {terminal:?} owns={owns}: {inserted:?}"
+            );
+        }
     }
 
     #[tokio::test]
