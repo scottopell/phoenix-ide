@@ -41,6 +41,13 @@ it.each(['rev-parse', 'status'])('a %s timeout fails a production build and only
   expect(frontendSource(directory, false, 2_000)).toEqual({ revision: null, dirty: true });
 }, 30_000);
 
+it.each(['rev-parse', 'status'])('a slow %s leaves dev startup bounded by default', command => {
+  fakeGit(`if [ "$1" = ${command} ]; then exec sleep 20; else echo abc; fi`);
+  const started = performance.now();
+  expect(frontendSource(directory, false)).toEqual({ revision: null, dirty: true });
+  expect(performance.now() - started).toBeLessThan(10_000);
+}, 30_000);
+
 it('a source without Git history keeps reporting an unknown dirty source', () => {
   fakeGit('exit 128');
   expect(frontendSource(directory, true)).toEqual({ revision: null, dirty: true });

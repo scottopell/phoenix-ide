@@ -12,10 +12,12 @@ const sha256 = (data: string | Uint8Array) => createHash('sha256').update(data).
 const local = (path: string) => relative(root, path).replace(/\\/g, '/');
 
 export const GIT_TIMEOUT_MS = 60_000;
+// Runs synchronously while the dev server loads its config.
+export const DEV_GIT_TIMEOUT_MS = 1_000;
 export function buildGit(args: string[], cwd: string, timeout = GIT_TIMEOUT_MS): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', timeout }).trim();
 }
-export function frontendSource(cwd: string, production: boolean, timeout = GIT_TIMEOUT_MS): { revision: string | null; dirty: boolean } {
+export function frontendSource(cwd: string, production: boolean, timeout = production ? GIT_TIMEOUT_MS : DEV_GIT_TIMEOUT_MS): { revision: string | null; dirty: boolean } {
   try {
     return {
       revision: buildGit(['rev-parse', 'HEAD'], cwd, timeout),
