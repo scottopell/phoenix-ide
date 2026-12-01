@@ -74,6 +74,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
 | [338](338_retire-retained-close-attempt-records.md) | Retire retained Close attempt records | Accepted | REQ-GR-015, REQ-WL-002c, REQ-BED-031B, REQ-BED-032, REQ-DWF-CHAT-015, REQ-CR-018 |
+| [344](344_linux-symbols-come-from-the-shipped-link.md) | Linux symbols come from the shipped link | Accepted | REQ-DESKTOP-REL-002 |
 | [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
 | [335](335_accepting-a-submission-answers-its-call.md) | Accepting a submission answers its call | Accepted | REQ-SA-003 |
 | [337](337_startup-repairs-newest-rounds.md) | Startup repairs newest rounds | Accepted | REQ-BED-007, REQ-SA-003 |

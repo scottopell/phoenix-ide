@@ -10,7 +10,13 @@ final class ConnectivityMonitor {
     private(set) var isOnline = true
     private(set) var isConstrained = false
 
-    /// Callbacks fired when the path transitions offline -> online.
+    private var interface: String?
+    private var settling: Task<Void, Never>?
+    private var settlingInterface: String?
+    static let settlingTime = Duration.milliseconds(1_500)
+
+    /// Callbacks fired when the path transitions offline -> online, or to
+    /// another interface while online.
     /// Weakly-held observation would be nicer, but the set of listeners is
     /// tiny (list store + active session) and they unregister on teardown.
     private var onRestore: [UUID: () -> Void] = [:]
@@ -28,14 +34,43 @@ final class ConnectivityMonitor {
     }
 
     private func apply(_ path: NWPath) {
-        let nowOnline = path.status == .satisfied
+        #if DEBUG
+        guard !ignoresPath else { return }
+        #endif
         isConstrained = path.isConstrained || path.isExpensive
+        apply(online: path.status == .satisfied, interface: path.availableInterfaces.first?.name)
+    }
+
+    private func apply(online nowOnline: Bool, interface nowInterface: String?) {
         let wasOnline = isOnline
         isOnline = nowOnline
-        if !wasOnline && nowOnline {
+        if nowOnline != wasOnline { settle(on: nil) }
+        if nowOnline && !wasOnline {
+            interface = nowInterface ?? interface
             for callback in onRestore.values { callback() }
         } else if wasOnline && !nowOnline {
             for callback in onLoss.values { callback() }
+        } else if nowOnline, let nowInterface {
+            // Cellular to Wi-Fi need not pass through offline, and what was
+            // connected over the first does not move to the second. At the edge
+            // of a network it can go back and forth, so it has to stay a moment.
+            guard interface != nil else { return interface = nowInterface }
+            settle(on: nowInterface == interface ? nil : nowInterface)
+        }
+    }
+
+    private func settle(on next: String?) {
+        guard next != settlingInterface else { return }
+        settling?.cancel()
+        settling = nil
+        settlingInterface = next
+        guard let next else { return }
+        settling = Task { [weak self] in
+            try? await Task.sleep(for: Self.settlingTime)
+            guard !Task.isCancelled, let self else { return }
+            settlingInterface = nil
+            interface = next
+            for callback in onRestore.values { callback() }
         }
     }
 
@@ -67,14 +102,20 @@ final class ConnectivityMonitor {
     }
 
     #if DEBUG
+    private var ignoresPath = false
+
+    /// The host's own network would otherwise report over what a test sets.
+    func stopObservingForTesting() {
+        ignoresPath = true
+        monitor.cancel()
+    }
+
     func setOnlineForTesting(_ online: Bool) {
-        let wasOnline = isOnline
-        isOnline = online
-        if !wasOnline && online {
-            for callback in onRestore.values { callback() }
-        } else if wasOnline && !online {
-            for callback in onLoss.values { callback() }
-        }
+        apply(online: online, interface: interface)
+    }
+
+    func setInterfaceForTesting(_ name: String?) {
+        apply(online: isOnline, interface: name)
     }
     #endif
 }

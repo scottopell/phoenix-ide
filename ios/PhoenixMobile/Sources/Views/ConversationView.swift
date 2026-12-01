@@ -214,24 +214,48 @@ struct ConnectionStateBar: View {
     let session: ConversationSession
 
     var body: some View {
-        ConnectionStateBody(connection: session.connection)
+        ConnectionStateBody(connection: session.connection, onRetry: session.reconnectNow)
     }
 }
 
 struct ConnectionStateBody: View {
     let connection: ConversationSession.ConnectionState
+    var onRetry: () -> Void = {}
+    @State private var connectingIsSlow = false
 
     var body: some View {
         switch connection {
         case .live, .idle:
             EmptyView()
         case .connecting:
-            bar { Text("Connecting…") }
+            // Not a Group: what follows is the container's, and stays when its content changes.
+            VStack(spacing: 0) {
+                if connectingIsSlow {
+                    retryButton("Connecting…", label: "Connecting")
+                } else {
+                    bar { Text("Connecting…") }
+                }
+            }
+            .task {
+                try? await Task.sleep(for: .seconds(10))
+                connectingIsSlow = !Task.isCancelled
+            }
+            .onDisappear { connectingIsSlow = false }
         case .offline:
             EmptyView()
         case .waitingToRetry:
-            bar { Text("Connection lost — reconnecting…") }
+            retryButton("Connection lost — reconnecting…", label: "Connection lost, reconnecting")
         }
+    }
+
+    private func retryButton(_ text: String, label: String) -> some View {
+        Button(action: onRetry) {
+            bar { Text(text + "  ") + Text(Image(systemName: "arrow.clockwise")) }
+                .contentShape(Rectangle().inset(by: -12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityHint("Tries again now")
     }
 
     private func bar(@ViewBuilder _ content: () -> Text) -> some View {
