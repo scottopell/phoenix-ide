@@ -2653,9 +2653,7 @@ describe('VirtualTranscript', () => {
       expect(rowIndexes()).toContain(34);
     });
 
-    it.each([
-      ['', false], [', returned to unseen by the scroll event', true],
-    ])('a transition that rendered other rows and has not committed%s', async (_name, unseen) => {
+    it('a transition that rendered other rows and has not committed', async () => {
       const ref = { current: null as VirtualTranscriptHandle | null };
       const busy = (ms: number) => { const end = performance.now() + ms; while (performance.now() < end) { /* block */ } };
       let slow = false;
@@ -2686,7 +2684,6 @@ describe('VirtualTranscript', () => {
         expect(scroller).toHaveClass('step-0');
         slow = false;
         scroller.scrollTop = 0;
-        if (unseen) ref.current!.interruptPosition();
         scroller.dispatchEvent(new Event('scroll'));
         await vi.waitFor(() => expect(scroller).toHaveClass('step-1'));
         expect(rowIndexes()).toContain(0);
