@@ -105,7 +105,7 @@ export function Sidebar({
   const productListAvailable = productList.fresh || productList.fromCache;
   const listAvailability = productListAvailable
     ? 'available'
-    : productList.error
+    : productList.error && !productList.retrying
       ? 'error'
       : 'loading';
   const coordinatorUnreadState = coordinatorUnread(productList);
@@ -401,7 +401,7 @@ export function Sidebar({
           activeSlug={activeSlug}
           sidebarMode
           listAvailability={showArchived && !productList.historyLoaded
-            ? (productList.error ? 'error' : 'loading')
+            ? (productList.error && !productList.retrying ? 'error' : 'loading')
             : listAvailability}
           historyCount={scopedArchivedCount}
         />

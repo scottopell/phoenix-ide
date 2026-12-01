@@ -286,6 +286,7 @@ AND interpret Markdown as the web conversation renderer does, as
 `markdown_parity.md` states feature by feature, including footnotes, hidden
 reference definitions, dropped table cells beyond the header's columns, and an
 empty box for an empty fence
+AND show a footnote that nothing refers to where it is defined, after its label
 AND show raw HTML, and content nested deeper than the renderer's limit, as source
 text
 AND open only absolute http, https and mailto links
@@ -1052,7 +1053,8 @@ content, and never restarts within a message. Each paragraph, heading, code bloc
 table cell (header first, then row by row), disclosure summary and source block is
 one block when its rendered text is non-empty. A list item's nested blocks and a
 disclosure's contents follow it and count whether or not they are shown. A
-footnote's blocks count after the body, in footnote order. Quotes and lists are
+numbered footnote's blocks count after the body, in footnote order; those of one that
+nothing refers to count where it stands, its label being part of the text. Quotes and lists are
 containers, not blocks, and their children count. Rules, list markers, task markers
 and empty text do not count.
 

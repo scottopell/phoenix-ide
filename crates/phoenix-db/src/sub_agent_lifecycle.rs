@@ -28,19 +28,10 @@ async fn write_submission_receipt_tx(
     terminal_at: DateTime<Utc>,
     allocate_sequence: ReceiptSequence<'_>,
 ) -> DbResult<Option<Message>> {
-    let rows: Vec<OrphanToolHistoryRow> = sqlx::query_as(
-        "SELECT message_id, sequence_id, message_type, content, created_at
-         FROM messages
-         WHERE conversation_id = ?1 AND sequence_id >= (
-             SELECT sequence_id FROM messages
-             WHERE conversation_id = ?1 AND message_type = 'agent'
-             ORDER BY sequence_id DESC LIMIT 1
-         )
-         ORDER BY sequence_id ASC",
-    )
-    .bind(child_conversation_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let rows: Vec<OrphanToolHistoryRow> = sqlx::query_as(NEWEST_ROUND_SQL)
+        .bind(child_conversation_id)
+        .fetch_all(&mut **tx)
+        .await?;
     // The rows are read under the write lock, so the newest assistant message is
     // the one this terminal accepts whatever the clock has done since.
     let Some((assistant_id, tool_use_id, text)) =
@@ -1787,7 +1778,7 @@ impl Database {
             }
         };
         let state_kind = crate::conv_state_kind(state);
-        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut tx = match self.begin_settlement_write().await {
             Ok(tx) => tx,
             Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
         };
@@ -2016,7 +2007,7 @@ impl Database {
         child_conversation_id: &str,
         accepted_at: DateTime<Utc>,
     ) -> DbResult<(Transaction<'a, Sqlite>, SubAgentParentAcceptanceOutcome)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         let updated = sqlx::query(
@@ -3510,6 +3501,69 @@ mod tests {
             assert!(replayed.is_none(), "{tool}");
             db.reset_all_to_idle().await.unwrap();
             assert_eq!(db.get_messages("child").await.unwrap().len(), 2, "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newest_round_repair_answers_an_accepted_submission_with_its_receipt() {
+        use phoenix_core::domain::llm_types::ContentBlock;
+        for (tool, input, state, cause, text) in submissions() {
+            let db = submitted_child("bash", serde_json::json!({})).await;
+            for (id, content) in [
+                ("result", MessageContent::tool("call", "ran", false)),
+                (
+                    "final",
+                    MessageContent::agent(vec![ContentBlock::tool_use("submit", tool, input)]),
+                ),
+            ] {
+                db.add_message(id, "child", &content, None, None)
+                    .await
+                    .unwrap();
+            }
+            db.record_full_orphan_repair_pass(Utc::now()).await.unwrap();
+            let at = Utc::now();
+            db.establish_child_terminal_projection(
+                "child",
+                &state,
+                at,
+                cause,
+                at,
+                ExistingChildTerminal::RequireExactProjection,
+                None,
+                TerminalEvidenceTransactionCut::None,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+            assert_eq!(db.get_messages("child").await.unwrap().len(), 3, "{tool}");
+
+            for _ in 0..2 {
+                db.reset_all_to_idle().await.unwrap();
+                let rows = db.get_messages("child").await.unwrap();
+                assert_eq!(rows.len(), 4, "{tool}");
+                let MessageContent::Tool(result) = &rows[3].content else {
+                    panic!("{tool} was not answered");
+                };
+                assert_eq!(
+                    (
+                        rows[3].message_id.as_str(),
+                        result.tool_use_id.as_str(),
+                        result.content(),
+                        result.is_error
+                    ),
+                    (
+                        phoenix_core::domain::tool_result_identity::tool_result_message_id(
+                            "final", "submit"
+                        )
+                        .as_str(),
+                        "submit",
+                        text,
+                        false
+                    )
+                );
+                assert_eq!(db.get_conversation("child").await.unwrap().state, state);
+            }
         }
     }
 

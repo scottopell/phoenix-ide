@@ -5,6 +5,9 @@ import Foundation
 struct MarkdownRowID: Hashable, Sendable {
     var content: Int
     var ordinal: Int
+    /// Notes are numbered by themselves, so that they stay the same rows while
+    /// the body before them grows.
+    var isNote = false
 }
 
 /// What encloses a row. `starts` is true for the first row inside it, which
@@ -142,7 +145,8 @@ struct MarkdownContent: Equatable, Sendable {
 
     private mutating func add(_ kind: MarkdownRow.Kind, _ containers: [MarkdownContainer]) {
         rows.append(MarkdownRow(
-            id: MarkdownRowID(content: ordinal, ordinal: rows.count),
+            id: MarkdownRowID(
+                content: ordinal, ordinal: rows.count - (notesStart ?? 0), isNote: notesStart != nil),
             containers: containers, kind: kind))
     }
 }
@@ -176,7 +180,7 @@ enum MarkdownMessage {
         init(_ content: MarkdownContent) { self.content = content }
     }
 
-    static let cacheLimit = 4 * 1024 * 1024
+    static let cacheLimit = 16 * 1024 * 1024
     /// What the cache was given, for the tests.
     static var cacheCostLimit: Int { cache.totalCostLimit }
 
@@ -185,6 +189,16 @@ enum MarkdownMessage {
         cache.totalCostLimit = cacheLimit
         return cache
     }()
+
+    /// About how many bytes an entry keeps. Markers alone make rows, so the
+    /// source's length says little.
+    static func cost(_ source: String, _ content: MarkdownContent) -> Int {
+        content.rows.reduce(source.utf8.count) { total, row in
+            row.texts.reduce(total + 192 + 32 * row.containers.count) { total, text in
+                total + 64 + text.string.utf8.count + 96 * text.spans.count
+            }
+        }
+    }
 
     /// How many sources have been parsed, for the performance gates.
     @MainActor private(set) static var parseCount = 0
@@ -211,7 +225,7 @@ enum MarkdownMessage {
         let content = MarkdownContent(
             ordinal: ordinal,
             document: MarkdownParser.parse(source, firstBlockIndex: firstBlockIndex))
-        cache.setObject(Value(content), forKey: key, cost: source.utf8.count)
+        cache.setObject(Value(content), forKey: key, cost: cost(source, content))
         return content
     }
 

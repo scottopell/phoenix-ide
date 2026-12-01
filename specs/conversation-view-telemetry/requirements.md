@@ -14,7 +14,7 @@ AND SHALL sample at admission, independently of success, using a default probabi
 AND SHALL distinguish ready, failed, canceled, and incomplete terminal outcomes
 AND SHALL retain missing observations as null rather than fabricate successful timings.
 
-A route replacement cancels the preceding journey. A failed initial request terminates it as failed. A five-minute observation deadline or page suspension ends an unfinished journey as incomplete. PWA foreground resume starts a fresh journey; it does not continue the preceding timing origin. An empty transcript is meaningful only when the authoritative view explicitly presents its empty state, not when a loading shell is empty.
+A route replacement cancels the preceding journey. A failed initial request terminates it as failed. An initial lookup answered as not found cancels it: the page then shows a row outside the product conversations, such as a sub-agent's, or that nothing exists there, and neither is the view the journey measures. A five-minute observation deadline or page suspension ends an unfinished journey as incomplete. PWA foreground resume starts a fresh journey; it does not continue the preceding timing origin. An empty transcript is meaningful only when the authoritative view explicitly presents its empty state, not when a loading shell is empty.
 
 ### REQ-CVT-002: Truthful presentation timing
 

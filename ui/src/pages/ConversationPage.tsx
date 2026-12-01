@@ -1811,7 +1811,9 @@ function ConversationPageContent({
     && convStateForChildren.type !== 'awaiting_user_response'
     && convStateForChildren.type !== 'awaiting_task_approval'
     && convStateForChildren.type !== 'handed_off'
-    && convStateForChildren.type !== 'terminal';
+    && convStateForChildren.type !== 'terminal'
+    && convStateForChildren.type !== 'completed'
+    && convStateForChildren.type !== 'failed';
   const writableComposerMounted = canMutateCurrentConversation
     && ordinaryComposerEligible
     && (convStateForChildren.type !== 'error'
@@ -1941,12 +1943,8 @@ function ConversationPageContent({
     !!conversationId &&
     routePrefix !== '/global' &&
     !isArchived &&
-    convStateForChildren.type !== 'terminal' &&
-    convStateForChildren.type !== 'handed_off' &&
     convStateForChildren.type !== 'provisioning' &&
-    convStateForChildren.type !== 'creation_failed' &&
-    convStateForChildren.type !== 'creation_cancelled' &&
-    convStateForChildren.type !== 'context_exhausted';
+    !isTerminalConversationState(convStateForChildren);
 
   useEffect(() => {
     if (isDesktop || !showTerminal) setShowMobileTerminal(false);
@@ -2496,6 +2494,15 @@ function ConversationPageContent({
         />
         </RenderProfiler>
         </>
+      ) : convStateForChildren.type === 'failed' ? (
+        <div className="error-input-area" role="status">
+          <div className="error-body">
+            <div className="error-body-content">
+              <div className="error-body-title">Sub-agent failed</div>
+              <div className="error-body-details">{convStateForChildren.message}</div>
+            </div>
+          </div>
+        </div>
       ) : convStateForChildren.type === 'client_decode_error' ? (
         <div className="error-input-area" role="alert">
           <div className="error-body">

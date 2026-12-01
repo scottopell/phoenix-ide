@@ -2172,6 +2172,7 @@ final class AppModel {
         closeConfirmationReconciliationProductConversationIds.removeAll()
         await DiskStore.removeAllAndWait()
         listStore.reset()
+        MarkdownExpansion.shared.removeAll()
         deletedProductHistoryIds.removeAll()
         attention.reset()
         UserDefaults.standard.removeObject(forKey: Self.coordinatorIdKey)

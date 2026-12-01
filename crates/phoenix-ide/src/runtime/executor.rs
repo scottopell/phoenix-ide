@@ -3969,6 +3969,10 @@ where
             owner: Some(owner),
             abandoned_reason: boundary.owner_disappeared(),
         };
+        let wait = phoenix_db::SettlementWait::new(
+            self.fatal_local_authority_fence
+                .external_effect_cancellation(),
+        );
         let settlement = async {
             let mut events = match completion {
                 RequiredCompletion::Tool(transition) => {
@@ -3996,8 +4000,8 @@ where
                 .await?;
             }
             Ok::<(), String>(())
-        }
-        .await;
+        };
+        let settlement = phoenix_db::settling(wait, settlement).await;
         let settlement = match settlement {
             Ok(()) if owns_scope => self.publish_required_cancellation_notice().await,
             other => other,
@@ -6220,26 +6224,27 @@ where
         if !self.is_steering_drain_hook(old_state, is_error_dismissal) {
             return Ok(None);
         }
-        if self
-            .storage
-            .load_active_direct_turn(&self.context.conversation_id)
-            .await?
-            .is_some_and(|turn| {
-                matches!(
-                    turn,
-                    crate::runtime::traits::LoadedActiveDirectTurn::Unmaterialized { .. }
-                )
-            })
-        {
+        let active_turn = phoenix_db::reads_before_the_save(
+            self.storage
+                .load_active_direct_turn(&self.context.conversation_id),
+        )
+        .await?;
+        if active_turn.is_some_and(|turn| {
+            matches!(
+                turn,
+                crate::runtime::traits::LoadedActiveDirectTurn::Unmaterialized { .. }
+            )
+        }) {
             return Ok(None);
         }
 
         let projection_guard = if let Some(gate) = self.steering_projection_gate.clone() {
             let guard = gate.lock_owned().await;
-            self.steering_queue = self
-                .storage
-                .load_steering_entries(&self.context.conversation_id)
-                .await?;
+            self.steering_queue = phoenix_db::reads_before_the_save(
+                self.storage
+                    .load_steering_entries(&self.context.conversation_id),
+            )
+            .await?;
             Some(guard)
         } else {
             None
@@ -25676,8 +25681,26 @@ mod steer_drain_detector_tests {
 
     #[tokio::test]
     async fn real_bash_wait_zero_and_normal_bounds_preserve_child_without_replay() {
+        use tokio::io::AsyncReadExt;
+
+        if !crate::tools::bash::native_launcher_available() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("started");
+        let ready_path = temp.path().join("ready");
+        nix::unistd::mkfifo(
+            &ready_path,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let mut ready = tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(&ready_path)
+            .unwrap();
+        // Keep the reader from reporting EOF before the child opens its writer.
+        let _ready_writer = tokio::net::unix::pipe::OpenOptions::new()
+            .open_sender(&ready_path)
+            .unwrap();
         let registry = Arc::new(crate::tools::BashHandleRegistry::new());
         let context = ToolContext::new(
             CancellationToken::new(),
@@ -25696,7 +25719,7 @@ mod steer_drain_detector_tests {
             .run(
                 serde_json::json!({
                     "op": "run",
-                    "cmd": "printf x >> started; sleep 3",
+                    "cmd": "printf x >> started; printf r > ready; sleep 3",
                     "wait_seconds": 0
                 }),
                 context.clone(),
@@ -25705,6 +25728,11 @@ mod steer_drain_detector_tests {
         let run_value: serde_json::Value = serde_json::from_str(run.output()).unwrap();
         assert_eq!(run_value["status"], "still_running");
         let handle = run_value["handle"].as_str().unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), ready.read_u8())
+            .await
+            .expect("the child starts")
+            .unwrap();
 
         for wait_seconds in [0, 1] {
             let waited = bash
@@ -25747,6 +25775,9 @@ mod steer_drain_detector_tests {
     async fn conversation_runtime_dispatches_real_zero_and_normal_bash_waits() {
         use tokio::io::AsyncReadExt;
 
+        if !crate::tools::bash::native_launcher_available() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("runtime-started");
         let release = temp.path().join("release");

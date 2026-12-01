@@ -188,9 +188,14 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     expect(screen.queryByText(/Showing cached conversations/)).toBeNull();
     expect(screen.queryByText('No Open conversations')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
-    expect(screen.getByTitle('Loading conversations')).toBeInTheDocument();
+    const region = screen.getByRole('status');
+    const button = screen.getByRole('button', { name: 'Retry' });
+    button.focus();
+    fireEvent.click(button);
+    expect(screen.getByRole('status')).toBe(region);
+    expect(button).toHaveFocus();
+    expect(button).toHaveTextContent('Retrying…');
+    expect(document.querySelector('#conv-list')).toHaveTextContent('Loading conversations');
     await act(async () => retry.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(screen.queryByTitle('Loading conversations')).toBeNull();
     expect(screen.getByText('No Open conversations')).toBeInTheDocument();

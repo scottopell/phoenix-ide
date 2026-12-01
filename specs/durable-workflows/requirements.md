@@ -69,6 +69,34 @@ exact query is unavailable or returns `DurableFactUnclassified`, THE owning
 execution boundary SHALL fail stop rather than create durable workflow or
 conversation state for epistemic uncertainty.
 
+WHEN a write that settles a required completion obtains no pool connection
+THE SYSTEM MAY wait again for one before failing, because no connection was
+acquired and therefore no statement of that write was issued. The two reads that
+precede the save, of the active direct turn and of the steering queue, MAY wait in
+the same way on that path and on no other. Once the settlement has taken any
+connection other than for those two reads, nothing of it SHALL wait again. The wait SHALL be
+inside acquiring the connection and nowhere else: a failed or busy transaction
+start, and any failure after a connection is acquired, SHALL NOT be retried. One
+settlement SHALL wait again at most twice, within one budget of thirty seconds
+that every attempt, every write and both reads of that settlement share and that no attempt
+renews. Each attempt joins the end of the pool's queue. WHERE the pool's own acquire
+timeout is also thirty seconds, the first further attempt normally spends the whole
+budget, so one further attempt is the normal case and the second is a limit rather
+than an expectation. Each such wait SHALL be logged, counted in the pool health line, and
+included in the flight record. When attempts or budget are spent, the failure
+SHALL stand as if no further wait had been made.
+
+Process shutdown and a closed authority fence SHALL end the wait at once. A
+user's Stop SHALL NOT end the wait, because ending it fails the settlement and with
+it the process. A Stop during the save's wait SHALL be observed at once. A Stop
+during the wait of a read before the save SHALL be observed no later than the save.
+Either SHALL apply when the write settles, before any subsequent launch, refill or
+model request. An absolute
+settlement cutoff that applies to the write SHALL bound the wait as well, including
+the cutoff of another bash wait settling in the same batch. Control work and forced
+tool cutoffs MAY be delayed until a read's wait ends. A coordinated shutdown
+that ends the wait fails the settlement and MAY therefore exit with the fatal status.
+
 This local classification boundary SHALL NOT replace the recovery policy for a
 genuine external outcome. Genuine external outcomes remain governed by their
 feature-owned normative recovery contract.

@@ -148,7 +148,7 @@ final class MarkdownRowsTests: XCTestCase {
 
     func testTheCacheIsBounded() {
         XCTAssertEqual(MarkdownMessage.cacheCostLimit, MarkdownMessage.cacheLimit)
-        XCTAssertEqual(MarkdownMessage.cacheLimit, 4 * 1024 * 1024)
+        XCTAssertEqual(MarkdownMessage.cacheLimit, 16 * 1024 * 1024)
     }
 
     func testInlineStylesAndOffsetsAreUTF16() {
@@ -176,6 +176,9 @@ final class MarkdownRowsTests: XCTestCase {
             "p 0:text1", "p 1:end", "^1 p 2:note", "~ p 3:more",
         ])
         check("a[^1]", ["p 0:a[^1]"])
+        check("a\n\n[^n]: note\n\n    more\n\nend", [
+            "p 0:a", "p 1:[^n]: note", "p 2:more", "p 3:end",
+        ])
         let content = MarkdownContent(
             ordinal: 0, document: MarkdownParser.parse("a[^1]\n\n[^1]: n"))
         XCTAssertEqual(content.notesStart, 1)
@@ -242,7 +245,8 @@ final class MarkdownRowsTests: XCTestCase {
         let rows = MarkdownContent(ordinal: 3, document: document).rows
         let indexes = rows.flatMap { $0.texts.compactMap(\.blockIndex) }
         XCTAssertEqual(indexes, Array(5..<document.nextBlockIndex))
-        XCTAssertEqual(rows.map(\.id.ordinal), Array(rows.indices))
+        XCTAssertEqual(rows.map(\.id.ordinal), Array(rows.indices.dropLast()) + [0])
+        XCTAssertEqual(rows.map(\.id.isNote), rows.indices.map { $0 == rows.count - 1 })
         XCTAssertEqual(Set(rows.map(\.id.content)), [3])
     }
 
@@ -324,7 +328,47 @@ final class MarkdownRowsTests: XCTestCase {
         return index
     }
 
+    func testNotesKeepTheirIdentityWhileTheBodyGrows() {
+        let head = "a[^1] b[^2]\n\n[^1]: one\n\n[^2]: two\n\n"
+        let body = "# More\n\ntext\n\n- x\n- y\n\nlast"
+        var previous: [MarkdownRow] = []
+        for end in body.indices {
+            let all = rows(head + body[...end])
+            let notes = all.filter(\.id.isNote)
+            XCTAssertEqual(notes.map(\.id), [
+                .init(content: 0, ordinal: 0, isNote: true),
+                .init(content: 0, ordinal: 1, isNote: true),
+            ])
+            XCTAssertEqual(notes.map(\.texts[0].string), ["one", "two"])
+            let shown = all.filter { !$0.id.isNote }
+            let settled = settledCount(previous)
+            XCTAssertEqual(Array(shown.prefix(settled)), Array(previous.prefix(settled)))
+            XCTAssertEqual(Set(all.map(\.id)).count, all.count)
+            previous = shown
+        }
+        XCTAssertGreaterThan(previous.count, 4)
+    }
+
     // MARK: - Cache
+
+    func testTheCacheCountsWhatItKeepsAndEvicts() {
+        let source = String(repeating: "-\n", count: 10_000)
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(source))
+        let cost = MarkdownMessage.cost(source, content)
+        XCTAssertGreaterThan(cost, 100 * content.rows.count)
+        MarkdownMessage.removeAllCached()
+        let parsed = { (ordinal: Int) -> Int in
+            let before = MarkdownMessage.parseCount
+            _ = MarkdownMessage.contents([(ordinal, source)])
+            return MarkdownMessage.parseCount - before
+        }
+        XCTAssertEqual(parsed(0), 1)
+        XCTAssertEqual(parsed(0), 0)
+        let fill = 3 * MarkdownMessage.cacheLimit / cost
+        for ordinal in 1...fill { XCTAssertEqual(parsed(ordinal), 1) }
+        XCTAssertEqual((0...fill).map(parsed).contains(1), true, "nothing was evicted")
+        MarkdownMessage.removeAllCached()
+    }
 
     func testACachedSourceIsNotParsedAgain() {
         MarkdownMessage.removeAllCached()

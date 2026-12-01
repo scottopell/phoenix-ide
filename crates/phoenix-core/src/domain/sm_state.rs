@@ -1120,11 +1120,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    // reason: exhaustive per-variant ConvState construction is inherently long;
-    // splitting it would scatter the correct-by-construction guard described above.
+    // reason: exhaustive per-variant ConvState construction is inherently long.
     #[allow(clippy::too_many_lines)]
-    fn allows_model_change_only_from_settled_recoverable_states() {
+    fn one_of_each_state() -> Vec<ConvState> {
         fn err() -> ConvState {
             ConvState::Error {
                 message: "overloaded".into(),
@@ -1141,7 +1139,7 @@ mod tests {
             )
         }
 
-        let all = [
+        vec![
             ConvState::Idle,
             ConvState::LlmRequesting { attempt: 1 },
             ConvState::ToolExecuting {
@@ -1225,7 +1223,56 @@ mod tests {
                 attempt: 1,
             },
             ConvState::Terminal,
-        ];
+            ConvState::CreationCancelled {
+                job_id: "job".into(),
+            },
+            ConvState::ServerOverloadRetrying {
+                retry: ServerOverloadRetry {
+                    target: ServerOverloadTarget::Ordinary,
+                    phase: ServerOverloadPhase::InFlight,
+                    attempt: 1,
+                    started_at: chrono::DateTime::UNIX_EPOCH,
+                    deadline_at: chrono::DateTime::UNIX_EPOCH,
+                    logical_request_id: "request".into(),
+                    model_id: "model".into(),
+                },
+            },
+            ConvState::RecoverableContinuationFailure {
+                failure: RecoverableContinuationFailure {
+                    request: ContinuationSummaryRequest {
+                        operation_id: "test-operation".into(),
+                        rejected_tool_calls: vec![],
+                        attempt: 1,
+                    },
+                    message: "failed".into(),
+                    error_kind: ErrorKind::ServerError,
+                },
+            },
+        ]
+    }
+
+    /// Clients decode the `type` tag; `ConvStateKind` is what they are checked against.
+    #[test]
+    fn every_state_serializes_under_its_kind() {
+        let mut kinds = Vec::new();
+        for state in one_of_each_state() {
+            let tag = serde_json::to_value(&state).unwrap()["type"].clone();
+            assert_eq!(tag, state.kind().as_str());
+            assert_eq!(tag, serde_json::to_value(state.kind()).unwrap());
+            assert!(!kinds.contains(&state.kind()), "{tag} twice");
+            kinds.push(state.kind());
+        }
+        for kind in ConvStateKind::ALL {
+            assert!(kinds.contains(kind), "no state of kind {kind:?}");
+        }
+    }
+
+    #[test]
+    // reason: exhaustive per-variant ConvState construction is inherently long;
+    // splitting it would scatter the correct-by-construction guard described above.
+    #[allow(clippy::too_many_lines)]
+    fn allows_model_change_only_from_settled_recoverable_states() {
+        let all = one_of_each_state();
 
         for state in &all {
             // Independent restatement of the predicate. Exhaustive (no
@@ -1512,6 +1559,86 @@ pub enum ForcedToolRetirement {
     #[default]
     NotObserved,
     Observed,
+}
+
+macro_rules! conv_state_kinds {
+    ($($kind:ident => $tag:literal,)+) => {
+        /// The `type` tag of a [`ConvState`], as clients receive it.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+        #[serde(rename_all = "snake_case")]
+        #[ts(export, export_to = "../../../ui/src/generated/")]
+        pub enum ConvStateKind {
+            $($kind,)+
+        }
+
+        impl ConvStateKind {
+            pub const ALL: &'static [Self] = &[$(Self::$kind,)+];
+
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$kind => $tag,)+
+                }
+            }
+        }
+    };
+}
+
+conv_state_kinds! {
+    Idle => "idle",
+    LlmRequesting => "llm_requesting",
+    ServerOverloadRetrying => "server_overload_retrying",
+    ToolExecuting => "tool_executing",
+    CancellingTool => "cancelling_tool",
+    AwaitingSubAgents => "awaiting_sub_agents",
+    CancellingSubAgents => "cancelling_sub_agents",
+    Error => "error",
+    AwaitingContinuation => "awaiting_continuation",
+    RecoverableContinuationFailure => "recoverable_continuation_failure",
+    AwaitingRecovery => "awaiting_recovery",
+    AwaitingTaskApproval => "awaiting_task_approval",
+    AwaitingUserResponse => "awaiting_user_response",
+    ContextExhausted => "context_exhausted",
+    HandedOff => "handed_off",
+    Terminal => "terminal",
+    Completed => "completed",
+    Failed => "failed",
+    Provisioning => "provisioning",
+    CreationFailed => "creation_failed",
+    CreationCancelled => "creation_cancelled",
+    SeededLlmRequesting => "seeded_llm_requesting",
+}
+
+impl ConvState {
+    #[must_use]
+    pub const fn kind(&self) -> ConvStateKind {
+        match self {
+            Self::Idle => ConvStateKind::Idle,
+            Self::LlmRequesting { .. } => ConvStateKind::LlmRequesting,
+            Self::ServerOverloadRetrying { .. } => ConvStateKind::ServerOverloadRetrying,
+            Self::ToolExecuting { .. } => ConvStateKind::ToolExecuting,
+            Self::CancellingTool { .. } => ConvStateKind::CancellingTool,
+            Self::AwaitingSubAgents { .. } => ConvStateKind::AwaitingSubAgents,
+            Self::CancellingSubAgents { .. } => ConvStateKind::CancellingSubAgents,
+            Self::Error { .. } => ConvStateKind::Error,
+            Self::AwaitingContinuation { .. } => ConvStateKind::AwaitingContinuation,
+            Self::RecoverableContinuationFailure { .. } => {
+                ConvStateKind::RecoverableContinuationFailure
+            }
+            Self::AwaitingRecovery { .. } => ConvStateKind::AwaitingRecovery,
+            Self::AwaitingTaskApproval { .. } => ConvStateKind::AwaitingTaskApproval,
+            Self::AwaitingUserResponse { .. } => ConvStateKind::AwaitingUserResponse,
+            Self::ContextExhausted { .. } => ConvStateKind::ContextExhausted,
+            Self::HandedOff { .. } => ConvStateKind::HandedOff,
+            Self::Terminal => ConvStateKind::Terminal,
+            Self::Completed { .. } => ConvStateKind::Completed,
+            Self::Failed { .. } => ConvStateKind::Failed,
+            Self::Provisioning { .. } => ConvStateKind::Provisioning,
+            Self::CreationFailed { .. } => ConvStateKind::CreationFailed,
+            Self::CreationCancelled { .. } => ConvStateKind::CreationCancelled,
+            Self::SeededLlmRequesting { .. } => ConvStateKind::SeededLlmRequesting,
+        }
+    }
 }
 
 /// Conversation state

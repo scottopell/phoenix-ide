@@ -60,7 +60,7 @@ export function ConversationListPage() {
   const productListAvailable = productList.fresh || productList.fromCache;
   const listAvailability = productListAvailable
     ? 'available'
-    : productListError
+    : productListError && !productList.retrying
       ? 'error'
       : 'loading';
   const coordinatorUnreadState = coordinatorUnread(productList);
@@ -282,7 +282,7 @@ export function ConversationListPage() {
             <ConversationList
               coordinatorUnread={coordinatorUnreadState}
               listAvailability={showArchived && !productList.historyLoaded
-                ? (productListError ? 'error' : 'loading')
+                ? (productListError && !productList.retrying ? 'error' : 'loading')
                 : listAvailability}
               historyCount={productList.historyCount}
               refreshNotice={<ListRefreshNotice list={productList} showsHistory={showArchived} />}

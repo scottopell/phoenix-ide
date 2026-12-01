@@ -431,6 +431,31 @@ final class MarkdownLayoutTests: XCTestCase {
         XCTAssertEqual(try view("c d e").spokenElements[0].accessibilityTraits, .link)
     }
 
+    func testALongSummaryIsSpokenByItsTextAndItsButtonIsShort() throws {
+        let limit = MarkdownSummaryRow.spokenLimit
+        for (count, long) in [(limit, false), (limit + 1, true)] {
+            let string = String(repeating: "s", count: count)
+            let host = Host(
+                MarkdownView(content: content("<details><summary>\(string)</summary>\n\nx\n\n</details>")),
+                width: 390)
+            let view = try XCTUnwrap(host.textViews.first as? MarkdownTextView)
+            XCTAssertEqual(view.spoken?.linksOnly, !long)
+            XCTAssertEqual(
+                MarkdownSummaryRow.spoken(MarkdownText(string: string)),
+                long ? String(repeating: "s", count: limit) + "\u{2026}" : string)
+        }
+    }
+
+    func testForgettingWhatWasOpenedClosesIt() throws {
+        let content = disclosure()
+        guard case .summary(let text, let open) = content.rows[1].kind else { return XCTFail("summary") }
+        let key = MarkdownExpansion.key(content.rows[1], text, messageID: "d-forget")
+        MarkdownExpansion.shared.set(key, open: true)
+        XCTAssertTrue(MarkdownExpansion.shared.isOpen(key, by: open))
+        MarkdownExpansion.shared.removeAll()
+        XCTAssertFalse(MarkdownExpansion.shared.isOpen(key, by: open))
+    }
+
     func testALongSummaryIsBounded() throws {
         let summary = String(repeating: "word ", count: 8_000)
         let host = Host(

@@ -663,6 +663,7 @@ export function StateBar({
             status = { reason: "ready" };
             break;
           case "terminal":
+          case "completed":
           case "handed_off":
           case "creation_cancelled":
             dotClass += " terminal";
@@ -683,6 +684,10 @@ export function StateBar({
             // StateBar slot; the prose has to make clear who the user
             // is waiting on.
             status = { reason: "awaiting your reply" };
+            break;
+          case "failed":
+            dotClass += " error";
+            status = { reason: "failed" };
             break;
           case "client_decode_error":
             dotClass += " error";

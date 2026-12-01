@@ -148,6 +148,8 @@ function canAcceptChatMessage(state: ConversationState): boolean {
     case 'creation_failed':
     case 'creation_cancelled':
     case 'terminal':
+    case 'completed':
+    case 'failed':
       return false;
     default:
       state satisfies never;

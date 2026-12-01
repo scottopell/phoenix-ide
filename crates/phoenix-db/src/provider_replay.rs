@@ -196,7 +196,7 @@ impl Database {
                 validate_goal_round_replay(assistant, update)?;
             }
         }
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         validate_task_proposal(conversation_id, assistant, state)?;
         let mut receipt =
             canonical_receipt::CanonicalReceipt::new(state, state_updated_at, update)?;
@@ -359,7 +359,7 @@ impl Database {
         state_updated_at: chrono::DateTime<chrono::Utc>,
         update: &phoenix_core::domain::provider_replay::ProviderReplayUpdate,
     ) -> DbResult<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_settlement_write().await?;
         let previous_kind: String =
             sqlx::query_scalar("SELECT state_kind FROM conversations WHERE id = ?1")
                 .bind(conversation_id)

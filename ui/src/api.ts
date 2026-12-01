@@ -628,7 +628,10 @@ export type ConversationState =
   | { type: 'provisioning'; prompt?: string | null }
   | { type: 'creation_failed'; message?: string | null; prompt?: string | null }
   | { type: 'creation_cancelled'; prompt?: string | null }
-  | { type: 'terminal' };
+  | { type: 'terminal' }
+  /** A sub-agent that ended. */
+  | { type: 'completed' }
+  | { type: 'failed'; message: string };
 
 /** Mirror of the backend `ConvState::allows_model_change`. */
 export function canChangeModelInState(state: ConversationState): boolean {
@@ -645,6 +648,8 @@ export function canChangeModelInState(state: ConversationState): boolean {
 export function isTerminalConversationState(state: ConversationState): boolean {
   switch (state.type) {
     case 'terminal':
+    case 'completed':
+    case 'failed':
     case 'context_exhausted':
     case 'handed_off':
     case 'creation_failed':
@@ -682,6 +687,8 @@ function getDisplayState(stateType: string | undefined): 'idle' | 'working' | 'e
   switch (stateType) {
     case 'idle': return 'idle';
     case 'terminal': return 'terminal';
+    case 'completed': return 'terminal';
+    case 'failed': return 'error';
     case 'handed_off': return 'terminal';
     case 'creation_cancelled': return 'terminal';
     case 'client_decode_error':

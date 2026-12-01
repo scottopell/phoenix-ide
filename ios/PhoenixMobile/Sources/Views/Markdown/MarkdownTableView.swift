@@ -42,6 +42,8 @@ struct MarkdownTableView: View {
     let label: String?
     /// Inside a quote, whose text is muted.
     var muted = false
+    /// Whether rows may still be added.
+    var isTail = false
 
     @Environment(\.markdownViewport) private var viewport
     @Environment(\.displayScale) private var displayScale
@@ -72,7 +74,7 @@ struct MarkdownTableView: View {
     private func layout(_ table: MarkdownTable, _ available: CGFloat) -> MarkdownTableLayout {
         MarkdownTableCache.layout(
             table, metrics, available: available,
-            viewport: viewport ?? Self.windowWidth ?? available)
+            viewport: viewport ?? Self.windowWidth ?? available, isCached: !isTail)
     }
 
     @MainActor private static var windowWidth: CGFloat? {
@@ -203,9 +205,20 @@ enum MarkdownTableCache {
         init(_ layout: MarkdownTableLayout) { self.layout = layout }
     }
 
+    /// A key keeps its table.
+    static let costLimit = 4 * 1024 * 1024
+
+    static func cost(_ table: MarkdownTable) -> Int {
+        table.rows.joined().reduce(0) { $0 + 64 + $1.string.utf8.count + 96 * $1.spans.count }
+    }
+
+    /// Of the table that is still arriving. A layout pass asks more than once.
+    private static var arriving: (key: Key, layout: MarkdownTableLayout)?
+
     private static let cache: NSCache<Key, Value> = {
         let cache = NSCache<Key, Value>()
         cache.countLimit = 512
+        cache.totalCostLimit = costLimit
         return cache
     }()
 
@@ -213,14 +226,21 @@ enum MarkdownTableCache {
     private(set) static var layoutCount = 0
 
     static func layout(
-        _ table: MarkdownTable, _ metrics: MarkdownMetrics, available: CGFloat, viewport: CGFloat
+        _ table: MarkdownTable, _ metrics: MarkdownMetrics, available: CGFloat, viewport: CGFloat,
+        isCached: Bool = true
     ) -> MarkdownTableLayout {
         let key = Key(table, metrics, available, viewport)
         if let hit = cache.object(forKey: key) { return hit.layout }
+        if !isCached, let arriving, arriving.key.isEqual(key) { return arriving.layout }
         layoutCount += 1
         let layout = MarkdownTableLayout.make(
             table, metrics, available: available, viewport: viewport)
-        cache.setObject(Value(layout), forKey: key)
+        if isCached {
+            arriving = nil
+            cache.setObject(Value(layout), forKey: key, cost: cost(table))
+        } else {
+            arriving = (key, layout)
+        }
         return layout
     }
 }

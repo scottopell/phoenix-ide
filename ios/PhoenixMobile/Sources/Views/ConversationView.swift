@@ -92,6 +92,7 @@ struct ConversationView: View {
                     messages: session.messages,
                     toolIndex: session.toolUseIndex,
                     streamingText: session.streamingText,
+                    streamingRequestId: session.streamingRequestId,
                     outboxSession: session)
                 StateDetailView(session: session, availableHeight: availableHeight)
                 ComposerView(session: session, draft: $draft)
@@ -157,6 +158,7 @@ struct ConversationTranscriptView: View {
     let messages: [Message]
     let toolIndex: [String: ToolUseRef]
     let streamingText: String
+    var streamingRequestId: String?
     var outboxSession: ConversationSession?
 
     var body: some View {
@@ -168,8 +170,10 @@ struct ConversationTranscriptView: View {
                             .id(message.message_id)
                     }
                     if !streamingText.isEmpty {
-                        StreamingBubble(text: streamingText)
-                            .id("streaming")
+                        StreamingBubble(text: streamingText, requestID: streamingRequestId) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                        .id("streaming")
                     }
                     if let outboxSession {
                         OutboxSection(session: outboxSession)
@@ -185,7 +189,8 @@ struct ConversationTranscriptView: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            .onChange(of: streamingText) {
+            // The bubble itself follows what is drawn after this.
+            .onChange(of: streamingText.isEmpty) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
@@ -225,26 +230,6 @@ struct ConnectionStateBody: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 3)
             .background(.thinMaterial)
-    }
-}
-
-/// In-flight LLM text from token events.
-struct StreamingBubble: View {
-    let text: String
-
-    var body: some View {
-        HStack {
-            Text(text)
-                .font(.body)
-                .padding(10)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Spacer(minLength: 40)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("message.streaming")
-        .opacity(0.85)
     }
 }
 
