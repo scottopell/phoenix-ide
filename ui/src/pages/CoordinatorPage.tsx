@@ -24,6 +24,8 @@ function humanizeState(state: string): string {
 
 type ActivityCount = number | null;
 
+const WATCH_POLL_INTERVAL_MS = 12_000;
+
 function GlobalActiveWatches({ onCount }: { onCount: (count: ActivityCount) => void }) {
   const [watches, setWatches] = useState<ActiveCoordinatorWatch[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -43,9 +45,17 @@ function GlobalActiveWatches({ onCount }: { onCount: (count: ActivityCount) => v
         inFlight = false;
       }
     };
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 2_000);
-    return () => { cancelled = true; window.clearInterval(timer); };
+    const timer = window.setInterval(refreshIfVisible, WATCH_POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+    };
   }, [onCount]);
 
   if (watches.length === 0 && !error) return null;
