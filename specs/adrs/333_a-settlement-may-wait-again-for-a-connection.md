@@ -1,4 +1,4 @@
-# ADR-331: A settlement may wait again for a connection it never got
+# ADR-333: A settlement may wait again for a connection it never got
 
 - **Status:** Proposed
 - **Date:** 2026-11-30
