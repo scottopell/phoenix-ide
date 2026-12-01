@@ -596,6 +596,15 @@ with tempfile.TemporaryDirectory() as temporary:
         assert output.read_text() == f'browser_cli={expected}\n'
 
 linux_job = job_sections['build-linux']
+# Each extra workspace binary repeats a fat-LTO link, so server builds name the only one shipped.
+for section, expected in [(linux_job, ['release-min', 'release']), (build_macos_job, ['release-min'])]:
+    builds = [line.strip() for line in section.splitlines()
+              if line.strip().startswith('cargo build') and 'phoenix-browser' not in line]
+    assert len(builds) == len(expected), builds
+    for build, profile in zip(builds, expected):
+        flag = '--release' if profile == 'release' else f'--profile {profile}'
+        assert build == (f'cargo build -p phoenix_ide --bin phoenix_ide {flag} '
+                         '--features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"'), build
 for section, step in [(linux_job, 'Build and smoke native Linux browser CLI'),
                       (build_macos_job, 'Build native macOS browser CLI')]:
     browser_step = section.split('      - name: ' + step + '\n', 1)[1].split('      - ', 1)[0]
