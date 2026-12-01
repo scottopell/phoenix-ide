@@ -992,21 +992,6 @@ pub struct SuccessResponse {
     pub success: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ChainDeleteResponse {
-    pub success: bool,
-    pub outcome: ChainDeleteOutcome,
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ChainDeleteOutcome {
-    Deleted {
-        deleted_conversation_ids: Vec<String>,
-    },
-    AlreadyAbsent,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct HandoffReviewRequest {
     pub handoff: String,

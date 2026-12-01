@@ -6,7 +6,6 @@ const { apiMock, cacheMock } = vi.hoisted(() => ({
     archiveConversation: vi.fn(),
     renameProductConversation: vi.fn(),
     archiveChain: vi.fn(),
-    deleteConversation: vi.fn(),
   },
   cacheMock: { deletePendingOp: vi.fn() },
 }));
@@ -45,12 +44,16 @@ describe('SyncQueue legacy op draining', () => {
   it('drains a legacy unarchive op without throwing or calling any API', async () => {
     await expect(syncQueue.processOperation(makeOp('unarchive'))).resolves.toBeUndefined();
     expect(apiMock.archiveConversation).not.toHaveBeenCalled();
-    expect(apiMock.deleteConversation).not.toHaveBeenCalled();
   });
 
   it('drains a legacy unarchive_chain op without throwing or calling any API', async () => {
     await expect(syncQueue.processOperation(makeOp('unarchive_chain'))).resolves.toBeUndefined();
     expect(apiMock.archiveChain).not.toHaveBeenCalled();
+  });
+
+  it.each(['delete', 'delete_chain'])('drains a retired %s op without calling any API', async (type) => {
+    await expect(syncQueue.processOperation(makeOp(type))).resolves.toBeUndefined();
+    for (const call of Object.values(apiMock)) expect(call).not.toHaveBeenCalled();
   });
 
   it('still throws on a genuinely unknown op type so the row is retried, not silently dropped', async () => {
