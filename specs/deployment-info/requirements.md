@@ -577,6 +577,23 @@ THE SYSTEM SHALL snapshot the existing operational boundary counters and logging
 
 Recorder queue-full, disconnected, encoding, and oversized drops SHALL use four fixed positive-delta slots. Failure and drop baselines SHALL advance only after a successful append and sync; a failed observation SHALL NOT consume its delta. Process-local boundary baselines SHALL restart with the process identity. Sampled, queued, appended, and committed recorder counters SHALL remain distinct in the in-memory diagnostic snapshot; neither queue admission nor observation time SHALL claim persistence. Storage failure diagnostics SHALL use fixed failure codes without paths or raw errors.
 
+### REQ-DEPLOY-007e: Pool and runtime flight record
+
+THE SYSTEM SHALL record, for every checked-out connection of the serving database pool and every acquire that has reached a connection, when it began and a static operation label. Storage SHALL be bounded by the pool size by construction and freed with the connection. Recording SHALL NOT resolve symbols, perform I/O, or wait on anything but short fixed-size critical sections. Work without a label SHALL be reported as unlabeled, and a checkout that could not be recorded as untracked. A connection out of the pool that no owner accounts for, which includes one still being opened, SHALL be reported as unlisted. The record SHALL NOT contain SQL text, parameters, row data, message content, conversation identifiers, or filesystem paths.
+
+WHEN the pool probe has waited, or the async runtime has been silent, beyond a fixed threshold
+THE SYSTEM SHALL write one record of that episode, at its onset or, if another record was written less than a minute before, as soon as a minute has passed and the episode continues, from an OS thread that needs neither the database nor the async runtime.
+
+THE SYSTEM SHALL log, once a minute from the same thread, one line of fixed pool and runtime fields covering that minute and the connections still held at its end. The watcher's own probe SHALL NOT be counted as work.
+
+WHEN fatal local-authority loss is first signalled
+THE SYSTEM SHALL capture the owners before they can release, without waiting and without using the database
+AND SHALL write that record from a thread that does nothing else, waiting no longer than two seconds for it before process exit
+AND SHALL exit with the fatal status whatever happens while it waits, including a panic.
+
+THE SYSTEM SHALL keep at most eight episode records and eight fatal records, private to the effective user, replacing the oldest of the same kind. Host load, memory, swap, free disk and WAL size SHALL be read only when an episode record is written. Failure to start or to write SHALL NOT change startup, authority fencing, exit status or restart. A coordinated shutdown SHALL release the database as if nothing watched it.
+
+**Rationale:** A process that stops because it could not reach its database leaves no evidence in that database. The record must exist without the resource whose loss it explains, and must not itself be able to delay that resource.
 
 ---
 

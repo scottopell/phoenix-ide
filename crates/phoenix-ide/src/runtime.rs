@@ -602,6 +602,9 @@ impl FatalLocalAuthorityFence {
                     true
                 }
             });
+        if first_fatal_notification {
+            crate::pool_flight_record::fatal_stop(boundary);
+        }
         self.external_effect_cancellation.cancel();
         drop(state);
         if first_fatal_notification {
@@ -4598,8 +4601,9 @@ impl RuntimeManager {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let supervisor = Arc::clone(self);
         tokio::spawn(async move {
-            let task = tokio::spawn(crate::runtime::direct_turn_worker::run(
-                manager, rx, ready_tx,
+            let task = tokio::spawn(phoenix_db::operation(
+                "direct_turn_worker",
+                crate::runtime::direct_turn_worker::run(manager, rx, ready_tx),
             ));
             match task.await {
                 Ok(()) => {
@@ -6832,7 +6836,7 @@ impl RuntimeManager {
         }
 
         tokio::spawn(async move {
-            let disposition = runtime.run().await;
+            let disposition = phoenix_db::operation("conversation_runtime", runtime.run()).await;
             manager_for_cleanup
                 .handle_primary_runtime_exit(&cleanup_conversation, disposition)
                 .await;
@@ -9863,6 +9867,18 @@ mod scope_liveness_tests {
         assert!(fence.try_acquire().is_err());
         drop(owner);
         fence.wait_for_owners().await;
+    }
+
+    #[test]
+    fn only_the_first_fatal_notification_captures_a_flight_record() {
+        let stops = || crate::pool_flight_record::tests::FATAL_STOPS.take();
+        let _ = stops();
+        let fence = FatalLocalAuthorityFence::new();
+        fence.close("record_first");
+        fence.close("record_second");
+        assert_eq!(stops(), ["record_first"]);
+        FatalLocalAuthorityFence::new().close_for_process_shutdown();
+        assert!(stops().is_empty(), "a coordinated shutdown is not fatal");
     }
 
     #[tokio::test(start_paused = true)]

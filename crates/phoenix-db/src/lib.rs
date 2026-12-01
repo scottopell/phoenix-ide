@@ -9,6 +9,8 @@ use phoenix_core::domain::tool_round::{
     tool_result_message, validate_tool_round_ids, ToolRoundError,
 };
 
+mod pool_observer;
+pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, PROBE};
 mod slack_gateway;
 pub use slack_gateway::*;
 mod coordinator_authority;
@@ -1701,6 +1703,29 @@ impl SteeringCapacityTestControl {
     }
 }
 
+/// Gives each new connection its slot, freed when `SQLite` closes it.
+fn observe_connections(
+    options: SqlitePoolOptions,
+    observer: &PoolObserver,
+    collector: SqliteWorkloadCollector,
+) -> SqlitePoolOptions {
+    let observer = observer.clone();
+    options.after_connect(move |connection, _| {
+        let (observer, collector) = (observer.clone(), collector.clone());
+        Box::pin(async move {
+            let acquiring = observer.begin();
+            let id = pool_observer::connection_id(connection).await?;
+            let slot = observer.opened(id);
+            sqlite_native_statement::install_native_statement_baseline_with_slot(
+                connection, collector, slot,
+            )
+            .await?;
+            observer.checked_out(acquiring, id);
+            Ok(())
+        })
+    })
+}
+
 /// Tool-preparation reads admitted at once. A finished read's connection reaches
 /// the pool slightly after its admission, so briefly more than this many
 /// connections can be out; the rest of the pool stays available to settlement.
@@ -1709,6 +1734,7 @@ pub const TOOL_PREPARATION_READS: usize = 4;
 pub struct Database {
     authority_identity: std::sync::Arc<()>,
     pool: SqlitePool,
+    pool_observer: PoolObserver,
     tool_preparation_admission: std::sync::Arc<tokio::sync::Semaphore>,
     slack_gateway_wakeup: std::sync::Arc<tokio::sync::Notify>,
     goal_version_committed:
@@ -1742,6 +1768,7 @@ impl Clone for Database {
         Self {
             authority_identity: self.authority_identity.clone(),
             pool: self.pool.clone(),
+            pool_observer: self.pool_observer.clone(),
             tool_preparation_admission: std::sync::Arc::clone(&self.tool_preparation_admission),
             slack_gateway_wakeup: self.slack_gateway_wakeup.clone(),
             goal_version_committed: self.goal_version_committed.clone(),
@@ -1932,6 +1959,18 @@ impl Database {
         std::sync::Arc::ptr_eq(&self.authority_identity, &other.authority_identity)
     }
 
+    /// Who holds this database's pool connections.
+    #[must_use]
+    pub fn pool_observer(&self) -> &PoolObserver {
+        &self.pool_observer
+    }
+
+    /// Filesystem path of the database; empty for an in-memory one.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     /// Admission for tool-preparation reads, shared by every conversation on this pool.
     #[must_use]
     pub fn tool_preparation_admission(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -2038,6 +2077,7 @@ impl Database {
         Self {
             authority_identity: std::sync::Arc::new(()),
             pool,
+            pool_observer: PoolObserver::default(),
             tool_preparation_admission: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 TOOL_PREPARATION_READS,
             )),
@@ -3428,28 +3468,25 @@ impl Database {
             .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
         let sqlite_workload_collector = SqliteWorkloadCollector::new();
-        let connect = SqlitePoolOptions::new()
-            .after_connect({
-                let sqlite_workload_collector = sqlite_workload_collector.clone();
-                move |conn, _meta| {
-                    let sqlite_workload_collector = sqlite_workload_collector.clone();
-                    Box::pin(async move {
-                        install_native_statement_baseline(conn, sqlite_workload_collector).await
-                    })
-                }
-            })
-            .connect_with(opts);
+        let pool_observer = PoolObserver::default();
+        let connect = observe_connections(
+            pool_observer.pool_options(),
+            &pool_observer,
+            sqlite_workload_collector.clone(),
+        )
+        .connect_with(opts);
         let pool = startup.run("connect_and_configure_pool", connect).await?;
         // The DB (and its WAL sidecars) holds conversation history — command
         // output, secrets the agent saw. On a multi-user host the default umask
         // can leave it world-readable, so tighten to owner-only. Best-effort:
         // a chmod failure is logged, never fatal to startup.
         restrict_db_permissions(path);
-        let db = Self::new_with_generated_target_binding(
+        let mut db = Self::new_with_generated_target_binding(
             pool,
             path.to_string(),
             sqlite_workload_collector,
         );
+        db.pool_observer = pool_observer;
         db.run_migrations_observed(startup).await?;
         // `run_migrations` may have created the `-wal`/`-shm` sidecars that the
         // early chmod above could not see. Re-tighten now they exist. The prod

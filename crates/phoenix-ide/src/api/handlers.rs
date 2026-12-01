@@ -857,6 +857,11 @@ pub fn create_router(state: AppState) -> Router {
             state.clone(),
             super::auth::auth_middleware,
         ))
+        .route_layer(middleware::from_fn(
+            |request: axum::extract::Request, next: middleware::Next| {
+                phoenix_db::operation("http_request", next.run(request))
+            },
+        ))
         // HTTP access log + Datadog tracing: applied via `route_layer` so it
         // runs AFTER routing, making axum's `MatchedPath` (the route template,
         // e.g. `/api/conversations/:id/stream`) available in `make_span_with`.

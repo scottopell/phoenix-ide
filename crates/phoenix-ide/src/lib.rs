@@ -29,11 +29,13 @@ pub(crate) mod git_start;
 mod mcp_oauth_store;
 mod message_expander;
 mod phx_cli;
+mod pool_flight_record;
 mod project_opportunistic_build_warm;
 mod reminder_delivery;
 mod reminder_service;
 mod resolution_root;
 mod resource_authority;
+pub use pool_flight_record::finish_fatal_record;
 mod resource_flight_recorder;
 mod runtime;
 mod send_chat_service;
@@ -766,6 +768,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(path = %db_path, "Opening database");
     let db = open_database_with_migrations(&runtime_env, &mut startup).await?;
+    pool_flight_record::start(&db, runtime_env.data_dir());
     startup.enter("coordinator_home");
     coordinator_home::initialize(&db, &runtime_env)
         .await
@@ -1274,6 +1277,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => tracing::warn!("browser sessions timed out closing at shutdown"),
     }
 
+    pool_flight_record::stop();
     hot_restart::maybe_perform_hot_restart();
 
     Ok(())
