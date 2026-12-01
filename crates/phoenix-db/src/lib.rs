@@ -146,9 +146,9 @@ pub use product_conversation_read::{
     ProductConversationAggregate, ProductConversationCloseAvailability,
     ProductConversationCloseUnavailableReason, ProductConversationHandoff,
     ProductConversationListLifecycle, ProductConversationListProjection,
-    ProductConversationSegment, ProductConversationSegmentCeiling, ProductConversationSnapshotRead,
-    ProductConversationSource, ProductConversationSourceKind, ProductConversationTranscriptRow,
-    ProductConversationWorkIdentity, ResolvedProductConversation,
+    ProductConversationListScope, ProductConversationSegment, ProductConversationSegmentCeiling,
+    ProductConversationSnapshotRead, ProductConversationSource, ProductConversationSourceKind,
+    ProductConversationTranscriptRow, ProductConversationWorkIdentity, ResolvedProductConversation,
 };
 pub use retrieval::{
     ChunkRef, Fts5Retriever, MessageRetriever, ReconcileStats, RetrievalError, RetrievalGrouping,
@@ -730,7 +730,14 @@ async fn admit_automatic_continuation_tx(
            AND conversation.runtime_role IN ('user', 'coordinator')
            AND conversation.state_kind = 'context_exhausted'
            AND conversation.continued_in_conv_id IS NULL
-           AND product.auto_continue_on_context_exhaustion = 1
+           AND (
+               product.auto_continue_on_context_exhaustion = 1
+               OR EXISTS (
+                   SELECT 1 FROM approval_continuation_requests request
+                   WHERE request.conversation_id = conversation.id
+                     AND request.operation_id = ?3
+               )
+           )
            AND (
                product.kind = 'coordinator'
                OR (product.kind = 'ordinary' AND product.ordinary_lifecycle = 'open')
@@ -9205,6 +9212,21 @@ impl Database {
         .await?;
         if let Some((approval_message, state, state_updated_at)) = settlement {
             insert_message_tx(&mut tx, approval_message).await?;
+            if let ConvState::AwaitingContinuation { request } = state {
+                sqlx::query(
+                    "INSERT INTO approval_continuation_requests
+                     (conversation_id, operation_id, created_at_us)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(conversation_id) DO UPDATE SET
+                         operation_id = excluded.operation_id,
+                         created_at_us = excluded.created_at_us",
+                )
+                .bind(conversation_id)
+                .bind(&request.operation_id)
+                .bind(now_us)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query(
                 "INSERT INTO approval_request_obligations
                  (conversation_id, approval_message_id, created_at_us)
@@ -9271,7 +9293,32 @@ impl Database {
         }
     }
 
-    /// Create a fresh Work conversation and `ProductConversation` for an approved task.
+    /// The approved task, when `operation_id` is the compaction the user chose while approving it.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the query fails or the persisted snapshot cannot be decoded.
+    pub async fn approved_task_for_continuation(
+        &self,
+        conversation_id: &str,
+        operation_id: &str,
+    ) -> DbResult<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>> {
+        let requested: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM approval_continuation_requests
+                 WHERE conversation_id = ?1 AND operation_id = ?2
+             )",
+        )
+        .bind(conversation_id)
+        .bind(operation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if requested {
+            self.get_approved_task_objective(conversation_id).await
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Load the typed approved-task objective that currently grants this conversation write authority.
     ///
     /// # Errors

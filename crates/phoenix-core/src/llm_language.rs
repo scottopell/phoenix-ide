@@ -149,7 +149,11 @@ impl LlmLanguage {
                     ExploreBashPromptCapability::Unavailable,
                 ),
                 work_mode_block_template: mode_work(self, BRANCH_NAME, BASE_BRANCH, WORKTREE_PATH),
-                direct_mode_block: mode_direct(self).to_string(),
+                direct_mode_block: format!(
+                    "{}{}",
+                    mode_direct(self),
+                    mode_direct_plan_review(self)
+                ),
                 branch_mode_block_template: mode_branch(
                     self,
                     BRANCH_NAME,
@@ -658,11 +662,21 @@ pub fn mode_direct(lang: LlmLanguage) -> &'static str {
     match lang {
         LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
             "\n\nYou have full tool access. You are working directly in this directory with no \
-                plan/approve workflow or branch isolation. Changes happen on the current branch."
+                branch isolation. Changes happen on the current branch."
         }
-        LlmLanguage::Caveman => {
-            "\n\nAll tool yours. Work here. No plan dance. Change land on current branch."
+        LlmLanguage::Caveman => "\n\nAll tool yours. Work here. Change land on current branch.",
+    }
+}
+
+/// Plan-review guidance for Direct parents, the only Direct actors with `propose_task`.
+#[must_use]
+pub fn mode_direct_plan_review(lang: LlmLanguage) -> &'static str {
+    match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
+            " Start work without a plan review; use `propose_task` only when the user wants to \
+                review a task file first."
         }
+        LlmLanguage::Caveman => " No plan dance unless user ask: then `propose_task`.",
     }
 }
 

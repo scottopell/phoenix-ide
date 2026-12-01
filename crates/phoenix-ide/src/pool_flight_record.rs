@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 mod policy;
 use policy::{Policy, Thresholds, Trigger};
@@ -22,6 +22,7 @@ const FILES: u64 = 8;
 const TICK: Duration = Duration::from_millis(250);
 const PROBE_EVERY: Duration = Duration::from_secs(1);
 const HEALTH_EVERY: Duration = Duration::from_secs(60);
+const STEP: Duration = Duration::from_millis(1);
 const FATAL_WRITE_BOUND: Duration = Duration::from_secs(2);
 
 #[derive(Serialize)]
@@ -169,11 +170,14 @@ fn fs_available(directory: &Path) -> Option<u64> {
     Some(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
-/// Rotating private files under one name. Replacement is atomic.
+/// Rotating private files under one name. Replacement is atomic. Each file's
+/// modification time is later than that of every file written before it, whatever
+/// the clock does, so a restart can tell which is newest.
 struct Files {
     directory: PathBuf,
     name: &'static str,
     next: u64,
+    newest: Option<SystemTime>,
 }
 
 impl Files {
@@ -188,6 +192,7 @@ impl Files {
             directory: directory.to_path_buf(),
             name,
             next: newest.map_or(0, |(_, slot)| slot + 1),
+            newest: newest.map(|(modified, _)| modified),
         }
     }
 
@@ -203,10 +208,16 @@ impl Files {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&staged)?;
         file.write_all(&serde_json::to_vec(record)?)?;
-        file.sync_data()?;
+        let now = SystemTime::now();
+        let after = self.newest.and_then(|newest| newest.checked_add(STEP));
+        let modified = after.map_or(now, |after| after.max(now));
+        // A record in the wrong place is worth more than none.
+        let _ = file.set_modified(modified);
+        file.sync_all()?;
         let path = self.directory.join(format!("{}.{slot}.json", self.name));
         std::fs::rename(&staged, path)?;
         self.next += 1;
+        self.newest = Some(modified);
         Ok(())
     }
 }

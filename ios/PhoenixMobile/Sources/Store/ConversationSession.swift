@@ -26,7 +26,12 @@ final class ConversationSession {
     private(set) var presentationMode: String?
     var convState: JSONValue? { conversation?.state }
     var typedState: ConversationState { ConversationState.parse(conversation?.state) }
-    private(set) var connection: ConnectionState = .idle
+    private(set) var connection: ConnectionState = .idle {
+        didSet { if connection != .live { hasStreamSnapshot = false } }
+    }
+    private var hasStreamSnapshot = false
+    /// The transcript is the server's, not a cache that newer messages are missing from.
+    var showsLatest: Bool { connection == .live && hasStreamSnapshot }
     /// In-flight LLM text accumulated from token events; cleared when the
     /// finalized message arrives or the turn ends.
     private(set) var streamingText = ""
@@ -679,6 +684,7 @@ final class ConversationSession {
                 }
             }
             lastSequenceId = max(lastSequenceId, snap.lastSequenceId)
+            hasStreamSnapshot = true
             rebuildToolUseIndex()
             if let conversation {
                 onConversationUpdate?(conversation)

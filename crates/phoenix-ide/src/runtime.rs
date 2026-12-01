@@ -388,20 +388,7 @@ pub(crate) struct HandoffReviewRequest {
     pub response: oneshot::Sender<Result<HandoffReviewResponse, String>>,
 }
 
-pub struct TaskApprovalHandoffRequest {
-    pub parent_conversation_id: String,
-    pub approval: TaskApprovalHandoffData,
-    pub authority: AdmittedOperation,
-    pub response_tx: oneshot::Sender<Result<TaskApprovalHandoffResponse, String>>,
-}
-
 pub use phoenix_core::task_handoff::TaskApprovalHandoffData;
-
-#[derive(Debug, Clone)]
-pub struct TaskApprovalHandoffResponse {
-    pub successor_conv_id: String,
-    pub state_updated_at: DateTime<Utc>,
-}
 
 #[derive(Default)]
 struct ConversationMutexGates {
@@ -851,8 +838,6 @@ pub struct RuntimeManager {
     /// Channel for sub-agent cancel requests
     cancel_tx: mpsc::Sender<SubAgentCancelRequest>,
     cancel_rx: RwLock<Option<mpsc::Receiver<SubAgentCancelRequest>>>,
-    handoff_tx: mpsc::Sender<TaskApprovalHandoffRequest>,
-    handoff_rx: RwLock<Option<mpsc::Receiver<TaskApprovalHandoffRequest>>>,
     /// Channel to the single serialized fork-resolution consumer. Every fork
     /// proposal resolution (approve / request-changes) and cleanup (dismiss /
     /// retire-on-terminal / hard-delete) is a [`fork_resolve::ForkCommand`]
@@ -2498,7 +2483,45 @@ fn approved_managed_registry(
     {
         return Ok(None);
     }
-    ToolRegistry::git_backed_writing_parent(agents, writing_tools).map(Some)
+    ToolRegistry::writing_parent(agents, writing_tools).map(Some)
+}
+
+/// The tools an ordinary parent starts with, and the writing tools an approval
+/// adds when it starts restricted.
+fn ordinary_parent_registry(
+    mode: &ConvMode,
+    authority: crate::work_scope::ResourceAuthority,
+    approved_objective: Option<&phoenix_core::task_handoff::ApprovedTaskSnapshot>,
+    agents: Vec<phoenix_agents::AgentDefinition>,
+    writing_tools: crate::tools::WritingConversationTools,
+    tasks_dir_name: &str,
+    explore_policy: ExploreToolPolicy,
+) -> Result<(ToolRegistry, Option<crate::tools::WritingConversationTools>), String> {
+    let approved = approved_managed_registry(
+        mode,
+        authority,
+        approved_objective,
+        agents.clone(),
+        writing_tools.clone(),
+    )?;
+    if let Some(registry) = approved {
+        return Ok((registry, None));
+    }
+    match mode {
+        ConvMode::Explore { .. } | ConvMode::DetachedProductCreation { .. } => Ok((
+            ToolRegistry::explore(tasks_dir_name, agents, explore_policy),
+            Some(writing_tools),
+        )),
+        ConvMode::AttachedWorkChild => {
+            Err("Attached Work child requires sub-agent runtime role".to_string())
+        }
+        ConvMode::Direct
+        | ConvMode::Work { .. }
+        | ConvMode::Branch { .. }
+        | ConvMode::DetachedApprovedTask { .. } => {
+            Ok((ToolRegistry::writing_parent(agents, writing_tools)?, None))
+        }
+    }
 }
 
 fn sub_agent_registry_for_authority(
@@ -2694,7 +2717,6 @@ impl RuntimeManager {
     ) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel(32);
         let (cancel_tx, cancel_rx) = mpsc::channel(32);
-        let (handoff_tx, handoff_rx) = mpsc::channel(32);
         let (fork_cmd_tx, fork_cmd_rx) = mpsc::channel(32);
         // Browser session lifecycle channel. Unbounded because the volume is
         // O(user-clicks-on-browser-tools) — a tightly bounded channel could
@@ -2801,8 +2823,6 @@ impl RuntimeManager {
             spawn_rx: RwLock::new(Some(spawn_rx)),
             cancel_tx,
             cancel_rx: RwLock::new(Some(cancel_rx)),
-            handoff_tx,
-            handoff_rx: RwLock::new(Some(handoff_rx)),
             fork_cmd_tx,
             fork_cmd_rx: RwLock::new(Some(fork_cmd_rx)),
             credential_helper,
@@ -4653,15 +4673,10 @@ impl RuntimeManager {
         // Take the receivers (can only be done once)
         let spawn_rx = self.spawn_rx.write().await.take();
         let cancel_rx = self.cancel_rx.write().await.take();
-        let handoff_rx = self.handoff_rx.write().await.take();
         let fork_cmd_rx = self.fork_cmd_rx.write().await.take();
 
-        if let (
-            Some(mut spawn_rx),
-            Some(mut cancel_rx),
-            Some(mut handoff_rx),
-            Some(mut fork_cmd_rx),
-        ) = (spawn_rx, cancel_rx, handoff_rx, fork_cmd_rx)
+        if let (Some(mut spawn_rx), Some(mut cancel_rx), Some(mut fork_cmd_rx)) =
+            (spawn_rx, cancel_rx, fork_cmd_rx)
         {
             tokio::spawn(async move {
                 loop {
@@ -4674,9 +4689,6 @@ impl RuntimeManager {
                             let manager = Arc::clone(&manager);
                             tokio::spawn(async move { manager.handle_cancel_request(req).await; });
                         }
-                        Some(req) = handoff_rx.recv() => {
-                            manager.handle_task_handoff_request(req).await;
-                        }
                         // Single serialized fork-resolution consumer: each command
                         // is handled to completion before the next is taken, so two
                         // fork critical sections cannot interleave (REQ-PROJ-034/035).
@@ -4686,40 +4698,9 @@ impl RuntimeManager {
                         else => break,
                     }
                 }
-                tracing::info!("Sub-agent/task-handoff/fork-resolution handler stopped");
+                tracing::info!("Sub-agent/fork-resolution handler stopped");
             });
         }
-    }
-
-    async fn handle_task_handoff_request(self: &Arc<Self>, req: TaskApprovalHandoffRequest) {
-        let TaskApprovalHandoffRequest {
-            parent_conversation_id,
-            approval,
-            mut authority,
-            response_tx,
-        } = req;
-        let result = self
-            .create_and_start_task_handoff(&parent_conversation_id, &approval, &mut authority)
-            .await;
-        let _ = response_tx.send(result);
-    }
-
-    async fn create_and_start_task_handoff(
-        self: &Arc<Self>,
-        parent_conversation_id: &str,
-        approval: &TaskApprovalHandoffData,
-        _authority: &mut AdmittedOperation,
-    ) -> Result<TaskApprovalHandoffResponse, String> {
-        let successor = self
-            .db
-            .create_task_approval_handoff_creation_job(parent_conversation_id, approval)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.kick_creation_worker();
-        Ok(TaskApprovalHandoffResponse {
-            successor_conv_id: successor.id,
-            state_updated_at: successor.state_updated_at,
-        })
     }
 
     async fn handle_runtime_exit(
@@ -6365,7 +6346,6 @@ impl RuntimeManager {
                 )
             }
         } else {
-            use crate::db::ConvMode;
             if is_coordinator {
                 let coordinator_catalog =
                     crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(
@@ -6397,48 +6377,15 @@ impl RuntimeManager {
                     conv.product_conversation_id.clone(),
                     conv.id.clone(),
                 );
-                let approved_registry = approved_managed_registry(
+                let (registry, upgrade_writing_tools) = ordinary_parent_registry(
                     &conv.conv_mode,
                     context.resource_authority,
                     approved_task_objective.as_ref(),
                     agent_catalog.to_vec(),
-                    writing_tools.clone(),
+                    writing_tools,
+                    &context.tasks_dir_name,
+                    ExploreToolPolicy::from_platform(&self.platform),
                 )?;
-                let (registry, upgrade_writing_tools) = match (approved_registry, conv.conv_mode) {
-                    (Some(registry), _) => (registry, None),
-                    (None, ConvMode::Explore { .. } | ConvMode::DetachedProductCreation { .. }) => {
-                        (
-                            ToolRegistry::explore(
-                                &context.tasks_dir_name,
-                                agent_catalog.to_vec(),
-                                ExploreToolPolicy::from_platform(&self.platform),
-                            ),
-                            Some(writing_tools),
-                        )
-                    }
-                    (None, ConvMode::AttachedWorkChild) => {
-                        return Err(
-                            "Attached Work child requires sub-agent runtime role".to_string()
-                        );
-                    }
-                    (None, ConvMode::Direct) => (
-                        ToolRegistry::direct(agent_catalog.to_vec())
-                            .try_with_writing_conversation_tools(writing_tools)?,
-                        None,
-                    ),
-                    (
-                        None,
-                        ConvMode::Work { .. }
-                        | ConvMode::Branch { .. }
-                        | ConvMode::DetachedApprovedTask { .. },
-                    ) => (
-                        ToolRegistry::git_backed_writing_parent(
-                            agent_catalog.to_vec(),
-                            writing_tools,
-                        )?,
-                        None,
-                    ),
-                };
                 let reminder_tool = crate::reminder_service::tool(self, conv.id.clone());
                 let close_tool = crate::coordinator_tools::close_conversation::self_close_tool(
                     self,
@@ -6683,7 +6630,6 @@ impl RuntimeManager {
             .with_state_updated_at(initial_state_updated_at)
             .with_active_direct_turn(active_direct_turn)
             .with_spawn_channels(self.spawn_tx.clone(), self.cancel_tx.clone())
-            .with_task_handoff_channel(self.handoff_tx.clone())
             .with_credential_helper(self.credential_helper.clone())
             .with_agent_config(agent_config);
         let runtime = if !is_sub_agent && !is_coordinator {
@@ -8352,7 +8298,7 @@ mod bash_lifecycle_bridge_tests {
 
 #[cfg(test)]
 mod approved_objective_registry_tests {
-    use super::approved_managed_registry;
+    use super::{approved_managed_registry, ordinary_parent_registry};
     use crate::tools::{ToolContext, ToolOutput};
     use crate::work_scope::ResourceAuthority;
     use async_trait::async_trait;
@@ -8394,6 +8340,41 @@ mod approved_objective_registry_tests {
 
         async fn run(&self, _input: Value, _ctx: ToolContext) -> ToolOutput {
             ToolOutput::success("ok")
+        }
+    }
+
+    #[test]
+    fn direct_parent_can_propose_before_and_after_an_approved_objective() {
+        for objective in [None, Some(approved_objective())] {
+            let (registry, upgrade) = ordinary_parent_registry(
+                &ConvMode::Direct,
+                ResourceAuthority::Work,
+                objective.as_ref(),
+                vec![],
+                crate::tools::WritingConversationTools::new(
+                    Arc::new(WritingMarker("search_conversations")),
+                    Arc::new(WritingMarker("read_conversation")),
+                    Arc::new(WritingMarker("query_database")),
+                    Arc::new(WritingMarker("send_conversation_message")),
+                )
+                .unwrap(),
+                "tasks",
+                crate::tools::ExploreToolPolicy::from_platform(
+                    &phoenix_core::platform::PlatformCapability::None {
+                        details: "test".to_string(),
+                    },
+                ),
+            )
+            .unwrap();
+            assert!(upgrade.is_none());
+            let names: std::collections::HashSet<_> = registry
+                .definitions()
+                .into_iter()
+                .map(|definition| definition.name)
+                .collect();
+            for tool in ["propose_task", "bash", "patch", "search_conversations"] {
+                assert!(names.contains(tool), "missing {tool}");
+            }
         }
     }
 
@@ -10434,39 +10415,6 @@ mod scope_liveness_tests {
                 .len(),
             1
         );
-    }
-
-    #[tokio::test]
-    async fn admitted_task_handoff_persists_creation_job_before_authority_closes() {
-        let manager = Arc::new(test_manager().await);
-        create_handleless_work_conv(&manager, "handoff-parent", "/tmp", None).await;
-        let mut authority = manager.acquire_local_authority_pass().unwrap();
-        let approval = TaskApprovalHandoffData {
-            task_id: "12345".to_string(),
-            task_title: "Inherited handoff".to_string(),
-            title: "Inherited handoff".to_string(),
-            priority: crate::task_source::Priority::P1,
-            plan: "Do the work".to_string(),
-            task_file: "tasks/12345-p1-ready--inherited-handoff.md".to_string(),
-            artifact_body: "# Inherited handoff\n\nDo the work\n".to_string(),
-        };
-        let response = manager
-            .create_and_start_task_handoff("handoff-parent", &approval, &mut authority)
-            .await
-            .unwrap();
-        manager.signal_fatal_local_authority("test_handoff_after_commit");
-        let successor = manager
-            .db()
-            .get_conversation(&response.successor_conv_id)
-            .await
-            .unwrap();
-        assert!(matches!(successor.state, ConvState::Provisioning { .. }));
-        assert!(manager
-            .db()
-            .get_conversation_creation_job_for_conversation(&successor.id)
-            .await
-            .unwrap()
-            .is_some());
     }
 
     fn cancellation_boundary_spec(agent_id: &str) -> SubAgentSpec {

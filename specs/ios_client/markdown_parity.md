@@ -19,7 +19,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Inline code | tinted rounded box; `short-atomic` when 1-12 characters without space, else `breakable` | MC "classifies finalized table columns and inline code at the renderer boundary"; ST; `index.css` | box; token kind applies in cells | shared vectors |
 | Lists, nested, start, loose | native markers, start number kept, 24px indent, empty item kept | rendered | same; an empty item shows its marker | golden |
 | Task lists | disabled checkbox for `-`, `+` and ordered items | MC "keeps finalized agent message task lists enabled for plus and ordered markers"; PM | drawn box, "Completed"/"Not completed" | golden, label |
-| Quote | accent bar, tint, nests | `index.css` blockquote (CSS) | same | golden, capture |
+| Quote | accent bar, tint, nests; an empty quote is an empty box | `index.css` blockquote (CSS); rendered | same; an empty quote has the height of a line and keeps the marker of the item around it | golden, capture |
 | Rule | line | `index.css` hr (CSS) | same | golden |
 | Code block | box, scrolls sideways; an empty fence is an empty box | `index.css` pre; rendered | the same, empty fence an empty box | golden, layout |
 | Code language | chooses the highlighter; no label | MC "renders readable code immediately and upgrades highlighting during idle time" | no label | golden |

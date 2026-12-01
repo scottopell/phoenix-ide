@@ -379,7 +379,7 @@ fn arb_task_approval_outcome() -> impl Strategy<Value = TaskApprovalOutcome> {
             handoff: crate::state::TaskApprovalHandoff::ContinueInCurrentConversation,
         }),
         Just(TaskApprovalOutcome::Approved {
-            handoff: crate::state::TaskApprovalHandoff::StartFreshWorkConversation,
+            handoff: crate::state::TaskApprovalHandoff::CompactAndContinue,
         }),
         Just(TaskApprovalOutcome::Rejected),
         "[a-zA-Z ]{1,30}"

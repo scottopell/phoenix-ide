@@ -2359,7 +2359,7 @@ pub enum TaskApprovalOutcome {
 pub enum TaskApprovalHandoff {
     #[default]
     ContinueInCurrentConversation,
-    StartFreshWorkConversation,
+    CompactAndContinue,
 }
 
 /// Semantic state category for UI display.

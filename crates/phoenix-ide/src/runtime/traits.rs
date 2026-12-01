@@ -613,6 +613,14 @@ pub trait StateStore: Send + Sync {
         state_updated_at: DateTime<Utc>,
     ) -> Result<crate::db::LocalAuthorityResult<()>, String>;
 
+    /// The approved task, when `operation_id` is the compaction the user chose
+    /// while approving it.
+    async fn approved_task_for_continuation(
+        &self,
+        conv_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>, String>;
+
     async fn get_approved_task_objective(
         &self,
         conv_id: &str,
@@ -1492,6 +1500,16 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 state,
                 state_updated_at,
             )
+            .await
+    }
+
+    async fn approved_task_for_continuation(
+        &self,
+        conv_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>, String> {
+        (**self)
+            .approved_task_for_continuation(conv_id, operation_id)
             .await
     }
 
@@ -3065,6 +3083,17 @@ impl StateStore for DatabaseStorage {
             .map_err(|e| e.to_string())
     }
 
+    async fn approved_task_for_continuation(
+        &self,
+        conv_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<phoenix_core::task_handoff::ApprovedTaskSnapshot>, String> {
+        self.db
+            .approved_task_for_continuation(conv_id, operation_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     async fn get_approved_task_objective(
         &self,
         conv_id: &str,
@@ -3691,10 +3720,8 @@ impl ToolExecutor for ToolRegistryExecutor {
 
     fn upgrade_to_work_mode(&self) {
         let registry = match self.writing_tools.clone() {
-            Some(tools) => {
-                ToolRegistry::git_backed_writing_parent(self.agent_catalog.to_vec(), tools)
-                    .expect("fresh Git-backed writing registry has no global writing capabilities")
-            }
+            Some(tools) => ToolRegistry::writing_parent(self.agent_catalog.to_vec(), tools)
+                .expect("fresh Git-backed writing registry has no global writing capabilities"),
             None => ToolRegistry::direct(self.agent_catalog.to_vec()).with_propose_task(),
         };
         let registry = self
@@ -3751,8 +3778,7 @@ mod tool_registry_executor_tests {
             Arc::new(NamedMarker("send_conversation_message")),
         )
         .unwrap();
-        let registry = ToolRegistry::direct(Vec::new())
-            .try_with_writing_conversation_tools(writing)
+        let registry = ToolRegistry::writing_parent(Vec::new(), writing)
             .unwrap()
             .try_with_host_bound_tool(Arc::new(NamedMarker("previous_transcripts")))
             .unwrap();

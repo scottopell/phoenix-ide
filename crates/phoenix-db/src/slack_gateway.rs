@@ -933,20 +933,54 @@ pub(crate) async fn record_slack_question_tx(
     transcript: &str,
     state: &super::ConvState,
 ) -> DbResult<()> {
-    let super::ConvState::AwaitingUserResponse {
-        request_authority, ..
-    } = state
-    else {
-        return Ok(());
-    };
-    let Some(question) = request_authority.request_id() else {
-        return Ok(());
+    let question = match state {
+        super::ConvState::AwaitingUserResponse {
+            request_authority, ..
+        } => {
+            let Some(request_id) = request_authority.request_id() else {
+                return Ok(());
+            };
+            request_id.to_string()
+        }
+        super::ConvState::AwaitingTaskApproval {
+            task_file,
+            reviewed_proposal,
+            ..
+        } => reviewed_proposal.as_ref().map_or_else(
+            || format!("approval:{task_file}"),
+            |proposal| {
+                format!(
+                    "approval:{}:{}",
+                    proposal.occurrence.assistant_message_id, proposal.occurrence.tool_use_id
+                )
+            },
+        ),
+        super::ConvState::Idle
+        | super::ConvState::LlmRequesting { .. }
+        | super::ConvState::ServerOverloadRetrying { .. }
+        | super::ConvState::SeededLlmRequesting { .. }
+        | super::ConvState::Provisioning { .. }
+        | super::ConvState::CreationCancelled { .. }
+        | super::ConvState::ToolExecuting { .. }
+        | super::ConvState::CancellingTool { .. }
+        | super::ConvState::AwaitingSubAgents { .. }
+        | super::ConvState::CancellingSubAgents { .. }
+        | super::ConvState::Completed { .. }
+        | super::ConvState::Failed { .. }
+        | super::ConvState::CreationFailed { .. }
+        | super::ConvState::Error { .. }
+        | super::ConvState::AwaitingRecovery { .. }
+        | super::ConvState::AwaitingContinuation { .. }
+        | super::ConvState::RecoverableContinuationFailure { .. }
+        | super::ConvState::ContextExhausted { .. }
+        | super::ConvState::HandedOff { .. }
+        | super::ConvState::Terminal => return Ok(()),
     };
     let inputs = current_execution_inputs(tx, transcript).await?;
     for input in inputs {
         for request in requests_for_native_input(tx, transcript, &input).await? {
             sqlx::query("INSERT INTO slack_gateway_native_outcomes(request_id,occurrence_key,kind,transcript_id) VALUES (?1,?2,'question',?3) ON CONFLICT DO NOTHING")
-                .bind(request).bind(question.to_string()).bind(transcript).execute(&mut **tx).await?;
+                .bind(request).bind(&question).bind(transcript).execute(&mut **tx).await?;
         }
     }
     Ok(())
@@ -978,7 +1012,7 @@ impl Database {
                         .as_deref()
                         .is_some_and(|s| matches!(s, "failed" | "superseded"));
                     let state: String = lifecycle.try_get("state_kind")?;
-                    if automatic
+                    if (automatic || phase.is_some())
                         && !failed
                         && matches!(
                             state.as_str(),
@@ -2402,6 +2436,73 @@ mod tests {
         assert_eq!(outputs[0].destination, "thread");
     }
 
+    // REQ-SG-012: a plan waiting for review is visible in the source thread.
+    #[tokio::test]
+    async fn task_approval_wait_hands_the_thread_to_phoenix_once() {
+        use phoenix_core::domain::{
+            db_schema::{InputOrigin, MessageContent},
+            sm_state::ConvState,
+            task_approval::{ProposalOccurrence, ReviewedProposal, ReviewedTaskKind},
+        };
+        for identified in [true, false] {
+            let db = Database::open_in_memory().await.unwrap();
+            let conv = db
+                .create_conversation("approval", "approval", "/tmp", true, None, None)
+                .await
+                .unwrap();
+            let source = source("100.000", SlackRequestKind::Explicit);
+            db.accept_slack_source(&source, false).await.unwrap();
+            let request = db
+                .slack_requests(&source.workspace, &source.owner)
+                .await
+                .unwrap()
+                .remove(0);
+            db.slack_bind_product(&request.binding_id, conv.product_conversation_id.as_str())
+                .await
+                .unwrap();
+            db.add_message_with_seq_and_origin(
+                &request.input_id,
+                &conv.id,
+                1,
+                &MessageContent::user("ask"),
+                None,
+                None,
+                &InputOrigin::SlackGateway {
+                    request_id: request.request_id,
+                },
+            )
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO workflows(workflow_id,profile_kind,profile_version,runtime_acceptance_enabled,external_acceptance_enabled,version,generation,status,snapshot_codec_family,snapshot_codec_version,snapshot_payload,created_at,updated_at) VALUES (1,'fixture',1,1,1,0,0,'Active','fixture',1,X'00',1,1)").execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO durable_turns(turn_id,workflow_id,conversation_id,client_turn_key,prepared_fingerprint,prepared_payload,disposition,generation,owns_conversation,canonical_message_id,materialized) VALUES (1,1,?1,'fixture','fixture',X'00','Runtime',0,1,?2,1)").bind(&conv.id).bind(&request.input_id).execute(db.pool()).await.unwrap();
+            let waiting = ConvState::AwaitingTaskApproval {
+                task_file: "plan.md".into(),
+                title: "Plan".into(),
+                priority: phoenix_core::task_source::Priority::P2,
+                plan: "# Plan".into(),
+                reviewed_proposal: identified.then(|| ReviewedProposal {
+                    occurrence: ProposalOccurrence::capture("assistant", "tool").unwrap(),
+                    kind: ReviewedTaskKind::PlainMarkdown,
+                    body_sha256: "0".repeat(64),
+                }),
+            };
+            for _ in 0..2 {
+                db.update_conversation_state(&conv.id, &waiting)
+                    .await
+                    .unwrap();
+                db.process_slack_native_outcomes("https://phoenix.example")
+                    .await
+                    .unwrap();
+            }
+            let outputs = db
+                .slack_returns(&source.workspace, &source.owner)
+                .await
+                .unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert!(outputs[0].text.starts_with(CLARIFICATION_HANDOFF));
+        }
+    }
+
     // REQ-SG-012: Slack ordering never answers a native clarification.
     #[tokio::test]
     async fn later_slack_requests_never_infer_a_question_answer() {
@@ -2777,6 +2878,75 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn approved_continuation_holds_exhaustion_when_automatic_continuation_is_off() {
+        use phoenix_core::domain::{db_schema::MessageContent, sm_state::ConvState};
+        let db = Database::open_in_memory().await.unwrap();
+        let conv = db
+            .create_conversation("approved", "approved", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let source = source("100.000", SlackRequestKind::Explicit);
+        db.accept_slack_source(&source, false).await.unwrap();
+        let request = db
+            .slack_requests(&source.workspace, &source.owner)
+            .await
+            .unwrap()
+            .remove(0);
+        db.set_auto_continue_on_context_exhaustion(
+            &conv.product_conversation_id,
+            phoenix_core::domain::product_conversation::AutoContinueOnContextExhaustion::Disabled,
+        )
+        .await
+        .unwrap();
+        db.update_conversation_state(
+            &conv.id,
+            &ConvState::ContextExhausted {
+                summary: "summary".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let summary = db
+            .add_message(
+                "summary",
+                &conv.id,
+                &MessageContent::continuation("summary"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO approval_continuation_requests(conversation_id,operation_id,created_at_us) VALUES (?1,'operation',1)")
+            .bind(&conv.id).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO automatic_continuation_admissions(predecessor_conversation_id,product_conversation_id,summary_message_id,operation_id,first_message_id,phase,admitted_at_unix_micros,updated_at_unix_micros) VALUES (?1,?2,?3,'operation','successor-input','admitted',1,1)")
+            .bind(&conv.id).bind(conv.product_conversation_id.as_str()).bind(&summary.message_id).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO slack_gateway_native_outcomes(request_id,occurrence_key,kind,transcript_id,context_exhausted) VALUES (?1,'exhausted','Failed',?2,1)")
+            .bind(&request.request_id).bind(&conv.id).execute(db.pool()).await.unwrap();
+
+        for (phase, processed) in [("admitted", false), ("message_settled", true)] {
+            sqlx::query("UPDATE automatic_continuation_admissions SET phase=?1")
+                .bind(phase)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            db.process_slack_native_outcomes("https://phoenix.example")
+                .await
+                .unwrap();
+            assert!(db
+                .slack_returns(&source.workspace, &source.owner)
+                .await
+                .unwrap()
+                .is_empty());
+            let retained: bool =
+                sqlx::query_scalar("SELECT processed FROM slack_gateway_native_outcomes")
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(retained, processed);
+        }
     }
 
     #[tokio::test]

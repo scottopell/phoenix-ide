@@ -230,7 +230,7 @@ vi.mock('../components/TaskApprovalReader', () => ({
   TaskApprovalReader: (props: Record<string, unknown>) => (
     <div data-testid="aggregate-task-approval-owner">
       <div data-testid="aggregate-task-approval-title">{String(props['title'])}</div>
-      <div data-testid="aggregate-task-approval-copy">Continue here|Start in new conversation</div>
+      <div data-testid="aggregate-task-approval-copy">Continue|Compact and continue</div>
       <div data-testid="aggregate-task-approval-handlers">
         {String(typeof props['onApprove'] === 'function')}|{String(typeof props['onReject'] === 'function')}|{String(typeof props['onSendFeedback'] === 'function')}
       </div>
@@ -259,7 +259,7 @@ vi.mock('../api', async () => {
       getProductConversationAutomaticContinuation: vi.fn(),
       updateProductConversationAutomaticContinuation: vi.fn(),
       reportProductConversationOpen: vi.fn().mockResolvedValue(undefined),
-      listProductConversations: vi.fn().mockResolvedValue({ product_conversations: [], coordinator: null }),
+      listProductConversations: vi.fn().mockResolvedValue({ product_conversations: [], coordinator: null, history_count: 0 }),
       markProductConversationRead: vi.fn().mockResolvedValue({ state: 'read' }),
       markProductConversationUnread: vi.fn().mockResolvedValue({ state: 'unread', reason: 'marked' }),
       getPrStatus: vi.fn(),
@@ -2001,6 +2001,14 @@ describe('ProductConversationPage', () => {
     expect(props.conversationId).toBe('pc-aligned-prefix-tail');
   });
 
+  it.each([['open', 1], ['history', 0]] as const)('offers Mark unread in the header of an %s conversation %d time', async (lifecycle, count) => {
+    const { api } = await import('../api');
+    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({ ordinary_lifecycle: lifecycle }));
+    renderPage();
+    await waitForPageReady();
+    expect(screen.queryAllByText('Mark unread')).toHaveLength(count);
+  });
+
   it('refetches the authoritative aggregate when SSE changes member archive state', async () => {
     const { api } = await import('../api');
     vi.mocked(api.getProductConversationHistorySnapshot)
@@ -2500,7 +2508,7 @@ describe('ProductConversationPage', () => {
 
     expect(await screen.findByTestId('aggregate-task-approval-owner')).toBeInTheDocument();
     expect(screen.getByTestId('aggregate-task-approval-title')).toHaveTextContent('Plan');
-    expect(screen.getByTestId('aggregate-task-approval-copy')).toHaveTextContent('Continue here|Start in new conversation');
+    expect(screen.getByTestId('aggregate-task-approval-copy')).toHaveTextContent('Continue|Compact and continue');
     expect(embeddedConversationPageSpy).toHaveBeenLastCalledWith(expect.objectContaining({
       suppressCanonicalization: true,
       suppressMessageViewerOwner: true,

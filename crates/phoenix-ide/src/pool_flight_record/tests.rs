@@ -206,6 +206,41 @@ async fn files_rotate_within_the_bound_continue_after_restart_and_leave_no_stagi
     assert_eq!(Files::new(&target, "record").next % FILES, 3);
 }
 
+/// The first file is from before the clock was set back, so every later write has
+/// the same or an earlier time by the clock.
+#[tokio::test]
+async fn a_restart_continues_after_the_newest_file_whatever_the_clock_did() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = database(directory.path()).await;
+    let target = prepare(directory.path()).unwrap();
+    let pulse = Pulse::new();
+    let write = |files: &mut Files| {
+        files
+            .write(&record(&db, &pulse, Trigger::SlowAcquire, None))
+            .unwrap();
+    };
+    write(&mut Files::new(&target, "record"));
+    std::fs::File::options()
+        .write(true)
+        .open(target.join("record.0.json"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3_600))
+        .unwrap();
+    for written in 1..FILES * 2 + 3 {
+        let mut files = Files::new(&target, "record");
+        assert_eq!(files.next % FILES, written % FILES);
+        write(&mut files);
+    }
+    let mut files = Files::new(&target, "record");
+    for _ in 0..FILES + 2 {
+        write(&mut files);
+    }
+    assert_eq!(
+        Files::new(&target, "record").next % FILES,
+        files.next % FILES
+    );
+}
+
 /// A clean exit must be able to close the database: nothing may keep it.
 #[tokio::test]
 async fn a_dropped_watch_lets_go_of_the_database() {

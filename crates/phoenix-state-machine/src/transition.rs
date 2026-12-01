@@ -170,8 +170,8 @@ fn resolve_task_file(
         )
     })?;
     // The task file must be a plain regular file: a symlink would show the
-    // target's contents in the approval reader but `git add <task_file>` would
-    // stage the *link*, so the committed plan wouldn't match what was reviewed
+    // target's contents in the approval reader while the link itself could change
+    // after review, so the approved plan wouldn't match what was reviewed
     // (and a symlink could also point outside the worktree).
     if !meta.file_type().is_file() {
         return Err(format!(
@@ -2527,7 +2527,6 @@ fn creation_provisioned_transition(
             | Effect::ContinuationCommit { .. }
             | Effect::NotifyContextExhausted { .. }
             | Effect::ApproveTask { .. }
-            | Effect::ApproveTaskFreshHandoff { .. }
             | Effect::PersistForkProposal { .. }
             | Effect::ResolveTask { .. }
             | Effect::PersistUserInputMessage { .. }
@@ -2642,35 +2641,30 @@ pub fn transition_parent(
             ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
                 outcome:
                     TaskApprovalOutcome::Approved {
-                        handoff: TaskApprovalHandoff::StartFreshWorkConversation,
+                        handoff: TaskApprovalHandoff::CompactAndContinue,
                     },
             }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::AwaitingTaskApproval {
-                task_file: task_file.clone(),
-                title: title.clone(),
-                priority: *priority,
-                plan: plan.clone(),
-                reviewed_proposal: reviewed_proposal.clone(),
-            })
-            .with_effect(Effect::ApproveTaskFreshHandoff {
-                task_file: task_file.clone(),
-                title: title.clone(),
-                priority: *priority,
-                plan: plan.clone(),
-                reviewed_proposal: reviewed_proposal.clone(),
-            }),
-        ),
-
-        (
-            ParentState::AwaitingTaskApproval { .. },
-            ParentEvent::Parent(ParentOnlyEvent::TaskHandoffComplete { .. }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
-                .with_effect(Effect::PersistState)
-                .with_effect(Effect::NotifyStateChange)
-                .with_effect(Effect::notify_agent_done()),
-        ),
+        ) => {
+            let request = ContinuationSummaryRequest {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                rejected_tool_calls: vec![],
+                attempt: 1,
+            };
+            Ok(
+                ParentTransitionResult::new(ParentState::Core(CoreState::AwaitingContinuation {
+                    request: request.clone(),
+                }))
+                .with_effect(Effect::ApproveTask {
+                    task_file: task_file.clone(),
+                    title: title.clone(),
+                    priority: *priority,
+                    plan: plan.clone(),
+                    reviewed_proposal: reviewed_proposal.clone(),
+                })
+                .with_effect(Effect::notify_state_change())
+                .with_effect(Effect::RequestContinuation { request }),
+            )
+        }
 
         (
             ParentState::AwaitingTaskApproval { .. },
@@ -3279,7 +3273,12 @@ pub fn transition_parent(
                             | ModeContext::Branch { .. }
                             | ModeContext::DetachedApprovedTask { .. }
                     )
-                ) || matches!(context.mode, ModeKind::Branch);
+                ) || matches!(context.mode, ModeKind::Branch)
+                    || (matches!(context.mode_context, Some(ModeContext::Direct))
+                        && matches!(
+                            context.resource_scope,
+                            phoenix_core::work_scope::ResourceScopeKey::Work(_)
+                        ));
 
                 if !proposal_eligible {
                     let err_msg = "propose_task is unavailable for this conversation.".to_string();
@@ -6553,7 +6552,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_task_handoff_completion_returns_source_to_idle() {
+    fn compact_and_continue_approval_requests_a_continuation_without_a_model_turn() {
         let state = ConvState::AwaitingTaskApproval {
             task_file: "tasks/12345-p1-ready--review.md".to_string(),
             title: "Review".to_string(),
@@ -6564,21 +6563,29 @@ mod tests {
         let result = transition(
             &state,
             &test_context(),
-            Event::TaskHandoffComplete {
-                successor_conv_id: "fresh-target".to_string(),
+            Event::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Approved {
+                    handoff: TaskApprovalHandoff::CompactAndContinue,
+                },
             },
         )
-        .expect("task handoff completion transitions");
+        .expect("task approval transitions");
 
-        assert!(matches!(result.new_state, ConvState::Idle));
-        assert!(result
+        let ConvState::AwaitingContinuation { request } = &result.new_state else {
+            panic!("expected a continuation, got {:?}", result.new_state);
+        };
+        assert!(matches!(
+            result.effects.first(),
+            Some(Effect::ApproveTask { .. })
+        ));
+        assert!(matches!(
+            result.effects.last(),
+            Some(Effect::RequestContinuation { request: dispatched }) if dispatched == request
+        ));
+        assert!(!result
             .effects
             .iter()
-            .any(|effect| matches!(effect, Effect::PersistState)));
-        assert!(result
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::NotifyStateChange)));
+            .any(|effect| matches!(effect, Effect::PersistState | Effect::RequestLlm)));
     }
 
     #[test]
@@ -10247,7 +10254,7 @@ mod tests {
     //
     // Explore parks in the blocking review path, including when an approved
     // objective has already granted write authority. Work/Branch take the fork
-    // path below; Direct is rejected even if a stale call is replayed.
+    // path below; Direct parks like Explore when it has a WorkScope.
     // ========================================================================
     mod fork_proposal {
         use super::*;
@@ -10382,9 +10389,7 @@ mod tests {
             assert!(
                 !result.effects.iter().any(|effect| matches!(
                     effect,
-                    Effect::ApproveTask { .. }
-                        | Effect::ApproveTaskFreshHandoff { .. }
-                        | Effect::ResolveTask { .. }
+                    Effect::ApproveTask { .. } | Effect::ResolveTask { .. }
                 )),
                 "proposal interception must not perform an approval or lifecycle Git effect"
             );
@@ -10449,10 +10454,29 @@ mod tests {
         }
 
         #[test]
-        fn direct_in_git_repo_rejects_unadvertised_propose_task() {
+        fn direct_parks_for_approval() {
             let (tmp, rel) = worktree_with_task();
-            std::fs::create_dir(tmp.path().join(".git")).unwrap();
             let ctx = ctx_for(&tmp, ModeKind::Direct, Some(ModeContext::Direct));
+
+            let result = transition(
+                &ConvState::LlmRequesting { attempt: 1 },
+                &ctx,
+                propose_event(&rel),
+            )
+            .expect("transition must succeed");
+
+            assert!(matches!(
+                result.new_state,
+                ConvState::AwaitingTaskApproval { .. }
+            ));
+        }
+
+        #[test]
+        fn direct_without_a_work_scope_cannot_propose() {
+            let (tmp, rel) = worktree_with_task();
+            let mut ctx = ctx_for(&tmp, ModeKind::Direct, Some(ModeContext::Direct));
+            ctx.resource_scope =
+                phoenix_core::work_scope::ResourceScopeKey::Unattached(ctx.conversation_id.clone());
 
             let result = transition(
                 &ConvState::LlmRequesting { attempt: 1 },
@@ -10465,7 +10489,6 @@ mod tests {
                 result.new_state,
                 ConvState::LlmRequesting { attempt: 1 }
             ));
-            assert!(fork_proposal_effect(&result.effects).is_none());
             let checkpoint = result
                 .effects
                 .iter()
@@ -10476,11 +10499,10 @@ mod tests {
                         _ => None,
                     }
                 })
-                .expect("Direct rejection must persist a tool result");
+                .expect("rejection must persist a tool result");
             let CheckpointData::ToolRound(round) = checkpoint;
-            let tool_results = round.results();
             assert!(matches!(
-                &tool_results[0]
+                &round.results()[0]
                     .finalized()
                     .expect("rejected tool result is finalized")
                     .outcome,

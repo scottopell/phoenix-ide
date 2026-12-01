@@ -1396,7 +1396,7 @@ export interface DiscoveryServicesResponse {
   services: DiscoveredService[];
 }
 
-export type TaskApprovalHandoff = 'continue_in_current_conversation' | 'start_fresh_work_conversation';
+export type TaskApprovalHandoff = 'continue_in_current_conversation' | 'compact_and_continue';
 
 export const streamApi = {
   subscribeToChainStream,
@@ -1956,10 +1956,13 @@ export const api = {
     return resp.json();
   },
 
-  async listProductConversations(signal?: AbortSignal): Promise<ProductConversationListResponseType> {
-    const resp = signal
-      ? await fetch('/api/product-conversations', { signal })
-      : await fetch('/api/product-conversations');
+  /** Open conversations, or closed ones too when something on screen lists them. */
+  async listProductConversations(
+    signal?: AbortSignal,
+    lifecycle: 'open' | 'all' = 'open',
+  ): Promise<ProductConversationListResponseType> {
+    const url = `/api/product-conversations?lifecycle=${lifecycle}`;
+    const resp = signal ? await fetch(url, { signal }) : await fetch(url);
     if (!resp.ok) {
       throw new Error('Failed to fetch product conversations');
     }
@@ -2751,7 +2754,7 @@ export const api = {
 
   async approveTask(
     convId: string,
-    handoff: TaskApprovalHandoff = 'start_fresh_work_conversation',
+    handoff: TaskApprovalHandoff = 'continue_in_current_conversation',
   ): Promise<{ success: boolean; first_task?: boolean }> {
     const resp = await fetch(`/api/conversations/${convId}/approve-task`, {
       method: 'POST',
