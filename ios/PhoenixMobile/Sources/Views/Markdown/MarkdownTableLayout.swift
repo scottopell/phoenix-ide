@@ -233,16 +233,31 @@ extension MarkdownTable {
     }
 
     private static let address = try? NSRegularExpression(
-        pattern: "\\A(?:(?:https?://|www\\.)\\S+|[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)\\z",
+        pattern: "(?<![A-Za-z0-9])(?:https?://|www\\.)\\S++|(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]++@[A-Za-z0-9-]++(?:\\.[A-Za-z0-9-]++)+",
         options: .caseInsensitive)
 
-    /// A word so that Markdown reads it as that word. An address is read as one
-    /// with its punctuation, and would be changed by escapes.
+    /// A word so that Markdown reads it as that word. An address in it is read as
+    /// one with its punctuation, and would be changed by escapes.
     private static func escaped(_ word: String) -> String {
-        let isAddress = address?.firstMatch(
-            in: word, range: NSRange(location: 0, length: word.utf16.count)) != nil
-        let special: Set<Character> = isAddress ? ["|"] : ["\\", "`", "*", "_", "[", "]", "<", "&", "~", "!", "|"]
-        return String(word.flatMap { special.contains($0) ? ["\\", $0] : [$0] })
+        let text = word as NSString
+        let whole = NSRange(location: 0, length: text.length)
+        var result = ""
+        var cursor = 0
+        func add(_ end: Int, _ special: Set<Character>) {
+            let part = text.substring(with: NSRange(location: cursor, length: end - cursor))
+            for character in part {
+                if special.contains(character) { result.append("\\") }
+                result.append(character)
+            }
+            cursor = end
+        }
+        let markup: Set<Character> = ["\\", "`", "*", "_", "[", "]", "<", "&", "~", "!", "|"]
+        for match in address?.matches(in: word, range: whole) ?? [] {
+            add(match.range.location, markup)
+            add(NSMaxRange(match.range), ["|"])
+        }
+        add(text.length, markup)
+        return result
     }
 
     /// The part of the table drawn in the transcript, or nil for all of it. Every

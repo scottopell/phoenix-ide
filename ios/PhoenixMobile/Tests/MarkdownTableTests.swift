@@ -361,6 +361,29 @@ final class MarkdownTableTests: XCTestCase {
         XCTAssertEqual(UIPasteboard.general.string, "| h |\n| --- |\n| x |")
     }
 
+    func testCopyOfALongWordIsLinear() {
+        for unit in ["a", "a@", "a.", "a@b.", "http", "www.", "_"] {
+            let cell = MarkdownText(string: String(repeating: unit, count: 100_000 / unit.count))
+            let table = MarkdownTable(alignments: [.unspecified], rows: [[cell]])
+            let start = Date()
+            XCTAssertGreaterThan(table.plainText.utf8.count, 90_000)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 2, unit)
+        }
+    }
+
+    func testCopyEscapesNothingInsideAnAddress() throws {
+        for (cell, copied) in [
+            ("(https://x.y/a_b)", "(https://x.y/a_b)"), ("PR:https://x.y/a_b", "PR:https://x.y/a_b"),
+            ("a_b@x.yz,", "a_b@x.yz,"), ("www.x.yz/a_b", "www.x.yz/a_b"),
+            ("*(https://x.y/a_b", #"\*(https://x.y/a_b"#), ("a_b,c_d@x.yz*", #"a\_b,c_d@x.yz\*"#),
+            ("https://x.y/a|b", #"https://x.y/a\|b"#), ("x@*y*", #"x@\*y\*"#), ("👩_b@x.yz", #"👩_b@x.yz"#),
+        ] {
+            let table = MarkdownTable(
+                alignments: [.unspecified], rows: [[MarkdownText(string: cell)]])
+            XCTAssertEqual(table.plainText, "| \(copied) |\n| --- |", cell)
+        }
+    }
+
     func testVoiceOverHearsColumnAndRowHeaders() throws {
         let table = try table("| Path | Right |\n|---|---|\n| /a | Read |\n|  | Write |")
         XCTAssertNil(table.label(row: 0, column: 1))
