@@ -900,7 +900,11 @@ WHEN the native conversation list refreshes
 THE SYSTEM SHALL show the server's read state for each open conversation row and for the Ember entry, distinguishing new activity from an explicit unread mark
 
 WHILE the user views a conversation with the app active
-THE SYSTEM SHALL acknowledge it on open and observe new messages as they arrive, using the shared read contract of `specs/conversation-ui/requirements.md` REQ-CONV-027
+THE SYSTEM SHALL acknowledge it when it is first shown current and on screen, and again when a notification tap opens it while it is shown, and observe new messages as they arrive, using the shared read contract of `specs/conversation-ui/requirements.md` REQ-CONV-027
+AND SHALL request an advance only while the transcript is on screen and its stream has delivered the server's snapshot, and only after a list response requested for that advance named its row as the conversation's newest
+AND SHALL NOT retry an acknowledgement that was attempted and did not succeed, because a retry could clear an unread mark made since
+
+The read request names no message, so the server advances through the latest message it has on arrival. Output that arrives within the round trip after that list response, or that the client has not yet drawn, can be marked read.
 
 WHEN the user swipes an open conversation row, or long-presses the Ember entry
 THE SYSTEM SHALL offer to mark it unread or read
