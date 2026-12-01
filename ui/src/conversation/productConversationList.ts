@@ -1,11 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { api } from '../api';
-import type {
-  CoordinatorListEntryView,
-  ProductConversationListResponse,
-  ProductConversationListRow,
-  ProductConversationReadStateView,
-} from '../api';
+import type { CoordinatorListEntryView, ProductConversationListResponse, ProductConversationListRow } from '../api';
 import { setMonitoredConversationLookup, subscribeProductConversationListRevision } from '../notifications';
 
 const CACHE_KEY = 'phoenix:product-conversation-list:v1';
@@ -67,13 +62,7 @@ setMonitoredConversationLookup((conversation) => (
     row.product_conversation_id === conversation.product_conversation_id && row.monitored
   ))
 ));
-let inFlight: { controller: AbortController; promise: Promise<void>; rowsChanged: boolean; started: number } | null = null;
-/** Orders list requests by when they began, so an older answer never replaces a newer one. */
-let requestSequence = 0;
-let publishedSequence = 0;
-let rowEditSequence = 0;
-/** Read states the server confirmed, kept until a list request begun afterwards answers. */
-const confirmedReadStates = new Map<string, { state: ProductConversationReadStateView; after: number }>();
+let inFlight: { controller: AbortController; promise: Promise<void>; rowsChanged: boolean } | null = null;
 let stopRevisionSubscription: (() => void) | null = null;
 let refreshAfterCurrent = false;
 
@@ -95,11 +84,17 @@ function fetchProductConversationList(clearError: boolean): Promise<void> {
   if (clearError && snapshot.error !== null) publish({ ...snapshot, error: null });
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  const started = ++requestSequence;
   const promise = api.listProductConversations(controller.signal)
     .then((response) => {
       if (inFlight?.controller !== controller || inFlight.rowsChanged) return;
-      publishResponse(response, started);
+      writeCache(response.product_conversations, response.coordinator);
+      publish({
+        rows: response.product_conversations,
+        coordinator: response.coordinator,
+        error: null,
+        fresh: true,
+        fromCache: false,
+      });
     })
     .catch((error: unknown) => {
       if (inFlight?.controller !== controller) return;
@@ -115,7 +110,7 @@ function fetchProductConversationList(clearError: boolean): Promise<void> {
         }
       }
     });
-  inFlight = { controller, promise, rowsChanged: false, started };
+  inFlight = { controller, promise, rowsChanged: false };
   return promise;
 }
 
@@ -127,73 +122,12 @@ function refreshInvalidatedList(): void {
   }
 }
 
-function publishResponse(response: ProductConversationListResponse, started: number): void {
-  publishedSequence = started;
-  for (const [id, confirmed] of confirmedReadStates) {
-    if (confirmed.after < started) confirmedReadStates.delete(id);
-  }
-  const next = withConfirmedReadStates(response.product_conversations, response.coordinator);
-  writeCache(next.rows, next.coordinator);
-  publish({ ...next, error: null, fresh: true, fromCache: false });
-}
-
-function withConfirmedReadStates(
-  rows: readonly ProductConversationListRow[],
-  coordinator: CoordinatorListEntryView | null,
-): Pick<ProductConversationListSnapshot, 'rows' | 'coordinator'> {
-  if (confirmedReadStates.size === 0) return { rows, coordinator };
-  const own = coordinator ? confirmedReadStates.get(coordinator.product_conversation_id) : undefined;
-  return {
-    rows: rows.map((row) => {
-      const confirmed = confirmedReadStates.get(row.product_conversation_id);
-      return confirmed ? { ...row, read_state: confirmed.state } : row;
-    }),
-    coordinator: coordinator && own ? { ...coordinator, read_state: own.state } : coordinator,
-  };
-}
-
-/** Apply a read state the server returned, without reading the list again. */
-export function applyConfirmedReadState(productConversationId: string, state: ProductConversationReadStateView): void {
-  confirmedReadStates.set(productConversationId, { state, after: requestSequence });
-  const next = withConfirmedReadStates(snapshot.rows, snapshot.coordinator);
-  writeCache(next.rows, next.coordinator);
-  publish({ ...snapshot, ...next });
-}
-
-/**
- * Publish a list that another reader is about to request itself. Call before
- * requesting; the returned function takes the answer, and drops it when a
- * newer request already answered.
- */
-export function beginProductConversationListRead(): (response: ProductConversationListResponse) => void {
-  const started = ++requestSequence;
-  const edits = rowEditSequence;
-  return (response) => {
-    if (publishedSequence > started) return;
-    if (edits !== rowEditSequence) {
-      refreshInvalidatedList();
-      return;
-    }
-    if (inFlight !== null && inFlight.started < started) {
-      const again = refreshAfterCurrent;
-      inFlight.controller.abort();
-      inFlight = null;
-      refreshAfterCurrent = false;
-      publishResponse(response, started);
-      if (again && listeners.size > 0) void fetchProductConversationList(false);
-      return;
-    }
-    publishResponse(response, started);
-  };
-}
-
 /** Apply an optimistic change (rename, close, delete) to the shared rows. */
 export function updateProductConversationRows(
   updater: (rows: readonly ProductConversationListRow[]) => readonly ProductConversationListRow[],
 ): void {
   const rows = updater(snapshot.rows);
   if (rows === snapshot.rows) return;
-  rowEditSequence += 1;
   if (inFlight !== null) {
     inFlight.rowsChanged = true;
     refreshAfterCurrent = true;
@@ -243,10 +177,6 @@ function resetForTests(): void {
   inFlight?.controller.abort();
   inFlight = null;
   refreshAfterCurrent = false;
-  requestSequence = 0;
-  publishedSequence = 0;
-  rowEditSequence = 0;
-  confirmedReadStates.clear();
   try { localStorage.removeItem(CACHE_KEY); } catch { /* ignore */ }
   snapshot = initialSnapshot();
 }

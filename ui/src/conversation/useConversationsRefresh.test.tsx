@@ -22,9 +22,8 @@ import {
   setLastViewer,
 } from '../storage/lastViewerStorage';
 import { terminalPaneStorageKey } from '../storage/terminalPaneStorage';
-import { api, type Conversation } from '../api';
+import { api, type Conversation, type ProductConversationListRow } from '../api';
 import {
-  getProductConversationListRevision,
   subscribeProductConversationsReconciled,
   subscribeProductConversationListRevision,
   subscribeProductConversationSnapshotChanged,
@@ -115,9 +114,9 @@ describe('aggregate deletion event subscription', () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it('reports the Coordinator as authoritative and reads the list once when the stream opens', async () => {
+  it.each(['open', 'retry'])('reports the Coordinator as authoritative on %s', async (via) => {
     vi.useFakeTimers();
-    const instances: Array<{ onopen: (() => void) | null }> = [];
+    const instances: Array<{ onopen: (() => void) | null; onerror: (() => void) | null }> = [];
     class FakeEventSource {
       onerror: (() => void) | null = null;
       onopen: (() => void) | null = null;
@@ -126,23 +125,21 @@ describe('aggregate deletion event subscription', () => {
       addEventListener() {}
     }
     globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
-    const list = vi.mocked(api.listProductConversations);
-    list.mockClear();
-    list.mockResolvedValueOnce({
-      product_conversations: [], coordinator: { product_conversation_id: 'ember', read_state: { state: 'read' } },
+    vi.mocked(api.listProductConversations).mockResolvedValueOnce({
+      product_conversations: [{ product_conversation_id: 'ordinary' } as ProductConversationListRow],
+      coordinator: { product_conversation_id: 'ember', read_state: { state: 'read' } },
     });
     const reconciled = vi.fn();
     const stop = subscribeProductConversationsReconciled(reconciled);
-    const revision = getProductConversationListRevision();
     const unsubscribe = subscribeToAggregateDeletionEvents();
-    instances[0]!.onopen!();
-    await vi.advanceTimersByTimeAsync(5);
-    expect(reconciled).toHaveBeenCalledOnce();
-    expect([...reconciled.mock.calls[0]![0] as Set<string>]).toEqual(['ember']);
-    expect(getProductConversationListRevision()).toBe(revision);
-    expect(list).toHaveBeenCalledOnce();
+    if (via === 'open') instances[0]!.onopen!();
+    else instances[0]!.onerror!();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect([...reconciled.mock.calls[0]![0] as Set<string>]).toEqual(['ordinary', 'ember']);
     unsubscribe();
     stop();
+    // The list notification is module state: let it fire before real timers return.
+    await vi.runOnlyPendingTimersAsync();
   });
 
   it('keeps exponential stream backoff across successful REST reconciliation', async () => {
