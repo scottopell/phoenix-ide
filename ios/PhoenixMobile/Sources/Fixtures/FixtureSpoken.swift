@@ -91,6 +91,9 @@ struct FixtureSpokenPanel: View {
         </details>
         """
 
+    /// The code is the last row, so it is drawn as text that still grows.
+    static let arriving = "- ```\n  let a"
+
     var body: some View {
         VStack(alignment: .leading) {
             Button("Read") { spoken = FixtureSpoken.labels().joined(separator: "\n") }
@@ -113,6 +116,9 @@ struct FixtureSpokenPanel: View {
             }
             Text("samples begin")
             MarkdownView(content: MarkdownMessage.contents([(0, Self.samples)])[0])
+            MarkdownView(
+                content: MarkdownContent(ordinal: 0, document: MarkdownParser.parse(Self.arriving)),
+                isStreaming: true)
             Text("samples end")
         }
     }

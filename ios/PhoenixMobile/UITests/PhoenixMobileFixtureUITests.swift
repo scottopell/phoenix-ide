@@ -70,6 +70,22 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    func testStreamingTextIsShownAtOnce() {
+        launchFixture(.normal)
+        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        let text = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Streaming tail with fixed timing'")).firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+    }
+
+    func testScrollingUpPastTheStreamingTextStaysThere() {
+        launchFixture(.normal)
+        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        XCTAssertTrue(scrollTranscript(to: element("message.user")))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(element("message.user").isHittable)
+    }
+
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
         for (name, dark, size) in [
             ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),
@@ -409,6 +425,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             "Name|b", "Link, b|go there now", "there||link", "Copy table|",
             "Bullet|H", "H|v", "Copy table|",
             "Summary of it|Collapsed", "See that first|Expanded", "that||link", "|shown",
+            "Bullet|let a",
         ])
         for marker in markers { XCTAssertFalse(spoken.contains(marker + "|"), report) }
     }

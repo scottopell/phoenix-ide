@@ -112,6 +112,24 @@ final class MarkdownExpansion {
 
     func set(_ key: Key, open: Bool) { chosen[key] = open }
 
+    /// What a text is called while it arrives: it is not yet a message.
+    static func streamingID(_ requestID: String?) -> String { "streaming/\(requestID ?? "")" }
+
+    /// The text of `requestID` is now `messageID`, or will never be a message. A
+    /// block's index is the same in both; a row's place in the message may not be.
+    func finish(_ requestID: String, as messageID: String?) {
+        let streaming = Self.streamingID(requestID)
+        for (key, open) in chosen where key.messageID == streaming {
+            chosen[key] = nil
+            guard let messageID, key.blockIndex != nil else { continue }
+            var moved = key
+            moved.messageID = messageID
+            chosen[moved] = open
+        }
+    }
+
+    func removeAll() { chosen.removeAll() }
+
     static func key(_ row: MarkdownRow, _ text: MarkdownText, messageID: String) -> Key {
         Key(
             messageID: messageID, blockIndex: text.blockIndex,
@@ -122,6 +140,8 @@ final class MarkdownExpansion {
 /// Renders the rows of one text content block.
 struct MarkdownView: View {
     let content: MarkdownContent
+    /// Whether the last row may still change.
+    var isStreaming = false
 
     @Environment(\.markdownMessageID) private var messageID
 
@@ -145,7 +165,8 @@ struct MarkdownView: View {
                     row: row,
                     previous: index > 0 ? rows[index - 1] : nil,
                     next: index + 1 < rows.count ? rows[index + 1] : nil,
-                    startsNotes: content.notesStart == row.id.ordinal)
+                    startsNotes: row.id.isNote && row.id.ordinal == 0,
+                    isTail: isStreaming && index + 1 == rows.count)
                     .equatable()
             }
         }
@@ -158,6 +179,8 @@ struct MarkdownRowView: View, Equatable {
     let previous: MarkdownRow?
     let next: MarkdownRow?
     let startsNotes: Bool
+    /// The row that is still arriving.
+    var isTail = false
 
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.legibilityWeight) private var legibility
@@ -173,7 +196,7 @@ struct MarkdownRowView: View, Equatable {
             && a.previous?.kind == b.previous?.kind
             && a.previous?.containers == b.previous?.containers
             && a.next?.containers == b.next?.containers
-            && a.startsNotes == b.startsNotes
+            && a.startsNotes == b.startsNotes && a.isTail == b.isTail
     }
 
     var body: some View {
@@ -230,6 +253,19 @@ struct MarkdownRowView: View, Equatable {
         row.containers.prefix(depth).filter { if case .item = $0 { true } else { false } }.count
     }
 
+    @ViewBuilder
+    private func tail(_ text: MarkdownText, _ kind: MarkdownRole.Kind) -> some View {
+        let role = MarkdownRole(kind: kind, muted: muted)
+        // Its end is what is arriving.
+        let shown = MarkdownBounds.suffix(text, role, metrics, column: column) ?? text
+        // By the whole text, as what is shown of it grows and shrinks.
+        if text.string.utf16.count > MarkdownTailText.textViewLimit {
+            MarkdownTailText(text: shown, role: role, metrics: metrics, label: label)
+        } else {
+            SelectableTextBlock(text: shown, role: role, label: label, isTail: true)
+        }
+    }
+
     private var muted: Bool { MarkdownSpacing.inQuote(row) }
 
     /// What the containers' indents leave of a paragraph's width.
@@ -278,6 +314,10 @@ struct MarkdownRowView: View, Equatable {
 
     @ViewBuilder private var leaf: some View {
         switch row.kind {
+        case .paragraph(let text) where isTail, .source(let text) where isTail:
+            tail(text, .body)
+        case .heading(let level, let text) where isTail:
+            tail(text, .heading(level))
         case .paragraph(let text):
             prose(text, .body)
         case .heading(let level, let text):
@@ -285,9 +325,10 @@ struct MarkdownRowView: View, Equatable {
         case .source(let text):
             prose(text, .body)
         case .code(_, let text):
-            MarkdownCodeBlock(text: text, metrics: metrics, label: label)
+            MarkdownCodeBlock(text: text, metrics: metrics, label: label, isTail: isTail)
         case .table(let table):
-            MarkdownTableView(table: table, metrics: metrics, label: label, muted: muted)
+            MarkdownTableView(
+                table: table, metrics: metrics, label: label, muted: muted, isTail: isTail)
         case .rule:
             Rectangle()
                 .fill(Color(uiColor: .separator))
@@ -439,10 +480,13 @@ struct MarkdownCodeBlock: View {
     let text: MarkdownText
     let metrics: MarkdownMetrics
     let label: String?
+    var isTail = false
 
     var body: some View {
         let role = MarkdownRole(kind: .code)
-        if let shown = MarkdownBounds.prefix(text, role, metrics) {
+        if isTail {
+            box(MarkdownBounds.suffix(text, role, metrics) ?? text)
+        } else if let shown = MarkdownBounds.prefix(text, role, metrics) {
             VStack(alignment: .leading, spacing: 0) {
                 box(shown)
                 MarkdownShowAllButton(text: text, role: role)
@@ -455,9 +499,7 @@ struct MarkdownCodeBlock: View {
     private func box(_ text: MarkdownText) -> some View {
         let size = MarkdownCodeSize.size(text.string, metrics)
         return ScrollView(.horizontal) {
-            SelectableTextBlock(
-                text: text, role: MarkdownRole(kind: .code), sizing: .fixed(size), label: label)
-                .padding(metrics.space(12))
+            block(text, size).padding(metrics.space(12))
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(height: size.height + 2 * metrics.space(12))
@@ -466,6 +508,20 @@ struct MarkdownCodeBlock: View {
         .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(uiColor: .separator), lineWidth: 1))
         .accessibilityIdentifier("markdown.code")
+    }
+
+    @ViewBuilder
+    private func block(_ text: MarkdownText, _ size: CGSize) -> some View {
+        let role = MarkdownRole(kind: .code)
+        if isTail {
+            Text(verbatim: text.string)
+                .font(Font(role.font(metrics)))
+                .lineSpacing(MarkdownCodeSize.lineHeight(metrics) - role.font(metrics).lineHeight)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
+        } else {
+            SelectableTextBlock(text: text, role: role, sizing: .fixed(size), label: label)
+        }
     }
 }
 
@@ -521,6 +577,16 @@ struct MarkdownSummaryRow: View {
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// The button speaks at most this much of the summary. A longer one is also
+    /// spoken by its text.
+    static let spokenLimit = 200
+
+    static func spoken(_ text: MarkdownText) -> String {
+        if text.string.isEmpty { return "Details" }
+        guard let start = MarkdownBounds.prefix(text, units: spokenLimit) else { return text.string }
+        return start.string + "\u{2026}"
+    }
+
     /// What the box and the button leave of a paragraph's width.
     private var column: CGFloat { max(80, MarkdownBounds.column - metrics.space(24) - 44) }
 
@@ -542,15 +608,17 @@ struct MarkdownSummaryRow: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(text.string.isEmpty ? "Details" : text.string)
+            .accessibilityLabel(Self.spoken(text))
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("markdown.disclosure")
             let role = MarkdownRole(kind: .summary)
             let shown = MarkdownBounds.prefix(text, role, metrics, column: column)
+            let isLong = MarkdownBounds.prefix(text, units: Self.spokenLimit) != nil
             VStack(alignment: .leading, spacing: 0) {
-                SelectableTextBlock(text: shown ?? text, role: role, speaksOnlyLinks: true)
+                SelectableTextBlock(text: shown ?? text, role: role, speaksOnlyLinks: !isLong)
                     .accessibilityHidden(
-                        MarkdownSpoken(label: nil, text: shown ?? text, isHeading: false).links.isEmpty)
+                        !isLong && MarkdownSpoken(
+                            label: nil, text: shown ?? text, isHeading: false).links.isEmpty)
                 if shown != nil { MarkdownShowAllButton(text: text, role: role) }
             }
             // Lines the first line up with the middle of the button.
