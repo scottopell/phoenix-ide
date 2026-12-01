@@ -11,10 +11,10 @@ use phoenix_core::domain::tool_round::{
 
 mod slack_gateway;
 pub use slack_gateway::*;
-mod close_foundation;
 mod coordinator_authority;
 mod coordinator_query;
 mod coordinator_questions;
+mod product_admission;
 pub use coordinator_questions::{
     CoordinatorQuestion, CoordinatorQuestionClose, CoordinatorQuestionSettlement,
     UndeliveredCoordinatorQuestionReply,
@@ -30,15 +30,12 @@ pub use federation_enrollment::FederationSendAuthority;
 mod federation_peers;
 pub mod federation_subscriptions;
 pub use coordinator_watches::{
-    append_mandatory_close_failure_event_tx, CloseFailureStop, EndingResponse,
-    MandatoryCloseFailureSubject, MonitoredProductConversation, PendingWatchEvent,
-    ReportedQuestion, SettledWatchInput, WatchEndingEvidence, WatchEventPresentation,
-    WatchEventProvenance, WatchEventRoute, WatchOutcome, WatchResponsePage, WatchSnapshot,
-    MAX_WATCH_RESPONSE_CURSOR,
+    EndingResponse, MonitoredProductConversation, PendingWatchEvent, ReportedQuestion,
+    SettledWatchInput, WatchEndingEvidence, WatchEventPresentation, WatchEventProvenance,
+    WatchOutcome, WatchResponsePage, WatchSnapshot, MAX_WATCH_RESPONSE_CURSOR,
 };
 pub use federation_peers::FederationPeerConnection;
 mod ddl;
-mod executing_source;
 mod in_memory_template;
 mod reminders;
 mod request_capacity;
@@ -76,7 +73,6 @@ pub use automatic_continuation_settings::{
     AutomaticContinuationSettings, AutomaticContinuationTarget,
     ResolvedAutomaticContinuationAggregate,
 };
-pub mod native_close;
 mod native_continuation;
 pub use native_continuation::{
     CoordinatorContinuationOpening, CurrentCoordinatorContinuationRequest,
@@ -112,9 +108,6 @@ pub use sub_agent_lifecycle::*;
 // …) moved to the phoenix-core domain crate to break the db↔state_machine
 // cycle. Alias the module back as `schema` so the persistence logic in this
 // file and `phoenix_db::*` call sites resolve unchanged.
-use phoenix_core::domain::close::CloseAttemptId;
-#[cfg(test)]
-use phoenix_core::domain::close::TranscriptConversationId;
 use phoenix_core::domain::creation_protocol::{
     CreationClaim, CreationClaimToken, CreationError, CreationKind, CreationProtocolState,
     CreationStage, CreationStatus, CreationWorkerId,
@@ -134,10 +127,7 @@ use phoenix_core::work_scope::{
     AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId, WorkScopeLifecycle,
     WorkScopeRetirementBlocker, WorkScopeRetirementOutcome, WorkScopeRetirementPrecondition,
 };
-#[cfg(test)]
-use std::future::Future;
 
-pub use close_foundation::*;
 pub use coordinator_query::{
     execute_coordinator_query, CoordinatorQueryError, CoordinatorQueryResult,
 };
@@ -145,6 +135,7 @@ pub(crate) use git_repository_reconciliation::{
     DormantGitRepositoryCatchupOutcome, DormantGitRepositoryCatchupPermit,
 };
 pub use migrations::{run_pending_migrations, run_pending_migrations_observed};
+pub use product_admission::*;
 pub use product_conversation_read::{
     ContinuationOpeningEdge, ContinuationOpeningPresentation, ContinuationOpeningRead,
     ContinuationOpeningUpdateRead, CoordinatorConversationSnapshotRead,
@@ -430,8 +421,6 @@ pub enum DbError {
     ContinuationPrecondition(String),
     #[error("Close foundation conflict: {0}")]
     CloseFoundationConflict(String),
-    #[error("new aggregate work is fenced by Close attempt {0:?}")]
-    CloseAdmissionFenced(CloseAdmissionFence),
     #[error("ProductConversation {0} is unavailable because it is in History")]
     ProductConversationUnavailable(
         phoenix_core::domain::product_conversation::ProductConversationId,
@@ -616,7 +605,6 @@ pub(crate) async fn persist_continuation_start_tx(
     if updated.rows_affected() == 0 {
         return Ok(ContinuationCommitOutcome::Stale);
     }
-    native_close::fence_native_retry_sources_tx(tx, conversation_id, target_state).await?;
     Ok(ContinuationCommitOutcome::Applied)
 }
 
@@ -700,7 +688,6 @@ pub(crate) async fn commit_continuation_tx(
     if updated.rows_affected() == 0 {
         return Ok(ContinuationCommitOutcome::Stale);
     }
-    native_close::fence_native_retry_sources_tx(tx, conversation_id, completed_state).await?;
     sqlx::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed', continuation_state = 'suppressed' WHERE source_transcript_id = ?1 AND delivery_state = 'pending' AND terminal_kind = 'failed' AND terminal_reason = 'continuation summary failed'")
         .bind(conversation_id).execute(&mut **tx).await?;
     admit_automatic_continuation_tx(
@@ -743,11 +730,6 @@ async fn admit_automatic_continuation_tx(
            AND (
                product.kind = 'coordinator'
                OR (product.kind = 'ordinary' AND product.ordinary_lifecycle = 'open')
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM close_obligations obligation
-               WHERE obligation.product_conversation_id = product.id
-                 AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
            )
          ON CONFLICT(predecessor_conversation_id) DO NOTHING",
     )
@@ -820,9 +802,6 @@ pub(crate) async fn reconcile_legacy_half_committed_continuation_tx(
     .bind(persisted_json)
     .execute(&mut **tx)
     .await?;
-    if updated.rows_affected() == 1 {
-        native_close::fence_native_retry_sources_tx(tx, conversation_id, &target).await?;
-    }
     Ok((updated.rows_affected() == 1).then_some(summary))
 }
 
@@ -1676,64 +1655,8 @@ impl SubAgentCreationTestLatch {
 
 #[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct CloseFoundationTestLatch {
-    pub transaction_entered: tokio::sync::Notify,
-    pub release_transaction: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-#[derive(Debug)]
 enum ContinuationTestHook {
     PreReservationBarrier(std::sync::Arc<tokio::sync::Barrier>),
-    ContendedBeginImmediate {
-        attempted: std::sync::Arc<tokio::sync::Notify>,
-    },
-}
-
-#[cfg(test)]
-impl CloseFoundationTestLatch {
-    pub(crate) fn new() -> Self {
-        Self {
-            transaction_entered: tokio::sync::Notify::new(),
-            release_transaction: tokio::sync::Notify::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-struct SteeringBeginTestLatch {
-    before_begin: tokio::sync::Notify,
-    allow_begin: tokio::sync::Notify,
-    begin_called: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-impl SteeringBeginTestLatch {
-    fn new() -> Self {
-        Self {
-            before_begin: tokio::sync::Notify::new(),
-            allow_begin: tokio::sync::Notify::new(),
-            begin_called: tokio::sync::Notify::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-struct SteeringDrainTestLatch {
-    transaction_entered: tokio::sync::Notify,
-    release_transaction: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-impl SteeringDrainTestLatch {
-    fn new() -> Self {
-        Self {
-            transaction_entered: tokio::sync::Notify::new(),
-            release_transaction: tokio::sync::Notify::new(),
-        }
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1802,13 +1725,7 @@ pub struct Database {
     #[cfg(test)]
     sub_agent_creation_test_latch: Option<std::sync::Arc<SubAgentCreationTestLatch>>,
     #[cfg(test)]
-    pub(crate) close_foundation_test_latch: Option<std::sync::Arc<CloseFoundationTestLatch>>,
-    #[cfg(test)]
     continuation_test_hook: Option<std::sync::Arc<ContinuationTestHook>>,
-    #[cfg(test)]
-    steering_begin_test_latch: Option<std::sync::Arc<SteeringBeginTestLatch>>,
-    #[cfg(test)]
-    steering_drain_test_latch: Option<std::sync::Arc<SteeringDrainTestLatch>>,
     #[cfg(any(test, feature = "test-support"))]
     native_settings_commit_test_pause: std::sync::Arc<
         std::sync::Mutex<Option<automatic_continuation_settings::SettingsCommitTestPause>>,
@@ -1839,13 +1756,7 @@ impl Clone for Database {
             #[cfg(test)]
             sub_agent_creation_test_latch: self.sub_agent_creation_test_latch.clone(),
             #[cfg(test)]
-            close_foundation_test_latch: self.close_foundation_test_latch.clone(),
-            #[cfg(test)]
             continuation_test_hook: self.continuation_test_hook.clone(),
-            #[cfg(test)]
-            steering_begin_test_latch: self.steering_begin_test_latch.clone(),
-            #[cfg(test)]
-            steering_drain_test_latch: self.steering_drain_test_latch.clone(),
             #[cfg(any(test, feature = "test-support"))]
             native_settings_commit_test_pause: self.native_settings_commit_test_pause.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2145,13 +2056,7 @@ impl Database {
             #[cfg(test)]
             sub_agent_creation_test_latch: None,
             #[cfg(test)]
-            close_foundation_test_latch: None,
-            #[cfg(test)]
             continuation_test_hook: None,
-            #[cfg(test)]
-            steering_begin_test_latch: None,
-            #[cfg(test)]
-            steering_drain_test_latch: None,
             #[cfg(any(test, feature = "test-support"))]
             native_settings_commit_test_pause: std::sync::Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2466,22 +2371,14 @@ impl Database {
     async fn conversation_retirement_blocker(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: &WorkScopeId,
-        close_attempt_id: Option<&CloseAttemptId>,
     ) -> DbResult<Option<WorkScopeRetirementBlocker>> {
         let owners = sqlx::query(
             "SELECT owner.runtime_role, owner.state, owner.continued_in_conv_id
              FROM conversations owner
              WHERE owner.work_scope_id = ?1
-               AND owner.archived = 0
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM close_attempt_participants captured
-                   WHERE captured.attempt_id = ?2
-                     AND captured.conversation_id = owner.id
-               )",
+               AND owner.archived = 0",
         )
         .bind(scope_id.as_str())
-        .bind(close_attempt_id.map(CloseAttemptId::as_str))
         .fetch_all(&mut **tx)
         .await?;
         for owner in owners {
@@ -2520,8 +2417,32 @@ impl Database {
         precondition: WorkScopeRetirementPrecondition,
         reason: &str,
     ) -> DbResult<WorkScopeRetirementOutcome> {
-        self.retire_work_scope_with_close_attempt(precondition, reason, None)
-            .await
+        if reason.trim().is_empty() {
+            return Err(DbError::Serialization(
+                "work scope retirement reason must not be empty".to_string(),
+            ));
+        }
+        let scope_id = precondition.scope_id();
+        let mut tx = self.pool.begin().await?;
+        let coordinator_owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1)",
+        )
+        .bind(scope_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if coordinator_owned {
+            tx.rollback().await?;
+            return Ok(WorkScopeRetirementOutcome::Blocked(
+                WorkScopeRetirementBlocker::CoordinatorOwned,
+            ));
+        }
+        let outcome = Self::retire_work_scope_lifecycle_tx(&mut tx, precondition, reason).await?;
+        if matches!(outcome, WorkScopeRetirementOutcome::Retired) {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
     }
 
     /// Report whether persisted `ProductConversation` ownership repair blocks
@@ -2547,146 +2468,11 @@ impl Database {
         .map_err(Into::into)
     }
 
-    /// Retire a scope under an exact active Close attempt's captured authority.
-    ///
-    /// The attempt must have sealed its topology and captured the target scope.
-    /// Only conversations captured by that exact attempt are exempt from ownership
-    /// blockers. Every uncaptured active participant remains a blocker, including one
-    /// owned by the same product-conversation aggregate.
-    /// # Errors
-    /// Returns a [`DbError`] when the supplied Close attempt is not active and
-    /// topology-sealed for the target scope, or the ordinary retirement operation fails.
-    pub async fn retire_work_scope_for_close_attempt(
-        &self,
-        attempt_id: &CloseAttemptId,
-        precondition: WorkScopeRetirementPrecondition,
-        reason: &str,
-    ) -> DbResult<WorkScopeRetirementOutcome> {
-        self.retire_work_scope_with_close_attempt(precondition, reason, Some(attempt_id))
-            .await
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn retire_work_scope_with_close_attempt(
-        &self,
-        precondition: WorkScopeRetirementPrecondition,
-        reason: &str,
-        close_attempt_id: Option<&CloseAttemptId>,
-    ) -> DbResult<WorkScopeRetirementOutcome> {
-        if reason.trim().is_empty() {
-            return Err(DbError::Serialization(
-                "work scope retirement reason must not be empty".to_string(),
-            ));
-        }
-        let scope_id = precondition.scope_id();
-        let mut tx = self.pool.begin().await?;
-        let coordinator_owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1)",
-        )
-        .bind(scope_id.as_str())
-        .fetch_one(&mut *tx)
-        .await?;
-        if coordinator_owned {
-            tx.rollback().await?;
-            return Ok(WorkScopeRetirementOutcome::Blocked(
-                WorkScopeRetirementBlocker::CoordinatorOwned,
-            ));
-        }
-        if let Some(attempt_id) = close_attempt_id {
-            let authorized: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                     SELECT 1
-                     FROM close_obligations obligation
-                     JOIN close_attempt_scopes captured
-                       ON captured.attempt_id = obligation.attempt_id
-                     WHERE obligation.attempt_id = ?1
-                       AND obligation.topology_sealed = 1
-                       AND captured.scope = ?2
-                       AND (obligation.native_managed = 0 OR obligation.phase <> 'completed')
-                       AND (obligation.phase <> 'completed' OR (
-                           obligation.close_outcome IN ('close_incomplete', 'archived_cleanup_attention')
-                           AND EXISTS (SELECT 1 FROM close_runs run JOIN close_run_retry_effects effect
-                               ON effect.attempt_id = run.attempt_id AND effect.run_ordinal = run.run_ordinal
-                               WHERE run.attempt_id = obligation.attempt_id AND run.status = 'running'
-                                 AND run.retry_evidence_kind = 'resource_plan'
-                                 AND run.run_ordinal = (SELECT MAX(run_ordinal) FROM close_runs WHERE attempt_id = run.attempt_id)
-                                 AND effect.scope = captured.scope AND effect.resource_kind = 'work_scope'
-                                 AND effect.identity_kind = 'opaque' AND effect.identity_codec = 'opaque_string_v1'
-                                 AND effect.identity_value = captured.scope
-                                 AND NOT EXISTS (SELECT 1 FROM close_run_retry_successes success
-                                     WHERE success.attempt_id = effect.attempt_id AND success.run_ordinal = effect.run_ordinal
-                                       AND success.ordinal = effect.ordinal))
-                       ))
-                 )",
-            )
-            .bind(attempt_id.as_str())
-            .bind(scope_id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-            if !authorized {
-                return Err(DbError::CloseFoundationPrecondition(format!(
-                    "Close attempt {attempt_id} is not active with a sealed topology capturing work scope {scope_id}"
-                )));
-            }
-            let resources_retired: bool = sqlx::query_scalar(
-                "SELECT NOT EXISTS(
-                     SELECT 1
-                     FROM close_expected_retirement_resources expected
-                     JOIN close_obligations obligation
-                       ON obligation.attempt_id = expected.attempt_id
-                      AND obligation.inspection_generation = expected.inspection_generation
-                      AND obligation.inspection_fingerprint = expected.inspection_fingerprint
-                     WHERE expected.attempt_id = ?1
-                       AND expected.scope = ?2
-                       AND expected.resource_kind <> 'work_scope'
-                       AND NOT (
-                           EXISTS (
-                               SELECT 1 FROM close_run_retry_effects effect
-                               JOIN close_run_retry_successes success ON success.attempt_id = effect.attempt_id
-                                 AND success.run_ordinal = effect.run_ordinal AND success.ordinal = effect.ordinal
-                               WHERE effect.attempt_id = expected.attempt_id
-                                 AND effect.scope = expected.scope AND effect.resource_kind = expected.resource_kind
-                                 AND effect.identity_kind = expected.identity_kind AND effect.identity_codec = expected.identity_codec
-                                 AND effect.identity_value = expected.identity_value
-                           ) OR EXISTS (
-                               SELECT 1 FROM close_retirement_resources receipt
-                               WHERE receipt.attempt_id = expected.attempt_id AND receipt.scope = expected.scope
-                                 AND receipt.inspection_generation = expected.inspection_generation
-                                 AND receipt.inspection_fingerprint = expected.inspection_fingerprint
-                                 AND receipt.resource_kind = expected.resource_kind AND receipt.identity_kind = expected.identity_kind
-                                 AND receipt.identity_codec = expected.identity_codec AND receipt.identity_value = expected.identity_value
-                                 AND receipt.proof_kind IN ('retired', 'absence_adopted')
-                           )
-                       )
-                 )",
-            )
-            .bind(attempt_id.as_str())
-            .bind(scope_id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-            if !resources_retired {
-                return Err(DbError::CloseFoundationPrecondition(format!(
-                    "Close attempt {attempt_id} has unresolved exact retirement resources for work scope {scope_id}"
-                )));
-            }
-        }
-        let outcome =
-            Self::retire_work_scope_lifecycle_tx(&mut tx, precondition, reason, close_attempt_id)
-                .await?;
-        if matches!(outcome, WorkScopeRetirementOutcome::Retired) {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        Ok(outcome)
-    }
-
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn retire_work_scope_lifecycle_tx(
         tx: &mut Transaction<'_, Sqlite>,
         precondition: WorkScopeRetirementPrecondition,
         reason: &str,
-        close_attempt_id: Option<&CloseAttemptId>,
     ) -> DbResult<WorkScopeRetirementOutcome> {
         let scope_id = precondition.scope_id();
         let lifecycle =
@@ -2717,9 +2503,7 @@ impl Database {
             ));
         }
 
-        if let Some(blocker) =
-            Self::conversation_retirement_blocker(tx, scope_id, close_attempt_id).await?
-        {
+        if let Some(blocker) = Self::conversation_retirement_blocker(tx, scope_id).await? {
             return Ok(WorkScopeRetirementOutcome::Blocked(blocker));
         }
 
@@ -2731,18 +2515,12 @@ impl Database {
                     JOIN conversations predecessor ON predecessor.continued_in_conv_id = successor.id
                     WHERE successor.work_scope_id = ?1 AND successor.runtime_role = 'user'
                       AND successor.archived = 0
-                      AND (?2 IS NULL OR NOT EXISTS (
-                          SELECT 1 FROM close_attempt_participants member
-                          WHERE member.attempt_id = ?2
-                            AND member.conversation_id = successor.id
-                      ))
                  )",
             ),
         ];
         for (blocker, query) in blockers {
             if sqlx::query_scalar::<_, i64>(query)
                 .bind(scope_id.as_str())
-                .bind(close_attempt_id.map(CloseAttemptId::as_str))
                 .fetch_one(&mut **tx)
                 .await?
                 != 0
@@ -3523,17 +3301,7 @@ impl Database {
                    AND lifecycle = 'active'
                    AND environment_kind = 'allocated_worktree'
                    AND worktree_path = ?2
-                   AND (?3 IS NULL OR NOT (worktree_id IS NOT NULL AND worktree_fingerprint = ?3))
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM close_attempt_scopes captured
-                       JOIN close_obligations obligation
-                         ON obligation.attempt_id = captured.attempt_id
-                       WHERE captured.scope = work_scopes.id
-                         AND (obligation.phase <> 'completed'
-                              OR obligation.close_outcome IN ('archived_cleanup_attention', 'close_incomplete'))
-                         AND obligation.topology_sealed = 1
-                   )",
+                   AND (?3 IS NULL OR NOT (worktree_id IS NOT NULL AND worktree_fingerprint = ?3))",
             )
             .bind(scope_id)
             .bind(path)
@@ -3564,16 +3332,6 @@ impl Database {
                    AND NOT EXISTS (
                        SELECT 1 FROM work_scopes owner
                        WHERE owner.worktree_fingerprint = ?2 AND owner.id <> ?3
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM close_attempt_scopes captured
-                       JOIN close_obligations obligation
-                         ON obligation.attempt_id = captured.attempt_id
-                       WHERE captured.scope = work_scopes.id
-                         AND (obligation.phase <> 'completed'
-                              OR obligation.close_outcome IN ('archived_cleanup_attention', 'close_incomplete'))
-                         AND obligation.topology_sealed = 1
                    )",
             )
             .bind(uuid::Uuid::new_v4().to_string())
@@ -3600,17 +3358,7 @@ impl Database {
                  WHERE id = ?1
                    AND lifecycle = 'active'
                    AND environment_kind = 'allocated_worktree'
-                   AND worktree_path = ?2
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM close_attempt_scopes captured
-                       JOIN close_obligations obligation
-                         ON obligation.attempt_id = captured.attempt_id
-                       WHERE captured.scope = work_scopes.id
-                         AND (obligation.phase <> 'completed'
-                              OR obligation.close_outcome IN ('archived_cleanup_attention', 'close_incomplete'))
-                         AND obligation.topology_sealed = 1
-                   )",
+                   AND worktree_path = ?2",
             )
             .bind(scope_id)
             .bind(path)
@@ -6114,14 +5862,6 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         }
-        native_close::fence_native_retry_sources_tx(
-            &mut tx,
-            conversation_id,
-            &ConvState::CreationCancelled {
-                job_id: job_id.clone(),
-            },
-        )
-        .await?;
         let state = serde_json::to_string(&ConvState::CreationCancelled {
             job_id: job_id.clone(),
         })
@@ -6185,24 +5925,6 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         };
-        let active_close: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-               SELECT 1 FROM conversations conversation
-               JOIN close_obligations obligation
-                 ON obligation.product_conversation_id = conversation.product_conversation_id
-               WHERE conversation.id = ?1
-                 AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
-             )",
-        )
-        .bind(conversation_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if active_close {
-            tx.rollback().await?;
-            return Err(DbError::CloseFoundationConflict(
-                "active Close rejects conversation deletion".to_string(),
-            ));
-        }
         let result = sqlx::query(
             "UPDATE conversation_creation_jobs
              SET status = 'deletion_pending', generation = generation + 1,
@@ -6277,8 +5999,6 @@ impl Database {
             tx.rollback().await?;
             return Ok(CreationCasOutcome::ClaimLost);
         }
-        native_close::fence_native_retry_sources_tx(&mut tx, conversation_id, &ConvState::Idle)
-            .await?;
         let state_updated = sqlx::query(
             "UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
              WHERE id = ?4",
@@ -6879,16 +6599,6 @@ impl Database {
             )
             .bind(job_id)
             .fetch_one(&mut *tx)
-            .await?;
-            native_close::fence_native_retry_sources_tx(
-                &mut tx,
-                &source,
-                &ConvState::CreationFailed {
-                    job_id: job_id.to_string(),
-                    error: error.to_string(),
-                    error_kind: error_kind.clone(),
-                },
-            )
             .await?;
             crate::coordinator_watches::record_creation_event_tx(
                 &mut tx,
@@ -8085,12 +7795,6 @@ impl Database {
         request_fingerprint: &str,
         authority: Option<&FederationSendAuthority>,
     ) -> DbResult<usize> {
-        #[cfg(test)]
-        if let Some(latch) = &self.steering_begin_test_latch {
-            latch.before_begin.notify_waiters();
-            latch.allow_begin.notified().await;
-            latch.begin_called.notify_waiters();
-        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(authority) = authority {
             federation_enrollment::require_federation_send_identity_owner_tx(
@@ -8389,7 +8093,6 @@ impl Database {
         .bind(conversation_id)
         .execute(&mut *tx)
         .await?;
-        native_close::fence_native_retry_sources_tx(&mut tx, conversation_id, state).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -8466,7 +8169,6 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         if projection_changed == 1 {
-            native_close::fence_native_retry_sources_tx(&mut tx, conversation_id, state).await?;
             crate::coordinator_watches::record_steering_event_tx(
                 &mut tx,
                 source_kind,
@@ -8527,7 +8229,6 @@ impl Database {
         .bind(conversation_id)
         .execute(&mut *tx)
         .await?;
-        native_close::fence_native_retry_sources_tx(&mut tx, conversation_id, state).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -8650,11 +8351,6 @@ impl Database {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut statuses = Vec::with_capacity(messages.len());
         require_product_conversation_admission_tx(&mut tx, id).await?;
-        #[cfg(test)]
-        if let Some(latch) = &self.steering_drain_test_latch {
-            latch.transaction_entered.notify_one();
-            latch.release_transaction.notified().await;
-        }
 
         for message in messages {
             if message.conversation_id != id {
@@ -8691,7 +8387,6 @@ impl Database {
                 .bind(id).bind(&messages[0].message_id).execute(&mut *tx).await?;
         }
 
-        native_close::fence_native_retry_sources_tx(&mut tx, id, state).await?;
         let updated = sqlx::query(
             "UPDATE conversations
              SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4
@@ -9425,7 +9120,6 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         if let Some((approval_message, state, state_updated_at)) = settlement {
-            native_close::fence_native_retry_sources_tx(&mut tx, conversation_id, state).await?;
             insert_message_tx(&mut tx, approval_message).await?;
             sqlx::query(
                 "INSERT INTO approval_request_obligations
@@ -9674,7 +9368,6 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         let source_state = ConvState::Idle;
-        native_close::fence_native_retry_sources_tx(&mut tx, parent_id, &source_state).await?;
         sqlx::query(
             "UPDATE conversations
              SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
@@ -9815,25 +9508,7 @@ impl Database {
             }
         }
         let mut conn = self.pool.acquire().await?;
-        let begin_immediate = Box::pin(conn.begin_with("BEGIN IMMEDIATE"));
-        #[cfg(test)]
-        let mut begin_immediate = begin_immediate;
-        #[cfg(test)]
-        if let Some(ContinuationTestHook::ContendedBeginImmediate { attempted }) =
-            self.continuation_test_hook.as_deref()
-        {
-            std::future::poll_fn(|cx| match begin_immediate.as_mut().poll(cx) {
-                std::task::Poll::Pending => {
-                    attempted.notify_waiters();
-                    std::task::Poll::Ready(())
-                }
-                std::task::Poll::Ready(_) => {
-                    panic!("test expected BEGIN IMMEDIATE to contend with Close")
-                }
-            })
-            .await;
-        }
-        let mut tx = begin_immediate.await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         match self
             .continue_conversation_tx(&mut tx, parent_id, intent)
             .await
@@ -11500,7 +11175,6 @@ impl Database {
                     "Model replan does not match the retained capacity operation".to_string(),
                 ));
             }
-            native_close::fence_native_retry_sources_tx(&mut tx, id, &next_state).await?;
             sqlx::query("UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3 WHERE id = ?4")
                 .bind(serde_json::to_string(&next_state).map_err(|error| DbError::Serialization(error.to_string()))?).bind(conv_state_kind(&next_state)).bind(now.to_rfc3339()).bind(id).execute(&mut *tx).await?;
             record_initial_execution_outcome_tx(&mut tx, id, &next_state).await?;
@@ -11575,7 +11249,8 @@ impl Database {
         let name_changed = update.title.is_some() || update.slug.is_some();
         {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            crate::close_foundation::require_product_conversation_admission_tx(&mut tx, id).await?;
+            crate::product_admission::require_product_conversation_admission_tx(&mut tx, id)
+                .await?;
             let candidate_slug = if name_changed {
                 Some(conversation_name::allocate_slug_tx(&mut tx, name, id).await?)
             } else {
@@ -11683,7 +11358,8 @@ impl Database {
         {
             let now = Utc::now().to_rfc3339();
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            crate::close_foundation::require_product_conversation_admission_tx(&mut tx, id).await?;
+            crate::product_admission::require_product_conversation_admission_tx(&mut tx, id)
+                .await?;
             let current_name: (String, i64) = sqlx::query_as(
                 "SELECT product_conversation_id, name_revision FROM conversations WHERE id = ?1",
             )
@@ -12685,7 +12361,6 @@ impl Database {
                 .fetch_one(&mut *tx)
                 .await?;
         coordinator_watches::record_wait_entry_tx(&mut tx, id, state).await?;
-        native_close::recover_native_retry_sources_tx(&mut tx, id, state).await?;
         sqlx::query(
             "UPDATE conversations SET state = ?1, state_kind = ?2,
              state_updated_at = ?3, updated_at = ?3 WHERE id = ?4",
@@ -12779,9 +12454,6 @@ impl Database {
         )
         .fetch_all(&mut *tx)
         .await?;
-        for id in &reset_ids {
-            native_close::recover_native_retry_sources_tx(&mut tx, id, &ConvState::Idle).await?;
-        }
         let now = now.to_rfc3339();
         for ids in reset_ids.chunks(500) {
             let mut update = sqlx::QueryBuilder::<Sqlite>::new("UPDATE conversations SET state = ");
@@ -13040,7 +12712,7 @@ impl Database {
                             },
                         });
                 if !sub_agent_outcomes.contains_key(&agent.agent_id) {
-                    let updated = sqlx::query(
+                    sqlx::query(
                         "UPDATE conversations
                          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
                          WHERE id = ?4
@@ -13054,14 +12726,6 @@ impl Database {
                     .bind(&agent.agent_id)
                     .execute(&mut *tx)
                     .await?;
-                    if updated.rows_affected() == 1 {
-                        native_close::recover_native_retry_sources_tx(
-                            &mut tx,
-                            &agent.agent_id,
-                            &interrupted,
-                        )
-                        .await?;
-                    }
                 }
                 let lifecycle = sqlx::query(
                     "UPDATE sub_agent_runs
@@ -13263,8 +12927,6 @@ impl Database {
                 "parent {conversation_id} changed during recovered fan-in"
             )));
         }
-        native_close::recover_native_retry_sources_tx(&mut tx, conversation_id, destination)
-            .await?;
         for result in results {
             use phoenix_core::domain::sm_state::SubAgentOutcome;
             let cause = match &result.outcome {
@@ -13666,12 +13328,6 @@ impl Database {
             .execute(&mut *tx)
             .await?;
             if updated.rows_affected() == 1 {
-                native_close::recover_native_retry_sources_tx(
-                    &mut tx,
-                    conversation_id,
-                    &ConvState::Idle,
-                )
-                .await?;
                 sqlx::query(
                     "INSERT OR REPLACE INTO startup_parent_actions
                          (conversation_id, action, transcript_generation, turn_id, turn_generation, created_at)
@@ -16923,7 +16579,6 @@ pub(crate) async fn write_conversation_state_tx(
     state: &ConvState,
     state_updated_at: DateTime<Utc>,
 ) -> DbResult<()> {
-    native_close::fence_native_retry_sources_tx(tx, id, state).await?;
     let state_json =
         serde_json::to_string(state).map_err(|error| DbError::Serialization(error.to_string()))?;
     let result = sqlx::query(
@@ -17138,7 +16793,6 @@ async fn update_creation_runtime_state(
     state_updated_at: &str,
     now: &str,
 ) -> DbResult<()> {
-    native_close::fence_native_retry_sources_tx(tx, conversation_id, state).await?;
     let result = sqlx::query(
         "UPDATE conversations
          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4,
@@ -22784,10 +22438,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_continuation_admission_obeys_history_and_close_fences() {
-        for (conversation_id, history, active_close) in
-            [("auto-history", true, false), ("auto-close", false, true)]
-        {
+    async fn automatic_continuation_admission_obeys_history() {
+        for conversation_id in ["auto-history"] {
             let db = Database::open_in_memory().await.unwrap();
             db.create_conversation(conversation_id, conversation_id, "/tmp", true, None, None)
                 .await
@@ -22799,25 +22451,14 @@ mod tests {
             )
             .await
             .unwrap();
-            if history {
-                sqlx::query(
-                    "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history'
                      WHERE id = ?1",
-                )
-                .bind(conversation.product_conversation_id.as_str())
-                .execute(db.pool())
-                .await
-                .unwrap();
-            }
-            if active_close {
-                db.begin_close_foundation(
-                    &conversation.product_conversation_id,
-                    &TranscriptConversationId::parse(conversation.id.clone()).unwrap(),
-                    "automatic-continuation-close-fence",
-                )
-                .await
-                .unwrap();
-            }
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
             let operation_id = format!("operation-{conversation_id}");
             db.update_conversation_state(
                 conversation_id,
@@ -25644,70 +25285,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_admission_fence_serializes_concurrent_steering_admission() {
-        use phoenix_core::domain::sm_event::SteerEntry;
-
-        let (_dir, mut close_db, mut steering_db) = open_test_db_pair().await;
-        let close_latch = std::sync::Arc::new(CloseFoundationTestLatch::new());
-        let steering_latch = std::sync::Arc::new(SteeringBeginTestLatch::new());
-        close_db.close_foundation_test_latch = Some(close_latch.clone());
-        steering_db.steering_begin_test_latch = Some(steering_latch.clone());
-        close_db
-            .create_conversation("close-steering", "close steering", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        let product_conversation_id = close_db
-            .get_conversation("close-steering")
-            .await
-            .unwrap()
-            .product_conversation_id;
-        let entry = SteerEntry {
-            origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
-            text: "refused".to_string(),
-            llm_text: None,
-            images: Vec::new(),
-            files: Vec::new(),
-            message_id: "refused-steering".to_string(),
-            user_agent: None,
-            skill_invocation: None,
-        };
-
-        let transaction_entered = close_latch.transaction_entered.notified();
-        let close_writer = close_db.clone();
-        let close = tokio::spawn(async move {
-            close_writer
-                .begin_close_foundation(
-                    &product_conversation_id,
-                    &TranscriptConversationId::parse("close-steering").unwrap(),
-                    "close-vs-steering",
-                )
-                .await
-        });
-        transaction_entered.await;
-        let steering_before_begin = steering_latch.before_begin.notified();
-        let steering_begin_called = steering_latch.begin_called.notified();
-        let steering = tokio::spawn(async move {
-            steering_db
-                .append_steering_entry("close-steering", &entry, "refused-fingerprint")
-                .await
-        });
-        steering_before_begin.await;
-        steering_latch.allow_begin.notify_waiters();
-        steering_begin_called.await;
-        close_latch.release_transaction.notify_waiters();
-        close.await.unwrap().unwrap();
-        assert!(matches!(
-            steering.await.unwrap(),
-            Err(DbError::CloseAdmissionFenced(_))
-        ));
-        assert!(close_db
-            .get_steering_queue("close-steering")
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    #[tokio::test]
     async fn steering_append_returns_committed_fifo_position_without_resurrecting_drains() {
         use phoenix_core::domain::sm_event::SteerEntry;
 
@@ -26035,112 +25612,6 @@ mod tests {
         .await
         .unwrap();
         assert!(!db.has_committed_steering_turn("drain-ok").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn steering_drain_serializes_close_between_admission_and_message_insert() {
-        let (_dir, mut drain_db, close_db) = open_test_db_pair().await;
-        let observer = drain_db.clone();
-        drain_db
-            .create_conversation("drain-race", "drain-race", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        drain_db
-            .update_steering_queue("drain-race", &[steering_entry("queued")])
-            .await
-            .unwrap();
-        let conversation = drain_db.get_conversation("drain-race").await.unwrap();
-        let product_conversation_id = conversation.product_conversation_id.clone();
-        let product_conversation_id_for_close = product_conversation_id.clone();
-        let latch = std::sync::Arc::new(SteeringDrainTestLatch::new());
-        drain_db.steering_drain_test_latch = Some(latch.clone());
-
-        let drain = tokio::spawn(async move {
-            drain_db
-                .commit_steering_drain(
-                    "drain-race",
-                    &[steering_drain_message("drain-race", "queued", 10)],
-                    &ConvState::LlmRequesting { attempt: 1 },
-                    Utc::now(),
-                )
-                .await
-        });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            latch.transaction_entered.notified(),
-        )
-        .await
-        .expect("drain transaction must reach the causal test latch");
-        let close_attempted = std::sync::Arc::new(tokio::sync::Notify::new());
-        let close_attempted_for_task = close_attempted.clone();
-        let close = tokio::spawn(async move {
-            close_attempted_for_task.notify_one();
-            close_db
-                .begin_close_foundation(
-                    &product_conversation_id_for_close,
-                    &phoenix_core::domain::close::TranscriptConversationId::parse("drain-race")
-                        .unwrap(),
-                    "drain-race-close",
-                )
-                .await
-        });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            close_attempted.notified(),
-        )
-        .await
-        .expect("competing Close must start while the drain transaction is held");
-        latch.release_transaction.notify_one();
-        assert!(drain.await.unwrap().is_ok());
-        assert!(close.await.unwrap().is_ok());
-        let obligation = observer
-            .get_active_close_obligation_for_product(&product_conversation_id)
-            .await
-            .unwrap();
-        assert!(
-            obligation.is_some(),
-            "Close commits only after the complete drain"
-        );
-        assert_eq!(observer.get_messages("drain-race").await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn steering_drain_refuses_close_fenced_aggregate_without_partial_write() {
-        let db = Database::open_in_memory().await.unwrap();
-        db.create_conversation("drain-fenced", "drain-fenced", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        db.update_steering_queue("drain-fenced", &[steering_entry("queued")])
-            .await
-            .unwrap();
-        let conversation = db.get_conversation("drain-fenced").await.unwrap();
-        db.begin_close_foundation(
-            &conversation.product_conversation_id,
-            &phoenix_core::domain::close::TranscriptConversationId::parse("drain-fenced").unwrap(),
-            "drain-close-attempt",
-        )
-        .await
-        .unwrap();
-
-        let error = db
-            .commit_steering_drain(
-                "drain-fenced",
-                &[steering_drain_message("drain-fenced", "queued", 10)],
-                &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
-            )
-            .await
-            .expect_err("Close admission must fence queued steering materialization");
-        assert!(matches!(error, DbError::CloseAdmissionFenced(_)));
-        assert!(db.get_messages("drain-fenced").await.unwrap().is_empty());
-        assert_eq!(
-            db.get_steering_queue("drain-fenced").await.unwrap().len(),
-            1
-        );
-        assert_eq!(
-            db.get_conversation("drain-fenced").await.unwrap().state,
-            ConvState::Idle
-        );
     }
 
     #[tokio::test]
@@ -29551,88 +29022,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_and_continuation_serialize_to_typed_admission_fence() {
-        let (_dir, mut close_db, mut continuation_db) = open_test_db_pair().await;
-        let close_latch = std::sync::Arc::new(CloseFoundationTestLatch::new());
-        let continuation_immediate_attempted = std::sync::Arc::new(tokio::sync::Notify::new());
-        close_db.close_foundation_test_latch = Some(close_latch.clone());
-        continuation_db.continuation_test_hook = Some(std::sync::Arc::new(
-            ContinuationTestHook::ContendedBeginImmediate {
-                attempted: continuation_immediate_attempted.clone(),
-            },
-        ));
-        let parent = setup_exhausted_parent(
-            &close_db,
-            "parent-close-race",
-            "parent-close-race",
-            "/tmp",
-            &ConvMode::Direct,
-        )
-        .await;
-        let product_conversation_id = parent.product_conversation_id.clone();
-        let parent_id = parent.id.clone();
-
-        let close_entered = close_latch.transaction_entered.notified();
-        let close = tokio::spawn(async move {
-            close_db
-                .begin_close_foundation(
-                    &product_conversation_id,
-                    &TranscriptConversationId::parse(parent_id).unwrap(),
-                    "close-vs-continuation",
-                )
-                .await
-        });
-        close_entered.await;
-
-        let continuation_immediate_attempted = continuation_immediate_attempted.notified();
-        let continuation_parent_id = parent.id.clone();
-        let continuation = tokio::spawn(async move {
-            continuation_db
-                .continue_conversation(&continuation_parent_id)
-                .await
-        });
-        continuation_immediate_attempted.await;
-        close_latch.release_transaction.notify_waiters();
-        close.await.unwrap().unwrap();
-
-        assert!(matches!(
-            continuation.await.unwrap(),
-            Err(DbError::CloseAdmissionFenced(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn continuation_refuses_parent_with_active_close_obligation() {
-        let db = Database::open_in_memory().await.unwrap();
-        let parent = setup_exhausted_parent(
-            &db,
-            "parent-close-fenced",
-            "parent-close-fenced",
-            "/tmp",
-            &ConvMode::Direct,
-        )
-        .await;
-        db.begin_close_foundation(
-            &parent.product_conversation_id,
-            &TranscriptConversationId::parse(parent.id.clone()).unwrap(),
-            "continue-close-fence",
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(
-            db.continue_conversation(&parent.id).await,
-            Err(DbError::CloseAdmissionFenced(_))
-        ));
-        assert!(db
-            .get_conversation(&parent.id)
-            .await
-            .unwrap()
-            .continued_in_conv_id
-            .is_none());
-    }
-
-    #[tokio::test]
     async fn continuation_refuses_history_product_conversation() {
         let db = Database::open_in_memory().await.unwrap();
         let parent = setup_exhausted_parent(
@@ -31229,129 +30618,6 @@ mod tests {
         assert!(error.to_string().contains("induced member delete failure"));
         assert!(db.get_conversation("atomic-root").await.is_ok());
         assert!(db.get_conversation("atomic-member").await.is_ok());
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn hard_delete_mandatory_close_failure_requires_delivery_then_preserves_receipt() {
-        use phoenix_core::domain::close::TranscriptConversationId;
-
-        let db = Database::open_in_memory().await.unwrap();
-        let source = db
-            .create_conversation("delete-failure", "delete-failure", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        let coordinator = db
-            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
-            .await
-            .unwrap();
-        db.begin_close_foundation(
-            &source.product_conversation_id,
-            &TranscriptConversationId::parse(source.id.clone()).unwrap(),
-            "delete-failure-attempt",
-        )
-        .await
-        .unwrap();
-        let mut tx = db.pool().begin().await.unwrap();
-        sqlx::query(
-            "INSERT INTO close_cleanup_failures (
-                failure_occurrence_id, attempt_id, cleanup_run_ordinal, source_product_conversation_id,
-                scope, authority_kind, resource_kind, identity_kind, identity_codec, identity_value,
-                reason, detail, stop_certainty, occurred_at_us)
-             SELECT 'close-failure:1:delete-failure-attempt', obligation.attempt_id, 1,
-                obligation.product_conversation_id, captured.scope, 'captured_scope', 'work_scope',
-                'opaque', 'opaque_string_v1', captured.scope, 'identity_not_proven',
-                'shutdown uncertain', 'shutdown_uncertain', ?1
-             FROM close_obligations obligation JOIN close_attempt_scopes captured
-               ON captured.attempt_id = obligation.attempt_id
-             WHERE obligation.attempt_id = 'delete-failure-attempt'",
-        )
-        .bind(Utc::now().timestamp_micros())
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO close_cleanup_failure_resources (
-                failure_occurrence_id, ordinal, scope, resource_kind, identity_kind,
-                identity_codec, identity_value, disposition)
-             SELECT failure_occurrence_id, 0, scope, resource_kind, identity_kind,
-                identity_codec, identity_value, 'unknown'
-             FROM close_cleanup_failures
-             WHERE failure_occurrence_id = 'close-failure:1:delete-failure-attempt'",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        append_mandatory_close_failure_event_tx(&mut tx, "close-failure:1:delete-failure-attempt")
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at)
-             VALUES ('close-outcome:delete-failure-attempt', ?1, 1, 'system', ?2, ?3)",
-        )
-        .bind(&source.id)
-        .bind(serde_json::to_string(&MessageContent::system("Close incomplete").to_stored_json()).unwrap())
-        .bind(Utc::now().to_rfc3339())
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE close_obligations SET phase = 'completed', close_outcome = 'close_incomplete',
-                completed_at = ?1, updated_at = ?1 WHERE attempt_id = 'delete-failure-attempt'",
-        )
-        .bind(Utc::now().to_rfc3339())
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        tx.commit().await.unwrap();
-
-        let error = db.delete_conversation(&source.id).await.unwrap_err();
-        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
-        assert!(db.get_conversation(&source.id).await.is_ok());
-        let pending = db.pending_coordinator_watch_events(16).await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(
-            pending[0].event_id,
-            "close-failure:1:delete-failure-attempt"
-        );
-        assert_eq!(pending[0].source_transcript_id, source.id);
-
-        sqlx::query(
-            "INSERT INTO steering_messages
-                (message_id, conversation_id, ordinal, text, origin_kind, origin_subscription_event_id)
-             VALUES ('delete-failure-receipt', ?1, 0, 'Close failed', 'subscription_event', 'close-failure:1:delete-failure-attempt')",
-        )
-        .bind(&coordinator.id)
-        .execute(db.pool())
-        .await
-        .unwrap();
-        db.delete_conversation(&source.id).await.unwrap();
-        assert!(db
-            .pending_coordinator_watch_events(16)
-            .await
-            .unwrap()
-            .is_empty());
-        let retained: (i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT
-                (SELECT COUNT(*) FROM conversations WHERE id = ?1),
-                (SELECT COUNT(*) FROM product_conversations WHERE id = ?2),
-                (SELECT COUNT(*) FROM close_cleanup_failures WHERE failure_occurrence_id = 'close-failure:1:delete-failure-attempt'),
-                (SELECT COUNT(*) FROM steering_messages receipt
-                 JOIN coordinator_watch_events event ON event.event_id = receipt.origin_subscription_event_id
-                 WHERE receipt.message_id = 'delete-failure-receipt' AND event.delivery_state = 'accepted'
-                   AND event.mandatory_source_product_id = ?2 AND event.source_transcript_id = ?1)",
-        )
-        .bind(&source.id)
-        .bind(source.product_conversation_id.as_str())
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        assert_eq!(retained, (0, 0, 0, 1));
-        assert!(sqlx::query("PRAGMA foreign_key_check")
-            .fetch_all(db.pool())
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]
@@ -33059,174 +32325,6 @@ mod tests {
                 .unwrap(),
             WorkScopeRetirementOutcome::Blocked(WorkScopeRetirementBlocker::CurrentUserOwner)
         );
-    }
-
-    #[tokio::test]
-    async fn close_attempt_retires_its_captured_active_user_owner_scope() {
-        let db = Database::open_in_memory().await.unwrap();
-        let scope =
-            retirement_fixture(&db, "close-owner", RuntimeRole::User, &ConvState::Idle).await;
-        let owner = db.get_conversation("close-owner").await.unwrap();
-        let attempt = CloseAttemptId::parse("close-owner-attempt").unwrap();
-        db.begin_close_foundation(
-            &owner.product_conversation_id,
-            &TranscriptConversationId::parse(owner.id.clone()).unwrap(),
-            attempt.as_str(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            db.retire_work_scope_for_close_attempt(
-                &attempt,
-                no_live_resource(scope),
-                "Close retired captured scope",
-            )
-            .await
-            .unwrap(),
-            WorkScopeRetirementOutcome::Retired
-        );
-    }
-
-    #[tokio::test]
-    async fn close_attempt_rejects_same_aggregate_subagent_creation() {
-        let db = Database::open_in_memory().await.unwrap();
-        let scope = retirement_fixture(
-            &db,
-            "captured-terminal-owner",
-            RuntimeRole::User,
-            &ConvState::Terminal,
-        )
-        .await;
-        let owner = db
-            .get_conversation("captured-terminal-owner")
-            .await
-            .unwrap();
-        let attempt = CloseAttemptId::parse("captured-owner-attempt").unwrap();
-        db.begin_close_foundation(
-            &owner.product_conversation_id,
-            &TranscriptConversationId::parse(owner.id.clone()).unwrap(),
-            attempt.as_str(),
-        )
-        .await
-        .unwrap();
-        let error = db
-            .create_conversation_with_project(
-                "uncaptured-active-child",
-                "uncaptured-active-child",
-                "/tmp/retirement",
-                false,
-                Some("captured-terminal-owner"),
-                None,
-                None,
-                &ConvMode::Direct,
-                None,
-                None,
-                None,
-                phoenix_core::llm_language::LlmLanguage::default(),
-            )
-            .await
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("non-writable ProductConversation rejects new aggregate participants"));
-        assert_eq!(
-            db.retire_work_scope_for_close_attempt(
-                &attempt,
-                no_live_resource(scope),
-                "Close retires sealed participant scope",
-            )
-            .await
-            .unwrap(),
-            WorkScopeRetirementOutcome::Retired
-        );
-    }
-
-    #[tokio::test]
-    async fn completed_close_attempt_cannot_authorize_scope_retirement() {
-        let db = Database::open_in_memory().await.unwrap();
-        let scope =
-            retirement_fixture(&db, "completed-owner", RuntimeRole::User, &ConvState::Idle).await;
-        let owner = db.get_conversation("completed-owner").await.unwrap();
-        let attempt = CloseAttemptId::parse("completed-attempt").unwrap();
-        db.begin_close_foundation(
-            &owner.product_conversation_id,
-            &TranscriptConversationId::parse(owner.id.clone()).unwrap(),
-            attempt.as_str(),
-        )
-        .await
-        .unwrap();
-        for phase in [
-            "awaiting_stop_work_confirmation",
-            "settling_active_work",
-            "cancel_requested_during_settlement",
-        ] {
-            sqlx::query("UPDATE close_obligations SET phase = ?2 WHERE attempt_id = ?1")
-                .bind(attempt.as_str())
-                .bind(phase)
-                .execute(db.pool())
-                .await
-                .unwrap();
-        }
-        sqlx::query(
-            "UPDATE close_obligations
-             SET phase = 'completed', close_outcome = 'cancelled', completed_at = ?2
-             WHERE attempt_id = ?1",
-        )
-        .bind(attempt.as_str())
-        .bind(Utc::now().to_rfc3339())
-        .execute(db.pool())
-        .await
-        .unwrap();
-
-        let error = db
-            .retire_work_scope_for_close_attempt(
-                &attempt,
-                no_live_resource(scope),
-                "completed Close cannot retire scope",
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, DbError::CloseFoundationPrecondition(_)));
-    }
-
-    #[tokio::test]
-    async fn close_attempt_cannot_authorize_uncaptured_scope_retirement() {
-        let db = Database::open_in_memory().await.unwrap();
-        let captured_scope = retirement_fixture(
-            &db,
-            "captured-scope-owner",
-            RuntimeRole::User,
-            &ConvState::Terminal,
-        )
-        .await;
-        let uncaptured_scope = retirement_fixture(
-            &db,
-            "uncaptured-scope-owner",
-            RuntimeRole::User,
-            &ConvState::Idle,
-        )
-        .await;
-        let owner = db.get_conversation("captured-scope-owner").await.unwrap();
-        let attempt = CloseAttemptId::parse("single-scope-attempt").unwrap();
-        db.begin_close_foundation(
-            &owner.product_conversation_id,
-            &TranscriptConversationId::parse(owner.id.clone()).unwrap(),
-            attempt.as_str(),
-        )
-        .await
-        .unwrap();
-        assert_ne!(captured_scope, uncaptured_scope);
-
-        let error = db
-            .retire_work_scope_for_close_attempt(
-                &attempt,
-                no_live_resource(uncaptured_scope),
-                "Close cannot retire uncaptured scope",
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, DbError::CloseFoundationPrecondition(_)));
     }
 
     #[tokio::test]

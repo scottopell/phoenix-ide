@@ -656,7 +656,7 @@ describe('useConnection epoch stamping (task 08683)', () => {
       expect(oldMount.result.current.state).toBe('connected');
 
       const snapshot = {
-        product_conversation_id: 'product-A', close: null, canonical_route: '/c/product-A',
+        product_conversation_id: 'product-A', canonical_route: '/c/product-A',
         requested_transcript_row_id: rowId,
         canonical_root: { transcript_row_id: rowId, slug: 'slug-A', title: null },
         ordinary_lifecycle: 'history' as const, latest_transcript_row_id: rowId,

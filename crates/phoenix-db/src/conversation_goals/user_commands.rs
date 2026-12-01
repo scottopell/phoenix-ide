@@ -257,7 +257,6 @@ fn is_target_unavailable(error: &GoalDbError) -> bool {
         GoalDbError::Admission(
             crate::DbError::ConversationNotFound(_)
                 | crate::DbError::ProductConversationUnavailable(_)
-                | crate::DbError::CloseAdmissionFenced(_)
         )
     )
 }
