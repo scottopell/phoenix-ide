@@ -529,6 +529,26 @@ The addresses SHALL be collected without allocating in proportion to the stack.
 
 ---
 
+### REQ-DEPLOY-006C: Report that the previous run ended uncleanly
+
+WHEN a server starts
+THE SYSTEM SHALL mark itself as running in one private file in its data directory, locked while it runs
+AND SHALL empty that mark only when a shutdown has finished, or when a stop signal ends the process before the server waits for one.
+
+WHEN a server starts and finds the mark of a run that is no longer running
+THE SYSTEM SHALL log one warning and show, with the deployment observations until Phoenix starts after a clean end, the version, commit, process and start time of that run, its last sign of life to about a minute, whether the host restarted since, and the paths of diagnostics written during that run
+AND SHALL report an unclean end without those details when the mark cannot be understood.
+
+THE SYSTEM SHALL treat a stop requested by SIGTERM, SIGINT or SIGHUP that finishes as a clean end, and a process that was killed, aborted, stopped by fatal authority loss, or failed to start as an unclean one. An invocation that does not serve SHALL neither read nor change the mark.
+
+THE SYSTEM SHALL NOT report a server that is still running as ended. Failure to read, lock or write the mark SHALL NOT change startup, shutdown or exit status.
+
+The contents of diagnostics SHALL NOT be read or shown. No history of runs is kept.
+
+**Rationale:** A service manager restarts a server that died, so its user sees nothing but a brief outage. What can be known afterwards is only what the dead run left behind.
+
+---
+
 ### REQ-DEPLOY-007: Freshness of sampled values
 
 THE SYSTEM SHALL identify deployment snapshots, managed-resource samples, and

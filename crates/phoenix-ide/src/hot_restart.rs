@@ -249,6 +249,8 @@ pub async fn shutdown_signal() {
     let mut sigterm = signal(SignalKind::terminate()).expect("Failed to install SIGTERM handler");
     let mut sigint = signal(SignalKind::interrupt()).expect("Failed to install SIGINT handler");
 
+    crate::run_marker::stop_signals_are_awaited();
+
     let signals = async {
         tokio::select! {
             _ = sighup.recv() => ShutdownSignal::Hangup,

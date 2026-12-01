@@ -36,6 +36,7 @@ mod resolution_root;
 mod resource_authority;
 pub use pool_flight_record::finish_fatal_record;
 mod resource_flight_recorder;
+mod run_marker;
 mod runtime;
 mod send_chat_service;
 mod slack_gateway;
@@ -721,6 +722,11 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // subsystem that needs an on-disk location reads it from here.
     let runtime_env = Arc::new(PhoenixRuntimeEnvironment::detect());
     let resource_recorder = resource_flight_recorder::initialize(&runtime_env);
+    run_marker::begin(
+        runtime_env.data_dir(),
+        logging::process_log_config().fatal_file.as_deref(),
+        hot_restart::started_at().unwrap_or_else(chrono::Utc::now),
+    );
 
     // REQ-BASH-007: install the child subreaper so descendants whose
     // parent dies (double-forks, setsid daemons) reparent to Phoenix
@@ -1269,6 +1275,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     pool_flight_record::stop();
+    run_marker::finish();
     hot_restart::maybe_perform_hot_restart();
 
     Ok(())

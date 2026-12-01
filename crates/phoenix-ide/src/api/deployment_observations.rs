@@ -22,6 +22,7 @@ pub struct DeploymentObservations {
     pub measurement_errors: Vec<DiskSpaceMeasurementError>,
     pub failures: Vec<crate::operational_observations::FailureObservation>,
     pub local_authority_failure_boundary: Option<&'static str>,
+    pub unclean_previous_run: Option<crate::run_marker::UncleanPreviousRun>,
     pub sinks: crate::logging::observations::DiagnosticSinkObservation,
 }
 
@@ -92,6 +93,7 @@ pub async fn deployment_observations(
         measurement_errors,
         failures: crate::operational_observations::snapshot(),
         local_authority_failure_boundary: state.runtime.observed_local_authority_failure_boundary(),
+        unclean_previous_run: crate::run_marker::previous(),
         sinks: crate::logging::observations::snapshot(&state.deployment.log),
     })
 }

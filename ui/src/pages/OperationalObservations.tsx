@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { formatGitShaForDisplay } from '../utils';
 import type { DeploymentObservations } from '../generated/DeploymentObservations';
 import type { FailureBoundary } from '../generated/FailureBoundary';
+import type { UncleanPreviousRun } from '../generated/UncleanPreviousRun';
 
 const LABELS: Record<FailureBoundary, string> = {
   ordinary_tool_settlement: 'Required tool settlement',
@@ -35,6 +37,30 @@ function configured(boundary: FailureBoundary, sinks: DeploymentObservations['si
     case 'trace_export': return sinks.trace_failure_coverage === 'otlp_export_results';
     default: return true;
   }
+}
+
+const HOST_RESTART: Record<UncleanPreviousRun['host_restart'], string> = {
+  restarted: 'The machine has restarted since.',
+  not_restarted: 'The machine has not restarted since.',
+  unknown: 'Whether the machine restarted since is unknown.',
+};
+
+function PreviousRun({ previous }: { previous: UncleanPreviousRun }) {
+  const { run, last_sign_of_life: lastSign, evidence_paths: evidence } = previous;
+  return (
+    <div role="status" className="settings-section__error">
+      <strong>The previous run ended uncleanly.</strong>{' '}
+      {run
+        ? <>Version {run.version} (<code>{formatGitShaForDisplay(run.git_sha)}</code>, pid {run.pid}), started {new Date(run.started_at).toLocaleString()}. </>
+        : <>Its details could not be read. </>}
+      {lastSign && <>Last sign of life about {new Date(lastSign).toLocaleString()}. </>}
+      {HOST_RESTART[previous.host_restart]}
+      {evidence.length > 0 && <ul className="deploy-space-locations">
+        {evidence.map((path) => <li key={path}>Written during that run: <code>{path}</code></li>)}
+      </ul>}
+      <p className="settings-section__hint">Shown until Phoenix starts after a clean stop.</p>
+    </div>
+  );
 }
 
 export function OperationalObservations() {
@@ -72,6 +98,7 @@ export function OperationalObservations() {
       {sample && (
         <>
           <p className="settings-section__hint">{error ? 'Stale' : loading ? 'Refreshing' : 'Observed'} at {new Date(sample.observed_at).toLocaleString()}</p>
+          {sample.unclean_previous_run && <PreviousRun previous={sample.unclean_previous_run} />}
           <p className="settings-section__hint">Low-space warning threshold: {(sample.low_space_warning_bytes / 1024 ** 3).toFixed(2)} GiB.</p>
           {sample.filesystems.map((filesystem) => (
             <div className="deploy-space-observation" key={filesystem.locations.map((location) => location.path).join('|')}>
