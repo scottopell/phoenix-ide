@@ -19,6 +19,7 @@ No dependency installation, Cargo invocation, production DB or external server.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import importlib.util
@@ -157,15 +158,22 @@ def member_boundaries(member_ids, member_messages):
     return result
 
 
+def cursor_ordinal(cursor):
+    """Member a page cursor is positioned in; the page after it lists no newer member."""
+    raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+    return json.loads(raw)["before_segment_ordinal"]
+
+
 def validate_wire_identity(pages, member_ids, endpoint, kind, product=None):
-    for page in pages:
+    for index, page in enumerate(pages):
+        listed = member_ids if index == 0 else member_ids[:cursor_ordinal(pages[index - 1]["before"]) + 1]
         actual_product = page["product_conversation_id"]
         assert isinstance(actual_product, str) and actual_product
         product = actual_product if product is None else product
         assert actual_product == product
         assert page["canonical_root"]["transcript_row_id"] == member_ids[0]
-        assert [s["transcript_row_id"] for s in page["segments"]] == member_ids
-        assert [s["segment_ordinal"] for s in page["segments"]] == list(range(len(member_ids)))
+        assert [s["transcript_row_id"] for s in page["segments"]] == listed
+        assert [s["segment_ordinal"] for s in page["segments"]] == list(range(len(listed)))
         assert page["latest_transcript_row_id"] == member_ids[-1]
         assert page["requested_transcript_row_id"] == member_ids[0]
         if kind == "ordinary":

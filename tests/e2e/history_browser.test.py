@@ -4,6 +4,7 @@
 # dependencies = ["httpx", "httpx-sse"]
 # ///
 """Lightweight source-mock selftests; no backend, browser or Cargo build."""
+import base64
 import contextlib
 import importlib.util
 import json
@@ -171,6 +172,31 @@ class QualificationTests(unittest.TestCase):
                       [page(0, [1]), page(1, [1])]]:
             with self.assertRaises(AssertionError):
                 hb.validate_pages(pages)
+
+    def test_later_pages_list_members_up_to_the_cursor_only(self):
+        from copy import deepcopy
+        members = ["root", "middle", "head"]
+
+        def cursor(ordinal):
+            raw = json.dumps({"before_segment_ordinal": ordinal}).encode()
+            return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+        def wire(count, before):
+            return {"product_conversation_id": "product", "canonical_root": {"transcript_row_id": "root"},
+                    "requested_transcript_row_id": "root", "latest_transcript_row_id": "head", "boundaries": [],
+                    "before": before, "segments": [{"transcript_row_id": row, "segment_ordinal": i, "messages": []}
+                                                   for i, row in enumerate(members[:count])]}
+
+        pages = [wire(3, cursor(1)), wire(2, cursor(0)), wire(1, None)]
+        endpoint = "/api/product-conversations/product"
+        self.assertEqual(hb.validate_wire_identity(pages, members, endpoint, "ordinary"), "product")
+        shortened_first = deepcopy(pages); shortened_first[0] = wire(2, cursor(1))
+        unshortened = deepcopy(pages); unshortened[1] = wire(3, cursor(0))
+        too_short = deepcopy(pages); too_short[1] = wire(1, cursor(0))
+        wrong_ordinal = deepcopy(pages); wrong_ordinal[1]["segments"][0]["segment_ordinal"] = 1
+        for bad in (shortened_first, unshortened, too_short, wrong_ordinal):
+            with self.assertRaises(AssertionError):
+                hb.validate_wire_identity(bad, members, endpoint, "ordinary")
 
     def test_import_only_pinned_helpers_never_main(self):
         script = self.app / "tests/e2e/run.py"

@@ -51,6 +51,11 @@ enum MarkdownBounds {
         return nil
     }
 
+    /// At most `units` of `text`, or nil for all of it.
+    static func prefix(_ text: MarkdownText, units: Int) -> MarkdownText? {
+        text.string.utf16.count > units ? cut(text, at: units) : nil
+    }
+
     private static func cut(_ text: MarkdownText, at index: Int) -> MarkdownText {
         let string = text.string as NSString
         let character = string.rangeOfComposedCharacterSequence(at: index).location

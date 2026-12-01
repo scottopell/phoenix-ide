@@ -185,6 +185,46 @@ enum MarkdownTextCache {
         return size
     }
 
+    /// The widest run that may not be broken: a word, except where the web lets
+    /// it break anywhere, in longer inline code and in links.
+    static func widestWord(
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
+    ) -> CGFloat {
+        let string = text.string as NSString
+        let breakable = text.spans.filter { span in
+            let isCode = span.style.contains(.code)
+            if isCode, isShortAtomic(string.substring(with: span.range)) { return false }
+            if case .link = span.target { return true }
+            return isCode
+        }
+        let attributed = attributed(text, role, metrics)
+        var widest: CGFloat = 0
+        for piece in MarkdownLineBreaks.pieces(text.string) {
+            var kept = [piece]
+            for span in breakable {
+                kept = kept.flatMap { part -> [NSRange] in
+                    let cut = NSIntersectionRange(part, span.range)
+                    guard cut.length > 0 else { return [part] }
+                    return [
+                        NSRange(location: part.location, length: cut.location - part.location),
+                        NSRange(location: NSMaxRange(cut), length: NSMaxRange(part) - NSMaxRange(cut)),
+                    ].filter { $0.length > 0 }
+                }
+            }
+            for part in kept {
+                widest = max(widest, ceil(attributed.attributedSubstring(from: part).size().width))
+            }
+        }
+        return widest
+    }
+
+    /// The web's `inlineCodeTokenKind`.
+    static func isShortAtomic(_ code: String) -> Bool {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (1...12).contains(trimmed.utf16.count)
+            && !trimmed.unicodeScalars.contains(where: MarkdownColumnKind.isSpace)
+    }
+
     private static func build(
         _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
     ) -> NSAttributedString {

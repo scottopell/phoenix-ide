@@ -5,7 +5,6 @@ use phoenix_core::domain::product_conversation::{
     ProductConversationId, ProductConversationKind,
 };
 use phoenix_core::work_scope::RuntimeRole;
-use serde::Serialize;
 use sqlx::{sqlite::SqliteRow, Connection, Row, SqliteConnection};
 use tracing::Instrument;
 
@@ -222,17 +221,6 @@ pub struct CoordinatorConversationSnapshotRead {
     pub latest_opening: ContinuationOpeningRead,
     pub messages: Vec<(i64, crate::Message)>,
     pub requested_transcript_row_id: String,
-}
-
-/// A per-segment upper bound captured with an aggregate page cursor.
-///
-/// Bounds keep pagination on the original message snapshot while later tail
-/// appends remain visible to a fresh read. Topology remains validated separately.
-#[derive(Debug, Clone, Serialize)]
-pub struct ProductConversationSegmentCeiling {
-    pub transcript_row_id: String,
-    pub tail_sequence_id: i64,
-    pub tail_message_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,21 +469,15 @@ const MESSAGE_PAGE_TRANSCRIPTS_SQL: &str = "WITH RECURSIVE transcript(id, ordina
      UNION ALL SELECT successor.id, transcript.ordinal + 1 FROM transcript JOIN conversations predecessor ON predecessor.id = transcript.id JOIN conversations successor ON successor.id = predecessor.continued_in_conv_id
      WHERE successor.product_conversation_id = ?1 AND successor.runtime_role = (SELECT CASE kind WHEN 'coordinator' THEN 'coordinator' ELSE 'user' END FROM product_conversations WHERE id = ?1) AND successor.parent_conversation_id IS NULL
  ) SELECT id, ordinal FROM transcript
- WHERE (?2 IS NULL OR id IN (SELECT json_extract(value, '$.transcript_row_id') FROM json_each(?2)))
-   AND (?3 IS NULL OR ordinal <= ?3)
+ WHERE ?2 IS NULL OR ordinal <= ?2
  ORDER BY ordinal DESC";
 
 /// One member's newest rows, in index order so the limit bounds the rows visited.
-const MESSAGE_PAGE_SEGMENT_SQL: &str = "WITH snapshot_ceiling AS MATERIALIZED (
-     SELECT json_extract(value, '$.tail_sequence_id') AS tail_sequence_id,
-            json_extract(value, '$.tail_message_id') AS tail_message_id
-     FROM json_each(?2) WHERE json_extract(value, '$.transcript_row_id') = ?1
- ) SELECT message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_slack_request_id, origin_reminder_id, origin_source_message_id, origin_source_tool_use_id, ?6 AS ordinal
+const MESSAGE_PAGE_SEGMENT_SQL: &str = "SELECT message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_slack_request_id, origin_reminder_id, origin_source_message_id, origin_source_tool_use_id, ?5 AS ordinal
  FROM messages INDEXED BY messages_conversation_sequence
- WHERE conversation_id = ?1 AND sequence_id <= ?3
-   AND (?2 IS NULL OR EXISTS (SELECT 1 FROM snapshot_ceiling ceiling WHERE messages.sequence_id < ceiling.tail_sequence_id OR (messages.sequence_id = ceiling.tail_sequence_id AND messages.message_id <= ceiling.tail_message_id)))
-   AND (?4 IS NULL OR sequence_id < ?3 OR message_id < ?4)
- ORDER BY sequence_id DESC, message_id DESC LIMIT ?5";
+ WHERE conversation_id = ?1 AND sequence_id <= ?2
+   AND (?3 IS NULL OR sequence_id < ?2 OR message_id < ?3)
+ ORDER BY sequence_id DESC, message_id DESC LIMIT ?4";
 
 impl Database {
     /// Returns the accepted opening message ID for a completed continuation edge.
@@ -1063,7 +1045,6 @@ impl Database {
         &self,
         reference: &str,
         before: Option<(i64, i64, String)>,
-        segment_ceilings: Option<&[ProductConversationSegmentCeiling]>,
         limit: usize,
     ) -> DbResult<ProductConversationSnapshotRead> {
         let mut connection = self
@@ -1096,7 +1077,6 @@ impl Database {
                 &mut tx,
                 aggregate.product_conversation.id(),
                 before,
-                segment_ceilings,
                 limit,
             )
             .instrument(tracing::info_span!("product_conversation.message_page"))
@@ -1127,7 +1107,6 @@ impl Database {
         &self,
         reference: &str,
         before: Option<(i64, i64, String)>,
-        segment_ceilings: Option<&[ProductConversationSegmentCeiling]>,
         limit: usize,
     ) -> DbResult<CoordinatorConversationSnapshotRead> {
         let mut connection = self.pool.acquire().await?;
@@ -1152,7 +1131,6 @@ impl Database {
                 &mut tx,
                 aggregate.product_conversation.id(),
                 before,
-                segment_ceilings,
                 limit,
             )
             .await?;
@@ -1726,18 +1704,12 @@ impl Database {
         connection: &mut SqliteConnection,
         product_conversation_id: &ProductConversationId,
         before: Option<(i64, i64, String)>,
-        segment_ceilings: Option<&[ProductConversationSegmentCeiling]>,
         limit: usize,
     ) -> DbResult<Vec<(i64, crate::Message)>> {
-        let segment_ceilings = segment_ceilings
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| DbError::Serialization(error.to_string()))?;
         let mut rows = Self::message_page_rows(
             connection,
             product_conversation_id.as_str(),
             before.as_ref(),
-            segment_ceilings.as_deref(),
             limit,
         )
         .await?
@@ -1762,12 +1734,10 @@ impl Database {
         connection: &mut SqliteConnection,
         product_conversation_id: &str,
         before: Option<&(i64, i64, String)>,
-        segment_ceilings: Option<&str>,
         limit: usize,
     ) -> DbResult<Vec<SqliteRow>> {
         let transcripts: Vec<(String, i64)> = sqlx::query_as(MESSAGE_PAGE_TRANSCRIPTS_SQL)
             .bind(product_conversation_id)
-            .bind(segment_ceilings)
             .bind(before.map(|(ordinal, _, _)| *ordinal))
             .fetch_all(&mut *connection)
             .await?;
@@ -1785,7 +1755,6 @@ impl Database {
             rows.extend(
                 sqlx::query(MESSAGE_PAGE_SEGMENT_SQL)
                     .bind(transcript_row_id)
-                    .bind(segment_ceilings)
                     .bind(cursor.map_or(i64::MAX, |(_, sequence_id, _)| *sequence_id))
                     .bind(cursor.map(|(_, _, message_id)| message_id.as_str()))
                     .bind(i64::try_from(remaining).expect("page limit fits i64"))
@@ -1945,12 +1914,11 @@ mod tests {
         sql: &str,
         product_id: &str,
         before: Option<&(i64, i64, String)>,
-        ceilings: Option<&str>,
         limit: i64,
     ) -> Vec<serde_json::Value> {
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(product_id)
-            .bind(ceilings)
+            .bind(None::<String>)
             .bind(before.map(|cursor| cursor.0))
             .bind(before.map(|cursor| cursor.1))
             .bind(before.map(|cursor| cursor.2.as_str()))
@@ -1967,14 +1935,12 @@ mod tests {
         connection: &mut SqliteConnection,
         product_id: &str,
         before: Option<&(i64, i64, String)>,
-        ceilings: Option<&str>,
         limit: i64,
     ) -> Vec<serde_json::Value> {
         Database::message_page_rows(
             connection,
             product_id,
             before,
-            ceilings,
             usize::try_from(limit).unwrap(),
         )
         .await
@@ -2096,37 +2062,6 @@ mod tests {
             }
             cursors.push(Some((ordinal, 7, format!("s{ordinal}-1a"))));
         }
-        let all_ceilings = (0..3)
-            .map(|ordinal| ProductConversationSegmentCeiling {
-                transcript_row_id: format!("s{ordinal}"),
-                tail_sequence_id: i64::MAX,
-                tail_message_id: Some(format!("s{ordinal}-4")),
-            })
-            .collect::<Vec<_>>();
-        let partial_ceilings = vec![
-            ProductConversationSegmentCeiling {
-                transcript_row_id: "s0".into(),
-                tail_sequence_id: 7,
-                tail_message_id: Some("s0-1".into()),
-            },
-            ProductConversationSegmentCeiling {
-                transcript_row_id: "s2".into(),
-                tail_sequence_id: 9_007_199_254_740_993,
-                tail_message_id: Some("s2-3".into()),
-            },
-        ];
-        let null_tail_ceiling = vec![ProductConversationSegmentCeiling {
-            transcript_row_id: "s1".into(),
-            tail_sequence_id: 7,
-            tail_message_id: None,
-        }];
-        let ceilings = [
-            None,
-            Some("[]".to_string()),
-            Some(serde_json::to_string(&all_ceilings).unwrap()),
-            Some(serde_json::to_string(&partial_ceilings).unwrap()),
-            Some(serde_json::to_string(&null_tail_ceiling).unwrap()),
-        ];
         for (kind, role) in [("ordinary", "user"), ("coordinator", "coordinator")] {
             sqlx::query("UPDATE product_conversations SET kind = ?1")
                 .bind(kind)
@@ -2137,36 +2072,31 @@ mod tests {
                 .bind(role).execute(&mut connection).await.unwrap();
             for product in ["product", "empty-product", "missing-product"] {
                 for cursor in &cursors {
-                    for ceiling in &ceilings {
-                        for limit in [0, 1, 2, 5, 51] {
-                            let expected = full_message_page_rows(
-                                &mut connection,
-                                ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
-                                product,
-                                cursor.as_ref(),
-                                ceiling.as_deref(),
-                                limit,
-                            )
-                            .await;
-                            let actual = production_message_page_rows(
-                                &mut connection,
-                                product,
-                                cursor.as_ref(),
-                                ceiling.as_deref(),
-                                limit,
-                            )
-                            .await;
-                            assert_eq!(
-                                actual, expected,
-                                "kind={kind} product={product} cursor={cursor:?} ceiling={ceiling:?} limit={limit}"
-                            );
-                        }
+                    for limit in [0, 1, 2, 5, 51] {
+                        let expected = full_message_page_rows(
+                            &mut connection,
+                            ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
+                            product,
+                            cursor.as_ref(),
+                            limit,
+                        )
+                        .await;
+                        let actual = production_message_page_rows(
+                            &mut connection,
+                            product,
+                            cursor.as_ref(),
+                            limit,
+                        )
+                        .await;
+                        assert_eq!(
+                            actual, expected,
+                            "kind={kind} product={product} cursor={cursor:?} limit={limit}"
+                        );
                     }
                 }
             }
         }
-        let complete =
-            production_message_page_rows(&mut connection, "product", None, None, 51).await;
+        let complete = production_message_page_rows(&mut connection, "product", None, 51).await;
         assert_eq!(complete.len(), 15);
         assert_eq!(complete[0]["message_id"], "s2-4");
         assert_eq!(complete[0]["origin_reminder_id"], "reminder-s2-4");
@@ -2217,7 +2147,6 @@ mod tests {
         let actual = Database::get_product_conversation_messages_page_on(
             &mut connection,
             &root.product_conversation_id,
-            None,
             None,
             2,
         )
@@ -2316,7 +2245,6 @@ mod tests {
             &mut tx,
             &root.product_conversation_id,
             None,
-            None,
             2,
         )
         .await
@@ -2344,7 +2272,6 @@ mod tests {
             .read_ordinary_product_conversation_snapshot(
                 root.product_conversation_id.as_str(),
                 None,
-                None,
                 2,
             )
             .await
@@ -2369,7 +2296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_hydration_snapshot_cursor_ceiling_and_metadata_share_one_generation() {
+    async fn late_hydration_snapshot_cursor_and_metadata_share_one_generation() {
         let db = Database::open_in_memory().await.unwrap();
         let root = db
             .create_conversation("cursor", "cursor", "/tmp", true, None, None)
@@ -2388,15 +2315,10 @@ mod tests {
             .unwrap();
         }
         let first = db
-            .read_ordinary_product_conversation_snapshot(&root.id, None, None, 3)
+            .read_ordinary_product_conversation_snapshot(&root.id, None, 3)
             .await
             .unwrap();
         assert_page_ids(&first, &["m4", "m3", "m2"]);
-        let ceiling = ProductConversationSegmentCeiling {
-            transcript_row_id: root.id.clone(),
-            tail_sequence_id: 4,
-            tail_message_id: Some("m4".into()),
-        };
         db.add_message_with_seq(
             "m5",
             &root.id,
@@ -2407,28 +2329,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let bounded = db
-            .read_ordinary_product_conversation_snapshot(
-                &root.id,
-                None,
-                Some(std::slice::from_ref(&ceiling)),
-                3,
-            )
-            .await
-            .unwrap();
-        assert_page_ids(&bounded, &["m4", "m3", "m2"]);
         let unbounded = db
-            .read_ordinary_product_conversation_snapshot(&root.id, None, None, 3)
+            .read_ordinary_product_conversation_snapshot(&root.id, None, 3)
             .await
             .unwrap();
         assert_eq!(unbounded.messages[0].1.message_id, "m5");
         let second = db
-            .read_ordinary_product_conversation_snapshot(
-                &root.id,
-                Some((0, 3, "m3".into())),
-                Some(&[ceiling]),
-                3,
-            )
+            .read_ordinary_product_conversation_snapshot(&root.id, Some((0, 3, "m3".into())), 3)
             .await
             .unwrap();
         assert_page_ids(&second, &["m2", "m1"]);
@@ -2445,11 +2352,6 @@ mod tests {
             second.requested_transcript_row_id.as_str(),
             root.id.as_str()
         );
-        let empty = db
-            .read_ordinary_product_conversation_snapshot(&root.id, None, Some(&[]), 3)
-            .await
-            .unwrap();
-        assert!(empty.messages.is_empty());
     }
 
     #[tokio::test]
@@ -2487,7 +2389,7 @@ mod tests {
         .await
         .unwrap();
         let snapshot = db
-            .read_ordinary_product_conversation_snapshot(&conversation.id, None, None, 10)
+            .read_ordinary_product_conversation_snapshot(&conversation.id, None, 10)
             .await
             .unwrap();
         assert_eq!(snapshot.messages[0].1.origin, origin);
@@ -2540,7 +2442,7 @@ mod tests {
             }
             drop(connection);
             let mut read =
-                Box::pin(db.read_ordinary_product_conversation_snapshot(&root.id, None, None, 10));
+                Box::pin(db.read_ordinary_product_conversation_snapshot(&root.id, None, 10));
             tokio::select! {
                 result = &mut read => panic!("snapshot completed before cancellation: {result:?}"),
                 entered = entered_rx => entered.unwrap(),
@@ -2568,7 +2470,7 @@ mod tests {
                 .await
                 .expect("cancelled snapshot must not poison the pool");
             tx.rollback().await.unwrap();
-            db.read_ordinary_product_conversation_snapshot(&root.id, None, None, 10)
+            db.read_ordinary_product_conversation_snapshot(&root.id, None, 10)
                 .await
                 .unwrap();
         }
@@ -2731,7 +2633,7 @@ mod tests {
             .await
             .is_err());
         assert!(db
-            .read_ordinary_product_conversation_snapshot(&root.id, None, None, 10)
+            .read_ordinary_product_conversation_snapshot(&root.id, None, 10)
             .await
             .is_err());
 
@@ -2789,7 +2691,6 @@ mod tests {
             &mut connection,
             aggregate.product_conversation.id(),
             None,
-            None,
             51,
         )
         .await
@@ -2814,7 +2715,6 @@ mod tests {
             &mut db.pool.acquire().await.unwrap(),
             &ProductConversationId::parse("fixture-product").unwrap(),
             None,
-            None,
             51,
         )
         .await
@@ -2826,7 +2726,6 @@ mod tests {
         db: &Database,
         product_id: &str,
         before: Option<&(i64, i64, String)>,
-        ceilings: Option<&[ProductConversationSegmentCeiling]>,
     ) -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         let mut connection = db.pool.acquire().await.unwrap();
@@ -2844,7 +2743,6 @@ mod tests {
             &mut connection,
             &ProductConversationId::parse(product_id).unwrap(),
             before.cloned(),
-            ceilings,
             51,
         )
         .await
@@ -2865,29 +2763,10 @@ mod tests {
         for per_member in [60, 2_000] {
             let (db, root) = message_chain_fixture(per_member).await;
             let product = root.product_conversation_id.as_str();
-            first_page.push(message_page_vm_steps(&db, product, None, None).await);
-            let ceilings: Vec<_> = full_message_page_rows(
-                &mut db.pool.acquire().await.unwrap(),
-                ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
-                product,
-                None,
-                None,
-                per_member * 3,
-            )
-            .await
-            .iter()
-            .filter(|row| row["sequence_id"] == per_member)
-            .map(|row| ProductConversationSegmentCeiling {
-                transcript_row_id: row["conversation_id"].as_str().unwrap().to_owned(),
-                tail_sequence_id: per_member,
-                tail_message_id: Some(row["message_id"].as_str().unwrap().to_owned()),
-            })
-            .collect();
-            assert_eq!(ceilings.len(), 3);
+            first_page.push(message_page_vm_steps(&db, product, None).await);
             // The same distance from the start at both sizes: only a seek reaches it in equal work.
             let cursor = (1, 55, "perf-1-55".to_string());
-            older_page
-                .push(message_page_vm_steps(&db, product, Some(&cursor), Some(&ceilings)).await);
+            older_page.push(message_page_vm_steps(&db, product, Some(&cursor)).await);
         }
         for pages in [first_page, older_page] {
             assert!(
@@ -2898,89 +2777,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn message_page_with_bound_snapshot_ceiling_matches_oracle_to_exhaustion() {
+    async fn message_page_matches_oracle_to_exhaustion() {
         let (db, root) = message_chain_fixture(4).await;
         let mut connection = db.pool.acquire().await.unwrap();
         let all = production_message_page_rows(
             &mut connection,
             root.product_conversation_id.as_str(),
             None,
-            None,
             100,
         )
         .await;
-        let ceilings: Vec<_> = all
-            .iter()
-            .filter(|row| row["message_id"].as_str().unwrap().ends_with("-2"))
-            .map(|row| ProductConversationSegmentCeiling {
-                transcript_row_id: row["conversation_id"].as_str().unwrap().to_owned(),
-                tail_sequence_id: 2,
-                tail_message_id: Some(row["message_id"].as_str().unwrap().to_owned()),
-            })
-            .collect();
-        assert_eq!(ceilings.len(), 3);
         assert_eq!(all.len(), 12);
-        let ceiling = serde_json::to_string(&ceilings).unwrap();
-        for boundary in [None, Some(ceiling.as_str()), Some("[]")] {
-            let mut cursor = None;
-            let mut pages = 0;
-            let mut rows = 0;
-            loop {
-                let actual = production_message_page_rows(
-                    &mut connection,
-                    root.product_conversation_id.as_str(),
-                    cursor.as_ref(),
-                    boundary,
-                    2,
-                )
-                .await;
-                let expected = full_message_page_rows(
-                    &mut connection,
-                    ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
-                    root.product_conversation_id.as_str(),
-                    cursor.as_ref(),
-                    boundary,
-                    2,
-                )
-                .await;
-                assert_eq!(actual, expected);
-                rows += actual.len();
-                let Some(last) = actual.last() else {
-                    break;
-                };
-                cursor = Some((
-                    last["ordinal"].as_i64().unwrap(),
-                    last["sequence_id"].as_i64().unwrap(),
-                    last["message_id"].as_str().unwrap().to_owned(),
-                ));
-                pages += 1;
-                assert!(pages <= all.len(), "cursor must advance to exhaustion");
-            }
-            assert_eq!(
-                rows,
-                match boundary {
-                    None => all.len(),
-                    Some("[]") => 0,
-                    Some(_) => 6,
-                }
-            );
+        let mut cursor = None;
+        let mut pages = 0;
+        let mut rows = 0;
+        loop {
+            let actual = production_message_page_rows(
+                &mut connection,
+                root.product_conversation_id.as_str(),
+                cursor.as_ref(),
+                2,
+            )
+            .await;
+            let expected = full_message_page_rows(
+                &mut connection,
+                ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
+                root.product_conversation_id.as_str(),
+                cursor.as_ref(),
+                2,
+            )
+            .await;
+            assert_eq!(actual, expected);
+            rows += actual.len();
+            let Some(last) = actual.last() else {
+                break;
+            };
+            cursor = Some((
+                last["ordinal"].as_i64().unwrap(),
+                last["sequence_id"].as_i64().unwrap(),
+                last["message_id"].as_str().unwrap().to_owned(),
+            ));
+            pages += 1;
+            assert!(pages <= all.len(), "cursor must advance to exhaustion");
         }
+        assert_eq!(rows, all.len());
     }
 
     async fn message_chain_fixture(per_member: i64) -> (Database, crate::Conversation) {
         let db = Database::open_in_memory().await.unwrap();
         let root = db
-            .create_conversation("ceiling-plan", "ceiling-plan", "/tmp", true, None, None)
+            .create_conversation("page-chain", "page-chain", "/tmp", true, None, None)
             .await
             .unwrap();
         let mut member = root.clone();
-        let content = serde_json::to_string(&MessageContent::user("ceiling fixture")).unwrap();
+        let content = serde_json::to_string(&MessageContent::user("chain fixture")).unwrap();
         for ordinal in 0..3 {
             if ordinal > 0 {
                 db.update_conversation_state(
                     &member.id,
                     &ConvState::ContextExhausted {
-                        summary: "ceiling fixture continuation".into(),
+                        summary: "chain fixture continuation".into(),
                     },
                 )
                 .await
@@ -2989,7 +2845,7 @@ mod tests {
                     ContinueOutcome::Created(successor) => successor,
                     other @ (ContinueOutcome::AlreadyContinued(_)
                     | ContinueOutcome::ParentNotContextExhausted { .. }) => {
-                        panic!("expected ceiling fixture continuation, got {other:?}")
+                        panic!("expected chain fixture continuation, got {other:?}")
                     }
                 };
             }
@@ -3118,7 +2974,7 @@ mod tests {
                     Some(accepted.clone())
                 );
                 let snapshot = db
-                    .read_ordinary_product_conversation_snapshot(&root.id, None, None, 10)
+                    .read_ordinary_product_conversation_snapshot(&root.id, None, 10)
                     .await
                     .unwrap();
                 assert_eq!(snapshot.latest_opening, accepted);
@@ -3523,7 +3379,6 @@ mod tests {
             &mut connection,
             root.product_conversation_id.as_str(),
             None,
-            None,
             20,
         )
         .await;
@@ -3531,7 +3386,6 @@ mod tests {
             &mut connection,
             ORIGINAL_PRODUCT_CONVERSATION_MESSAGE_PAGE_SQL,
             root.product_conversation_id.as_str(),
-            None,
             None,
             20,
         )
@@ -3543,7 +3397,7 @@ mod tests {
         let mut actual = Vec::new();
         loop {
             let page = db
-                .read_coordinator_product_conversation_snapshot(&root.id, before, None, 2)
+                .read_coordinator_product_conversation_snapshot(&root.id, before, 2)
                 .await
                 .unwrap();
             assert!(matches!(
@@ -3566,7 +3420,7 @@ mod tests {
         actual.reverse();
         assert_eq!(actual, expected);
         assert!(db
-            .read_ordinary_product_conversation_snapshot(&root.id, None, None, 2)
+            .read_ordinary_product_conversation_snapshot(&root.id, None, 2)
             .await
             .is_err());
         let ordinary = db
@@ -3574,7 +3428,7 @@ mod tests {
             .await
             .unwrap();
         assert!(db
-            .read_coordinator_product_conversation_snapshot(&ordinary.id, None, None, 2)
+            .read_coordinator_product_conversation_snapshot(&ordinary.id, None, 2)
             .await
             .is_err());
     }
@@ -3661,7 +3515,7 @@ mod tests {
         assert_eq!(resolved.requested_transcript_row_id, exact_id.id);
 
         let snapshot = db
-            .read_ordinary_product_conversation_snapshot(&exact_id.id, None, None, 10)
+            .read_ordinary_product_conversation_snapshot(&exact_id.id, None, 10)
             .await
             .unwrap();
         assert_eq!(snapshot.requested_transcript_row_id, exact_id.id);
