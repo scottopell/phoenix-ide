@@ -45,20 +45,20 @@ AND read the file and persist the assistant message and a synthetic tool result 
 AND transition the conversation to AwaitingTaskApproval state
 AND pause ordinary agent execution until the user responds
 
-WHEN the task file's name parses as a taskmd filename but the path is **not** under the conversation repository's discovered tasks directory
+WHEN the task file's name parses as a taskmd filename but the path is **not** under the conversation working directory's discovered tasks directory
 THE SYSTEM SHALL reject the call
 
 WHEN the task file's name parses as taskmd but its status is not `ready` / `in-progress` / `brainstorming`
 THE SYSTEM SHALL reject the call
 
 THE AwaitingTaskApproval state SHALL carry the `task_file` path plus a display copy of the title, priority, and body
-AND SHALL persist one reviewed proposal snapshot identity containing the intended repo-relative path, task kind, and content digest bound to that reviewed body
+AND SHALL persist one reviewed proposal snapshot identity containing the intended path relative to the working directory, task kind, and content digest bound to that reviewed body
 AND, on approval, the executor SHALL re-read the file from disk only for that same reviewed path and task kind
 AND SHALL compare the re-read body, path, and task kind against the reviewed snapshot identity before approving
 AND SHALL require the user to request changes and capture a new reviewed snapshot before a changed path, changed task kind, or changed body can be approved
 
-WHEN `propose_task` is called in a non-Git Direct conversation
-THE SYSTEM SHALL NOT provide the tool at all
+WHEN a Direct conversation has a filesystem workspace and an attached active `WorkScope`
+THE SYSTEM SHALL provide `propose_task` through the same blocking review path, whether or not that workspace is a Git repository
 
 WHEN `propose_task` is called by a sub-agent
 THE SYSTEM SHALL reject the call because task-management authority belongs to the parent conversation
@@ -76,14 +76,14 @@ AND present **Continue**, **Compact and continue**, and **Request changes / disc
 WHEN the user sends annotation feedback
 THE SYSTEM SHALL close the prose reader
 AND deliver the annotations to the agent as a user message
-AND return the conversation to its prior Open planning state
+AND resume the conversation in its prior execution authority
 AND the agent MAY revise the plan and call `propose_task` again
 
 WHEN the user approves the task and chooses **Continue**
 THE SYSTEM SHALL persist the approved task artifact according to REQ-PROJ-006
 AND SHALL approve only the same reviewed snapshot identity rather than whatever file currently exists at approval time
 AND SHALL persist one typed approved-task objective that references the normalized approved-task source record
-AND SHALL persist Git-backed write authority by referencing that approved-task objective on the same Open conversation and the same attached `WorkScope`
+AND SHALL persist write authority by referencing that approved-task objective on the same Open conversation and the same attached `WorkScope`
 AND keep the same Open conversation and the same `WorkScope`
 AND resume execution in that conversation without changing its mode
 AND SHALL NOT stage, commit, or write ignore configuration, and SHALL NOT create, rename, select, or delete a branch as an approval side effect
@@ -107,8 +107,8 @@ AND SHALL NOT perform any Git side effects
 ### REQ-PROJ-006: Task Files as Versioned Living Contracts
 
 WHEN the agent drafts a task file for `propose_task`
-THE SYSTEM SHALL place taskmd-named drafts in the conversation repository's discovered tasks directory: Phoenix scans immediate children of the repository root for taskmd sentinel files and prefers `tasks/`, otherwise the lexically-first discovered taskmd directory, otherwise literal `tasks/`
-AND the filename SHALL follow the taskmd 1.0 convention `{ID}-{priority}-{status}--{slug}.md` when the repository uses taskmd naming
+THE SYSTEM SHALL place taskmd-named drafts in the conversation working directory's discovered tasks directory: Phoenix scans immediate children of the working directory for taskmd sentinel files and prefers `tasks/`, otherwise the lexically-first discovered taskmd directory, otherwise literal `tasks/`
+AND the filename SHALL follow the taskmd 1.0 convention `{ID}-{priority}-{status}--{slug}.md` when the project uses taskmd naming
 AND the **filename** SHALL remain the sole authoritative source of taskmd metadata
 AND the body SHALL be free-form markdown
 
@@ -159,12 +159,13 @@ WHICH accepts `task_file` (required string): a path, relative to the agent's wor
 WHEN `propose_task` is called from a planning/read-only phase
 THE SYSTEM SHALL treat it as the blocking review path defined by REQ-PROJ-003 and REQ-PROJ-004
 
-WHEN `propose_task` is called from a Git-backed conversation that already has write authority
+WHEN `propose_task` is called from a conversation that already has write authority
 THE SYSTEM SHALL treat it as the same blocking review path used for planning/read-only conversations
 AND SHALL NOT reinterpret that call as a nonblocking derived-conversation proposal
 
-WHEN `propose_task` is called in a chat-only Direct conversation
-THE SYSTEM SHALL NOT provide the tool, even if its working directory happens to be inside a Git repository
+WHEN a parent conversation has no attached active `WorkScope` or no filesystem workspace
+THE SYSTEM SHALL NOT admit `propose_task` or task approval for it
+AND SHALL NOT use the presence of a Git repository to decide eligibility
 
 WHEN `propose_task` is called by a sub-agent
 THE SYSTEM SHALL reject the call
@@ -739,7 +740,7 @@ Direct mode is the chat-only / non-worktree conversation shape.
 WHEN a conversation is created in Direct mode
 THE SYSTEM SHALL provide full tool access (bash, patch, all tools)
 AND set the working directory to the target directory (not a Phoenix-owned worktree)
-AND SHALL NOT include `propose_task`
+AND SHALL include `propose_task` for the parent conversation while it has an attached active `WorkScope`, without requiring a plan review before work
 AND NOT create worktrees, branches, or task files for the Direct conversation itself
 
 WHEN a database upgrade encounters a Direct conversation whose attached `WorkScope` has Restricted Explore authority
@@ -1069,7 +1070,7 @@ until a later approval or creation path attaches write capability to a
 WHEN a conversation is created for a non-git directory
 THE SYSTEM SHALL initialize the conversation as chat-only with full local
 write capability in its chosen working directory
-AND SHALL NOT provide `propose_task`
+AND SHALL provide `propose_task` under REQ-PROJ-036
 
 WHILE a conversation has read-only planning authority
 THE SYSTEM SHALL configure the tool registry with read-only settings
@@ -1085,7 +1086,7 @@ WHILE a conversation is chat-only
 THE SYSTEM SHALL configure the tool registry with full local write access
 AND that chat-only authority SHALL NOT change into Git-backed lifecycle
 ownership for the lifetime of the conversation
-AND SHALL NOT provide `propose_task`, even if the working directory happens to be inside a git
+AND SHALL provide `propose_task` under REQ-PROJ-036, whether or not the working directory is inside a git
   repository
 
 WHEN conversation execution authority changes after an approval or spawn decision
@@ -1106,9 +1107,9 @@ inventing a parallel Git-backed lifecycle taxonomy.
 
 WHEN the LLM response contains a `propose_task` tool call (which must be the only tool
   call in the response, and references a markdown file the agent already wrote inside the
-  worktree — a taskmd file under the project's tasks directory, or any other `.md` accepted
+  working directory — a taskmd file under the project's tasks directory, or any other `.md` accepted
   as a plain brief at its own path, classified by `TaskSource` per REQ-PROJ-006)
-  WHILE the conversation has read-only planning authority
+  WHILE the conversation is eligible under REQ-PROJ-036
 THE SYSTEM SHALL intercept it at the LlmResponse handler (same pattern as submit_result)
 AND NOT route it through the tool executor
 AND read the referenced file and persist the assistant message and a synthetic tool
@@ -1116,14 +1117,14 @@ AND read the referenced file and persist the assistant message and a synthetic t
 AND transition the conversation to AwaitingTaskApproval state (the blocking planning-to-approved-work checkpoint)
 
 WHEN the same `propose_task` call occurs while the conversation already has write capability
-  via an attached `WorkScope` in a Git-backed environment
+  via an attached `WorkScope`
 THE SYSTEM SHALL treat it as the same blocking approval path rather than as a nonblocking derived-conversation review
 AND SHALL intercept it at the LlmResponse handler
 AND SHALL NOT route it through the tool executor
 AND SHALL read the referenced file and persist the assistant message and a synthetic tool
   result as a CheckpointData::ToolRound
 AND SHALL transition the conversation to AwaitingTaskApproval state
-AND SHALL scope that behavior only to Git-backed write authority; chat-only execution remains ineligible for `propose_task`
+AND SHALL scope that behavior to conversations with an attached active `WorkScope` and a filesystem workspace
 
 THE AwaitingTaskApproval state SHALL carry: `task_file` (the path), plus a display copy
   of the title, priority, and body — all serializable; on approval the executor re-reads
@@ -1139,7 +1140,7 @@ WHEN the user approves the task while in AwaitingTaskApproval with the
 Continue policy
 THE SYSTEM SHALL record the approved task as the conversation's next objective through a typed approved-task objective value
 AND SHALL NOT stage or commit the approved task artifact
-AND SHALL durably persist typed Git-backed write authority referencing that approved-task objective against the existing attached `WorkScope` before resuming execution
+AND SHALL durably persist typed write authority referencing that approved-task objective against the existing attached `WorkScope` before resuming execution
 AND SHALL continue the same product conversation as the current live writable conversation
 AND SHALL treat the approval as a checkpoint only
 AND SHALL NOT create a fresh conversation row
@@ -1195,11 +1196,11 @@ AND SHALL NOT dispatch an ordinary model request before the compaction
 WHEN the user provides annotation feedback while in AwaitingTaskApproval
 THE SYSTEM SHALL close the prose reader
 AND deliver the annotations to the agent as a user message
-AND transition the conversation back to its ordinary read-only planning authority
+AND resume the conversation in its prior execution authority
   (the agent may revise the task file and call `propose_task` again, re-entering AwaitingTaskApproval)
 
 WHEN the user discards the task while in AwaitingTaskApproval
-THE SYSTEM SHALL transition the conversation to Idle in its prior read-only planning authority
+THE SYSTEM SHALL transition the conversation to Idle in its prior execution authority
 AND NOT perform any repository lifecycle mutations (the task file stays on disk where the agent left it)
 
 **Persistence and restart:**
@@ -1442,7 +1443,7 @@ THE SYSTEM SHALL treat the operation as idempotent success rather than recreatin
 
 ### REQ-PROJ-033: Propose a Derived Task from an Already-Active Conversation
 
-WHILE a Git-backed conversation already has write authority
+WHILE a parent conversation already has write authority on an attached active `WorkScope`
 THE SYSTEM SHALL provide `propose_task` as the same blocking approval tool used in planning/read-only conversations
 
 WHEN the agent calls `propose_task` with a markdown file inside its allowed workspace
@@ -1455,13 +1456,10 @@ AND transition the conversation to AwaitingTaskApproval rather than leaving it r
 WHEN `propose_task` is called from a planning/read-only phase
 THE SYSTEM SHALL keep the same blocking review behavior
 
-WHEN `propose_task` is called in Direct mode
-THE SYSTEM SHALL NOT provide the tool
-
 WHEN `propose_task` is called by a sub-agent
 THE SYSTEM SHALL reject the call
 
-**Rationale:** Approved product behavior uses one blocking human-review checkpoint for all Git-backed `propose_task` calls. Write authority changes what approval can grant or preserve; it does not create a second nonblocking proposal meaning.
+**Rationale:** Approved product behavior uses one blocking human-review checkpoint for all `propose_task` calls. Write authority changes what approval can grant or preserve; it does not create a second nonblocking proposal meaning.
 
 ---
 
@@ -1473,10 +1471,12 @@ THE `propose_task` tool SHALL be available as follows:
 |-------------------------------|-------------------------|
 | Git-backed planning/read-only conversation | Blocking review path (REQ-PROJ-003 / REQ-PROJ-004) |
 | Git-backed conversation with write authority | Blocking review path (REQ-PROJ-003 / REQ-PROJ-004) |
-| Any Direct conversation | Not provided |
+| Direct parent conversation with an attached active `WorkScope` | Blocking review path (REQ-PROJ-003 / REQ-PROJ-004) |
+| Conversation without an attached `WorkScope` or workspace | Rejected |
+| Coordinator | Not provided |
 | Any sub-agent | Not provided |
 
-**Rationale:** Availability depends on whether the host conversation itself is Git-backed and therefore eligible for the one blocking approval flow. Chat-only/direct conversations and sub-agents remain excluded, even if a chat-only working directory happens to sit inside a repository.
+**Rationale:** Availability depends on whether the host parent conversation has a `WorkScope` and workspace that approval can act on. Approval performs no Git operation, so a repository is not required. The Coordinator and sub-agents remain excluded.
 
 ---
 

@@ -108,12 +108,12 @@ value TaskProposalSnapshot {
     priority: String
     plan: String
     task_kind: taskmd | plain_markdown
-    repo_relative_path: String
+    workspace_relative_path: String
     content_digest: String
 }
 
 value ReviewedProposalSnapshotIdentity {
-    repo_relative_path: String
+    workspace_relative_path: String
     task_kind: taskmd | plain_markdown
     content_digest: String
 }
@@ -603,10 +603,9 @@ entity Conversation {
     has_connected_clients: Boolean
 
     -- Declared proposal eligibility boundary for `propose_task`. Eligibility is
-    -- structural: the conversation must target a Git-backed product environment
-    -- and the working directory must resolve to a repository. Whether a
-    -- chat-only conversation may still carry a WorkScope is intentionally left
-    -- unspecified here; attached WorkScope does not make chat-only eligible.
+    -- structural: the conversation's ProductConversation must have an attached
+    -- active WorkScope with a filesystem workspace. Whether that workspace is a
+    -- Git repository does not matter.
     task_proposal_eligible: Boolean
 
     -- Relationships
@@ -617,8 +616,7 @@ entity Conversation {
     is_busy: core_status in { llm_requesting, server_overload_retrying,
                               executing_tools, awaiting_sub_agents,
                               cancelling_tool, cancelling_sub_agents }
-    task_proposal_eligible: environment_kind = git_backed
-        and is_git_repository(working_dir)
+    task_proposal_eligible: active_filesystem_work_scope_id(product_conversation) != absent
     context_warning: context_usage_ratio >= config.context_warning_threshold
     context_at_threshold: context_usage_ratio >= config.context_continuation_threshold
 
@@ -1457,9 +1455,9 @@ rule ParentLlmRespondsTextOnly {
     ensures: AgentDone(conversation)
 }
 
--- REQ-BED-028, REQ-PROJ-003/012: propose_task interception for every Git-backed
+-- REQ-BED-028, REQ-PROJ-003/012: propose_task interception for every
 -- parent conversation whose declared proposal-eligibility boundary says approved work
--- can land into a Git-backed target. Review is always blocking: proposal authority does
+-- can land in its attached WorkScope. Review is always blocking: proposal authority does
 -- not split by mode, and writing-capable parents do not get a parallel non-blocking path.
 rule ProposeTaskIntercepted {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
@@ -1478,8 +1476,8 @@ rule ProposeTaskIntercepted {
 
     @guidance
         -- There is exactly one blocking proposal-review authority: a sole propose_task
-        -- from a Git-backed parent that can land work through a managed worktree or an
-        -- attached WorkScope always parks in AwaitingTaskApproval.
+        -- from a parent that can land work in its attached
+        -- WorkScope always parks in AwaitingTaskApproval.
         -- At the continuation threshold ContextThresholdReachedParent still wins first,
         -- parking into awaiting_continuation with the propose_task call in
         -- rejected_tool_calls for replay after continuation.
@@ -1489,7 +1487,7 @@ rule ApprovalSnapshotMismatchRequiresRequestChanges {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
     requires: decision in { approved_continue_current, approved_compact_and_continue }
-    requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.repo_relative_path
+    requires: reread_task_workspace_relative_path(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.workspace_relative_path
         or reread_task_kind(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.task_kind
         or reread_task_digest(conversation.proposal_snapshot.task_file) != conversation.proposal_snapshot.content_digest
     ensures: ApprovalRejectedUntilRequestChanges(conversation)
@@ -1502,7 +1500,7 @@ rule ApprovalSnapshotMismatchRequiresRequestChanges {
 }
 
 -- REQ-PROJ-003/012: an invalid propose_task is rejected before the blocking review
--- state is entered. The same validation boundary applies to every eligible Git-backed
+-- state is entered. The same validation boundary applies to every eligible
 -- parent, so there is no competing validity authority parallel to the declared
 -- proposal-eligibility predicate.
 rule ProposeTaskInvalid {
@@ -1793,27 +1791,27 @@ rule UserApprovesTaskCurrentConversation {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
     requires: decision = approved_continue_current
-    requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.repo_relative_path
+    requires: reread_task_workspace_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.workspace_relative_path
     requires: reread_task_kind(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.task_kind
     requires: reread_task_digest(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.content_digest
     ensures: ApprovalRereadSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest
     )
     ensures: ApprovalMatchesReviewedSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
     )
     ensures: ExactApprovedBodyPersisted(
         conversation,
-        repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         task_kind: conversation.proposal_snapshot.task_kind,
         content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
@@ -1826,7 +1824,7 @@ rule UserApprovesTaskCurrentConversation {
             body: reread_task_body(conversation.proposal_snapshot.task_file),
             identity: approved_task_identity(conversation.proposal_snapshot.task_file),
             reviewed_snapshot: ReviewedProposalSnapshotIdentity {
-                repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+                workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
                 task_kind: conversation.proposal_snapshot.task_kind,
                 content_digest: conversation.proposal_snapshot.content_digest
             },
@@ -1847,7 +1845,7 @@ rule UserApprovesTaskCurrentConversation {
     @guidance
         -- Continue resolves the blocking approval inside the same
         -- conversation. It durably establishes typed approved-task objective and
-        -- write authority on the existing Git-backed scope before resume, but does
+        -- write authority on the existing scope before resume, but does
         -- not transition product lifecycle, product mode, work-scope attachment,
         -- continuation topology, provenance, or branch/worktree state beyond the
         -- approval checkpoint itself.
@@ -1874,7 +1872,7 @@ rule UserApprovesTaskCurrentConversation {
         -- the lifetime approved objective never owns later requests.
         --
         -- ApprovalRereadSnapshot / ApprovalMatchesReviewedSnapshot bind approval to
-        -- the reviewed repo-relative path, task kind, and content digest. The
+        -- the reviewed workspace-relative path, task kind, and content digest. The
         -- reread body may only be approved when all three still match the reviewed
         -- snapshot identity; otherwise ApprovalSnapshotMismatchRequiresRequestChanges
         -- wins and approval is blocked until a fresh review snapshot is captured.
@@ -1884,27 +1882,27 @@ rule UserApprovesTaskCompactAndContinue {
     when: TaskApprovalDecided(conversation, decision)
     requires: conversation.parent_status = awaiting_task_approval
     requires: decision = approved_compact_and_continue
-    requires: reread_task_repo_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.repo_relative_path
+    requires: reread_task_workspace_relative_path(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.workspace_relative_path
     requires: reread_task_kind(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.task_kind
     requires: reread_task_digest(conversation.proposal_snapshot.task_file) = conversation.proposal_snapshot.content_digest
     ensures: ApprovalRereadSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest
     )
     ensures: ApprovalMatchesReviewedSnapshot(
         conversation,
         original_task_file: conversation.proposal_snapshot.task_file,
-        original_repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        original_workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         original_task_kind: conversation.proposal_snapshot.task_kind,
         original_content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
     )
     ensures: ExactApprovedBodyPersisted(
         conversation,
-        repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+        workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
         task_kind: conversation.proposal_snapshot.task_kind,
         content_digest: conversation.proposal_snapshot.content_digest,
         approved_body: reread_task_body(conversation.proposal_snapshot.task_file)
@@ -1917,7 +1915,7 @@ rule UserApprovesTaskCompactAndContinue {
             body: reread_task_body(conversation.proposal_snapshot.task_file),
             identity: approved_task_identity(conversation.proposal_snapshot.task_file),
             reviewed_snapshot: ReviewedProposalSnapshotIdentity {
-                repo_relative_path: conversation.proposal_snapshot.repo_relative_path,
+                workspace_relative_path: conversation.proposal_snapshot.workspace_relative_path,
                 task_kind: conversation.proposal_snapshot.task_kind,
                 content_digest: conversation.proposal_snapshot.content_digest
             },
@@ -4317,12 +4315,12 @@ rule ModeChangeNotification {
 --       first-H1-or-title-cased-file-stem display title used by the reviewed
 --       proposal snapshot. It never invents taskmd fields for a plain brief.
 --
---   attached_git_work_scope_id(
+--   active_filesystem_work_scope_id(
 --       product_conversation: ProductConversation
 --   ) -> String?
---       The opaque persisted identity of the exact Git-backed WorkScope selected
---       from the authoritative ProductConversation-to-WorkScope attachments owned
---       by work-lifecycle, or absent unless exactly one eligible Git-backed source
+--       The opaque persisted identity of the exact active WorkScope with a filesystem
+--       workspace selected from the authoritative ProductConversation-to-WorkScope
+--       attachments owned by work-lifecycle, or absent unless exactly one eligible
 --       scope is proven. It does not assume one scope globally and never derives
 --       identity from mode, cwd, worktree path, transcript-row identity, transcript
 --       conversation id, or ProductConversation identity.

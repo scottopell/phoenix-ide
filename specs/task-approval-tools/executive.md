@@ -125,7 +125,7 @@ checkout or the shared actor-integration seam is modified/released by this leaf.
 
 ## Bounded supplied facts; no new audit
 
-- HTTP approval follows `mutation_admission` → reload `AwaitingTaskApproval` → `GitBackedActiveWorkScope` → task lifecycle admission → unbound event → `RequestLlm`.
+- HTTP approval follows `mutation_admission` → reload `AwaitingTaskApproval` → `ActiveWorkScope` → task lifecycle admission → unbound event → `RequestLlm`.
 - Lifecycle admission rejects SubAgents, Close/history violations, and states other than `Accepted` / `StandaloneAvailable`. `TaskLifecycleAction` does not exist.
 - HTTP approval has no blanket GoalStop/pause predicate. Its unbound event does not prove a native source call.
 - No independent SQL body/path lookup or lifetime need has been established. Preserve the single typed pending aggregate and existing HTTP/wire projection; reuse the existing canonical receipt for proposal ownership, and reserve immutable scoped native approval receipts for the later mutator. The native source call is proven by validating full transcript/message/tool-use identity against server-owned persisted `ToolExecuting` replay input/state using typed Rust; the assistant message is not yet a finalized messages row while its tool runs. The future source-call receipt must not require a source-message FK before tool completion.
