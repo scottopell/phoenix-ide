@@ -89,7 +89,6 @@ const KNOWN_DIFFERENCES: &[&str] = &[
     "vertical-tab-in-text",
     "form-feed-ends-definition",
     "form-feed-ends-title",
-    "unreferenced-spaced-label",
     "unreferenced-spaced-label-after-text",
     "indented-line-after-table-with-more-cells",
     "pipe-less-list-delimiter-with-more-cells",
@@ -100,6 +99,14 @@ const KNOWN_DIFFERENCES: &[&str] = &[
     "angle-definition-as-header",
     "titled-definition-as-header",
     "unreferenced-sharp-s-label",
+    "lone-unreferenced-note",
+    "note-before-paren-image",
+    "note-before-paren-escaped",
+    "disclosure-62",
+    "unreferenced-note-in-item",
+    "unreferenced-note-with-list-first",
+    "unreferenced-note-that-refers",
+    "unreferenced-note-beside-referenced",
 ];
 
 fn text(text: &Text) -> Value {

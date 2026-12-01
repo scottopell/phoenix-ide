@@ -201,6 +201,7 @@ enum Frame {
     },
     Item(Item),
     Footnote {
+        label: String,
         key: String,
         blocks: Vec<Block>,
     },
@@ -379,8 +380,10 @@ impl Builder<'_> {
             }
             Tag::FootnoteDefinition(label) => {
                 let key = note_key(&label);
+                let label = self.clean(&label);
                 self.open(
                     Frame::Footnote {
+                        label,
                         key,
                         blocks: Vec::new(),
                     },
@@ -676,8 +679,14 @@ impl Builder<'_> {
                 summary,
                 blocks,
             }),
-            Some(Frame::Footnote { key, blocks }) => {
-                self.footnotes.entry(key).or_insert(blocks);
+            Some(Frame::Footnote { label, key, blocks }) => {
+                if self.numbers.contains_key(&key) {
+                    self.footnotes.entry(key).or_insert(blocks);
+                } else {
+                    for block in labelled(&label, blocks) {
+                        self.push(block);
+                    }
+                }
             }
             Some(root @ Frame::Root(_)) => self.frames.push(root),
             None => {}
@@ -735,6 +744,29 @@ impl Builder<'_> {
         }
         blocks
     }
+}
+
+/// A note nothing refers to, with the label it was written with.
+fn labelled(label: &str, mut blocks: Vec<Block>) -> Vec<Block> {
+    let mut mark = format!("[^{label}]:");
+    if let Some(Block::Paragraph(text)) = blocks.first_mut() {
+        mark.push(' ');
+        let units = u32::try_from(mark.encode_utf16().count()).unwrap_or(u32::MAX);
+        text.string.insert_str(0, &mark);
+        for span in &mut text.spans {
+            span.start = span.start.saturating_add(units);
+            span.end = span.end.saturating_add(units);
+        }
+    } else {
+        blocks.insert(
+            0,
+            Block::Paragraph(Text {
+                string: mark,
+                ..Text::default()
+            }),
+        );
+    }
+    blocks
 }
 
 const fn alignment(alignment: pulldown_cmark::Alignment) -> Alignment {

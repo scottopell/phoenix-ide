@@ -386,6 +386,45 @@ fn a_note_past_the_depth_limit_is_not_numbered() {
 }
 
 #[test]
+fn a_note_nothing_refers_to_is_shown_where_it_stands() {
+    let shown = |source: &str| -> Vec<(Option<u32>, String)> {
+        let document = parse(source, 0);
+        check_structure(&document, 0);
+        texts(&document.blocks)
+            .into_iter()
+            .map(|text| (text.block_index, text.string.clone()))
+            .collect()
+    };
+    for (source, expected) in [
+        ("a\n\n[^N]: n\n\nb", &["a", "[^N]: n", "b"][..]),
+        ("[^n]: a\n\n    b", &["[^n]: a", "b"]),
+        ("[^n]:", &["[^n]:"]),
+        ("[^n]: - a", &["[^n]:", "a"]),
+        ("[^a b]: n", &["[^a b]: n"]),
+        ("[^n]: a\n\n[^n]: b", &["[^n]: a", "[^n]: b"]),
+        ("t[^n]\n\n[^n]: a\n\n[^n]: b", &["t1", "a"]),
+        ("[^a]: x[^b]\n\n[^b]: y", &["[^a]: x[^b]", "[^b]: y"]),
+        ("[^a]: x[^a]", &["[^a]: x[^a]"]),
+        (
+            "t[^b]\n\n[^a]: x\n\n[^b]: y\n\nz",
+            &["t1", "[^a]: x", "z", "y"],
+        ),
+        ("[^a]: [^b]: x", &["[^a]:", "[^b]: x"]),
+    ] {
+        let expected: Vec<(Option<u32>, String)> = (0..)
+            .map(Some)
+            .zip(expected.iter().map(|text| (*text).to_owned()))
+            .collect();
+        assert_eq!(shown(source), expected, "{source:?}");
+    }
+    let document = parse("[^é👩]: **b** [l](https://x.y)", 0);
+    let text = texts(&document.blocks)[0];
+    assert_eq!(text.string, "[^é👩]: b l");
+    let ranges: Vec<(u32, u32)> = text.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(ranges, [(8, 9), (10, 11)]);
+}
+
+#[test]
 fn block_index_continues_across_a_message() {
     let first = parse("a\n\n- b\n\n| c | d |\n|-|-|\n|  | e |", 0);
     assert_eq!(first.next_block_index, 5);
@@ -444,13 +483,11 @@ fn nesting_past_the_limit_stays_visible_without_overflowing_a_small_stack() {
             for depth in [10, 100, 1_000, 10_000] {
                 let document = parse(&format!("{}needle", unit.repeat(depth)), 0);
                 check_structure(&document, 0);
-                if unit != "[^a]: " {
-                    let shown: String = texts(&document.blocks)
-                        .iter()
-                        .map(|text| text.string.as_str())
-                        .collect();
-                    assert!(shown.contains("needle"), "{unit:?} x {depth}");
-                }
+                let shown: String = texts(&document.blocks)
+                    .iter()
+                    .map(|text| text.string.as_str())
+                    .collect();
+                assert!(shown.contains("needle"), "{unit:?} x {depth}");
             }
         }
         for unit in [
@@ -655,6 +692,9 @@ fn document() -> impl Strategy<Value = String> {
         "www.u.v W",
         "a@u.vw W",
         "W[^1]",
+        // Labels differ: of two notes with one label, a reference hides the later.
+        "[^nW]: W W",
+        "- [^mW]: W W",
         "| W |",
         "W `W` W",
         "***W***",

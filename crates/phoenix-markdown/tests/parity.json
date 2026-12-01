@@ -394,5 +394,9 @@
 {"name":"rejected-tag-to-the-end-of-its-lines","source":"<details \nn\n\nb","blocks":[{"kind":"paragraph","content":{"text":"<details n","spans":[]}},{"kind":"paragraph","content":{"text":"b","spans":[]}}]},
 {"name":"rejected-tag-tab-after-line-ending","source":"<details\n\topen>","blocks":[{"kind":"paragraph","content":{"text":"<details \topen>","spans":[]}}]},
 {"name":"rejected-tag-then-quote-at-block-start","source":"<details\n> y","blocks":[{"kind":"paragraph","content":{"text":"<details","spans":[]}},{"kind":"quote","blocks":[{"kind":"paragraph","content":{"text":"y","spans":[]}}]}]},
-{"name":"rejected-closing-tag-then-quote","source":"a\n\n</details\n>b","blocks":[{"kind":"paragraph","content":{"text":"a","spans":[]}},{"kind":"paragraph","content":{"text":"</details","spans":[]}},{"kind":"quote","blocks":[{"kind":"paragraph","content":{"text":"b","spans":[]}}]}]}
+{"name":"rejected-closing-tag-then-quote","source":"a\n\n</details\n>b","blocks":[{"kind":"paragraph","content":{"text":"a","spans":[]}},{"kind":"paragraph","content":{"text":"</details","spans":[]}},{"kind":"quote","blocks":[{"kind":"paragraph","content":{"text":"b","spans":[]}}]}]},
+{"name":"unreferenced-note-in-item","source":"- a\n\n  [^1]: in *item*\n\nend","blocks":[{"kind":"list","start":null,"items":[{"task":null,"blocks":[{"kind":"paragraph","content":{"text":"a","spans":[]}}]}]},{"kind":"paragraph","content":{"text":"end","spans":[]}}]},
+{"name":"unreferenced-note-with-list-first","source":"[^1]: - item\n\nend","blocks":[{"kind":"paragraph","content":{"text":"end","spans":[]}}]},
+{"name":"unreferenced-note-that-refers","source":"[^a]: see[^b]\n\n[^b]: other\n\nend","blocks":[{"kind":"paragraph","content":{"text":"end","spans":[]}}]},
+{"name":"unreferenced-note-beside-referenced","source":"t[^b]\n\n[^a]: alone\n\n[^b]: used\n\nend","blocks":[{"kind":"paragraph","content":{"text":"t1","spans":[[1,2,"","note:1"]]}},{"kind":"paragraph","content":{"text":"end","spans":[]}},{"kind":"footnotes","notes":[{"number":1,"blocks":[{"kind":"paragraph","content":{"text":"used","spans":[]}}]}]}]}
 ]
