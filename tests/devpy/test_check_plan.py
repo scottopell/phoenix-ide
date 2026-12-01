@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import textwrap
 import threading
 import unittest
 from pathlib import Path
@@ -1020,6 +1021,82 @@ class CheckPlanTests(unittest.TestCase):
                 "check-finalization-geometry, check-fast]"
             ),
         )
+
+    def test_pull_requests_qualify_the_release_helper_only_when_an_input_changes(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        job = workflow.split("  qualify-release-helper:\n", 1)[1].split("  check-worker-budget:\n", 1)[0]
+        self.assertIn("    needs: plan_check\n", job)
+        self.assertIn(
+            "    if: ${{ !cancelled() && (github.event_name != 'pull_request' "
+            "|| needs.plan_check.outputs.release_helper == 'true') }}\n", job,
+        )
+        self.assertIn("      release_helper: ${{ steps.release_helper.outputs.changed }}\n", workflow)
+        step = workflow.split("- name: Compute release helper qualification\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
+
+        inputs = [".github/workflows/ci.yml", "dev.py", "scripts/launchd_deploy_helper.py",
+                  "tests/devpy/test_simple_launchd_helper.py", "tests/integration/qualify_release_helper.py"]
+        harness = (ROOT / "tests/integration/qualify_release_helper.py").read_text()
+        for path in inputs[1:4]:
+            self.assertIn(f'"{path}"', harness)
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            def git(*args):
+                subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+            def changed(base="main"):
+                output = repo / ".git" / "step-output"
+                output.write_text("")
+                subprocess.run(["bash", "-e", "-c", script], cwd=repo, check=True, capture_output=True,
+                               env=dict(os.environ, BASE_REF=base, GITHUB_OUTPUT=str(output)))
+                return output.read_text()
+
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            for path in [*inputs, "README.md", "tests/devpy/test_launchd_deploy.py"]:
+                with self.subTest(path=path):
+                    git("checkout", "-q", "--detach", "origin/main")
+                    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / path).write_text("changed")
+                    git("add", "-A")
+                    git("commit", "-qm", "change")
+                    self.assertEqual(f"changed={str(path in inputs).lower()}\n", changed())
+            self.assertEqual("changed=true\n", changed(base="missing"))
+
+    def test_main_reports_a_release_helper_failure_without_delaying_the_ci_issue(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        report = workflow.split("  report-release-helper:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("    needs: qualify-release-helper\n", report)
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", report)
+        self.assertIn("result: ${{ needs.qualify-release-helper.result }}", report)
+        for job in ("notify-main-failure", "close-main-failure"):
+            needs = workflow.split(f"  {job}:\n", 1)[1].split("needs: ", 1)[1].splitlines()[0]
+            self.assertNotIn("qualify-release-helper", needs)
+
+    def test_main_failure_issue_opens_updates_and_closes_by_result(self):
+        workflow = (ROOT / ".github" / "workflows" / "main-failure-issue.yml").read_text()
+        script = textwrap.dedent(workflow.split("        run: |\n", 1)[1])
+        self.assertIn("inputs.result == 'failure' || inputs.result == 'success'", workflow)
+        listed = '[{"number":7,"title":"X failing on main"},{"number":8,"title":"X failing on main too"}]'
+        for result, issues, expected in [
+            ("failure", "[]", ["issue create"]), ("failure", listed, ["issue comment 7"]),
+            ("success", listed, ["issue comment 7", "issue close 7"]), ("success", "[]", []),
+        ]:
+            with self.subTest(result=result, issues=issues), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fake = root / "gh"
+                fake.write_text('#!/bin/sh\nif [ "$2" = list ]; then printf %s "$ISSUES"; '
+                                'else printf "%s %s %s\\n" "$1" "$2" "$3" >> "$CALLS"; fi\n')
+                fake.chmod(0o755)
+                calls = root / "calls"
+                calls.write_text("")
+                subprocess.run(["bash", "-e", "-c", script], check=True, env=dict(
+                    os.environ, PATH=f"{root}:{os.environ['PATH']}", ISSUES=issues, CALLS=str(calls), REPO="o/r",
+                    SHA="a" * 40, RUN_URL="u", TITLE="X failing on main", RESULT=result))
+                actual = [line.replace(" --repo", "") for line in calls.read_text().splitlines()]
+                self.assertEqual(expected, actual)
 
     def test_devpy_ci_job_installs_ast_grep_before_running_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
