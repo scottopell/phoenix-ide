@@ -4930,6 +4930,21 @@ impl Database {
         })
     }
 
+    /// The live Coordinator head, when it already works in the Coordinator home.
+    async fn owned_coordinator_head_id(&self) -> DbResult<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT head.id FROM conversations head
+             JOIN coordinator_work_scope owner
+               ON owner.singleton = 1 AND owner.work_scope_id = head.work_scope_id
+             JOIN work_scopes scope ON scope.id = owner.work_scope_id
+             WHERE head.coordinator_head = 1 AND head.runtime_role = 'coordinator'
+               AND scope.environment_kind = 'coordinator_home' AND scope.authority_kind = 'work'
+               AND scope.lifecycle = 'active' AND trim(scope.cwd) <> ''",
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Resolve the singleton Coordinator, creating its standard-runtime row atomically.
     ///
     /// # Errors
@@ -4939,6 +4954,9 @@ impl Database {
         model: Option<&str>,
         llm_language: phoenix_core::llm_language::LlmLanguage,
     ) -> DbResult<Conversation> {
+        if let Some(id) = self.owned_coordinator_head_id().await? {
+            return self.get_conversation(&id).await;
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result: DbResult<String> = async {
             let owned = Self::coordinator_work_scope_tx(&mut tx).await?;
