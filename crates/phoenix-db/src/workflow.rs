@@ -38,6 +38,20 @@ impl<T> LocalAuthorityResult<T> {
         }
     }
 }
+
+impl<T, E> LocalAuthorityResult<Result<T, E>> {
+    pub(crate) fn map_established<U>(
+        self,
+        map: impl FnOnce(T) -> U,
+    ) -> LocalAuthorityResult<Result<U, E>> {
+        match self {
+            Self::DurableFactEstablished(result) => {
+                LocalAuthorityResult::DurableFactEstablished(result.map(map))
+            }
+            Self::DurableFactUnclassified => LocalAuthorityResult::DurableFactUnclassified,
+        }
+    }
+}
 use sqlx::{Sqlite, Transaction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -9,6 +9,69 @@ enum ExistingChildTerminal {
 struct ChildTerminalProjection {
     state: ConvState,
     cause: SubAgentTerminalCause,
+    /// The receipt this call committed, if it committed one.
+    receipt: Option<Message>,
+}
+
+/// Allocates the receipt's sequence. Called only once a receipt is certain to be
+/// inserted; if the transaction then fails, the caller owns the allocated number.
+pub type ReceiptSequence<'a> = &'a (dyn Fn() -> i64 + Send + Sync);
+
+/// Answer the child's submitting call in the transaction that accepts it. The
+/// newest agent message must carry exactly that submission; anything else is
+/// left for startup repair, which labels it.
+async fn write_submission_receipt_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    child_conversation_id: &str,
+    state_json: &str,
+    cause: SubAgentTerminalCause,
+    terminal_at: DateTime<Utc>,
+    allocate_sequence: ReceiptSequence<'_>,
+) -> DbResult<Option<Message>> {
+    let rows: Vec<OrphanToolHistoryRow> = sqlx::query_as(
+        "SELECT message_id, sequence_id, message_type, content, created_at
+         FROM messages
+         WHERE conversation_id = ?1 AND sequence_id >= (
+             SELECT sequence_id FROM messages
+             WHERE conversation_id = ?1 AND message_type = 'agent'
+             ORDER BY sequence_id DESC LIMIT 1
+         )
+         ORDER BY sequence_id ASC",
+    )
+    .bind(child_conversation_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    // The rows are read under the write lock, so the newest assistant message is
+    // the one this terminal accepts whatever the clock has done since.
+    let Some((assistant_id, tool_use_id, text)) =
+        sub_agent_submission(&rows, state_json, cause.as_db_str())
+    else {
+        return Ok(None);
+    };
+    let answered = rows.iter().any(|(_, _, message_type, content, _)| {
+        message_type == "tool"
+            && serde_json::from_str::<ToolContent>(content)
+                .is_ok_and(|result| result.tool_use_id == tool_use_id)
+    });
+    if answered {
+        return Ok(None);
+    }
+    let receipt = Message {
+        origin: InputOrigin::SystemGenerated,
+        message_id: phoenix_core::domain::tool_result_identity::tool_result_message_id(
+            assistant_id,
+            &tool_use_id,
+        ),
+        conversation_id: child_conversation_id.to_string(),
+        sequence_id: allocate_sequence(),
+        message_type: MessageType::Tool,
+        content: MessageContent::Tool(ToolContent::new(&tool_use_id, text, false)),
+        display_data: None,
+        usage_data: None,
+        created_at: terminal_at,
+    };
+    insert_message_tx(tx, &receipt).await?;
+    Ok(Some(receipt))
 }
 
 #[derive(Debug)]
@@ -1630,6 +1693,7 @@ impl Database {
                 cause,
                 terminal_at,
                 ExistingChildTerminal::ReturnAuthenticOutcome,
+                None,
                 TerminalEvidenceTransactionCut::None,
             )
             .await
@@ -1656,26 +1720,49 @@ impl Database {
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<()>> {
-        use crate::workflow::LocalAuthorityResult;
-        match self
-            .establish_child_terminal_projection(
-                child_conversation_id,
-                state,
-                state_updated_at,
-                cause,
-                terminal_at,
-                ExistingChildTerminal::RequireExactProjection,
-                TerminalEvidenceTransactionCut::None,
-            )
-            .await
-        {
-            LocalAuthorityResult::DurableFactEstablished(result) => {
-                LocalAuthorityResult::DurableFactEstablished(result.map(|_| ()))
-            }
-            LocalAuthorityResult::DurableFactUnclassified => {
-                LocalAuthorityResult::DurableFactUnclassified
-            }
-        }
+        self.establish_child_terminal_projection(
+            child_conversation_id,
+            state,
+            state_updated_at,
+            cause,
+            terminal_at,
+            ExistingChildTerminal::RequireExactProjection,
+            None,
+            TerminalEvidenceTransactionCut::None,
+        )
+        .await
+        .map_established(|_| ())
+    }
+
+    /// [`Self::update_child_state_and_record_sub_agent_terminal`], answering the
+    /// child's submitting call in the same transaction. Returns the receipt if
+    /// one was written.
+    ///
+    /// # Errors
+    ///
+    /// The result is an error when the lifecycle row rejects the terminal or a
+    /// write fails.
+    pub async fn record_sub_agent_terminal_with_receipt(
+        &self,
+        child_conversation_id: &str,
+        state: &ConvState,
+        state_updated_at: DateTime<Utc>,
+        cause: SubAgentTerminalCause,
+        terminal_at: DateTime<Utc>,
+        allocate_sequence: ReceiptSequence<'_>,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<Option<Message>>> {
+        self.establish_child_terminal_projection(
+            child_conversation_id,
+            state,
+            state_updated_at,
+            cause,
+            terminal_at,
+            ExistingChildTerminal::RequireExactProjection,
+            Some(allocate_sequence),
+            TerminalEvidenceTransactionCut::None,
+        )
+        .await
+        .map_established(|projection| projection.receipt)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1687,6 +1774,7 @@ impl Database {
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
         existing_terminal: ExistingChildTerminal,
+        receipt_sequence: Option<ReceiptSequence<'_>>,
         cut: TerminalEvidenceTransactionCut,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<ChildTerminalProjection>> {
         use crate::workflow::LocalAuthorityResult;
@@ -1760,12 +1848,14 @@ impl Database {
                 return LocalAuthorityResult::DurableFactEstablished(Ok(ChildTerminalProjection {
                     state: existing_state,
                     cause: existing_cause,
+                    receipt: None,
                 }));
             }
             if existing_cause.as_deref() == Some(cause.as_db_str()) && existing_state == *state {
                 return LocalAuthorityResult::DurableFactEstablished(Ok(ChildTerminalProjection {
                     state: existing_state,
                     cause,
+                    receipt: None,
                 }));
             }
             return LocalAuthorityResult::DurableFactEstablished(Err(lifecycle_conflict(format!(
@@ -1800,6 +1890,24 @@ impl Database {
         {
             return LocalAuthorityResult::DurableFactEstablished(Err(error.into()));
         }
+        let receipt = match receipt_sequence {
+            Some(allocate_sequence) => {
+                match write_submission_receipt_tx(
+                    &mut tx,
+                    child_conversation_id,
+                    &state_json,
+                    cause,
+                    terminal_at,
+                    allocate_sequence,
+                )
+                .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error)),
+                }
+            }
+            None => None,
+        };
         if let Err(error) = cut.commit(tx).await {
             let classified = if cut.classifier_unavailable() {
                 Err(sqlx::Error::PoolClosed)
@@ -1824,6 +1932,7 @@ impl Database {
                     LocalAuthorityResult::DurableFactEstablished(Ok(ChildTerminalProjection {
                         state: state.clone(),
                         cause,
+                        receipt,
                     }))
                 }
                 Ok(_) => LocalAuthorityResult::DurableFactEstablished(Err(error)),
@@ -1833,6 +1942,7 @@ impl Database {
         LocalAuthorityResult::DurableFactEstablished(Ok(ChildTerminalProjection {
             state: state.clone(),
             cause,
+            receipt,
         }))
     }
 
@@ -3275,6 +3385,7 @@ mod tests {
                     SubAgentTerminalCause::Cancelled,
                     at,
                     ExistingChildTerminal::ReturnAuthenticOutcome,
+                    None,
                     cut,
                 )
                 .await;
@@ -3297,6 +3408,263 @@ mod tests {
                 usize::from(cut != TerminalEvidenceTransactionCut::BeforeCommit)
             );
         }
+    }
+
+    async fn submitted_child(tool: &str, input: serde_json::Value) -> Database {
+        let db = Database::open_in_memory().await.unwrap();
+        parent_with_children(&db, "parent", &["child"]).await;
+        db.admit_sub_agent_batch(&batch(
+            "batch",
+            "parent",
+            false,
+            &[("child", SubAgentExecutionAuthority::ReadOnly)],
+        ))
+        .await
+        .unwrap();
+        db.add_message(
+            "submission",
+            "child",
+            &MessageContent::agent(vec![
+                phoenix_core::domain::llm_types::ContentBlock::tool_use("call", tool, input),
+            ]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    fn submissions() -> [(
+        &'static str,
+        serde_json::Value,
+        ConvState,
+        SubAgentTerminalCause,
+        &'static str,
+    ); 2] {
+        [
+            (
+                "submit_result",
+                serde_json::json!({"result": "done"}),
+                ConvState::Completed {
+                    result: "done".into(),
+                },
+                SubAgentTerminalCause::SubmitResult,
+                "Sub-agent result recorded.",
+            ),
+            (
+                "submit_error",
+                serde_json::json!({"error": "stuck"}),
+                ConvState::Failed {
+                    error: "stuck".into(),
+                    error_kind: ErrorKind::SubAgentError,
+                },
+                SubAgentTerminalCause::SubmitError,
+                "Sub-agent error report recorded.",
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn accepting_a_submission_answers_its_call() {
+        for (tool, input, state, cause, text) in submissions() {
+            let db = submitted_child(tool, input).await;
+            let at = Utc::now();
+            let receipt = db
+                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let rows = db.get_messages("child").await.unwrap();
+            assert_eq!(rows.len(), 2, "{tool}");
+            assert_eq!(rows[1].message_id, receipt.message_id);
+            assert_eq!(
+                rows[1].message_id,
+                phoenix_core::domain::tool_result_identity::tool_result_message_id(
+                    "submission",
+                    "call"
+                )
+            );
+            assert_eq!(rows[1].sequence_id, 9);
+            let MessageContent::Tool(result) = &rows[1].content else {
+                panic!("{tool} has no receipt");
+            };
+            assert_eq!(
+                (
+                    result.tool_use_id.as_str(),
+                    result.content(),
+                    result.is_error
+                ),
+                ("call", text, false)
+            );
+            assert_eq!(db.get_conversation("child").await.unwrap().state, state);
+
+            let replayed = db
+                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 10)
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            assert!(replayed.is_none(), "{tool}");
+            db.reset_all_to_idle().await.unwrap();
+            assert_eq!(db.get_messages("child").await.unwrap().len(), 2, "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_receipt_commits_with_the_terminal_or_not_at_all() {
+        for (tool, input, state, cause, _) in submissions() {
+            for cut in [
+                TerminalEvidenceTransactionCut::BeforeCommit,
+                TerminalEvidenceTransactionCut::AfterCommit,
+                TerminalEvidenceTransactionCut::AfterCommitLookupUnavailable,
+            ] {
+                let db = submitted_child(tool, input.clone()).await;
+                let at = Utc::now();
+                let _ = db
+                    .establish_child_terminal_projection(
+                        "child",
+                        &state,
+                        at,
+                        cause,
+                        at,
+                        ExistingChildTerminal::RequireExactProjection,
+                        Some(&|| 9),
+                        cut,
+                    )
+                    .await;
+                let committed = cut != TerminalEvidenceTransactionCut::BeforeCommit;
+                let rows = db.get_messages("child").await.unwrap();
+                assert_eq!(rows.len(), 1 + usize::from(committed), "{tool} {cut:?}");
+                assert_eq!(
+                    db.get_conversation("child").await.unwrap().state == state,
+                    committed,
+                    "{tool} {cut:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_receipt_does_not_depend_on_the_clock_and_allocates_only_when_written() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let allocations = AtomicUsize::new(0);
+        let allocate = || {
+            allocations.fetch_add(1, Ordering::SeqCst);
+            9
+        };
+        let [(tool, input, state, cause, _), _] = submissions();
+        let db = submitted_child(tool, input.clone()).await;
+        let before_submission = Utc::now() - chrono::Duration::hours(1);
+        for expected in [1, 0] {
+            let receipt = db
+                .record_sub_agent_terminal_with_receipt(
+                    "child",
+                    &state,
+                    before_submission,
+                    cause,
+                    before_submission,
+                    &allocate,
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            assert_eq!(usize::from(receipt.is_some()), expected);
+            assert_eq!(allocations.load(Ordering::SeqCst), 1);
+        }
+        let db = submitted_child(tool, input).await;
+        let receipt = db
+            .record_sub_agent_terminal_with_receipt(
+                "child",
+                &state,
+                before_submission,
+                SubAgentTerminalCause::ImplicitCompletion,
+                before_submission,
+                &allocate,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(receipt.is_none());
+        assert_eq!(allocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_accepted_submission_is_answered() {
+        let done = ConvState::Completed {
+            result: "done".into(),
+        };
+        for (tool, input, state, cause) in [
+            (
+                "submit_result",
+                serde_json::json!({"result": "other"}),
+                done.clone(),
+                SubAgentTerminalCause::SubmitResult,
+            ),
+            (
+                "submit_result",
+                serde_json::json!({"result": "done"}),
+                done.clone(),
+                SubAgentTerminalCause::ImplicitCompletion,
+            ),
+            (
+                "bash",
+                serde_json::json!({"command": "true"}),
+                done.clone(),
+                SubAgentTerminalCause::SubmitResult,
+            ),
+            (
+                "submit_result",
+                serde_json::json!({"result": "done"}),
+                ConvState::Failed {
+                    error: "cancelled".into(),
+                    error_kind: ErrorKind::Cancelled,
+                },
+                SubAgentTerminalCause::Cancelled,
+            ),
+        ] {
+            let db = submitted_child(tool, input).await;
+            let at = Utc::now();
+            let receipt = db
+                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            assert!(receipt.is_none(), "{tool} {cause:?}");
+            assert_eq!(db.get_messages("child").await.unwrap().len(), 1);
+            assert_eq!(db.get_conversation("child").await.unwrap().state, state);
+        }
+        let db = submitted_child("submit_result", serde_json::json!({"result": "done"})).await;
+        let at = Utc::now();
+        db.add_message(
+            "answer",
+            "child",
+            &MessageContent::tool("call", "earlier", false),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let receipt = db
+            .record_sub_agent_terminal_with_receipt(
+                "child",
+                &done,
+                at,
+                SubAgentTerminalCause::SubmitResult,
+                at,
+                &|| 9,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(receipt.is_none());
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
     }
 
     #[tokio::test]

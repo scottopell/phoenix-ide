@@ -16324,13 +16324,8 @@ fn recover_sub_agent_terminal_acknowledgement<'a>(
     terminal_cause: Option<&str>,
     terminal_at: Option<i64>,
 ) -> Option<(&'a str, String, &'static str)> {
-    use phoenix_core::domain::llm_types::ContentBlock;
-    use phoenix_core::domain::sm_state::{SubmitErrorInput, SubmitResultInput};
-
     let terminal_at = terminal_at?;
-    let state: ConvState = serde_json::from_str(terminal_state?).ok()?;
-    let cause = SubAgentTerminalCause::from_db_str(terminal_cause?).ok()?;
-    let (message_id, _, _, content, created_at) = messages
+    let (_, _, _, _, created_at) = messages
         .iter()
         .rfind(|(_, _, message_type, _, _)| message_type == "agent")?;
     if DateTime::parse_from_rfc3339(created_at)
@@ -16340,6 +16335,24 @@ fn recover_sub_agent_terminal_acknowledgement<'a>(
     {
         return None;
     }
+    sub_agent_submission(messages, terminal_state?, terminal_cause?)
+}
+
+/// The newest assistant message's submitting call, when it carries exactly the
+/// terminal's outcome, and the text that answers it.
+fn sub_agent_submission<'a>(
+    messages: &'a [OrphanToolHistoryRow],
+    terminal_state: &str,
+    terminal_cause: &str,
+) -> Option<(&'a str, String, &'static str)> {
+    use phoenix_core::domain::llm_types::ContentBlock;
+    use phoenix_core::domain::sm_state::{SubmitErrorInput, SubmitResultInput};
+
+    let state: ConvState = serde_json::from_str(terminal_state).ok()?;
+    let cause = SubAgentTerminalCause::from_db_str(terminal_cause).ok()?;
+    let (message_id, _, _, content, _) = messages
+        .iter()
+        .rfind(|(_, _, message_type, _, _)| message_type == "agent")?;
     let blocks = serde_json::from_str::<Vec<ContentBlock>>(content).ok()?;
     let mut calls = blocks
         .iter()
