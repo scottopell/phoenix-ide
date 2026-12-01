@@ -261,6 +261,14 @@ final class ConversationCreationTests: XCTestCase {
         }
     }
 
+    func testARecordSavedUnderAnotherSpellingGoesOn() async {
+        XCTAssertTrue(make(server: "https://S.example/").start(request))
+        let restored = make(server: "https://s.example"), server = Server()
+        XCTAssertFalse(restored.canStopShowing)
+        await restored.step(server)
+        XCTAssertEqual(server.posts.count, 1)
+    }
+
     func testARecordIsShownOutsideTheFormUntilItIsSettled() async {
         XCTAssertFalse(ConversationCreation.isSaved)
         let creation = make(), server = Server()
