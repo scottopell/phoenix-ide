@@ -363,8 +363,9 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             app.debugDescription)
     }
 
-    /// What the query above counts, against what VoiceOver would stop at. The
-    /// controls are a hidden text and a shown one.
+    /// What the query above counts, against what VoiceOver would stop at: the query
+    /// also counts texts that are hidden from VoiceOver. The controls are a hidden
+    /// text and a shown one. A stop is `label|value`, and a text has no value.
     func testVoiceOverStopsAtNoMarker() throws {
         launchFixture(.markdown, ["-fixture-spoken"])
         XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
@@ -383,11 +384,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let attachment = XCTAttachment(string: report + "\n" + app.debugDescription)
         attachment.lifetime = .keepAlways
         add(attachment)
-        let marks = spoken.compactMap { $0.split(separator: "|").first.map(String.init) }
-        XCTAssertTrue(marks.contains("\u{2043}"), "the shown control was not found: \(report)")
+        XCTAssertTrue(spoken.contains("\u{2043}|"), "the shown control was not found: \(report)")
+        XCTAssertFalse(spoken.contains("\u{2023}|"), "the hidden control was found: \(report)")
         XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|control row") }, report)
         XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|one") }, report)
-        for marker in markers { XCTAssertFalse(marks.contains(marker), report) }
+        XCTAssertTrue(spoken.contains("3.|third"), report)
+        for marker in markers { XCTAssertFalse(spoken.contains(marker + "|"), report) }
     }
 
     private func launchFixture(
