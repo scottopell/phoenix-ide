@@ -12,7 +12,7 @@ use phoenix_core::domain::tool_round::{
 mod pool_observer;
 mod settlement_acquire;
 pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, PROBE};
-pub use settlement_acquire::{settling, SettlementWait};
+pub use settlement_acquire::{reads_before_the_save, settling, SettlementWait};
 mod slack_gateway;
 pub use slack_gateway::*;
 mod close_foundation;
@@ -2081,12 +2081,14 @@ impl Database {
 
     #[must_use]
     pub fn workflow_repository(&self) -> workflow::WorkflowRepository {
-        workflow::WorkflowRepository::with_sqlite_workload_collector(
+        let mut repository = workflow::WorkflowRepository::with_sqlite_workload_collector(
             self.pool.clone(),
             self.sqlite_workload_collector.clone(),
             self.goal_control_installation,
             self.goal_execution_installation,
-        )
+        );
+        repository.pool_observer = self.pool_observer.clone();
+        repository
     }
 
     #[cfg(test)]
@@ -8862,7 +8864,8 @@ impl Database {
         use phoenix_core::domain::skill_invocation::SkillInvocation;
         use phoenix_core::domain::sm_event::SteerEntry;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx =
+            settlement_acquire::begin_settlement_read(&self.pool, &self.pool_observer).await?;
 
         let rows = sqlx::query(
             "SELECT message_id, text, llm_text, user_agent, skill_name, skill_body, skill_dir,

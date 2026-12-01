@@ -6707,26 +6707,27 @@ where
         if !self.is_steering_drain_hook(old_state, is_error_dismissal) {
             return Ok(None);
         }
-        if self
-            .storage
-            .load_active_direct_turn(&self.context.conversation_id)
-            .await?
-            .is_some_and(|turn| {
-                matches!(
-                    turn,
-                    crate::runtime::traits::LoadedActiveDirectTurn::Unmaterialized { .. }
-                )
-            })
-        {
+        let active_turn = phoenix_db::reads_before_the_save(
+            self.storage
+                .load_active_direct_turn(&self.context.conversation_id),
+        )
+        .await?;
+        if active_turn.is_some_and(|turn| {
+            matches!(
+                turn,
+                crate::runtime::traits::LoadedActiveDirectTurn::Unmaterialized { .. }
+            )
+        }) {
             return Ok(None);
         }
 
         let projection_guard = if let Some(gate) = self.steering_projection_gate.clone() {
             let guard = gate.lock_owned().await;
-            self.steering_queue = self
-                .storage
-                .load_steering_entries(&self.context.conversation_id)
-                .await?;
+            self.steering_queue = phoenix_db::reads_before_the_save(
+                self.storage
+                    .load_steering_entries(&self.context.conversation_id),
+            )
+            .await?;
             Some(guard)
         } else {
             None

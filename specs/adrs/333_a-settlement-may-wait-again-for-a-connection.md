@@ -26,7 +26,10 @@ bounded retry for exactly this case.
 ## Decision
 
 Choose option 3, for the writes that settle a required completion. The retry is a
-loop around taking a connection; `BEGIN` and everything after it run once. One
+loop around taking a connection; `BEGIN` and everything after it run once. The two
+reads before the save wait too: the last settlement of every round makes them, so
+without them every single-tool round would still stop the process. The pool's hooks
+report every other connection the settlement takes, and after one nothing waits. One
 settlement waits again at most twice within thirty seconds, shared by all its
 writes. Shutdown and a closed fence end the wait. A user's Stop does not: it is
 observed and interrupts the batch's resources at once, and applies when the write
@@ -38,8 +41,9 @@ settles, before any launch.
 - **Negative:** a conversation whose write cannot get a connection can stall for up
   to about sixty seconds, thirty in the pool's own timeout and thirty more, before
   the process stops as before. A Stop on it applies only then.
-- **Negative:** only these writes are covered. Settlement reads, and other writes
-  that fail stop, still fail at the first timeout.
+- **Negative:** only these writes and those two reads are covered. Other settlement
+  reads, a completed cancellation's writes and the direct-turn terminal write still
+  fail at the first timeout, and each disables later waits of its settlement.
 - **Neutral:** authority-loss rules for anything after acquisition are unchanged.
 
 ## References

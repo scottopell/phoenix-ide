@@ -71,11 +71,14 @@ conversation state for epistemic uncertainty.
 
 WHEN a write that settles a required completion obtains no pool connection
 THE SYSTEM MAY wait again for one before failing, because no connection was
-acquired and therefore no statement of that write was issued. The wait SHALL be
+acquired and therefore no statement of that write was issued. The two reads that
+precede the save, of the active direct turn and of the steering queue, MAY wait in
+the same way on that path and on no other. Once the settlement has taken any
+connection other than for those two reads, nothing of it SHALL wait again. The wait SHALL be
 inside acquiring the connection and nowhere else: a failed or busy transaction
 start, and any failure after a connection is acquired, SHALL NOT be retried. One
 settlement SHALL wait again at most twice, within one budget of thirty seconds
-that every attempt and every write of that settlement shares and that no attempt
+that every attempt, every write and both reads of that settlement share and that no attempt
 renews. Each such wait SHALL be logged, counted in the pool health line, and
 included in the flight record. When attempts or budget are spent, the failure
 SHALL stand as if no further wait had been made.

@@ -1265,7 +1265,9 @@ impl WorkflowRepository {
         &self,
         conversation: &ConversationAuthority,
     ) -> DbResult<Option<DurableTurn>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx =
+            crate::settlement_acquire::begin_settlement_read(&self.pool, &self.pool_observer)
+                .await?;
         let turn = load_active_runtime_turn_tx(&self.pool, &mut tx, conversation).await?;
         tx.rollback().await?;
         Ok(turn)

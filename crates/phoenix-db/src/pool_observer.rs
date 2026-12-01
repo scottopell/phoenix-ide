@@ -191,6 +191,7 @@ impl PoolObserver {
 
     /// Lists the acquiring task. Call before the first await of an acquire.
     pub(crate) fn begin(&self) -> Acquiring {
+        crate::settlement_acquire::connection_taken();
         let hold = Hold {
             since: Instant::now(),
             operation: current_operation(),

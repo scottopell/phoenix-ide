@@ -4,10 +4,14 @@
 //! either a connection or an error that carries none, so whenever it waits again
 //! the caller owns no connection and none of its statements has run. `BEGIN` and
 //! everything after it happen once, on the connection `acquire` returned.
+//!
+//! A settlement waits only until it has had any connection other than one for the
+//! reads before its save. The pool's own hooks see every connection the settlement
+//! takes, so no write of it can come before a wait.
 
 use crate::{Database, PoolObserver};
 use sqlx::pool::PoolConnection;
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,6 +23,8 @@ const EXTRA_BUDGET: Duration = Duration::from_secs(30);
 struct Left {
     attempts: u32,
     budget: Duration,
+    /// The settlement has had a connection it may have written on.
+    issued: bool,
 }
 
 /// What one settlement may still spend, shared by all of its writes.
@@ -30,6 +36,10 @@ pub struct SettlementWait {
 
 tokio::task_local! {
     static SETTLEMENT: SettlementWait;
+    /// Only reads before the save are marked, and only where they are made.
+    static READS_BEFORE_THE_SAVE: ();
+    /// The connection being taken is accounted for by its taker.
+    static ACCOUNTED: ();
 }
 
 impl SettlementWait {
@@ -42,18 +52,29 @@ impl SettlementWait {
 
     fn bounded(ended: CancellationToken, attempts: u32, budget: Duration) -> Self {
         Self {
-            left: Arc::new(Mutex::new(Left { attempts, budget })),
+            left: Arc::new(Mutex::new(Left {
+                attempts,
+                budget,
+                issued: false,
+            })),
             ended,
         }
     }
 
     fn next_attempt(&self) -> Option<Duration> {
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-        if left.attempts == 0 || left.budget.is_zero() || self.ended.is_cancelled() {
+        if left.issued || left.attempts == 0 || left.budget.is_zero() || self.ended.is_cancelled() {
             return None;
         }
         left.attempts -= 1;
         Some(left.budget)
+    }
+
+    fn issue(&self) {
+        self.left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .issued = true;
     }
 
     fn spend(&self, spent: Duration) {
@@ -72,6 +93,19 @@ pub async fn settling<F: Future>(wait: SettlementWait, settlement: F) -> F::Outp
     }
 }
 
+/// Reads that a settlement makes before its save, which may wait for a connection
+/// as the save may. Outside a settlement this changes nothing.
+pub async fn reads_before_the_save<F: Future>(reads: F) -> F::Output {
+    READS_BEFORE_THE_SAVE.scope((), reads).await
+}
+
+/// Called by the pool for every connection it hands out, in the task taking it.
+pub(crate) fn connection_taken() {
+    if ACCOUNTED.try_with(|()| ()).is_err() {
+        let _ = SETTLEMENT.try_with(SettlementWait::issue);
+    }
+}
+
 struct Retrying<'a>(&'a PoolObserver);
 
 impl Drop for Retrying<'_> {
@@ -80,46 +114,70 @@ impl Drop for Retrying<'_> {
     }
 }
 
-impl Database {
-    /// A connection, or an error that proves none was taken.
-    async fn settlement_connection(&self) -> Result<PoolConnection<Sqlite>, sqlx::Error> {
-        let mut outcome = self.pool.acquire().await;
-        let Ok(wait) = SETTLEMENT.try_with(SettlementWait::clone) else {
-            return outcome;
-        };
-        while matches!(outcome, Err(sqlx::Error::PoolTimedOut)) {
-            let Some(budget) = wait.next_attempt() else {
-                break;
+/// A connection, or an error that proves none was taken.
+async fn settlement_connection(
+    pool: &SqlitePool,
+    observer: &PoolObserver,
+) -> Result<PoolConnection<Sqlite>, sqlx::Error> {
+    ACCOUNTED
+        .scope((), async {
+            let mut outcome = pool.acquire().await;
+            let Ok(wait) = SETTLEMENT.try_with(SettlementWait::clone) else {
+                return outcome;
             };
-            tracing::warn!(
-                remaining_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
-                "a settlement has no connection yet; waiting again before anything is written"
-            );
-            self.pool_observer.settlement_retry_began();
-            let retrying = Retrying(&self.pool_observer);
-            let started = tokio::time::Instant::now();
-            outcome = tokio::select! {
-                biased;
-                () = wait.ended.cancelled() => Err(sqlx::Error::PoolTimedOut),
-                acquired = tokio::time::timeout(budget, self.pool.acquire()) => {
-                    acquired.unwrap_or(Err(sqlx::Error::PoolTimedOut))
+            while matches!(outcome, Err(sqlx::Error::PoolTimedOut)) {
+                let Some(budget) = wait.next_attempt() else {
+                    break;
+                };
+                tracing::warn!(
+                    remaining_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                    "a settlement has no connection yet; waiting again before anything is written"
+                );
+                observer.settlement_retry_began();
+                let retrying = Retrying(observer);
+                let started = tokio::time::Instant::now();
+                outcome = tokio::select! {
+                    biased;
+                    () = wait.ended.cancelled() => Err(sqlx::Error::PoolTimedOut),
+                    acquired = tokio::time::timeout(budget, pool.acquire()) => {
+                        acquired.unwrap_or(Err(sqlx::Error::PoolTimedOut))
+                    }
+                };
+                wait.spend(started.elapsed());
+                drop(retrying);
+                if outcome.is_ok() {
+                    tracing::warn!("a settlement got its connection after waiting again");
                 }
-            };
-            wait.spend(started.elapsed());
-            drop(retrying);
-            if outcome.is_ok() {
-                tracing::warn!("a settlement got its connection after waiting again");
             }
-        }
-        outcome
-    }
+            outcome
+        })
+        .await
+}
 
+/// `BEGIN` for a read; waits again only as one of the reads before a save.
+pub(crate) async fn begin_settlement_read(
+    pool: &SqlitePool,
+    observer: &PoolObserver,
+) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+    if READS_BEFORE_THE_SAVE.try_with(|()| ()).is_err() || SETTLEMENT.try_with(|_| ()).is_err() {
+        return pool.begin().await;
+    }
+    let connection = settlement_connection(pool, observer).await?;
+    Transaction::begin(
+        sqlx_core::pool::MaybePoolConnection::PoolConnection(connection),
+        None,
+    )
+    .await
+}
+
+impl Database {
     /// `BEGIN IMMEDIATE` for a write that a settlement may be waiting on. Outside
     /// [`settling`] it is `pool.begin_with`.
     pub(crate) async fn begin_settlement_write(
         &self,
     ) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
-        let connection = self.settlement_connection().await?;
+        let connection = settlement_connection(&self.pool, &self.pool_observer).await?;
+        let _ = SETTLEMENT.try_with(SettlementWait::issue);
         Transaction::begin(
             sqlx_core::pool::MaybePoolConnection::PoolConnection(connection),
             Some(sqlx::SqlSafeStr::into_sql_str("BEGIN IMMEDIATE")),

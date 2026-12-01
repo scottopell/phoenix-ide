@@ -1,4 +1,4 @@
-use super::{settling, SettlementWait};
+use super::{reads_before_the_save, settling, SettlementWait};
 use crate::{Database, SqliteWorkloadCollector};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -225,4 +225,188 @@ async fn an_abandoned_wait_is_no_longer_counted_as_waiting() {
     task.abort();
     let _ = task.await;
     assert_eq!(db.pool_observer().settlement_retries(), (1, 0));
+}
+
+/// The production pool's hooks, so every connection taken is accounted for.
+async fn hooked() -> (tempfile::TempDir, Database) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hooked.db");
+    let db = Database::open_for_settlement_wait_test(path.to_str().unwrap(), ACQUIRE).await;
+    (directory, db)
+}
+
+async fn hold_all(db: &Database) -> Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
+    let mut held = Vec::new();
+    for _ in 0..db.pool().options().get_max_connections() {
+        held.push(db.pool().acquire().await.unwrap());
+    }
+    held
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Read {
+    ActiveTurn,
+    SteeringQueue,
+}
+
+async fn read(db: &Database, which: Read) -> crate::DbResult<()> {
+    match which {
+        Read::ActiveTurn => {
+            let conversation = phoenix_workflow::ConversationAuthority("absent".into());
+            db.workflow_repository()
+                .load_active_runtime_turn(&conversation)
+                .await
+                .map(drop)
+        }
+        Read::SteeringQueue => db.get_steering_queue("absent").await.map(drop),
+    }
+}
+
+const READS: [Read; 2] = [Read::ActiveTurn, Read::SteeringQueue];
+
+#[tokio::test]
+async fn each_read_before_the_save_waits_again() {
+    for which in READS {
+        let (_directory, db) = hooked().await;
+        let held = hold_all(&db).await;
+        let (settlement, _ended) = wait(2);
+        let release = async {
+            while retries(&db) == 0 {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+        };
+        let reading = settling(settlement, reads_before_the_save(read(&db, which)));
+        let (outcome, ()) = bounded(async { tokio::join!(reading, release) }).await;
+        outcome.unwrap_or_else(|error| panic!("{which:?}: {error}"));
+        assert_eq!(db.pool_observer().settlement_retries(), (1, 0), "{which:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_reads_anywhere_else_fail_at_the_plain_timeout() {
+    for which in READS {
+        let (_directory, db) = hooked().await;
+        let _held = hold_all(&db).await;
+        let (settlement, _ended) = wait(2);
+        let started = Instant::now();
+        // In a settlement but not before its save; before a save but not settling.
+        bounded(settling(settlement, read(&db, which)))
+            .await
+            .unwrap_err();
+        bounded(reads_before_the_save(read(&db, which)))
+            .await
+            .unwrap_err();
+        bounded(read(&db, which)).await.unwrap_err();
+        assert!(started.elapsed() < ACQUIRE * 3 + ACQUIRE / 2, "{which:?}");
+        assert_eq!(retries(&db), 0, "{which:?}");
+    }
+}
+
+/// One attempt each would be four waits; the shared two attempts are spent by the
+/// first read, and the rest fail at the plain timeout.
+#[tokio::test]
+async fn the_reads_and_the_save_share_one_budget() {
+    let (_directory, db) = hooked().await;
+    let _held = hold_all(&db).await;
+    let (settlement, _ended) = wait(2);
+    bounded(settling(settlement, async {
+        for which in READS {
+            reads_before_the_save(read(&db, which)).await.unwrap_err();
+        }
+        db.begin_settlement_write().await.unwrap_err();
+    }))
+    .await;
+    assert_eq!(db.pool_observer().settlement_retries(), (2, 0));
+}
+
+#[tokio::test]
+async fn the_time_one_read_waited_is_gone_for_the_next() {
+    let (_directory, db) = hooked().await;
+    let held = hold_all(&db).await;
+    let (settlement, _ended) = wait(1_000);
+    let started = Instant::now();
+    bounded(settling(settlement, async {
+        for which in READS {
+            reads_before_the_save(read(&db, which)).await.unwrap_err();
+        }
+    }))
+    .await;
+    // Both plain waits, and the budget once.
+    assert!(started.elapsed() < ACQUIRE * 2 + BUDGET + Duration::from_millis(800));
+    drop(held);
+}
+
+#[tokio::test]
+async fn reads_then_a_save_wait_until_the_save_began_and_never_after() {
+    let (_directory, db) = hooked().await;
+    let (settlement, _ended) = wait(2);
+    bounded(settling(settlement, async {
+        for which in READS {
+            reads_before_the_save(read(&db, which)).await.unwrap();
+        }
+        // Reads alone issue nothing: the save may still wait.
+        let held = hold_all_accounted(&db).await;
+        let release = async {
+            while retries(&db) == 0 {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+        };
+        let (began, ()) = tokio::join!(db.begin_settlement_write(), release);
+        began.unwrap().rollback().await.unwrap();
+        let _held = hold_all_accounted(&db).await;
+        db.begin_settlement_write().await.unwrap_err();
+        for which in READS {
+            reads_before_the_save(read(&db, which)).await.unwrap_err();
+        }
+    }))
+    .await;
+    assert_eq!(db.pool_observer().settlement_retries(), (1, 0));
+}
+
+/// The test's own hold, taken inside the settlement's task, is not the settlement's.
+async fn hold_all_accounted(db: &Database) -> Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
+    super::ACCOUNTED.scope((), hold_all(db)).await
+}
+
+/// A write this module does not know, made earlier in the settlement.
+#[tokio::test]
+async fn any_other_connection_of_the_settlement_ends_its_waiting() {
+    let (_directory, db) = hooked().await;
+    let (settlement, _ended) = wait(2);
+    bounded(settling(settlement, async {
+        sqlx::query("UPDATE conversations SET title = title")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let _held = hold_all_accounted(&db).await;
+        db.begin_settlement_write().await.unwrap_err();
+        for which in READS {
+            reads_before_the_save(read(&db, which)).await.unwrap_err();
+        }
+    }))
+    .await;
+    assert_eq!(retries(&db), 0);
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_reads_wait_at_once() {
+    for which in READS {
+        let (_directory, db) = hooked().await;
+        let _held = hold_all(&db).await;
+        let (settlement, ended) = wait(2);
+        let shutdown = async {
+            while retries(&db) == 0 {
+                tokio::task::yield_now().await;
+            }
+            ended.cancel();
+            Instant::now()
+        };
+        let reading = settling(settlement, reads_before_the_save(read(&db, which)));
+        let (outcome, cancelled_at) = bounded(async { tokio::join!(reading, shutdown) }).await;
+        outcome.unwrap_err();
+        assert!(cancelled_at.elapsed() < ACQUIRE / 2, "{which:?}");
+        assert_eq!(db.pool_observer().settlement_retries(), (1, 0), "{which:?}");
+    }
 }
