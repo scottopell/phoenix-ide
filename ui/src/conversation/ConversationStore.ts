@@ -146,12 +146,10 @@ export class ConversationStore extends RoutedStore<string, ConversationAtom, SSE
     return this.transcriptAuthorityById.get(conversationId) ?? LIVE_TRANSCRIPT;
   }
 
-  observeProductConversationSnapshot(snapshot: Pick<ProductConversationSnapshotView, 'latest_transcript_row_id' | 'ordinary_lifecycle'> & {
-    close: Pick<NonNullable<ProductConversationSnapshotView['close']>, 'outcome'> | null;
-  }): void {
+  observeProductConversationSnapshot(snapshot: Pick<ProductConversationSnapshotView, 'latest_transcript_row_id' | 'ordinary_lifecycle'>): void {
     const id = snapshot.latest_transcript_row_id;
     const current = this.getTranscriptAuthority(id);
-    if (snapshot.ordinary_lifecycle !== 'open' || snapshot.close?.outcome === 'close_incomplete') {
+    if (snapshot.ordinary_lifecycle !== 'open') {
       if (current.kind === 'snapshot') return;
       this.transcriptAuthorityById.set(id, SNAPSHOT_TRANSCRIPT);
     } else if (current.kind === 'snapshot') {

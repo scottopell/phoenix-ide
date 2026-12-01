@@ -41,6 +41,9 @@ pub(crate) struct NativeStatementCallbackContext {
     statement_metadata: [CachedStatementMetadata; STATEMENT_CACHE_SIZE],
     writer_admitted_at: Option<Instant>,
     current_writer_category: SqliteWorkloadCategory,
+    /// Freed with this context, which `SQLite` destroys when it closes the handle.
+    #[allow(dead_code)]
+    pool_slot: Option<crate::pool_observer::ConnectionSlot>,
     #[cfg(test)]
     drop_counter: Option<Arc<AtomicUsize>>,
     #[cfg(test)]
@@ -102,6 +105,7 @@ impl NativeStatementCallbackContext {
             statement_metadata: [CachedStatementMetadata::EMPTY; STATEMENT_CACHE_SIZE],
             writer_admitted_at: None,
             current_writer_category: SqliteWorkloadCategory::Other,
+            pool_slot: None,
             #[cfg(test)]
             drop_counter: None,
             #[cfg(test)]
@@ -126,6 +130,7 @@ impl NativeStatementCallbackContext {
             statement_metadata: [CachedStatementMetadata::EMPTY; STATEMENT_CACHE_SIZE],
             writer_admitted_at: None,
             current_writer_category: SqliteWorkloadCategory::Other,
+            pool_slot: None,
             drop_counter: Some(drop_counter),
             observed_reprepare_count: None,
         }
@@ -148,6 +153,7 @@ impl NativeStatementCallbackContext {
             statement_metadata: [CachedStatementMetadata::EMPTY; STATEMENT_CACHE_SIZE],
             writer_admitted_at: None,
             current_writer_category: SqliteWorkloadCategory::Other,
+            pool_slot: None,
             drop_counter: None,
             observed_reprepare_count: Some(observed_reprepare_count),
         }
@@ -418,6 +424,16 @@ pub(crate) async fn install_native_statement_baseline(
         NativeStatementCallbackContext::new(collector),
     )
     .await
+}
+
+pub(crate) async fn install_native_statement_baseline_with_slot(
+    conn: &mut SqliteConnection,
+    collector: SqliteWorkloadCollector,
+    pool_slot: Option<crate::pool_observer::ConnectionSlot>,
+) -> Result<(), sqlx::Error> {
+    let mut context = NativeStatementCallbackContext::new(collector);
+    context.pool_slot = pool_slot;
+    install_native_statement_baseline_with_context(conn, context).await
 }
 
 #[cfg(test)]

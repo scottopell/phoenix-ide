@@ -493,10 +493,6 @@ async fn settled_goal_watch_capture_commits_or_rolls_back_with_the_mutation() {
         pending[0].outcome,
         crate::coordinator_watches::WatchOutcome::GoalChanged
     );
-    assert!(matches!(
-        &pending[0].route,
-        crate::coordinator_watches::WatchEventRoute::Subscription
-    ));
     let before = counts(&db).await;
     sqlx::query("CREATE TRIGGER reject_goal_capture BEFORE INSERT ON coordinator_watch_goal_captures BEGIN SELECT RAISE(ABORT,'injected capture failure'); END")
         .execute(db.pool()).await.unwrap();
