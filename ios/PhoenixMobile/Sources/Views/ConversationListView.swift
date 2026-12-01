@@ -7,7 +7,10 @@ struct ConversationListView: View {
     @Environment(AppModel.self) private var model
     @State private var showNewConversation = false
     @State private var showSettings = false
-    @State private var navPath: [String] = []
+    @State private var navPath: [String]
+
+    init(path: [String] = []) { _navPath = State(initialValue: path) }
+
     @State private var openingCoordinator = false
 
     static func ordinaryRows(from conversations: [Conversation], coordinatorConversationId: String?) -> [Conversation] {
@@ -310,7 +313,15 @@ struct ConversationListView: View {
     private func consumePendingNavigation() {
         guard let id = model.pendingOpenConversationId else { return }
         model.pendingOpenConversationId = nil
-        navPath = [model.notificationNavigationId(for: id)]
+        navPath = Self.path(navPath, opening: model.notificationNavigationId(for: id))
+    }
+
+    /// A conversation already in the path is returned to, keeping its view. Replacing
+    /// it with a new view of the same session would discard its draft, and the old
+    /// view's closing could stop the stream the new one had just started.
+    static func path(_ path: [String], opening id: String) -> [String] {
+        guard let index = path.lastIndex(of: id) else { return [id] }
+        return Array(path[...index])
     }
 
     /// Freshness note shown only when the cache is meaningfully stale.

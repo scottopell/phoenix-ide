@@ -13,24 +13,30 @@ final class DestinationIdentityTests: XCTestCase {
     private var model: AppModel!
     private var window: UIWindow!
     private var previousDirectory: URL!
+    private let keys = ["phoenix.coordinatorConversationId", "phoenix.serverURL"]
+    private var previousValues: [String: Any] = [:]
 
     override func setUp() async throws {
         previousDirectory = DiskStore.baseDirectory
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-destination-identity-\(UUID().uuidString)")
-        UserDefaults.standard.removeObject(forKey: "phoenix.coordinatorConversationId")
-        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+        for key in keys {
+            previousValues[key] = UserDefaults.standard.object(forKey: key)
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         server = try await ConversationServer.start()
         model = AppModel()
         model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
         await model.refreshList()
-        XCTAssertEqual(Set(model.listStore.conversations.map(\.id)), ["A", "B"])
+        XCTAssertEqual(Set(model.listStore.conversations.map(\.id)), ["A", "B", "C"])
+    }
 
+    private func show(path: [String] = []) throws {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(
-            rootView: ConversationListView().environment(model).environment(\.scenePhase, .active))
+            rootView: ConversationListView(path: path).environment(model).environment(\.scenePhase, .active))
         window.makeKeyAndVisible()
     }
 
@@ -42,6 +48,7 @@ final class DestinationIdentityTests: XCTestCase {
         model = nil
         server.stop()
         DiskStore.baseDirectory = previousDirectory
+        for key in keys { UserDefaults.standard.set(previousValues[key], forKey: key) }
     }
 
     private func eventually(
@@ -68,15 +75,120 @@ final class DestinationIdentityTests: XCTestCase {
     }
 
     private func openAndType(_ draft: String, in row: String) async throws {
+        try show()
         tapNotification(for: row)
+        try await awaitLive(row)
+        try await type(draft, in: row)
+    }
+
+    private func awaitLive(_ row: String) async throws {
         let opened = try session(row)
         await eventually("\(row) is live") { opened.connection == .live && opened.conversation != nil }
+    }
+
+    private func type(_ draft: String, in row: String) async throws {
         await eventually("\(row)'s composer") { self.composers().count == 1 }
         let composer = try XCTUnwrap(composers().first)
         XCTAssertTrue(composer.becomeFirstResponder())
         composer.insertText(draft)
         await settle()
         XCTAssertEqual(composers().map(\.text), [draft])
+    }
+
+    private func element(_ identifier: String, in object: NSObject) -> NSObject? {
+        if (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == identifier
+            || (object.value(forKey: "accessibilityIdentifier") as? String) == identifier
+        {
+            return object
+        }
+        var children = (object.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+        let count = object.accessibilityElementCount()
+        if children.isEmpty, count != NSNotFound, count > 0 {
+            children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+        }
+        children += (object as? UIView)?.subviews ?? []
+        for child in children {
+            if let found = element(identifier, in: child) { return found }
+        }
+        return nil
+    }
+
+    /// SwiftUI builds no accessibility elements in a process that nothing inspects.
+    private func setAutomation(_ enabled: Bool) throws {
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let symbol = try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled"))
+        typealias Setter = @convention(c) (Int32) -> Void
+        unsafeBitCast(symbol, to: Setter.self)(enabled ? 1 : 0)
+    }
+
+    private func pressSend(expectingEnabled: Bool = true) async throws {
+        try setAutomation(true)
+        defer { try? setAutomation(false) }
+        await eventually("Send is reachable") { self.element("conversation.send", in: self.window) != nil }
+        let send = try XCTUnwrap(element("conversation.send", in: window), "no Send button")
+        let pressed = send.accessibilityActivate()
+        if expectingEnabled { XCTAssertTrue(pressed, "Send is disabled") }
+    }
+
+    func testSendAfterATapDeliversOnlyWhatWasTypedInThatConversation() async throws {
+        try await openAndType("for A only", in: "A")
+        tapNotification(for: "B")
+        try await awaitLive("B")
+        await settle()
+        try await type("for B", in: "B")
+        try await pressSend()
+        await eventually("something was sent") { !self.server.sent.isEmpty }
+        await settle()
+        XCTAssertEqual(server.sent, ["B: for B"])
+    }
+
+    /// B was opened before, so its session can accept a message.
+    func testSendRightAfterATapSendsNothingTypedInTheOtherConversation() async throws {
+        let seen = try session("B")
+        seen.start()
+        try await awaitLive("B")
+        seen.closeView()
+        try await openAndType("for A only", in: "A")
+        tapNotification(for: "B")
+        await settle()
+        try await pressSend(expectingEnabled: false)
+        await settle()
+        XCTAssertEqual(server.sent, [])
+    }
+
+    /// A tap for a conversation that the path already holds returns to it.
+    private func assertTapReturns(to row: String, in path: [String], draftIsOnTop: Bool) async throws {
+        try show(path: path)
+        try await awaitLive(path[path.count - 1])
+        if draftIsOnTop { try await type("still for \(row)", in: row) }
+        tapNotification(for: row)
+        await eventually("only \(row) streams") { self.server.streams == [row] }
+        await settle()
+        XCTAssertEqual(server.streams, [row])
+        XCTAssertEqual(try session(row).connection, .live)
+        XCTAssertEqual(composers().map(\.text), [draftIsOnTop ? "still for \(row)" : ""])
+    }
+
+    func testATapForTheConversationOnTopOfAnotherKeepsItsDraftAndStream() async throws {
+        try await assertTapReturns(to: "B", in: ["A", "B"], draftIsOnTop: true)
+    }
+
+    func testATapForAConversationUnderAnotherReturnsToItAndStartsIt() async throws {
+        try await assertTapReturns(to: "B", in: ["A", "B", "C"], draftIsOnTop: false)
+    }
+
+    func testATapForTheRootUnderAnotherReturnsToItAndStartsIt() async throws {
+        try await assertTapReturns(to: "A", in: ["A", "B"], draftIsOnTop: false)
+    }
+
+    func testThePathAfterATap() {
+        for (path, id, expected) in [
+            ([], "B", ["B"]), (["A"], "B", ["B"]), (["A"], "A", ["A"]), (["A", "B"], "B", ["A", "B"]),
+            (["A", "B", "C"], "B", ["A", "B"]), (["A", "B"], "A", ["A"]), (["A", "B"], "C", ["C"]),
+            (["B", "C", "B"], "B", ["B", "C", "B"]),
+        ] as [([String], String, [String])] {
+            XCTAssertEqual(ConversationListView.path(path, opening: id), expected)
+        }
     }
 
     func testADraftIsNotLeftInTheComposerOfTheConversationOpenedOverIt() async throws {
@@ -87,6 +199,7 @@ final class DestinationIdentityTests: XCTestCase {
     }
 
     func testTheConversationOpenedOverAnotherStartsAndTheOtherStops() async throws {
+        try show()
         tapNotification(for: "A")
         let first = try session("A")
         await eventually("A is live") { first.connection == .live && first.conversation != nil }
@@ -111,6 +224,10 @@ private final class ConversationServer: @unchecked Sendable {
     private let lock = NSLock()
     private var open: [NWConnection] = []
     private var storedStreams: [String] = []
+    private var storedSent: [String] = []
+
+    /// "<conversation>: <text>" for every message sent.
+    var sent: [String] { lock.withLock { storedSent } }
 
     /// The conversations whose stream the app holds open, oldest first.
     var streams: [String] { lock.withLock { storedStreams } }
@@ -142,9 +259,19 @@ private final class ConversationServer: @unchecked Sendable {
     private func serve(_ connection: NWConnection) {
         lock.withLock { open.append(connection) }
         connection.start(queue: queue)
+        receive(connection, Data())
+    }
+
+    private func receive(_ connection: NWConnection, _ received: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
             guard let self, let data else { return connection.cancel() }
-            let request = String(decoding: data, as: UTF8.self).components(separatedBy: " ")
+            let all = received + data
+            let parts = String(decoding: all, as: UTF8.self).components(separatedBy: "\r\n\r\n")
+            let length = parts[0].components(separatedBy: "\r\n")
+                .first { $0.lowercased().hasPrefix("content-length:") }
+                .flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
+            guard parts.count > 1, parts[1].utf8.count >= length else { return self.receive(connection, all) }
+            let request = parts[0].components(separatedBy: " ")
             let path = request[1].components(separatedBy: "?")[0].split(separator: "/").map(String.init)
             if request[0] == "GET", path == ["api", "product-conversations"] {
                 self.answer(connection, "200 OK", self.list)
@@ -160,6 +287,11 @@ private final class ConversationServer: @unchecked Sendable {
                 connection.send(
                     content: Data("\(head)event: init\ndata: \(event)\n\n".utf8),
                     completion: .contentProcessed { _ in })
+            } else if request[0] == "POST", path.count == 4, path[3] == "chat" {
+                let body = try? JSONSerialization.jsonObject(with: Data(parts[1].utf8)) as? [String: Any]
+                let text = body?["text"] as? String ?? "?"
+                self.lock.withLock { self.storedSent.append("\(path[2]): \(text)") }
+                self.answer(connection, "200 OK", #"{"queued":true}"#)
             } else {
                 self.answer(connection, "503 Service Unavailable", "{}")
             }
@@ -184,7 +316,7 @@ private final class ConversationServer: @unchecked Sendable {
     }
 
     private var list: String {
-        let rows = ["A", "B"].map { row in
+        let rows = ["A", "B", "C"].map { row in
             """
             {"product_conversation_id":"product-\(row)","canonical_route":"/product-conversations/product-\(row)",\
             "canonical_root":{"transcript_row_id":"\(row)","slug":null,"title":"\(row)"},\
