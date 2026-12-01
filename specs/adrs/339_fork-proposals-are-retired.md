@@ -1,4 +1,4 @@
-# ADR-337: Fork proposals are retired
+# ADR-339: Fork proposals are retired
 
 - **Status:** Accepted
 - **Date:** 2026-12-01
