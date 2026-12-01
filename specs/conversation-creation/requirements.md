@@ -105,25 +105,9 @@ because their code changes never share a directory.
 
 ---
 
-### REQ-PROJ-005A: Worktree Build Cache Pre-Warm Is Best-Effort
+### REQ-PROJ-005A: Reserved compatibility identifier
 
-WHEN Phoenix creates a new conversation worktree under `.phoenix/worktrees/{product-conversation-id}/`
-THE SYSTEM MAY pre-warm allowlisted repository-local build cache directories from the repository root
-AND SHALL keep the destination paths inside the new worktree
-AND SHALL skip missing sources and existing destination paths
-AND SHALL use copy-on-write clone semantics only when supported by the platform/filesystem
-AND SHALL NOT fall back to a large physical copy
-AND SHALL NOT fail worktree creation when pre-warm cloning is unsupported or fails
-
-The allowlist is intentionally narrow: `node_modules/.cache/`, `.next/cache/`, `.turbo/`,
-and project-local `.vite/`. Phoenix does not pre-warm Cargo `target/` artifacts, `.git/`,
-`.phoenix*`, lock files, sockets, PID files, arbitrary ignored directories, or full dependency
-trees such as `node_modules/`.
-
-**Rationale:** Pre-warming improves time-to-first-build for isolated Phoenix worktrees on
-filesystems with cheap block cloning, while preserving the isolation guarantee. The cloned
-files occupy independent worktree paths and diverge normally when rebuilt; failure to clone
-only loses an optimization, never correctness.
+THE SYSTEM SHALL NOT assign behavior to REQ-PROJ-005A
 
 ---
 

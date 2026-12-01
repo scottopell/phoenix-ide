@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+mod comparison;
 mod reconciliation;
 use reconciliation::ReconciliationRun;
 use reconciliation::SharedStatus;
@@ -258,12 +259,6 @@ pub struct ReconcileStats {
     pub pruned: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct FtsReconcilePlan {
-    locator_repair_required: bool,
-    messages: Vec<Message>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FtsMessageReconcileOutcome {
     Unchanged,
@@ -390,61 +385,30 @@ impl Fts5Retriever {
         F: FnMut() -> Result<G, RetrievalError> + Send,
         G: Send,
     {
-        let plan = self.discover_reconcile_plan().await?;
-        if plan.locator_repair_required {
+        if self.locator_repair_required(admit).await? {
             run.phase(ReconciliationPhase::LocatorRepair);
             let _admitted = admit()?;
             self.repair_locator_rows().await?;
         }
         run.phase(ReconciliationPhase::Messages);
         let mut stats = ReconcileStats::default();
-        for message in plan.messages {
-            let _admitted = admit()?;
-            match self.reconcile_message(message).await? {
-                FtsMessageReconcileOutcome::Unchanged => {}
-                FtsMessageReconcileOutcome::Indexed => stats.indexed += 1,
-                FtsMessageReconcileOutcome::Reindexed => stats.reindexed += 1,
+        let mut cursor = self.start_comparison().await?;
+        while let Some(page) = self.compare_page(&mut cursor).await? {
+            drop(admit()?);
+            for message_id in &page.differing {
+                let _admitted = admit()?;
+                match self.reconcile_message(message_id).await? {
+                    FtsMessageReconcileOutcome::Unchanged => {}
+                    FtsMessageReconcileOutcome::Indexed => stats.indexed += 1,
+                    FtsMessageReconcileOutcome::Reindexed => stats.reindexed += 1,
+                }
             }
-            run.message_processed();
+            run.messages_processed(page.compared);
         }
         run.phase(ReconciliationPhase::Pruning);
         let _admitted = admit()?;
         stats.pruned = self.prune_orphans().await?;
         Ok(stats)
-    }
-
-    /// Discover source messages and locator drift without mutating the index.
-    ///
-    /// # Errors
-    /// Returns [`RetrievalError`] when `SQLite` discovery or attachment hydration fails.
-    pub async fn discover_reconcile_plan(&self) -> Result<FtsReconcilePlan, RetrievalError> {
-        let locator_repair_required: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1 FROM message_fts_rows
-                WHERE fts_rowid NOT IN (SELECT rowid FROM message_fts)
-                UNION ALL
-                SELECT 1 FROM message_fts
-                WHERE rowid NOT IN (SELECT fts_rowid FROM message_fts_rows)
-            )",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        let mut messages = sqlx::query(
-            "SELECT message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id FROM messages",
-        )
-        .try_map(crate::parse_message_row)
-        .fetch_all(&self.pool)
-        .await?;
-        crate::hydrate_attachments(&self.pool, &mut messages).await?;
-        Ok(FtsReconcilePlan {
-            locator_repair_required,
-            messages,
-        })
-    }
-
-    #[must_use]
-    pub fn locator_repair_required(plan: &FtsReconcilePlan) -> bool {
-        plan.locator_repair_required
     }
 
     /// Repair inconsistent FTS physical-row locators atomically.
@@ -469,25 +433,20 @@ impl Fts5Retriever {
         Ok(())
     }
 
-    #[must_use]
-    pub fn messages(plan: FtsReconcilePlan) -> Vec<Message> {
-        plan.messages
-    }
-
     /// Reconcile one discovered source message as one atomic write unit.
     ///
     /// # Errors
     /// Returns [`RetrievalError`] when the index read or write fails.
     pub async fn reconcile_message(
         &self,
-        planned_message: Message,
+        message_id: &str,
     ) -> Result<FtsMessageReconcileOutcome, RetrievalError> {
         let mut tx = self.pool.begin().await?;
         let mut messages = sqlx::query(
             "SELECT message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id
              FROM messages WHERE message_id = ?1",
         )
-        .bind(&planned_message.message_id)
+        .bind(message_id)
         .try_map(crate::parse_message_row)
         .fetch_all(&mut *tx)
         .await?;
@@ -966,7 +925,6 @@ fn sqlx_from_db_error(error: crate::DbError) -> sqlx::Error {
         | crate::DbError::CloseFoundationNotFound(_)
         | crate::DbError::SubAgentLifecycleConflict(_)
         | crate::DbError::DirectTurnConflict(_)
-        | crate::DbError::ForkProposalConflict(_)
         | crate::DbError::GitRepositoryWorkScopeProjectConflict { .. }
         | crate::DbError::DormantGitRepositoryCatchupPermitTargetMismatch
         | crate::DbError::DormantGitRepositoryCatchupStaleOperation
@@ -2115,7 +2073,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_plan_discovery_is_read_only() {
+    async fn locator_check_and_comparison_are_read_only() {
         let db = seed().await;
         db.add_message(
             "m1",
@@ -2130,20 +2088,20 @@ mod tests {
             .execute(db.pool())
             .await
             .unwrap();
-        sqlx::query("DELETE FROM message_fts_rows")
-            .execute(db.pool())
-            .await
-            .unwrap();
         let r = db.fts_retriever();
 
-        let plan = r.discover_reconcile_plan().await.unwrap();
+        assert!(r.locator_repair_required(&mut || Ok(())).await.unwrap());
+        let mut cursor = r.start_comparison().await.unwrap();
+        let page = r.compare_page(&mut cursor).await.unwrap().unwrap();
 
-        assert_eq!(Fts5Retriever::messages(plan).len(), 1);
-        let indexed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_fts_rows")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(indexed, 0);
+        assert_eq!(page.differing, ["m1"]);
+        let (locators, physical): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM message_fts_rows), (SELECT COUNT(*) FROM message_fts)",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!((locators, physical), (1, 0));
     }
 
     #[tokio::test]
@@ -2424,15 +2382,10 @@ mod tests {
         .await
         .unwrap();
         let mut retriever = db.fts_retriever();
-        let stale_message =
-            Fts5Retriever::messages(retriever.discover_reconcile_plan().await.unwrap())
-                .into_iter()
-                .find(|message| message.message_id == "m-stale-plan")
-                .unwrap();
         let barrier = Arc::new(SourceSnapshotTestBarrier::default());
         retriever.install_source_snapshot_test_barrier(barrier.clone());
         let reconcile =
-            tokio::spawn(async move { retriever.reconcile_message(stale_message).await });
+            tokio::spawn(async move { retriever.reconcile_message("m-stale-plan").await });
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
             barrier.hydrated.notified(),

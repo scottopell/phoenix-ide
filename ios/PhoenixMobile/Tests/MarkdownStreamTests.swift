@@ -199,13 +199,13 @@ final class MarkdownStreamTests: XCTestCase {
         let expansion = MarkdownExpansion.shared
         let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(disclosure))
         let row = content.rows[0]
-        guard case .summary(let text, let open) = row.kind else { return XCTFail("summary") }
+        guard case .summary(_, let open) = row.kind else { return XCTFail("summary") }
         func isOpen(_ id: String) -> Bool {
-            expansion.isOpen(MarkdownExpansion.key(row, text, messageID: id), by: open)
+            expansion.isOpen(MarkdownExpansion.key(row, messageID: id), by: open)
         }
         func openInBubble(_ request: String) {
             expansion.set(
-                MarkdownExpansion.key(row, text, messageID: MarkdownExpansion.streamingID(request)), open: true)
+                MarkdownExpansion.key(row, messageID: MarkdownExpansion.streamingID(request)), open: true)
         }
         openInBubble("r1")
         XCTAssertTrue(isOpen(MarkdownExpansion.streamingID("r1")))
@@ -220,13 +220,54 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertFalse(isOpen("m2"))
     }
 
+    /// A reference that arrives late moves its note to the end, and every block index
+    /// after it.
+    func testALateReferenceMovesNoOpenDisclosure() {
+        func disclosure(_ name: String) -> String {
+            "<details><summary>\(name)</summary>\n\nbody of \(name)\n\n</details>\n\n"
+        }
+        let start = "Start.\n\n[^n]: note\n\n" + disclosure("A") + disclosure("B") + disclosure("")
+        let arriving = Arriving(start)
+        let shown = hostedBubble(arriving, request: "late")
+        XCTAssertEqual(shown().filter { $0.hasPrefix("body") }, [])
+        let rows = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(start)).rows
+            .filter { if case .summary = $0.kind { true } else { false } }
+        XCTAssertEqual(rows.map(\.disclosure), [0, 1, 2])
+        let id = MarkdownExpansion.streamingID("late")
+        for row in rows.dropFirst() {
+            MarkdownExpansion.shared.set(MarkdownExpansion.key(row, messageID: id), open: true)
+        }
+        XCTAssertEqual(shown().filter { $0.hasPrefix("body") }, ["body of B", "body of"])
+        arriving.text += "See[^n] it."
+        settle(0.3)
+        let after = shown()
+        XCTAssertTrue(after.contains("See1 it."), "\(after)")
+        XCTAssertEqual(after.filter { $0.hasPrefix("body") }, ["body of B", "body of"])
+        // Also one without a title, in the finished message.
+        MarkdownExpansion.shared.finish("late", as: "m-late")
+        let finished = MarkdownMessage.contents([(1, arriving.text)])[0].rows
+            .filter { if case .summary = $0.kind { true } else { false } }
+        XCTAssertEqual(finished.map {
+            MarkdownExpansion.shared.isOpen(MarkdownExpansion.key($0, messageID: "m-late"), by: false)
+        }, [false, true, true])
+    }
+
+    func testDisclosuresAreNumberedAcrossAMessage() {
+        let one = "<details><summary>S</summary>\n\nb\n\n</details>"
+        let contents = MarkdownMessage.contents([(0, one + "\n\n" + one), (2, "text"), (3, one)])
+        XCTAssertEqual(contents.flatMap(\.rows).compactMap(\.disclosure), [0, 1, 2])
+        // The same source elsewhere in a message is another entry of the cache.
+        XCTAssertEqual(
+            MarkdownMessage.contents([(3, one)]).flatMap(\.rows).compactMap(\.disclosure), [0])
+    }
+
     func testTheBubbleDrawsWhatWasOpenedInItsOwnReply() throws {
         let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(disclosure))
-        guard case .summary(let text, _) = content.rows[0].kind else { return XCTFail("summary") }
+        guard case .summary = content.rows[0].kind else { return XCTFail("summary") }
         XCTAssertEqual(hostedBubble(Arriving(disclosure), request: "r3")(), ["S", "end"])
         MarkdownExpansion.shared.set(
             MarkdownExpansion.key(
-                content.rows[0], text, messageID: MarkdownExpansion.streamingID("r3")), open: true)
+                content.rows[0], messageID: MarkdownExpansion.streamingID("r3")), open: true)
         XCTAssertEqual(hostedBubble(Arriving(disclosure), request: "r3")(), ["S", "body", "end"])
         XCTAssertEqual(hostedBubble(Arriving(disclosure), request: "r4")(), ["S", "end"])
     }

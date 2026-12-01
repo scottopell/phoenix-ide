@@ -27,7 +27,7 @@ mechanism is mostly plumbing.
 - Lazy server spawn on first operation; default session named `main`.
 - Stale-socket detection (post-system-reboot recovery) — silent unlink
   and recreate, no in-pane breadcrumb.
-- Conversation-hard-delete cascade (kills server, unlinks socket).
+- Terminal cleanup cascade (kills server, unlinks socket).
 - Server survives Phoenix process restart; the OS keeps it alive
   independently.
 - `tmux` agent tool — pure pass-through that prepends `-S <conv-sock>`
@@ -56,7 +56,7 @@ mechanism is mostly plumbing.
 | Tool name | `tmux` | Matches what the tool literally is |
 | Server spawn timing | Lazy on first operation | No idle servers for unused conversations |
 | Default session name | `main` | Tmux's most-recent-session rule resolves argless `-t` to `main` |
-| Lifetime | Conversation hard-delete only | Soft state (archive, close-tab) does not kill the server |
+| Lifetime | Close, or sub-agent end with no other owner | Soft state (close-tab, blur) does not kill the server |
 | Phoenix restart | Server survives | Core value-prop. The OS keeps tmux processes alive |
 | System reboot | Detect + silent recreate | Stale socket file unlinked; no breadcrumb (would corrupt pane input) |
 | In-app terminal | Auto-attach when tmux available; direct-PTY fallback otherwise | Free scrollback + persistence; preserves v1 behaviour where tmux is absent |
@@ -77,18 +77,18 @@ mechanism is mostly plumbing.
    capture, timeout/cancel handling, response shaping. Integration test
    covering `new-window`, `capture-pane`, `send-keys`, `kill-window` end-
    to-end.
-4. **Hard-delete cascade** — wire `cascade_tmux_on_delete` into the
-   bedrock hard-delete handler per REQ-BED-032, alongside the bash handle
-   cascade and projects worktree cleanup. Direct function call; no
+4. **Terminal cleanup cascade** — call `cascade_tmux_on_delete` at
+   sub-agent end per REQ-BED-032, alongside the bash handle
+   cascade. Direct function call; no
    event-bus / subscriber pattern.
 5. **Terminal attach branching** — `build_pty_exec_argv` switches between
    `tmux attach` and `$SHELL -i`. Single-attach constraint preserved.
 
 ## Bedrock Dependency
 
-REQ-TMUX-007's hard-delete cascade is wired through
-`cascade_tmux_on_delete`, called directly from the bedrock hard-delete
-handler per REQ-BED-032. The cascade orchestrator runs as a sequence of
+REQ-TMUX-007's cleanup cascade is wired through
+`cascade_tmux_on_delete`, called directly at sub-agent end per
+REQ-BED-032. The cascade orchestrator runs as a sequence of
 direct function calls; there is no event-bus / subscriber-registration
 pattern. Both REQ-BED-032 and this spec are part of the same review;
 implementation is unblocked.
@@ -103,7 +103,7 @@ implementation is unblocked.
 | **REQ-TMUX-004:** In-App Terminal Auto-Attaches When Tmux Available | ✅ Complete | `crates/phoenix-ide/src/terminal/spawn.rs:3,27,51,283`; argv branching done before fork; outer-tmux nesting refusal handled |
 | **REQ-TMUX-005:** Server Survives Phoenix Process Restart | ✅ Complete | Probe-based reattach in `tools/tmux/probe.rs`; reused on operation per `terminal/ws.rs:319-322` |
 | **REQ-TMUX-006:** Stale Socket Detection (System Reboot Recovery) | ✅ Complete | `tools/tmux/probe.rs:3` (DeadSocket path); silent unlink + respawn |
-| **REQ-TMUX-007:** Server Termination on Conversation Hard-Delete | ✅ Complete | `runtime.rs:511-515` exposes registry to bedrock cascade; wired alongside bash + projects per REQ-BED-032 |
+| **REQ-TMUX-007:** Server Termination at Sub-Agent End and Close | ✅ Complete | `runtime.rs:511-515` exposes registry to bedrock cascade; wired alongside bash per REQ-BED-032 |
 | **REQ-TMUX-008:** Conversation Soft-State Does Not Affect Server | ✅ Complete | Implicit (no soft-delete hook exists for tmux registry); soft-archive paths in `runtime.rs` do not touch `tmux_registry` |
 | **REQ-TMUX-009:** Tool Description Communicates Two-Tier Persistence Model | ✅ Complete | Tool description text at `tools.rs:326` (referenced by `tools/tmux.rs:3`) |
 | **REQ-TMUX-010:** Tool Cancellation and Output Limits | ✅ Complete | `tools/tmux/invoke.rs:6-18,53` — timeout default + max, middle-truncate at 128 KB |
@@ -147,6 +147,5 @@ conversation dated April 2026 and confirmed by the panel review (see the
   constraint applies on both the tmux-attach and direct-PTY paths; this
   spec does not require any edit to the terminal spec.
 - `specs/bedrock/`: REQ-BED-032 owns the cascade orchestrator that calls
-  `cascade_tmux_on_delete` (this spec), `cascade_bash_on_delete`
-  (specs/bash/), and `cascade_projects_on_delete` (specs/projects/) in
-  order. No new bedrock states.
+  `cascade_tmux_on_delete` (this spec) and `cascade_bash_on_delete`
+  (specs/bash/) in order. No new bedrock states.

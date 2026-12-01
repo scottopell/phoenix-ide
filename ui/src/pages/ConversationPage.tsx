@@ -114,15 +114,6 @@ import { ConversationMarginSlotProvider } from '../contexts/ConversationMarginSl
 import { EnsureReviewNotesProvider } from '../contexts/ReviewNotesContext';
 import { useViewerRestorationSettled, useViewerSlot } from '../contexts/ViewerSlotContext';
 import { useConversationReadiness } from '../contexts/useConversationReadiness';
-import {
-  ForkProposalsProvider,
-  useForkProposals,
-  type ForkActionOutcome,
-} from '../contexts/ForkProposalsContext';
-
-const ForkProposalReview = lazy(() =>
-  import('../components/ForkProposalReview').then((m) => ({ default: m.ForkProposalReview })),
-);
 
 const TERMINAL_COLLAPSED_PX = 32;
 const terminalPaneMax = () => Math.min(800, Math.floor(window.innerHeight * 0.75));
@@ -162,7 +153,6 @@ async function resolveConversationRoute(routeSegment: string) {
     return api.getConversationRoute(routeSegment);
   }
 }
-
 
 interface ConversationPageProps {
   routePrefix?: '/c' | '/global';
@@ -427,7 +417,7 @@ function ConversationPageContent({
 
   // Page-level state — not conversation data
   const [error, setError] = useState<string | null>(null);
-  const [deletingConversation, setDeletingConversation] = useState(false);
+  const [discardingCreation, setDiscardingCreation] = useState(false);
   // Bumped by every user send or dismissal; see ErrorBanner `userActionSeq`.
   const userActionSeqRef = useRef(0);
   const historyGenerationRef = useRef(0);
@@ -693,7 +683,7 @@ function ConversationPageContent({
     // useState resets — React batches these into the same render.
     setError(null);
     setResolvedRouteConversationId(null);
-    setDeletingConversation(false);
+    setDiscardingCreation(false);
     setShowFileBrowser(false);
     setShowMobileTerminal(false);
     setTerminalStatus({ activity: 'disconnected', unreadLines: 0, cwd: '' });
@@ -992,7 +982,6 @@ function ConversationPageContent({
     dispatch,
     eventCursorRef,
   ]);
-
 
   // Load conversation by slug — skip if atom already has data from a previous visit
   useEffect(() => {
@@ -1544,36 +1533,6 @@ function ConversationPageContent({
     }
   }, [navigate, showInfo]);
 
-  // Fork proposal review outcomes (REQ-PROJ-034 / 037): navigate to the new
-  // fork / refinement conversation, or toast a terminal/conflict result.
-  const handleForkOutcome = useCallback(
-    (outcome: ForkActionOutcome) => {
-      switch (outcome.kind) {
-        case 'spawned':
-        case 'promoted':
-          if (outcome.conversationId) {
-            const label = outcome.kind === 'spawned' ? 'fork' : 'refinement';
-            void openConversationById(
-              outcome.conversationId,
-              `Created ${label} conversation.`,
-              `Created ${label} conversation.`,
-              outcome.ownerGeneration,
-            );
-          }
-          break;
-        case 'dismissed':
-          showInfo('Proposal dismissed.');
-          break;
-        case 'already_resolved':
-          showInfo('This proposal was already resolved.');
-          break;
-        default:
-          outcome.kind satisfies never;
-      }
-    },
-    [openConversationById, showInfo],
-  );
-
   const handleTriggerContinuation = useCallback(async () => {
     if (!conversationId || isArchived || readOnly) return;
 
@@ -1930,19 +1889,19 @@ function ConversationPageContent({
     }
     navigate('/new');
   }, [creationFailedDraft, navigate]);
-  const handleDeleteProvisioningConversation = useCallback(async () => {
-    if (!conversationId || deletingConversation) return;
-    setDeletingConversation(true);
+  const handleDiscardCreation = useCallback(async () => {
+    if (!conversationId || discardingCreation) return;
+    setDiscardingCreation(true);
     try {
-      await api.deleteConversation(conversationId);
+      await api.discardUnfinishedCreation(conversationId);
       await cacheDB.deleteConversation(conversationId);
       clearCreateIntent(conversationId);
       navigate('/');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete conversation');
-      setDeletingConversation(false);
+      setError(err instanceof Error ? err.message : 'Failed to discard creation');
+      setDiscardingCreation(false);
     }
-  }, [conversationId, deletingConversation, navigate]);
+  }, [conversationId, discardingCreation, navigate]);
 
   useEffect(() => {
     if (convStateForChildren.type === 'provisioning') return;
@@ -2250,13 +2209,6 @@ function ConversationPageContent({
     : conversation;
 
   return (
-    <ForkProposalsProvider
-      conversationId={conversationId}
-      ownerGeneration={conversationRouteOwnerRef.current.generation}
-      originTerminal={isArchived || isTerminalConversationState(convStateForChildren)}
-      onOutcome={handleForkOutcome}
-      onError={showError}
-    >
     <div
       {...(embeddedShell ? {} : { id: 'app', 'data-conversation-layout-root': '' })}
       ref={setAppElement}
@@ -2353,10 +2305,10 @@ function ConversationPageContent({
           <button
             type="button"
             className="context-exhausted-copy"
-            disabled={deletingConversation}
-            onClick={() => void handleDeleteProvisioningConversation()}
+            disabled={discardingCreation}
+            onClick={() => void handleDiscardCreation()}
           >
-            {deletingConversation ? 'Deleting…' : 'Delete'}
+            {discardingCreation ? 'Discarding…' : 'Discard'}
           </button>
         </div>
       )}
@@ -2374,10 +2326,10 @@ function ConversationPageContent({
               <button
                 type="button"
                 className="context-exhausted-copy"
-                disabled={deletingConversation}
-                onClick={() => void handleDeleteProvisioningConversation()}
+                disabled={discardingCreation}
+                onClick={() => void handleDiscardCreation()}
               >
-                {deletingConversation ? 'Deleting…' : 'Delete'}
+                {discardingCreation ? 'Discarding…' : 'Discard'}
               </button>
               {creationFailedPrompt && (
                 <button
@@ -2409,10 +2361,10 @@ function ConversationPageContent({
               <button
                 type="button"
                 className="context-exhausted-copy"
-                disabled={deletingConversation}
-                onClick={() => void handleDeleteProvisioningConversation()}
+                disabled={discardingCreation}
+                onClick={() => void handleDiscardCreation()}
               >
-                {deletingConversation ? 'Deleting…' : 'Delete'}
+                {discardingCreation ? 'Discarding…' : 'Discard'}
               </button>
             </div>
             {creationCancelledPrompt && (
@@ -2783,7 +2735,6 @@ function ConversationPageContent({
         </Suspense>
       )}
 
-
       {/* Mobile file browser overlay */}
       {fileRootPath && (
         <FileBrowserOverlay
@@ -2807,32 +2758,5 @@ function ConversationPageContent({
         onLiveResize={handleViewerLiveResize}
       />
     </div>
-    {/* Fork proposal review modal — full-screen, driven by the ForkProposals
-        store's openProposalId (REQ-PROJ-034 / 037). */}
-    <ForkReviewOverlay />
-    </ForkProposalsProvider>
-  );
-}
-
-/** Mounts the fork-proposal review modal when the store has an open proposal.
- *  Lives inside <ForkProposalsProvider> so it can read the open id + actions. */
-function ForkReviewOverlay() {
-  const fork = useForkProposals();
-  if (!fork || !fork.openProposalId) return null;
-  const proposal = fork.getProposal(fork.openProposalId);
-  // Only `pending` proposals are reviewable; a resolved one (e.g. another tab
-  // acted, then the list refetched) withdraws the modal.
-  if (!proposal || proposal.status !== 'pending') return null;
-  const proposalId = proposal.id;
-  return (
-    <Suspense fallback={null}>
-      <ForkProposalReview
-        proposal={proposal}
-        onApprove={() => fork.approve(proposalId)}
-        onDismiss={() => fork.dismiss(proposalId)}
-        onRequestChanges={(note) => fork.requestChanges(proposalId, note)}
-        onClose={fork.closeReview}
-      />
-    </Suspense>
   );
 }

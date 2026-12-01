@@ -189,14 +189,14 @@ AND run the resource-cleanup cascade required by that Close flow
 
 THE SYSTEM SHALL NOT expose `archive`, `unarchive`, `abandon`, or `mark_merged` as current ordinary lifecycle write operations
 
-WHEN the client requests delete for a History conversation
-THE SYSTEM SHALL permanently remove the conversation and all messages
-AND run any remaining cleanup required for deletion
+WHEN the client requests delete for a conversation whose creation never finished
+THE SYSTEM SHALL discard it
+AND SHALL refuse every other conversation with a client error (REQ-BED-031B)
 
 WHEN the client requests rename with a new slug
 THE SYSTEM SHALL update the slug if it is not already taken
 
-**Rationale:** Users manage conversation lifecycle through Open, Close, History, and Delete permanently. The API should expose the same unified product model rather than preserving obsolete lifecycle verbs as current writes.
+**Rationale:** Users manage conversation lifecycle through Open, Close, and History. The API should expose the same unified product model rather than preserving obsolete lifecycle verbs as current writes.
 
 ---
 
@@ -208,6 +208,7 @@ AND SHALL NOT duplicate conversation metadata or transcript content in the route
 
 WHEN slug does not exist
 THE SYSTEM SHALL return 404 error
+AND SHALL, on every conversation route, answer 404 for a conversation only when it does not exist, and a server error when the database cannot say
 
 **Rationale:** Human-readable URLs improve usability over opaque IDs. Narrow route resolution chooses the SSE stream identity while SSE init remains the single authoritative owner of initial metadata and transcript content.
 

@@ -94,7 +94,7 @@ impl CanonicalReceipt {
         Ok(())
     }
 
-    pub(crate) fn bind_evidence(&mut self, evidence: &impl Serialize) -> DbResult<()> {
+    fn bind_evidence(&mut self, evidence: &impl Serialize) -> DbResult<()> {
         self.checkpoint_hash = command_hash(
             b"canonical-tool-round/selected-evidence/v1\0",
             &(&self.checkpoint_hash, evidence),

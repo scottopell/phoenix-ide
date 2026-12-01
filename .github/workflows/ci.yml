@@ -18,8 +18,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Only main and manual runs always qualify; a pull request does when it changes an input.
   qualify-release-helper:
     name: release helper qualification (${{ matrix.os }})
+    needs: plan_check
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan_check.outputs.release_helper == 'true') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -85,6 +88,7 @@ jobs:
       ui: ${{ steps.plan.outputs.ui }}
       fast: ${{ steps.plan.outputs.fast }}
       active_lanes: ${{ steps.plan.outputs.active_lanes }}
+      release_helper: ${{ steps.release_helper.outputs.changed }}
     env:
       PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
       PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
@@ -100,6 +104,22 @@ jobs:
           ./dev.py check-plan --format github-env > check-plan.env
           cat check-plan.env
           cat check-plan.env >> "$GITHUB_OUTPUT"
+      - name: Compute release helper qualification
+        id: release_helper
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          # A diff that cannot be computed counts as a change.
+          if git diff --quiet "origin/$BASE_REF...HEAD" -- \
+            .github/workflows/ci.yml \
+            dev.py \
+            scripts/launchd_deploy_helper.py \
+            tests/devpy/test_simple_launchd_helper.py \
+            tests/integration/qualify_release_helper.py
+          then echo changed=false >> "$GITHUB_OUTPUT"
+          else echo changed=true >> "$GITHUB_OUTPUT"
+          fi
 
   check-rust-build:
     name: check (rust build)
@@ -1039,7 +1059,7 @@ jobs:
         run: pnpm install --frozen-lockfile
         working-directory: ui
       - name: ./dev.py check (ui/specs)
-        run: ./dev.py check --lanes tsc,ui-lint,vitest,ast-grep,allium,spec-shape,spec-anchors,pkglock
+        run: ./dev.py check --lanes tsc,ui-lint,vitest,ast-grep,allium,spec-shape,spec-anchors,pkglock,arch-docs
 
   check-finalization-geometry:
     name: check (assistant finalization geometry)
@@ -1170,6 +1190,18 @@ jobs:
             body=$(printf 'CI is failing on `main`.\n\nFirst seen at `%s`\nRun: %s' "$SHA" "$RUN_URL")
             gh issue create --repo "$REPO" --title "$title" --body "$body"
           fi
+
+  # Separate from the CI issue, which would otherwise wait for a macOS runner.
+  report-release-helper:
+    needs: qualify-release-helper
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/main-failure-issue.yml
+    with:
+      title: Release helper qualification failing on main
+      result: ${{ needs.qualify-release-helper.result }}
 
   close-main-failure:
     name: Close CI-failure issue on green

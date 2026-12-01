@@ -1332,12 +1332,7 @@ pub(crate) async fn get_conversation_pr_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PrStatusResponse>, AppError> {
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     let (branch_name, base_branch, cwd, work_scope) = match &conv.conv_mode {
         ConvMode::Work {
@@ -1776,12 +1771,7 @@ pub(crate) async fn create_pr_auto_fix_context(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PrAutoFixContextResponse>, AppError> {
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     let (branch_name, worktree_path, work_scope) = match &conv.conv_mode {
         ConvMode::Work {
@@ -1962,10 +1952,7 @@ pub(crate) async fn record_pr_auto_fix_context_baseline(
         return Ok(());
     };
 
-    let conv = db
-        .get_conversation(conversation_id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = db.get_conversation(conversation_id).await?;
     if !matches!(
         conv.conv_mode,
         ConvMode::Work { .. } | ConvMode::Branch { .. }
@@ -1999,12 +1986,7 @@ pub(crate) async fn pin_associated_pr(
     Path(id): Path<String>,
     Json(request): Json<PinAssociatedPrRequest>,
 ) -> Result<(StatusCode, Json<ActivePrSelectionMutationResponse>), AppError> {
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
     let work_scope = match &conv.conv_mode {
         ConvMode::Work { .. } | ConvMode::Branch { .. } => conv
             .attached_work_scope_id
@@ -2043,12 +2025,7 @@ pub(crate) async fn resume_associated_pr_inference(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<ActivePrSelectionMutationResponse>), AppError> {
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
     let work_scope = match &conv.conv_mode {
         ConvMode::Work { .. } | ConvMode::Branch { .. } => conv
             .attached_work_scope_id
@@ -2106,12 +2083,7 @@ pub(crate) async fn get_active_pr_diff(
 ) -> Result<Json<ConversationDiffResponse>, AppError> {
     const MAX_DIFF_BYTES: usize = 256 * 1024;
 
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     let worktree_path = match &conv.conv_mode {
         ConvMode::Work { worktree_path, .. } | ConvMode::Branch { worktree_path, .. } => {
@@ -2177,12 +2149,7 @@ pub(crate) async fn get_conversation_diff(
 ) -> Result<Json<ConversationDiffResponse>, AppError> {
     const MAX_DIFF_BYTES: usize = 256 * 1024;
 
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     let (worktree_path, comparator) = match &conv.conv_mode {
         ConvMode::Work {
@@ -2244,12 +2211,7 @@ pub(crate) async fn get_conversation_git_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ConversationGitStatusResponse>, AppError> {
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     let file_root = std::path::PathBuf::from(conv.file_root());
     tokio::task::spawn_blocking(move || {

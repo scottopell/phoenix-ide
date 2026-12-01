@@ -333,6 +333,7 @@ impl ReadGoalTool {
             | AppError::NotFound(_)
             | AppError::Forbidden(_)
             | AppError::Internal(_)
+            | AppError::Unavailable(_)
             | AppError::TranscriptSnapshotChanged
             | AppError::TypedInternal { .. }
             | AppError::UnprocessableEntity(_)) => super::app_error_message(other),
@@ -421,6 +422,7 @@ impl GoalTool {
             | AppError::NotFound(_)
             | AppError::Forbidden(_)
             | AppError::Internal(_)
+            | AppError::Unavailable(_)
             | AppError::TranscriptSnapshotChanged
             | AppError::TypedInternal { .. }
             | AppError::UnprocessableEntity(_)) => super::app_error_message(other),

@@ -24,7 +24,6 @@ pub mod deny_gate;
 pub(crate) mod direct_turn_worker;
 mod exclusive_rename;
 pub(crate) mod executor;
-pub(crate) mod fork_resolve;
 pub mod pr_status_poll;
 mod recovery;
 #[cfg(test)]
@@ -457,47 +456,8 @@ mod conversation_mutex_gate_tests {
 
 type RuntimeMaterializationResult = Result<ConversationHandle, String>;
 
-struct RuntimeMaterializationAuthority {
-    inherited: Option<AdmittedOperation>,
-    accepting_transfers: bool,
-}
-
 struct RuntimeMaterializationSlot {
     result_tx: watch::Sender<Option<RuntimeMaterializationResult>>,
-    authority: std::sync::Mutex<RuntimeMaterializationAuthority>,
-}
-
-impl RuntimeMaterializationSlot {
-    fn transfer_authority(&self, authority: AdmittedOperation) -> Result<(), AdmittedOperation> {
-        let mut state = self
-            .authority
-            .lock()
-            .expect("runtime materialization authority poisoned");
-        if !state.accepting_transfers {
-            return Err(authority);
-        }
-        if state.inherited.is_none() {
-            state.inherited = Some(authority);
-        }
-        Ok(())
-    }
-
-    fn take_authority(&self) -> Option<AdmittedOperation> {
-        self.authority
-            .lock()
-            .expect("runtime materialization authority poisoned")
-            .inherited
-            .take()
-    }
-
-    fn seal_authority_transfers(&self) -> Option<AdmittedOperation> {
-        let mut state = self
-            .authority
-            .lock()
-            .expect("runtime materialization authority poisoned");
-        state.accepting_transfers = false;
-        state.inherited.take()
-    }
 }
 
 pub(crate) fn is_invalid_runtime_cwd_error(error: &str) -> bool {
@@ -782,13 +742,9 @@ pub struct RuntimeManager {
     #[cfg(test)]
     runtime_exit_barriers: AsyncMutex<HashMap<String, Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
-    fork_command_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
     native_admission_prewrite_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     browser_retirement_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
-    hard_delete_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     creation_worker_idle_signal: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -797,14 +753,6 @@ pub struct RuntimeManager {
     terminal_cleanup_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     bash_reconciliation_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
-    fork_runtime_start_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
-    runtime_authority_transfer_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
-    runtime_authority_sealed_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
-    runtime_result_fixed_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     fatal_runtime_map_barrier: AsyncMutex<Option<Arc<tokio::sync::Barrier>>>,
     /// Serializes message admission per conversation while leaving unrelated
@@ -838,13 +786,6 @@ pub struct RuntimeManager {
     /// Channel for sub-agent cancel requests
     cancel_tx: mpsc::Sender<SubAgentCancelRequest>,
     cancel_rx: RwLock<Option<mpsc::Receiver<SubAgentCancelRequest>>>,
-    /// Channel to the single serialized fork-resolution consumer. Every fork
-    /// proposal resolution (approve / request-changes) and cleanup (dismiss /
-    /// retire-on-terminal / hard-delete) is a [`fork_resolve::ForkCommand`]
-    /// processed one at a time by that consumer, so mutual exclusion between a
-    /// resolve and a cleanup is structural rather than lock-based.
-    fork_cmd_tx: mpsc::Sender<fork_resolve::ForkCommand>,
-    fork_cmd_rx: RwLock<Option<mpsc::Receiver<fork_resolve::ForkCommand>>>,
     /// Credential helper for recovery settlement (REQ-BED-030).
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     /// Receiver for browser session lifecycle edges. Taken once by
@@ -2619,47 +2560,6 @@ async fn accepts_browser_scope_event(
         .is_ok_and(|authority| authority.authority == crate::work_scope::ResourceAuthority::Work)
 }
 
-fn deterministic_explore_branch_for_worktree(worktree_path: &std::path::Path) -> Option<String> {
-    let owner_id = worktree_path.file_name()?.to_str()?;
-    let id_prefix: String = owner_id.chars().take(8).collect();
-    Some(format!("task-pending-{id_prefix}"))
-}
-
-pub(crate) fn cleanup_branch_for_unretained_work_scope<'a>(
-    worktree_path: &std::path::Path,
-    conversations: impl IntoIterator<Item = &'a crate::db::Conversation>,
-) -> Option<String> {
-    use phoenix_core::domain::db_schema::ConvMode;
-
-    let conversations: Vec<_> = conversations.into_iter().collect();
-    if let Some(branch) = conversations.iter().find_map(|conv| match &conv.conv_mode {
-        ConvMode::Work { branch_name, .. } => Some(branch_name.as_str().to_string()),
-        ConvMode::Explore { .. }
-        | ConvMode::AttachedWorkChild
-        | ConvMode::Direct
-        | ConvMode::Branch { .. }
-        | ConvMode::DetachedProductCreation { .. }
-        | ConvMode::DetachedApprovedTask { .. } => None,
-    }) {
-        if crate::git_ops::run_git(worktree_path, &["symbolic-ref", "-q", "HEAD"]).is_err() {
-            return None;
-        }
-        return Some(branch);
-    }
-    if !conversations.iter().any(|conv| {
-        matches!(
-            conv.conv_mode,
-            ConvMode::Explore {
-                worktree_path: Some(_),
-                ..
-            }
-        )
-    }) {
-        return None;
-    }
-    deterministic_explore_branch_for_worktree(worktree_path)
-}
-
 impl RuntimeManager {
     pub(crate) fn live_materialized_handle_count(&self) -> Option<u64> {
         self.runtimes
@@ -2717,7 +2617,6 @@ impl RuntimeManager {
     ) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel(32);
         let (cancel_tx, cancel_rx) = mpsc::channel(32);
-        let (fork_cmd_tx, fork_cmd_rx) = mpsc::channel(32);
         // Browser session lifecycle channel. Unbounded because the volume is
         // O(user-clicks-on-browser-tools) — a tightly bounded channel could
         // drop edges and desync the UI's "session live" indicator. The
@@ -2784,13 +2683,9 @@ impl RuntimeManager {
             #[cfg(test)]
             runtime_exit_barriers: AsyncMutex::new(HashMap::new()),
             #[cfg(test)]
-            fork_command_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
             native_admission_prewrite_barrier: AsyncMutex::new(None),
             #[cfg(test)]
             browser_retirement_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
-            hard_delete_barrier: AsyncMutex::new(None),
             #[cfg(test)]
             creation_worker_idle_signal: Mutex::new(None),
             #[cfg(test)]
@@ -2799,14 +2694,6 @@ impl RuntimeManager {
             terminal_cleanup_barrier: AsyncMutex::new(None),
             #[cfg(test)]
             bash_reconciliation_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
-            fork_runtime_start_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
-            runtime_authority_transfer_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
-            runtime_authority_sealed_barrier: AsyncMutex::new(None),
-            #[cfg(test)]
-            runtime_result_fixed_barrier: AsyncMutex::new(None),
             #[cfg(test)]
             fatal_runtime_map_barrier: AsyncMutex::new(None),
             message_acceptance: ConversationMutexGates::default(),
@@ -2823,8 +2710,6 @@ impl RuntimeManager {
             spawn_rx: RwLock::new(Some(spawn_rx)),
             cancel_tx,
             cancel_rx: RwLock::new(Some(cancel_rx)),
-            fork_cmd_tx,
-            fork_cmd_rx: RwLock::new(Some(fork_cmd_rx)),
             credential_helper,
             browser_lifecycle_rx: RwLock::new(Some(browser_lifecycle_rx)),
             bash_lifecycle_rx: RwLock::new(Some(bash_lifecycle_rx)),
@@ -3826,19 +3711,6 @@ impl RuntimeManager {
     }
 
     #[cfg(test)]
-    pub(crate) async fn install_hard_delete_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
-        *self.hard_delete_barrier.lock().await = Some(barrier);
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_at_hard_delete_barrier(&self) {
-        if let Some(barrier) = self.hard_delete_barrier.lock().await.take() {
-            barrier.wait().await;
-            barrier.wait().await;
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn fatal_authority_owners_at_first_close(&self) -> Option<usize> {
         self.fatal_local_authority_fence.owners_at_first_close()
     }
@@ -4673,11 +4545,8 @@ impl RuntimeManager {
         // Take the receivers (can only be done once)
         let spawn_rx = self.spawn_rx.write().await.take();
         let cancel_rx = self.cancel_rx.write().await.take();
-        let fork_cmd_rx = self.fork_cmd_rx.write().await.take();
 
-        if let (Some(mut spawn_rx), Some(mut cancel_rx), Some(mut fork_cmd_rx)) =
-            (spawn_rx, cancel_rx, fork_cmd_rx)
-        {
+        if let (Some(mut spawn_rx), Some(mut cancel_rx)) = (spawn_rx, cancel_rx) {
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -4689,16 +4558,10 @@ impl RuntimeManager {
                             let manager = Arc::clone(&manager);
                             tokio::spawn(async move { manager.handle_cancel_request(req).await; });
                         }
-                        // Single serialized fork-resolution consumer: each command
-                        // is handled to completion before the next is taken, so two
-                        // fork critical sections cannot interleave (REQ-PROJ-034/035).
-                        Some(cmd) = fork_cmd_rx.recv() => {
-                            manager.handle_fork_command(cmd).await;
-                        }
                         else => break,
                     }
                 }
-                tracing::info!("Sub-agent/fork-resolution handler stopped");
+                tracing::info!("Sub-agent handler stopped");
             });
         }
     }
@@ -5366,24 +5229,7 @@ impl RuntimeManager {
         if let Some(parent_id) = conversation.parent_conversation_id.as_deref() {
             Box::pin(self.get_or_create(parent_id)).await?;
         }
-        self.get_or_create_inner(conversation_id, None).await
-    }
-
-    async fn get_or_create_with_authority(
-        self: &Arc<Self>,
-        conversation_id: &str,
-        owner: AdmittedOperation,
-    ) -> Result<ConversationHandle, String> {
-        self.get_or_create_inner(conversation_id, Some(owner)).await
-    }
-
-    async fn get_or_create_inner(
-        self: &Arc<Self>,
-        conversation_id: &str,
-        inherited_authority: Option<AdmittedOperation>,
-    ) -> Result<ConversationHandle, String> {
-        self.get_or_create_inner_with_maintenance(conversation_id, inherited_authority, false)
-            .await
+        self.get_or_create_inner(conversation_id, false).await
     }
 
     async fn get_or_create_continuation_maintenance(
@@ -5404,145 +5250,98 @@ impl RuntimeManager {
             self.evict_runtime(conversation_id, EvictionReason::RecoveryReconciliation)
                 .await;
         }
-        self.get_or_create_inner_with_maintenance(conversation_id, None, true)
-            .await
+        self.get_or_create_inner(conversation_id, true).await
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn get_or_create_inner_with_maintenance(
+    async fn get_or_create_inner(
         self: &Arc<Self>,
         conversation_id: &str,
-        inherited_authority: Option<AdmittedOperation>,
         exhausted_maintenance: bool,
     ) -> Result<ConversationHandle, String> {
-        let mut inherited_authority = inherited_authority;
-        loop {
-            if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
-                return Ok(handle);
-            }
+        if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
+            return Ok(handle);
+        }
 
-            let (slot, mut result_rx, is_owner, rejected_authority) = {
-                let mut creations = self.runtime_creations.lock().await;
-                if let Some(slot) = creations.get(conversation_id) {
-                    let rejected_authority = inherited_authority
-                        .take()
-                        .and_then(|authority| slot.transfer_authority(authority).err());
-                    #[cfg(test)]
-                    if rejected_authority.is_none() {
-                        if let Some(barrier) =
-                            self.runtime_authority_transfer_barrier.lock().await.take()
-                        {
-                            barrier.wait().await;
-                            barrier.wait().await;
-                        }
-                    }
-                    (
-                        Arc::clone(slot),
-                        slot.result_tx.subscribe(),
-                        false,
-                        rejected_authority,
+        let (mut result_rx, is_owner) = {
+            let mut creations = self.runtime_creations.lock().await;
+            if let Some(slot) = creations.get(conversation_id) {
+                (slot.result_tx.subscribe(), false)
+            } else {
+                let (result_tx, result_rx) = watch::channel(None);
+                let slot = Arc::new(RuntimeMaterializationSlot { result_tx });
+                creations.insert(conversation_id.to_string(), slot);
+                (result_rx, true)
+            }
+        };
+
+        if is_owner {
+            let manager = Arc::clone(self);
+            let conversation_id = conversation_id.to_string();
+            tokio::spawn(async move {
+                let worker_manager = Arc::clone(&manager);
+                let worker_conversation_id = conversation_id.clone();
+                let worker = tokio::spawn(async move {
+                    let span = tracing::info_span!(
+                        target: "phoenix_ide::otel",
+                        "conversation.runtime.materialize",
+                        "runtime.materialization_ms" = tracing::field::Empty,
+                        "runtime.recovery_projection_ms" = tracing::field::Empty,
+                        "otel.status_code" = tracing::field::Empty,
+                    );
+                    let started = std::time::Instant::now();
+                    let result = Box::pin(
+                        worker_manager
+                            .materialize_runtime(&worker_conversation_id, exhausted_maintenance),
                     )
-                } else {
-                    let (result_tx, result_rx) = watch::channel(None);
-                    let slot = Arc::new(RuntimeMaterializationSlot {
-                        result_tx,
-                        authority: std::sync::Mutex::new(RuntimeMaterializationAuthority {
-                            inherited: inherited_authority.take(),
-                            accepting_transfers: true,
-                        }),
-                    });
-                    creations.insert(conversation_id.to_string(), Arc::clone(&slot));
-                    (slot, result_rx, true, None)
-                }
-            };
-
-            if is_owner {
-                let manager = Arc::clone(self);
-                let conversation_id = conversation_id.to_string();
-                tokio::spawn(async move {
-                    let worker_manager = Arc::clone(&manager);
-                    let worker_conversation_id = conversation_id.clone();
-                    let worker_slot = Arc::clone(&slot);
-                    let worker = tokio::spawn(async move {
-                        let span = tracing::info_span!(
-                            target: "phoenix_ide::otel",
-                            "conversation.runtime.materialize",
-                            "runtime.materialization_ms" = tracing::field::Empty,
-                            "runtime.recovery_projection_ms" = tracing::field::Empty,
-                            "otel.status_code" = tracing::field::Empty,
-                        );
-                        let started = std::time::Instant::now();
-                        let result = Box::pin(worker_manager.materialize_runtime(
-                            &worker_conversation_id,
-                            Arc::clone(&worker_slot),
-                            exhausted_maintenance,
-                        ))
-                        .instrument(span.clone())
-                        .await;
-                        worker_slot.seal_authority_transfers();
-                        span.record(
-                            "runtime.materialization_ms",
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        );
-                        if result.is_err() {
-                            span.record("otel.status_code", "ERROR");
-                        }
-                        result
-                    });
-                    let result = worker.await.unwrap_or_else(|error| {
-                        Err(format!("runtime materialization task failed: {error}"))
-                    });
-                    slot.seal_authority_transfers();
-                    #[cfg(test)]
-                    if let Some(barrier) = manager.runtime_result_fixed_barrier.lock().await.take()
-                    {
-                        barrier.wait().await;
-                        barrier.wait().await;
+                    .instrument(span.clone())
+                    .await;
+                    span.record(
+                        "runtime.materialization_ms",
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    if result.is_err() {
+                        span.record("otel.status_code", "ERROR");
                     }
-
-                    if let Err(error) = &result {
-                        if is_invalid_runtime_cwd_error(error) {
-                            tracing::warn!(conv_id = %conversation_id, error = %error, "Serving static SSE transcript without starting runtime because persisted cwd is invalid");
-                        } else {
-                            tracing::error!(conv_id = %conversation_id, error = %error, "Runtime materialization failed after conversation stream opened");
-                            let broadcaster =
-                                manager.conversation_broadcaster(&conversation_id).await;
-                            let _ = broadcaster.send_seq(|sequence_id| SseEvent::Error {
-                                sequence_id,
-                                error: user_facing_error::UserFacingError::internal(),
-                            });
-                        }
-                    }
-
-                    let removed_slot = {
-                        let mut creations = manager.runtime_creations.lock().await;
-                        let slot = creations.get(&conversation_id).expect(
-                            "runtime materialization supervisor retains its single-flight slot",
-                        );
-                        slot.result_tx.send_replace(Some(result));
-                        creations
-                            .remove(&conversation_id)
-                            .expect("published runtime materialization slot remains owned")
-                    };
-                    drop(removed_slot);
+                    result
                 });
-            }
-
-            loop {
-                if let Some(result) = result_rx.borrow().clone() {
-                    if let Some(authority) = rejected_authority {
-                        if let Ok(handle) = result {
-                            return Ok(handle);
-                        }
-                        inherited_authority = Some(authority);
-                        break;
+                let result = worker.await.unwrap_or_else(|error| {
+                    Err(format!("runtime materialization task failed: {error}"))
+                });
+                if let Err(error) = &result {
+                    if is_invalid_runtime_cwd_error(error) {
+                        tracing::warn!(conv_id = %conversation_id, error = %error, "Serving static SSE transcript without starting runtime because persisted cwd is invalid");
+                    } else {
+                        tracing::error!(conv_id = %conversation_id, error = %error, "Runtime materialization failed after conversation stream opened");
+                        let broadcaster = manager.conversation_broadcaster(&conversation_id).await;
+                        let _ = broadcaster.send_seq(|sequence_id| SseEvent::Error {
+                            sequence_id,
+                            error: user_facing_error::UserFacingError::internal(),
+                        });
                     }
-                    return result;
                 }
-                result_rx.changed().await.map_err(|_| {
-                    "runtime materialization task exited without publishing a result".to_string()
-                })?;
+
+                let removed_slot = {
+                    let mut creations = manager.runtime_creations.lock().await;
+                    let slot = creations.get(&conversation_id).expect(
+                        "runtime materialization supervisor retains its single-flight slot",
+                    );
+                    slot.result_tx.send_replace(Some(result));
+                    creations
+                        .remove(&conversation_id)
+                        .expect("published runtime materialization slot remains owned")
+                };
+                drop(removed_slot);
+            });
+        }
+
+        loop {
+            if let Some(result) = result_rx.borrow().clone() {
+                return result;
             }
+            result_rx.changed().await.map_err(|_| {
+                "runtime materialization task exited without publishing a result".to_string()
+            })?;
         }
     }
 
@@ -5612,18 +5411,7 @@ impl RuntimeManager {
                 state: projection.state.clone(),
                 state_updated_at: projection.state_updated_at,
             });
-            executor::emit_terminal_lifecycle_event(
-                conversation_id,
-                Some(&self.fork_cmd_tx),
-                &broadcaster,
-            )
-            .await;
-        } else {
-            executor::complete_terminal_lifecycle_without_broadcast(
-                conversation_id,
-                Some(&self.fork_cmd_tx),
-            )
-            .await;
+            executor::emit_terminal_lifecycle_event(&broadcaster);
         }
     }
 
@@ -5692,20 +5480,7 @@ impl RuntimeManager {
                     .remove(&reconciliation.conversation_id);
             }
         }
-        let conversations = crate::reconcile_worktrees_with_terminalized(&self.db, || {
-            self.acquire_local_authority_pass()
-        })
-        .await;
-        for conversation in conversations {
-            let Ok(_owner) = self.acquire_local_authority_pass() else {
-                return Ok(());
-            };
-            executor::complete_terminal_lifecycle_without_broadcast(
-                &conversation.id,
-                Some(&self.fork_cmd_tx),
-            )
-            .await;
-        }
+        crate::reconcile_worktrees_admitted(&self.db, || self.acquire_local_authority_pass()).await;
         let repo = self.db.workflow_repository();
         let mut consumed_action_ids = HashSet::new();
         loop {
@@ -5804,11 +5579,6 @@ impl RuntimeManager {
                                     DatabaseTerminalRecoveryError::Retryable(error.to_string())
                                 })?;
                             }
-                            executor::complete_terminal_lifecycle_without_broadcast(
-                                &conversation_id,
-                                Some(&self.fork_cmd_tx),
-                            )
-                            .await;
                             self.db
                                 .delete_startup_parent_action(
                                     &conversation_id,
@@ -6047,7 +5817,6 @@ impl RuntimeManager {
     async fn materialize_runtime(
         self: &Arc<Self>,
         conversation_id: &str,
-        slot: Arc<RuntimeMaterializationSlot>,
         exhausted_maintenance: bool,
     ) -> Result<ConversationHandle, String> {
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
@@ -6080,15 +5849,9 @@ impl RuntimeManager {
             barrier.wait().await;
         }
 
-        let (materialization_admission, inherited_materialization) = match slot.take_authority() {
-            Some(owner) => (owner, true),
-            None => (
-                self.acquire_local_authority_pass().map_err(|()| {
-                    "runtime admission closed after fatal local authority loss".to_string()
-                })?,
-                false,
-            ),
-        };
+        let materialization_admission = self.acquire_local_authority_pass().map_err(|()| {
+            "runtime admission closed after fatal local authority loss".to_string()
+        })?;
         let mut conv = self
             .db
             .get_conversation(conversation_id)
@@ -6655,15 +6418,6 @@ impl RuntimeManager {
             runtime
         };
 
-        // Fork proposals are bound to top-level (parent) origins; sub-agents
-        // never hold any. Give parent runtimes the fork-resolution consumer
-        // sender so a terminal transition retires their still-pending proposals
-        // through the serialized consumer (REQ-PROJ-035).
-        let runtime = if is_sub_agent {
-            runtime
-        } else {
-            runtime.with_fork_command_sender(self.fork_cmd_tx.clone())
-        };
         let runtime = if let Some((job_id, claim)) = startup_creation_completion {
             runtime.with_startup_creation_completion(job_id, claim)
         } else {
@@ -6758,24 +6512,14 @@ impl RuntimeManager {
         // awaiting DB/tool setup. Publish exactly one runtime and discard the
         // losing, not-yet-spawned executor.
         {
-            let materialization_admission =
-                inherited_materialization.then_some(materialization_admission);
+            drop(materialization_admission);
             let mut runtimes = self.runtimes.write().await;
             let mut reservations = self.evicted_broadcasters.write().await;
-            let sealed_authority = slot.seal_authority_transfers();
-            #[cfg(test)]
-            if let Some(barrier) = self.runtime_authority_sealed_barrier.lock().await.take() {
-                barrier.wait().await;
-                barrier.wait().await;
-            }
-            let _publication_admission = match sealed_authority.or(materialization_admission) {
-                Some(admitted) => admitted,
-                None => self.acquire_local_authority_pass().map_err(|()| {
-                    broadcaster.close_publication();
-                    reservations.remove(conversation_id);
-                    "runtime admission closed after fatal local authority loss".to_string()
-                })?,
-            };
+            let _publication_admission = self.acquire_local_authority_pass().map_err(|()| {
+                broadcaster.close_publication();
+                reservations.remove(conversation_id);
+                "runtime admission closed after fatal local authority loss".to_string()
+            })?;
             if let Some(existing) = runtimes.get(conversation_id) {
                 let existing = existing.clone();
                 reservations.remove(conversation_id);
@@ -7836,20 +7580,6 @@ impl RuntimeManager {
 
     pub fn subscribe_aggregate_events(&self) -> broadcast::Receiver<SseEvent> {
         self.aggregate_event_tx.subscribe()
-    }
-
-    pub fn publish_aggregate_hard_deleted(
-        &self,
-        product_conversation_id: String,
-        deleted_conversation_ids: Vec<String>,
-    ) {
-        let _ = self
-            .aggregate_event_tx
-            .send(SseEvent::ConversationHardDeleted {
-                sequence_id: 0,
-                conversation_id: product_conversation_id,
-                deleted_conversation_ids,
-            });
     }
 
     /// Determine the resume state for a conversation.
@@ -9538,30 +9268,13 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
-    async fn second_startup_worktree_scan_retires_top_level_fork_proposals() {
-        use crate::db::{ForkProposal, ForkProposalStatus};
-
+    async fn startup_parent_reconciliation_terminalizes_a_missing_worktree() {
         let mgr = Arc::new(test_manager().await);
-        mgr.start_sub_agent_handler().await;
         let root = tempfile::tempdir().unwrap();
         let worktree_path = root.path().join("missing-worktree");
         let conversation_id = "missing-top-level-worktree";
         create_handleless_work_conv(&mgr, conversation_id, worktree_path.to_str().unwrap(), None)
             .await;
-        let proposal = ForkProposal {
-            id: "missing-worktree-proposal".to_string(),
-            origin_conversation_id: conversation_id.to_string(),
-            task_file: "tasks/12345-p1-ready--missing.md".to_string(),
-            title: "Missing".to_string(),
-            priority: "p1".to_string(),
-            body: "# Missing".to_string(),
-            status: ForkProposalStatus::Pending,
-            fork_conversation_id: None,
-            refinement_conversation_id: None,
-            created_at: chrono::Utc::now(),
-            resolved_at: None,
-        };
-        mgr.db().insert_fork_proposal(&proposal).await.unwrap();
         assert!(mgr
             .db()
             .list_startup_parent_actions()
@@ -9579,15 +9292,6 @@ mod scope_liveness_tests {
                 .state,
             ConvState::Terminal
         ));
-        assert_eq!(
-            mgr.db()
-                .get_fork_proposal(&proposal.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            ForkProposalStatus::Dismissed
-        );
     }
 
     fn stale_creation_event() -> Event {
@@ -12791,10 +12495,6 @@ mod scope_liveness_tests {
             conversation_id.to_string(),
             Arc::new(RuntimeMaterializationSlot {
                 result_tx: result_tx.clone(),
-                authority: std::sync::Mutex::new(RuntimeMaterializationAuthority {
-                    inherited: None,
-                    accepting_transfers: true,
-                }),
             }),
         );
 
@@ -14050,44 +13750,6 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
-    async fn panicked_runtime_materialization_seals_before_authority_retry() {
-        let mgr = Arc::new(test_manager().await);
-        let conversation_id = "single-flight-panic-retry";
-        mgr.db()
-            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        mgr.runtime_materialization_panics
-            .lock()
-            .await
-            .insert(conversation_id.to_string());
-        let inherited_owner = mgr.acquire_local_authority_pass().unwrap();
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        *mgr.runtime_result_fixed_barrier.lock().await = Some(Arc::clone(&barrier));
-        let ordinary = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move { mgr.get_or_create(conversation_id).await })
-        };
-        barrier.wait().await;
-        let inherited = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move {
-                mgr.get_or_create_with_authority(conversation_id, inherited_owner)
-                    .await
-            })
-        };
-        tokio::task::yield_now().await;
-        barrier.wait().await;
-
-        let Err(error) = ordinary.await.unwrap() else {
-            panic!("panicked ordinary materialization unexpectedly succeeded");
-        };
-        assert!(error.contains("runtime materialization task failed"));
-        inherited.await.unwrap().unwrap();
-        assert!(mgr.runtime_creations.lock().await.is_empty());
-    }
-
-    #[tokio::test]
     async fn recovery_system_marker_is_persisted_and_broadcast_with_one_sequence() {
         let mgr = Arc::new(test_manager().await);
         let conversation_id = "recovery-marker-broadcast";
@@ -14270,186 +13932,6 @@ mod scope_liveness_tests {
             crate::send_chat_service::SendChatOutcome::Delivered
         );
         assert!(manager.try_get_handle(conversation_id).await.is_some());
-    }
-
-    #[tokio::test]
-    async fn authority_arriving_after_worker_result_retries_failed_slot() {
-        let mgr = Arc::new(test_manager().await);
-        let conversation_id = "fixed-result-materialization-authority";
-        mgr.db()
-            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let inherited_owner = mgr.acquire_local_authority_pass().unwrap();
-        mgr.signal_fatal_local_authority("test_fixed_result_materialization");
-        let result_barrier = Arc::new(tokio::sync::Barrier::new(2));
-        *mgr.runtime_result_fixed_barrier.lock().await = Some(Arc::clone(&result_barrier));
-        let ordinary = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move { mgr.get_or_create_inner(conversation_id, None).await })
-        };
-        result_barrier.wait().await;
-        let inherited = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move {
-                mgr.get_or_create_with_authority(conversation_id, inherited_owner)
-                    .await
-            })
-        };
-        tokio::task::yield_now().await;
-        result_barrier.wait().await;
-
-        assert!(ordinary.await.unwrap().is_err());
-        inherited.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn authority_arriving_after_final_checkpoint_retries_failed_slot() {
-        let mgr = Arc::new(test_manager().await);
-        let conversation_id = "sealed-materialization-authority";
-        mgr.db()
-            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let sealed_barrier = Arc::new(tokio::sync::Barrier::new(2));
-        *mgr.runtime_authority_sealed_barrier.lock().await = Some(Arc::clone(&sealed_barrier));
-        let ordinary = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move { mgr.get_or_create(conversation_id).await })
-        };
-        sealed_barrier.wait().await;
-        let authority = mgr.acquire_local_authority_pass().unwrap();
-        mgr.signal_fatal_local_authority("test_sealed_materialization");
-        let inherited = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move {
-                mgr.get_or_create_with_authority(conversation_id, authority)
-                    .await
-            })
-        };
-        tokio::task::yield_now().await;
-        sealed_barrier.wait().await;
-
-        assert!(ordinary.await.unwrap().is_err());
-        inherited.await.unwrap().unwrap();
-        assert!(!mgr
-            .runtime_creations
-            .lock()
-            .await
-            .contains_key(conversation_id));
-    }
-
-    #[tokio::test]
-    async fn late_inherited_authority_transfers_into_existing_materialization() {
-        let mgr = Arc::new(test_manager().await);
-        let conversation_id = "late-inherited-materialization-authority";
-        mgr.db()
-            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        mgr.runtime_materialization_barriers
-            .lock()
-            .await
-            .insert(conversation_id.to_string(), Arc::clone(&barrier));
-        let ordinary = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move { mgr.get_or_create(conversation_id).await })
-        };
-        barrier.wait().await;
-        let authority = mgr.acquire_local_authority_pass().unwrap();
-        let transfer_barrier = Arc::new(tokio::sync::Barrier::new(2));
-        *mgr.runtime_authority_transfer_barrier.lock().await = Some(Arc::clone(&transfer_barrier));
-        let inherited = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move {
-                mgr.get_or_create_with_authority(conversation_id, authority)
-                    .await
-            })
-        };
-        transfer_barrier.wait().await;
-
-        mgr.signal_fatal_local_authority("test_late_inherited_materialization");
-        assert_eq!(
-            mgr.fatal_local_authority_fence.owners_at_first_close(),
-            Some(1)
-        );
-        transfer_barrier.wait().await;
-        barrier.wait().await;
-
-        let ordinary_handle = ordinary.await.unwrap().unwrap();
-        let inherited_handle = inherited.await.unwrap().unwrap();
-        assert!(Arc::ptr_eq(
-            &ordinary_handle.identity,
-            &inherited_handle.identity
-        ));
-        assert!(ordinary_handle
-            .broadcast_tx
-            .same_channel(&inherited_handle.broadcast_tx));
-        assert!(ordinary_handle
-            .event_tx
-            .same_channel(&inherited_handle.event_tx));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            ordinary_handle.event_tx.closed(),
-        )
-        .await
-        .expect("the materialized runtime retires after fatal admission closure");
-        assert!(inherited_handle.event_tx.is_closed());
-        assert_eq!(
-            ordinary_handle.state_rx.borrow().presentation_mode(),
-            "idle"
-        );
-        assert_eq!(
-            inherited_handle.state_rx.borrow().presentation_mode(),
-            "idle"
-        );
-        assert_eq!(
-            mgr.observed_local_authority_failure_boundary(),
-            Some("test_late_inherited_materialization")
-        );
-        assert!(!mgr
-            .runtime_creations
-            .lock()
-            .await
-            .contains_key(conversation_id));
-    }
-
-    #[tokio::test]
-    async fn inherited_runtime_materialization_survives_fatal_closure() {
-        let mgr = Arc::new(test_manager().await);
-        let conversation_id = "inherited-materialization-authority";
-        mgr.db()
-            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
-            .await
-            .expect("create");
-        let authority = mgr.acquire_local_authority_pass().unwrap();
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        mgr.runtime_materialization_barriers
-            .lock()
-            .await
-            .insert(conversation_id.to_string(), Arc::clone(&barrier));
-        let materialization = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move {
-                mgr.get_or_create_with_authority(conversation_id, authority)
-                    .await
-            })
-        };
-
-        barrier.wait().await;
-        mgr.signal_fatal_local_authority("test_inherited_materialization");
-        assert_eq!(
-            mgr.fatal_local_authority_fence.owners_at_first_close(),
-            Some(1)
-        );
-        barrier.wait().await;
-
-        let handle = materialization
-            .await
-            .expect("materialization joins")
-            .expect("inherited materialization succeeds");
-        assert_eq!(handle.state_rx.borrow().presentation_mode(), "idle");
     }
 
     #[tokio::test]

@@ -165,12 +165,7 @@ impl SendChatApplicationService {
             .map_err(crate::api::handlers::map_admission_db_error)?;
         let _admission_guard = admission.lock().await;
 
-        let conv = self
-            .runtime
-            .db()
-            .get_conversation(id)
-            .await
-            .map_err(|e| AppError::NotFound(e.to_string()))?;
+        let conv = self.runtime.db().get_conversation(id).await?;
 
         let ConvState::AwaitingUserResponse {
             request_authority, ..
@@ -1267,7 +1262,6 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
         | crate::db::DbError::CloseFoundationStaleLatest { .. }
         | crate::db::DbError::CloseFoundationRepairRequired(_)
         | crate::db::DbError::CloseFoundationNotFound(_)
-        | crate::db::DbError::ForkProposalConflict(_)
         | crate::db::DbError::DirectTurnConflict(_)
         | crate::db::DbError::GitRepositoryWorkScopeProjectConflict { .. }
         | crate::db::DbError::FederationSendAuthorityInactive
@@ -1332,7 +1326,6 @@ fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceErr
         | crate::db::DbError::CloseFoundationStaleLatest { .. }
         | crate::db::DbError::CloseFoundationRepairRequired(_)
         | crate::db::DbError::CloseFoundationNotFound(_)
-        | crate::db::DbError::ForkProposalConflict(_)
         | crate::db::DbError::GitRepositoryWorkScopeProjectConflict { .. }
         | crate::db::DbError::FederationSendAuthorityInactive
         | crate::db::DbError::FederationPeerNotFound

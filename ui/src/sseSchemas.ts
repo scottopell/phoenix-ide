@@ -502,8 +502,8 @@ export const SseErrorDataSchema = v.looseObject({
 }) satisfies v.GenericSchema<unknown, WireErrorData>;
 
 /** `conversation_hard_deleted`: REQ-BED-032 step 6. Conversation row is gone
- *  from SQLite; all per-conversation resources (bash handles, tmux server,
- *  worktree) have been cleaned up. UI subscribers refresh sidebar /
+ *  from SQLite; its runtime resources (bash handles, tmux server, browser)
+ *  have been cleaned up. UI subscribers refresh sidebar /
  *  navigation. The cascade today emits this on the per-conversation
  *  channel only; sidebar listeners that aren't on the deleted conversation
  *  rely on the `DesktopLayout` 5s polling to pick up the deletion. */

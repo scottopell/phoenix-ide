@@ -93,9 +93,9 @@ Components), and XcodeGen (`brew install xcodegen`). Once the checkout has
 `scripts/build-ios-markdown.sh`, also rustup with the two iOS targets: the script
 prints the command when one is missing.
 
-Then, with the Apple account signed in under Xcode → Settings → Accounts, Xcode opened
-once since the Mac started, and `gh` signed in, from a clean checkout of the head of
-`main`:
+Then, with the Apple account signed in, Xcode → Settings → Accounts opened once since
+the Mac started (an open Xcode is not enough: the export fails with "No Accounts"), and
+`gh` signed in, from a clean checkout of the head of `main`:
 
 ```bash
 APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py local upload

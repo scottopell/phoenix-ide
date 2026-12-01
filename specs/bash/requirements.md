@@ -503,16 +503,17 @@ THE SYSTEM SHALL respond with the same `status: "tombstoned"` shape as
 peek/wait — no `already_terminal` flag is needed because the
 `tombstoned` status conveys it
 
-WHEN a conversation is hard-deleted AND no surviving conversation inherits its
-`WorkScope`
+WHEN a sub-agent ends or a conversation completes Close AND no surviving conversation
+inherits its `WorkScope`
 THE SYSTEM SHALL kill any of that `WorkScope`'s processes whose handles are
 still `running`
 AND remove all tombstone records for that `WorkScope`
 
-WHEN a conversation is hard-deleted AND a continuation inherits the same
+WHEN a sub-agent ends AND another live conversation holds the same
 `WorkScope`
-THE SYSTEM SHALL leave that `WorkScope`'s handles and tombstones intact for the
-inheritor (REQ-BASH-WS-002)
+THE SYSTEM SHALL preserve that `WorkScope`'s handles and tombstones for the
+surviving owner, except Restricted handles the ending sub-agent created
+(REQ-BASH-WS-002)
 
 WHEN Phoenix shuts down (gracefully or via crash)
 THE SYSTEM SHALL kill all live processes via the reaper machinery
@@ -528,8 +529,8 @@ persistence across restart.
 **Rationale:** Demoting the ring to a final-tail tombstone bounds memory while
 preserving "any handle the agent was given remains peekable for the lifetime
 of the Phoenix process." Tombstones are kilobytes; live rings are megabytes.
-Hard-delete is the only event that loses a tombstone within a Phoenix
-lifetime.
+Within a Phoenix lifetime a tombstone is lost only to cleanup of a scope nothing owns,
+or with the Restricted handles of the sub-agent that created them.
 
 The "no SQLite shadow store" decision was made in revision 2: the structured
 `lost_in_restart` response that v1 originally proposed was not worth the
@@ -1028,29 +1029,30 @@ scope-owned environment data, not resource identity.
 
 ---
 
-### REQ-BASH-WS-002: Hard-Delete Cascade Preserves a Scope Still Owned by a Live Conversation
+### REQ-BASH-WS-002: Terminal Cleanup Preserves a Scope Still Owned by a Live Conversation
 
-WHEN a conversation is hard-deleted AND a non-terminal conversation OTHER THAN
-the one being deleted resolves to the same `WorkScope` — whether a continuation
+WHEN a sub-agent ends AND a non-terminal conversation OTHER THAN
+the one ending resolves to the same `WorkScope` — whether a continuation
 that inherits it, or a sibling such as a Work-mode sub-agent that shares its
 parent's scope
-THE SYSTEM SHALL NOT kill that `WorkScope`'s running processes or drop its
+THE SYSTEM SHALL kill and remove the Restricted (Explore) handles the ending
+conversation created
+AND SHALL NOT kill that `WorkScope`'s other running processes or drop their
 tombstones — the surviving owner keeps them
 
-WHEN a conversation is hard-deleted AND no non-terminal conversation other than
-the one being deleted resolves to its `WorkScope`
+WHEN a sub-agent ends AND no non-terminal conversation other than
+the one ending resolves to its `WorkScope`
 THE SYSTEM SHALL kill every running process in that `WorkScope`'s handle table
 AND drop the `WorkScope`'s handles and tombstones
 
-THE cascade SHALL receive the deleted conversation's `WorkScope` and a
+THE cascade SHALL receive the ending conversation's `WorkScope` and a
 preservation signal that is true iff the scope is still owned, and SHALL skip
 teardown when the signal is true, mirroring `cascade_terminal_on_delete` /
 `cascade_browser_on_delete` (REQ-TERM-WS-002, REQ-BROWSER-WS-002).
 
-THE preservation signal SHALL exclude the conversation being deleted when
-enumerating live owners. The cascade runs before the deleted conversation's
-terminal-state write, so it still reads non-terminal; excluding it is what lets
-the scope tear down when it is the last live owner.
+THE preservation signal SHALL exclude the ending conversation when
+enumerating live owners, so the decision does not depend on whether its terminal
+state is already written.
 
 A live owner is a conversation, RECORDED IN THE DATABASE, that is BOTH
 non-terminal in state AND not `archived`. Liveness SHALL be determined from

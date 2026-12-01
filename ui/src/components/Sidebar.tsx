@@ -119,18 +119,8 @@ export function Sidebar({
   // A snapshot says nothing about any route but the one it was read for.
   const activeProductSnapshot = routeSnapshot?.slug === activeSlug ? routeSnapshot.snapshot : null;
 
-  const shouldNavigateHomeOnDelete = useCallback((row: ProductConversationListRow) => {
-    const productId = row.product_conversation_id;
-    const activeSnapshotMatches = activeProductSnapshot?.product_conversation_id === productId
-      && activeProductSnapshot.segments.some((segment) => (
-        segment.transcript_row_id === activeSlug || segment.slug === activeSlug
-      ));
-    return productRowMatchesRoute(row, activeSlug) || activeSnapshotMatches;
-  }, [activeProductSnapshot, activeSlug]);
-
   const productActions = useProductConversationActions({
     onAfterMutate: onConversationCreated,
-    shouldNavigateHomeOnDelete,
   });
 
   const scheduleProductRefresh = useCallback(() => {
@@ -397,7 +387,6 @@ export function Sidebar({
           onProductConversationClick={handleProductConversationClick}
           onProductConversationRename={productActions.openRename}
           onProductConversationClose={productActions.openClose}
-          onProductConversationDelete={productActions.openDelete}
           activeSlug={activeSlug}
           sidebarMode
           listAvailability={showArchived && !productList.historyLoaded

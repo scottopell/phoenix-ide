@@ -327,9 +327,11 @@ pub async fn get_product_conversation_automatic_continuation(
     State(state): State<AppState>,
     Path(reference): Path<String>,
 ) -> Result<Json<AutomaticContinuationView>, AppError> {
-    let product_conversation_id = reference
-        .parse::<ProductConversationId>()
-        .map_err(|_| AppError::NotFound("ProductConversation not found".to_string()))?;
+    let Ok(product_conversation_id) = reference.parse::<ProductConversationId>() else {
+        return Err(AppError::NotFound(
+            "ProductConversation not found".to_string(),
+        ));
+    };
     crate::automatic_continuation_settings::read(
         &state.db,
         crate::automatic_continuation_settings::Target::Ordinary(product_conversation_id),
@@ -343,9 +345,11 @@ pub async fn put_product_conversation_automatic_continuation(
     Path(reference): Path<String>,
     Json(request): Json<UpdateAutomaticContinuationRequest>,
 ) -> Result<Json<AutomaticContinuationView>, AppError> {
-    let product_conversation_id = reference
-        .parse::<ProductConversationId>()
-        .map_err(|_| AppError::NotFound("ProductConversation not found".to_string()))?;
+    let Ok(product_conversation_id) = reference.parse::<ProductConversationId>() else {
+        return Err(AppError::NotFound(
+            "ProductConversation not found".to_string(),
+        ));
+    };
     crate::automatic_continuation_settings::set(
         &state.db,
         crate::automatic_continuation_settings::Target::Ordinary(product_conversation_id),
@@ -526,7 +530,8 @@ async fn product_read_state(
 
 fn parse_product_conversation_id(reference: &str) -> Result<ProductConversationId, AppError> {
     ProductConversationId::parse(reference.to_owned())
-        .map_err(|_| AppError::NotFound(reference.to_owned()))
+        .ok()
+        .ok_or_else(|| AppError::NotFound(reference.to_owned()))
 }
 
 pub async fn mark_product_conversation_read(
@@ -1465,7 +1470,7 @@ pub(crate) fn db_to_app(error: DbError) -> AppError {
                 "product_conversation_not_open",
             )))
         }
-        error => AppError::Internal(error.to_string()),
+        error => error.into(),
     }
 }
 

@@ -1,0 +1,43 @@
+id: no-error-as-not-found
+language: Rust
+severity: error
+message: |
+  This answers any failure with a 404. Clients treat a 404 as proof that the
+  conversation is gone: the iOS app then erases its copy and unsent messages,
+  so a pool timeout must never become one.
+  Use `?`: `From<DbError> for AppError` answers 404 only for a missing
+  conversation. To answer 404 for another missing thing, match that error
+  variant and pass the rest on.
+note: "See From<DbError> for AppError in crates/phoenix-ide/src/api/handlers.rs"
+rule:
+  any:
+    - pattern: $CALL.map_err(|$E| AppError::NotFound($$$))
+    - pattern: $CALL.map_err(|_| AppError::NotFound($$$))
+    - pattern: $CALL.map_err(|_| { AppError::NotFound($$$) })
+    - pattern: $CALL.map_err(|$E| { AppError::NotFound($$$) })
+    - pattern: $CALL.map_err(|$E| crate::api::handlers::AppError::NotFound($$$))
+    - kind: match_arm
+      all:
+        - has:
+            field: pattern
+            regex: '^Err\((_|[a-z]\w*)\)$'
+        - has:
+            field: value
+            regex: 'AppError::NotFound\('
+            not:
+              kind: match_expression
+        - not:
+            has:
+              field: value
+              has:
+                kind: match_expression
+                stopBy: end
+    - kind: let_declaration
+      all:
+        - regex: '^let (Ok|Ok\(Some)\('
+        - has:
+            kind: await_expression
+            stopBy: end
+        - has:
+            field: alternative
+            regex: 'AppError::NotFound\('

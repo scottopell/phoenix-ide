@@ -1,0 +1,58 @@
+name: Main failure issue
+
+# Opens, updates or closes one issue per check, so a check that pull requests
+# skip cannot fail on main unnoticed.
+on:
+  workflow_call:
+    inputs:
+      title:
+        required: true
+        type: string
+      result:
+        description: The check's job result. Anything but success is reported.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  issue:
+    name: Report ${{ inputs.title }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: ${{ inputs.title }}
+          RESULT: ${{ inputs.result }}
+        run: |
+          set -euo pipefail
+          number=$(gh issue list --repo "$REPO" --state open --search "$TITLE in:title" \
+            --json number,title | jq -r --arg title "$TITLE" 'map(select(.title == $title)) | .[0].number // empty')
+          if [ "$RESULT" != success ]; then
+            # GitHub also reports a timeout, or a runner that never came, as cancelled.
+            outcome="Failed"
+            if [ "$RESULT" != failure ]; then outcome="Did not run to completion ($RESULT)"; fi
+            body="$outcome at \`$SHA\`: $RUN_URL"
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --repo "$REPO" --body "$body"
+            else
+              gh issue create --repo "$REPO" --title "$TITLE" --body "$body"
+            fi
+          elif [ -n "$number" ]; then
+            head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+            if [ "$head" != "$SHA" ]; then
+              echo "main has moved to $head; leaving #$number open"
+            else
+              gh issue comment "$number" --repo "$REPO" --body "Green again at \`$SHA\`. Closing."
+              gh issue close "$number" --repo "$REPO"
+            fi
+          fi

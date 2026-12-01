@@ -5850,7 +5850,7 @@ fn remove_owned_worktree_for_cleanup(repo_root: &str, path: &Path) -> Result<(),
             })?;
         }
     }
-    let _ = crate::git_ops::run_git(Path::new(repo_root), &["worktree", "prune"]);
+    crate::git_ops::drop_missing_worktree_registration(Path::new(repo_root), path);
     Ok(())
 }
 
@@ -5901,7 +5901,7 @@ fn reconcile_owned_worktree_path(
             ErrorKind::ServerError,
         )
     })?;
-    let _ = crate::git_ops::run_git(Path::new(repo_root), &["worktree", "prune"]);
+    crate::git_ops::drop_missing_worktree_registration(Path::new(repo_root), path);
     Ok(false)
 }
 
@@ -6022,9 +6022,9 @@ fn app_error_to_kind(error: AppError) -> (String, ErrorKind) {
             ..
         })
         | AppError::NotFound(message) => (message, ErrorKind::InvalidRequest),
-        AppError::Internal(message) | AppError::TypedInternal { message, .. } => {
-            (message, ErrorKind::ServerError)
-        }
+        AppError::Internal(message)
+        | AppError::Unavailable(message)
+        | AppError::TypedInternal { message, .. } => (message, ErrorKind::ServerError),
         AppError::TranscriptSnapshotChanged => (
             "transcript changed during opening observation read".to_string(),
             ErrorKind::ServerError,

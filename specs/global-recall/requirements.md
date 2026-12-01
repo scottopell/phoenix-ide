@@ -106,7 +106,7 @@ THE SYSTEM SHALL structurally distinguish the Coordinator from ordinary product 
 THE SYSTEM SHALL NOT present the Coordinator as ordinary repository-backed coding work or as a user-created open-work item
 AND SHALL NOT give the Coordinator an ordinary ProductConversation Open/History lifecycle, worker-owned WorkScope attachment, Close control, or Delete control
 
-THE SYSTEM SHALL reject archive and hard-delete operations targeting any member of the Coordinator continuation chain so its transcript and singleton identity remain durable
+THE SYSTEM SHALL reject archive and delete operations targeting any member of the Coordinator continuation chain so its transcript and singleton identity remain durable
 
 WHEN a chain lifecycle operation contains a Coordinator conversation
 THE SYSTEM SHALL reject the entire operation before mutating any chain member
