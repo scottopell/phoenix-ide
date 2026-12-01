@@ -661,7 +661,7 @@ fn db_to_app(e: DbError) -> AppError {
                 "product_conversation_not_open",
             )))
         }
-        other => AppError::Internal(other.to_string()),
+        other => other.into(),
     }
 }
 

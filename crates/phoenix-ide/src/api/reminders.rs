@@ -27,7 +27,7 @@ fn db_error(error: DbError) -> AppError {
                 "product_conversation_not_open",
             )))
         }
-        error => AppError::Internal(error.to_string()),
+        error => error.into(),
     }
 }
 

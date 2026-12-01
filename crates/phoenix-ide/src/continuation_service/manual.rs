@@ -143,12 +143,7 @@ async fn continue_with_operation(
 ) -> Result<ContinueConversationResponse, AppError> {
     let id = parent_id;
 
-    let parent = service
-        .runtime
-        .db()
-        .get_conversation(id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    let parent = service.runtime.db().get_conversation(id).await?;
     let _product_admission = service
         .runtime
         .lock_product_message_admission(parent.product_conversation_id.as_str())
@@ -160,12 +155,7 @@ async fn continue_with_operation(
         .await
         .map_err(map_admission_db_error)?;
     let _mutation_admission = admission.lock().await;
-    let parent = service
-        .runtime
-        .db()
-        .get_conversation(id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    let parent = service.runtime.db().get_conversation(id).await?;
     let req = match operation {
         ManualContinuationOperation::Selected(req) => req,
         ManualContinuationOperation::RetryPending => {

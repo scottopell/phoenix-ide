@@ -165,12 +165,7 @@ impl SendChatApplicationService {
             .map_err(crate::api::handlers::map_admission_db_error)?;
         let _admission_guard = admission.lock().await;
 
-        let conv = self
-            .runtime
-            .db()
-            .get_conversation(id)
-            .await
-            .map_err(|e| AppError::NotFound(e.to_string()))?;
+        let conv = self.runtime.db().get_conversation(id).await?;
 
         let ConvState::AwaitingUserResponse {
             request_authority, ..
