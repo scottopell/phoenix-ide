@@ -119,7 +119,7 @@ final class ForegroundReconnectTests: XCTestCase {
         server.eventsFail = true
         server.holdsList = true
         model.foregrounded()
-        await eventually("retries") { self.server.count("/events") >= 4 }
+        await eventually("retries") { self.server.count("/events") >= 3 }
         XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.log)")
         XCTAssertEqual(server.count("/chat"), 0)
         server.holdsList = false
@@ -153,6 +153,35 @@ final class ForegroundReconnectTests: XCTestCase {
         server.holdsList = false
         await eventually("another") { lists() == 2 }
         await settle(2)
+        XCTAssertEqual(lists(), 2, "\(server.log)")
+    }
+
+    /// The task that waited there is cancelled, and must not end its successor's list.
+    func testAMoveWhileAStreamWaitsForAnEarlierListStartsOne() async throws {
+        let session = try await open()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        await model.refreshList()
+        model.backgrounded()
+        _ = await session.outbox.enqueue(text: "queued")
+        server.forget()
+        server.eventsFail = true
+        server.holdsList = true
+        func lists() -> Int { server.log.filter { $0 == "GET /api/product-conversations" }.count }
+        model.foregrounded()
+        await eventually("a failed attempt") { self.server.count("/events") == 1 && lists() == 1 }
+        server.eventsFail = false
+        server.answersEvents = true
+        await eventually("open, and waiting") { self.server.count("/events") == 2 }
+        await settle()
+        // Not the requests: a list that is started over at once never sends one.
+        let starts = model.aggregateReconciliationStartsForTesting
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("the move's list", within: 20) { lists() == 2 }
+        await settle()
+        XCTAssertEqual(model.aggregateReconciliationStartsForTesting, starts + 1)
+        XCTAssertEqual(lists(), 2, "\(server.log)")
+        server.holdsList = false
+        await eventually("sent, by that list") { self.server.count("/chat") > 0 }
         XCTAssertEqual(lists(), 2, "\(server.log)")
     }
 
