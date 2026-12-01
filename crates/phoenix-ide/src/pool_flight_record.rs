@@ -50,7 +50,8 @@ struct Record {
     pool_max: u32,
     pool_size: u32,
     pool_idle: usize,
-    /// Connections out of the pool that `holders` does not list: still opening.
+    /// Roughly the connections out of the pool that `holders` does not list, such as
+    /// one still opening. The two counts are read apart, so one value means little.
     unlisted: usize,
     /// How long the probe has waited so far. sqlx does not expose its queue.
     probe_wait_ms: Option<u64>,

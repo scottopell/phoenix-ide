@@ -256,6 +256,14 @@ impl PoolObserver {
         std::mem::take(&mut self.lock().window)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_one_owner_for_test(&self) {
+        let mut state = self.lock();
+        if let Some(slot) = state.slots.iter_mut().find(|slot| slot.hold.is_some()) {
+            slot.hold = None;
+        }
+    }
+
     /// Current owners, oldest first; at most one per slot and admitted acquire.
     #[must_use]
     pub fn holders(&self) -> Vec<ConnectionHolder> {

@@ -267,3 +267,151 @@ async fn cancelling_after_preparations_finished_keeps_their_results() {
     assert_eq!(kept.len(), 3, "{kept:?}");
     assert!(kept.iter().all(|output| output.starts_with("EUNAVAIL")));
 }
+
+/// Long enough to act in, short enough to test: the pool's own first wait.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+
+/// A ready call whose settlement has no connection to get, waiting again for one.
+/// `during` runs while it waits; the pool is released when `during` ends.
+async fn settle_while_starved(
+    runtime: &mut PoolRuntime,
+    db: &crate::db::Database,
+    during: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    tokio::time::timeout(STALL, async {
+        while !runtime
+            .foreground_dispatch
+            .every_preparation_finished_or_unissued()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..db.pool().options().get_max_connections() {
+        held.push(db.pool().acquire().await.unwrap());
+    }
+    let observation = runtime.foreground_dispatch.observe().await;
+    let event = runtime
+        .accept_foreground_observation(observation)
+        .unwrap()
+        .unwrap();
+    let retried = async {
+        while db.pool_observer().settlement_retries().0 == 0 {
+            tokio::task::yield_now().await;
+        }
+        during.await;
+        drop(held);
+    };
+    let settled = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(Box::pin(runtime.process_event(event)), retried).0
+    });
+    settled.await.expect("the wait is bounded")
+}
+
+async fn starved_batch(
+    directory: &std::path::Path,
+    id: &str,
+) -> (PoolRuntime, crate::db::Database) {
+    let path = directory.join("starved.db");
+    let db = crate::db::Database::open_for_settlement_wait_test(path.to_str().unwrap(), FIRST_WAIT)
+        .await;
+    let runtime = preparing(&db, id, 10).await;
+    (runtime, db)
+}
+
+#[tokio::test]
+async fn a_settlement_waits_again_and_keeps_the_process_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut runtime, db) = starved_batch(directory.path(), "recovers").await;
+    settle_while_starved(&mut runtime, &db, async {})
+        .await
+        .unwrap();
+    assert!(!runtime.fatal_local_authority_fence.is_closed());
+    assert!(matches!(
+        &runtime.state,
+        ConvState::ToolExecuting { completed_results, .. } if completed_results.len() == 1
+    ));
+}
+
+/// A Stop during the wait is seen at once, does not end it, and applies before
+/// anything else launches.
+#[tokio::test]
+async fn a_stop_during_the_wait_launches_nothing_afterwards() {
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, db) = starved_batch(directory.path(), "stopped").await;
+    let (acknowledged, _acknowledged) = mpsc::channel(4);
+    let (events, _acknowledged_events, inbox) =
+        crate::runtime::cancellation_inbox::channel(runtime.event_tx.clone(), acknowledged);
+    let mut runtime = runtime.with_cancellation_input_receiver(inbox);
+    let llm = Arc::clone(&runtime.llm_client);
+    let tools = Arc::clone(&runtime.tool_executor);
+    settle_while_starved(&mut runtime, &db, async {
+        events.send(user_cancel()).await.unwrap();
+        // The settlement polls the inbox while it waits; give it turns to do so.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!runtime.fatal_local_authority_fence.is_closed());
+    assert!(
+        runtime.has_pending_cancellation(),
+        "the Stop was seen during the wait and is owed next"
+    );
+    assert!(!runtime.foreground_dispatch.any_preparing());
+    assert_eq!(runtime.settle_cancellation_input().await, None);
+    let mut skipped = 0;
+    while !matches!(runtime.state, ConvState::Idle) {
+        let observation = tokio::time::timeout(STALL, runtime.foreground_dispatch.observe())
+            .await
+            .unwrap();
+        if let Some(event) = runtime.accept_foreground_observation(observation).unwrap() {
+            if let Event::ToolComplete { result, .. } = &event {
+                skipped += usize::from(result.output().contains("Skipped due to cancellation"));
+            }
+            runtime.process_event(event).await.unwrap();
+        }
+    }
+    assert_eq!(skipped, 2, "the two unissued calls never start");
+    assert!(tools.tokens.lock().unwrap().is_empty());
+    assert!(llm.recorded_requests().is_empty());
+}
+
+/// Well inside the 30 s budget: the wait ends with the process.
+#[tokio::test]
+async fn shutdown_during_the_wait_ends_it_without_waiting_out_the_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, db) = starved_batch(directory.path(), "shutdown").await;
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let mut runtime = runtime.with_fatal_local_authority_fence(Arc::clone(&fence));
+    let closing = Arc::clone(&fence);
+    let released = Arc::new(Semaphore::new(0));
+    let hold = Arc::clone(&released);
+    let started = std::cell::Cell::new(None);
+    let outcome = {
+        let settle = settle_while_starved(&mut runtime, &db, async {
+            closing.close_for_process_shutdown();
+            started.set(Some(std::time::Instant::now()));
+            // Connections stay held: only the closed fence can end the wait.
+            let _ = tokio::time::timeout(Duration::from_secs(5), hold.acquire()).await;
+        });
+        let ended = async {
+            while db.pool_observer().settlement_retries() != (1, 0) {
+                tokio::task::yield_now().await;
+            }
+            let waited = started.get().map(|at| at.elapsed());
+            released.add_permits(1);
+            waited
+        };
+        tokio::join!(settle, ended)
+    };
+    assert!(outcome.0.is_err());
+    assert!(
+        outcome.1.unwrap() < Duration::from_secs(1),
+        "{:?}",
+        outcome.1
+    );
+}

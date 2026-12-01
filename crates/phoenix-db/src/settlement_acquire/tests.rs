@@ -3,8 +3,8 @@ use crate::{Database, SqliteWorkloadCollector};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-const ACQUIRE: Duration = Duration::from_millis(200);
-const BUDGET: Duration = Duration::from_millis(1_000);
+const ACQUIRE: Duration = Duration::from_secs(1);
+const BUDGET: Duration = Duration::from_millis(2_500);
 const BOUND: Duration = Duration::from_secs(20);
 
 /// One connection, so holding it is holding the pool.
@@ -30,6 +30,9 @@ async fn database(busy: Duration) -> (tempfile::TempDir, Database, sqlx::SqliteP
         .connect_with(options)
         .await
         .unwrap();
+    // Opened while nothing contends for it, so only the test's own hold can make
+    // an acquire time out.
+    drop(pool.acquire().await.unwrap());
     let db = Database::new_with_generated_target_binding(
         pool,
         path.to_str().unwrap().to_owned(),

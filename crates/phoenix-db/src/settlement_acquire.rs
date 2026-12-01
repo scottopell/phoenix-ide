@@ -128,5 +128,35 @@ impl Database {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Database {
+    /// The production pool with a shorter acquire timeout, to test waiting on it.
+    ///
+    /// # Panics
+    /// Panics when the migrated file cannot be opened.
+    pub async fn open_for_settlement_wait_test(
+        path: &str,
+        acquire_timeout: std::time::Duration,
+    ) -> Self {
+        let mut db = Self::open_migrated_for_test(path)
+            .await
+            .expect("migrated database");
+        db.pool.close().await;
+        let mut warm = Vec::new();
+        db.pool = db
+            .pool_observer
+            .pool_options()
+            .acquire_timeout(acquire_timeout)
+            .connect(&format!("sqlite:{path}"))
+            .await
+            .expect("pool");
+        for _ in 0..db.pool.options().get_max_connections() {
+            warm.push(db.pool.acquire().await.expect("warm connection"));
+        }
+        drop(warm);
+        db
+    }
+}
+
 #[cfg(test)]
 mod tests;
