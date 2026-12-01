@@ -630,6 +630,19 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
   });
 
+  it('treats a row-level route that is in both lists as open', async () => {
+    apiMock.listProductConversations.mockResolvedValue({ product_conversations: [], coordinator: null, history_count: 1 });
+    const row = makeConv('row-both', 'row-both');
+    const { getByRole } = render(
+      <MemoryRouter initialEntries={['/c/row-both']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[row]} archivedConversations={[row]} activeSlug="row-both" onConversationCreated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    await act(async () => { await refreshProductConversationList(); });
+    expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'false');
+    expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
+  });
+
   it('requests closed conversations for a revealed row-level closed route whose snapshot fails', async () => {
     apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => ({
       product_conversations: lifecycle === 'all' ? [makeProductConversation('pc-history', { lifecycle: { state: 'history' } })] : [],
