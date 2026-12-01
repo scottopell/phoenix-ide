@@ -3527,6 +3527,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conversation_lists_carry_no_summary_key_once_continued() {
+        let state = make_test_state().await;
+        let root = state
+            .db
+            .create_conversation("root", "root", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        create_completed_continuation(&state, &root, "boundary", "opening").await;
+        let live = state
+            .db
+            .create_conversation("live", "live", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        state
+            .db
+            .update_conversation_state(
+                &live.id,
+                &ConvState::ContextExhausted {
+                    summary: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        for (archived, uri) in [
+            (0, "/api/conversations"),
+            (1, "/api/conversations/archived"),
+        ] {
+            sqlx::query("UPDATE conversations SET archived = ?1")
+                .bind(archived)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let response = create_router(state.clone())
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let state_of = |id: &str| {
+                body["conversations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["id"] == id)
+                    .unwrap()["state"]
+                    .clone()
+            };
+            assert_eq!(
+                state_of(&root.id),
+                serde_json::json!({"type": "context_exhausted"}),
+                "{uri}"
+            );
+            assert_eq!(
+                state_of(&live.id),
+                serde_json::json!({"type": "context_exhausted", "summary": ""}),
+                "{uri}"
+            );
+        }
+        let response = create_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/conversations/{}", root.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["conversation"]["state"]["summary"], "exhausted");
+    }
+
+    #[tokio::test]
     async fn aggregate_cursor_rejects_topology_generation_change() {
         let state = make_test_state().await;
         let root = state

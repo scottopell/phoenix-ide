@@ -1955,6 +1955,26 @@ const PROMPT_TAIL_AFTER_SQL: &str =
      WHERE conversation_id = ?1 AND sequence_id > ?2
      ORDER BY sequence_id ASC";
 
+/// State column for a list: NULL for a context-exhausted conversation that has continued, whose
+/// summary only exact reads use.
+macro_rules! listed_state {
+    () => {
+        "CASE WHEN c.continued_in_conv_id IS NOT NULL AND c.state_kind = 'context_exhausted'
+                         THEN NULL ELSE c.state END AS state"
+    };
+}
+
+fn parse_listed_conversation_row(row: SqliteRow) -> Result<ListedConversation, sqlx::Error> {
+    let state = match row.try_get::<Option<String>, _>("state")? {
+        Some(json) => ListedConvState::Read(Box::new(conv_state_from_json(
+            &row.try_get::<String, _>("id")?,
+            &json,
+        ))),
+        None => ListedConvState::ContinuedContextExhausted,
+    };
+    conversation_from_row(row, state)
+}
+
 impl Database {
     /// Returns whether these handles share the same database authority identity.
     ///
@@ -4722,6 +4742,21 @@ impl Database {
         })
     }
 
+    /// The live Coordinator head, when it already works in the Coordinator home.
+    async fn owned_coordinator_head_id(&self) -> DbResult<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT head.id FROM conversations head
+             JOIN coordinator_work_scope owner
+               ON owner.singleton = 1 AND owner.work_scope_id = head.work_scope_id
+             JOIN work_scopes scope ON scope.id = owner.work_scope_id
+             WHERE head.coordinator_head = 1 AND head.runtime_role = 'coordinator'
+               AND scope.environment_kind = 'coordinator_home' AND scope.authority_kind = 'work'
+               AND scope.lifecycle = 'active' AND trim(scope.cwd) <> ''",
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Resolve the singleton Coordinator, creating its standard-runtime row atomically.
     ///
     /// # Errors
@@ -4731,6 +4766,9 @@ impl Database {
         model: Option<&str>,
         llm_language: phoenix_core::llm_language::LlmLanguage,
     ) -> DbResult<Conversation> {
+        if let Some(id) = self.owned_coordinator_head_id().await? {
+            return self.get_conversation(&id).await;
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result: DbResult<String> = async {
             let owned = Self::coordinator_work_scope_tx(&mut tx).await?;
@@ -5122,13 +5160,15 @@ impl Database {
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn list_conversations(&self) -> DbResult<Vec<Conversation>> {
+    pub async fn list_conversations(&self) -> DbResult<Vec<ListedConversation>> {
         let observation = self
             .sqlite_workload_collector
             .start_read_family(SqliteReadFamily::ActiveList);
         let result = async {
-            let rows = sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            let rows = sqlx::query(concat!(
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, ",
+            listed_state!(),
+            ",
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5140,8 +5180,8 @@ impl Database {
              WHERE c.archived = 0 AND c.user_initiated = 1
                AND c.runtime_role = 'user'
              ORDER BY c.updated_at DESC",
-        )
-        .try_map(parse_conversation_row)
+        ))
+        .try_map(parse_listed_conversation_row)
         .fetch_all(&self.pool)
             .await?;
 
@@ -5350,13 +5390,15 @@ impl Database {
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn list_archived_conversations(&self) -> DbResult<Vec<Conversation>> {
+    pub async fn list_archived_conversations(&self) -> DbResult<Vec<ListedConversation>> {
         let observation = self
             .sqlite_workload_collector
             .start_read_family(SqliteReadFamily::ArchivedList);
         let result = async {
-            let rows = sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            let rows = sqlx::query(concat!(
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, ",
+            listed_state!(),
+            ",
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5376,8 +5418,8 @@ impl Database {
                      AND product_job.status <> 'published'
                )
              ORDER BY c.updated_at DESC",
-        )
-        .try_map(parse_conversation_row)
+        ))
+        .try_map(parse_listed_conversation_row)
         .fetch_all(&self.pool)
             .await?;
 
@@ -15450,20 +15492,30 @@ fn conv_mode_from_row(row: &SqliteRow, conv_id: &str) -> ConvMode {
 /// Parse a conversation row from the database
 #[allow(clippy::needless_pass_by_value)] // sqlx try_map passes rows by value
 fn parse_conversation_row(row: SqliteRow) -> Result<Conversation, sqlx::Error> {
+    let state = conv_state_from_json(
+        &row.try_get::<String, _>("id")?,
+        &row.try_get::<String, _>("state")?,
+    );
+    conversation_from_row(row, state)
+}
+
+fn conv_state_from_json(id: &str, state_json: &str) -> ConvState {
+    match serde_json::from_str(state_json) {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::warn!(conv_id = %id, error = %e, raw = %state_json, "Failed to deserialize ConvState, defaulting to Idle");
+            ConvState::Idle
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn conversation_from_row<S>(row: SqliteRow, state: S) -> Result<Conversation<S>, sqlx::Error> {
     let id: String = row.try_get("id")?;
     let product_conversation_id = row
         .try_get::<String, _>("product_conversation_id")?
         .parse::<phoenix_core::domain::product_conversation::ProductConversationId>()
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-
-    let state_json: String = row.try_get("state")?;
-    let state: ConvState = match serde_json::from_str(&state_json) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(conv_id = %id, error = %e, raw = %state_json, "Failed to deserialize ConvState, defaulting to Idle");
-            ConvState::Idle
-        }
-    };
 
     // conv_mode: reconstruct from the normalized cm_* columns.
     let conv_mode: ConvMode = conv_mode_from_row(&row, &id);
@@ -18599,7 +18651,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .all(|conversation| conversation.id != "conv-hidden-delete"));
+            .all(|row| row.id != "conv-hidden-delete"));
         assert!(db.get_conversation("conv-hidden-delete").await.is_ok());
     }
 
@@ -29491,7 +29543,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .any(|conversation| conversation.id == continuation.id));
+            .any(|row| row.id == continuation.id));
         db.update_conversation_state(
             &continuation.id,
             &ConvState::ContextExhausted {
@@ -29513,7 +29565,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|conversation| conversation.id)
+            .map(|row| row.id)
             .collect();
         assert!(!listed_ids.contains(&coordinator.id));
         assert!(!listed_ids.contains(&continuation.id));
@@ -29522,6 +29574,49 @@ mod tests {
         assert!(!preview_roots.contains(&coordinator.cwd));
         assert!(!preview_roots.contains(&continuation.cwd));
         assert!(!preview_roots.contains(&second.cwd));
+    }
+
+    #[tokio::test]
+    async fn lists_drop_the_summary_of_continued_conversations_only() {
+        let db = Database::open_in_memory().await.unwrap();
+        let exhausted = || ConvState::ContextExhausted {
+            summary: "a long summary".into(),
+        };
+        for name in ["continued", "live"] {
+            db.create_conversation(name, name, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            db.update_conversation_state(name, &exhausted())
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            db.continue_conversation("continued").await.unwrap(),
+            ContinueOutcome::Created(_)
+        ));
+        let check = |rows: Vec<ListedConversation>| {
+            let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+            let continued = find("continued");
+            assert_eq!(continued.state, ListedConvState::ContinuedContextExhausted);
+            assert_eq!(
+                serde_json::to_value(continued).unwrap()["state"],
+                serde_json::json!({"type": "context_exhausted"})
+            );
+            assert_eq!(
+                find("live").state,
+                ListedConvState::Read(Box::new(exhausted()))
+            );
+        };
+        check(db.list_conversations().await.unwrap());
+        sqlx::query("UPDATE conversations SET archived = 1 WHERE id IN ('continued', 'live')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        check(db.list_archived_conversations().await.unwrap());
+        assert_eq!(
+            db.get_conversation("continued").await.unwrap().state,
+            exhausted()
+        );
     }
 
     // ------------------------------------------------------------------

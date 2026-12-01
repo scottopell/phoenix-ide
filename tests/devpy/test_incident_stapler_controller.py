@@ -497,26 +497,30 @@ class WorkflowTests(unittest.TestCase):
         for event, operation, targets in [
             ("workflow_dispatch", controller.OPERATION, [controller.TARGET]),
             ("workflow_dispatch", controller.LINUX_OPERATION, []),
-            ("workflow_dispatch", "prepare-main", [controller.TARGET, "x86_64-apple-darwin"]),
-            ("workflow_dispatch", "retry-release", [controller.TARGET, "x86_64-apple-darwin"]),
-            ("push", "", [controller.TARGET, "x86_64-apple-darwin"]),
-            ("push", controller.OPERATION, [controller.TARGET, "x86_64-apple-darwin"]),
+            ("workflow_dispatch", "prepare-main", [controller.TARGET]),
+            ("workflow_dispatch", "retry-release", [controller.TARGET]),
+            ("push", "", [controller.TARGET]),
+            ("push", controller.OPERATION, [controller.TARGET]),
         ]:
             with self.subTest(event=event, operation=operation), tempfile.TemporaryDirectory() as temp:
+                packager = Path("macos/Phoenix/scripts/package-desktop-release.sh")
+                (Path(temp) / packager).parent.mkdir(parents=True)
+                (Path(temp) / packager).write_bytes((ROOT / packager).read_bytes())
+                for args in (["init", "-q"], ["add", "."],
+                             ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "source"]):
+                    subprocess.run(["git", "-C", temp, *args], check=True)
                 output = Path(temp) / "output"
-                subprocess.run(["bash", "-euo", "pipefail", "-c", shell], check=True,
-                               env=dict(os.environ, GITHUB_EVENT_NAME=event, OPERATION=operation, GITHUB_OUTPUT=str(output)))
+                subprocess.run(["bash", "-euo", "pipefail", "-c", shell], check=True, cwd=temp,
+                               env=dict(os.environ, GITHUB_EVENT_NAME=event, OPERATION=operation, GITHUB_OUTPUT=str(output), SOURCE_COMMIT="HEAD"))
                 produced = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 expected_operation = operation if event == "workflow_dispatch" else ""
                 self.assertEqual(produced["operation"], expected_operation)
                 minutes = int(incident_minutes if produced["operation"] == incident_operation else ordinary_minutes)
-                self.assertEqual(minutes, 30 if len(targets) == 1 else 360)
+                self.assertEqual(minutes, 30 if operation == controller.OPERATION and event == "workflow_dispatch" else 360)
                 matrix = json.loads(produced["matrix"])["include"]
                 self.assertEqual([row["target"] for row in matrix], targets)
                 if matrix:
                     self.assertEqual(matrix[0], dict(runner="macos-15", target=controller.TARGET, asset=f"phoenix_ide-{controller.TARGET}"))
-                if len(matrix) == 2:
-                    self.assertEqual(matrix[1]["runner"], "macos-15-intel")
         self.assertIn("macos_matrix: ${{ steps.macos.outputs.matrix }}", WORKFLOW)
         self.assertIn("matrix: ${{ fromJSON(needs.gate.outputs.macos_matrix) }}", WORKFLOW)
 

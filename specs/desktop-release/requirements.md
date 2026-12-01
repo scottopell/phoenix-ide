@@ -16,7 +16,7 @@ AND SHALL prove that the helper version and source identity resolve to the tagge
 ## REQ-DESKTOP-REL-002 — Preserve standalone server artifacts
 
 THE SYSTEM SHALL publish desktop archives as additions to the standalone server set,
-SHALL preserve `phoenix_ide-aarch64-apple-darwin`, `phoenix_ide-x86_64-apple-darwin`, `phoenix_ide-x86_64-unknown-linux-musl`, and `phoenix_ide-aarch64-unknown-linux-musl`,
+SHALL preserve `phoenix_ide-aarch64-apple-darwin`, `phoenix_ide-x86_64-unknown-linux-musl`, and `phoenix_ide-aarch64-unknown-linux-musl`,
 SHALL preserve `phoenix_ide-x86_64-unknown-linux-musl-debug` and `phoenix_ide-aarch64-unknown-linux-musl-debug`,
 AND SHALL build every named artifact from one exact tagged main commit.
 
@@ -45,17 +45,26 @@ AND SHALL retain only sanitized headless verification receipts as separate workf
 ## REQ-DESKTOP-REL-004 — Publish architecture-specific archives
 
 WHEN preparing current `main` or publishing a desktop release,
-THE SYSTEM SHALL build one desktop archive for Apple Silicon and one for Intel,
-SHALL run each build on a matching macOS architecture,
+THE SYSTEM SHALL build one desktop archive for Apple Silicon, the only supported macOS architecture,
+SHALL run the build on a matching macOS architecture,
 AND SHALL reject an archive whose embedded helper lacks the required architecture.
+
+WHEN an exact-tag retry or fixed operation selects an immutable source whose desktop packager accepts `x86_64-apple-darwin`,
+THE SYSTEM SHALL additionally build, verify, natively accept, and require that source's Intel standalone, desktop, and applicable browser CLI artifacts on a matching Intel host,
+AND SHALL refuse the operation when the architectures of the selected source cannot be read.
+
+This historical-source rule does not apply to the single-target incident operations under REQ-DESKTOP-REL-012 and REQ-DESKTOP-REL-013.
 
 ## REQ-DESKTOP-REL-005 — Checksum the exact release set
 
-THE direct-distribution release surface SHALL publish exactly the six standalone server artifacts, four browser CLI artifacts under REQ-DESKTOP-REL-011, two desktop archives, and `SHA256SUMS`,
-AND `SHA256SUMS` SHALL contain exactly one matching SHA-256 digest for each of the twelve non-manifest assets.
+THE direct-distribution release surface SHALL publish exactly the five standalone server artifacts, three browser CLI artifacts under REQ-DESKTOP-REL-011, one desktop archive, and `SHA256SUMS`,
+AND `SHA256SUMS` SHALL contain exactly one matching SHA-256 digest for each of the nine non-manifest assets.
 
 WHEN retrying a historical tagged source without the browser CLI entrypoint,
-THE SYSTEM SHALL retain that source's exact six-server/two-desktop artifact contract.
+THE SYSTEM SHALL omit the browser CLI artifacts from that source's exact artifact contract.
+
+WHEN retrying a historical tagged source that supports Intel macOS under REQ-DESKTOP-REL-004,
+THE SYSTEM SHALL retain that source's exact contract of six standalone server artifacts, two desktop archives, and, when the source includes the browser CLI entrypoint, four browser CLI artifacts.
 
 ## REQ-DESKTOP-REL-006 — Keep packaging locally verifiable
 
@@ -130,7 +139,7 @@ THE SYSTEM SHALL preserve the historical tagged build identity while using the p
 ## REQ-DESKTOP-REL-010 — Protected preparation without release mutation
 
 WHEN an authorized operator requests desktop artifact preparation from `main`,
-THE SYSTEM SHALL bind preparation to the exact current `main` commit and source version, run both supported macOS architectures through the same protected Developer ID signing, notarization, stapling, Gatekeeper, embedded-helper, and checksum verification path used for release artifacts, and retain the resulting artifacts and sanitized verification receipts as GitHub Actions artifacts that are not attached to or published as a GitHub Release.
+THE SYSTEM SHALL bind preparation to the exact current `main` commit and source version, run every macOS architecture required by REQ-DESKTOP-REL-004 through the same protected Developer ID signing, notarization, stapling, Gatekeeper, embedded-helper, and checksum verification path used for release artifacts, and retain the resulting artifacts and sanitized verification receipts as GitHub Actions artifacts that are not attached to or published as a GitHub Release.
 
 The preparation producer and paired launchd consumer under `specs/launchd-deployment/requirements.md` REQ-LDD-017 SHALL share receipt schema `1`: operation `prepare-main`, exact full source commit and version, host target, exact standalone basename and SHA-256, and checks for Developer ID signature, hardened runtime, accepted notarization with submission UUID, validated stapled ticket, accepted Gatekeeper, and identical embedded helper bytes. Local receipt validation SHALL NOT authenticate workflow origin; the operator SHALL establish the protected run/source association independently.
 
@@ -142,7 +151,7 @@ The preparation identity SHALL NOT authorize a release version, release tag, sta
 ## REQ-DESKTOP-REL-014 — Fixed corrected-candidate preparation
 
 WHEN an authorized operator selects `prepare-frozen-rc8` from the exact current protected `main` workflow,
-THE SYSTEM SHALL prepare both supported macOS architectures from immutable candidate `d5d2a45651035f58f3231f0dc82fd9ef59b7cb3c`, tree `5ebc83729fc5630f8ffcd03477b0aaac1187982b`, version `0.13.2-rc.8`, with release-bound `scripts/launchd_deploy_helper.py` SHA-256 `936886046a098896cb9656326d705776a66ed9d472161fdafc27f865c40f832e`.
+THE SYSTEM SHALL prepare both macOS architectures supported by that source from immutable candidate `d5d2a45651035f58f3231f0dc82fd9ef59b7cb3c`, tree `5ebc83729fc5630f8ffcd03477b0aaac1187982b`, version `0.13.2-rc.8`, with release-bound `scripts/launchd_deploy_helper.py` SHA-256 `936886046a098896cb9656326d705776a66ed9d472161fdafc27f865c40f832e`.
 
 This fixed source exception to REQ-DESKTOP-REL-010 SHALL require the candidate ref to match the immutable pin, candidate ancestry from frozen RC7 `86071b4cc2ab0f9efdb8a3debf03b8569baf26f9`, that RC7 commit's parent matching frozen application base `d3b57573ccf8662d05125338aad2307bb03da598`, `main` ancestry from that application base, exact manifest/lockfile version and helper digest, and the latest exact-candidate `workflow_dispatch` CI run to be completed successfully. It SHALL reject tag input and SHALL NOT accept source, version, or CI-run selection inputs. The controller SHALL be materialized outside candidate source from the exact workflow commit, not supplied by the candidate checkout. Preparation SHALL NOT incorporate other `main` application changes or introduce independent helper trust.
 
@@ -159,7 +168,7 @@ Carrying out either fixed preparation requires operator authorization independen
 ## REQ-DESKTOP-REL-011 — Publish standalone browser CLI binaries
 
 WHEN the immutable release source includes the browser CLI entrypoint,
-THE SYSTEM SHALL build and publish `phoenix-browser-aarch64-apple-darwin`, `phoenix-browser-x86_64-apple-darwin`, `phoenix-browser-aarch64-unknown-linux-musl`, and `phoenix-browser-x86_64-unknown-linux-musl` from that same exact tagged commit,
+THE SYSTEM SHALL build and publish `phoenix-browser-aarch64-apple-darwin`, `phoenix-browser-aarch64-unknown-linux-musl`, and `phoenix-browser-x86_64-unknown-linux-musl` from that same exact tagged commit,
 SHALL include those bytes in the exact private/public asset and checksum verification,
 AND SHALL execute browser-free help and schema discovery on each matching native build host before publication.
 
@@ -181,7 +190,7 @@ The controller SHALL come from the exact workflow commit, distinct from the cand
 
 Only exact `xcrun stapler staple <app>` and `xcrun stapler validate <app>` invocations for the candidate packager's absolute ARM `Phoenix.app` path under `RUNNER_TEMP` SHALL receive retries. The wrapper SHALL delegate every other invocation, including notarization and credential-bearing arguments, unchanged to absolute `/usr/bin/xcrun` without adding argument logging. It SHALL suppress stapler child output and emit only static retry/failure messages. Only service response code `68` SHALL allow at most four attempts with delays of 10, 30, and 60 seconds, a 45-second command timeout and a 300-second execution/retry deadline per invocation. The nominal maximum scheduled command time plus retry delays SHALL be 280 seconds (`4 × 45 + 10 + 30 + 60`). Other failures, including invalid ticket data code `65`, SHALL fail immediately. Timeout or cancellation SHALL SIGKILL the child process group and reap the child before failing packaging; timeout SHALL NOT itself authorize retry. Mandatory reaping can exceed the execution/retry budget when the kernel cannot immediately terminate a process; the budget SHALL NOT imply an absolute wall-clock termination guarantee. The protected packaging step SHALL have a 30-minute runner timeout as an outer guard, without shortening the native build step.
 
-The incident SHALL retain every candidate-owned signature, accepted notarization, staple validation, Gatekeeper, embedded-helper, checksum, protected-material cleanup and native headless acceptance gate before retaining qualified payload artifacts. It SHALL NOT create or move tags, mutate or publish GitHub Releases, deploy, install, or expand compatibility admission under `specs/compatibility/requirements.md` REQ-COMP-015. Normal `prepare-main` and release operations SHALL continue to require both macOS architectures without this wrapper.
+The incident SHALL retain every candidate-owned signature, accepted notarization, staple validation, Gatekeeper, embedded-helper, checksum, protected-material cleanup and native headless acceptance gate before retaining qualified payload artifacts. It SHALL NOT create or move tags, mutate or publish GitHub Releases, deploy, install, or expand compatibility admission under `specs/compatibility/requirements.md` REQ-COMP-015. Normal `prepare-main` and release operations SHALL continue to require every macOS architecture under REQ-DESKTOP-REL-004 without this wrapper.
 
 ## REQ-DESKTOP-REL-013 — Exact Linux artifact incident preparation
 
@@ -196,7 +205,7 @@ The schema-1 receipt SHALL contain exactly these top-level fields: `schema` (`1`
 
 After finalizing the validated receipt, the workflow SHALL hash its exact bytes. Only after successful artifact upload SHALL it publish `receipt_sha256` and `artifact_id` as successful job outputs and record them in authenticated Actions run evidence together with repository/workflow identity, run ID, run attempt, full application and workflow-controller commits, and receipt basename. Failed validation or upload SHALL NOT publish successful receipt evidence. This receipt-byte digest SHALL NOT be represented as the uploaded archive digest or stored as a receipt self-hash or third payload file. The operator SHALL obtain the expected digest independently from the authenticated selected run evidence, never by hashing the mutable local payload directory; the installer admission value is `--expected-preparation-receipt-sha256 <lowercase-64-hex>`.
 
-This operation SHALL NOT create or move tags, mutate or publish GitHub Releases, deploy, install, or expand compatibility admission under `specs/compatibility/requirements.md` REQ-COMP-015. It SHALL NOT authorize any other candidate, version, Linux architecture/target, operation, or ordinary preparation/release behavior. Its Linux target does not alter REQ-DESKTOP-REL-012's ARM-only operation or the normal two-architecture macOS preparation/release requirements.
+This operation SHALL NOT create or move tags, mutate or publish GitHub Releases, deploy, install, or expand compatibility admission under `specs/compatibility/requirements.md` REQ-COMP-015. It SHALL NOT authorize any other candidate, version, Linux architecture/target, operation, or ordinary preparation/release behavior. Its Linux target does not alter REQ-DESKTOP-REL-012's ARM-only operation or the normal macOS preparation/release requirements.
 
 Artifact production alone grants no deployment or compatibility authority. The exact prepared-systemd source is admitted only under `specs/compatibility/requirements.md` REQ-COMP-016 and `specs/production-deployment/requirements.md` REQ-PD-029, including independent receipt-digest admission. No bare-Linux activation, downgrade, predecessor rollback, or other deployment source is admitted.
 

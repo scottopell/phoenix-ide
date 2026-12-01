@@ -1,21 +1,10 @@
-import { viewReporterBuild } from './qualification/viewReporterBuild';
+import { frontendSource, viewReporterBuild } from './qualification/viewReporterBuild';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { readFileSync, realpathSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
-import { execFileSync } from 'node:child_process';
 
-function frontendSource() {
-  try {
-    return {
-      revision: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: __dirname, encoding: 'utf8', timeout: 1000 }).trim(),
-      dirty: execFileSync('git', ['status', '--porcelain'], { cwd: __dirname, encoding: 'utf8', timeout: 1000 }).trim().length > 0,
-    };
-  } catch {
-    return { revision: null, dirty: true };
-  }
-}
-const source = frontendSource();
+const source = frontendSource(__dirname, process.env.NODE_ENV === 'production');
 const sourceDefines = {
   __PHOENIX_UI_SOURCE__: JSON.stringify(source.revision),
   __PHOENIX_UI_SOURCE_DIRTY__: JSON.stringify(source.dirty || process.env.NODE_ENV !== 'production'),
