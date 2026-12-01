@@ -1,0 +1,133 @@
+name: iOS TestFlight
+
+# Builds the commit it is dispatched on (main only) and, in upload mode, sends it
+# to internal TestFlight. Setup and use: ios/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: validate archives, signs and exports without uploading; upload also sends it to TestFlight
+        required: true
+        default: validate
+        type: choice
+        options:
+          - validate
+          - upload
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: commit is the head of main and its iOS CI passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          [[ "$REF" == refs/heads/main ]] || { echo "Dispatch this workflow on main, not $REF" >&2; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require passing iOS CI for these sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: python3 scripts/ios_release.py gate "$SHA"
+
+  # Runs third-party build code (XcodeGen, cargo build scripts, Xcode build phases),
+  # so it has no environment and can read no secret.
+  build:
+    needs: gate
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+      artifact: ${{ steps.pack.outputs.artifact }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Install the Rust targets
+        if: hashFiles('scripts/build-ios-markdown.sh') != ''
+        run: |
+          CHANNEL=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CHANNEL" --profile minimal \
+            --target aarch64-apple-ios --target aarch64-apple-ios-sim
+      - name: Archive unsigned
+        run: python3 scripts/ios_release.py archive "$RUNNER_TEMP/PhoenixMobile.xcarchive"
+      - name: Pack
+        id: pack
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "artifact=unsigned-archive-$ATTEMPT" >> "$GITHUB_OUTPUT"
+          tar -czf archive.tar.gz -C "$RUNNER_TEMP" PhoenixMobile.xcarchive
+          echo "digest=$(shasum -a 256 archive.tar.gz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.pack.outputs.artifact }}
+          path: archive.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # A fresh runner that installs and builds nothing. It treats the archive as data.
+  ship:
+    name: ${{ inputs.mode }}
+    needs: [gate, build]
+    runs-on: macos-26
+    environment: ios-testflight
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require that this is still the head of main
+        env:
+          SHA: ${{ github.sha }}
+        run: python3 -I scripts/ios_release.py head "$SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/unsigned
+      - name: Verify and unpack the archive
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "The build job gave no digest" >&2; exit 1; }
+          echo "$DIGEST  $RUNNER_TEMP/unsigned/archive.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/unsigned/archive.tar.gz" -C "$RUNNER_TEMP/unsigned"
+      - name: Sign and ship
+        env:
+          MODE: ${{ inputs.mode }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/signing"
+          RUNNER_TEMP="$RUNNER_TEMP/signing" python3 -I scripts/ios_release.py "$MODE" \
+            "$RUNNER_TEMP/unsigned/PhoenixMobile.xcarchive"
+      - name: Remove signing files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
