@@ -514,6 +514,21 @@ They SHALL NOT own or repair runtime correctness.
 
 ---
 
+### REQ-DEPLOY-006B: A panic leaves a bounded backtrace
+
+WHEN a thread panics
+THE SYSTEM SHALL write a backtrace to the structured log and, when one is configured, to the latest-fatal destination
+AND SHALL record the build version and commit, the executable's load address, its link identity where the platform provides one, and at most 64 innermost return addresses
+AND SHALL add function names only when the executable has them, and SHALL say when it does not or when the stack is too deep to name
+AND SHALL bound the message and the backtrace it writes
+AND SHALL call the hook that was installed before it.
+
+The addresses SHALL be collected without allocating in proportion to the stack.
+
+**Rationale:** A panic that is caught leaves the process running, and one that is not leaves nothing else. A panic inside the hook aborts the process, so the hook does as little as it can. Released executables carry no names, and a resolver then answers with a symbol that is not the function, so addresses with what identifies the link are the evidence that can be resolved later.
+
+---
+
 ### REQ-DEPLOY-007: Freshness of sampled values
 
 THE SYSTEM SHALL identify deployment snapshots, managed-resource samples, and

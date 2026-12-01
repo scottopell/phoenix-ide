@@ -31,6 +31,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter, Layer};
 
+mod backtrace;
 pub(crate) mod observations;
 mod rotation;
 use crate::operational_observations::{counter, FailureBoundary};
@@ -47,11 +48,22 @@ pub(crate) fn process_log_config() -> &'static LogConfig {
     PROCESS_LOG_CONFIG.get_or_init(LogConfig::from_env)
 }
 
+thread_local! {
+    /// The backtrace the logging hook took, for the fatal hook it chains to.
+    static LOGGED_BACKTRACE: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn install_fatal_diagnostic_hook() {
     process_log_config();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        record_fatal_diagnostic(&format!("panic: {info}"));
+        let trace = LOGGED_BACKTRACE
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_else(backtrace::capture);
+        let message = backtrace::Bounded::of(backtrace::MESSAGE_BYTES, info);
+        record_fatal_diagnostic(&format!("panic: {message}\n{trace}"));
         previous_hook(info);
     }));
 }
@@ -848,16 +860,23 @@ fn install_panic_hook() {
         let location = info
             .location()
             .map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
-        let message = info.payload().downcast_ref::<&str>().map_or_else(
-            || {
-                info.payload()
-                    .downcast_ref::<String>()
-                    .map_or_else(|| "Box<dyn Any>".to_string(), Clone::clone)
-            },
-            |s| (*s).to_string(),
+        let payload = info.payload();
+        let message: &str = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("Box<dyn Any>");
+        let message = backtrace::Bounded::of(backtrace::MESSAGE_BYTES, &message);
+        let trace = backtrace::capture();
+        tracing::error!(
+            panic.location = %location,
+            panic.message = %message,
+            panic.backtrace = %trace,
+            "panic"
         );
-        tracing::error!(panic.location = %location, panic.message = %message, "panic");
+        let _ = LOGGED_BACKTRACE.try_with(|slot| slot.set(Some(trace)));
         default_hook(info);
+        let _ = LOGGED_BACKTRACE.try_with(std::cell::Cell::take);
     }));
 }
 
