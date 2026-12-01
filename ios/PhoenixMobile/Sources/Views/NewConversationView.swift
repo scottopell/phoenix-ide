@@ -330,7 +330,7 @@ private struct CreationSection: View {
             }
         case .failed(let reason):
             Section {
-                Label(reason, systemImage: "xmark.circle.fill")
+                Label { Text(reason) } icon: { Image(systemName: "xmark.circle.fill").accessibilityHidden(true) }
                     .foregroundStyle(.red)
                     .font(.callout)
                     .accessibilityIdentifier("newConversation.failed")
