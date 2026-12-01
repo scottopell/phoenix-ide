@@ -185,7 +185,7 @@ enum ProductHistoryLoadError: Error, LocalizedError, Equatable {
         case .segmentIdentityChanged: "Product History lineage changed while loading."
         case .missingCursor, .repeatedCursor: "The server returned an invalid Product History page cursor."
         case .staleServerGeneration: "Product History was invalidated while loading."
-        case .notFound: "This conversation was deleted or is no longer available."
+        case .notFound: "The server has no such conversation."
         }
     }
 }
@@ -871,21 +871,6 @@ final class AppModel {
                 before = next
             } while true
         } catch let error as APIError where error.isNotFound {
-            guard apiGeneration == startedGeneration else {
-                throw ProductHistoryLoadError.staleServerGeneration
-            }
-            let cachedTranscriptIds = cachedProductHistory(productConversationId: productConversationId)?
-                .snapshot.segments.map(\.transcript_row_id) ?? []
-            let transcriptIds = Set(
-                listStore.transcriptRowIds(forAggregateId: productConversationId)
-                    + cachedTranscriptIds)
-            guard await removeProductHistoryLocally(
-                productConversationId: productConversationId,
-                transcriptIds: transcriptIds,
-                startedGeneration: startedGeneration)
-            else {
-                throw ProductHistoryLoadError.staleServerGeneration
-            }
             throw ProductHistoryLoadError.notFound
         }
 
@@ -1290,10 +1275,6 @@ final class AppModel {
         }
         do {
             _ = try await loadProductHistory(productConversationId: productConversationId)
-        } catch ProductHistoryLoadError.notFound {
-            guard apiGeneration == startedGeneration else { return false }
-            removeAttentionNotifications(productConversationId: productConversationId)
-            return true
         } catch {
             guard apiGeneration == startedGeneration else { return false }
         }

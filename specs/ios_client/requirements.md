@@ -162,9 +162,13 @@ THE SYSTEM SHALL retain the update by message id
 AND apply it when the message arrives
 
 WHEN a conversation hard-delete event arrives
-OR a reconnect receives a definitive not-found response for that conversation
 THE SYSTEM SHALL remove its transcript, snapshot, outbox, and list entry
 AND disable further interaction with the deleted conversation
+
+WHEN a stream or Product History request is answered that there is no such
+conversation
+THE SYSTEM SHALL show it as unavailable and remove nothing
+AND, for a stream, reconnect as after a drop
 
 WHEN reconciliation compares local state with an applied server list
 THE SYSTEM SHALL NOT treat a row id standing in for a missing ProductConversation
@@ -842,7 +846,7 @@ explicitly discard that contribution while preserving unrelated draft text
 AND clear or recompute the displayed failure set whenever review authority
 changes so that no failure identifies a removed or repaired contribution
 
-WHEN the ProductConversation is hard-deleted or definitively not found
+WHEN the ProductConversation is hard-deleted
 THE SYSTEM SHALL invalidate every persistence-pending review payload for that
 conversation
 AND remove its pending render, composer draft, plain segments, review

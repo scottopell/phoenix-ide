@@ -37,6 +37,9 @@ final class ConversationSession {
     private(set) var streamingText = ""
     private(set) var lastErrorToast: String?
     private(set) var isHardDeleted = false
+    /// The server answered the last attempt that it has no such conversation. That is
+    /// not a deletion: only its event, or a list without it, is.
+    private(set) var isUnavailable = false
     private(set) var isArchiving = false
     var acceptsChatMessage: Bool {
         acceptsConversationActions && typedState.acceptsChatMessage
@@ -635,10 +638,7 @@ final class ConversationSession {
                    cause.code == .timedOut {
                     grownDeadline = min(grownDeadline * 2, 90)
                 }
-                if error.isNotFound {
-                    handleHardDeletion()
-                    return
-                }
+                if error.isNotFound { isUnavailable = true }
                 if case .certificatePinMismatch = error {
                     lastErrorToast = error.errorDescription
                     connection = .idle
@@ -683,6 +683,7 @@ final class ConversationSession {
         case .initSnapshot(let snap):
             retryDelay = 1
             grownDeadline = firstDeadline * 2
+            isUnavailable = false
             let previousSequenceFloor = lastSequenceId
             let generationMatches = transcriptGeneration == snap.transcriptGeneration
             let mustReplayFromAnchor = replayFromPendingAnchor
