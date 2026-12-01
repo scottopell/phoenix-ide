@@ -1984,12 +1984,8 @@ function ConversationPageContent({
     !!conversationId &&
     routePrefix !== '/global' &&
     !isArchived &&
-    convStateForChildren.type !== 'terminal' &&
-    convStateForChildren.type !== 'handed_off' &&
     convStateForChildren.type !== 'provisioning' &&
-    convStateForChildren.type !== 'creation_failed' &&
-    convStateForChildren.type !== 'creation_cancelled' &&
-    convStateForChildren.type !== 'context_exhausted';
+    !isTerminalConversationState(convStateForChildren);
 
   useEffect(() => {
     if (isDesktop || !showTerminal) setShowMobileTerminal(false);

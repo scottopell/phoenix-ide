@@ -20,6 +20,12 @@ export function ListRefreshNotice({ list, showsHistory }: {
   return (
     <div className={failed ? 'list-refresh-notice' : undefined}>
       <span className="list-refresh-notice__text" role="status">
+        {/* A repeated failure reads the same, so each retry's outcome is a new node. */}
+        {list.retryOutcome && (
+          <span key={list.retryOutcome.attempt} className="list-refresh-notice__outcome">
+            {list.retryOutcome.succeeded ? 'Conversations refreshed.' : 'Retry failed. '}
+          </span>
+        )}
         {failed ? `${noticeText(list, showsHistory)} — ${list.error}` : null}
       </span>
       {failed && (

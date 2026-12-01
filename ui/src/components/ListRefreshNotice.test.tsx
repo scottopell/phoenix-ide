@@ -7,7 +7,7 @@ vi.mock('../conversation/productConversationList', () => ({ retryProductConversa
 import { ListRefreshNotice } from './ListRefreshNotice';
 
 const list = (overrides: Partial<ProductConversationListSnapshot> = {}): ProductConversationListSnapshot => ({
-  rows: [], coordinator: null, error: 'offline', retrying: false, fresh: true, fromCache: false,
+  rows: [], coordinator: null, error: 'offline', retrying: false, retryOutcome: null, fresh: true, fromCache: false,
   historyCount: 1, historyLoaded: false, historyFresh: false, ...overrides,
 });
 afterEach(() => mocks.retry.mockReset());
@@ -46,4 +46,16 @@ it('keeps its region, text and focused Retry while retrying', () => {
   rerender(<ListRefreshNotice list={list({ error: null })} showsHistory={false} />);
   expect(screen.getByRole('status')).toBe(region);
   expect(region).toBeEmptyDOMElement();
+});
+
+it('announces how a requested retry ended, the same failure twice included', () => {
+  const { rerender } = render(<ListRefreshNotice list={list({ retryOutcome: { succeeded: false, attempt: 1 } })} showsHistory={false} />);
+  const first = screen.getByText('Retry failed.');
+  expect(screen.getByRole('status')).toContainElement(first);
+  rerender(<ListRefreshNotice list={list({ retryOutcome: { succeeded: false, attempt: 2 } })} showsHistory={false} />);
+  expect(screen.getByText('Retry failed.')).not.toBe(first);
+  rerender(<ListRefreshNotice list={list({ error: null, retryOutcome: { succeeded: true, attempt: 3 } })} showsHistory={false} />);
+  expect(screen.getByRole('status')).toHaveTextContent(/^Conversations refreshed\.$/);
+  rerender(<ListRefreshNotice list={list({ error: null })} showsHistory={false} />);
+  expect(screen.getByRole('status')).toBeEmptyDOMElement();
 });

@@ -18,6 +18,15 @@
   overflow-wrap: anywhere;
 }
 
+.list-refresh-notice__outcome {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .list-refresh-notice__retry {
   flex-shrink: 0;
   padding: 0;

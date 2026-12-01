@@ -13,6 +13,8 @@ export interface ProductConversationListSnapshot {
   error: string | null;
   /** The user asked to retry and no request has answered since. */
   retrying: boolean;
+  /** How the last answered retry ended; null once another refresh has answered. */
+  retryOutcome: { succeeded: boolean; attempt: number } | null;
   /** True once the server has answered at least once in this page session. */
   fresh: boolean;
   /** True when rows came from the local cache and no refresh has succeeded yet. */
@@ -73,6 +75,7 @@ function initialSnapshot(): ProductConversationListSnapshot {
     coordinator: cached?.coordinator ?? null,
     error: null,
     retrying: false,
+    retryOutcome: null,
     fresh: false,
     fromCache: cached !== null,
     historyCount: cached?.historyCount ?? null,
@@ -110,6 +113,12 @@ export function refreshProductConversationList(): Promise<void> {
   return fetchProductConversationList();
 }
 
+let retryAttempts = 0;
+
+function answered(succeeded: boolean): ProductConversationListSnapshot['retryOutcome'] {
+  return snapshot.retrying ? { succeeded, attempt: ++retryAttempts } : null;
+}
+
 /** Retry after a failure; a newer refresh takes the retry over. */
 export function retryProductConversationList(): void {
   if (snapshot.retrying) return;
@@ -137,11 +146,11 @@ function fetchProductConversationList(): Promise<void> {
         historyLoaded: history || snapshot.historyLoaded,
       };
       writeCache(list);
-      publish({ ...list, error: null, retrying: false, fresh: true, fromCache: false, historyFresh: history });
+      publish({ ...list, error: null, retrying: false, retryOutcome: answered(true), fresh: true, fromCache: false, historyFresh: history });
     })
     .catch((error: unknown) => {
       if (inFlight?.controller !== controller) return;
-      publish({ ...snapshot, retrying: false, error: error instanceof Error ? error.message : 'Failed to refresh conversations' });
+      publish({ ...snapshot, retrying: false, retryOutcome: answered(false), error: error instanceof Error ? error.message : 'Failed to refresh conversations' });
     })
     .finally(() => {
       window.clearTimeout(timeout);

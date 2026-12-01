@@ -1120,11 +1120,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    // reason: exhaustive per-variant ConvState construction is inherently long;
-    // splitting it would scatter the correct-by-construction guard described above.
+    // reason: exhaustive per-variant ConvState construction is inherently long.
     #[allow(clippy::too_many_lines)]
-    fn allows_model_change_only_from_settled_recoverable_states() {
+    fn one_of_each_state() -> Vec<ConvState> {
         fn err() -> ConvState {
             ConvState::Error {
                 message: "overloaded".into(),
@@ -1141,7 +1139,7 @@ mod tests {
             )
         }
 
-        let all = [
+        vec![
             ConvState::Idle,
             ConvState::LlmRequesting { attempt: 1 },
             ConvState::ToolExecuting {
@@ -1225,14 +1223,54 @@ mod tests {
                 attempt: 1,
             },
             ConvState::Terminal,
-        ];
+            ConvState::CreationCancelled {
+                job_id: "job".into(),
+            },
+            ConvState::ServerOverloadRetrying {
+                retry: ServerOverloadRetry {
+                    target: ServerOverloadTarget::Ordinary,
+                    phase: ServerOverloadPhase::InFlight,
+                    attempt: 1,
+                    started_at: chrono::DateTime::UNIX_EPOCH,
+                    deadline_at: chrono::DateTime::UNIX_EPOCH,
+                    logical_request_id: "request".into(),
+                    model_id: "model".into(),
+                },
+            },
+            ConvState::RecoverableContinuationFailure {
+                failure: RecoverableContinuationFailure {
+                    request: ContinuationSummaryRequest {
+                        operation_id: "test-operation".into(),
+                        rejected_tool_calls: vec![],
+                        attempt: 1,
+                    },
+                    message: "failed".into(),
+                    error_kind: ErrorKind::ServerError,
+                },
+            },
+        ]
+    }
 
-        // Clients decode the tag; `ConvStateKind` is what they are checked against.
-        for state in &all {
-            let tag = serde_json::to_value(state).unwrap()["type"].clone();
+    /// Clients decode the `type` tag; `ConvStateKind` is what they are checked against.
+    #[test]
+    fn every_state_serializes_under_its_kind() {
+        let mut kinds = Vec::new();
+        for state in one_of_each_state() {
+            let tag = serde_json::to_value(&state).unwrap()["type"].clone();
             assert_eq!(tag, state.kind().as_str());
             assert_eq!(tag, serde_json::to_value(state.kind()).unwrap());
+            assert!(!kinds.contains(&state.kind()), "{tag} twice");
+            kinds.push(state.kind());
         }
+        assert_eq!(kinds.len(), ConvStateKind::SeededLlmRequesting as usize + 1);
+    }
+
+    #[test]
+    // reason: exhaustive per-variant ConvState construction is inherently long;
+    // splitting it would scatter the correct-by-construction guard described above.
+    #[allow(clippy::too_many_lines)]
+    fn allows_model_change_only_from_settled_recoverable_states() {
+        let all = one_of_each_state();
 
         for state in &all {
             // Independent restatement of the predicate. Exhaustive (no

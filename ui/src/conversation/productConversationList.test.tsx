@@ -291,10 +291,18 @@ describe('useProductConversationList', () => {
 
     await act(async () => second.reject(new Error('still offline')));
     expect([result.current.retrying, result.current.error]).toEqual([false, 'still offline']);
+    const failed = result.current.retryOutcome;
+    expect(failed?.succeeded).toBe(false);
 
     list.mockResolvedValueOnce({ product_conversations: [], coordinator: null, history_count: 0 });
     act(() => { retryProductConversationList(); });
     await waitFor(() => expect([result.current.retrying, result.current.error]).toEqual([false, null]));
+    expect(result.current.retryOutcome?.succeeded).toBe(true);
+    expect(result.current.retryOutcome?.attempt).not.toBe(failed?.attempt);
+
+    list.mockResolvedValueOnce({ product_conversations: [], coordinator: null, history_count: 0 });
+    await act(() => refreshProductConversationList());
+    expect(result.current.retryOutcome).toBeNull();
   });
 
   it('keeps the failure shown through a refresh the user did not ask for', async () => {
@@ -304,7 +312,7 @@ describe('useProductConversationList', () => {
     const pending = deferred<Awaited<ReturnType<typeof api.listProductConversations>>>();
     list.mockReturnValueOnce(pending.promise);
     act(() => { void refreshProductConversationList(); });
-    expect([result.current.error, result.current.retrying]).toEqual(['offline', false]);
+    expect([result.current.error, result.current.retrying, result.current.retryOutcome]).toEqual(['offline', false, null]);
     await act(async () => pending.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(result.current.error).toBeNull();
   });
