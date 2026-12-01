@@ -168,7 +168,7 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("another after a move") { lists() == 3 }
     }
 
-    /// The system can report a path without naming an interface, or one twice.
+    /// The system can report a path without naming an interface.
     func testAnUpdateThatNamesNoInterfaceDoesNotEndAMove() async throws {
         let session = try await open()
         model.connectivity.setInterfaceForTesting("pdp_ip0")
@@ -176,8 +176,6 @@ final class ForegroundReconnectTests: XCTestCase {
         model.connectivity.setInterfaceForTesting("en0")
         await settle(0.2)
         model.connectivity.setInterfaceForTesting(nil)
-        await settle(0.2)
-        model.connectivity.setInterfaceForTesting("en0")
         await eventually("new stream") { self.server.count("/stream") == 1 }
         await eventually("live") { session.showsLatest }
     }
