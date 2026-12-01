@@ -2527,7 +2527,6 @@ fn creation_provisioned_transition(
             | Effect::ContinuationCommit { .. }
             | Effect::NotifyContextExhausted { .. }
             | Effect::ApproveTask { .. }
-            | Effect::ApproveTaskFreshHandoff { .. }
             | Effect::PersistForkProposal { .. }
             | Effect::ResolveTask { .. }
             | Effect::PersistUserInputMessage { .. }
@@ -2642,35 +2641,30 @@ pub fn transition_parent(
             ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
                 outcome:
                     TaskApprovalOutcome::Approved {
-                        handoff: TaskApprovalHandoff::StartFreshWorkConversation,
+                        handoff: TaskApprovalHandoff::CompactAndContinue,
                     },
             }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::AwaitingTaskApproval {
-                task_file: task_file.clone(),
-                title: title.clone(),
-                priority: *priority,
-                plan: plan.clone(),
-                reviewed_proposal: reviewed_proposal.clone(),
-            })
-            .with_effect(Effect::ApproveTaskFreshHandoff {
-                task_file: task_file.clone(),
-                title: title.clone(),
-                priority: *priority,
-                plan: plan.clone(),
-                reviewed_proposal: reviewed_proposal.clone(),
-            }),
-        ),
-
-        (
-            ParentState::AwaitingTaskApproval { .. },
-            ParentEvent::Parent(ParentOnlyEvent::TaskHandoffComplete { .. }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
-                .with_effect(Effect::PersistState)
-                .with_effect(Effect::NotifyStateChange)
-                .with_effect(Effect::notify_agent_done()),
-        ),
+        ) => {
+            let request = ContinuationSummaryRequest {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                rejected_tool_calls: vec![],
+                attempt: 1,
+            };
+            Ok(
+                ParentTransitionResult::new(ParentState::Core(CoreState::AwaitingContinuation {
+                    request: request.clone(),
+                }))
+                .with_effect(Effect::ApproveTask {
+                    task_file: task_file.clone(),
+                    title: title.clone(),
+                    priority: *priority,
+                    plan: plan.clone(),
+                    reviewed_proposal: reviewed_proposal.clone(),
+                })
+                .with_effect(Effect::notify_state_change())
+                .with_effect(Effect::RequestContinuation { request }),
+            )
+        }
 
         (
             ParentState::AwaitingTaskApproval { .. },
@@ -6553,7 +6547,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_task_handoff_completion_returns_source_to_idle() {
+    fn compact_and_continue_approval_requests_a_continuation_without_a_model_turn() {
         let state = ConvState::AwaitingTaskApproval {
             task_file: "tasks/12345-p1-ready--review.md".to_string(),
             title: "Review".to_string(),
@@ -6564,21 +6558,29 @@ mod tests {
         let result = transition(
             &state,
             &test_context(),
-            Event::TaskHandoffComplete {
-                successor_conv_id: "fresh-target".to_string(),
+            Event::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Approved {
+                    handoff: TaskApprovalHandoff::CompactAndContinue,
+                },
             },
         )
-        .expect("task handoff completion transitions");
+        .expect("task approval transitions");
 
-        assert!(matches!(result.new_state, ConvState::Idle));
-        assert!(result
+        let ConvState::AwaitingContinuation { request } = &result.new_state else {
+            panic!("expected a continuation, got {:?}", result.new_state);
+        };
+        assert!(matches!(
+            result.effects.first(),
+            Some(Effect::ApproveTask { .. })
+        ));
+        assert!(matches!(
+            result.effects.last(),
+            Some(Effect::RequestContinuation { request: dispatched }) if dispatched == request
+        ));
+        assert!(!result
             .effects
             .iter()
-            .any(|effect| matches!(effect, Effect::PersistState)));
-        assert!(result
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::NotifyStateChange)));
+            .any(|effect| matches!(effect, Effect::PersistState | Effect::RequestLlm)));
     }
 
     #[test]
@@ -10382,9 +10384,7 @@ mod tests {
             assert!(
                 !result.effects.iter().any(|effect| matches!(
                     effect,
-                    Effect::ApproveTask { .. }
-                        | Effect::ApproveTaskFreshHandoff { .. }
-                        | Effect::ResolveTask { .. }
+                    Effect::ApproveTask { .. } | Effect::ResolveTask { .. }
                 )),
                 "proposal interception must not perform an approval or lifecycle Git effect"
             );

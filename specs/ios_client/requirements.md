@@ -456,10 +456,10 @@ THE SYSTEM SHALL preserve the draft across request failure
 UNTIL the user edits it or an authoritative state change replaces the card
 
 WHEN approval is chosen
-THE SYSTEM SHALL require an explicit placement choice between continuing in
-the current conversation and starting a fresh work conversation
+THE SYSTEM SHALL require an explicit choice between Continue and Compact and
+continue
 
-WHEN fresh-work approval hands off to a successor conversation
+WHEN the state reports a hand-off to a successor conversation
 THE SYSTEM SHALL retain the successor conversation identifier from the state
 AND offer navigation to that conversation
 

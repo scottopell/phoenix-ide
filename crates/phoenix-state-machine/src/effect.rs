@@ -241,18 +241,10 @@ pub enum Effect {
     /// Adopt an approved task in the current conversation (REQ-BED-028).
     ///
     /// `task_file` (relative to the conversation cwd) is the canonical source:
-    /// the executor reads it from disk to derive task id, slug, priority, and
-    /// status, then sets up the branch and worktree. The remaining fields are
-    /// the snapshot the user approved and are used for the user-facing branch
-    /// announcement message.
+    /// the executor rereads it and requires it to match the approved snapshot in
+    /// the remaining fields. The executor commits the transition's new state with
+    /// the approval.
     ApproveTask {
-        task_file: String,
-        title: String,
-        priority: phoenix_core::task_source::Priority,
-        plan: String,
-        reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
-    },
-    ApproveTaskFreshHandoff {
         task_file: String,
         title: String,
         priority: phoenix_core::task_source::Priority,

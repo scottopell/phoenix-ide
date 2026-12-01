@@ -703,6 +703,131 @@ async fn native_setting_changes_are_prospective_at_summary_commit() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // Runs the approved and unrelated operations through the same commit.
+async fn approved_compaction_is_admitted_when_auto_continue_is_off() {
+    use chrono::Utc;
+    use phoenix_core::domain::db_schema::{InputOrigin, MessageContent};
+    use phoenix_core::domain::sm_state::{ContinuationSummaryRequest, ConvState};
+
+    for (committed_operation, admitted) in [("approved", true), ("unrelated", false)] {
+        let db = Database::open_in_memory().await.unwrap();
+        let parent = db
+            .create_conversation("approved", "approved", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db.set_auto_continue_on_context_exhaustion(
+            &parent.product_conversation_id,
+            AutoContinueOnContextExhaustion::from(false),
+        )
+        .await
+        .unwrap();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO close_obligations (attempt_id, product_conversation_id, phase, created_at, updated_at)
+             VALUES ('legacy-attempt', ?1, 'awaiting_blocker_resolution', ?2, ?2)",
+        )
+        .bind(parent.product_conversation_id.as_str())
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let message = |id: &str, sequence_id: i64, content: MessageContent| crate::Message {
+            message_id: id.into(),
+            conversation_id: parent.id.clone(),
+            sequence_id,
+            message_type: content.message_type(),
+            content,
+            display_data: None,
+            usage_data: None,
+            created_at: Utc::now(),
+            origin: InputOrigin::SystemGenerated,
+        };
+        let awaiting = |operation: &str| ConvState::AwaitingContinuation {
+            request: ContinuationSummaryRequest {
+                operation_id: operation.into(),
+                rejected_tool_calls: Vec::new(),
+                attempt: 1,
+            },
+        };
+        let approval = phoenix_core::task_handoff::TaskApprovalHandoffData {
+            task_id: "72004".to_string(),
+            task_title: "Follow up".to_string(),
+            title: "Follow up".to_string(),
+            priority: phoenix_core::task_source::Priority::P1,
+            plan: "Plan".to_string(),
+            task_file: "tasks/72004-p1-ready--follow-up.md".to_string(),
+            artifact_body: "Plan".to_string(),
+        };
+        db.persist_approved_task_authority_and_state(
+            &parent.id,
+            &approval,
+            &message("approval", 1, MessageContent::user("approved")),
+            &awaiting("approved"),
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .established()
+        .expect("approval classified");
+        assert!(!db.has_pending_approval_request(&parent.id).await.unwrap());
+        assert_eq!(
+            db.approved_task_for_continuation(&parent.id, committed_operation)
+                .await
+                .unwrap()
+                .is_some(),
+            admitted
+        );
+        db.update_conversation_state(&parent.id, &awaiting(committed_operation))
+            .await
+            .unwrap();
+        let summary = message("summary", 2, MessageContent::continuation("summary"));
+        let exhausted = ConvState::ContextExhausted {
+            summary: "summary".into(),
+        };
+        assert_eq!(
+            db.commit_continuation(
+                &parent.id,
+                committed_operation,
+                &summary,
+                &exhausted,
+                summary.created_at,
+            )
+            .await
+            .unwrap(),
+            crate::ContinuationCommitOutcome::Applied,
+        );
+        assert_eq!(
+            db.automatic_continuation_admission(&parent.id)
+                .await
+                .unwrap()
+                .is_some(),
+            admitted
+        );
+        let (outcome, _) = db
+            .continue_conversation_with_intent(
+                &parent.id,
+                crate::NewContinuationDispatchIntent::generated_predecessor_context(
+                    phoenix_workflow::ClientTurnKey::try_from("opening").unwrap(),
+                    "summary".into(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, crate::ContinueOutcome::Created(_)));
+        let sealed_close_rules: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name IN (
+                 'conversations_reject_continuation_change_during_close',
+                 'conversations_reject_captured_work_scope_insert_after_close_settlement'
+             )",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(sealed_close_rules, Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)] // Retains source, subagent target, and unpublished target checks together.
 async fn native_settings_reject_subagent_sources_targets_and_unpublished_products() {
     let db = Database::open_in_memory().await.unwrap();
