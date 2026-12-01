@@ -144,9 +144,9 @@ pub use product_conversation_read::{
     ProductConversationAggregate, ProductConversationCloseAvailability,
     ProductConversationCloseUnavailableReason, ProductConversationHandoff,
     ProductConversationListLifecycle, ProductConversationListProjection,
-    ProductConversationListScope, ProductConversationSegment, ProductConversationSegmentCeiling,
-    ProductConversationSnapshotRead, ProductConversationSource, ProductConversationSourceKind,
-    ProductConversationTranscriptRow, ProductConversationWorkIdentity, ResolvedProductConversation,
+    ProductConversationListScope, ProductConversationSegment, ProductConversationSnapshotRead,
+    ProductConversationSource, ProductConversationSourceKind, ProductConversationTranscriptRow,
+    ProductConversationWorkIdentity, ResolvedProductConversation,
 };
 pub use retrieval::{
     ChunkRef, Fts5Retriever, MessageRetriever, ReconcileStats, RetrievalError, RetrievalGrouping,

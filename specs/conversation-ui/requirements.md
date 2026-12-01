@@ -746,6 +746,7 @@ AND SHALL present pending as the state of that history entry, not as a live acti
 
 THE SYSTEM SHALL use the same persisted continuation-message identity for the chronological boundary marker and its navigation stop
 AND SHALL make unloaded boundaries selectable from aggregate topology without eagerly fetching their message history
+AND SHALL treat an unresolved boundary representation as unknown until the page holding its accepted opening resolves it, rather than as no represented opening
 AND SHALL resolve such a selection through the bounded earlier-history loader and exact-message positioning authority
 AND SHALL present completed boundaries as compact native web markers with handoff text and provenance disclosed on demand, not as ordinary conversational prose
 
