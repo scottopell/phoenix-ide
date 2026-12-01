@@ -48,10 +48,21 @@ follows. Either way it applies when the write settles, before any launch.
 - **Negative:** the hooks see the settlement's own task only. A connection taken by a
   task the settlement spawned or asked does not stop it waiting. Such tasks were
   found by reading the code: the next calls' preparations, model request and its
-  accounting rows, tool metrics, sub-agent admission and fresh-task handoff. Each
+  accounting rows, tool metrics and sub-agent admission. Each
   writes its own facts, under its own error handling. Direct-turn materialization
   writes in a spawned task that its caller awaits, but only the direct-turn worker
   sends the event that reaches it, and no settlement generates that event.
+- **Negative:** the pool's own timeout is thirty seconds too, so this is normally one
+  further attempt, and it rejoins the pool's queue at its tail. Two is only a limit.
+- **Negative:** during a read's wait the conversation polls nothing: control work and
+  forced tool cutoffs pause until it ends.
+- **Negative:** another bash wait settling in the same batch can end the wait early,
+  because the batch's earliest cutoff bounds every settlement in it.
+- **Negative:** a coordinated shutdown during the wait fails the settlement, so the
+  process can exit 70 instead of cleanly.
+- **Neutral:** a direct turn's thirty-second claim can expire while its runtime waits,
+  and the worker may claim it again. The write that starts the turn checks its attempt
+  in its own transaction, so a replaced attempt cannot start it.
 - **Neutral:** authority-loss rules for anything after acquisition are unchanged.
 
 ## References

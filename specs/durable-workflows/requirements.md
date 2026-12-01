@@ -79,7 +79,10 @@ inside acquiring the connection and nowhere else: a failed or busy transaction
 start, and any failure after a connection is acquired, SHALL NOT be retried. One
 settlement SHALL wait again at most twice, within one budget of thirty seconds
 that every attempt, every write and both reads of that settlement share and that no attempt
-renews. Each such wait SHALL be logged, counted in the pool health line, and
+renews. Each attempt joins the end of the pool's queue. WHERE the pool's own acquire
+timeout is also thirty seconds, the first further attempt normally spends the whole
+budget, so one further attempt is the normal case and the second is a limit rather
+than an expectation. Each such wait SHALL be logged, counted in the pool health line, and
 included in the flight record. When attempts or budget are spent, the failure
 SHALL stand as if no further wait had been made.
 
@@ -89,7 +92,10 @@ it the process. A Stop during the save's wait SHALL be observed at once. A Stop
 during the wait of a read before the save SHALL be observed no later than the save.
 Either SHALL apply when the write settles, before any subsequent launch, refill or
 model request. An absolute
-settlement cutoff that applies to the write SHALL bound the wait as well.
+settlement cutoff that applies to the write SHALL bound the wait as well, including
+the cutoff of another bash wait settling in the same batch. Control work and forced
+tool cutoffs MAY be delayed until a read's wait ends. A coordinated shutdown
+that ends the wait fails the settlement and MAY therefore exit with the fatal status.
 
 This local classification boundary SHALL NOT replace the recovery policy for a
 genuine external outcome. Genuine external outcomes remain governed by their
