@@ -47,36 +47,30 @@ async fn recorded_leftovers(
         .collect())
 }
 
-/// Best effort: a diagnostic never decides whether the migration runs.
-pub(super) async fn log_recorded_leftovers(tx: &mut Transaction<'_, Sqlite>) {
+/// An unreadable value is logged as such. A failed query fails the migration:
+/// `SQLite` may already have rolled the transaction back, and continuing would
+/// run the drops outside it.
+pub(super) async fn log_recorded_leftovers(tx: &mut Transaction<'_, Sqlite>) -> DbResult<()> {
     let attempts = sqlx::query(
         "SELECT phase || '/' || COALESCE(close_outcome, 'none') AS state, COUNT(*) AS count
          FROM close_obligations GROUP BY 1",
     )
     .fetch_all(&mut **tx)
-    .await;
-    match attempts {
-        Ok(rows) => {
-            for row in rows {
-                let state: String = row.try_get("state").unwrap_or_default();
-                let count: i64 = row.try_get("count").unwrap_or_default();
-                tracing::info!(%state, count, "Dropping recorded Close attempts");
-            }
-        }
-        Err(error) => tracing::warn!(%error, "Could not count recorded Close attempts"),
+    .await?;
+    for row in attempts {
+        let state: String = row.try_get("state").unwrap_or_default();
+        let count: i64 = row.try_get("count").unwrap_or_default();
+        tracing::info!(%state, count, "Dropping recorded Close attempts");
     }
-    match recorded_leftovers(tx).await {
-        Ok(leftovers) => {
-            let limit = usize::try_from(LOGGED_LEFTOVERS).unwrap_or(usize::MAX);
-            for (attempt_id, kind, value) in leftovers.iter().take(limit) {
-                tracing::info!(%attempt_id, %kind, %value, "Dropping recorded Close leftover; it may still exist");
-            }
-            if leftovers.len() > limit {
-                tracing::warn!(limit, "More Close leftovers were recorded than are logged");
-            }
-        }
-        Err(error) => tracing::warn!(%error, "Could not read recorded Close leftovers"),
+    let leftovers = recorded_leftovers(tx).await?;
+    let limit = usize::try_from(LOGGED_LEFTOVERS).unwrap_or(usize::MAX);
+    for (attempt_id, kind, value) in leftovers.iter().take(limit) {
+        tracing::info!(%attempt_id, %kind, %value, "Dropping recorded Close leftover; it may still exist");
     }
+    if leftovers.len() > limit {
+        tracing::warn!(limit, "More Close leftovers were recorded than are logged");
+    }
+    Ok(())
 }
 
 fn decode_hex_path(value: &str) -> String {
@@ -134,27 +128,50 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    const STAND_INS: &str = "CREATE TEMP TABLE close_worktree_cleanup_plans
+             (attempt_id TEXT, final_tombstone_root_value BLOB, administrative_dir_value TEXT);
+         CREATE TEMP TABLE close_retirement_resources
+             (attempt_id TEXT, resource_kind TEXT, identity_value TEXT, detail TEXT, proof_kind TEXT);
+         INSERT INTO close_worktree_cleanup_plans VALUES ('a', X'FF', NULL);
+         INSERT INTO close_retirement_resources VALUES ('b', 'worktree', NULL, NULL, 'residual');";
+
     #[tokio::test]
-    async fn unreadable_records_do_not_stop_the_log() {
-        let db = crate::Database::open_in_memory().await.unwrap();
+    async fn unreadable_values_are_logged_as_such() {
+        let db = crate::Database::open_in_memory_prefix_for_test(195)
+            .await
+            .unwrap();
         let mut tx = db.pool().begin().await.unwrap();
-        super::log_recorded_leftovers(&mut tx).await;
-        sqlx::raw_sql(
-            "CREATE TEMP TABLE close_worktree_cleanup_plans
-                 (attempt_id TEXT, final_tombstone_root_value BLOB, administrative_dir_value TEXT);
-             CREATE TEMP TABLE close_retirement_resources
-                 (attempt_id TEXT, resource_kind TEXT, identity_value TEXT, detail TEXT, proof_kind TEXT);
-             INSERT INTO close_worktree_cleanup_plans VALUES ('a', X'FF', NULL);
-             INSERT INTO close_retirement_resources VALUES ('b', 'worktree', NULL, NULL, 'residual');",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        super::log_recorded_leftovers(&mut tx).await;
+        sqlx::raw_sql(STAND_INS).execute(&mut *tx).await.unwrap();
+        super::log_recorded_leftovers(&mut tx).await.unwrap();
         let found = recorded_leftovers(&mut tx).await.unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].2, "unknown: ");
         assert_eq!(found[1].2, "unreadable");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_fails_the_migration_and_changes_nothing() {
+        let db = crate::Database::open_in_memory_prefix_for_test(195)
+            .await
+            .unwrap();
+        let schema = "SELECT name, sql FROM sqlite_schema ORDER BY name";
+        sqlx::raw_sql("ALTER TABLE close_retirement_resources RENAME COLUMN detail TO moved")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let before: Vec<(String, Option<String>)> =
+            sqlx::query_as(schema).fetch_all(db.pool()).await.unwrap();
+        assert!(crate::migrations::run_through_for_test(db.pool(), 196)
+            .await
+            .is_err());
+        let after: Vec<(String, Option<String>)> =
+            sqlx::query_as(schema).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(before, after);
+        let ledger: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _migrations")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(ledger, 195);
     }
 
     #[test]
