@@ -13,6 +13,12 @@
   overflow: hidden;
 }
 
+/* Its stacking context holds the dismiss dialog's overlay, which has to be above
+   the panes beside the conversation. */
+.question-panel:has(.modal-overlay) {
+  z-index: 200;
+}
+
 /* Breadcrumb navigation: question headers as clickable tabs */
 .question-breadcrumbs {
   display: flex;

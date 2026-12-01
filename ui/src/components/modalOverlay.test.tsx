@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { render } from '@testing-library/react';
+import { fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FocusScopeProvider } from '../hooks/useFocusScope';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -22,6 +22,23 @@ describe('dialogs cover the page', () => {
   ])('%s', (_name, dialog) => {
     render(<FocusScopeProvider>{dialog}</FocusScopeProvider>);
     const overlay = document.querySelector('.modal')!.parentElement!;
-    expect(getComputedStyle(overlay).position).toBe('fixed');
+    const { position, inset, zIndex } = getComputedStyle(overlay);
+    expect({ position, inset, zIndex }).toEqual({ position: 'fixed', inset: '0', zIndex: '200' });
+  });
+
+  it('a text selection dragged out of the rename field does not cancel', () => {
+    const onCancel = vi.fn();
+    render(
+      <FocusScopeProvider>
+        <RenameDialog visible currentName="n" error={undefined} onRename={vi.fn()} onCancel={onCancel} />
+      </FocusScopeProvider>,
+    );
+    const overlay = document.querySelector('.modal-overlay')!;
+    fireEvent.mouseDown(document.querySelector('.modal input')!);
+    fireEvent.click(overlay);
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.mouseDown(overlay);
+    fireEvent.click(overlay);
+    expect(onCancel).toHaveBeenCalledOnce();
   });
 });
