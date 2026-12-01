@@ -5885,6 +5885,57 @@ where
             || self.pending_direct_turn_terminal.is_some()
     }
 
+    /// Records this sub-agent's terminal and publishes the receipt it wrote, if
+    /// any. A sequence taken for a receipt that is not committed is filled: the
+    /// web waits for every number.
+    async fn record_own_terminal(
+        &mut self,
+        cause: phoenix_db::SubAgentTerminalCause,
+        admitted: &mut crate::runtime::AdmittedOperation,
+    ) -> Result<(), String> {
+        let allocated = std::sync::atomic::AtomicI64::new(0);
+        let broadcaster = self.broadcast_tx.clone();
+        let recorded = self
+            .storage
+            .update_state_and_record_sub_agent_terminal(
+                &self.context.conversation_id,
+                &self.state,
+                self.state_updated_at,
+                cause,
+                Utc::now(),
+                &|| {
+                    let sequence_id = broadcaster.next_seq();
+                    allocated.store(sequence_id, std::sync::atomic::Ordering::SeqCst);
+                    sequence_id
+                },
+            )
+            .await;
+        let allocated = allocated.into_inner();
+        match recorded {
+            Ok(Some(receipt)) => {
+                let _ = self
+                    .broadcast_tx
+                    .admitted_publication(admitted)
+                    .persisted_message(receipt);
+            }
+            Ok(None) => debug_assert_eq!(allocated, 0),
+            Err(error) => {
+                if allocated > 0 {
+                    let _ = self
+                        .broadcast_tx
+                        .send_reserved_seq(allocated, |sequence_id| SseEvent::Error {
+                            sequence_id,
+                            error: crate::runtime::user_facing_error::UserFacingError::with_action(
+                                "record the sub-agent's submission",
+                            ),
+                        });
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Persist the current state to the DB. When `broadcast` is true, also
     /// emit the `StateChange` SSE; the inline-drain path persists with
     /// `broadcast = false` to suppress an intermediate Idle flicker (task
@@ -5899,47 +5950,7 @@ where
             activation.validate_membership(&self.state)?;
         }
         let state_persisted = if let Some(cause) = self.pending_sub_agent_terminal.take() {
-            let allocated = std::sync::atomic::AtomicI64::new(0);
-            let broadcaster = self.broadcast_tx.clone();
-            let recorded = self
-                .storage
-                .update_state_and_record_sub_agent_terminal(
-                    &self.context.conversation_id,
-                    &self.state,
-                    self.state_updated_at,
-                    cause,
-                    Utc::now(),
-                    &|| {
-                        let sequence_id = broadcaster.next_seq();
-                        allocated.store(sequence_id, std::sync::atomic::Ordering::SeqCst);
-                        sequence_id
-                    },
-                )
-                .await;
-            let allocated = allocated.into_inner();
-            match recorded {
-                Ok(Some(receipt)) => {
-                    let _ = self
-                        .broadcast_tx
-                        .admitted_publication(admitted)
-                        .persisted_message(receipt);
-                }
-                Ok(None) => debug_assert_eq!(allocated, 0),
-                Err(error) => {
-                    if allocated > 0 {
-                        let _ = self
-                            .broadcast_tx
-                            .send_reserved_seq(allocated, |sequence_id| SseEvent::Error {
-                                sequence_id,
-                                error:
-                                    crate::runtime::user_facing_error::UserFacingError::with_action(
-                                        "record the sub-agent's submission",
-                                    ),
-                            });
-                    }
-                    return Err(error);
-                }
-            }
+            self.record_own_terminal(cause, admitted).await?;
             true
         } else if let Some(child_id) = self.pending_sub_agent_acceptance.as_deref() {
             if self.context.is_coordinator {
@@ -16456,7 +16467,7 @@ mod authoritative_user_message_effect_tests {
     use std::sync::Arc;
     use tokio::sync::{broadcast, mpsc};
 
-    fn assert_no_broadcast(rx: &mut tokio::sync::broadcast::Receiver<SseEvent>) {
+    fn assert_no_broadcast(rx: &mut broadcast::Receiver<SseEvent>) {
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -16511,7 +16522,7 @@ mod authoritative_user_message_effect_tests {
     ) -> (
         ConversationRuntime<Arc<InMemoryStorage>, Arc<MockLlmClient>, Arc<MockToolExecutor>>,
         Arc<InMemoryStorage>,
-        tokio::sync::broadcast::Receiver<SseEvent>,
+        broadcast::Receiver<SseEvent>,
     ) {
         let storage = Arc::new(InMemoryStorage::new());
         storage.queue_preflight_authoritative_user_message(preflight);
@@ -21117,7 +21128,7 @@ mod context_exhausted_preserves_worktree_tests {
         working_dir: PathBuf,
     ) -> (
         ConversationRuntime<Arc<InMemoryStorage>, Arc<MockLlmClient>, Arc<MockToolExecutor>>,
-        tokio::sync::broadcast::Receiver<SseEvent>,
+        broadcast::Receiver<SseEvent>,
     ) {
         build_runtime_with_state(storage, conv_id, working_dir, ConvState::Idle)
     }
@@ -21130,7 +21141,7 @@ mod context_exhausted_preserves_worktree_tests {
         initial_state: ConvState,
     ) -> (
         ConversationRuntime<Arc<InMemoryStorage>, Arc<MockLlmClient>, Arc<MockToolExecutor>>,
-        tokio::sync::broadcast::Receiver<SseEvent>,
+        broadcast::Receiver<SseEvent>,
     ) {
         let mut context =
             ConvContext::new(conv_id, working_dir.clone(), "test-model", 200_000, 16_384);
@@ -21161,7 +21172,7 @@ mod context_exhausted_preserves_worktree_tests {
     /// Drain the broadcaster for up to `timeout` and return true if a
     /// `StateChange { state: ContextExhausted, .. }` is observed.
     async fn wait_for_context_exhausted_broadcast(
-        rx: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+        rx: &mut broadcast::Receiver<SseEvent>,
         timeout: Duration,
     ) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
