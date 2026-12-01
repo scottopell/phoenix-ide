@@ -844,11 +844,6 @@ pub(crate) fn create_worktree(
 
     prewarm_new_worktree(cwd, &worktree_path);
 
-    // 3. Stage `.phoenix/` into the tracked `.gitignore`.
-    if let Err(e) = ensure_gitignore_has_phoenix(cwd) {
-        tracing::warn!(error = %e, "Failed to ignore .phoenix/ (non-fatal)");
-    }
-
     Ok(worktree_path_str)
 }
 
@@ -885,6 +880,31 @@ fn with_test_prewarm_hook<R>(hook: impl Fn(&Path, &Path) + 'static, f: impl FnOn
     })
 }
 
+/// Drop Git's registration of one worktree whose directory is gone. Other
+/// worktrees with missing directories keep theirs: their owner may have moved
+/// or unmounted them. Best-effort.
+pub(crate) fn drop_missing_worktree_registration(repo: &Path, worktree_path: &Path) {
+    if worktree_path.exists() {
+        return;
+    }
+    if let Err(error) = run_git(
+        repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            "--",
+            &worktree_path.to_string_lossy(),
+        ],
+    ) {
+        tracing::debug!(
+            %error,
+            worktree = %worktree_path.display(),
+            "no registration to drop for a missing worktree"
+        );
+    }
+}
+
 /// Best-effort rollback of a partially-created worktree after `git worktree add`
 /// fails. Every step is non-fatal: the original add error is what gets surfaced;
 /// these cleanups only stop the failure from leaving artifacts that poison a retry.
@@ -904,14 +924,14 @@ fn cleanup_failed_worktree(cwd: &Path, worktree_path: &Path, created_branch: Opt
         tracing::debug!(
             error = %e,
             worktree = %worktree_path_str,
-            "worktree remove during failed-add cleanup failed; trying fs + prune"
+            "worktree remove during failed-add cleanup failed; trying fs"
         );
         if worktree_path.exists() {
             if let Err(rm_err) = std::fs::remove_dir_all(worktree_path) {
                 tracing::debug!(error = %rm_err, "fs cleanup of partial worktree failed");
             }
         }
-        let _ = run_git(cwd, &["worktree", "prune"]);
+        drop_missing_worktree_registration(cwd, worktree_path);
     }
 
     // 2. Delete the branch we created, but only if it isn't checked out elsewhere
@@ -1034,71 +1054,6 @@ pub(crate) fn repo_root_from_phoenix_worktree(path: &Path) -> Option<std::path::
         })
         .and_then(|conv_dir| conv_dir.parent()?.parent()?.parent())
         .map(std::path::Path::to_path_buf)
-}
-
-/// True when `git check-ignore` reports `.phoenix/` already ignored in `dir` —
-/// by `.git/info/exclude`, a parent `.gitignore`, or any other mechanism. The
-/// `-q` form exits 0 when ignored, 1 when not, and >1 on error; we treat only a
-/// clean exit-0 as "already ignored" (an error/missing-git resolves to false so
-/// the caller falls back to its append+stage path).
-///
-/// The query path carries a trailing slash (`.phoenix/`): the canonical exclude
-/// pattern `.phoenix/` is directory-only, and git matches a directory-only
-/// pattern against a pathname only when the path is known to be a directory —
-/// either it exists on disk OR the queried path itself ends in `/`. Querying the
-/// bare `.phoenix` would spuriously report "not ignored" whenever the `.phoenix`
-/// directory does not yet exist.
-fn phoenix_is_already_ignored(dir: &Path) -> bool {
-    phoenix_core::git::command()
-        .args(["check-ignore", "-q", ".phoenix/"])
-        .current_dir(dir)
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-/// Ensure `.phoenix/` is ignored in the given directory, appending + staging the
-/// tracked `.gitignore` only when it is NOT already ignored by some other
-/// mechanism. Creates `.gitignore` if it doesn't exist.
-///
-/// No-op when `git check-ignore` already reports `.phoenix/` ignored, for
-/// example through the repository's `.git/info/exclude`.
-pub(crate) fn ensure_gitignore_has_phoenix(dir: &Path) -> Result<(), String> {
-    use std::io::Write as _;
-
-    // Already covered by `.git/info/exclude`, a parent `.gitignore`, or anything else → touch nothing: no
-    // append, no staging.
-    if phoenix_is_already_ignored(dir) {
-        return Ok(());
-    }
-
-    let gitignore_path = dir.join(".gitignore");
-    let needs_update = if gitignore_path.exists() {
-        let content = std::fs::read_to_string(&gitignore_path)
-            .map_err(|e| format!("Failed to read .gitignore: {e}"))?;
-        !content.lines().any(|line| line.trim() == ".phoenix/")
-    } else {
-        true
-    };
-
-    if needs_update {
-        let needs_leading_newline = gitignore_path.exists()
-            && std::fs::read(&gitignore_path)
-                .ok()
-                .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"));
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&gitignore_path)
-            .map_err(|e| format!("Failed to open .gitignore: {e}"))?;
-        if needs_leading_newline {
-            writeln!(f).map_err(|e| format!("Failed to write .gitignore: {e}"))?;
-        }
-        writeln!(f, ".phoenix/").map_err(|e| format!("Failed to write .gitignore: {e}"))?;
-        run_git(dir, &["add", ".gitignore"])?;
-        tracing::info!(dir = %dir.display(), "Added .phoenix/ to .gitignore");
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1684,70 +1639,39 @@ mod tests {
         assert_eq!(effective_base_ref(clone.path(), "feature"), "feature");
     }
 
-    /// Bug 2: when `.phoenix/` is ALREADY ignored (here via `.git/info/exclude`,
-    /// the shared exclude a linked worktree inherits), a later
-    /// Explore→Work approval that calls `ensure_gitignore_has_phoenix` must NOT
-    /// touch the tracked `.gitignore` — no append, no `git add`. Otherwise an
-    /// unrelated `.gitignore` edit is swept onto the task branch.
     #[test]
-    fn ensure_gitignore_is_noop_when_phoenix_already_ignored_via_exclude() {
+    fn create_worktree_leaves_gitignore_and_index_alone() {
         let tmp = TempDir::new().unwrap();
         init_repo(tmp.path());
-        // Ignore `.phoenix/` via the local exclude,
-        // not via the tracked `.gitignore`.
-        let info_dir = tmp.path().join(".git/info");
-        std::fs::create_dir_all(&info_dir).unwrap();
-        std::fs::write(info_dir.join("exclude"), ".phoenix/\n").unwrap();
-
-        // Stage an UNRELATED edit to a tracked `.gitignore` (not yet committed),
-        // to detect any accidental re-staging by the call below.
-        std::fs::write(tmp.path().join(".gitignore"), "*.log\n").unwrap();
-        run_git(tmp.path(), &["add", ".gitignore"]).unwrap();
-        run_git(tmp.path(), &["commit", "-q", "-m", "add gitignore"]).unwrap();
-        std::fs::write(tmp.path().join(".gitignore"), "*.log\nbuild/\n").unwrap();
-        let before = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
-
-        ensure_gitignore_has_phoenix(tmp.path()).unwrap();
-
-        // Content unchanged: no `.phoenix/` appended.
-        let after = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
-        assert_eq!(
-            before, after,
-            "`.gitignore` must not be modified when `.phoenix/` is already ignored"
-        );
-        assert!(
-            !after.contains(".phoenix"),
-            "no `.phoenix/` line should be appended: {after:?}"
-        );
-        // The unrelated working-tree edit must NOT have been staged.
-        let staged = run_git(tmp.path(), &["diff", "--cached", "--name-only"]).unwrap();
-        assert!(
-            staged.trim().is_empty(),
-            "nothing should be staged (the unrelated .gitignore edit must not be swept): {staged:?}"
-        );
+        create_worktree(tmp.path(), "conv-ignore", "feature-ignore", Some("main")).unwrap();
+        assert!(!tmp.path().join(".gitignore").exists());
+        assert!(run_git(tmp.path(), &["diff", "--cached", "--name-only"])
+            .unwrap()
+            .trim()
+            .is_empty());
     }
 
-    /// Bug 2 complement: when `.phoenix/` is NOT yet ignored (a plain
-    /// Explore/Branch worktree), `ensure_gitignore_has_phoenix` keeps its
-    /// append + stage behaviour.
     #[test]
-    fn ensure_gitignore_appends_and_stages_when_not_yet_ignored() {
+    fn dropping_one_missing_registration_keeps_the_others() {
         let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        for name in ["gone", "unmounted"] {
+            let path = tmp.path().join(name);
+            run_git(
+                &repo,
+                &["worktree", "add", "--detach", path.to_str().unwrap()],
+            )
+            .unwrap();
+            std::fs::remove_dir_all(&path).unwrap();
+        }
 
-        ensure_gitignore_has_phoenix(tmp.path()).unwrap();
+        drop_missing_worktree_registration(&repo, &tmp.path().join("gone"));
 
-        let content = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
-        assert!(
-            content.lines().any(|l| l.trim() == ".phoenix/"),
-            "`.phoenix/` must be appended: {content:?}"
-        );
-        let staged = run_git(tmp.path(), &["diff", "--cached", "--name-only"]).unwrap();
-        assert_eq!(
-            staged.trim(),
-            ".gitignore",
-            "the new `.gitignore` must be staged: {staged:?}"
-        );
+        let listed = run_git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!listed.contains("/gone"), "{listed}");
+        assert!(listed.contains("/unmounted"), "{listed}");
     }
 
     // ---- find_branch_in_worktree_list: porcelain parsing ----
