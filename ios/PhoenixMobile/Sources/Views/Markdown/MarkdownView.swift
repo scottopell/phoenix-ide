@@ -110,15 +110,7 @@ final class MarkdownExpansion {
 
     func isOpen(_ key: Key, by source: Bool) -> Bool { chosen[key] ?? source }
 
-    @ObservationIgnored private var changedAt = Date.distantPast
-
-    /// Whether a disclosure is opening or closing on the screen.
-    var isBeingChanged: Bool { -changedAt.timeIntervalSinceNow < 0.3 }
-
-    func set(_ key: Key, open: Bool) {
-        changedAt = .now
-        chosen[key] = open
-    }
+    func set(_ key: Key, open: Bool) { chosen[key] = open }
 
     /// What a text is called while it arrives: it is not yet a message.
     static func streamingID(_ requestID: String?) -> String { "streaming/\(requestID ?? "")" }

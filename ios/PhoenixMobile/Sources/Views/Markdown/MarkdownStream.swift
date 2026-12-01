@@ -29,12 +29,31 @@ final class MarkdownStream {
         let wait = due.timeIntervalSinceNow
         guard continues, wait > 0 else { return parse() }
         guard pending == nil else { return }
+        schedule(after: wait)
+    }
+
+    private func schedule(after wait: TimeInterval) {
         // Fires while the transcript is being scrolled, too.
         let timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.parse() }
+            MainActor.assumeIsolated { self?.fire() }
         }
         RunLoop.main.add(timer, forMode: .common)
         pending = timer
+    }
+
+    /// A text that arrived before the last one was drawn did not know what that cost.
+    private func fire() {
+        pending = nil
+        let wait = due.timeIntervalSinceNow
+        if wait > 0.001 { schedule(after: wait) } else { parse() }
+    }
+
+    /// Keeps what is drawn. `update` goes on from it.
+    func pause() { stop() }
+
+    static func parsed(_ text: String) -> MarkdownContent? {
+        guard !text.isEmpty else { return nil }
+        return MarkdownContent(ordinal: 0, document: MarkdownParser.parse(text, firstBlockIndex: 0))
     }
 
     /// Nothing is parsed after this until there is new text.
@@ -55,8 +74,7 @@ final class MarkdownStream {
         parseCount += 1
         let parse = parseCount
         let start = Date()
-        content = MarkdownContent(
-            ordinal: 0, document: MarkdownParser.parse(latest, firstBlockIndex: 0))
+        content = Self.parsed(latest)
         guard interval > 0 else { return }
         due = Date().addingTimeInterval(interval)
         // Core Animation commits, and SwiftUI draws the rows, in observers before the
@@ -82,13 +100,33 @@ final class MarkdownStream {
 struct StreamingBubble: View {
     let text: String
     var requestID: String?
+    /// Called when the end of the bubble has moved down, and was in view before.
+    var follow: () -> Void = {}
     @State private var stream = MarkdownStream()
+
+    /// What decides whether to follow, as of one layout.
+    private struct Drawn: Equatable {
+        var parses: Int
+        var height: CGFloat
+        var viewport: CGFloat
+        /// How far the bubble's end is below the transcript's bottom edge.
+        var below: CGFloat
+
+        static let threshold: CGFloat = 100
+
+        /// Not for a disclosure the user opens, nor for a bubble that comes into view.
+        func moved(to next: Drawn) -> Bool {
+            let grew = next.parses != parses && next.height > height
+            return below <= Self.threshold && (grew || next.viewport < viewport)
+        }
+    }
 
     var body: some View {
         // A container of its own: the modifiers of a `Group` are its children's,
         // and it has none until the text is parsed.
         VStack(alignment: .leading, spacing: 0) {
-            if let content = stream.content {
+            // Before the stream has any, so that the bubble never has no height.
+            if let content = stream.content ?? MarkdownStream.parsed(text) {
                 MarkdownView(content: content, isStreaming: true)
                     .modifier(AgentBubble())
             }
@@ -96,8 +134,17 @@ struct StreamingBubble: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.markdownMessageID, MarkdownExpansion.streamingID(requestID))
         .onChange(of: text, initial: true) { stream.update(text) }
-        .onDisappear { stream.cancel() }
+        .onDisappear { stream.pause() }
         .onAppear { stream.update(text) }
+        .background(GeometryReader { geometry in
+            let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
+            let drawn = Drawn(
+                parses: stream.parseCount, height: geometry.size.height,
+                viewport: bounds.height, below: geometry.size.height - bounds.maxY)
+            Color.clear.onChange(of: drawn) { old, new in
+                if old.moved(to: new) { follow() }
+            }
+        })
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("message.streaming")
     }

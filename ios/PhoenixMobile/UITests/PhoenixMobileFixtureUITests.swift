@@ -78,6 +78,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(text.waitForExistence(timeout: 5))
     }
 
+    func testScrollingUpPastTheStreamingTextStaysThere() {
+        launchFixture(.normal)
+        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        XCTAssertTrue(scrollTranscript(to: element("message.user")))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(element("message.user").isHittable)
+    }
+
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
         for (name, dark, size) in [
             ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),

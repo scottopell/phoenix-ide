@@ -75,6 +75,43 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(stream.parseCount, parses + 1, "long since free")
     }
 
+    /// A text that arrives before the last one is drawn waits for what that cost.
+    func testATextBeforeTheDrawingWaitsForIt() {
+        struct Slow: UIViewRepresentable {
+            let text: String
+            func makeUIView(context: Context) -> UIView { UIView() }
+            func updateUIView(_ view: UIView, context: Context) {
+                if text == "a" { Thread.sleep(forTimeInterval: 0.2) }
+            }
+        }
+        struct Screen: View {
+            let stream: MarkdownStream
+            var body: some View { Slow(text: stream.content?.rows.first?.texts.first?.string ?? "") }
+        }
+        let stream = MarkdownStream(interval: 0.02)
+        _ = host(Screen(stream: stream).frame(height: 20), width: 100, size: .large)
+        let start = Date()
+        stream.update("a")
+        stream.update("a b")
+        while stream.parseCount < 2, -start.timeIntervalSinceNow < 3 { settle(0.005) }
+        // Drawn after 0.2 s, and as long is left free.
+        XCTAssertGreaterThanOrEqual(-start.timeIntervalSinceNow, 0.38)
+        XCTAssertEqual(strings(stream), ["a b"])
+    }
+
+    func testLeavingTheScreenKeepsWhatIsDrawnAndParsesNothing() {
+        let stream = MarkdownStream(interval: 0.05)
+        stream.update("a")
+        stream.update("a b")
+        stream.pause()
+        settle(0.15)
+        XCTAssertEqual(strings(stream), ["a"])
+        XCTAssertEqual(stream.parseCount, 1)
+        stream.update("a b")
+        settle(0.15)
+        XCTAssertEqual(strings(stream), ["a b"])
+    }
+
     func testAClearedTextIsNotDrawnLater() {
         let stream = MarkdownStream(interval: 0.05)
         stream.update("a")
@@ -194,17 +231,6 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(hostedBubble(Arriving(disclosure), request: "r4")(), ["S", "end"])
     }
 
-    func testAChangeByTheUserIsToldApartFromTextThatArrives() {
-        let expansion = MarkdownExpansion.shared
-        settle(0.35)
-        XCTAssertFalse(expansion.isBeingChanged)
-        expansion.set(.init(
-            messageID: "d-change", blockIndex: 0, row: MarkdownRowID(content: 0, ordinal: 0)), open: true)
-        XCTAssertTrue(expansion.isBeingChanged)
-        settle(0.35)
-        XCTAssertFalse(expansion.isBeingChanged)
-    }
-
     // MARK: - Bounds and caches
 
     func testALongTailShowsItsEndWithinTheBound() throws {
@@ -224,7 +250,15 @@ final class MarkdownStreamTests: XCTestCase {
             let share = Double(end.string.utf16.count) / Double(start.string.utf16.count)
             XCTAssertGreaterThan(share, 0.6)
             XCTAssertLessThan(share, 1.15)
-            XCTAssertTrue(words.hasPrefix(end.string) || words.contains(" " + end.string), "a whole word")
+            // Words of several lengths, so that a line rarely ends where one does.
+            let uneven = (0..<3_000).map { String(repeating: "x", count: 3 + $0 % 7) }.joined(separator: " ")
+            var text = uneven
+            while text.utf16.count > uneven.utf16.count - 400 {
+                let shown = try XCTUnwrap(MarkdownBounds.suffix(
+                    MarkdownText(string: text), MarkdownRole(kind: .body), metrics))
+                XCTAssertTrue(text.hasSuffix(" " + shown.string), "\(shown.string.prefix(12))")
+                text.removeLast(80)
+            }
         }
     }
 

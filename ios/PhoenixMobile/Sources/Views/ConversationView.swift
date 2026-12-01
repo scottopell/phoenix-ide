@@ -170,17 +170,10 @@ struct ConversationTranscriptView: View {
                             .id(message.message_id)
                     }
                     if !streamingText.isEmpty {
-                        StreamingBubble(text: streamingText, requestID: streamingRequestId)
-                            .id("streaming")
-                            // Text is drawn after it arrives, at most ten times
-                            // a second, so follow what is drawn.
-                            .background(GeometryReader { geometry in
-                                Color.clear.onChange(of: geometry.size.height) {
-                                    // What the user opens grows downwards where it is.
-                                    guard !MarkdownExpansion.shared.isBeingChanged else { return }
-                                    proxy.scrollTo("bottom", anchor: .bottom)
-                                }
-                            })
+                        StreamingBubble(text: streamingText, requestID: streamingRequestId) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                        .id("streaming")
                     }
                     if let outboxSession {
                         OutboxSection(session: outboxSession)
@@ -196,7 +189,8 @@ struct ConversationTranscriptView: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            .onChange(of: streamingText) {
+            // The bubble itself follows what is drawn after this.
+            .onChange(of: streamingText.isEmpty) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
