@@ -401,7 +401,7 @@ THE SYSTEM SHALL render that summary in the needs-action card
 WHEN an ordinary conversation snapshot is in History
 THE SYSTEM SHALL keep its transcript readable
 AND SHALL disable chat and Open-only state-transition actions
-AND SHALL preserve online-only permanent Delete
+AND SHALL NOT offer to delete it
 
 WHEN a state variant is promoted from the catch-all to typed support
 THE SYSTEM SHALL update the typed case, wire parser, state-detail dispatcher,
@@ -643,7 +643,7 @@ WHEN the Coordinator appears in the conversation list
 THE SYSTEM SHALL badge it distinctly
 
 WHEN the user opens list actions for the Coordinator
-THE SYSTEM SHALL NOT offer Close conversation or Delete
+THE SYSTEM SHALL NOT offer Close conversation
 
 The remembered Coordinator id is per-server state and SHALL be cleared on
 sign-out or when the local cache is cleared.

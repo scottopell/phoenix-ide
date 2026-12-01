@@ -1457,56 +1457,6 @@ final class AppModel {
                 actionGeneration, productConversationId: productConversationId)
     }
 
-    @discardableResult
-    func deleteHistoryConversation(_ conversation: Conversation) async -> Bool {
-        guard ClientOperation.delete.policy == .onlineOnly else { return false }
-        let startedGeneration = apiGeneration
-        guard let api, connectivity.isOnline else {
-            lastActionError = "Deleting needs a connection — it can't be queued."
-            return false
-        }
-        let cachedIds = cachedProductHistory(productConversationId: conversation.aggregateIdentity)?
-            .snapshot.segments.map(\.transcript_row_id) ?? []
-        let transcriptIds = Set(
-            listStore.transcriptRowIds(forAggregateId: conversation.aggregateIdentity)
-                + cachedIds
-                + [conversation.transcriptRowIdentity])
-        do {
-            let rootTranscriptRowId = try await Self.resolveProductHistoryRoot(
-                conversation: conversation,
-                fetch: { try await api.getProductConversation(reference: $0) })
-            guard apiGeneration == startedGeneration else { return false }
-            let outcome = try await api.deleteProductConversation(
-                rootTranscriptRowId: rootTranscriptRowId)
-            guard apiGeneration == startedGeneration else { return false }
-            let authoritativeIds = switch outcome {
-            case let .deleted(conversationIds): Set(conversationIds)
-            case .alreadyAbsent: Set<String>()
-            }
-            return await removeProductHistoryLocally(
-                productConversationId: conversation.aggregateIdentity,
-                transcriptIds: transcriptIds.union(authoritativeIds),
-                startedGeneration: startedGeneration)
-        } catch let error as APIError where error.isNotFound {
-            return await removeProductHistoryLocally(
-                productConversationId: conversation.aggregateIdentity,
-                transcriptIds: transcriptIds,
-                startedGeneration: startedGeneration)
-        } catch {
-            guard apiGeneration == startedGeneration else { return false }
-            lastActionError = error.localizedDescription
-            return false
-        }
-    }
-
-    nonisolated static func resolveProductHistoryRoot(
-        conversation: Conversation,
-        fetch: (String) async throws -> ProductConversationSnapshot
-    ) async throws -> String {
-        if let root = conversation.chain_root_id { return root }
-        return try await fetch(conversation.transcriptRowIdentity).canonical_root.transcript_row_id
-    }
-
     private func removeProductHistoryLocally(
         productConversationId: String,
         transcriptIds: Set<String>,
