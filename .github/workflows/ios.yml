@@ -9,6 +9,7 @@ permissions:
   contents: read
 
 on:
+  # Cargo.lock changes with every version bump, so only main runs on it alone.
   pull_request:
     paths:
       - "scripts/ios_release.py"
@@ -20,7 +21,6 @@ on:
       - "ui/src/fixtures/assistantFinalization/acl-reply.md"
       - "scripts/build-ios-markdown.sh"
       - "Cargo.toml"
-      - "Cargo.lock"
       - "rust-toolchain.toml"
   push:
     branches:
@@ -39,8 +39,10 @@ on:
       - "rust-toolchain.toml"
 
 concurrency:
-  group: ios-${{ github.ref }}
-  cancel-in-progress: true
+  # One group per main commit: the main run reports its result, so a newer commit
+  # must not cancel it.
+  group: ios-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -129,3 +131,14 @@ jobs:
         env:
           DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
         run: python3 scripts/ios_release.py archive "$RUNNER_TEMP/PhoenixMobile.xcarchive"
+
+  report-main:
+    needs: test
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/main-failure-issue.yml
+    with:
+      title: iOS failing on main
+      result: ${{ needs.test.result }}
