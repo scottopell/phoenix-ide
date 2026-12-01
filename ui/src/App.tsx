@@ -245,7 +245,8 @@ export function ProductConversationAliasRedirect({ reference }: { reference: str
   }, [exactEntry, invalidPin, location.pathname, navigate, pinned, reference, retryToken, selectionKey]);
 
   useEffect(() => {
-    if (pinError || activeFallback) journey.finish('failed');
+    if (pinError || activeFallback?.aggregateResolutionUnavailable) journey.finish('failed');
+    else if (activeFallback) journey.finish('canceled');
   }, [journey, pinError, activeFallback]);
 
   if (resolvedProduct && !activeFallback) {
