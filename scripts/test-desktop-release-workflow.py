@@ -440,7 +440,7 @@ runtime.mkdir(parents=True, exist_ok=True)
     assert result.returncode == 1
     assert result.stderr.strip() == 'Signed-helper acceptance failed: acceptance-failed-see-sanitized-receipt; private details withheld.'
     assert private_error not in result.stderr and not result.stdout
-    for target in ['aarch64-apple-darwin', 'x86_64-apple-darwin']:
+    for target in ['aarch64-apple-darwin']:
         for preparation in ['true', 'false']:
             for fail in ['0', '1']:
                 case = base / f'{target}-{preparation}-{fail}'
@@ -612,17 +612,66 @@ required_shell = publish_job.split('          required=(\n', 1)[1].split('      
 assert 'if [[ "${{ needs.gate.outputs.browser_cli }}" == true ]]; then' in required_shell
 for target in ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
                'x86_64-apple-darwin', 'aarch64-apple-darwin']:
-    assert f'phoenix-browser-{target}\n' in required_shell
+    assert re.search(rf'phoenix-browser-{target}\b', required_shell)
 assert required_shell.count('phoenix-browser-') == 4
-for capability, expected_count in [('false', 8), ('true', 12)]:
+for intel_mac, capability, expected_count in [('false', 'false', 6), ('false', 'true', 9),
+                                              ('true', 'false', 8), ('true', 'true', 12)]:
     shell = 'required=(\n' + required_shell
     shell = shell.replace('${{ needs.gate.outputs.browser_cli }}', capability)
+    shell = shell.replace('${{ needs.gate.outputs.intel_mac }}', intel_mac)
     shell = shell.replace('${{ needs.gate.outputs.tag }}', 'v0.13.0-rc.3')
     shell += '\nprintf "%s\\n" "${required[@]}"\n'
     payloads = subprocess.check_output(['bash', '-euo', 'pipefail', '-c', shell], text=True).splitlines()
     assert len(payloads) == len(set(payloads)) == expected_count
-    assert sum(name.startswith('phoenix-browser-') for name in payloads) == expected_count - 8
+    browsers = {name for name in payloads if name.startswith('phoenix-browser-')}
+    intel = {name for name in payloads if 'x86_64-apple-darwin' in name}
+    assert len(browsers) == ((4 if intel_mac == 'true' else 3) if capability == 'true' else 0)
+    assert len(intel) == ((3 if capability == 'true' else 2) if intel_mac == 'true' else 0)
     assert not any(name.startswith('phoenix-browser-') and name.endswith('-debug') for name in payloads)
+
+# The source selects the macOS architectures: sources that package Intel keep their
+# published set on retry, and the current source builds Apple Silicon only.
+assert (workflow.index('      - name: Select protected macOS architecture matrix')
+        < workflow.index('      - name: Qualify exact ordinary release source CI')), 'refuse an unreadable source before the CI wait'
+matrix_step = workflow.split('      - name: Select protected macOS architecture matrix\n', 1)[1].split('      - name:', 1)[0]
+matrix_shell = '\n'.join(line[10:] for line in matrix_step.split('        run: |\n', 1)[1].splitlines())
+package_script = 'macos/Phoenix/scripts/package-desktop-release.sh'
+with tempfile.TemporaryDirectory() as temporary:
+    repo = Path(temporary)
+    git_env = dict(os.environ, GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.com',
+                   GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.com')
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    current = Path(package_script).read_text()
+    (repo / package_script).parent.mkdir(parents=True)
+    commits = {}
+    for name, text in [('current', current),
+                       ('historical', current + '\n  x86_64-apple-darwin) expected_arch=x86_64 ;;\n')]:
+        (repo / package_script).write_text(text)
+        subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', name], cwd=repo, env=git_env, check=True)
+        commits[name] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+    subprocess.run(['git', 'rm', '-q', package_script], cwd=repo, check=True)
+    subprocess.run(['git', 'commit', '-qm', 'no packager'], cwd=repo, env=git_env, check=True)
+    commits['no packager'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+    for event, operation in [('push', '')] + [('workflow_dispatch', name) for name in (
+            'prepare-main', 'retry-release', 'prepare-frozen-rc8', 'prepare-frozen-rc9',
+            'release-frozen-rc7', 'release-frozen-rc8')]:
+        for source, intel in [(commits['current'], False), (commits['historical'], True),
+                              (commits['no packager'], None), ('f' * 40, None), ('', None)]:
+            output = repo / 'outputs'
+            output.unlink(missing_ok=True)
+            result = subprocess.run(['bash', '-euo', 'pipefail', '-c', matrix_shell], cwd=repo, capture_output=True,
+                                    env=dict(os.environ, GITHUB_EVENT_NAME=event, OPERATION=operation,
+                                             SOURCE_COMMIT=source, GITHUB_OUTPUT=str(output)))
+            if intel is None:
+                assert result.returncode != 0 and 'matrix=' not in output.read_text()
+                assert b'has no readable desktop packager' in result.stderr, result.stderr
+                continue
+            assert result.returncode == 0, result.stderr
+            outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+            assert outputs['intel_mac'] == str(intel).lower()
+            runners = [row['runner'] for row in json.loads(outputs['matrix'])['include']]
+            assert runners == ['macos-15'] + (['macos-15-intel'] if intel else [])
 
 # Exercise the real signing/notarization helper with external tools replaced.
 # No Apple credentials, network requests, Chrome, or Phoenix server are used.
@@ -666,8 +715,7 @@ elif name == 'browser':
                   CODESIGN=str(base / 'codesign'), LIPO=str(base / 'lipo'),
                   DITTO=str(base / 'ditto'), XCRUN=str(base / 'xcrun'),
                   PYTHON3=sys.executable, CALLS=str(base / 'calls'))
-    cases = [({}, True), ({'ARCH': 'x86_64', 'TARGET': 'x86_64-apple-darwin'}, True),
-             ({'ARCH': 'x86_64'}, False), ({'TEAM': 'ABCDEFGHIJextra'}, False),
+    cases = [({}, True), ({'ARCH': 'x86_64'}, False), ({'TEAM': 'ABCDEFGHIJextra'}, False),
              ({'AUTHORITY': 'ad hoc'}, False), ({'FLAGS': '0x0'}, False),
              ({'TIMESTAMP': 'no'}, False), ({'NOTARY_STATUS': 'Invalid'}, False),
              ({'VERIFY_FAIL': 'yes'}, False), ({'SUBMIT_FAIL': 'yes'}, False),

@@ -55,6 +55,7 @@ jobs:
       commit: ${{ steps.ver.outputs.commit }}
       target: ${{ steps.ver.outputs.target }}
       macos_matrix: ${{ steps.macos.outputs.matrix }}
+      intel_mac: ${{ steps.macos.outputs.intel_mac }}
       operation: ${{ steps.macos.outputs.operation }}
       controller_commit: ${{ github.sha }}
       qualification_ci_run: ${{ steps.source_ci.outputs.qualification_ci_run || steps.ver.outputs.qualification_ci_run }}
@@ -262,21 +263,14 @@ jobs:
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Qualify exact ordinary release source CI
-        id: source_ci
-        if: steps.ver.outputs.release == 'true' && (github.event_name == 'push' || inputs.operation == 'retry-release')
-        timeout-minutes: 61
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_COMMIT: ${{ steps.ver.outputs.commit }}
-        run: python3 scripts/release_source_ci.py "$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
-
       - name: Select protected macOS architecture matrix
         id: macos
         env:
           OPERATION: ${{ inputs.operation }}
+          SOURCE_COMMIT: ${{ steps.ver.outputs.commit }}
         run: |
           set -euo pipefail
+          intel_mac=false
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             echo "operation=$OPERATION" >> "$GITHUB_OUTPUT"
           else
@@ -287,8 +281,38 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$OPERATION" == prepare-incident-237100-linux-x86_64 ]]; then
             echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix={"include":[{"runner":"macos-15","target":"aarch64-apple-darwin","asset":"phoenix_ide-aarch64-apple-darwin"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","asset":"phoenix_ide-x86_64-apple-darwin"}]}' >> "$GITHUB_OUTPUT"
+            # A source that packages Intel Mac keeps its published asset set when
+            # it is retried; any lookup error fails the gate (REQ-DESKTOP-REL-004).
+            git cat-file -e "$SOURCE_COMMIT:macos/Phoenix/scripts/package-desktop-release.sh" 2>/dev/null || {
+              echo "Source commit '$SOURCE_COMMIT' has no readable desktop packager, so its macOS architectures are unknown; refusing." >&2
+              exit 1
+            }
+            status=0
+            git grep -q -F 'x86_64-apple-darwin)' "$SOURCE_COMMIT" -- macos/Phoenix/scripts/package-desktop-release.sh || status=$?
+            case "$status" in
+              0)
+                intel_mac=true
+                echo 'matrix={"include":[{"runner":"macos-15","target":"aarch64-apple-darwin","asset":"phoenix_ide-aarch64-apple-darwin"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","asset":"phoenix_ide-x86_64-apple-darwin"}]}' >> "$GITHUB_OUTPUT"
+                ;;
+              1)
+                echo 'matrix={"include":[{"runner":"macos-15","target":"aarch64-apple-darwin","asset":"phoenix_ide-aarch64-apple-darwin"}]}' >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "Could not read the macOS architectures of source commit $SOURCE_COMMIT" >&2
+                exit 1
+                ;;
+            esac
           fi
+          echo "intel_mac=$intel_mac" >> "$GITHUB_OUTPUT"
+
+      - name: Qualify exact ordinary release source CI
+        id: source_ci
+        if: steps.ver.outputs.release == 'true' && (github.event_name == 'push' || inputs.operation == 'retry-release')
+        timeout-minutes: 61
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.ver.outputs.commit }}
+        run: python3 scripts/release_source_ci.py "$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
 
       - name: Resolve browser CLI from immutable source
         id: capability
@@ -824,18 +848,24 @@ jobs:
             phoenix_ide-aarch64-unknown-linux-musl
             phoenix_ide-x86_64-unknown-linux-musl-debug
             phoenix_ide-aarch64-unknown-linux-musl-debug
-            phoenix_ide-x86_64-apple-darwin
             phoenix_ide-aarch64-apple-darwin
-            Phoenix-macos-x86_64-apple-darwin-${{ needs.gate.outputs.tag }}.zip
             Phoenix-macos-aarch64-apple-darwin-${{ needs.gate.outputs.tag }}.zip
           )
           if [[ "${{ needs.gate.outputs.browser_cli }}" == true ]]; then
             required+=(
               phoenix-browser-x86_64-unknown-linux-musl
               phoenix-browser-aarch64-unknown-linux-musl
-              phoenix-browser-x86_64-apple-darwin
               phoenix-browser-aarch64-apple-darwin
             )
+          fi
+          if [[ "${{ needs.gate.outputs.intel_mac }}" == true ]]; then
+            required+=(
+              phoenix_ide-x86_64-apple-darwin
+              Phoenix-macos-x86_64-apple-darwin-${{ needs.gate.outputs.tag }}.zip
+            )
+            if [[ "${{ needs.gate.outputs.browser_cli }}" == true ]]; then
+              required+=(phoenix-browser-x86_64-apple-darwin)
+            fi
           fi
           for asset in "${required[@]}"; do
             test -f "$asset" || { echo "missing required release asset: $asset"; exit 1; }
