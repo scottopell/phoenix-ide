@@ -228,3 +228,37 @@ async fn sub_agent_batch_is_admitted_unless_the_product_is_history() {
     let error = sqlx::query(insert).execute(db.pool()).await.unwrap_err();
     assert!(error.to_string().contains("not open for admission"));
 }
+
+/// Each recreated trigger differs from its predecessor only by its Close clause.
+#[tokio::test]
+async fn recreated_triggers_lose_only_their_close_clause() {
+    async fn sql(db: &Database, name: &str) -> String {
+        let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE name = ?1")
+            .bind(name)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        sql.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let before = Database::open_in_memory_prefix_for_test(195).await.unwrap();
+    let after = migrated("needs_repair").await;
+    for name in [
+        "conversation_goal_control_binding_admission",
+        "conversation_goal_control_request_source",
+        "federation_accept_steering",
+        "federation_accept_turn",
+        "watch_event_accept_steering",
+        "watch_event_accept_turn",
+    ] {
+        let mut expected = sql(&before, name).await;
+        for clause in [
+            " AND NOT EXISTS (SELECT 1 FROM close_obligations o WHERE o.product_conversation_id = p.id AND o.phase <> 'completed')",
+            " AND NOT EXISTS (SELECT 1 FROM close_obligations o WHERE o.product_conversation_id = p.id AND o.phase != 'completed')",
+            " AND NOT EXISTS ( SELECT 1 FROM close_obligations o WHERE o.product_conversation_id = p.id AND o.phase != 'completed' )",
+        ] {
+            expected = expected.replace(clause, "");
+        }
+        assert_ne!(expected, sql(&before, name).await, "{name}");
+        assert_eq!(sql(&after, name).await, expected, "{name}");
+    }
+}

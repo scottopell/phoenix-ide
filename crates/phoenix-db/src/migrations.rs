@@ -14429,7 +14429,9 @@ mod tests {
 
     #[tokio::test]
     async fn migration_119_retains_retry_pending_plan_outbox_trigger_after_table_rebuild() {
-        let db = crate::Database::open_in_memory().await.unwrap();
+        let db = crate::Database::open_in_memory_prefix_for_test(195)
+            .await
+            .unwrap();
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_schema
              WHERE type = 'trigger' AND name = 'close_retry_failure_event_requires_complete_pending_plan'",
@@ -17821,7 +17823,9 @@ mod tests {
 
     #[tokio::test]
     async fn migration_123_replaces_strict_close_interruption_triggers_after_122() {
-        let db = crate::Database::open_in_memory().await.unwrap();
+        let db = crate::Database::open_in_memory_prefix_for_test(195)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             "DELETE FROM _migrations WHERE version = 123;
              DROP TRIGGER close_cleanup_failures_require_initial_authority;
@@ -17839,7 +17843,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(db.pool(), 195).await.unwrap(), 1);
         let triggers: Vec<String> = sqlx::query_scalar(
             "SELECT sql FROM sqlite_schema
              WHERE type = 'trigger' AND name IN (
@@ -17860,7 +17864,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(recorded, "allow_interrupted_active_close_snapshot_failure");
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
+        assert_eq!(run_through_for_test(db.pool(), 195).await.unwrap(), 0);
     }
 
     #[tokio::test]
