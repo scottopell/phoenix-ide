@@ -11,9 +11,6 @@ understands but the fresh one doesn't yet. Examples:
   to set it up for me. The work needs to happen in `$HOME`, and the
   task is scoped enough to deserve its own conversation rather than
   being mixed into whatever I was working on.
-- The tasks panel shows me a task I want to start working on. I want a
-  fresh conversation in the project's cwd with the task content pre-
-  loaded into the input, ready for me to review and send.
 
 Rather than manually creating a new conversation, picking the right
 directory, remembering the context, and typing a prompt, I want a
@@ -32,8 +29,8 @@ The user must be able to confidently answer:
 ### REQ-SEED-001: Conversation Creation with Pre-Filled Draft Prompt
 
 WHEN a UI action invokes conversation seeding
-THE SYSTEM SHALL create a new conversation with the caller-specified
-working directory and conversation mode
+THE SYSTEM SHALL create a new Direct conversation in the caller-specified
+working directory
 AND SHALL accept an opaque draft prompt string that the caller wants
 pre-populated into the new conversation's input area
 
@@ -57,37 +54,25 @@ stale draft.
 
 ---
 
-### REQ-SEED-002: Caller-Specified Mode, No New Access Checks
+### REQ-SEED-002: Direct Mode, No New Access Checks
 
 WHEN a seeded conversation is created
-THE SYSTEM SHALL use the conversation mode specified by the caller
-(direct or managed) without new detection logic
+THE SYSTEM SHALL create it in Direct mode
 AND SHALL use the existing access and validation checks for the
 target directory that apply to unseeded conversation creation
 
-WHEN the caller passes `mode = "auto"`
-THE SYSTEM SHALL inspect the target cwd and resolve to `managed` if
-the cwd is inside a git repository, or `direct` otherwise
-AND SHALL surface the resolved mode in the conversation response so
-the UI can render consistently
-AND SHALL apply the same access and validation checks as an explicit
-mode choice (no new trust boundary)
+WHEN the caller requests any other mode
+THE SYSTEM SHALL reject the request with a client error
 
 WHEN the target directory does not exist or is not accessible
 THE SYSTEM SHALL reject the seeding request with the same error path
 as unseeded creation
 AND SHALL NOT create a partial conversation
 
-**Rationale:** Callers usually know what mode they want. Shell
-integration wants `direct` in `$HOME`. The tasks panel wants `managed`
-in the project root. For callers that genuinely don't know — or that
-want to mirror Phoenix's default new-conversation heuristic — `auto`
-delegates the choice to the backend, which uses the same git-repo
-detection that the regular new-conversation flow uses elsewhere. Auto
-is opt-in: explicit `direct` and `managed` continue to mean exactly
-what they say. No new capability layer — seeded conversations inherit
-the same trust boundary as any other Phoenix conversation the user
-can create themselves.
+**Rationale:** Shell integration works in `$HOME`, which has no repository
+to isolate. Repository work starts from New conversation instead. Seeded
+conversations inherit the same trust boundary as any other Phoenix
+conversation the user can create themselves.
 
 ---
 

@@ -73,37 +73,6 @@ pub fn discover_guidance_files(working_dir: &Path) -> Vec<GuidanceFile> {
     files
 }
 
-/// Compute the next taskmd ID for this worktree, but only if the project
-/// actually uses taskmd (signalled by a `_TEMPLATE.md` marker inside the
-/// tasks directory). Returns `None` for plain-markdown task workflows so the
-/// Explore prompt doesn't promise an ID convention the project isn't using.
-///
-/// Explore mode disables bash, so the agent can't run `taskmd next` itself —
-/// we precompute the ID server-side and inject it into the prompt.
-fn next_taskmd_id(working_dir: &Path, tasks_dir_name: &str) -> Option<String> {
-    let tasks_dir = working_dir.join(tasks_dir_name);
-    if !tasks_dir
-        .join(taskmd_core::constants::TEMPLATE_FILENAME)
-        .is_file()
-    {
-        return None;
-    }
-    Some(taskmd_core::ids::next_id(&tasks_dir))
-}
-
-pub fn snapshot_next_taskmd_id_hint(
-    working_dir: &Path,
-    tasks_dir_name: &str,
-) -> Option<phoenix_core::domain::db_schema::NonEmptyString> {
-    next_taskmd_id(working_dir, tasks_dir_name).and_then(|id| {
-        phoenix_core::domain::db_schema::NonEmptyString::new(id)
-            .map_err(|e| {
-                tracing::warn!(error = %e, "computed empty taskmd ID hint; omitting Explore hint");
-            })
-            .ok()
-    })
-}
-
 pub fn build_coordinator_system_prompt(
     language: LlmLanguage,
     coordinator_catalog: Option<&crate::skills::AuthenticatedCoordinatorSkillCatalog>,
@@ -1197,8 +1166,7 @@ mod tests {
         .unwrap();
 
         let mode = ModeContext::Explore {
-            next_taskmd_id_hint: snapshot_next_taskmd_id_hint(temp.path(), "tasks")
-                .map(|id| id.to_string()),
+            next_taskmd_id_hint: Some(taskmd_core::ids::next_id(&tasks_dir)),
         };
         let prompt = build_system_prompt_with_options(
             temp.path(),
@@ -1274,38 +1242,6 @@ mod tests {
     }
 
     #[test]
-    fn test_next_taskmd_id_respects_custom_tasks_dir_name() {
-        let temp = TempDir::new().unwrap();
-        let tasks_dir = temp.path().join("task-archive");
-        fs::create_dir(&tasks_dir).unwrap();
-        fs::write(
-            tasks_dir.join(taskmd_core::constants::TEMPLATE_FILENAME),
-            "# Task Title\n",
-        )
-        .unwrap();
-
-        let mode = ModeContext::Explore {
-            next_taskmd_id_hint: snapshot_next_taskmd_id_hint(temp.path(), "task-archive")
-                .map(|id| id.to_string()),
-        };
-        let prompt = build_system_prompt_with_options(
-            temp.path(),
-            "task-archive",
-            false,
-            Some(&mode),
-            Some(temp.path()),
-            None,
-            crate::llm_language::LlmLanguage::default(),
-            None,
-            ExploreBashCapability::Unavailable,
-        );
-
-        let expected_id = taskmd_core::ids::next_id(&tasks_dir);
-        assert!(prompt.contains(&format!("`{expected_id}`")));
-        assert!(prompt.contains(&format!("`task-archive/{expected_id}")));
-    }
-
-    #[test]
     fn test_explore_mode_reuses_snapshotted_taskmd_id_after_file_creation() {
         let temp = TempDir::new().unwrap();
         let tasks_dir = temp.path().join("tasks");
@@ -1316,9 +1252,7 @@ mod tests {
         )
         .unwrap();
 
-        let hinted_id = snapshot_next_taskmd_id_hint(temp.path(), "tasks")
-            .expect("taskmd marker should produce a hint")
-            .to_string();
+        let hinted_id = taskmd_core::ids::next_id(&tasks_dir);
         let mode = ModeContext::Explore {
             next_taskmd_id_hint: Some(hinted_id.clone()),
         };

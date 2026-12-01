@@ -24,11 +24,10 @@ pub struct CreateConversationRequest {
     /// Non-image files already stored by the server-side attachment pipeline.
     #[serde(default)]
     pub files: Vec<FileAttachment>,
-    /// Conversation mode: "managed" for Explore/Work lifecycle, omit or "direct" for full access.
-    /// "managed" requires a git repository.
+    /// Omit or "direct"; every other value is refused.
     #[serde(default)]
     pub mode: Option<String>,
-    /// Desired base branch for Managed mode. If None, uses currently checked-out branch.
+    /// Recorded on the conversation as its base branch; nothing is checked out.
     #[serde(default)]
     pub base_branch: Option<String>,
     #[serde(default)]

@@ -1809,7 +1809,7 @@ export const api = {
     model: string,
     effort?: ModelEffort | null,
     images: ImageData[] = [],
-    mode?: 'direct' | 'managed' | 'branch' | 'auto',
+    mode?: 'direct',
     baseBranch?: string | null,
     seedParentId?: string | null,
     seedLabel?: string | null,

@@ -1,8 +1,5 @@
-//! Consolidated git operations for worktree management.
-//!
-//! Previously scattered across `api::handlers` and `runtime::executor`,
-//! these functions implement the fetch + materialize + worktree-create
-//! pipeline used by Branch mode, Managed mode, and task approval.
+//! Shared git operations: bounded command runners, diff capture, and worktree
+//! registration helpers.
 
 use std::path::Path;
 
@@ -44,35 +41,6 @@ pub(crate) struct CappedStdout {
     /// than `hard_limit` bytes will set this; the truncation indicator
     /// in the UI should treat `total_bytes` as a lower bound.
     pub saturated: bool,
-}
-
-/// Unified error type for git operations.
-#[derive(Debug)]
-pub(crate) enum GitOpError {
-    /// Git command failed.
-    Git(String),
-    /// Branch not found locally or at origin.
-    BranchNotFound(String),
-    /// Filesystem error.
-    Io(String),
-}
-
-impl std::fmt::Display for GitOpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Git(msg) => write!(f, "git error: {msg}"),
-            Self::BranchNotFound(branch) => {
-                write!(f, "branch '{branch}' not found locally or at origin")
-            }
-            Self::Io(msg) => write!(f, "IO error: {msg}"),
-        }
-    }
-}
-
-impl From<GitOpError> for String {
-    fn from(e: GitOpError) -> Self {
-        e.to_string()
-    }
 }
 
 /// Run a git command in the given directory, returning stdout on success or an error message.
@@ -508,92 +476,12 @@ pub(crate) fn run_git_capped(
     })
 }
 
-/// Fetch a single branch from origin and ensure a local ref exists.
-///
-/// Best-effort: network failure is non-fatal (uses local ref).
-/// Creates a local tracking branch if only a remote ref exists.
-/// Fast-forwards the local ref if behind the remote.
-pub(crate) fn materialize_branch(cwd: &Path, branch_name: &str) -> Result<(), GitOpError> {
-    // 1. Single-branch fetch (best-effort, REQ-PROJ-022)
-    let refspec = format!("refs/heads/{branch_name}:refs/remotes/origin/{branch_name}");
-    if let Err(e) = run_git(cwd, &["fetch", "origin", &refspec]) {
-        tracing::debug!(
-            branch = %branch_name,
-            error = %e,
-            "Single-branch fetch failed (non-fatal, using local ref)"
-        );
-    }
-
-    // 2. Check local / remote ref existence
-    let has_local = run_git(cwd, &["rev-parse", "--verify", branch_name]).is_ok();
-    let remote_ref = format!("origin/{branch_name}");
-    let has_remote = run_git(cwd, &["rev-parse", "--verify", &remote_ref]).is_ok();
-
-    if has_local && has_remote {
-        // 3. Fast-forward local to remote tip if possible.
-        let local_sha = run_git(cwd, &["rev-parse", branch_name]).unwrap_or_default();
-        let remote_sha = run_git(cwd, &["rev-parse", &remote_ref]).unwrap_or_default();
-        if local_sha.trim() != remote_sha.trim()
-            && run_git(
-                cwd,
-                &["merge-base", "--is-ancestor", branch_name, &remote_ref],
-            )
-            .is_ok()
-        {
-            if let Some(worktree_path) = find_branch_in_worktree_list(cwd, branch_name) {
-                tracing::debug!(
-                    branch = %branch_name,
-                    worktree = %worktree_path,
-                    "Cannot fast-forward: branch is checked out in a worktree"
-                );
-            } else {
-                let _ = run_git(
-                    cwd,
-                    &[
-                        "update-ref",
-                        &format!("refs/heads/{branch_name}"),
-                        remote_sha.trim(),
-                    ],
-                );
-                tracing::info!(branch = %branch_name, "Fast-forwarded local branch to remote tip");
-            }
-        } else if local_sha.trim() != remote_sha.trim() {
-            tracing::debug!(
-                branch = %branch_name,
-                "Local and remote have diverged; using local ref as-is"
-            );
-        }
-    } else if !has_local && has_remote {
-        // 4. Remote-only: create local tracking branch.
-        run_git(cwd, &["branch", "--track", branch_name, &remote_ref]).map_err(|e| {
-            GitOpError::Git(format!(
-                "Failed to create local branch '{branch_name}' from {remote_ref}: {e}"
-            ))
-        })?;
-        tracing::info!(
-            branch = %branch_name,
-            "Created local tracking branch from remote"
-        );
-    } else if !has_local && !has_remote {
-        // 5. Neither local nor remote: error
-        return Err(GitOpError::BranchNotFound(branch_name.to_string()));
-    }
-    // has_local && !has_remote: local-only branch, use as-is.
-
-    Ok(())
-}
-
 /// Resolve `base_branch` to the freshest available comparator ref.
 ///
 /// Returns `"origin/<base>"` when the remote-tracking ref exists, falling
 /// back to bare `"<base>"` for local-only repos with no remote.
 ///
-/// Diff comparisons in this codebase (abandon snapshot, the conversation
-/// diff endpoint) historically used bare `<base>`. The local ref is only
-/// fast-forwarded at lifecycle events via `materialize_branch`, so bare
-/// `<base>` drifts stale for any task that lives across upstream advances.
-/// Routing all diff-comparison call sites through this helper makes them
-/// prefer the remote-tracking ref when one exists.
+/// A bare local `<base>` can be stale.
 pub(crate) fn effective_base_ref(cwd: &Path, base_branch: &str) -> String {
     crate::git_start::effective_base_ref(cwd, base_branch)
 }
@@ -783,68 +671,6 @@ fn prepare_temp_index(worktree: &Path) -> Option<TempPath> {
     Some(TempPath(temp))
 }
 
-/// Create a git worktree at `.phoenix/worktrees/{conv_id}`.
-///
-/// If `create_branch` is `Some((new_branch, start_point))`, creates a new branch
-/// (`git worktree add -b <new_branch> <path> <start_point>`).
-/// If `None`, checks out the existing `branch_name` (`git worktree add <path> <branch>`).
-pub(crate) fn create_worktree(
-    cwd: &Path,
-    conv_id: &str,
-    branch_name: &str,
-    create_branch: Option<&str>, // start_point for -b mode
-) -> Result<String, GitOpError> {
-    // 1. Create .phoenix/worktrees/ directory
-    let phoenix_dir = cwd.join(".phoenix").join("worktrees");
-    std::fs::create_dir_all(&phoenix_dir)
-        .map_err(|e| GitOpError::Io(format!("Failed to create .phoenix/worktrees/: {e}")))?;
-
-    let worktree_path = phoenix_dir.join(conv_id);
-    let worktree_path_str = worktree_path.to_string_lossy().to_string();
-
-    // 2. git worktree add (with or without -b)
-    if let Some(start_point) = create_branch {
-        run_git(
-            cwd,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                branch_name,
-                // `--` ends option parsing so the positional path and start-point
-                // (the latter caller-influenced) can never be read as flags.
-                "--",
-                &worktree_path_str,
-                start_point,
-            ],
-        )
-        .map_err(|e| {
-            // `git worktree add -b` creates the branch ref before checking out
-            // files. A mid-checkout failure (commonly ENOSPC) rolls back the
-            // worktree dir + admin entry but leaves the branch we created behind.
-            // Roll it back so a retry isn't permanently poisoned by a stale ref.
-            cleanup_failed_worktree(cwd, &worktree_path, Some(branch_name));
-            GitOpError::Git(format!(
-                "Failed to create worktree with new branch '{branch_name}' from '{start_point}': {e}"
-            ))
-        })?;
-    } else {
-        run_git(
-            cwd,
-            &["worktree", "add", "--", &worktree_path_str, branch_name],
-        )
-        .map_err(|e| {
-            // Branch pre-existed; clean only the partial worktree, never the branch.
-            cleanup_failed_worktree(cwd, &worktree_path, None);
-            GitOpError::Git(format!(
-                "Failed to create worktree for branch '{branch_name}': {e}"
-            ))
-        })?;
-    }
-
-    Ok(worktree_path_str)
-}
-
 /// Drop Git's registration of one worktree whose directory is gone. Other
 /// worktrees with missing directories keep theirs: their owner may have moved
 /// or unmounted them. Best-effort.
@@ -870,88 +696,6 @@ pub(crate) fn drop_missing_worktree_registration(repo: &Path, worktree_path: &Pa
     }
 }
 
-/// Best-effort rollback of a partially-created worktree after `git worktree add`
-/// fails. Every step is non-fatal: the original add error is what gets surfaced;
-/// these cleanups only stop the failure from leaving artifacts that poison a retry.
-///
-/// `created_branch` is `Some(name)` only when the caller passed `-b` and thus owns
-/// the branch ref. In the checkout-existing-branch path it is `None` — deleting a
-/// pre-existing branch would be data loss.
-fn cleanup_failed_worktree(cwd: &Path, worktree_path: &Path, created_branch: Option<&str>) {
-    let worktree_path_str = worktree_path.to_string_lossy().to_string();
-
-    // 1. Drop any admin entry + partial dir git registered before it bailed.
-    if let Err(e) = run_git_bounded(
-        cwd,
-        &["worktree", "remove", &worktree_path_str, "--force"],
-        std::time::Duration::from_secs(30),
-    ) {
-        tracing::debug!(
-            error = %e,
-            worktree = %worktree_path_str,
-            "worktree remove during failed-add cleanup failed; trying fs"
-        );
-        if worktree_path.exists() {
-            if let Err(rm_err) = std::fs::remove_dir_all(worktree_path) {
-                tracing::debug!(error = %rm_err, "fs cleanup of partial worktree failed");
-            }
-        }
-        drop_missing_worktree_registration(cwd, worktree_path);
-    }
-
-    // 2. Delete the branch we created, but only if it isn't checked out elsewhere
-    //    (defensive: a failed add means it shouldn't be, but never move a ref a
-    //    worktree owns — see AGENTS.md worktree-safety rule).
-    if let Some(branch) = created_branch {
-        if find_branch_in_worktree_list(cwd, branch).is_some() {
-            tracing::debug!(branch, "leaked-branch cleanup skipped: still checked out");
-            return;
-        }
-        if let Err(e) = run_git(cwd, &["branch", "-D", branch]) {
-            tracing::debug!(
-                error = %e,
-                branch,
-                "leaked-branch cleanup failed (non-fatal)"
-            );
-        }
-    }
-}
-
-/// Check if a branch is already checked out in any worktree.
-/// If so, look up the owning conversation for conflict resolution.
-pub(crate) fn check_branch_conflict(
-    cwd: &Path,
-    db: &crate::db::Database,
-    branch_name: &str,
-) -> Result<(), BranchConflict> {
-    if let Some(existing_path) = find_branch_in_worktree_list(cwd, branch_name) {
-        // Branch is checked out somewhere. Check if it's a Phoenix conversation.
-        if let Some(slug) = find_active_branch_conversation_slug(db, branch_name) {
-            return Err(BranchConflict::PhoenixConversation { slug });
-        }
-        // Not a Phoenix conversation -- checked out in main worktree or external.
-        let location = if existing_path == cwd.to_string_lossy() {
-            "your main working tree".to_string()
-        } else {
-            format!("a worktree at {existing_path}")
-        };
-        return Err(BranchConflict::ExternalCheckout {
-            branch: branch_name.to_string(),
-            location,
-        });
-    }
-    Ok(())
-}
-
-/// Result of a branch conflict check.
-#[derive(Debug)]
-pub(crate) enum BranchConflict {
-    /// Branch is owned by an active Phoenix conversation.
-    PhoenixConversation { slug: String },
-    /// Branch is checked out externally (main worktree or non-Phoenix worktree).
-    ExternalCheckout { branch: String, location: String },
-}
-
 /// Check if a branch is already checked out in any worktree.
 /// Returns the worktree path if found, None if the branch is free.
 /// Uses `git worktree list --porcelain` for structured, reliable detection.
@@ -972,22 +716,6 @@ pub(crate) fn find_branch_in_worktree_list(cwd: &Path, branch_name: &str) -> Opt
         }
     }
     None
-}
-
-/// Look up the slug of a non-terminal conversation that owns this branch.
-/// Runs synchronously (called from a blocking thread).
-pub(crate) fn find_active_branch_conversation_slug(
-    db: &crate::db::Database,
-    branch_name: &str,
-) -> Option<String> {
-    let rt = tokio::runtime::Handle::try_current().ok()?;
-    let convs = rt.block_on(db.get_work_conversations()).ok()?;
-    convs
-        .iter()
-        .find(|c| {
-            c.conv_mode.branch_name().is_some_and(|b| b == branch_name) && !c.state.is_terminal()
-        })
-        .and_then(|c| c.slug.clone())
 }
 
 /// If `path` is inside a Phoenix worktree at `{repo_root}/.phoenix/worktrees/{id}`,
@@ -1058,27 +786,6 @@ mod tests {
         run_git_for_test(dir, &["config", "user.email", "probe@test"]).unwrap();
         run_git_for_test(dir, &["config", "user.name", "probe"]).unwrap();
         run_git_for_test(dir, &["commit", "--allow-empty", "-q", "-m", "init"]).unwrap();
-    }
-
-    fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
-        std::fs::write(dir.join(name), content).unwrap();
-        run_git_for_test(dir, &["add", name]).unwrap();
-        run_git_for_test(dir, &["commit", "-q", "-m", message]).unwrap();
-    }
-
-    fn clone_repo(source: &Path, dest: &Path) {
-        run_git_for_test(
-            std::env::current_dir().unwrap().as_path(),
-            &[
-                "clone",
-                "--quiet",
-                source.to_str().unwrap(),
-                dest.to_str().unwrap(),
-            ],
-        )
-        .unwrap();
-        run_git_for_test(dest, &["config", "user.email", "probe@test"]).unwrap();
-        run_git_for_test(dest, &["config", "user.name", "probe"]).unwrap();
     }
 
     #[test]
@@ -1168,200 +875,6 @@ mod tests {
         run_git(clone.path(), &["config", "user.name", "probe"]).unwrap();
 
         assert_eq!(effective_base_ref(clone.path(), "main"), "origin/main");
-    }
-
-    #[test]
-    fn materialize_branch_does_not_move_branch_checked_out_in_main_worktree() {
-        let upstream = TempDir::new().unwrap();
-        init_repo(upstream.path());
-
-        let clone = TempDir::new().unwrap();
-        clone_repo(upstream.path(), clone.path());
-        let original_main = run_git(clone.path(), &["rev-parse", "main"]).unwrap();
-
-        run_git(clone.path(), &["branch", "task-pending-test", "main"]).unwrap();
-        let pending_worktree = TempDir::new().unwrap();
-        run_git(
-            clone.path(),
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                pending_worktree.path().to_str().unwrap(),
-                "task-pending-test",
-            ],
-        )
-        .unwrap();
-
-        commit_file(
-            upstream.path(),
-            "upstream.txt",
-            "new upstream content\n",
-            "advance main",
-        );
-        let advanced_main = run_git(upstream.path(), &["rev-parse", "main"]).unwrap();
-
-        materialize_branch(pending_worktree.path(), "main").unwrap();
-
-        assert_eq!(
-            run_git(clone.path(), &["rev-parse", "origin/main"]).unwrap(),
-            advanced_main
-        );
-        assert_eq!(
-            run_git(clone.path(), &["rev-parse", "main"]).unwrap(),
-            original_main
-        );
-        assert_eq!(
-            run_git(clone.path(), &["status", "--porcelain"]).unwrap(),
-            ""
-        );
-    }
-
-    #[test]
-    fn materialize_branch_does_not_move_branch_checked_out_in_other_worktree() {
-        let upstream = TempDir::new().unwrap();
-        init_repo(upstream.path());
-        run_git(upstream.path(), &["checkout", "-q", "-b", "feature"]).unwrap();
-        commit_file(
-            upstream.path(),
-            "feature.txt",
-            "old feature content\n",
-            "create feature",
-        );
-        let original_feature = run_git(upstream.path(), &["rev-parse", "feature"]).unwrap();
-        run_git(upstream.path(), &["checkout", "-q", "main"]).unwrap();
-
-        let clone = TempDir::new().unwrap();
-        clone_repo(upstream.path(), clone.path());
-        run_git(clone.path(), &["branch", "feature", &original_feature]).unwrap();
-        let feature_worktree = TempDir::new().unwrap();
-        run_git(
-            clone.path(),
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                feature_worktree.path().to_str().unwrap(),
-                "feature",
-            ],
-        )
-        .unwrap();
-
-        run_git(upstream.path(), &["checkout", "-q", "feature"]).unwrap();
-        commit_file(
-            upstream.path(),
-            "feature.txt",
-            "new feature content\n",
-            "advance feature",
-        );
-        let advanced_feature = run_git(upstream.path(), &["rev-parse", "feature"]).unwrap();
-
-        materialize_branch(clone.path(), "feature").unwrap();
-
-        assert_eq!(
-            run_git(clone.path(), &["rev-parse", "origin/feature"]).unwrap(),
-            advanced_feature
-        );
-        assert_eq!(
-            run_git(clone.path(), &["rev-parse", "feature"]).unwrap(),
-            original_feature
-        );
-        assert_eq!(
-            run_git(feature_worktree.path(), &["status", "--porcelain"]).unwrap(),
-            ""
-        );
-    }
-
-    fn branch_exists(dir: &Path, branch: &str) -> bool {
-        run_git(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{branch}"),
-            ],
-        )
-        .is_ok()
-    }
-
-    #[test]
-    fn cleanup_failed_worktree_deletes_branch_we_created() {
-        // Models the leak: `git worktree add -b` made the branch, then checkout
-        // failed and git rolled back the dir/admin entry. The branch must go.
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        run_git(tmp.path(), &["branch", "task-pending-deadbeef", "main"]).unwrap();
-        assert!(branch_exists(tmp.path(), "task-pending-deadbeef"));
-
-        let phantom = tmp.path().join(".phoenix/worktrees/deadbeef");
-        cleanup_failed_worktree(tmp.path(), &phantom, Some("task-pending-deadbeef"));
-
-        assert!(!branch_exists(tmp.path(), "task-pending-deadbeef"));
-    }
-
-    #[test]
-    fn cleanup_failed_worktree_preserves_preexisting_branch() {
-        // Checkout-existing-branch path passes None: the branch predates us and
-        // must survive a failed add — deleting it would be data loss.
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        run_git(tmp.path(), &["branch", "existing-feature", "main"]).unwrap();
-
-        let phantom = tmp.path().join(".phoenix/worktrees/cafe");
-        cleanup_failed_worktree(tmp.path(), &phantom, None);
-
-        assert!(branch_exists(tmp.path(), "existing-feature"));
-    }
-
-    #[test]
-    fn cleanup_failed_worktree_spares_branch_checked_out_elsewhere() {
-        // Safety guard: never delete a ref a live worktree owns, even if asked.
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        run_git(tmp.path(), &["branch", "task-pending-live", "main"]).unwrap();
-        let live_wt = TempDir::new().unwrap();
-        run_git(
-            tmp.path(),
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                live_wt.path().to_str().unwrap(),
-                "task-pending-live",
-            ],
-        )
-        .unwrap();
-
-        let phantom = tmp.path().join(".phoenix/worktrees/other");
-        cleanup_failed_worktree(tmp.path(), &phantom, Some("task-pending-live"));
-
-        assert!(branch_exists(tmp.path(), "task-pending-live"));
-    }
-
-    #[test]
-    fn create_worktree_failure_leaves_no_leaked_branch() {
-        // End-to-end: force `git worktree add -b` to fail by pre-creating a
-        // colliding child path, then assert no `task-pending-*` ref survives.
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        commit_file(tmp.path(), "tracked.txt", "content\n", "add tracked file");
-
-        // Occupy the worktree target with a non-empty dir so `add` aborts.
-        let conv_id = "feedface-0000-0000-0000-000000000000";
-        let target = tmp.path().join(".phoenix/worktrees").join(conv_id);
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("squatter"), "blocks the add\n").unwrap();
-
-        let res = create_worktree(tmp.path(), conv_id, "task-pending-feedface", Some("main"));
-        assert!(res.is_err(), "add into a non-empty dir should fail");
-
-        let branches = run_git(tmp.path(), &["branch", "--list", "task-pending-*"]).unwrap();
-        assert_eq!(
-            branches.trim(),
-            "",
-            "no task-pending branch may leak: {branches:?}"
-        );
     }
 
     #[test]
@@ -1561,18 +1074,6 @@ mod tests {
     }
 
     #[test]
-    fn create_worktree_leaves_gitignore_and_index_alone() {
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        create_worktree(tmp.path(), "conv-ignore", "feature-ignore", Some("main")).unwrap();
-        assert!(!tmp.path().join(".gitignore").exists());
-        assert!(run_git(tmp.path(), &["diff", "--cached", "--name-only"])
-            .unwrap()
-            .trim()
-            .is_empty());
-    }
-
-    #[test]
     fn dropping_one_missing_registration_keeps_the_others() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
@@ -1664,168 +1165,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find_branch_in_worktree_list(tmp.path(), "feature-2"), None);
-    }
-
-    // ---- check_branch_conflict: the branch-collision gate ----
-    //
-    // `check_branch_conflict` resolves a Phoenix-owner lookup via
-    // `Handle::block_on`, so it must run on a blocking thread, not an async
-    // worker — hence `spawn_blocking` under a multi-thread runtime.
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn check_branch_conflict_ok_when_branch_is_free() {
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        run_git(tmp.path(), &["branch", "feature", "main"]).unwrap();
-        let db = crate::db::Database::open_in_memory().await.unwrap();
-        let cwd = tmp.path().to_path_buf();
-
-        let result =
-            tokio::task::spawn_blocking(move || check_branch_conflict(&cwd, &db, "feature"))
-                .await
-                .unwrap();
-        assert!(
-            result.is_ok(),
-            "a free branch must not conflict: {result:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn check_branch_conflict_flags_external_checkout() {
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        run_git(tmp.path(), &["branch", "feature", "main"]).unwrap();
-        let wt = TempDir::new().unwrap();
-        run_git(
-            tmp.path(),
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                wt.path().to_str().unwrap(),
-                "feature",
-            ],
-        )
-        .unwrap();
-        // Empty DB: no Phoenix conversation owns the branch, so a checkout that
-        // exists on disk must classify as an external (non-Phoenix) checkout.
-        let db = crate::db::Database::open_in_memory().await.unwrap();
-        let cwd = tmp.path().to_path_buf();
-
-        let result =
-            tokio::task::spawn_blocking(move || check_branch_conflict(&cwd, &db, "feature"))
-                .await
-                .unwrap();
-        match result {
-            Err(BranchConflict::ExternalCheckout { branch, .. }) => assert_eq!(branch, "feature"),
-            other => panic!("expected ExternalCheckout, got {other:?}"),
-        }
-    }
-
-    // ---- materialize_branch: local/remote reconciliation ----
-
-    #[test]
-    fn materialize_branch_keeps_local_when_diverged_from_remote() {
-        let upstream = TempDir::new().unwrap();
-        init_repo(upstream.path());
-        let clone = TempDir::new().unwrap();
-        clone_repo(upstream.path(), clone.path());
-
-        // Local `feature` gains its own commit.
-        run_git(
-            clone.path(),
-            &["checkout", "--quiet", "-b", "feature", "main"],
-        )
-        .unwrap();
-        commit_file(clone.path(), "local.txt", "L", "local-only");
-        let local_sha = run_git(clone.path(), &["rev-parse", "feature"]).unwrap();
-        run_git(clone.path(), &["checkout", "--quiet", "main"]).unwrap();
-
-        // Upstream `feature` gains a *different* commit → the two diverge.
-        run_git(
-            upstream.path(),
-            &["checkout", "--quiet", "-b", "feature", "main"],
-        )
-        .unwrap();
-        commit_file(upstream.path(), "remote.txt", "R", "remote-only");
-        run_git(upstream.path(), &["checkout", "--quiet", "main"]).unwrap();
-
-        materialize_branch(clone.path(), "feature").unwrap();
-
-        // Diverged history must never be force-moved; local ref stays put.
-        let after = run_git(clone.path(), &["rev-parse", "feature"]).unwrap();
-        assert_eq!(
-            after.trim(),
-            local_sha.trim(),
-            "a diverged local branch must not be moved"
-        );
-    }
-
-    #[test]
-    fn materialize_branch_fast_forwards_local_to_remote_tip() {
-        let upstream = TempDir::new().unwrap();
-        init_repo(upstream.path());
-        let clone = TempDir::new().unwrap();
-        clone_repo(upstream.path(), clone.path());
-
-        // Local `feature` sits at `main`; upstream `feature` is one commit ahead.
-        run_git(clone.path(), &["branch", "feature", "main"]).unwrap();
-        run_git(
-            upstream.path(),
-            &["checkout", "--quiet", "-b", "feature", "main"],
-        )
-        .unwrap();
-        commit_file(upstream.path(), "ahead.txt", "R", "remote ahead");
-        let remote_sha = run_git(upstream.path(), &["rev-parse", "feature"]).unwrap();
-        run_git(upstream.path(), &["checkout", "--quiet", "main"]).unwrap();
-
-        materialize_branch(clone.path(), "feature").unwrap();
-
-        // `feature` is checked out nowhere, so it fast-forwards to the remote tip.
-        let after = run_git(clone.path(), &["rev-parse", "feature"]).unwrap();
-        assert_eq!(
-            after.trim(),
-            remote_sha.trim(),
-            "an ancestor local branch must fast-forward to the remote tip"
-        );
-    }
-
-    #[test]
-    fn materialize_branch_creates_local_tracking_branch_when_remote_only() {
-        let upstream = TempDir::new().unwrap();
-        init_repo(upstream.path());
-        run_git(
-            upstream.path(),
-            &["checkout", "--quiet", "-b", "feature", "main"],
-        )
-        .unwrap();
-        commit_file(upstream.path(), "r.txt", "R", "remote feature");
-        run_git(upstream.path(), &["checkout", "--quiet", "main"]).unwrap();
-
-        let clone = TempDir::new().unwrap();
-        clone_repo(upstream.path(), clone.path());
-        assert!(
-            run_git(clone.path(), &["rev-parse", "--verify", "feature"]).is_err(),
-            "precondition: clone has no local `feature`"
-        );
-
-        materialize_branch(clone.path(), "feature").unwrap();
-
-        assert!(
-            run_git(clone.path(), &["rev-parse", "--verify", "feature"]).is_ok(),
-            "a remote-only branch must be materialized as a local tracking branch"
-        );
-    }
-
-    #[test]
-    fn materialize_branch_errors_when_branch_absent_everywhere() {
-        let tmp = TempDir::new().unwrap();
-        init_repo(tmp.path());
-        let err = materialize_branch(tmp.path(), "ghost").unwrap_err();
-        assert!(
-            matches!(err, GitOpError::BranchNotFound(ref b) if b == "ghost"),
-            "got {err:?}"
-        );
     }
 }
 

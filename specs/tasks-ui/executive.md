@@ -10,13 +10,13 @@ The task system itself — the `tasks/<NNNNN>-pX-status--slug.md` filename gramm
 - Seeing the tasks tracked for this conversation's repo without leaving the page
 - Recognising the task this conversation is working on, if any
 - Drilling into a task's content and metadata
-- Starting work on a task as a seeded sub-conversation
+- Starting work on a task from New conversation, prefilled
 - Navigating between a task and the conversation that's working on it
 - Deferring task loading until I actually look (don't pay the cost on every conversation mount)
 
 **Owned by other specs:**
 - `AGENTS.md` — the task file format (`NNNNN-pX-status--slug.md`), the `taskmd` CLI, the `./dev.py tasks` workflow, the priority/status enums
-- `specs/seeded-conversations/` — the "Start working" hand-off (REQ-SEED-001..004 cover the seeded conversation + draft prefill)
+- `specs/conversation-creation/` — the "Start working" hand-off prefills ordinary creation
 - `specs/conversation-ui/` — the parent layout that hosts the Tasks panel
 - `specs/projects/` — the conversation/branch lifecycle that "Go to conversation" navigates into
 
@@ -32,7 +32,7 @@ The agent and I both work against the `tasks/` directory: the agent creates and 
 | **REQ-TASKS-UI-002:** Tasks Grouped by Status with Active/Closed Distinction | ✅ Complete | `:15-22` (status order), `:32` (terminal-status set), `:67-77` (group + sort), `:114-172` (per-group render with terminal-collapsed-by-default) |
 | **REQ-TASKS-UI-003:** Recognize My Current Task at a Glance | ✅ Complete | `:135` (currentTaskId match), `:142,152` (highlight + "current" badge) |
 | **REQ-TASKS-UI-004:** Open a Task's Full Details | ✅ Complete | `:145` (onTaskClick) wires into `TaskViewer.tsx:114-190` (status + priority + slug + filename + raw content with frontmatter stripped) |
-| **REQ-TASKS-UI-005:** Start Working on a Task as a Seeded Sub-Conversation | ✅ Complete | `TaskViewer.tsx:79-112` (seeded-conversation creation), `:202-215` (prompt builder); cross-references `specs/seeded-conversations/` REQ-SEED-001..004 |
+| **REQ-TASKS-UI-005:** Start Working on a Task from New Conversation | Implemented | `TaskViewer.tsx` (`handleStartWork`, `buildTaskPrompt`), `ui/src/newConversationDraft.ts` |
 | **REQ-TASKS-UI-006:** Navigate Between a Task and Its Conversation | ✅ Complete | `TasksPanel.tsx:153-164` (→ button on task row when `conversation_slug` is present), `TaskViewer.tsx:162-172` ("Go to conversation" link) |
 | **REQ-TASKS-UI-007:** Pay the Full-List Cost Only When I Look | ✅ Complete | `TasksPanel.tsx` clears both counts and `tasks` on `conversationId` change so nothing bleeds across navigation; the full-list load effect is gated on `expanded` (the slug-mapping read is paid only on expand), while the lightweight `getConversationTaskCount` feeds the collapsed header; both paths render through the shared `taskCountsLabel` so the header reads identically |
 
@@ -40,11 +40,11 @@ The agent and I both work against the `tasks/` directory: the agent creates and 
 
 ## Behavioural Specification
 
-No Allium spec — the panel and viewer are read-mostly views with local UI state (expanded/collapsed group, loading flag, seed-in-flight) and no meaningful state machine. The "Start working" flow has lifecycle, but it's owned by `specs/seeded-conversations/` (REQ-SEED-001 through -004); this spec just describes the trigger.
+No Allium spec — the panel and viewer are read-mostly views with local UI state (expanded/collapsed group, loading flag, replace confirmation) and no meaningful state machine. "Start working" creates nothing; the conversation lifecycle starts in `specs/conversation-creation/` when the user submits.
 
 ## Cross-Spec Cross-References
 
 - `AGENTS.md`: the task file grammar, `taskmd new` CLI, status/priority enums, `./dev.py tasks fix/validate`. The Tasks panel reads what `taskmd` writes — never the other way around.
-- `specs/seeded-conversations/`: the "Start working" button hands off via the same seeded-conversation mechanism the terminal panel's "Let Phoenix set this up" CTA uses (REQ-TPANEL-009). Failures in seed creation surface inline as `seedError` in the TaskViewer header (`TaskViewer.tsx:35,108-111,136-138`).
+- `specs/conversation-creation/`: the "Start working" button prefills New conversation; ordinary creation does the rest. A refusal to prefill surfaces inline above the task body.
 - `specs/conversation-ui/`: the Tasks panel sits inside the conversation page's right-rail / settings area. Layout is owned there; this spec governs the panel's content.
 - `specs/projects/`: the `conversation_slug` field on a task entry comes from the project/conversation linkage layer; clicking through navigates via standard React Router.
