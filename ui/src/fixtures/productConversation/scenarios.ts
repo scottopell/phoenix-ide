@@ -61,7 +61,6 @@ function segment(
 function makeSnapshot(overrides: Partial<ProductConversationSnapshotView> = {}): ProductConversationSnapshotView {
   const snapshot: ProductConversationSnapshotView = {
     product_conversation_id: 'pc-product-alpha',
-    close: null,
     boundaries: [],
     latest_opening: { status: 'none' },
     canonical_route: '/product-conversations/pc-product-alpha',

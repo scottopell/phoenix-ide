@@ -323,7 +323,7 @@ export function WorkControlBar({
       void api.getProductConversationSnapshot(conversationId)
         .then((snapshot) => {
           if (!cancelled && request === closeSnapshotRequestRef.current) {
-            setCloseSnapshot(snapshot.close ? snapshot : null);
+            setCloseSnapshot(snapshot);
           }
         })
         .catch(() => undefined);
