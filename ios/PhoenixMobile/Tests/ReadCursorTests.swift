@@ -302,34 +302,56 @@ final class ReadCursorTests: XCTestCase {
 
     // MARK: Replacing the path (a notification tap)
 
-    func testReplacingThePathAtEqualDepthAcknowledgesTheNewConversation() async throws {
-        server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
-        try makeModel()
-        await model.refreshList()
-        try await open("A")
-        await assertAcknowledgedOnce("product-A")
-        server.forgetAdvances()
-        screen.path = ["B"]
-        await eventually("B was acknowledged") { self.server.advances.contains("product-B acknowledged") }
-        await settle()
-        XCTAssertFalse(server.advances.contains { $0.hasPrefix("product-A") })
-    }
-
-    func testReplacingThePathAtEqualDepthGivesTheViewNewState() async throws {
+    /// The app's own list and destinations, opened the way a notification tap does.
+    private func showApp() throws {
         screen = Screen()
-        let recorder = StateRecorder()
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: ProbeHost(screen: screen, recorder: recorder))
+        window.rootViewController = UIHostingController(
+            rootView: ConversationListView().environment(model).environment(\.scenePhase, .active))
         window.makeKeyAndVisible()
         self.window = window
-        screen.path = ["A"]
-        await eventually("A was shown") { recorder.states["A"] != nil }
+    }
+
+    private func tapNotification(for row: String) async throws {
+        model.pendingOpenConversationId = row
+        let session = try XCTUnwrap(model.session(for: row))
+        await eventually("\(row) is shown") { session.showsLatest }
+    }
+
+    private func textViews(in view: UIView) -> [UITextView] {
+        (view as? UITextView).map { [$0] } ?? view.subviews.flatMap { textViews(in: $0) }
+    }
+
+    func testANotificationTapOverAnOpenConversationAcknowledgesTheNewOne() async throws {
+        server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
+        try makeModel()
+        await model.refreshList()
+        try showApp()
+        try await tapNotification(for: "A")
+        await assertAcknowledgedOnce("product-A")
+        server.forgetAdvances()
+        try await tapNotification(for: "B")
+        await assertAcknowledgedOnce("product-B")
+        XCTAssertEqual(model.session(for: "A")?.showsLatest, false, "A's stream must not stay open")
+    }
+
+    func testANotificationTapOverAnOpenConversationLeavesItsDraftBehind() async throws {
+        server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
+        try makeModel()
+        await model.refreshList()
+        try showApp()
+        try await tapNotification(for: "A")
+        await eventually("A's composer") { !self.textViews(in: self.window!).isEmpty }
+        let composer = try XCTUnwrap(textViews(in: try XCTUnwrap(window)).first)
+        composer.becomeFirstResponder()
+        composer.insertText("for A only")
         await settle()
-        screen.path = ["B"]
-        await eventually("B was shown") { recorder.states["B"] != nil }
-        XCTAssertNotEqual(recorder.states["A"], recorder.states["B"])
+        XCTAssertEqual(textViews(in: try XCTUnwrap(window)).map(\.text), ["for A only"])
+        try await tapNotification(for: "B")
+        await settle()
+        XCTAssertEqual(textViews(in: try XCTUnwrap(window)).map(\.text), [""])
     }
 
     // MARK: The cursor alone
@@ -465,37 +487,11 @@ private struct Host: View {
     var body: some View {
         NavigationStack(path: $screen.path) {
             Text("list").navigationDestination(for: String.self) { row in
-                if let session = model.session(for: row) { ConversationView(session: session) }
+                if let session = model.session(for: row) { ConversationView(session: session).id(row) }
             }
         }
         .environment(model)
         .environment(\.scenePhase, screen.phase)
-    }
-}
-
-@MainActor
-private final class StateRecorder {
-    var states: [String: UUID] = [:]
-}
-
-private struct ProbeHost: View {
-    @Bindable var screen: Screen
-    let recorder: StateRecorder
-
-    var body: some View {
-        NavigationStack(path: $screen.path) {
-            Text("list").navigationDestination(for: String.self) { Probe(row: $0, recorder: recorder) }
-        }
-    }
-}
-
-private struct Probe: View {
-    let row: String
-    let recorder: StateRecorder
-    @State private var state = UUID()
-
-    var body: some View {
-        Text(row).onChange(of: row, initial: true) { recorder.states[row] = state }
     }
 }
 
