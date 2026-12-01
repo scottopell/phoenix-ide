@@ -161,6 +161,10 @@ struct ConversationTranscriptView: View {
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
 
+    private var queuedIds: [String] {
+        outboxSession?.outbox.visibleEntries.map(\.localId) ?? []
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -171,7 +175,8 @@ struct ConversationTranscriptView: View {
                     }
                     if !streamingText.isEmpty {
                         StreamingBubble(text: streamingText, requestID: streamingRequestId) {
-                            proxy.scrollTo("bottom", anchor: .bottom)
+                            // Not past the reply to what is queued below it.
+                            proxy.scrollTo(queuedIds.isEmpty ? "bottom" : "streaming", anchor: .bottom)
                         }
                         .id("streaming")
                     }
@@ -186,6 +191,12 @@ struct ConversationTranscriptView: View {
             .defaultScrollAnchor(.bottom)
             .onChange(of: messages.count) {
                 withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            // Entries are made on this device only, so a new last one was just sent.
+            .onChange(of: queuedIds) { old, new in
+                if let sent = new.last, !old.contains(sent) {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }

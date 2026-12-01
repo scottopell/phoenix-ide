@@ -30,7 +30,7 @@ function recoveryStatusLabel(status: string): string {
     case 'claimed': return 'Starting';
     case 'retry_scheduled': return 'Retrying';
     case 'cancelling': return 'Cancelling';
-    case 'deletion_pending': return 'Deleting';
+    case 'deletion_pending': return 'Discarding';
     case 'cleanup_ambiguous': return 'Cleanup needs attention';
     case 'failed': return 'Failed';
     case 'cancelled': return 'Cancelled';
@@ -44,7 +44,7 @@ function recoveryActionLabel(action: ProductConversationCreationAllowedActionVie
   switch (action) {
     case 'cancel': return 'Cancel';
     case 'retry_delivery': return 'Retry';
-    case 'delete': return 'Delete';
+    case 'delete': return 'Discard';
     case 'start_over': return 'Start over';
   }
 }

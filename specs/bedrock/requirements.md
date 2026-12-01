@@ -1425,24 +1425,25 @@ AND SHALL render that Follow-up relationship visibly from the source conversatio
 
 ---
 
-### REQ-BED-031B: Permanent Delete Removes Only the Conversation Aggregate and Is Idempotent
+### REQ-BED-031B: An Established Conversation Has No Permanent Delete
 
-WHEN the user permanently deletes a History conversation
-THE SYSTEM SHALL remove the complete ProductConversation aggregate that is solely owned by that History conversation, including every transcript row in that aggregate plus every solely-owned normalized child row required by that aggregate
-AND SHALL explicitly delete solely-owned lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows for that aggregate rather than relying on an unspecified catch-all such as "messages deleted"
-AND SHALL preserve typed tombstone-grade source identity needed by surviving provenance consumers
-AND SHALL NOT cascade the deletion into related but separately-owned conversations, branches, or pull requests
+THE SYSTEM SHALL NOT provide a user, API, or offline-queue action that permanently deletes a conversation whose creation finished
 
-WHEN source relations on surviving conversations still point to the deleted conversation
-THE SYSTEM SHALL preserve tombstone-grade source root identity and deleted status sufficient for later UI and retrieval surfaces to distinguish **Deleted source** from an absent or never-recorded source
+WHEN a client requests deletion of a conversation
+WHERE its creation never finished (provisioning, failed, or cancelled)
+THE SYSTEM SHALL discard it through the creation compensation of REQ-DWF-CREATE-004
 
-WHEN conversation content has been removed by permanent Delete
-THE SYSTEM SHALL remove the corresponding FTS/index rows in the same delete path or a deterministic reconciliation path before deleted content can surface again
+WHEN a client requests deletion of any other conversation
+THE SYSTEM SHALL refuse with a client error that says Delete was removed and that closed conversations stay in History
+AND SHALL leave the conversation, its transcripts, and its resources unchanged
 
-WHEN the same permanent Delete request is retried after the aggregate has already been removed
-THE SYSTEM SHALL treat the operation as idempotent success rather than recreating work, failing because rows are already gone, or cascading into unrelated records
+WHEN source relations on surviving conversations point to a conversation that no longer exists
+THE SYSTEM SHALL preserve tombstone-grade source root identity and deleted status sufficient for UI and retrieval surfaces to distinguish **Deleted source** from an absent or never-recorded source
 
-**Rationale:** Permanent Delete is about one conversation aggregate and its solely-owned data, not about erasing every related object in the repository or navigation graph. Tombstone-grade source identity preserves truthful surviving provenance.
+WHEN the stored content of a conversation is removed
+THE SYSTEM SHALL remove the corresponding FTS/index rows in the same path or a deterministic reconciliation path before that content can surface again
+
+**Rationale:** Close is the one way an established conversation ends, and History keeps its transcript. A second, irreversible exit needs its own cleanup, ordering, and recovery rules for little benefit. Discard exists because an unfinished creation has nothing to close.
 
 ---
 
@@ -1485,93 +1486,43 @@ THE `propose_task` tool SHALL be available as follows:
 
 ---
 
-### REQ-BED-032: Conversation Terminal-Transition Cascade
+### REQ-BED-032: Sub-Agent Terminal Resource Cleanup
 
+WHEN a sub-agent reaches a terminal state
+THE SYSTEM SHALL invoke the following cleanup directly, in order, each step honoring any
+other live owner of the same `WorkScope`:
+1. Bash handles: kill live handles and drop in-memory tombstones (REQ-BASH-006, REQ-BASH-WS-002)
+2. tmux: run `tmux kill-server` against the scope's socket, unlink the socket
+   file, and remove the registry entry (REQ-TMUX-007, REQ-TMUX-WS-002)
+3. Terminal: tear down the scope's terminal (REQ-TERM-WS-001)
+4. Browser: drop the scope's Chrome session (REQ-BROWSER-WS-003)
 
-Permanent Delete is the only terminal transition this requirement owns directly. Close-to-History resource retirement is specified by REQ-BED-029 plus `specs/work-lifecycle/requirements.md`; it is not a parallel hard-delete path.
+THE SYSTEM SHALL NOT remove a worktree, Git worktree registration, or branch in this cleanup
 
-WHEN a permanent Delete request targets a History conversation
-THE SYSTEM SHALL run the hard-delete resource-cleanup cascade, which performs the
-following sequence of direct calls in order:
-1. Reject if the conversation is still busy or otherwise not yet eligible for permanent Delete
-2. `cascade_bash_on_delete(conversation)` — kills live bash handles for
-   the conversation and drops in-memory tombstones (REQ-BASH-006)
-3. `cascade_tmux_on_delete(work_scope, inheritor_scope)` — runs
-   `tmux kill-server` against the scope's socket, unlinks the socket
-   file, removes the registry entry, unless another still-live owner retains
-   the same `WorkScope` (REQ-TMUX-007, REQ-TMUX-WS-002)
-4. `cascade_projects_on_delete(conversation, inheritor_scope)` —
-   worktree cleanup only when no other live conversation still has the same
-   attached `WorkScope`; hard delete does not create, move, or delete branches
-   as part of cleanup (REQ-PROJ-015)
-5. `cascade_browser_on_delete(work_scope, inheritor_scope)` — drops the
-   Chrome session for the scope unless another still-live owner retains the
-   same `WorkScope` (REQ-BROWSER-WS-003)
-6. `db.delete_product_conversation(product_conversation_id)` — permanent Delete removes the complete History ProductConversation aggregate, including every transcript row plus solely-owned lineage-Q&A, message, tool-call, approval, message/file-attachment, retrieval-chunk, retrieval-locator, and FTS rows, while retaining typed tombstones for surviving provenance links and leaving related but
-   separately-owned conversations, branches, and pull requests untouched
-7. Broadcast `ConversationHardDeleted` for UI consumers
+WHEN a cleanup step fails
+THE SYSTEM SHALL log the failure at WARN level with the process group ids and absolute
+socket paths that survive
+AND continue to the next step
+AND SHALL NOT attempt automatic recovery on a subsequent Phoenix startup
 
-THE handler SHALL invoke each cascade step on its own; there is no
-event bus, no subscriber registration, and no dynamic dispatch. The
-"subscribers first, row last" ordering is a property of the call sequence
-in the handler. Each cascade function reads whatever conversation state
-it needs before the row delete in step 6.
+THE SYSTEM SHALL NOT run this cleanup for UI-only state changes (close-tab, blur, parent
+window closed); long-lived per-scope resources survive those (REQ-TMUX-008,
+REQ-BROWSER-WS-003)
 
-WHEN a cascade step fails (subprocess error, file system error,
-registry-state inconsistency)
-THE SYSTEM SHALL log the failure at WARN level with structured fields
-sufficient for an operator to manually clean up — at minimum the
-process group ids of any surviving processes and the absolute paths
-of any surviving sockets or worktrees
-AND continue to the next cascade step — failing steps SHALL NOT block
-the conversation row deletion
-AND THE SYSTEM SHALL NOT attempt automatic recovery on a subsequent
-Phoenix startup. Orphans created by failed cleanup are the operator's
-problem; reconciliation machinery for hard-delete orphans is
-intentionally out of scope here.
+WHEN an unfinished creation is discarded (REQ-BED-031B)
+THE SYSTEM SHALL emit the `ConversationHardDeleted` SSE wire event for UI consumers; it is
+not a cleanup-dispatch hook
 
-THE SYSTEM SHALL distinguish permanent Delete from UI-only state changes (close-tab, blur, parent window closed — which
-do NOT run the cascade). The latter category exists purely to support
-"close the tab, come back later" — for those, long-lived per-scope
-resources (tmux servers, browser sessions) survive (REQ-TMUX-008
-makes this explicit on the tmux side; REQ-BROWSER-WS-003 on the
-browser side).
+Close-to-History resource retirement is specified by REQ-BED-029 plus
+`specs/work-lifecycle/requirements.md`. History after Close is not reversible in place.
 
-History after Close is NOT reversible in place. Close moves the conversation to History through the separate Close lifecycle; permanent Delete later removes that retained aggregate entirely. There is
-no `unarchive` operation because Archive is not a normative lifecycle concept.
-
-THE `ConversationHardDeleted` SSE wire event (step 7) SHALL be emitted
-exactly once per hard-delete operation, after all cascade steps have
-completed. UI consumers use it to refresh sidebar, navigation, and
-related views. It is NOT a subscriber-dispatch hook for cleanup logic;
-cleanup runs synchronously inside the handler.
-
-**Rationale:** Bash handles live in-process; tmux servers and project
-worktrees live outside Phoenix. Without an explicit hard-delete cascade, deleting a
-conversation aggregate leaves these resources orphaned: the OS-visible processes
-keep running, socket files accumulate in `~/.phoenix-ide/tmux-sockets/`,
-worktrees stay on disk. A direct-call orchestrator in the hard-delete
-handler is the simplest shape that satisfies the cleanup contract — a
-lifecycle-event/subscriber-bus pattern was considered and rejected as
-overengineering for three known callsites in one binary, with no third-
-party subscribers and no plugin system planned. Spec elegance traded
-for an event-bus abstraction Phoenix doesn't otherwise have.
-
-The not-attempting-recovery decision is deliberate. Cascade failures
-should be rare on healthy systems (kill-tree is well-behaved when the
-kernel is responsive; `tmux kill-server` rarely hangs). When they do
-occur, the failure cause (frozen mount, hung tmux server, file system
-error) is also what would prevent automatic recovery from succeeding —
-adding a startup orphan-walker would carry complexity without
-materially improving reliability. Operators who do encounter orphans
-have the WARN-level structured logs to act on.
-
-The not-busy precondition mirrors the Close confirmation contract in
-`specs/work-lifecycle/`. Hard-delete during a live tool execution would race
-the tool's own cleanup code; canceling first is the deterministic order.
-The permissive choice between (a) reject and (b) cancel-first leaves
-that policy to the API layer; the bedrock contract is the not-busy
-postcondition before cascade fires.
+**Rationale:** Bash handles live in-process and tmux servers live outside Phoenix, so a
+finished sub-agent would leave processes and sockets behind. Worktrees can hold work that
+exists nowhere else, so only Close, which inspects before removing, removes those of an
+established conversation (REQ-WL-002b). Direct calls are the simplest shape that satisfies
+the contract; a subscriber bus is unnecessary for a handful of known steps. Automatic
+recovery is out of scope because the cause of a failed step (frozen mount, hung tmux
+server) usually prevents recovery too.
 
 **Dependencies:** REQ-BASH-006 (`specs/bash/`), REQ-TMUX-007
 (`specs/tmux-integration/`), REQ-PROJ-WS-001

@@ -29,8 +29,10 @@ function footnoteNumbers(tree: Root) {
   const inNote = new Map<string, string[]>();
   (function walk(node: Nodes, note: string | null) {
     if (node.type === 'footnoteDefinition') {
-      if (!definitions.has(node.identifier)) definitions.set(node.identifier, node);
-      note = node.identifier;
+      // A repeated definition is not shown, and nothing reaches what it refers to.
+      const first = !definitions.has(node.identifier);
+      if (first) definitions.set(node.identifier, node);
+      note = first ? node.identifier : '';
     }
     if (node.type === 'footnoteReference') {
       const list = note === null ? body : inNote.get(note) ?? [];

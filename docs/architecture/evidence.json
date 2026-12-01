@@ -1,0 +1,1061 @@
+[
+  {
+    "id": "runtime-resources",
+    "title": "Scope-affine runtime resources",
+    "claim": "Conversation runtime state resolves a ResourceScopeKey, and ToolContext carries that scope, effective actor resource authority, frozen tool-search catalog, and the Bash, browser, and tmux registries used by tool execution.",
+    "qualification": "This identifies runtime ownership and access plumbing, not proof that every resource creation or retirement path is correct. Coordinator and unattached runtime cases remain distinct, and browser launches are additionally bound to the Phoenix server process owner for crash/shutdown cleanup. No executed lifecycle coverage is claimed here.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime.rs",
+        "symbol": "conversation_resource_scope"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "ToolContext"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "new_with_resource_scope"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "transport",
+    "title": "Browser / runtime HTTP and event stream",
+    "claim": "The browser reaches the Phoenix server over HTTP; conversation streaming sends an initial projection and subsequent runtime broadcasts through server-sent events.",
+    "qualification": "The arrow identifies the transport boundary, not one endpoint for every operation or an exhaustive delivery guarantee. No executed transport coverage is claimed here.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/api/handlers.rs",
+        "symbol": "stream_conversation"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/sse.rs",
+        "symbol": "sse_stream"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "overview",
+    "title": "Product identity, transcript, and work scope",
+    "claim": "A ProductConversation can span transcript segments; its WorkScope is a separate authority/environment record. Ordinary Git-backed creation allocates a detached worktree, while Direct creation uses an unowned cwd.",
+    "qualification": "The diagram shows the ordinary attached environment, not one scope forever; not every conversation has an allocated filesystem root. Test coverage not established for this aggregate claim.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-core/src/domain/product_conversation.rs",
+        "symbol": "ProductConversation"
+      },
+      {
+        "path": "crates/phoenix-core/src/work_scope.rs",
+        "symbol": "WorkScopeRecord"
+      },
+      {
+        "path": "crates/phoenix-core/src/work_scope.rs",
+        "symbol": "EnvironmentContext"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "continue_conversation_tx"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/conversation-creation/requirements.md",
+        "symbol": "REQ-PROJ-028: Worktree Provisioning Happens at Git-Backed Conversation Creation"
+      },
+      {
+        "path": "specs/work-lifecycle/requirements.md",
+        "symbol": "REQ-PROJ-WS-001: WorkScope Has One Ordinary ProductConversation Owner"
+      }
+    ],
+    "tests": []
+  },
+  {
+    "id": "creation",
+    "title": "Conversation creation and workspace provisioning",
+    "claim": "The creation worker routes Git-backed creation through a pinned checkout and stages an owned worktree; Direct creation does not provision a repository worktree. Ordinary product creation does not require the legacy Project association.",
+    "qualification": "Provisioning ownership markers and published scope identity are distinct records. A linked checkout may store Git administration outside the illustrated worktree. Worktree placement follows the common Git directory anchor, not necessarily the selected linked checkout; deterministic_worktree_path implements this. Creation jobs accept user API, Coordinator/federated native creation, and Slack gateway origins (with Slack gateway routing Direct without Git repository resolution), and initialize automatic context continuation on by default.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/creation_worker.rs",
+        "symbol": "process_claimed_product_creation"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/creation_worker.rs",
+        "symbol": "strict_product_creation_pin"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/creation_worker.rs",
+        "symbol": "write_product_creation_owner_marker"
+      },
+      {
+        "path": "crates/phoenix-db/src/product_creation.rs",
+        "symbol": "ProductCreationOrigin"
+      },
+      {
+        "path": "crates/phoenix-db/src/product_creation.rs",
+        "symbol": "publish_product_creation_atomically"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "insert_work_scope_tx"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/conversation-creation/requirements.md",
+        "symbol": "REQ-CCR-002: Exclusive Provisioning Authority"
+      },
+      {
+        "path": "specs/conversation-creation/requirements.md",
+        "symbol": "REQ-CCR-005A: Immutable Starting Pin Selection"
+      },
+      {
+        "path": "specs/conversation-creation/requirements.md",
+        "symbol": "REQ-CCR-006A: Atomic Publication"
+      }
+    ],
+    "tests": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/creation_worker.rs",
+        "symbol": "direct_product_creation_advances_noop_phases_in_sequence"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/creation_worker.rs",
+        "symbol": "no_origin_does_not_fall_back_to_master"
+      }
+    ]
+  },
+  {
+    "id": "approval",
+    "title": "Task approval and Git effects",
+    "claim": "Approval persists the reviewed task bytes and WorkScope authority in one transaction, then renames a taskmd file to in-progress on a best-effort basis; it performs no other Git operation. Continue keeps the same ProductConversation, WorkScope and files. Compact and continue additionally records an approval continuation request that composes the ordinary same-scope continuation. Approval does not require a Git repository.",
+    "qualification": "No approval path stages, commits, writes ignore configuration, or creates, renames or deletes a branch. A failed task-file rename is non-fatal and reported to the conversation. Approval needs an attached active WorkScope with a filesystem workspace; the separate-environment handoff is not an approval choice. Test anchors corroborate only the behaviors named.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "execute_approve_task"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "apply_approved_task_status"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "promote_approved_task_file"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "approved_task_handoff_pointer"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/task_approval.rs",
+        "symbol": "ReviewedProposal"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "persist_approved_task_authority_inner"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "approved_task_for_continuation"
+      },
+      {
+        "path": "crates/phoenix-db/src/migrations/approval_continuation_requests.sql",
+        "symbol": "approval_continuation_requests"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/bedrock/requirements.md",
+        "symbol": "REQ-PROJ-004: Review and Place an Approved Task"
+      },
+      {
+        "path": "specs/bedrock/requirements.md",
+        "symbol": "REQ-PROJ-007: Git-Backed Write Authority Is Scoped to the Conversation Worktree"
+      },
+      {
+        "path": "specs/adrs/313_task-approval-performs-no-git-operations.md",
+        "symbol": "# ADR-313"
+      },
+      {
+        "path": "specs/adrs/314_task-approval-offers-continue-or-compact-and-continue.md",
+        "symbol": "# ADR-314"
+      }
+    ],
+    "tests": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "initial_approval_leaves_head_branch_and_index_unchanged"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "task_status_failure_keeps_the_approval_and_is_reported"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "approved_compaction_names_the_task_in_its_handoff"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "direct_conversation_outside_a_repository_approves_and_stays_active"
+      }
+    ]
+  },
+  {
+    "id": "continuation",
+    "title": "Same-scope context continuation",
+    "claim": "Context continuation appends a transcript segment to the continuing conversation and retains its product and WorkScope identities; new conversations default to automatic context continuation (ADR-256), approval's Compact and continue admits the successor for its recorded request even when automatic continuation is off, and manual, Coordinator, and federated peer continuations share this same-scope model.",
+    "qualification": "The claim covers same-scope context continuation, not every operation that can attach another scope during the product lifecycle. Existing conversations retain their saved preference and users may opt out.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-core/src/domain/product_conversation.rs",
+        "symbol": "AutoContinueOnContextExhaustion"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "request_continuation"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "commit_continuation_tx"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "continue_conversation_tx"
+      },
+      {
+        "path": "crates/phoenix-ide/src/continuation_service/manual.rs",
+        "symbol": "continue_manual"
+      },
+      {
+        "path": "crates/phoenix-ide/src/continuation_service/native.rs",
+        "symbol": "continue_from_federated_coordinator"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "approved_task_for_continuation"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/bedrock/requirements.md",
+        "symbol": "REQ-BED-019: Context Continuation Threshold"
+      },
+      {
+        "path": "specs/bedrock/requirements.md",
+        "symbol": "REQ-BED-020: Continuation Summary Generation"
+      },
+      {
+        "path": "specs/bedrock/requirements.md",
+        "symbol": "REQ-BED-021: Context Exhausted State"
+      }
+    ],
+    "tests": [
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "test_continue_conversation_work_to_work"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/product_conversation.rs",
+        "symbol": "automatic_continuation_preference_defaults_on_and_converts_explicitly"
+      }
+    ]
+  },
+  {
+    "id": "delegation",
+    "title": "Ordinary sub-agent delegation",
+    "claim": "Ordinary Explore and Work children accept explicit cwd overrides, including relative paths resolved from the parent. Work overrides stay within an allocated parent worktree; Explore overrides may leave it. Explore remains read-only; Work requires writable authority. Native spawn uses a two-phase admission/activation handoff so cancelled unactivated batches reconcile through exact parent fan-in. Accepting a child's submit_result or submit_error records the call's receipt in the same transaction as its terminal state; startup repair (newest round by default) only answers submissions interrupted before acceptance, and restart recovery preserves committed child terminal submissions.",
+    "qualification": "This is current behavior, not the proposed inherit-only design. Coordinator inline agents are a distinct no-filesystem path that rejects cwd overrides. Starting cwd is not a sandbox. Test anchors corroborate only the behaviors named; no full admission/permission coverage is claimed.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "start_selected_spawn_agents_tool"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "start_spawn_agents_tool_from_selection"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor/native_spawn.rs",
+        "symbol": "NativeSpawnHandoff"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/native_spawn.rs",
+        "symbol": "close_native_spawn_batch"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime.rs",
+        "symbol": "admit_sub_agent_batch"
+      },
+      {
+        "path": "crates/phoenix-db/src/sub_agent_lifecycle.rs",
+        "symbol": "admit_sub_agent_batch_atomically"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "recover_sub_agent_terminal_acknowledgement"
+      },
+      {
+        "path": "crates/phoenix-db/src/sub_agent_lifecycle.rs",
+        "symbol": "record_sub_agent_terminal_with_receipt"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "repair_orphaned_tool_use"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/subagents/requirements.md",
+        "symbol": "REQ-SA-002: Sub-Agent Isolation"
+      },
+      {
+        "path": "specs/subagents/requirements.md",
+        "symbol": "REQ-PROJ-008: Sub-Agent Capabilities Inherit the Parent Workspace Authority"
+      },
+      {
+        "path": "specs/subagents/requirements.md",
+        "symbol": "REQ-SA-011: Spawn Override Defaults and Path Base"
+      }
+    ],
+    "tests": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "relative_cwd_resolves_from_parent_working_directory"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor/native_spawn/tests.rs",
+        "symbol": "native_cancel_and_late_admission_join_one_closure_then_atomic_fan_in"
+      },
+      {
+        "path": "crates/phoenix-db/src/tool_round_materialization_tests.rs",
+        "symbol": "restart_acknowledges_only_matching_durable_child_terminal_calls"
+      },
+      {
+        "path": "crates/phoenix-db/src/sub_agent_lifecycle.rs",
+        "symbol": "accepting_a_submission_answers_its_call"
+      }
+    ]
+  },
+  {
+    "id": "close",
+    "title": "Close and resource retirement",
+    "claim": "Close is a stateless, re-runnable inspect-then-retire loop shared by user HTTP routes (Close, Abandon, Mark-merged, Archive, Archive chain), Coordinator close_conversation, and an ordinary conversation's own self-close tool (which must be the sole tool call in its response). It inspects every attached worktree for anything it cannot reconstruct—including ignored/build paths, reported by ignored or untracked root—returning every blocker and running owned process with no side effects when blocked; otherwise it stops owned processes, moves the worktree aside, rechecks for positive-evidence external writers and late writes, deletes the moved worktree and its exact Git registration, and moves the conversation to History.",
+    "qualification": "Owned linked worktrees and unowned directories (or main checkouts) are distinct; Close never deletes a main checkout, mutates Git refs/PRs, or creates recovery artifacts, and retrying is calling Close again. No per-attempt Close record is retained (ADR-338). Startup worktree reconciliation (ADR-298) and About → Disk inventory (ADR-299) are non-destructive and do not reclaim worktrees. Close reuses product admission/topology from product_admission.rs and the positive-evidence writer scan; none of this makes dormant GitRepository records live authority.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple.rs",
+        "symbol": "close_worktrees"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/inspect.rs",
+        "symbol": "inspect_worktree"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/host.rs",
+        "symbol": "close_product_conversation"
+      },
+      {
+        "path": "crates/phoenix-db/src/rerunnable_close.rs",
+        "symbol": "finish_rerunnable_close"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/product_conversations.rs",
+        "symbol": "close_for_user"
+      },
+      {
+        "path": "crates/phoenix-ide/src/coordinator_tools/close_conversation.rs",
+        "symbol": "CloseConversation"
+      },
+      {
+        "path": "crates/phoenix-ide/src/coordinator_tools/close_conversation.rs",
+        "symbol": "SelfCloseConversation"
+      },
+      {
+        "path": "crates/phoenix-ide/src/lib.rs",
+        "symbol": "reconcile_worktrees_excluding"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/deployment.rs",
+        "symbol": "managed_worktrees_disk"
+      },
+      {
+        "path": "crates/phoenix-db/src/product_admission.rs",
+        "symbol": "read_topology_tx"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/writer_scan.rs",
+        "symbol": "CloseWriterGap"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/work-lifecycle/requirements.md",
+        "symbol": "REQ-WL-001: Close Is the Only User-Facing Terminal Action for Git-Backed Conversations"
+      },
+      {
+        "path": "specs/work-lifecycle/requirements.md",
+        "symbol": "REQ-WL-002: Inspection Names Everything Close Cannot Reconstruct"
+      },
+      {
+        "path": "specs/work-lifecycle/requirements.md",
+        "symbol": "REQ-WL-002b: Retirement Stops Owned Processes, Moves the Worktree Aside, Rechecks, Then Deletes"
+      },
+      {
+        "path": "specs/work-lifecycle/requirements.md",
+        "symbol": "REQ-WL-002c: A Retry Is Another Close"
+      },
+      {
+        "path": "specs/work-lifecycle/requirements.md",
+        "symbol": "REQ-WL-002f: Callers and Repeated Requests"
+      },
+      {
+        "path": "specs/adrs/338_retire-retained-close-attempt-records.md",
+        "symbol": "# ADR-338"
+      }
+    ],
+    "tests": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/tests.rs",
+        "symbol": "blocked_close_has_no_effects_and_lists_every_blocker_and_running_process"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/tests.rs",
+        "symbol": "blockers_name_the_ignored_or_untracked_root_not_its_tracked_parent"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/tests.rs",
+        "symbol": "external_writer_after_move_moves_worktree_back"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/close_simple/host_tests.rs",
+        "symbol": "own_agent_closes_its_conversation_through_the_self_close_tool"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/product_conversations.rs",
+        "symbol": "user_close_reports_blockers_then_closes_when_cleared"
+      },
+      {
+        "path": "crates/phoenix-state-machine/src/transition.rs",
+        "symbol": "test_self_close_must_be_only_tool"
+      },
+      {
+        "path": "crates/phoenix-ide/src/lib.rs",
+        "symbol": "retains_clean_history_scope_after_handoff_chain_terminates"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/handlers.rs",
+        "symbol": "retired_disk_cleanup_endpoint_leaves_worktree_and_registration_intact"
+      }
+    ]
+  },
+  {
+    "id": "git-targeting",
+    "title": "Git consumers target the conversation worktree",
+    "claim": "Conversation status/diff handlers resolve the conversation worktree, and PR polling collects work targets from persisted conversation/scope state rather than treating the selected repository root as the execution cwd.",
+    "qualification": "These are checkout-oriented consumers; this does not claim every Git operation in Phoenix targets the same checkout or that source-repository selection itself is the execution environment.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/api/git_handlers.rs",
+        "symbol": "get_conversation_git_status"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/git_handlers.rs",
+        "symbol": "get_conversation_diff"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/git_handlers.rs",
+        "symbol": "get_active_pr_diff"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/pr_status_poll.rs",
+        "symbol": "collect_targets"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/bedrock/requirements.md",
+        "symbol": "REQ-PROJ-007: Git-Backed Write Authority Is Scoped to the Conversation Worktree"
+      }
+    ],
+    "tests": [
+      {
+        "path": "crates/phoenix-ide/src/api/git_handlers.rs",
+        "symbol": "capture_checkout_status_reports_non_git_as_unavailable"
+      }
+    ]
+  },
+  {
+    "id": "dormant-repository",
+    "title": "Dormant GitRepository Foundation",
+    "claim": "The GitRepository Foundation/table path is dormant for ordinary product creation; legacy Project remains a repository association used by older paths, not a named directory composition.",
+    "qualification": "Hidden repository storage and its singular nullable scope attachment are not evidence of a live ordinary creation authority. This card makes no claim that the legacy Project model is unused everywhere. Legacy Project is still found or created and stored as project_id metadata for Git-rooted creation; it is not execution authority and creation does not depend on it.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "catch_up_dormant_git_repositories"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/db_schema.rs",
+        "symbol": "Project"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/creation_worker.rs",
+        "symbol": "process_claimed_product_creation"
+      }
+    ],
+    "contracts": [
+      {
+        "path": "specs/git-repository/executive.md",
+        "symbol": "## Current Reality"
+      },
+      {
+        "path": "specs/conversation-creation/requirements.md",
+        "symbol": "REQ-PROJ-028: Worktree Provisioning Happens at Git-Backed Conversation Creation"
+      }
+    ],
+    "tests": [
+      {
+        "path": "crates/phoenix-db/src/product_creation.rs",
+        "symbol": "git_product_creation_publish_keeps_repository_foundation_dormant"
+      }
+    ]
+  },
+  {
+    "id": "runtime-ui",
+    "title": "React views and client conversation projection",
+    "claim": "React views subscribe to a conversation store. useConnection consumes SSE, validates wire data, and applies actions to the client projection.",
+    "qualification": "This checkout uses custom reducers and local state machines, not an XState dependency. Client state is a projection, not the authoritative conversation runtime.",
+    "implementation": [
+      {
+        "path": "ui/src/conversation/ConversationProvider.tsx",
+        "symbol": "ConversationProvider"
+      },
+      {
+        "path": "ui/src/conversation/ConversationStore.ts",
+        "symbol": "ConversationStore"
+      },
+      {
+        "path": "ui/src/hooks/useConnection.ts",
+        "symbol": "useConnection"
+      },
+      {
+        "path": "ui/src/conversation/atom.ts",
+        "symbol": "conversationReducer"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-transport",
+    "title": "HTTP, typed conversation events and SSE",
+    "claim": "The application router exposes command and stream handlers. Runtime publication reaches SseBroadcaster, while sse_stream projects initial state and subsequent typed events to the client.",
+    "qualification": "A POST acknowledgment is not assistant output. Conversation SSE, chain SSE and terminal WebSockets are separate channels; the map groups the API surface (which also mounts authenticated peer federation routes under /api/federation/peer/*, Coordinator question/watch routes, and Slack gateway routes) rather than asserting that every handler goes through one service.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/api/handlers.rs",
+        "symbol": "create_router"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/handlers.rs",
+        "symbol": "send_chat"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/sse.rs",
+        "symbol": "sse_stream"
+      },
+      {
+        "path": "crates/phoenix-ide/src/api/wire.rs",
+        "symbol": "SseWireEvent"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime.rs",
+        "symbol": "SseBroadcaster"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-direct",
+    "title": "Chat admission and live control",
+    "claim": "SendChatApplicationService delegates to shared send policy. Direct-turn acceptance persists an accepted turn; active conversations can instead enqueue steering or take guarded live-control paths.",
+    "qualification": "The admission branch depends on current conversation state. This is not an unconditional HTTP-to-UserMessage reducer call or a guarantee that every command uses durable direct-turn admission.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/send_chat_service.rs",
+        "symbol": "SendChatApplicationService"
+      },
+      {
+        "path": "crates/phoenix-ide/src/send_chat_service.rs",
+        "symbol": "accept_authoritative_turn"
+      },
+      {
+        "path": "crates/phoenix-ide/src/send_chat_service.rs",
+        "symbol": "enqueue_steer_message"
+      },
+      {
+        "path": "crates/phoenix-ide/src/send_chat_service.rs",
+        "symbol": "send_event"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-workflow",
+    "title": "Durable direct-turn orchestration",
+    "claim": "RuntimeManager starts a direct-turn worker. The worker discovers candidates from workflow persistence, establishes turn authority and dispatches admitted work into conversation runtime execution using phoenix-workflow claim and lease types.",
+    "qualification": "Durable turn orchestration and the pure conversation transition function are different layers. Authority, admission and settlement gates are omitted from this master map; the arrows do not specify their ordering.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime.rs",
+        "symbol": "start_direct_turn_worker"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/direct_turn_worker.rs",
+        "symbol": "dispatch_candidate"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/direct_turn_worker.rs",
+        "symbol": "establish_authoritative_turn_claim"
+      },
+      {
+        "path": "crates/phoenix-workflow/src/lib.rs",
+        "symbol": "pub mod direct_turn;"
+      },
+      {
+        "path": "crates/phoenix-db/src/workflow.rs",
+        "symbol": "WorkflowRepository"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-state",
+    "title": "Conversation actor and pure event/effect decisions",
+    "claim": "RuntimeManager constructs ConversationRuntime with storage, LLM and tool adapters. The runtime feeds state, context and events to phoenix-state-machine transition, applies returned results, and dispatches effects—including cancellable tool preparation (owned tasks whose storage reads are admitted a few at a time per database) and an 8-slot bounded concurrent barrier for ordinary ForegroundExecution::Concurrent tool batches while keeping lifecycle/native operations serial and assembling one source-ordered round checkpoint.",
+    "qualification": "The reducer makes decisions without external I/O; runtime authority, persistence, cancellation custody, and effect execution surround it. A preparation that had already finished when Stop arrived keeps its typed result. Concurrency relies on model-declared independence with no conflict detection or locking; mixed lifecycle responses stay serial. Bidirectional arrows summarize inputs and returned outputs, not unrestricted callbacks into the reducer.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime.rs",
+        "symbol": "ProductionRuntime"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "ConversationRuntime"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "apply_transition_result_inner"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor/tool_preparation.rs",
+        "symbol": "begin_tool_preparation"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor/tool_preparation/batch.rs",
+        "symbol": "OrdinaryBatch"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor/tool_preparation/batch.rs",
+        "symbol": "fill_ordinary_batch"
+      },
+      {
+        "path": "crates/phoenix-state-machine/src/transition.rs",
+        "symbol": "pub fn transition("
+      },
+      {
+        "path": "crates/phoenix-state-machine/src/transition.rs",
+        "symbol": "complete_ordinary_sibling"
+      },
+      {
+        "path": "crates/phoenix-state-machine/src/effect.rs",
+        "symbol": "Effect"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/tool_round.rs",
+        "symbol": "ToolRoundAssembly"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor/tool_preparation.rs",
+        "symbol": "admitted_read"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/traits.rs",
+        "symbol": "tool_preparation_admission"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-core",
+    "title": "Shared domain types, not another runtime service",
+    "claim": "phoenix-core defines shared state, event, work-scope, tool-discovery, approval/executing-source, child-env and provider/tool-facing domain types imported by the runtime and state-machine crates.",
+    "qualification": "The dashed dependency is a code relationship, not a runtime message channel or a complete Cargo dependency graph. A crate is not a separately deployed service.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-core/src/lib.rs",
+        "symbol": "pub mod domain;"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/sm_event.rs",
+        "symbol": "Event"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/sm_state.rs",
+        "symbol": "ConvState"
+      },
+      {
+        "path": "crates/phoenix-core/src/work_scope.rs",
+        "symbol": "WorkScope"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/executing_source.rs",
+        "symbol": "verify_executing_source"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-storage",
+    "title": "Storage adapter and shared SQLite repositories",
+    "claim": "DatabaseStorage supplies runtime state/message/artifact storage through adapter traits. phoenix-db owns SQLite access and schema migrations; workflow, chain, Coordinator tracking/scanner/question, federation, Slack gateway, and tool-discovery services also use database repositories.",
+    "qualification": "The database is not only a runtime write-behind sink. Different effects and application services have different transaction and authority boundaries; the diagram does not claim one universal commit transaction. Settlement writes that fail to acquire a pool connection may wait again, bounded, before the process stops; startup tool-result repair reads newest rounds by default with a periodic full pass.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/traits.rs",
+        "symbol": "DatabaseStorage"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "Database"
+      },
+      {
+        "path": "crates/phoenix-db/src/lib.rs",
+        "symbol": "run_pending_migrations"
+      },
+      {
+        "path": "crates/phoenix-db/src/workflow.rs",
+        "symbol": "WorkflowRepository"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-llm",
+    "title": "Model adapter, registry and provider transports",
+    "claim": "RegistryLlmClient implements the runtime LLM adapter using ModelRegistry, which merges built-in Anthropic, OpenAI/Codex, and Google Gemini models with external [[models]] loaded from user TOML (or PHOENIX_LLM_MODELS JSON when TOML defines none). LlmServiceImpl selects per-route ToolDiscoveryMode (Eager, Anthropic, OpenAiHosted, OpenAiClient, or Local) and streams Responses, Chat Completions, or Anthropic Messages outcomes back to the runtime.",
+    "qualification": "Provider capabilities, endpoint overrides, and configured connections differ; simultaneous TOML and PHOENIX_LLM_MODELS definitions are rejected at startup. Native OpenAI discovery requires explicit route qualification rather than assuming every compatible endpoint supports it. This is a dispatch/response relationship, not one uniform wire protocol.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/traits.rs",
+        "symbol": "RegistryLlmClient"
+      },
+      {
+        "path": "crates/phoenix-llm/src/registry.rs",
+        "symbol": "ModelRegistry"
+      },
+      {
+        "path": "crates/phoenix-llm/src/model_config.rs",
+        "symbol": "load_external_models"
+      },
+      {
+        "path": "crates/phoenix-llm/src/models.rs",
+        "symbol": "ModelBackend"
+      },
+      {
+        "path": "crates/phoenix-llm/src/service.rs",
+        "symbol": "LlmServiceImpl"
+      },
+      {
+        "path": "crates/phoenix-llm/src/service.rs",
+        "symbol": "tool_discovery_mode"
+      },
+      {
+        "path": "crates/phoenix-llm/src/anthropic.rs",
+        "symbol": "complete_streaming"
+      },
+      {
+        "path": "crates/phoenix-llm/src/openai.rs",
+        "symbol": "complete_streaming"
+      },
+      {
+        "path": "crates/phoenix-llm/src/openai.rs",
+        "symbol": "complete_streaming_chat"
+      },
+      {
+        "path": "crates/phoenix-llm/src/openai/tool_search.rs",
+        "symbol": "native_mode"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-tools",
+    "title": "Effect-to-tool dispatch and capability selection",
+    "claim": "ToolRegistryExecutor implements the runtime tool adapter over ToolRegistry, ToolContext, and live MCP resolution. Each tool declares ForegroundExecution (Concurrent vs Serial) and defer_loading (used by MCP and all 12 browser tools). On discovery routes, ToolSearch queries the frozen permitted catalog without expanding permissions, while deferred_tool_hint lists a bounded set of deferred names in the system prompt where deferred tools are otherwise hidden.",
+    "qualification": "The map shows capability families, not a universally available static tool set. Discovery selects authentic schemas from the request's permitted snapshot and persists selection rows rather than granting authority. Tool outcomes return to runtime execution; engines do not call the pure reducer themselves.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/runtime/traits.rs",
+        "symbol": "ToolRegistryExecutor"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "ToolRegistry"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "ToolContext"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "ForegroundExecution"
+      },
+      {
+        "path": "crates/phoenix-tools/src/tool_search.rs",
+        "symbol": "ToolSearch"
+      },
+      {
+        "path": "crates/phoenix-core/src/domain/tool_discovery.rs",
+        "symbol": "ToolDiscoveryMode"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/executor.rs",
+        "symbol": "deferred_tool_hint"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-browser",
+    "title": "Browser tool adapter and automation CDP engine",
+    "claim": "phoenix-tools exposes 12 deferred browser tools over BrowserAccess to phoenix-browser CDP sessions. Sessions are scoped to runtime ResourceScopeKey, while Chromium launches are bound to their Phoenix process owner via an exec shim and guardian process, tracked by host/boot/namespace-scoped LaunchRecords for startup reclamation, closed on server shutdown, and launched with MacAppCodeSignClone disabled.",
+    "qualification": "Automation Chromium is distinct from the browser displaying Phoenix. Guardian processes end Chrome when the owner exits (including SIGKILL), and startup sweeps reclaim only launches whose recorded owner is proven dead; unrecorded profiles and launches across reboots/namespaces are left alone.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-tools/src/browser.rs",
+        "symbol": "BrowserAccess"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "browser_tools"
+      },
+      {
+        "path": "crates/phoenix-browser/src/session.rs",
+        "symbol": "BrowserSessionManager"
+      },
+      {
+        "path": "crates/phoenix-browser/src/process_group.rs",
+        "symbol": "enter_chrome_exec"
+      },
+      {
+        "path": "crates/phoenix-browser/src/owner_guard.rs",
+        "symbol": "spawn_from_shim"
+      },
+      {
+        "path": "crates/phoenix-browser/src/launch_records.rs",
+        "symbol": "LaunchRecords"
+      },
+      {
+        "path": "crates/phoenix-browser/src/session.rs",
+        "symbol": "start_reclaiming_abandoned_launches"
+      },
+      {
+        "path": "crates/phoenix-browser/src/session.rs",
+        "symbol": "shutdown_all"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-mcp",
+    "title": "MCP tools, client engine and external servers",
+    "claim": "McpTool calls McpClientManager for live-resolved deferred MCP tools. phoenix-mcp owns JSON-RPC protocol framing, OAuth, Streamable HTTP (HttpTransport), and local subprocess stdio (StdioTransport), clearing the server environment and passing only the shared explicit passthrough list (phoenix_core::child_env::child_env) plus each server's configured env.",
+    "qualification": "A connected MCP server is external to Phoenix crate code even when spawned locally. Explicit child environments prevent ambient server secrets from leaking to stdio servers; credentials needed by a stdio server must be configured in that server's own env. Discovery and availability vary by configuration and scope.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-tools/src/mcp.rs",
+        "symbol": "McpTool"
+      },
+      {
+        "path": "crates/phoenix-mcp/src/lib.rs",
+        "symbol": "pub struct McpClientManager"
+      },
+      {
+        "path": "crates/phoenix-mcp/src/stdio.rs",
+        "symbol": "StdioTransport"
+      },
+      {
+        "path": "crates/phoenix-mcp/src/stdio.rs",
+        "symbol": "server_command"
+      },
+      {
+        "path": "crates/phoenix-mcp/src/http.rs",
+        "symbol": "HttpTransport"
+      },
+      {
+        "path": "crates/phoenix-core/src/child_env.rs",
+        "symbol": "child_env"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-host",
+    "title": "Agent shell processes and tmux resources",
+    "claim": "Bash and tmux tools use their process/server registries with the tool context resource scope and effective cwd. Work Bash builds an explicit allow-listed child environment via phoenix_core::child_env::child_env and bash_child_env instead of inheriting the server process environment; only Coordinator BashSpawnMode::ExplicitTarget receives the named PHOENIX_PASSWORD grant (BashCredentialGrant::LocalPhoenixApi).",
+    "qualification": "This does not mean all tools execute in a shell, or that the interactive terminal is the tool executor. Explore-sandboxed Bash uses its own reduced environment, and explicit child env is defense in depth rather than filesystem isolation (Work Bash runs unsandboxed as the server user).",
+    "implementation": [
+      {
+        "path": "crates/phoenix-tools/src/bash.rs",
+        "symbol": "BashTool"
+      },
+      {
+        "path": "crates/phoenix-tools/src/bash/child_env.rs",
+        "symbol": "bash_child_env"
+      },
+      {
+        "path": "crates/phoenix-tools/src/bash/operations.rs",
+        "symbol": "BashSpawnMode"
+      },
+      {
+        "path": "crates/phoenix-tools/src/bash/operations.rs",
+        "symbol": "credential_grant"
+      },
+      {
+        "path": "crates/phoenix-core/src/child_env.rs",
+        "symbol": "child_env"
+      },
+      {
+        "path": "crates/phoenix-tools/src/tmux.rs",
+        "symbol": "TmuxTool"
+      },
+      {
+        "path": "crates/phoenix-tools/src/tmux/run.rs",
+        "symbol": "TmuxRunTool"
+      },
+      {
+        "path": "crates/phoenix-tools/src/lib.rs",
+        "symbol": "ToolContext"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-terminal",
+    "title": "Separate interactive terminal WebSocket and PTY path",
+    "claim": "Terminal WebSocket handlers bridge the UI to phoenix-terminal sessions and PTY relay. PTY execution can attach to tmux or run a shell.",
+    "qualification": "Terminal traffic is not conversation SSE. This is a related interactive host path, not the mechanism used to run every Bash or tmux tool call.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/api/terminal_ws.rs",
+        "symbol": "terminal_ws_handler"
+      },
+      {
+        "path": "crates/phoenix-terminal/src/spawn.rs",
+        "symbol": "PtyExecPlan"
+      },
+      {
+        "path": "crates/phoenix-terminal/src/relay.rs",
+        "symbol": "run_relay"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-agents",
+    "title": "Agent/skill discovery and runtime-owned delegation",
+    "claim": "phoenix-agents and phoenix-skills provide catalogs and instruction discovery. SpawnAgentsTool and SkillTool expose invocation glue; RuntimeManager owns the two-phase native spawn child bridge, activation/cancellation control, and runtime admission.",
+    "qualification": "Catalog crates are not independent agent execution services. Child runtime permissions, scope inheritance and parent result handling are distinct from loading a persona or a skill.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-agents/src/lib.rs",
+        "symbol": "AgentDefinition"
+      },
+      {
+        "path": "crates/phoenix-skills/src/lib.rs",
+        "symbol": "discover_skills_for_audience"
+      },
+      {
+        "path": "crates/phoenix-tools/src/subagent.rs",
+        "symbol": "SpawnAgentsTool"
+      },
+      {
+        "path": "crates/phoenix-tools/src/skill.rs",
+        "symbol": "SkillTool"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime.rs",
+        "symbol": "start_sub_agent_handler"
+      },
+      {
+        "path": "crates/phoenix-ide/src/runtime/native_spawn.rs",
+        "symbol": "NativeSpawnControl"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-chain",
+    "title": "Adjacent Chains Q&A subsystem",
+    "claim": "Chain endpoints use ChainQa and ChainRuntimeRegistry with chain database persistence and a dedicated chain event stream.",
+    "qualification": "This is an adjacent subsystem, not a phase of every conversation and not the ordinary conversation broadcaster with a different topic name.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-ide/src/api/chains.rs",
+        "symbol": "stream_chain"
+      },
+      {
+        "path": "crates/phoenix-ide/src/chain_qa.rs",
+        "symbol": "ChainQa"
+      },
+      {
+        "path": "crates/phoenix-ide/src/chain_runtime.rs",
+        "symbol": "ChainRuntimeRegistry"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  },
+  {
+    "id": "runtime-alternate",
+    "title": "Standalone one-shot entry reuses production runtime",
+    "claim": "phoenix-drive-turn is a separate executable that calls phoenix-ide drive_turn::run to drive one turn through production runtime implementation.",
+    "qualification": "This is an alternate entry point. It is not the HTTP server or a mandatory layer beneath all live conversations. The map describes checked-out code, not a running CLI process inventory.",
+    "implementation": [
+      {
+        "path": "crates/phoenix-drive-turn/src/main.rs",
+        "symbol": "main"
+      },
+      {
+        "path": "crates/phoenix-ide/src/drive_turn.rs",
+        "symbol": "DriveTurnRequest"
+      },
+      {
+        "path": "crates/phoenix-ide/src/drive_turn.rs",
+        "symbol": "run"
+      }
+    ],
+    "contracts": [],
+    "tests": []
+  }
+]

@@ -100,7 +100,7 @@ final class MarkdownStream {
 struct StreamingBubble: View {
     let text: String
     var requestID: String?
-    /// Called when the end of the bubble has moved down, and was in view before.
+    /// Called when the end of the bubble has left the view downwards.
     var follow: () -> Void = {}
     @State private var stream = MarkdownStream()
 
@@ -115,9 +115,9 @@ struct StreamingBubble: View {
         static let threshold: CGFloat = 100
 
         /// Not for a disclosure the user opens, nor for a bubble that comes into view.
-        func moved(to next: Drawn) -> Bool {
+        func leaves(in next: Drawn) -> Bool {
             let grew = next.parses != parses && next.height > height
-            return below <= Self.threshold && (grew || next.viewport < viewport)
+            return below <= Self.threshold && (grew || next.viewport < viewport) && next.below > 0
         }
     }
 
@@ -142,7 +142,7 @@ struct StreamingBubble: View {
                 parses: stream.parseCount, height: geometry.size.height,
                 viewport: bounds.height, below: geometry.size.height - bounds.maxY)
             Color.clear.onChange(of: drawn) { old, new in
-                if old.moved(to: new) { follow() }
+                if old.leaves(in: new) { follow() }
             }
         })
         .accessibilityElement(children: .contain)

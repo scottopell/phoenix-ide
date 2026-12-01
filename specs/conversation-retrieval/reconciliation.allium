@@ -9,7 +9,7 @@ entity Reconciliation {
     status: AttemptStatus
     phase: AttemptPhase
     processed_messages: Integer
-    remaining_messages: Integer
+    compared_all: Boolean
     repair_required: Boolean
     failure_kind: FailureKind?
     database_code: Integer?
@@ -17,6 +17,9 @@ entity Reconciliation {
 
 config {
     prune_page_limit: Integer = 128
+    message_page_limit: Integer = 250
+    message_page_bytes: Integer = 8388608
+    locator_page_limit: Integer = 2000
 }
 
 rule StartAttempt {
@@ -26,26 +29,25 @@ rule StartAttempt {
         attempt.status = running
         attempt.phase = discovery
         attempt.processed_messages = 0
+        attempt.compared_all = false
 }
 
 rule DiscoveryNeedsRepair {
-    when: DiscoveryCompleted(attempt, count)
+    when: DiscoveryCompleted(attempt)
     requires: attempt.status = running
     requires: attempt.phase = discovery
     requires: attempt.repair_required
     ensures:
         attempt.phase = locator_repair
-        attempt.remaining_messages = count
 }
 
 rule DiscoveryNeedsNoRepair {
-    when: DiscoveryCompleted(attempt, count)
+    when: DiscoveryCompleted(attempt)
     requires: attempt.status = running
     requires: attempt.phase = discovery
     requires: not attempt.repair_required
     ensures:
         attempt.phase = messages
-        attempt.remaining_messages = count
 }
 
 rule RepairCompletes {
@@ -55,21 +57,30 @@ rule RepairCompletes {
     ensures: attempt.phase = messages
 }
 
-rule MessageCompletes {
-    when: MessageReconciled(attempt)
+rule MessagePageCompletes {
+    when: MessagePageReconciled(attempt, compared)
     requires: attempt.status = running
     requires: attempt.phase = messages
-    requires: attempt.remaining_messages > 0
+    requires: not attempt.compared_all
+    requires: compared > 0
+    requires: compared <= config.message_page_limit
     ensures:
-        attempt.processed_messages = attempt.processed_messages + 1
-        attempt.remaining_messages = attempt.remaining_messages - 1
+        attempt.processed_messages = attempt.processed_messages + compared
+}
+
+rule MessagePassEnds {
+    when: MessagePassExhausted(attempt)
+    requires: attempt.status = running
+    requires: attempt.phase = messages
+    requires: not attempt.compared_all
+    ensures: attempt.compared_all = true
 }
 
 rule BeginPruning {
     when: MessagePassCompleted(attempt)
     requires: attempt.status = running
     requires: attempt.phase = messages
-    requires: attempt.remaining_messages = 0
+    requires: attempt.compared_all
     ensures: attempt.phase = pruning
 }
 
@@ -110,9 +121,10 @@ surface StartupWorker {
         attempt.database_code
     provides:
         StartRequested(attempt)
-        DiscoveryCompleted(attempt, count)
+        DiscoveryCompleted(attempt)
         LocatorRepairCommitted(attempt)
-        MessageReconciled(attempt)
+        MessagePageReconciled(attempt, compared)
+        MessagePassExhausted(attempt)
         MessagePassCompleted(attempt)
         PruningCompleted(attempt)
         ReconciliationError(attempt, kind, code)
@@ -122,7 +134,7 @@ surface StartupWorker {
 invariant ReadyRequiresCompletedMessagePass {
     for attempt in Reconciliation where attempt.status = ready:
         attempt.phase = pruning
-        and attempt.remaining_messages = 0
+        and attempt.compared_all
 }
 
 invariant FailureHasTerminalReason {
@@ -133,7 +145,6 @@ invariant FailureHasTerminalReason {
 invariant ProcessedCountsAreNonnegative {
     for attempt in Reconciliation:
         attempt.processed_messages >= 0
-        and attempt.remaining_messages >= 0
 }
 
 contract ReconciliationOperations {
@@ -147,6 +158,21 @@ contract ReconciliationOperations {
         -- The attempt owns its running lifetime before the worker can first poll.
         -- Cancellation or panic drops that lifetime and records interrupted failure.
 
+    @invariant BoundedComparison
+        -- The locator check reads both tables in pages of at most
+        -- config.locator_page_limit locators. The message pass reads pages of at
+        -- most config.message_page_limit messages in row order, up to a boundary
+        -- fixed when the pass starts, and retains no message across pages. A page's
+        -- stored content and display data total at most config.message_page_bytes,
+        -- unless its first message alone is larger: it then holds that message only.
+        -- Text is decoded and compared off the async workers. A page
+        -- is compared in one read snapshot: source text, attached files, and every
+        -- index row with whether its physical row exists. A message matches only
+        -- with exactly one index row, present physically, of the current text.
+        -- Every other message is reconciled on its own, against a new snapshot
+        -- and by compare-and-set. Normal mutation hooks maintain changes behind
+        -- the pass's cursor and rows past its boundary.
+
     @invariant BoundedPruneTransactions
         -- Discover at most config.prune_page_limit locator rows per read-only keyset
         -- page, with a fixed upper locator boundary. Discovery holds no writer.
@@ -158,7 +184,8 @@ contract ReconciliationOperations {
 
     @invariant MutationAuthority
         -- The orchestration obtains and retains authority through each mutation
-        -- unit: locator repair, one message, or pruning. Denial fails the attempt.
+        -- unit: locator repair, one message, or pruning. Authority is also required
+        -- after each compared page and each page of locators. Denial fails the attempt.
 
     @invariant TruthfulDiagnostic
         -- Authenticated diagnostics read only the in-memory status, phase and count.
