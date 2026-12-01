@@ -108,10 +108,14 @@ jobs:
     runs-on: ubuntu-latest
     # 10 setup + 20 native + 20 check (15 archive) + 5 uploads.
     timeout-minutes: 55
+    outputs:
+      # A rerun of one shard reads the archive of the attempt that built it.
+      test_archive: ${{ env.RUST_TEST_ARCHIVE }}
     env:
       PYTHONUNBUFFERED: "1"
       PHOENIX_DEV_TRACE_ENDPOINT: "off"
       RUST_EVIDENCE_DIR: ${{ github.workspace }}/target/ci-rust-evidence/${{ github.run_id }}-${{ github.run_attempt }}-build
+      RUST_TEST_ARCHIVE: rust-test-archive-${{ github.run_id }}-${{ github.run_attempt }}
       CARGO_TERM_COLOR: always
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
@@ -292,7 +296,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@v6
         with:
-          name: rust-test-archive-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.RUST_TEST_ARCHIVE }}
           path: |
             target/rust-split/
             target/debug/phoenix_ide
@@ -393,7 +397,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@v7
         with:
-          name: rust-test-archive-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.check-rust-build.outputs.test_archive }}
           path: target/
       - name: Restore native launcher mode
         run: |
