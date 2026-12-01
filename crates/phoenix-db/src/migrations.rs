@@ -17006,6 +17006,8 @@ mod tests {
 
     #[tokio::test]
     async fn retiring_fork_proposals_dismisses_only_pending_rows() {
+        type ProposalRow = (String, String, Option<String>, Option<String>, String);
+
         let db = crate::Database::open_in_memory().await.unwrap();
         db.create_conversation("origin", "origin", "/tmp", true, None, None)
             .await
@@ -17040,7 +17042,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows: Vec<(String, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        let rows: Vec<ProposalRow> = sqlx::query_as(
             "SELECT id, status, fork_conv_id, refinement_conv_id, resolved_at
              FROM fork_proposals ORDER BY id",
         )
