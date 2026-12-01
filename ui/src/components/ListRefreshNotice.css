@@ -3,7 +3,7 @@
   margin: 8px 12px;
   padding: 6px 10px;
   border: 1px solid var(--border-color);
-  background: var(--bg-tertiary);
+  background: var(--bg-secondary);
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.4;
@@ -14,6 +14,25 @@
   overflow-wrap: anywhere;
 }
 
-.list-refresh-notice .llm-status-banner__action {
+.list-refresh-notice .llm-status-banner__action,
+.list-refresh-notice .llm-status-banner__action:hover {
   flex-shrink: 0;
+  color: var(--accent-blue);
+}
+
+@media (width <= 1024px) {
+  .list-refresh-notice.llm-status-banner {
+    align-items: center;
+    padding: 0 0 0 10px;
+  }
+
+  .list-refresh-notice .llm-status-banner__text {
+    padding: 6px 0;
+  }
+
+  .list-refresh-notice .llm-status-banner__action {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 10px;
+  }
 }
