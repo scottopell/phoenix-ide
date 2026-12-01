@@ -291,9 +291,9 @@ final class ConversationSession {
     }
 
     #if DEBUG
-    func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval) {
+    func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {
         firstDeadline = deadline
-        grownDeadline = deadline * 2
+        grownDeadline = grown ?? deadline * 2
     }
     #endif
 

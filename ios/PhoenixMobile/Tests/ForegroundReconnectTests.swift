@@ -158,6 +158,8 @@ final class ForegroundReconnectTests: XCTestCase {
         server.answersEvents = true
         server.holdsList = true
         server.forget()
+        // Waiting when the move comes, and added after it.
+        _ = await session.outbox.enqueue(text: "waiting")
         model.connectivity.setInterfaceForTesting("en0")
         await eventually("list") { self.server.log.contains("GET /api/product-conversations") }
         _ = await session.outbox.enqueue(text: "held")
@@ -203,6 +205,16 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertEqual(session.grownDeadline, 2)
         await eventually("live") { session.showsLatest }
         XCTAssertEqual(session.grownDeadline, 1)
+    }
+
+    /// However long the last attempts were allowed, a return does not wait that long.
+    func testTheFirstAttemptIsShortAlsoAfterLongOnes() async throws {
+        let session = try await open()
+        session.setFirstOpenDeadlineForTesting(0.5, grown: 3_600)
+        model.backgrounded()
+        server.stalls = 1
+        model.foregrounded()
+        await eventually("live") { session.showsLatest }
     }
 
     /// The first attempt is too short for it, the next is not.

@@ -369,21 +369,6 @@
     },
     {
       "spec": "specs/bedrock/bedrock.allium",
-      "trigger": "UserHardDeletesConversation",
-      "listening_rules": [
-        "RejectHardDeleteWhileBusy",
-        "UserHardDeletesConversationRule"
-      ]
-    },
-    {
-      "spec": "specs/bedrock/bedrock.allium",
-      "trigger": "UserHardDeletesProductConversation",
-      "listening_rules": [
-        "RepeatedHardDeleteOfAbsentAggregateIsIdempotent"
-      ]
-    },
-    {
-      "spec": "specs/bedrock/bedrock.allium",
       "trigger": "UserRetriesFailedAutomaticContinuation",
       "listening_rules": [
         "FailedAutomaticContinuationUsesPersistedWinner"

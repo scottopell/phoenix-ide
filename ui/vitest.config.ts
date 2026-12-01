@@ -32,7 +32,11 @@ const sharedTestConfig = {
 }
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: 'architecture-doc-url-test-stub',
+    resolveId(id) { return id === 'virtual:architecture-doc-url' ? '\0virtual:architecture-doc-url' : null },
+    load(id) { return id === '\0virtual:architecture-doc-url' ? 'export default "/assets/architecture-test.html"' : null },
+  }],
   test: profileDir
     ? {
         ...sharedTestConfig,
