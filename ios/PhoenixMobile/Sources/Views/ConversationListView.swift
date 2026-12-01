@@ -39,7 +39,7 @@ struct ConversationListView: View {
                     Task {
                         defer { openingCoordinator = false }
                         if let id = await model.openCoordinator() {
-                            navPath.append(id)
+                            navPath = Self.path(navPath, pushing: id)
                         }
                     }
                 } label: {
@@ -328,8 +328,17 @@ struct ConversationListView: View {
     /// it with a new view of the same session would discard its draft, and the old
     /// view's closing could stop the stream the new one had just started.
     static func path(_ path: [String], opening id: String) -> [String] {
-        guard let index = path.lastIndex(of: id) else { return [id] }
-        return Array(path[...index])
+        returning(path, to: id) ?? [id]
+    }
+
+    /// For a request that took a while, during which a conversation can have opened:
+    /// that one stays underneath, with its draft.
+    static func path(_ path: [String], pushing id: String) -> [String] {
+        returning(path, to: id) ?? path + [id]
+    }
+
+    private static func returning(_ path: [String], to id: String) -> [String]? {
+        path.lastIndex(of: id).map { Array(path[...$0]) }
     }
 
     /// Freshness note shown only when the cache is meaningfully stale.
