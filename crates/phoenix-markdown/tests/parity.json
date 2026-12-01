@@ -392,5 +392,7 @@
 {"name":"rejected-tag-quoted-line-ending","source":"<details a=\"b\nc\" !x","blocks":[{"kind":"paragraph","content":{"text":"<details a=\"b c\" !x","spans":[]}}]},
 {"name":"rejected-tag-then-quote","source":"x <details\n> y","blocks":[{"kind":"paragraph","content":{"text":"x <details","spans":[]}},{"kind":"quote","blocks":[{"kind":"paragraph","content":{"text":"y","spans":[]}}]}]},
 {"name":"rejected-tag-to-the-end-of-its-lines","source":"<details \nn\n\nb","blocks":[{"kind":"paragraph","content":{"text":"<details n","spans":[]}},{"kind":"paragraph","content":{"text":"b","spans":[]}}]},
-{"name":"rejected-tag-tab-after-line-ending","source":"<details\n\topen>","blocks":[{"kind":"paragraph","content":{"text":"<details \topen>","spans":[]}}]}
+{"name":"rejected-tag-tab-after-line-ending","source":"<details\n\topen>","blocks":[{"kind":"paragraph","content":{"text":"<details \topen>","spans":[]}}]},
+{"name":"rejected-tag-then-quote-at-block-start","source":"<details\n> y","blocks":[{"kind":"paragraph","content":{"text":"<details","spans":[]}},{"kind":"quote","blocks":[{"kind":"paragraph","content":{"text":"y","spans":[]}}]}]},
+{"name":"rejected-closing-tag-then-quote","source":"a\n\n</details\n>b","blocks":[{"kind":"paragraph","content":{"text":"a","spans":[]}},{"kind":"paragraph","content":{"text":"</details","spans":[]}},{"kind":"quote","blocks":[{"kind":"paragraph","content":{"text":"b","spans":[]}}]}]}
 ]

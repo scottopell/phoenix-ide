@@ -392,5 +392,7 @@
 {"name":"rejected-tag-quoted-line-ending","next":8,"blocks":[["paragraph",["<details a=\"b c\" !x",7,[]]]]},
 {"name":"rejected-tag-then-quote","next":9,"blocks":[["paragraph",["x <details",7,[]]],["quote",[["paragraph",["y",8,[]]]]]]},
 {"name":"rejected-tag-to-the-end-of-its-lines","next":9,"blocks":[["paragraph",["<details  n",7,[]]],["paragraph",["b",8,[]]]]},
-{"name":"rejected-tag-tab-after-line-ending","next":8,"blocks":[["paragraph",["<details open>",7,[]]]]}
+{"name":"rejected-tag-tab-after-line-ending","next":8,"blocks":[["paragraph",["<details open>",7,[]]]]},
+{"name":"rejected-tag-then-quote-at-block-start","next":9,"blocks":[["paragraph",["<details",7,[]]],["quote",[["paragraph",["y",8,[]]]]]]},
+{"name":"rejected-closing-tag-then-quote","next":10,"blocks":[["paragraph",["a",7,[]]],["paragraph",["</details",8,[]]],["quote",[["paragraph",["b",9,[]]]]]]}
 ]
