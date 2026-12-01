@@ -11369,6 +11369,9 @@ mod scope_liveness_tests {
     #[allow(clippy::too_many_lines)] // Real parent launch, discovery, inspection, and cleanup.
     #[tokio::test]
     async fn coordinator_parent_bash_keeps_coordinator_control_with_initialized_home() {
+        if !crate::tools::bash::native_launcher_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         let db = Database::open_in_memory().await.unwrap();
@@ -11648,6 +11651,9 @@ mod scope_liveness_tests {
 
     #[tokio::test]
     async fn coordinator_inline_research_queries_runs_bash_and_returns_through_normal_fan_in() {
+        if !crate::tools::bash::native_launcher_available() {
+            return;
+        }
         coordinator_inline_research_round_trip(None).await;
     }
 

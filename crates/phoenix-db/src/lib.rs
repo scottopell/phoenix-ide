@@ -19814,13 +19814,12 @@ mod tests {
             "SELECT aliased_token FROM auth_session_view",
             "SELECT (SELECT token FROM auth_sessions) AS nested_token",
         ] {
-            assert!(
-                matches!(
-                    db.coordinator_query(sql).await,
-                    Err(CoordinatorQueryError::Denied(_))
-                ),
-                "{sql}"
-            );
+            let outcome = match db.coordinator_query(sql).await {
+                Err(CoordinatorQueryError::Denied(_)) => continue,
+                Err(error) => format!("failed otherwise: {error:?}"),
+                Ok(result) => format!("returned {} rows", result.rows.len()),
+            };
+            panic!("{sql} was not denied; it {outcome}");
         }
 
         for sql in [
