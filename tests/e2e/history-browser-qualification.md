@@ -2,6 +2,8 @@
 
 This harness-only branch does not mutate the application. Application and harness identities remain separate in receipts. The active qualification pin is the independently reviewed cumulative application `d4c2772a95aa46da608b356c8fe7be074de1b7aa` in PR904; exact source CI [38496590924](https://github.com/scottopell/phoenix-ide/actions/runs/38496590924) succeeds in every applicable job, including Rust and Clippy. Prior application pins and hosted receipts below remain historical evidence, not qualification for this successor.
 
+`validate_wire_identity` requires a page read with a cursor to list no member newer than the cursor's position (REQ-API-034). The pins `d4c2772a95aa46da608b356c8fe7be074de1b7aa` (`history_browser.py`) and `f16afb227d9336a863c0b0345960ea9a6d62b7c7` (`history_opening_browser.py`) predate that rule and list every member on every page, so a multi-page run against either fails this check. A run needs a pin that contains the rule.
+
 The narrow `qualify-history-realserver` job in the existing CI workflow runs only on the trusted same-repository `qualification/continuous-history-realserver` PR branch. It checks out the immutable app and the exact harness head independently, uses existing action/dependency versions (Rust1.95.0, Node26, pinned pnpm/Playwright), builds matching UI, installs Chromium, and builds the app via `./dev.py check --lanes e2e`. No dispatch/release/signing, credentials, public preview, deployment or production data access. Existing CI concurrency applies; total job bound30minutes, runtime bound900seconds, browser bound300seconds, artifact retention7days.
 
 After an independently prepared app build, exact commands are:

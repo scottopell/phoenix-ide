@@ -793,7 +793,7 @@ describe('ConversationPage route focus', () => {
     anchor.focus();
 
     const { store } = renderPage(makeConversation({ state: { type: 'awaiting_continuation', attempt: 1 } }));
-    await screen.findByRole('status');
+    await waitFor(() => expect(screen.getAllByRole('status').some((region) => region.textContent)).toBe(true));
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(anchor).toHaveFocus();
 
