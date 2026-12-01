@@ -3505,6 +3505,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_newest_round_repair_answers_an_accepted_submission_with_its_receipt() {
+        use phoenix_core::domain::llm_types::ContentBlock;
+        for (tool, input, state, cause, text) in submissions() {
+            let db = submitted_child("bash", serde_json::json!({})).await;
+            for (id, content) in [
+                ("result", MessageContent::tool("call", "ran", false)),
+                (
+                    "final",
+                    MessageContent::agent(vec![ContentBlock::tool_use("submit", tool, input)]),
+                ),
+            ] {
+                db.add_message(id, "child", &content, None, None)
+                    .await
+                    .unwrap();
+            }
+            db.record_full_orphan_repair_pass(Utc::now()).await.unwrap();
+            let at = Utc::now();
+            db.establish_child_terminal_projection(
+                "child",
+                &state,
+                at,
+                cause,
+                at,
+                ExistingChildTerminal::RequireExactProjection,
+                None,
+                TerminalEvidenceTransactionCut::None,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+            assert_eq!(db.get_messages("child").await.unwrap().len(), 3, "{tool}");
+
+            for _ in 0..2 {
+                db.reset_all_to_idle().await.unwrap();
+                let rows = db.get_messages("child").await.unwrap();
+                assert_eq!(rows.len(), 4, "{tool}");
+                let MessageContent::Tool(result) = &rows[3].content else {
+                    panic!("{tool} was not answered");
+                };
+                assert_eq!(
+                    (
+                        rows[3].message_id.as_str(),
+                        result.tool_use_id.as_str(),
+                        result.content(),
+                        result.is_error
+                    ),
+                    (
+                        phoenix_core::domain::tool_result_identity::tool_result_message_id(
+                            "final", "submit"
+                        )
+                        .as_str(),
+                        "submit",
+                        text,
+                        false
+                    )
+                );
+                assert_eq!(db.get_conversation("child").await.unwrap().state, state);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_receipt_commits_with_the_terminal_or_not_at_all() {
         for (tool, input, state, cause, _) in submissions() {
             for cut in [
