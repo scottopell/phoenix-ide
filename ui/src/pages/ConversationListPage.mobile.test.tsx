@@ -3,7 +3,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProductConversationListRow } from '../api';
 import { ApiResponseError, api } from '../api';
-import { __testing } from '../conversation/productConversationList';
+import { __testing, refreshProductConversationList } from '../conversation/productConversationList';
 import { ConversationListPage } from './ConversationListPage';
 
 function deferred<T>() {
@@ -14,6 +14,7 @@ function deferred<T>() {
 
 const pageMocks = vi.hoisted(() => ({
   refresh: vi.fn().mockResolvedValue(undefined),
+  isDesktop: false,
   isOnline: true,
   isReady: true,
   initError: null as string | null,
@@ -42,7 +43,7 @@ vi.mock('../hooks', async () => {
   return {
     ...actual,
     useAutoAuth: () => ({ showAuthPanel: false, setShowAuthPanel: vi.fn() }),
-    useIsDesktop: () => false,
+    useIsDesktop: () => pageMocks.isDesktop,
     useModels: () => ({ credentialStatus: 'valid' }),
     useTheme: () => ({ theme: 'dark', toggleTheme: vi.fn() }),
   };
@@ -102,6 +103,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     __testing.reset();
     vi.clearAllMocks();
     pageMocks.refresh.mockResolvedValue(undefined);
+    pageMocks.isDesktop = false;
     pageMocks.isOnline = true;
     pageMocks.isReady = true;
     pageMocks.initError = null;
@@ -110,6 +112,18 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
       product_conversations: [productConversation()],
       coordinator: null, history_count: 0,
     });
+  });
+
+  it('stops loading closed conversations when the phone list widens into the desktop layout', async () => {
+    vi.mocked(api.listProductConversations).mockResolvedValue({ product_conversations: [], coordinator: null, history_count: 0 });
+    const page = () => <MemoryRouter initialEntries={['/']}><ConversationListPage /></MemoryRouter>;
+    const { rerender } = render(page());
+    fireEvent.click(await screen.findByRole('button', { name: /history/i }));
+    await waitFor(() => expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('all'));
+    pageMocks.isDesktop = true;
+    rerender(page());
+    await act(async () => { await refreshProductConversationList(); });
+    expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('open');
   });
 
   it('loads closed conversations only when History is chosen', async () => {
