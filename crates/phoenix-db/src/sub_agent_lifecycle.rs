@@ -28,19 +28,10 @@ async fn write_submission_receipt_tx(
     terminal_at: DateTime<Utc>,
     allocate_sequence: ReceiptSequence<'_>,
 ) -> DbResult<Option<Message>> {
-    let rows: Vec<OrphanToolHistoryRow> = sqlx::query_as(
-        "SELECT message_id, sequence_id, message_type, content, created_at
-         FROM messages
-         WHERE conversation_id = ?1 AND sequence_id >= (
-             SELECT sequence_id FROM messages
-             WHERE conversation_id = ?1 AND message_type = 'agent'
-             ORDER BY sequence_id DESC LIMIT 1
-         )
-         ORDER BY sequence_id ASC",
-    )
-    .bind(child_conversation_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let rows: Vec<OrphanToolHistoryRow> = sqlx::query_as(NEWEST_ROUND_SQL)
+        .bind(child_conversation_id)
+        .fetch_all(&mut **tx)
+        .await?;
     // The rows are read under the write lock, so the newest assistant message is
     // the one this terminal accepts whatever the clock has done since.
     let Some((assistant_id, tool_use_id, text)) =
