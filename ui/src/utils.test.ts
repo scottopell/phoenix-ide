@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatGitShaForDisplay, getStateDescription } from './utils';
+import { formatGitShaForDisplay, getStateDescription, parseConversationState } from './utils';
 
 describe('formatGitShaForDisplay', () => {
   it('shows a 12-character prefix for a full commit SHA', () => {
@@ -36,5 +36,13 @@ describe('tool activity descriptions', () => {
   it('keeps cancellation independent of the tool name', () => {
     expect(getStateDescription({ type: 'cancelling_tool', tool_use_id: 'active', skipped_tools: [] }))
       .toBe('cancelling...');
+  });
+});
+
+describe('parseConversationState', () => {
+  it('keeps an absent continuation summary distinct from an empty one', () => {
+    expect(parseConversationState({ type: 'context_exhausted' })).toEqual({ type: 'context_exhausted' });
+    expect('summary' in parseConversationState({ type: 'context_exhausted' })).toBe(false);
+    expect(parseConversationState({ type: 'context_exhausted', summary: '' })).toEqual({ type: 'context_exhausted', summary: '' });
   });
 });

@@ -219,9 +219,25 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertIn('python3 "$RUNNER_TEMP/frozen_rc8_prepare.py" provenance', WORKFLOW)
         self.assertNotIn('python3 scripts/frozen_rc8_prepare.py', WORKFLOW)
 
-    def test_matrix_uses_existing_both_architecture_default(self):
-        self.assertNotIn('OPERATION" == prepare-frozen-rc8 ]]; then\n            echo \'matrix=', WORKFLOW)
-        self.assertIn('macos-15-intel', WORKFLOW)
+    def test_matrix_keeps_both_architectures_of_frozen_source(self):
+        step = WORKFLOW.split("      - name: Select protected macOS architecture matrix\n", 1)[1].split("      - name:", 1)[0]
+        shell = "\n".join(line[10:] for line in step.split("        run: |\n", 1)[1].splitlines())
+        packager = Path("macos/Phoenix/scripts/package-desktop-release.sh")
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / packager).parent.mkdir(parents=True)
+            (Path(temp) / packager).write_text("  x86_64-apple-darwin) expected_arch=x86_64 ;;\n")
+            for args in (["init", "-q"], ["add", "."],
+                         ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "frozen"]):
+                subprocess.run(["git", "-C", temp, *args], check=True)
+            for operation in ("prepare-frozen-rc8", "prepare-frozen-rc9"):
+                output = Path(temp) / f"{operation}-output"
+                subprocess.run(["bash", "-euo", "pipefail", "-c", shell], cwd=temp, check=True,
+                               env=dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", OPERATION=operation,
+                                        SOURCE_COMMIT="HEAD", GITHUB_OUTPUT=str(output)))
+                produced = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual([row["runner"] for row in json.loads(produced["matrix"])["include"]],
+                                 ["macos-15", "macos-15-intel"])
+                self.assertEqual(produced["intel_mac"], "true")
 
     def test_gate_is_pinned_nonrelease_and_checks_latest_ci(self):
         gate = WORKFLOW.split('prepare-frozen-rc8)', 1)[1].split('release-frozen-rc7)', 1)[0]

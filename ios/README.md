@@ -18,14 +18,17 @@ from `PhoenixMobile/project.yml` with [XcodeGen](https://github.com/yonaskolb/Xc
 
 ```bash
 brew install xcodegen
+scripts/build-ios-markdown.sh   # the Rust Markdown parser; prints what to install
 cd ios/PhoenixMobile
 xcodegen generate
 open PhoenixMobile.xcodeproj
 ```
 
 
-Select your device or a simulator and run. There are no third-party
-package dependencies — first build works offline.
+Select your device or an arm64 simulator and run. The Markdown parser
+(`crates/phoenix-markdown`) needs rustup and the two iOS targets, and its first
+build fetches its crates. Run the script again when it changes: the app target
+fails with that instruction while the parser is missing or out of date.
 
 To install on a physical device, set your development team in
 Signing & Capabilities (or add `DEVELOPMENT_TEAM` under
