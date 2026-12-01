@@ -2611,7 +2611,7 @@ impl StateStore for InMemoryStorage {
         state_updated_at: chrono::DateTime<chrono::Utc>,
         cause: phoenix_db::SubAgentTerminalCause,
         terminal_at: chrono::DateTime<chrono::Utc>,
-        _receipt_sequence: i64,
+        _allocate_sequence: phoenix_db::ReceiptSequence<'_>,
     ) -> Result<Option<crate::db::Message>, String> {
         self.update_state(conv_id, state, state_updated_at).await?;
         self.sub_agent_terminals
