@@ -57,8 +57,7 @@ pub(crate) async fn settled_change_tx(
     let version = snapshot.version().get();
     let watches: Vec<i64> = sqlx::query_scalar("SELECT w.id FROM coordinator_watches w
         JOIN product_conversations p ON p.id=w.source_product_conversation_id
-        WHERE p.id=? AND w.ended_at_us IS NULL AND p.ordinary_lifecycle='open' AND w.enrolled_at_us<=?
-          AND NOT EXISTS (SELECT 1 FROM close_obligations o WHERE o.product_conversation_id=p.id AND o.phase!='completed')")
+        WHERE p.id=? AND w.ended_at_us IS NULL AND p.ordinary_lifecycle='open' AND w.enrolled_at_us<=?")
         .bind(snapshot.owner().as_str()).bind(entry.recorded_at_us().get()).fetch_all(&mut **tx).await?;
     for watch_id in watches {
         let event_id = uuid::Uuid::new_v4().to_string();

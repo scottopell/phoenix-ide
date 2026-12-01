@@ -541,8 +541,7 @@ async fn admit_remote_message(
                     RemoteSendRejectionCode::AuthorityInactive
                 }
                 SendChatServiceError::Busy => RemoteSendRejectionCode::Busy,
-                SendChatServiceError::CloseAdmissionFenced
-                | SendChatServiceError::HistoryUnavailable => {
+                SendChatServiceError::HistoryUnavailable => {
                     RemoteSendRejectionCode::TargetUnavailable
                 }
                 SendChatServiceError::AttachmentValidation(_)

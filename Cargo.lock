@@ -3019,6 +3019,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "phoenix-markdown"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "phoenix-mcp"
 version = "0.1.0"
 dependencies = [
@@ -3158,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix_ide"
-version = "0.13.2-rc.30"
+version = "0.13.2-rc.32"
 dependencies = [
  "async-trait",
  "axum",

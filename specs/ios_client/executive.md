@@ -58,8 +58,8 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-007 connectivity transparency | `OfflineBanner`, `ConnectionStateBar`, composer send tint |
 | REQ-IOS-008 auth/TLS | `PhoenixAPI` (Bearer), `ServerTrustDelegate` + `CertPinStore` (TOFU pinning), `Keychain` |
 | REQ-IOS-009 creation flow | `NewConversationView` |
-| REQ-IOS-010 rendering | `MessageViews.swift` (generic fallback), `ToolViews.swift` (dispatch + native bash/think renderers), `ConversationSession.toolUseIndex` (result join) |
-| REQ-IOS-011 typed state | `ConversationState.swift` (decode + fallback, tested), `StateViews.swift` (detail dispatch) |
+| REQ-IOS-010 rendering | Block Markdown and sub-range selection not started (`tasks/04008-p1-ready--ios-vnext-markdown-rendering.md`); otherwise `MessageViews.swift` (generic fallback), `ToolViews.swift` (dispatch + native bash/think renderers), `ConversationSession.toolUseIndex` (result join) |
+| REQ-IOS-011 typed state | `ConversationState.swift` (decode + fallback, tested), `StateViews.swift` (rendering, `BoundedStateCard`), `StateDetail.swift` (the one value shown, tested) |
 | REQ-IOS-012 action policy | `ConversationAction.swift` (policy axis), `ConversationSession.perform`, `AppModel.archive` |
 | REQ-IOS-013 task approval | `TaskApprovalCard` (StateViews.swift), approve/reject/feedback actions |
 | REQ-IOS-014 versioned persistence | `DiskStore.saveVersioned/loadVersioned` (tested), per-store schema version constants |
@@ -67,37 +67,43 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-016 question answering | `QuestionCard.swift`, `QuestionAnswers` encoder (tested), respond/dismiss actions |
 | REQ-IOS-017 coordinator access | `ConversationListView` pinned Ember button → `AppModel.openCoordinator`; `ConversationView.navigationTitle` uses session identity before the first snapshot |
 | REQ-IOS-018 advisory nudges | `AttentionMonitor` (diff tested), `BackgroundRefresh`, `NotificationRouter` |
-| REQ-IOS-019 grounding/files | Not started; blocked by ProductConversation migration (`tasks/04009-p2-blocked--ios-vnext-grounding-files.md`) |
-| REQ-IOS-020 prose reader | Not started; planned under `tasks/04010-p2-blocked--ios-vnext-prose-reader-comments.md` |
-| REQ-IOS-021 prose comments | Lifecycle specified in `ios_prose_feedback.allium`; implementation planned under `tasks/04010-p2-blocked--ios-vnext-prose-reader-comments.md` |
+| REQ-IOS-019 grounding/files | Deferred (ADR-309) (`tasks/04009-p3-blocked--ios-vnext-grounding-files.md`) |
+| REQ-IOS-020 prose reader | Deferred (ADR-309); `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
+| REQ-IOS-021 prose comments | Lifecycle specified in `ios_prose_feedback.allium`; deferred (ADR-309), `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
+| REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`, `ConversationListState` (shape, color and words; tested) |
+| REQ-IOS-025 message annotations | Not started (`tasks/42005-p1-blocked--ios-message-annotations.md`) |
+| REQ-IOS-026 durable draft | Not started; the composer draft is `ConversationView` view state (`tasks/42003-p1-ready--ios-durable-composer-draft.md`). Lifecycle: `ios_draft.allium` |
 
 ## Planned iOS vNext Program
 
 iOS vNext first establishes an independent deterministic native fixture
 harness, then migrates the client to the shipped ProductConversation REST
 aggregate while preserving ordinary transcript-row sessions as the sole owners
-of live SSE, cache, reducer, and outbox behavior. Core migration may begin after
-the fixture contract seam is committed and reviewed. Permanent delete,
+of live SSE, cache, reducer, and outbox behavior. Permanent delete,
 follow-up/source retrieval, grounding, and comments are later capabilities and
 do not block that migration.
 
 | Section | Status | Task |
 |---|---|---|
-| Program completion owner | Blocked | `tasks/04011-p1-blocked--ios-vnext-productconversation-expansion.md` |
-| ProductConversation migration | Blocked | `tasks/04004-p1-blocked--ios-vnext-productconversation-migration.md` |
+| Program completion owner | In progress | `tasks/04011-p1-in-progress--ios-vnext-productconversation-expansion.md` |
+| ProductConversation migration | List, cache and navigation identity shipped; open-conversation composition is in an open pull request | `tasks/04004-p1-in-progress--ios-vnext-productconversation-migration.md` |
 | Deterministic rendering fixture harness | Complete | `tasks/04005-p1-done--ios-vnext-rendering-fixture-harness.md` |
-| Conversation status and actions | Blocked | `tasks/04006-p2-blocked--ios-vnext-conversation-status-actions.md` |
-| Tool-output rendering | Blocked | `tasks/04007-p2-blocked--ios-vnext-tool-output-rendering.md` |
-| Markdown rendering | Blocked | `tasks/04008-p2-blocked--ios-vnext-markdown-rendering.md` |
-| Grounding and file browsing | Blocked | `tasks/04009-p2-blocked--ios-vnext-grounding-files.md` |
-| Prose reader and comments | Blocked | `tasks/04010-p2-blocked--ios-vnext-prose-reader-comments.md` |
+| Conversation status and actions | Blocked by ProductConversation migration | `tasks/04006-p2-blocked--ios-vnext-conversation-status-actions.md` |
+| Tool-output rendering | Blocked by message annotations | `tasks/04007-p2-blocked--ios-vnext-tool-output-rendering.md` |
+| Durable composer draft | Ready | `tasks/42003-p1-ready--ios-durable-composer-draft.md` |
+| Status indicator and state row | Complete; glanceability, VoiceOver, the real keyboard and iOS 17 unverified | `tasks/42004-p1-done--ios-status-indicator-and-state-row.md` |
+| Message annotations | Blocked by durable draft and Markdown rendering | `tasks/42005-p1-blocked--ios-message-annotations.md` |
+| Polish | Blocked by message annotations | `tasks/42006-p2-blocked--ios-companion-polish.md` |
+| Markdown rendering | Ready | `tasks/04008-p1-ready--ios-vnext-markdown-rendering.md` |
+| Grounding and file browsing | Deferred (ADR-309) | `tasks/04009-p3-blocked--ios-vnext-grounding-files.md` |
+| Prose reader and comments | Deferred (ADR-309) | `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 
 The fixture harness is one bounded implementation task. The remaining rows are
 umbrella section owners, not broad implementation instructions; they are split
 only when separate source ownership and scheduled concurrent work justify the
-coordination cost. ProductConversation migration remains blocked until the
-fixture contract seam is committed and reviewed. Later capability umbrellas
-remain blocked until independently scheduled.
+coordination cost. Markdown, tool
+rendering, the durable draft and the status indicator do not depend on the
+migration.
 
 ## Known Gaps / Future Work
 
@@ -117,14 +123,18 @@ remain blocked until independently scheduled.
 - Question responses omit option previews and per-answer notes
   (annotations); the server accepts answers without them.
 - Markdown rendering is inline-only (no fenced code blocks or tables); the
-  blocked iOS vNext Markdown section owns the comprehensive pass.
+  iOS vNext Markdown section owns the comprehensive pass.
 - Native tool renderers cover `bash` and `think` only; all other tools
   (patch, browser, keyword_search, tmux, …) hit the generic JSON cards. The
-  blocked iOS vNext tool-output section owns the renderer catalog and queue.
+  iOS vNext tool-output section owns the renderer catalog and queue.
 - Grounding/file browsing and the prose reader/commenting interface
   (`REQ-IOS-019` through `REQ-IOS-021`) are not implemented in the native
-  client. Their blocked iOS vNext sections are later capabilities and do not
-  block core ProductConversation migration.
+  client and are deferred by ADR-309.
+- Aggregate reconciliation can treat the row id of a conversation created on this
+  device as a removed ProductConversation and delete its session, snapshot and
+  outbox (deviation from REQ-IOS-005, `tasks/42007-p0-ready--ios-reconciliation-deletes-created-conve.md`).
+- `Outbox.enqueue` returns an entry when its disk write fails, so the composer
+  clears although the message is in memory only (deviation from REQ-IOS-026).
 - The `recoverable_inconsistency` trigger is time-based rather than
   causally proven (deviation recorded in REQ-IOS-002).
 

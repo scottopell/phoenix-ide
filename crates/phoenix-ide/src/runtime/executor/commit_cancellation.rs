@@ -111,9 +111,6 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
 
     pub(super) fn retain_cancellation_input(&mut self, input: CancellationInput) {
         debug_assert!(!self.has_pending_cancellation());
-        // Revoke closes admission even when an already-entered Close leaf holds
-        // the guard. Do not wait for that leaf while a batch write owns the actor.
-        self.try_revoke_native_close_source_entry();
         let retained = self.cancellation_custody.take_closing().filter(|cutoff| {
             let current = self.foreground_dispatch.owns_batch_origin(&cutoff.origin);
             if !current {
@@ -154,10 +151,6 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         &mut self,
         write: impl Future<Output = Result<(), String>> + Send,
     ) -> Result<(), String> {
-        #[cfg(test)]
-        if let Some(controller) = self.staged_native_close_source_entry.take() {
-            self.native_close_source_entry = Some(controller);
-        }
         tokio::pin!(write);
         loop {
             let observe = self.foreground_dispatch.has_open_batch_controls()
@@ -206,25 +199,12 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
             .expect("retained cancellation receipt");
         let (event, receipt) = input.into_parts();
         self.cancellation_custody = CancellationCustody::Applying(cutoff);
-        // The commit has returned, but a Close leaf may still hold source custody.
-        // Keep the original cutoff serviceable until the leaf drains; only then
-        // can semantic Stop apply or publish its durable source fence.
-        loop {
-            if self
-                .cancellation_custody
-                .pending_cutoff()
-                .is_some_and(|cutoff| cutoff <= tokio::time::Instant::now())
-            {
-                self.service_cancellation_resource_cutoff();
-            }
-            if self
-                .fatal_local_authority_fence
-                .fatal_authority_loss_is_latched()
-                || self.try_revoke_native_close_source_entry()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
+        if self
+            .cancellation_custody
+            .pending_cutoff()
+            .is_some_and(|cutoff| cutoff <= tokio::time::Instant::now())
+        {
+            self.service_cancellation_resource_cutoff();
         }
         let mut result = if self
             .fatal_local_authority_fence

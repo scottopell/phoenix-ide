@@ -1,7 +1,7 @@
 use super::super::{RequiredSettlementBoundary, ToolExecOutcome, ToolExecutionSlot};
 use super::{
     Arc, ConvState, ConversationRuntime, CurrentSelection, DispatchSelection, Event, LlmClient,
-    PreparationDisposition, PreparationFailureBoundary, PreparationObservation, PreparationPhase,
+    PreparationDisposition, PreparationFailureBoundary, PreparationObservation,
     PreparedOrdinaryTool, Storage, ToolCall, ToolExecutor, ToolPreparation, ToolResult,
 };
 use futures::FutureExt as _;
@@ -322,7 +322,12 @@ impl OrdinaryBatch {
             match &mut call.phase {
                 CallPhase::Running(execution) => execution.cancel.cancel(),
                 CallPhase::Preparing(preparation) => {
-                    preparation.phase = PreparationPhase::Interrupted;
+                    if let Some(PreparedOrdinaryTool::Result(result)) = preparation.interrupt() {
+                        call.phase = CallPhase::Ready {
+                            outcome: ToolExecOutcome::Completed(result),
+                            execution: None,
+                        };
+                    }
                 }
                 CallPhase::Unissued | CallPhase::Cleared | CallPhase::NoRead => {
                     call.phase = CallPhase::Ready {
@@ -841,6 +846,11 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
 
     pub(in super::super) fn commit_foreground_membership(&mut self) {
         if let ForegroundDispatch::Serial(serial) = &mut self.foreground_dispatch {
+            if matches!(self.state, ConvState::CancellingTool { .. }) {
+                if let Some(preparation) = &mut serial.preparation {
+                    preparation.release_parked();
+                }
+            }
             if serial.running.as_ref().is_some_and(|selection| {
                 !selection.owns(self.tool_preparation_runtime, &self.state)
             }) {
@@ -927,5 +937,21 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         };
         execution.task.abort();
         assert!((&mut execution.task).await.unwrap_err().is_cancelled());
+    }
+}
+
+#[cfg(test)]
+impl ForegroundDispatch {
+    pub(in super::super) fn every_preparation_finished(&self) -> bool {
+        match self {
+            Self::Serial(serial) => serial
+                .preparation
+                .as_ref()
+                .is_some_and(ToolPreparation::is_finished),
+            Self::OrdinaryBatch(batch) => batch.calls.iter().all(|call| match &call.phase {
+                CallPhase::Preparing(preparation) => preparation.is_finished(),
+                _ => false,
+            }),
+        }
     }
 }

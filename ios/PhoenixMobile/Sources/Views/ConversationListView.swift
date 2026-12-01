@@ -337,7 +337,7 @@ struct ConversationRow: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
                 leading
-                if let cachedPr { PrBadge(pr: cachedPr) }
+                if let cachedPr { PrBadge(pr: cachedPr).fixedSize() }
                 Spacer(minLength: 0)
             }
             VStack(alignment: .leading, spacing: 3) {
@@ -349,6 +349,29 @@ struct ConversationRow: View {
             }
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.accessibilityLabel(
+            state: .resolve(
+                presentationMode: conversation.presentation_mode,
+                requiresAction: conversation.requires_action ?? false,
+                stateType: conversation.stateType),
+            title: displayTitle,
+            unread: readState.unreadReason,
+            pr: cachedPr))
+    }
+
+    static func accessibilityLabel(
+        state: ConversationListState,
+        title: String,
+        unread: ProductConversationUnreadReason?,
+        pr: ProductConversationPr?
+    ) -> String {
+        [
+            state.words,
+            title,
+            unread.map(UnreadDot.label(for:)),
+            pr.map(PrBadge.accessibilityLabel(for:)),
+        ].compactMap { $0 }.joined(separator: ", ")
     }
 
     @ViewBuilder private var leading: some View {
@@ -411,52 +434,13 @@ struct PrBadge: View {
         Text(Self.label(for: pr))
             .font(.caption2.monospacedDigit().weight(.semibold))
             .lineLimit(1)
-            .fixedSize()
+            .minimumScaleFactor(0.5)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .foregroundStyle(tint)
             .background(tint.opacity(0.15), in: Capsule())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.accessibilityLabel(for: pr))
-    }
-}
-
-/// Inline state indicator per the Phoenix feedback pattern: green = idle/ok,
-/// orange = working, blue = needs the user, red = error, gray = done/unknown.
-/// The server's `presentation_mode`/`requires_action` are authoritative when
-/// present (they encode judgments the raw state type can't, e.g. whether a
-/// context_exhausted conversation was already continued); the state-type
-/// switch is the fallback for cached rows from older snapshots.
-struct StateDot: View {
-    var presentationMode: String?
-    var requiresAction = false
-    var stateType: String?
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 8, height: 8)
-    }
-
-    private var color: Color {
-        if requiresAction { return .blue }
-        switch presentationMode {
-        case "idle": return .green
-        case "working": return .orange
-        case "needs_action": return .blue
-        case "error": return .red
-        case "done": return .gray
-        default: break  // absent — fall back to the state type
-        }
-        switch stateType {
-        case "idle": return .green
-        case "error": return .red
-        case "awaiting_user_response", "awaiting_task_approval", "awaiting_recovery":
-            return .blue
-        case "terminal", "context_exhausted", "handed_off": return .gray
-        case nil: return .gray
-        default: return .orange  // any in-flight state
-        }
     }
 }
 

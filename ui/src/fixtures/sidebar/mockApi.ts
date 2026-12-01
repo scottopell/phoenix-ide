@@ -74,7 +74,6 @@ export function installSidebarFixtureApi(data: SidebarFixtureData, scenarioId: k
       before: null,
       has_older: false,
       product_conversation_id: row.product_conversation_id,
-      close: null,
       canonical_route: row.canonical_route,
       requested_transcript_row_id: latestTranscriptRowId,
       canonical_root: row.canonical_root,

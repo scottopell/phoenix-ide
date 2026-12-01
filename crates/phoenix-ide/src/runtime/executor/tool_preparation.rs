@@ -4,11 +4,10 @@ use super::{
     ToolResult,
 };
 use crate::runtime::deny_gate::{CheckedToolCall, DenyGate};
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use futures::FutureExt as _;
+use std::{future::Future, sync::Arc};
+use tokio::{sync::Semaphore, task::JoinHandle};
+use tracing::Instrument as _;
 
 pub(super) struct DispatchSelection {
     runtime: uuid::Uuid,
@@ -106,7 +105,58 @@ impl From<PreparedOrdinaryTool> for PreparedTool {
     }
 }
 
-type PreparationFuture<P> = Pin<Box<dyn Future<Output = Result<P, String>> + Send>>;
+/// One storage read of a preparation, under that store's admission. Scoped to the
+/// read: the rest of a preparation may wait on tool servers.
+pub(super) async fn admitted_read<T, E: ToString>(
+    admission: Option<Arc<Semaphore>>,
+    read: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    let _admitted = match admission {
+        Some(admission) => Some(
+            admission
+                .acquire_owned()
+                .await
+                .map_err(|_| "tool preparation admission closed".to_string())?,
+        ),
+        None => None,
+    };
+    read.await.map_err(|error| error.to_string())
+}
+
+/// A preparation read that makes progress whether or not its owner is polling it,
+/// and is aborted when that owner drops it.
+struct PreparationRead<P>(JoinHandle<Result<P, String>>);
+
+impl<P: Send + 'static> PreparationRead<P> {
+    fn spawn(read: impl Future<Output = Result<P, String>> + Send + 'static) -> Self {
+        Self(tokio::spawn(read.in_current_span()))
+    }
+
+    /// The outcome, if the read has already produced one.
+    fn take_finished(&mut self) -> Option<Result<P, String>> {
+        if !self.0.is_finished() {
+            return None;
+        }
+        tokio::task::unconstrained(self.finish()).now_or_never()
+    }
+
+    async fn finish(&mut self) -> Result<P, String> {
+        match (&mut self.0).await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // Only this owner's drop or runtime teardown aborts the read.
+                Err(_) => std::future::pending().await,
+            },
+        }
+    }
+}
+
+impl<P> Drop for PreparationRead<P> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub(super) struct ToolPreparation<P = PreparedTool> {
     selection: Arc<DispatchSelection>,
@@ -121,7 +171,12 @@ enum PreparationFailureBoundary {
 }
 
 enum PreparationPhase<P> {
-    Reading(Mutex<PreparationFuture<P>>),
+    Reading(PreparationRead<P>),
+    /// Produced before cancellation was selected, held until that cancellation
+    /// commits: a rejected checkpoint must not advance the round.
+    Parked(P),
+    /// Owed to the committed cancellation; `None` once observed.
+    Finished(Option<P>),
     Interrupted,
     NoRead,
 }
@@ -136,7 +191,7 @@ pub(super) struct PreparationObservation<P = PreparedTool> {
     result: PreparationDisposition<P>,
 }
 
-impl<P> ToolPreparation<P> {
+impl<P: Send + 'static> ToolPreparation<P> {
     fn reading(
         selection: Arc<DispatchSelection>,
         failure_boundary: PreparationFailureBoundary,
@@ -145,24 +200,62 @@ impl<P> ToolPreparation<P> {
         Self {
             selection,
             failure_boundary,
-            phase: PreparationPhase::Reading(Mutex::new(Box::pin(read))),
+            phase: PreparationPhase::Reading(PreparationRead::spawn(read)),
         }
+    }
+
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        matches!(&self.phase, PreparationPhase::Reading(read) if read.0.is_finished())
+    }
+
+    /// Interrupt an unfinished read and return the outcome of a finished one. A
+    /// failed read is no outcome: it is interrupted like an unfinished one.
+    fn interrupt(&mut self) -> Option<P> {
+        match std::mem::replace(&mut self.phase, PreparationPhase::Interrupted) {
+            PreparationPhase::Reading(mut read) => read.take_finished().and_then(Result::ok),
+            PreparationPhase::Parked(prepared) => Some(prepared),
+            PreparationPhase::Finished(prepared) => prepared,
+            PreparationPhase::Interrupted | PreparationPhase::NoRead => None,
+        }
+    }
+
+    /// The cancellation that parked this result is committed; let it be observed.
+    fn release_parked(&mut self) {
+        self.phase = match std::mem::replace(&mut self.phase, PreparationPhase::Interrupted) {
+            PreparationPhase::Parked(prepared) => PreparationPhase::Finished(Some(prepared)),
+            phase => phase,
+        };
     }
 
     pub(super) async fn observe(&mut self) -> PreparationObservation<P> {
         let result = match &mut self.phase {
-            PreparationPhase::Reading(read) => PreparationDisposition::Ready(
-                read.get_mut()
-                    .expect("exclusive tool preparation future")
-                    .as_mut()
-                    .await,
-            ),
+            PreparationPhase::Reading(read) => PreparationDisposition::Ready(read.finish().await),
+            PreparationPhase::Finished(prepared) => match prepared.take() {
+                Some(prepared) => PreparationDisposition::Ready(Ok(prepared)),
+                None => std::future::pending().await,
+            },
             PreparationPhase::Interrupted => PreparationDisposition::Interrupted,
-            PreparationPhase::NoRead => std::future::pending().await,
+            PreparationPhase::Parked(_) | PreparationPhase::NoRead => std::future::pending().await,
         };
         PreparationObservation {
             selection: Arc::clone(&self.selection),
             result,
+        }
+    }
+}
+
+impl ToolPreparation {
+    /// Cancellation keeps a typed result that already exists; a call that was
+    /// only cleared to run, or whose effect is still owed, is interrupted.
+    fn interrupt_keeping_result(&mut self) {
+        if matches!(self.phase, PreparationPhase::Finished(_)) {
+            return;
+        }
+        if let Some(PreparedTool::Result(event)) = self.interrupt() {
+            if matches!(*event, Event::ToolComplete { .. }) {
+                self.phase = PreparationPhase::Parked(PreparedTool::Result(event));
+            }
         }
     }
 }
@@ -284,6 +377,12 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 self.serial_dispatch_mut().preparation = Some(pending);
                 return Ok(None);
             }
+            PreparationDisposition::Ready(Ok(PreparedTool::Result(event)))
+                if matches!(self.state, ConvState::CancellingTool { .. })
+                    && matches!(*event, Event::ToolComplete { .. }) =>
+            {
+                return Ok(Some(*event));
+            }
             PreparationDisposition::Ready(_)
                 if !matches!(self.state, ConvState::ToolExecuting { .. }) =>
             {
@@ -348,7 +447,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                     .preparation
                     .as_mut()
                     .expect("checked read owner")
-                    .phase = PreparationPhase::Interrupted;
+                    .interrupt_keeping_result();
             }
         }
     }
@@ -373,7 +472,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 .preparation
                 .as_mut()
                 .expect("exact read owner checked")
-                .phase = PreparationPhase::Interrupted;
+                .interrupt_keeping_result();
             return true;
         }
         false
@@ -436,9 +535,11 @@ async fn prepare_selected_policy<S: Storage>(
     surface: LlmToolSurface,
 ) -> Result<SelectedToolPolicy, String> {
     let tool = &origin.tool;
-    let policy = storage
-        .load_tool_admission_policy(&origin.context.conversation_id)
-        .await?;
+    let policy = admitted_read(
+        storage.tool_preparation_admission(),
+        storage.load_tool_admission_policy(&origin.context.conversation_id),
+    )
+    .await?;
     let definition = policy
         .declarations()
         .iter()
@@ -483,9 +584,11 @@ async fn prepare_ordinary_call<S: Storage>(
     let context = &origin.context;
     let legacy_tmux_conversation_id = match &context.resource_scope {
         phoenix_core::work_scope::ResourceScopeKey::Work(scope_id) => {
-            storage
-                .get_work_scope_legacy_conversation_id(scope_id)
-                .await?
+            admitted_read(
+                storage.tool_preparation_admission(),
+                storage.get_work_scope_legacy_conversation_id(scope_id),
+            )
+            .await?
         }
         phoenix_core::work_scope::ResourceScopeKey::Unattached(id) => Some(id.clone()),
         phoenix_core::work_scope::ResourceScopeKey::Coordinator

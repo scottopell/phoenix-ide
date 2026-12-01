@@ -464,11 +464,6 @@ def _write_nextest_profile_config(profile: CheckWorkProfile) -> Path:
     command_args = [
         sys.executable, str(wrapper), "--output-dir", str(output_dir), "--",
     ]
-    if os.environ.get("PHOENIX_CHECK_CLOSE_UNPRIVILEGED") == "1":
-        # Keep profiling in the runner identity, outside the harness's env -i.
-        command_args.extend([
-            "bash", str(ROOT / "scripts" / "ci" / "close-nextest-wrapper.sh"), str(ROOT),
-        ])
     command = json.dumps(command_args)
     config.write_text(
         'nextest-version = "0.9.98"\n'
@@ -479,15 +474,6 @@ def _write_nextest_profile_config(profile: CheckWorkProfile) -> Path:
         'filter = "all()"\n'
         'run-wrapper = "phoenix-cpu"\n'
     )
-    if os.environ.get("PHOENIX_CHECK_CLOSE_UNPRIVILEGED") == "1":
-        with config.open("a") as config_file:
-            config_file.write(
-                '\n[test-groups.close-physical-identity]\n'
-                'max-threads = 1\n\n'
-                '[[profile.phoenix-cpu.overrides]]\n'
-                'filter = "binary(=phoenix_ide) & test(worktree_physical::)"\n'
-                'test-group = "close-physical-identity"\n'
-            )
     return config
 
 
@@ -4408,6 +4394,9 @@ def _categorize_changed_paths(paths) -> set:
         if p.startswith("ui/src/generated/"):
             cats.add("RUST")
         if p.startswith("ui/") and not p.startswith("ui/dist/"):
+            cats.add("UI")
+        # The web renderer's vectors are asserted by vitest and by the native crate.
+        if p == "crates/phoenix-markdown/tests/parity.json":
             cats.add("UI")
         if p.startswith("tasks/"):
             cats.add("TASKS")
