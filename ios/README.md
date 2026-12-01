@@ -60,52 +60,33 @@ server on a tailnet/VPN and use its tailnet hostname.
 Internal testing only: up to 100 App Store Connect users, no beta review. A build
 **expires 90 days after upload**; ship a new one before then.
 
-### One-time setup (account owner)
+### First build: from your Mac, no key
+
+Account owner, once:
 
 1. [Identifiers](https://developer.apple.com/account/resources/identifiers/list):
-   register the App ID `com.scottopell.phoenix-ide` (explicit, no capabilities),
-   unless a development install already registered it.
+   choose the **paid** team at the top right and register the App ID
+   `com.scottopell.phoenix-ide` (explicit, no capabilities). Skip this if that team
+   already lists it. If Apple says it is unavailable, another team owns it, such as a
+   free personal team that Xcode once signed with. The paid team cannot use it until
+   that team deletes it, or the app takes another bundle ID.
 2. [Apps](https://appstoreconnect.apple.com/apps) → **+** → New App: iOS, that
    bundle ID, any SKU, and a name nobody else uses in the App Store. The phone
    shows "Phoenix" whatever the name is.
 3. That app → TestFlight → **+** next to Internal Testing: make a group, enable
-   automatic distribution, add yourself.
+   automatic distribution, add yourself. A tester must be a user in
+   [Users and Access](https://appstoreconnect.apple.com/access/users) with the Account
+   Holder, Admin, App Manager, Developer or Marketing role and access to the app. The
+   Account Holder already qualifies.
 4. Confirm the export-compliance answer. `project.yml` declares
    `ITSAppUsesNonExemptEncryption: false` because the app's only encryption is
    HTTPS from iOS (URLSession) and its only other cryptography is a SHA-256 hash of
    the server certificate; the Rust parser has none. Apple's
    [overview](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance)
    makes this your decision. This is the reasoning, not legal advice.
-5. Install [TestFlight](https://apps.apple.com/app/testflight/id899247664) on the
-   phone and accept the emailed invitation. It comes after the first build.
 
-Only for the hosted workflow:
-
-6. [Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations/api):
-   make a **new** team key with the **Admin** role. Lower roles are reported not to
-   reach cloud-managed signing. The role cannot be edited and the key downloads once.
-7. [Repository → Settings → Environments](https://github.com/scottopell/phoenix-ide/settings/environments):
-   create `ios-testflight` **before the first dispatch** (GitHub otherwise creates it
-   unprotected). Deployment branches: `main` only. Required reviewer: yourself.
-8. In that environment add `APPLE_TEAM_ID`, `APP_STORE_CONNECT_KEY_ID`,
-   `APP_STORE_CONNECT_ISSUER_ID` and `APP_STORE_CONNECT_API_KEY` (the `.p8` text). Do
-   not copy the macOS release key: see
-   [ADR-316](../specs/adrs/316_testflight-builds-sign-after-building-with-their-own-key.md).
-
-### Shipping a build
-
-**Hosted:** [Actions → iOS TestFlight](https://github.com/scottopell/phoenix-ide/actions/workflows/ios-testflight.yml)
-→ Run workflow on `main`. Start with `validate`: it archives, signs, exports and
-checks, and uploads nothing. It does reach Apple, which may create the certificate
-and profile. Then run `upload`. Allow about 10 minutes of work plus the wait for a
-macOS runner, which has recently ranged from seconds to 20 minutes, plus Apple's
-processing.
-
-The commit must be on `main` with a passing iOS CI run for the same iOS sources. If
-the gate says there is none, the newest one failed or was cancelled: re-run it.
-
-**Local**, with the Apple account signed in under Xcode → Settings → Accounts, and no
-key at all. From a clean checkout of `main`:
+Then, with the Apple account signed in under Xcode → Settings → Accounts, from a clean
+checkout of `main` (this checks neither CI nor `main`; that is on you):
 
 ```bash
 python3 scripts/ios_release.py archive /tmp/PhoenixMobile.xcarchive
@@ -119,13 +100,53 @@ APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py validate /tmp/PhoenixMobi
 APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py upload /tmp/PhoenixMobile.xcarchive
 ```
 
-The local route does not check CI or `main`; that is on you.
+`validate` uploads nothing, but it reaches Apple: it may create a certificate and
+profile in the account, and Xcode may write a certificate's **private key to your login
+keychain**. Delete it in Keychain Access if you do not want to keep it.
 
-The build number is the UTC minute of the archive (`202612011530`), so it rises
-across both routes. `MARKETING_VERSION` in `project.yml` is the version; raise it
-when you want a new one. Uploads need Xcode 26 or later with the iOS 26 SDK
+5. Install [TestFlight](https://apps.apple.com/app/testflight/id899247664) on the
+   phone and accept the emailed invitation.
+
+The build number is the UTC minute of the archive (`202612011530`), by the clock of
+the machine that built it. `MARKETING_VERSION` in `project.yml` is the version; raise
+it when you want a new one. Uploads need Xcode 26 or later with the iOS 26 SDK
 ([requirements](https://developer.apple.com/news/upcoming-requirements/)); Apple has
 announced the iOS 27 SDK for April 2027, when `DEVELOPER_DIR` in the workflow must move.
+
+### Later builds: the hosted workflow
+
+Optional. Account owner, once, in this order:
+
+1. [Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations/api):
+   make a **new** team key with the **Admin** role. Lower roles are reported not to
+   reach cloud-managed signing. The role cannot be edited and the key downloads once.
+2. [Repository → Settings → Environments](https://github.com/scottopell/phoenix-ide/settings/environments):
+   create `ios-testflight` **before the first dispatch** (GitHub otherwise creates it
+   unprotected).
+   - Deployment branches and tags: **Selected branches and tags**, with one branch
+     rule, `main`. Not "Protected branches only": `main` is protected by a ruleset,
+     which that choice does not count, so it would allow every branch.
+   - Required reviewer: yourself.
+   - Allow administrators to bypass: **off**.
+   - Prevent self-review: **off**, or you could not approve your own dispatch.
+   - The approval is not proof of a person: automation signed in as you, such as an
+     agent with your `gh` login, can still give it.
+3. In that environment add `APPLE_TEAM_ID`, `APP_STORE_CONNECT_KEY_ID`,
+   `APP_STORE_CONNECT_ISSUER_ID` and `APP_STORE_CONNECT_API_KEY` (the `.p8` text). Do
+   not copy the macOS release key: see
+   [ADR-316](../specs/adrs/316_testflight-builds-sign-after-building-with-their-own-key.md).
+
+To ship: [Actions → iOS TestFlight](https://github.com/scottopell/phoenix-ide/actions/workflows/ios-testflight.yml)
+→ Run workflow on `main`. Start with `validate`, which uploads nothing but may create a
+certificate and profile. Then run `upload`. One job builds without secrets; the second
+waits for your approval, then signs. Each waits for its own macOS runner, which has
+recently taken from seconds to 20 minutes, so allow up to an hour before Apple's
+processing.
+
+The commit must be the head of `main`, also when the second job starts, so a merge in
+between means dispatching again. It needs a passing iOS CI run for the same iOS
+sources. If the gate says there is none, the newest one failed or was cancelled:
+re-run it.
 
 ### Replacing a development install
 

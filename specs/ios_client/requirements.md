@@ -825,15 +825,15 @@ AND SHALL expose truthful accessible naming and disabled-state feedback.
 ### REQ-IOS-027: TestFlight Distribution
 
 WHEN a TestFlight build is uploaded by the hosted workflow
-THE SYSTEM SHALL require the build commit to be on `main`
+THE SYSTEM SHALL require the build commit to be the head of `main`, again at signing
 AND require the newest completed, uncancelled iOS CI run on `main` covering the same iOS sources to have passed
 
 WHEN the workflow signs or uploads
-THE SYSTEM SHALL expose signing credentials only in a protected environment, to a step that runs after the app is built
+THE SYSTEM SHALL expose signing credentials only in a protected environment, to a job that installs and builds nothing and that verifies the archive it received
 AND remove credential files when that step ends, including on failure
 
 WHEN a build is prepared for upload
-THE SYSTEM SHALL give it a build number greater than every earlier build's
+THE SYSTEM SHALL give it the UTC minute of its archive as build number
 AND SHALL refuse it when its version, bundle identifier, SDK, export-compliance declaration or signature is not the intended one, when its binary contains Debug-only code, or when it uses a required-reason API that its privacy manifest does not declare
 
 THE SYSTEM SHALL offer a validate mode that archives, signs and exports without uploading

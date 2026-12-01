@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   gate:
-    name: commit is on main and its iOS CI passed
+    name: commit is the head of main and its iOS CI passed
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -47,12 +47,14 @@ jobs:
           SHA: ${{ github.sha }}
         run: python3 scripts/ios_release.py gate "$SHA"
 
-  ship:
-    name: ${{ inputs.mode }}
+  # Runs third-party build code (XcodeGen, cargo build scripts, Xcode build phases),
+  # so it has no environment and can read no secret.
+  build:
     needs: gate
     runs-on: macos-26
-    environment: ios-testflight
     timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
@@ -70,7 +72,47 @@ jobs:
             --target aarch64-apple-ios --target aarch64-apple-ios-sim
       - name: Archive unsigned
         run: python3 scripts/ios_release.py archive "$RUNNER_TEMP/PhoenixMobile.xcarchive"
-      # The only step that sees the secrets, and it runs no build script.
+      - name: Pack
+        id: pack
+        run: |
+          tar -czf archive.tar.gz -C "$RUNNER_TEMP" PhoenixMobile.xcarchive
+          echo "digest=$(shasum -a 256 archive.tar.gz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-archive
+          path: archive.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # A fresh runner that installs and builds nothing. It treats the archive as data.
+  ship:
+    name: ${{ inputs.mode }}
+    needs: [gate, build]
+    runs-on: macos-26
+    environment: ios-testflight
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require that this is still the head of main
+        env:
+          SHA: ${{ github.sha }}
+        run: python3 -I scripts/ios_release.py head "$SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-archive
+          path: ${{ runner.temp }}/unsigned
+      - name: Verify and unpack the archive
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "The build job gave no digest" >&2; exit 1; }
+          echo "$DIGEST  $RUNNER_TEMP/unsigned/archive.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/unsigned/archive.tar.gz" -C "$RUNNER_TEMP/unsigned"
       - name: Sign and ship
         env:
           MODE: ${{ inputs.mode }}
@@ -80,8 +122,8 @@ jobs:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
         run: |
           mkdir -m 700 "$RUNNER_TEMP/signing"
-          RUNNER_TEMP="$RUNNER_TEMP/signing" \
-            python3 scripts/ios_release.py "$MODE" "$RUNNER_TEMP/PhoenixMobile.xcarchive"
+          RUNNER_TEMP="$RUNNER_TEMP/signing" python3 -I scripts/ios_release.py "$MODE" \
+            "$RUNNER_TEMP/unsigned/PhoenixMobile.xcarchive"
       - name: Remove signing files
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"

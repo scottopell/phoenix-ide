@@ -37,24 +37,36 @@ Choose option 2, and keep option 4 as a second way to run the same script. Cloud
 signing with a key is unproven until the first run, and the local way does not
 depend on it. Option 3 is the fallback if an Admin key is refused.
 
-The archive is built unsigned, with no secret present, and signed by a later step
-that runs no build script. The build number is the UTC minute, so hosted and local
-builds rise together and nothing has to be stored.
+Building runs code nobody here reviews each time: XcodeGen from Homebrew, cargo
+build scripts, Xcode build phases. Such code could rewrite the release script or
+watch the runner's files, so a later step of the same job is no protection. One job,
+with no environment, builds the unsigned archive. A second job, on a fresh runner with
+the environment, checks out the commit, installs nothing, verifies the archive's
+digest, which the build job reports as an output, and then signs and uploads.
+
+The build number is the UTC minute, so nothing has to be stored.
 
 iOS CI is filtered by path, so most commits on `main` have no run of their own.
-The gate accepts the newest run whose filtered sources equal the build commit's.
+The gate accepts the newest run whose filtered sources equal the build commit's. Both
+the gate and the signing job require the commit to be the head of `main`, so re-running
+an old run cannot ship older code.
 
 ## Consequences
 
 - **Positive:** the macOS release credentials are unchanged, and each route can be
   withdrawn alone.
 - **Negative:** an Admin key is powerful. Only the environment's branch policy and
-  required reviewer stand between it and a workflow on `main`.
-- **Negative:** build and signing share one runner, so code that compromises the
-  runner during the build could reach the later step. A second job would prevent
-  that and wait for a second macOS runner.
-- **Neutral:** two builds cannot be made in the same minute. App Store Connect
-  refuses the second.
+  required reviewer stand between it and a workflow on `main`, and automation holding
+  the owner's GitHub credentials can give that approval.
+- **Negative:** every build waits for two macOS runners, and a merge to `main` in
+  between makes it start again.
+- **Negative:** the digest proves that the archive is the one the build job made, not
+  that the build was honest. Compromised build code can still ship a bad app, but
+  cannot reach the key.
+- **Negative:** build numbers follow the building machine's clock. A clock set back, or
+  a hosted and a local archive uploaded out of order, gives a number that is not
+  higher. App Store Connect refuses a duplicate.
+- **Neutral:** the unsigned archive is an artifact of a public repository for a day.
 
 ## References
 

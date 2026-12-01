@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Archive, check and ship the iOS app to TestFlight. Used by CI and by hand; see ios/README.md.
 
-  ios_release.py gate SHA              the commit is on main and its iOS CI passed
+  ios_release.py gate SHA              the commit is the head of main and its iOS CI passed
+  ios_release.py head SHA              the commit is still the head of main
   ios_release.py archive ARCHIVE       build an unsigned Release archive and check it
   ios_release.py validate ARCHIVE      sign and export it, check the result, upload nothing
   ios_release.py upload ARCHIVE        validate, then upload to TestFlight
@@ -35,7 +36,14 @@ KEY_VARIABLES = ("APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_ISSUER_ID", "APP
 REQUIRED_REASON_SYMBOLS = {
     "NSPrivacyAccessedAPICategoryUserDefaults": {"_OBJC_CLASS_$_NSUserDefaults"},
     "NSPrivacyAccessedAPICategorySystemBootTime": {"_mach_absolute_time"},
-    "NSPrivacyAccessedAPICategoryDiskSpace": {"_statfs", "_statvfs", "_fstatfs", "_fstatvfs"},
+    # Apple lists the getattrlist calls under both disk space and file timestamps.
+    "NSPrivacyAccessedAPICategoryDiskSpace": {
+        "_statfs", "_statvfs", "_fstatfs", "_fstatvfs",
+        "_getattrlist", "_fgetattrlist", "_getattrlistat",
+        "_NSURLVolumeAvailableCapacityKey", "_NSURLVolumeAvailableCapacityForImportantUsageKey",
+        "_NSURLVolumeAvailableCapacityForOpportunisticUsageKey", "_NSURLVolumeTotalCapacityKey",
+        "_NSFileSystemFreeSize", "_NSFileSystemSize",
+    },
     "NSPrivacyAccessedAPICategoryFileTimestamp": {
         "_stat", "_fstat", "_fstatat", "_lstat", "_getattrlist", "_fgetattrlist",
         "_getattrlistat", "_getattrlistbulk",
@@ -44,9 +52,9 @@ REQUIRED_REASON_SYMBOLS = {
     },
 }
 REQUIRED_REASON_SELECTORS = {
-    "NSPrivacyAccessedAPICategorySystemBootTime": {b"systemUptime"},
-    "NSPrivacyAccessedAPICategoryActiveKeyboards": {b"activeInputModes"},
-    "NSPrivacyAccessedAPICategoryFileTimestamp": {b"fileModificationDate"},
+    "NSPrivacyAccessedAPICategorySystemBootTime": {"systemUptime"},
+    "NSPrivacyAccessedAPICategoryActiveKeyboards": {"activeInputModes"},
+    "NSPrivacyAccessedAPICategoryFileTimestamp": {"fileModificationDate"},
 }
 # Present in every Debug build: the fixture harness and the UI-test reset.
 DEBUG_MARKERS = (b"FixtureAppLaunch", b"FixtureScenario", b"-ui-testing-reset")
@@ -68,16 +76,23 @@ def run(command, **options):
 
 def ci_paths(workflow_text):
     """The push path filter of ios.yml: what iOS CI is run for, so what its result covers."""
-    paths = None
-    in_push = False
+    paths = []
+    in_push = in_paths = False
     for line in workflow_text.splitlines():
-        if re.match(r"  \S", line):
-            in_push = line.strip() == "push:"
-        elif re.match(r"\S", line):
-            in_push = False
-        elif in_push and line.strip() == "paths:":
-            paths = []
-        elif in_push and paths is not None and (item := re.fullmatch(r'\s+- "([^"!]+)"', line)):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= 2:
+            in_push, in_paths = line == "  push:", False
+        elif in_push and indent == 4:
+            in_paths = line == "    paths:"
+            if not in_paths and line != "    branches:":
+                raise ReleaseError(f"{WORKFLOW} has a push filter the gate does not understand: {line.strip()}")
+        elif in_paths:
+            # Only spellings that GitHub's filter and git's glob pathspec read alike.
+            item = re.fullmatch(r'      - "([A-Za-z0-9_./*-]+)"', line)
+            if not item:
+                raise ReleaseError(f"{WORKFLOW} has a path the gate does not understand: {line.strip()}")
             paths.append(item[1])
     if not paths:
         raise ReleaseError(f"{WORKFLOW} has no push path filter to qualify against")
@@ -101,9 +116,21 @@ def qualifying_run(runs, same_inputs):
     raise ReleaseError("no iOS CI run on main covers these sources")
 
 
-def gate(sha):
+def require_head(sha):
+    """Re-running an old run would otherwise ship older code under a newer build number."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ReleaseError("the commit must be a full lowercase SHA")
+    remote = run(
+        ["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
+        cwd=ROOT, capture_output=True, text=True, timeout=60,
+    )
+    head = remote.stdout.split()[0]
+    if head != sha:
+        raise ReleaseError(f"main is now {head}, not {sha}: dispatch the workflow again")
+
+
+def gate(sha):
+    require_head(sha)
 
     def git(*arguments):
         return subprocess.run(["git", *arguments], cwd=ROOT, capture_output=True, text=True)
@@ -111,8 +138,6 @@ def gate(sha):
     def ancestor(commit, of):
         return git("merge-base", "--is-ancestor", commit, of).returncode == 0
 
-    if not ancestor(sha, "origin/main"):
-        raise ReleaseError(f"{sha} is not on main")
     workflow = git("show", f"{sha}:{WORKFLOW}")
     if workflow.returncode:
         raise ReleaseError(f"{WORKFLOW} is missing at {sha}")
@@ -134,7 +159,7 @@ def gate(sha):
 
 
 def build_number(now=None):
-    """UTC minutes as YYYYMMDDHHMM: rises with every build, hosted or local, with nothing to store."""
+    """UTC minutes as YYYYMMDDHHMM. Follows the building machine's clock, with nothing to store."""
     return (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%d%H%M")
 
 
@@ -179,13 +204,17 @@ def info_problems(info, number, marketing_version):
     return problems
 
 
-def used_categories(symbols, binary):
-    used = {category for category, names in REQUIRED_REASON_SYMBOLS.items() if names & symbols}
-    # Selector names are whole C strings, so a longer name that contains one does not count.
-    used |= {
-        category for category, names in REQUIRED_REASON_SELECTORS.items()
-        if any(b"\0" + name + b"\0" in binary for name in names)
+def selectors(otool_output):
+    """The strings of `otool -v -s __TEXT __objc_methname`, whose lines are an address and a name."""
+    return {
+        line.split()[-1] for line in otool_output.splitlines()
+        if re.match(r"[0-9a-f]{8,}\s+\S", line)
     }
+
+
+def used_categories(symbols, selector_names):
+    used = {category for category, names in REQUIRED_REASON_SYMBOLS.items() if names & symbols}
+    used |= {category for category, names in REQUIRED_REASON_SELECTORS.items() if names & selector_names}
     return used
 
 
@@ -206,6 +235,10 @@ def check_app(app, number):
     binary = (app / "PhoenixMobile").read_bytes()
     nm = run(["xcrun", "nm", "-u", str(app / "PhoenixMobile")], capture_output=True, text=True)
     symbols = {line.split()[-1] for line in nm.stdout.splitlines() if line.strip()}
+    otool = run(
+        ["xcrun", "otool", "-v", "-s", "__TEXT", "__objc_methname", str(app / "PhoenixMobile")],
+        capture_output=True, text=True,
+    )
     project = (PROJECT / "project.yml").read_text()
     marketing_version = re.search(r'MARKETING_VERSION: "([0-9.]+)"', project)
     problems = info_problems(
@@ -213,7 +246,7 @@ def check_app(app, number):
     )
     manifest = app / "PrivacyInfo.xcprivacy"
     if manifest.exists():
-        used = used_categories(symbols, binary)
+        used = used_categories(symbols, selectors(otool.stdout))
         print("required-reason APIs in the binary:", ", ".join(sorted(used)) or "none")
         problems += privacy_problems(plistlib.loads(manifest.read_bytes()), used)
     else:
@@ -223,12 +256,24 @@ def check_app(app, number):
         raise ReleaseError("the app is not shippable:\n  " + "\n  ".join(problems))
 
 
-def entitlement_problems(entitlements, team):
-    expected = {"application-identifier": f"{team}.{BUNDLE_ID}", "get-task-allow": False}
-    return [
-        f"entitlement {key} is wrong" for key, value in expected.items()
-        if entitlements.get(key, False) != value
+def signature_problems(entitlements, details, team):
+    expected = {
+        "application-identifier": f"{team}.{BUNDLE_ID}",
+        "com.apple.developer.team-identifier": team,
+        "get-task-allow": False,
+        "beta-reports-active": True,
+    }
+    problems = [
+        f"entitlement {key} is missing or wrong" for key, value in expected.items()
+        if entitlements.get(key) is not value and (isinstance(value, bool) or entitlements.get(key) != value)
     ]
+    lines = details.splitlines()
+    leaf = next((line for line in lines if line.startswith("Authority=")), "no authority")
+    if not re.match(r"Authority=(Apple|iPhone) Distribution: ", leaf):
+        problems.append("it is not signed by a distribution certificate")
+    if f"TeamIdentifier={team}" not in lines:
+        problems.append("it is signed by another team")
+    return problems
 
 
 # --- sign and ship ----------------------------------------------------------------------------
@@ -286,6 +331,9 @@ def export(path, team, key, destination, work):
 def ship(path, upload):
     team, key = credentials(os.environ)
     number = plistlib.loads((archived_app(path) / "Info.plist").read_bytes())["CFBundleVersion"]
+    if not re.fullmatch(r"20\d{10}", number):
+        raise ReleaseError("the archive's build number is not one this script makes")
+    check_app(archived_app(path), number)
     with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
         work = Path(directory)
         packages = list(export(path, team, key, "export", work).glob("*.ipa"))
@@ -297,7 +345,8 @@ def ship(path, upload):
         check_app(app, number)
         run(["codesign", "--verify", "--strict", str(app)])
         signed = run(["codesign", "-d", "--entitlements", "-", "--xml", str(app)], capture_output=True)
-        if problems := entitlement_problems(plistlib.loads(signed.stdout), team):
+        details = run(["codesign", "-d", "--verbose=4", str(app)], capture_output=True, text=True)
+        if problems := signature_problems(plistlib.loads(signed.stdout), details.stderr, team):
             raise ReleaseError("the signature is not for distribution: " + ", ".join(problems))
         print(f"build {number} exports and is signed for TestFlight")
         if upload:
@@ -307,11 +356,14 @@ def ship(path, upload):
 
 def main(arguments):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["gate", "archive", "validate", "upload"])
-    parser.add_argument("target", help="a commit SHA for gate, an .xcarchive path otherwise")
+    parser.add_argument("command", choices=["gate", "head", "archive", "validate", "upload"])
+    parser.add_argument("target", help="a commit SHA for gate and head, an .xcarchive path otherwise")
     options = parser.parse_args(arguments)
     if options.command == "gate":
         gate(options.target)
+        return
+    if options.command == "head":
+        require_head(options.target)
         return
     path = Path(options.target).resolve()
     if path.suffix != ".xcarchive":
