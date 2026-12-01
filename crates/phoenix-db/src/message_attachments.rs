@@ -3,11 +3,6 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use std::collections::HashMap;
 
-struct HydratedAttachments {
-    files: Vec<FileAttachment>,
-    images: Vec<ImageData>,
-}
-
 /// Hydrate normalized attachments with exactly one file query and one image
 /// query, independent of transcript length. The bound JSON array avoids both a
 /// variable SQL shape and `SQLite`'s host-parameter limit.
@@ -15,36 +10,14 @@ pub(crate) async fn hydrate(
     connection: &mut SqliteConnection,
     messages: &mut [Message],
 ) -> DbResult<()> {
-    let file_message_ids = messages
-        .iter()
-        .filter(|message| {
-            matches!(
-                message.message_type,
-                crate::MessageType::User | crate::MessageType::Skill
-            )
-        })
-        .map(|message| message.message_id.as_str())
-        .collect::<Vec<_>>();
     let image_message_ids = messages
         .iter()
         .filter(|message| message.message_type == crate::MessageType::User)
         .map(|message| message.message_id.as_str())
         .collect::<Vec<_>>();
-    let file_message_ids = serde_json::to_string(&file_message_ids)
-        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
     let image_message_ids = serde_json::to_string(&image_message_ids)
         .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
 
-    let file_rows = sqlx::query(
-        "SELECT attachment.message_id, attachment.original_name, attachment.media_type,
-                attachment.size_bytes, attachment.stored_path
-         FROM json_each(?1) requested
-         JOIN message_files attachment ON attachment.message_id = requested.value
-         ORDER BY requested.key, attachment.ordinal",
-    )
-    .bind(&file_message_ids)
-    .fetch_all(&mut *connection)
-    .await?;
     let image_rows = sqlx::query(
         "SELECT attachment.message_id, attachment.media_type, attachment.data
          FROM json_each(?1) requested
@@ -55,43 +28,77 @@ pub(crate) async fn hydrate(
     .fetch_all(&mut *connection)
     .await?;
 
-    let mut by_message = HashMap::<String, HydratedAttachments>::new();
-    for row in file_rows {
-        let message_id = row.try_get("message_id")?;
-        by_message
-            .entry(message_id)
-            .or_insert_with(empty_attachments)
-            .files
-            .push(file_from_row(&row)?);
-    }
+    let mut files = files_by_message(connection, messages).await?;
+    let mut images = HashMap::<String, Vec<ImageData>>::new();
     for row in image_rows {
         let (message_id, image) = image_from_row(&row)?;
-        by_message
-            .entry(message_id)
-            .or_insert_with(empty_attachments)
-            .images
-            .push(image);
+        images.entry(message_id).or_default().push(image);
     }
-    for message in messages {
-        if matches!(
-            message.message_type,
-            crate::MessageType::User | crate::MessageType::Skill
-        ) {
-            let attachments = by_message
-                .remove(&message.message_id)
-                .unwrap_or_else(empty_attachments);
-            message
-                .content
-                .set_attachments(attachments.images, attachments.files);
-        }
-    }
+    attach(messages, &mut files, &mut images);
     Ok(())
 }
 
-fn empty_attachments() -> HydratedAttachments {
-    HydratedAttachments {
-        files: Vec::new(),
-        images: Vec::new(),
+/// [`hydrate`] without reading image data, for readers of the index text, which
+/// does not contain it.
+pub(crate) async fn hydrate_files(
+    connection: &mut SqliteConnection,
+    messages: &mut [Message],
+) -> DbResult<()> {
+    let mut files = files_by_message(connection, messages).await?;
+    attach(messages, &mut files, &mut HashMap::new());
+    Ok(())
+}
+
+fn may_have_files(message: &Message) -> bool {
+    matches!(
+        message.message_type,
+        crate::MessageType::User | crate::MessageType::Skill
+    )
+}
+
+async fn files_by_message(
+    connection: &mut SqliteConnection,
+    messages: &[Message],
+) -> DbResult<HashMap<String, Vec<FileAttachment>>> {
+    let ids = messages
+        .iter()
+        .filter(|message| may_have_files(message))
+        .map(|message| message.message_id.as_str())
+        .collect::<Vec<_>>();
+    let ids = serde_json::to_string(&ids).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    let rows = sqlx::query(
+        "SELECT attachment.message_id, attachment.original_name, attachment.media_type,
+                attachment.size_bytes, attachment.stored_path
+         FROM json_each(?1) requested
+         JOIN message_files attachment ON attachment.message_id = requested.value
+         ORDER BY requested.key, attachment.ordinal",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    let mut files = HashMap::<String, Vec<FileAttachment>>::new();
+    for row in rows {
+        files
+            .entry(row.try_get("message_id")?)
+            .or_default()
+            .push(file_from_row(&row)?);
+    }
+    Ok(files)
+}
+
+fn attach(
+    messages: &mut [Message],
+    files: &mut HashMap<String, Vec<FileAttachment>>,
+    images: &mut HashMap<String, Vec<ImageData>>,
+) {
+    for message in messages
+        .iter_mut()
+        .filter(|message| may_have_files(message))
+    {
+        message.content.set_attachments(
+            images.remove(&message.message_id).unwrap_or_default(),
+            files.remove(&message.message_id).unwrap_or_default(),
+        );
     }
 }
 
