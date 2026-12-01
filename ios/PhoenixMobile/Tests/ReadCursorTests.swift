@@ -349,6 +349,36 @@ final class ReadCursorTests: XCTestCase {
         await assertAcknowledgedOnce("product-A")
     }
 
+    /// The list returns to a conversation under another one, then notes the tap.
+    /// Going back to it without a tap is the control: that only observes.
+    func testANotificationTapThatReturnsToACoveredConversationAcknowledgesIt() async throws {
+        server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
+        try makeModel()
+        await model.refreshList()
+        // A is acknowledged before it is covered, which would cancel that.
+        let covered = try await open("A")
+        await assertAcknowledgedOnce("product-A")
+        screen.path = ["A", "B"]
+        await eventually("B was acknowledged") { self.server.advances.contains("product-B acknowledged") }
+        await eventually("A is covered") { !covered.showsLatest }
+        server.forgetAdvances()
+        screen.path = ["A"]
+        await eventually("going back was seen") { self.server.advances.contains("product-A observed") }
+        await settle()
+        XCTAssertFalse(server.advances.contains("product-A acknowledged"))
+
+        screen.path = ["A", "B"]
+        await eventually("A is covered again") { !covered.showsLatest }
+        await eventually("B is shown again") { self.model.session(for: "B")?.showsLatest == true }
+        server.forgetAdvances()
+        screen.path = ConversationListView.path(screen.path, opening: "A")
+        XCTAssertEqual(screen.path, ["A"])
+        model.noteNotificationOpen("A")
+        await eventually("the tap acknowledged A") { self.server.advances.contains("product-A acknowledged") }
+        await settle()
+        XCTAssertEqual(server.advances.filter { $0 == "product-A acknowledged" }.count, 1)
+    }
+
     // MARK: The cursor alone
 
     func testReopeningAcknowledgesAndCancelsWhatWaited() async {

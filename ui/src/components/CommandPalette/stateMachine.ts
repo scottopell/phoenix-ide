@@ -104,6 +104,16 @@ export function transition(
       return { ...state, results: event.results, selectedIndex: 0, searchStatus: { kind: 'ready' } };
     }
 
+    case 'REPLACE_SOURCE_RESULTS': {
+      if (state.status !== 'open' || state.mode !== 'search' || state.searchStatus.kind !== 'ready') return state;
+      const highlighted = state.results[event.hoverIndex ?? state.selectedIndex];
+      const results = [...state.results.filter((item) => item.sourceId !== event.sourceId), ...event.results];
+      const kept = results.findIndex((item) => (
+        item.sourceId === highlighted?.sourceId && item.id === highlighted.id
+      ));
+      return { ...state, results, selectedIndex: Math.max(kept, 0) };
+    }
+
     case 'SELECT_NEXT': {
       if (state.status !== 'open' || state.results.length === 0) return state;
       const next = state.selectedIndex + 1;

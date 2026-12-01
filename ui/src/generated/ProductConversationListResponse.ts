@@ -2,4 +2,8 @@
 import type { CoordinatorListEntryView } from "./CoordinatorListEntryView";
 import type { ProductConversationListRow } from "./ProductConversationListRow";
 
-export type ProductConversationListResponse = { product_conversations: Array<ProductConversationListRow>, coordinator: CoordinatorListEntryView | null, };
+export type ProductConversationListResponse = { product_conversations: Array<ProductConversationListRow>, coordinator: CoordinatorListEntryView | null, 
+/**
+ * Closed ordinary conversations, whether or not this response lists them.
+ */
+history_count: number, };

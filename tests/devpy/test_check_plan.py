@@ -1029,6 +1029,22 @@ class CheckPlanTests(unittest.TestCase):
             devpy_job.index("./dev.py check --lanes devpy"),
         )
 
+    def test_rust_shard_rerun_downloads_the_archive_its_build_uploaded(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        build = workflow.split("  check-rust-build:\n", 1)[1].split("  check-rust-split:\n", 1)[0]
+        split = workflow.split("  check-rust-split:\n", 1)[1].split("  check-rust-musl:\n", 1)[0]
+        upload = build.split("- name: Upload test archive\n", 1)[1].split("      - name:", 1)[0]
+        download = split.split("- name: Download test archive\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn(
+            "      RUST_TEST_ARCHIVE: rust-test-archive-${{ github.run_id }}-${{ github.run_attempt }}\n", build
+        )
+        self.assertIn("      test_archive: ${{ env.RUST_TEST_ARCHIVE }}\n", build)
+        self.assertIn("          name: ${{ env.RUST_TEST_ARCHIVE }}\n", upload)
+        self.assertIn("          name: ${{ needs.check-rust-build.outputs.test_archive }}\n", download)
+        self.assertIn("needs: [plan_check, check-rust-build]", split)
+        # The shard's own attempt number differs from the build's when only the shard reruns.
+        self.assertNotIn("github.run_attempt", download)
+
     def test_linux_musl_smoke_runs_once_in_rust_ci_group(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         self.assertEqual(1, workflow.count("cargo clippy --target x86_64-unknown-linux-musl"))

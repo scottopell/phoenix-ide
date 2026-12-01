@@ -29,7 +29,11 @@ interface LoadedRows {
 }
 const AGGREGATE_EVENT_RETRY_MAX_MS = 30_000;
 
-/** The list carries the Coordinator beside its rows; both are authoritative. */
+/**
+ * The open conversations and the Coordinator. Asking for closed ones here would
+ * list every conversation on each connect; a page showing a closed one rereads
+ * itself instead, because it finds its identity absent.
+ */
 function authoritativeIdentities(response: ProductConversationListResponse): ReadonlySet<string> {
   const identities = new Set(response.product_conversations.map((row) => row.product_conversation_id));
   if (response.coordinator) identities.add(response.coordinator.product_conversation_id);

@@ -63,7 +63,7 @@ export function installSidebarFixtureApi(data: SidebarFixtureData, scenarioId: k
     llm_configured: false,
     credential_status: 'not_configured',
   });
-  api.listProductConversations = async () => ({ product_conversations: data.productConversations?.[scenarioId] ?? [], coordinator: null });
+  api.listProductConversations = async () => ({ product_conversations: data.productConversations?.[scenarioId] ?? [], coordinator: null, history_count: (data.productConversations?.[scenarioId] ?? []).filter((row) => row.lifecycle.state === 'history').length });
   api.getProductConversationSnapshot = async (productConversationId): Promise<ProductConversationSnapshotView> => {
     const row = data.productConversations?.[scenarioId]?.find((candidate) => candidate.product_conversation_id === productConversationId);
     if (!row) throw new Error(`Unknown product conversation fixture: ${productConversationId}`);
