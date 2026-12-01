@@ -94,22 +94,28 @@ THE SYSTEM SHALL provide an obvious back button that returns me to the panel lis
 
 ---
 
-### REQ-TASKS-UI-005: Start Working on a Task as a Seeded Sub-Conversation
+### REQ-TASKS-UI-005: Start Working on a Task from New Conversation
 
 WHEN I'm viewing a non-terminal task (status is not `done` or `wont-do`)
-AND I'm in the context of a parent conversation
+AND I'm in the context of an open parent conversation
 THE SYSTEM SHALL show a "Start working" button in the task viewer header
 
 WHEN I click "Start working"
-THE SYSTEM SHALL create a new conversation in the parent's working directory, seeded as a child of the current conversation, and pre-fill the new conversation's input with a prompt that contains the full task body and asks the agent to read the scope and execute carefully (see `specs/seeded-conversations/`)
+THE SYSTEM SHALL open New conversation with the parent's repository directory selected and the input filled with a prompt that contains the full task body and asks the agent to read the scope and execute carefully
+AND SHALL NOT create a conversation or send the prompt until I submit it
 
-WHEN the seed-conversation creation fails
-THE SYSTEM SHALL surface the failure visibly in the task viewer header (not only via `console.error`), so I'm not left wondering whether anything happened
+WHEN New conversation already holds a different unsent draft
+THE SYSTEM SHALL ask before replacing it
+AND SHALL leave the draft and directory unchanged if I decline
+
+WHEN a conversation started from New is still being created, or the browser cannot store the draft
+THE SYSTEM SHALL say so visibly in the task viewer header
+AND SHALL leave the existing draft and directory unchanged
 
 WHEN the task content is still loading
-THE SYSTEM SHALL disable the "Start working" button with a clear "loading" tooltip — clicking before the body is loaded would produce an empty seed prompt
+THE SYSTEM SHALL disable the "Start working" button with a clear "loading" tooltip — clicking before the body is loaded would produce an empty prompt
 
-**Rationale:** "Start working" is the load-bearing action of this whole UI: it turns "I see this task in the panel" into "I am now executing this task." The seeded conversation pattern (review-first prompt, no auto-submit) means I see exactly what's about to happen before I commit. Visible-on-failure error surfacing matches the lesson from the terminal panel: console-only errors leave me wondering whether the click did anything. Disabling on partial load avoids silent empty-prompt seeds.
+**Rationale:** "Start working" turns "I see this task in the panel" into "I am now executing this task." Ordinary creation already decides the worktree and the plan-first phase, so the task viewer only fills in the form. The parent's worktree disappears when the parent closes, so the repository directory is the one worth selecting. Unsent text is the user's work and is never replaced silently.
 
 ---
 

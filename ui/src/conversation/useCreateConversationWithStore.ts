@@ -10,7 +10,7 @@ import { rememberCreateIntent } from './index';
  * round-trip + 5s poll tick after the user creates a conversation.
  *
  * Navigation is left to the caller so per-site ordering (e.g. the
- * `seed-draft:<id>` localStorage write in TaskViewer) stays intact.
+ * `seed-draft:<id>` localStorage write for shell setup) stays intact.
  */
 export function useCreateConversationWithStore() {
   const store = useContext(ConversationContext);

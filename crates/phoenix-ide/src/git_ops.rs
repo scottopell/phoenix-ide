@@ -796,27 +796,6 @@ mod tests {
         run_git_for_test(dir, &["commit", "--allow-empty", "-q", "-m", "init"]).unwrap();
     }
 
-    fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
-        std::fs::write(dir.join(name), content).unwrap();
-        run_git_for_test(dir, &["add", name]).unwrap();
-        run_git_for_test(dir, &["commit", "-q", "-m", message]).unwrap();
-    }
-
-    fn clone_repo(source: &Path, dest: &Path) {
-        run_git_for_test(
-            std::env::current_dir().unwrap().as_path(),
-            &[
-                "clone",
-                "--quiet",
-                source.to_str().unwrap(),
-                dest.to_str().unwrap(),
-            ],
-        )
-        .unwrap();
-        run_git_for_test(dest, &["config", "user.email", "probe@test"]).unwrap();
-        run_git_for_test(dest, &["config", "user.name", "probe"]).unwrap();
-    }
-
     #[test]
     fn repo_root_from_phoenix_worktree_matches_canonical_shape() {
         let root = Path::new("/repo");
@@ -904,19 +883,6 @@ mod tests {
         run_git(clone.path(), &["config", "user.name", "probe"]).unwrap();
 
         assert_eq!(effective_base_ref(clone.path(), "main"), "origin/main");
-    }
-
-    fn branch_exists(dir: &Path, branch: &str) -> bool {
-        run_git(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{branch}"),
-            ],
-        )
-        .is_ok()
     }
 
     #[test]
@@ -1208,14 +1174,6 @@ mod tests {
         .unwrap();
         assert_eq!(find_branch_in_worktree_list(tmp.path(), "feature-2"), None);
     }
-
-    // ---- check_branch_conflict: the branch-collision gate ----
-    //
-    // `check_branch_conflict` resolves a Phoenix-owner lookup via
-    // `Handle::block_on`, so it must run on a blocking thread, not an async
-    // worker — hence `spawn_blocking` under a multi-thread runtime.
-
-    // ---- materialize_branch: local/remote reconciliation ----
 }
 
 #[cfg(test)]

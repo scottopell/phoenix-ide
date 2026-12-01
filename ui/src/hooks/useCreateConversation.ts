@@ -15,10 +15,9 @@ import type { PendingCreationRequest } from '../productCreationStore';
 import { SUPPORTED_IMAGE_TYPES, processImageFiles } from '../utils/images';
 import { isWebSpeechSupported } from '../components/VoiceInput/VoiceRecorder';
 import { generateUUID } from '../utils/uuid';
+import { LAST_CWD_KEY, clearNewConversationDraft, readNewConversationDraft, writeNewConversationDraft } from '../newConversationDraft';
 
-const LAST_CWD_KEY = 'phoenix-last-cwd';
 const LAST_MODEL_KEY = 'phoenix-last-model';
-const NEW_CONVERSATION_DRAFT_KEY = 'phoenix-new-conversation-draft';
 const DRAFT_LLM_LANGUAGE_KEY = 'phoenix-create-llm-language';
 const CREATION_OBSERVATION_INTERVAL_MS = 2000;
 
@@ -44,35 +43,6 @@ export function reconcileSubscribedModelSelection(
       ? previousEffort
       : null,
   };
-}
-
-function readNewConversationDraft(): string {
-  try {
-    return localStorage.getItem(NEW_CONVERSATION_DRAFT_KEY) ?? '';
-  } catch (error) {
-    console.warn('Error reading new conversation draft from localStorage:', error);
-    return '';
-  }
-}
-
-function writeNewConversationDraft(value: string): void {
-  try {
-    if (value) {
-      localStorage.setItem(NEW_CONVERSATION_DRAFT_KEY, value);
-    } else {
-      localStorage.removeItem(NEW_CONVERSATION_DRAFT_KEY);
-    }
-  } catch (error) {
-    console.warn('Error saving new conversation draft to localStorage:', error);
-  }
-}
-
-function clearNewConversationDraft(): void {
-  try {
-    localStorage.removeItem(NEW_CONVERSATION_DRAFT_KEY);
-  } catch (error) {
-    console.warn('Error clearing new conversation draft from localStorage:', error);
-  }
 }
 
 function isDefiniteCreationRejection(error: unknown): boolean {
