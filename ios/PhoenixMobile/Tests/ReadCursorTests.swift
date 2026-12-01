@@ -34,7 +34,7 @@ final class ReadCursorTests: XCTestCase {
         window = nil
         model?.backgrounded()
         model = nil
-        server.stop()
+        server?.stop()
         DiskStore.baseDirectory = previousDirectory
         ReadCursor.debounce = previousTiming.debounce
         ReadCursor.floor = previousTiming.floor
