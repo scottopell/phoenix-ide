@@ -20375,6 +20375,69 @@ mod lifecycle_handler_tests {
     }
 
     #[tokio::test]
+    async fn conversation_search_answers_after_a_close() {
+        let mut state = make_test_state().await;
+        for id in ["conv-closed", "conv-open"] {
+            seed_conversation(&state, id).await;
+        }
+        state
+            .db
+            .add_message(
+                "m-open",
+                "conv-open",
+                &crate::db::MessageContent::user("marmalade in an open conversation"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let retriever = state.db.fts_retriever();
+        retriever.reconcile().await.unwrap();
+        state.message_retriever = Arc::new(retriever);
+        let router = create_router(state);
+        let call = |method: &str, uri: &str| {
+            router.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+        };
+        let search = "/api/conversations/search?q=marmalade";
+
+        let before = call("GET", search).await.expect("router response");
+        assert_eq!(before.status(), StatusCode::OK);
+        let close = call("POST", "/api/product-conversations/conv-closed/close")
+            .await
+            .expect("router response");
+        assert_eq!(close.status(), StatusCode::OK);
+
+        for (uri, expected) in [
+            (search, "conv-open"),
+            ("/api/conversations/search?q=closed", "conv-closed"),
+        ] {
+            let after = call("GET", uri).await.expect("router response");
+            let status = after.status();
+            let body = axum::body::to_bytes(after.into_body(), usize::MAX)
+                .await
+                .expect("body bytes");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let payload: Value = serde_json::from_slice(&body).expect("json body");
+            let hits = payload["hits"].as_array().expect("hits array");
+            assert!(
+                hits.iter().any(|hit| hit["conversation_id"] == expected),
+                "{uri}: {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn conversation_search_returns_best_hit_per_top_level_user_conversation() {
         let state = make_test_state().await;

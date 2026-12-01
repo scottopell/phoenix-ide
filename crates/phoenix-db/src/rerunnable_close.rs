@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use phoenix_core::domain::close::ProductConversationId;
-use phoenix_core::domain::db_schema::MessageContent;
+use phoenix_core::domain::db_schema::{InputOrigin, Message, MessageContent, MessageType};
 use phoenix_core::work_scope::WorkScopeId;
 use sqlx::{Row, Sqlite, Transaction};
 
@@ -146,32 +146,31 @@ impl Database {
         if in_history_tx(&mut tx, product).await? {
             return Ok(RerunnableCloseFinish::AlreadyHistory);
         }
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now();
         let sequence: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence_id), 0) + 1 FROM messages WHERE conversation_id = ?1",
         )
         .bind(latest_transcript_id)
         .fetch_one(&mut *tx)
         .await?;
-        let content = serde_json::to_string(&MessageContent::system(outcome).to_stored_json())
-            .map_err(|error| DbError::Serialization(error.to_string()))?;
-        sqlx::query(
-            "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at)
-             VALUES (?1, ?2, ?3, 'system', ?4, ?5)",
-        )
-        .bind(format!("close-outcome:{}", uuid::Uuid::new_v4()))
-        .bind(latest_transcript_id)
-        .bind(sequence)
-        .bind(content)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
+        let outcome = Message {
+            message_id: format!("close-outcome:{}", uuid::Uuid::new_v4()),
+            origin: InputOrigin::UnknownHistorical,
+            conversation_id: latest_transcript_id.to_owned(),
+            sequence_id: sequence,
+            message_type: MessageType::System,
+            content: MessageContent::system(outcome),
+            display_data: None,
+            usage_data: None,
+            created_at: now,
+        };
+        crate::insert_message_tx(&mut tx, &outcome).await?;
         let archived_conversation_ids: Vec<String> = sqlx::query_scalar(
             "UPDATE conversations SET archived = 1, updated_at = ?2
              WHERE product_conversation_id = ?1 RETURNING id",
         )
         .bind(product.as_str())
-        .bind(&now)
+        .bind(now.to_rfc3339())
         .fetch_all(&mut *tx)
         .await?;
         sqlx::query(
