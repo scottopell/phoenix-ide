@@ -67,7 +67,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [306](306_question-resolutions-are-a-persisted-relation.md) | Question resolutions are a persisted relation | Accepted | REQ-AUQ-014, REQ-CONV-023, REQ-CONV-026, REQ-CONV-007; `question_resolutions`, `AwaitingUserResponse` |
 | [308](308_browser-launches-are-bound-to-their-owner.md) | Browser launches are bound to their owner | Accepted | REQ-BROWSER-000–001 |
 | [331](331_opening-history-does-not-read-all-of-it.md) | Opening history does not read all of it | Accepted | REQ-API-030/034, REQ-CONV-023 |
-| [339](339_fork-proposals-are-retired.md) | Fork proposals are retired | Accepted | REQ-PROJ-033/036, REQ-CLI-010 |
+| [340](340_fork-proposals-are-retired.md) | Fork proposals are retired | Accepted | REQ-PROJ-033/036, REQ-CLI-010 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
