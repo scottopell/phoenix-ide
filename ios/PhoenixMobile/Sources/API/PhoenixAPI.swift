@@ -429,18 +429,27 @@ struct PhoenixAPI: Sendable {
             as: ReconcileAcceptedMessagesResponse.self)
     }
 
-    func createConversation(cwd: String, text: String, model: String, messageId: String)
-        async throws -> Conversation
-    {
-        let body: [String: Any] = [
-            "cwd": cwd,
-            "text": text,
-            "model": model,
-            "images": [] as [[String: String]],
-            "message_id": messageId,
-        ]
-        return try await post("api/conversations/new", body: body, as: ConversationResponse.self)
-            .conversation
+    func createProductConversation(body: Data) async throws -> CreationAccepted {
+        var req = try request(path: "api/product-conversations/new")
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        return try await send(req, as: CreationAccepted.self)
+    }
+
+    func productCreation(requestId: String) async throws -> CreationStatus {
+        try await get("api/product-conversations/creation/\(requestId)", as: CreationStatus.self)
+    }
+
+    func cancelProductCreation(requestId: String) async throws {
+        _ = try await post(
+            "api/product-conversations/creation/\(requestId)/cancel", body: [:], as: JSONValue.self)
+    }
+
+    func deleteProductCreation(requestId: String) async throws {
+        var req = try request(path: "api/product-conversations/creation/\(requestId)")
+        req.httpMethod = "DELETE"
+        _ = try await send(req, as: JSONValue.self)
     }
 
     func cancel(conversationId: String) async throws -> CancelResponse {
@@ -695,3 +704,5 @@ struct PhoenixAPI: Sendable {
         return (bytes, http)
     }
 }
+
+extension PhoenixAPI: CreationAPI {}

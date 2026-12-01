@@ -16,18 +16,18 @@ struct NewConversationView: View {
     @State private var loadingModels = false
     @State private var modelsError: String?
     @State private var cwdStatus: CwdStatus = .unknown
-    @State private var creating = false
     @State private var errorText: String?
     @State private var validationTask: Task<Void, Never>?
-    @State private var pendingAttempt: CreateAttempt?
+    @State private var creation: ConversationCreation?
+    /// The old attempt's text while it is in the form as it was.
+    @State private var oldText: String?
 
-    private static let pendingAttemptStoreName = "pending-conversation-creation"
+    /// An attempt an earlier version saved, for an endpoint this one does not use.
+    private static let oldAttemptStoreName = "pending-conversation-creation"
 
-    private struct CreateAttempt: Codable, Equatable {
+    private struct OldAttempt: Decodable {
         let cwd: String
         let text: String
-        let model: String
-        let messageId: String
     }
 
     enum CwdStatus: Equatable {
@@ -35,11 +35,29 @@ struct NewConversationView: View {
         case checking
         case valid(isGit: Bool)
         case invalid(String)
+
+        /// What the server will do with a chat there. A forecast: it decides when it
+        /// creates the chat.
+        var forecast: String? {
+            switch self {
+            case .valid(isGit: true):
+                "Plan first, own worktree. Starts from the default branch on origin (or local main), without changes that are not pushed there."
+            case .valid(isGit: false):
+                "Direct in this folder. The agent can change files here at once."
+            case .unknown, .checking, .invalid:
+                nil
+            }
+        }
     }
+
+    private var isWaiting: Bool { creation?.state.isWaiting ?? false }
+    private var isSending: Bool { creation?.isSending ?? false }
+    private var isPending: Bool { creation?.record != nil }
 
     var body: some View {
         NavigationStack {
             Form {
+                if let creation { CreationSection(creation: creation, api: model.api, onEdit: edit) }
                 Section("Working directory") {
                     HStack(spacing: 6) {
                         cwdIndicator
@@ -47,8 +65,14 @@ struct NewConversationView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.body.monospaced())
-                            .disabled(pendingAttempt != nil)
+                            .disabled(isPending)
                             .accessibilityIdentifier("newConversation.cwd")
+                    }
+                    if let forecast = cwdStatus.forecast {
+                        Text(forecast)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("newConversation.forecast")
                     }
                     if case .invalid(let reason) = cwdStatus {
                         Text(reason)
@@ -70,7 +94,7 @@ struct NewConversationView: View {
                                 }
                             }
                         }
-                        .disabled(pendingAttempt != nil)
+                        .disabled(isPending)
                         .accessibilityIdentifier("newConversation.model")
                     }
                 }
@@ -96,7 +120,7 @@ struct NewConversationView: View {
                 Section("First message") {
                     TextField("What should the agent do?", text: $firstMessage, axis: .vertical)
                         .lineLimit(3...10)
-                        .disabled(pendingAttempt != nil)
+                        .disabled(isPending)
                         .accessibilityIdentifier("newConversation.message")
                 }
 
@@ -110,38 +134,39 @@ struct NewConversationView: View {
             }
             .navigationTitle("New Conversation")
             .navigationBarTitleDisplayMode(.inline)
+            // Closing now would cancel the request. It ends by itself, at its timeout.
+            .interactiveDismissDisabled(isSending)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
-                        .disabled(creating || pendingAttempt != nil)
+                        .disabled(isSending)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(creating ? "Creating…" : "Create") {
-                        Task { await create() }
-                    }
+                    Button(isWaiting ? "Creating…" : "Create") { create() }
                     .disabled(!canCreate)
                     .accessibilityIdentifier("newConversation.create")
                 }
             }
+            .onChange(of: firstMessage) { _, text in
+                if let oldText, text != oldText { forgetOldAttempt() }
+            }
             .onChange(of: cwd) { _, newValue in
                 scheduleValidation(newValue)
             }
+            .onAppear { creation?.formIsClosed = false }
+            .onDisappear { creation?.formIsClosed = true }
             .task {
-                restorePendingAttempt()
+                restore()
                 if !cwd.isEmpty { scheduleValidation(cwd) }
                 await loadModels()
-                if let pendingAttempt {
-                    selectedModel = pendingAttempt.model
-                }
             }
-            .interactiveDismissDisabled(creating || pendingAttempt != nil)
+            .task(id: isWaiting ? creation?.record?.request.request_id : nil) { await follow() }
         }
     }
 
     private var canCreate: Bool {
-        if creating { return false }
+        if isPending { return false }
         if !model.connectivity.isOnline { return false }
-        if pendingAttempt != nil { return true }
         if firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
         guard !loadingModels, modelsError == nil,
               modelsAvailable, let selectedModel, modelIDs.contains(selectedModel) else {
@@ -192,63 +217,68 @@ struct NewConversationView: View {
         }
     }
 
-    private func create() async {
-        guard let api = model.api else { return }
-        let attempt: CreateAttempt
-        if let pendingAttempt {
-            attempt = pendingAttempt
-        } else {
-            guard let selectedModel else { return }
-            attempt = CreateAttempt(
-                cwd: cwd.trimmingCharacters(in: .whitespaces),
-                text: firstMessage.trimmingCharacters(in: .whitespacesAndNewlines),
-                model: selectedModel,
-                messageId: UUID().uuidString.lowercased())
-            guard DiskStore.save(attempt, name: Self.pendingAttemptStoreName) else {
-                errorText = "Creation attempt could not be saved on this device. Free storage and try again."
+    private func create() {
+        guard let creation, let selectedModel else { return }
+        let request = CreationRequest(
+            request_id: UUID().uuidString.lowercased(),
+            cwd: cwd.trimmingCharacters(in: .whitespaces),
+            objective: firstMessage.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: selectedModel)
+        guard creation.start(request) else {
+            errorText = "This chat could not be saved on this device. Free storage and try again."
+            return
+        }
+        errorText = nil
+        forgetOldAttempt()
+    }
+
+    /// Once the text is sent or changed it is not to come back; until then it is not to be lost.
+    private func forgetOldAttempt() {
+        oldText = nil
+        DiskStore.remove(name: Self.oldAttemptStoreName)
+    }
+
+    /// Runs while this sheet is open. What is not finished goes on when it is opened
+    /// again: the server, or the saved record, has it.
+    private func follow() async {
+        guard let creation, creation.record != nil else { return }
+        while !Task.isCancelled, creation.state.isWaiting {
+            if let api = model.api, model.connectivity.isOnline { await creation.step(api) }
+            // Not the task's cancellation: publishing clears what the task is keyed on, and
+            // so cancels it.
+            if creation.formIsClosed { return }
+            if case .published(let row) = creation.state {
+                model.pendingOpenConversationId = row
+                dismiss()
+                // Not in this task: it ends with the sheet, and with what it waited for.
+                Task { await model.refreshList() }
                 return
             }
-            pendingAttempt = attempt
-        }
-        creating = true
-        defer { creating = false }
-        errorText = nil
-        do {
-            let conversation = try await api.createConversation(
-                cwd: attempt.cwd,
-                text: attempt.text,
-                model: attempt.model,
-                messageId: attempt.messageId)
-            model.listStore.upsert(conversation)
-            clearPendingAttempt()
-            dismiss()
-        } catch {
-            errorText = (error as? APIError)?.errorDescription ?? error.localizedDescription
-            if let apiError = error as? APIError {
-                switch apiError {
-                case .http, .certificatePinMismatch, .invalidURL:
-                    clearPendingAttempt()
-                case .transport, .decoding:
-                    break
-                }
-            }
+            guard creation.state.isWaiting else { return }
+            try? await Task.sleep(for: .seconds(creation.pause))
         }
     }
 
-    private func restorePendingAttempt() {
-        guard pendingAttempt == nil,
-              let attempt = DiskStore.load(
-                CreateAttempt.self, name: Self.pendingAttemptStoreName)
-        else { return }
-        pendingAttempt = attempt
-        cwd = attempt.cwd
-        firstMessage = attempt.text
-        selectedModel = attempt.model
+    private func edit(_ request: CreationRequest) {
+        cwd = request.cwd
+        firstMessage = request.objective
+        if modelIDs.contains(request.model) { selectedModel = request.model }
     }
 
-    private func clearPendingAttempt() {
-        pendingAttempt = nil
-        DiskStore.remove(name: Self.pendingAttemptStoreName)
+    private func restore() {
+        guard creation == nil else { return }
+        let restored = ConversationCreation(server: model.serverURLString)
+        creation = restored
+        if let request = restored.record?.request {
+            cwd = request.cwd
+            firstMessage = request.objective
+        } else if let old = DiskStore.load(OldAttempt.self, name: Self.oldAttemptStoreName) {
+            // It may have arrived, so sending it again is for the user to decide.
+            oldText = old.text
+            cwd = old.cwd
+            firstMessage = old.text
+            errorText = "An earlier chat may have been created. Check the list before you send this again."
+        }
     }
 
     private func loadModels() async {
@@ -263,11 +293,58 @@ struct NewConversationView: View {
             serverDefaultModel = models.default.flatMap {
                 models.modelIDs.contains($0) ? $0 : nil
             }
-            selectedModel = serverDefaultModel ?? models.modelIDs.first
+            let wanted = creation?.record?.request.model
+            selectedModel = wanted.flatMap { models.modelIDs.contains($0) ? $0 : nil }
+                ?? serverDefaultModel ?? models.modelIDs.first
         } catch {
             modelIDs = []
             selectedModel = nil
             modelsError = (error as? APIError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+}
+
+/// A chat that is being created, or could not be.
+private struct CreationSection: View {
+    let creation: ConversationCreation
+    let api: PhoenixAPI?
+    let onEdit: (CreationRequest) -> Void
+
+    var body: some View {
+        switch creation.state {
+        case .none, .published:
+            EmptyView()
+        case .waiting(let note):
+            Section {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Still being created. Checking.")
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("newConversation.waiting")
+                if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
+                discard
+                if creation.canStopShowing {
+                    Button("Stop showing") { creation.stopShowing() }
+                }
+            }
+        case .failed(let reason):
+            Section {
+                Label { Text(reason) } icon: { Image(systemName: "xmark.circle.fill").accessibilityHidden(true) }
+                    .foregroundStyle(.red)
+                    .font(.callout)
+                    .accessibilityIdentifier("newConversation.failed")
+                if creation.record != nil {
+                    Button("Edit and try again") { creation.editAgain().map(onEdit) }
+                    discard
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var discard: some View {
+        if creation.canDiscard, let api {
+            Button("Discard", role: .destructive) { Task { await creation.discard(api) } }
         }
     }
 }

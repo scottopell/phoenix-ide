@@ -122,7 +122,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Clear cached data? Unsent queued messages will be lost.",
+                "Clear cached data? Unsent queued messages, and a chat that is still being created, will be lost.",
                 isPresented: $confirmClearCache, titleVisibility: .visible
             ) {
                 Button("Clear cache", role: .destructive) {
@@ -130,7 +130,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Sign out and forget this server?",
+                "Sign out and forget this server? Unsent queued messages, and a chat that is still being created, will be lost.",
                 isPresented: $confirmSignOut, titleVisibility: .visible
             ) {
                 Button("Sign out", role: .destructive) {
