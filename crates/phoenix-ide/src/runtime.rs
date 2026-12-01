@@ -2094,9 +2094,29 @@ mod public_overload_state_tests {
 }
 
 #[derive(Debug, Clone)]
-pub struct PresentationConversation(pub crate::db::Conversation);
+pub struct PresentationConversation<C = ConvState>(pub crate::db::Conversation<C>);
 
-impl serde::Serialize for PresentationConversation {
+/// A state clients may see.
+pub trait PublicState: serde::Serialize {
+    fn public(&self) -> serde_json::Value;
+}
+
+impl PublicState for ConvState {
+    fn public(&self) -> serde_json::Value {
+        public_conversation_state(self)
+    }
+}
+
+impl PublicState for phoenix_db::ListedConvState {
+    fn public(&self) -> serde_json::Value {
+        match self {
+            Self::Read(state) => public_conversation_state(state),
+            Self::ContinuedContextExhausted => serde_json::json!({"type": "context_exhausted"}),
+        }
+    }
+}
+
+impl<C: PublicState> serde::Serialize for PresentationConversation<C> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -2106,18 +2126,16 @@ impl serde::Serialize for PresentationConversation {
             .as_object_mut()
             .ok_or_else(|| serde::ser::Error::custom("Conversation must serialize as an object"))?;
         object.remove("product_conversation_id");
-        object.insert(
-            "state".to_string(),
-            public_conversation_state(&self.0.state),
-        );
+        object.insert("state".to_string(), self.0.state.public());
         value.serialize(serializer)
     }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct EnrichedConversation {
+#[serde(bound = "C: PublicState")]
+pub struct EnrichedConversation<C = ConvState> {
     #[serde(flatten)]
-    pub inner: PresentationConversation,
+    pub inner: PresentationConversation<C>,
     pub conv_mode_label: String,
     pub branch_name: Option<String>,
     pub worktree_path: Option<String>,

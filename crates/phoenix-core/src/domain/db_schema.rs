@@ -483,9 +483,30 @@ pub struct ConversationCreationJob {
     pub error: Option<String>,
 }
 
+/// A conversation's state as a list reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListedConvState {
+    Read(Box<ConvState>),
+    /// Context-exhausted and already continued: its summary was not read.
+    ContinuedContextExhausted,
+}
+
+impl Serialize for ListedConvState {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        match self {
+            Self::Read(state) => state.serialize(serializer),
+            Self::ContinuedContextExhausted => {
+                serde_json::json!({"type": "context_exhausted"}).serialize(serializer)
+            }
+        }
+    }
+}
+
+pub type ListedConversation = Conversation<ListedConvState>;
+
 /// Conversation record
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Conversation {
+pub struct Conversation<S = ConvState> {
     pub id: String,
     pub product_conversation_id: ProductConversationId,
     pub slug: Option<String>,
@@ -496,7 +517,7 @@ pub struct Conversation {
     pub cwd: String,
     pub parent_conversation_id: Option<String>,
     pub user_initiated: bool,
-    pub state: ConvState,
+    pub state: S,
     pub state_updated_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

@@ -351,7 +351,10 @@ export function parseConversationState(raw: unknown): ConversationState {
       };
     }
     case 'context_exhausted':
-      return { type: 'context_exhausted', summary: (obj['summary'] as string) ?? '' };
+      return {
+        type: 'context_exhausted',
+        ...(typeof obj['summary'] === 'string' ? { summary: obj['summary'] } : {}),
+      };
     case 'recoverable_continuation_failure': {
       const failure = obj['failure'];
       if (!failure || typeof failure !== 'object' || Array.isArray(failure)) {
