@@ -208,6 +208,7 @@ AND SHALL NOT duplicate conversation metadata or transcript content in the route
 
 WHEN slug does not exist
 THE SYSTEM SHALL return 404 error
+AND SHALL, on every conversation route, answer 404 for a conversation only when it does not exist, and a server error when the database cannot say
 
 **Rationale:** Human-readable URLs improve usability over opaque IDs. Narrow route resolution chooses the SSE stream identity while SSE init remains the single authoritative owner of initial metadata and transcript content.
 

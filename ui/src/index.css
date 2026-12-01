@@ -2172,7 +2172,7 @@ pre:hover .copy-btn {
 }
 
 /* Modal */
-#modal-overlay {
+.modal-overlay {
   position: fixed;
   inset: 0;
   background: rgb(0 0 0 / 70%);
@@ -2183,10 +2183,6 @@ pre:hover .copy-btn {
   padding: 16px;
 }
 
-#modal-overlay.hidden {
-  display: none;
-}
-
 .modal {
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);
@@ -2194,6 +2190,8 @@ pre:hover .copy-btn {
   padding: 20px;
   width: 100%;
   max-width: 400px;
+  max-height: 100%;
+  overflow-y: auto;
 }
 
 /* stylelint-disable-next-line no-descending-specificity --

@@ -1802,6 +1802,7 @@ fn app_error_message(error: crate::api::handlers::AppError) -> String {
         | crate::api::handlers::AppError::NotFound(message)
         | crate::api::handlers::AppError::Forbidden(message)
         | crate::api::handlers::AppError::Internal(message)
+        | crate::api::handlers::AppError::Unavailable(message)
         | crate::api::handlers::AppError::TypedBadRequest { message, .. }
         | crate::api::handlers::AppError::TypedInternal { message, .. } => message,
         crate::api::handlers::AppError::TranscriptSnapshotChanged => {

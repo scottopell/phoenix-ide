@@ -5,6 +5,9 @@
 
 mod exact_reads;
 
+#[cfg(test)]
+mod unavailable_database_tests;
+
 use super::assets::{
     get_index_response, serve_favicon, serve_root_asset, serve_service_worker, serve_static,
     PUBLIC_ROOT_ASSETS,
@@ -1462,12 +1465,7 @@ async fn serve_spa() -> impl IntoResponse {
 async fn list_conversations(
     State(state): State<AppState>,
 ) -> Result<Json<ConversationListResponse>, AppError> {
-    let conversations = state
-        .runtime
-        .db()
-        .list_conversations()
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let conversations = state.runtime.db().list_conversations().await?;
 
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let json_convs: Vec<Value> = conversations
@@ -1486,12 +1484,7 @@ async fn list_conversations(
 async fn list_archived_conversations(
     State(state): State<AppState>,
 ) -> Result<Json<ConversationListResponse>, AppError> {
-    let conversations = state
-        .runtime
-        .db()
-        .list_archived_conversations()
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let conversations = state.runtime.db().list_archived_conversations().await?;
 
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let json_convs: Vec<Value> = conversations
@@ -3937,10 +3930,7 @@ where
     F: for<'a> FnMut(&'a crate::db::Database, &'a str, usize) -> BoxFuture<'a, Result<T, AppError>>,
 {
     for attempt in 1..=STABLE_TRANSCRIPT_READ_MAX_ATTEMPTS {
-        let before = db
-            .get_conversation(conversation_id)
-            .await
-            .map_err(|e| AppError::NotFound(e.to_string()))?;
+        let before = db.get_conversation(conversation_id).await?;
         let value = match read_value(db, conversation_id, attempt).await {
             Err(AppError::TranscriptSnapshotChanged) => {
                 tracing::debug!(
@@ -3953,10 +3943,7 @@ where
             result => result?,
         };
         bump_transcript_generation_for_test(db, conversation_id).await?;
-        let after = db
-            .get_conversation(conversation_id)
-            .await
-            .map_err(|e| AppError::NotFound(e.to_string()))?;
+        let after = db.get_conversation(conversation_id).await?;
         if before.transcript_generation == after.transcript_generation {
             return Ok(StableTranscriptRead {
                 conversation: after,
@@ -4274,11 +4261,7 @@ async fn reconcile_accepted_messages(
         )));
     }
 
-    let conversation = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|_| AppError::NotFound("Conversation not found".into()))?;
+    let conversation = state.db.get_conversation(&id).await?;
     let steering_queue = state
         .db
         .get_steering_queue(&id)
@@ -4333,9 +4316,7 @@ async fn get_conversation_messages_latest(
     Query(query): Query<LatestMessagesQuery>,
 ) -> Result<Json<ConversationMessageSliceResponse>, AppError> {
     let db = state.runtime.db();
-    db.get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    db.get_conversation(&id).await?;
     let limit = validate_message_history_limit("limit", query.limit, 100)?;
     let stable = stable_transcript_read(db, &id, |db, id, _attempt| {
         Box::pin(async move {
@@ -4364,9 +4345,7 @@ async fn get_conversation_messages(
     Query(query): Query<MessageHistoryQuery>,
 ) -> Result<Json<ConversationMessageSliceResponse>, AppError> {
     let db = state.runtime.db();
-    db.get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    db.get_conversation(&id).await?;
     let limit = validate_message_history_limit("limit", query.limit, 100)?;
     match (query.before_message_sequence, query.after_message_sequence) {
         (Some(_), Some(_)) => Err(AppError::BadRequest(
@@ -4511,12 +4490,7 @@ async fn get_conversation_slug(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     Ok(Json(serde_json::json!({ "slug": conversation.slug })))
 }
@@ -4582,12 +4556,7 @@ async fn work_scope_actor(
     work_scope: &crate::work_scope::ResourceScopeKey,
     conversation_id: &str,
 ) -> Result<crate::work_scope::EffectiveResourceAccess, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(conversation_id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(conversation_id).await?;
     let conversation_scope = conversation
         .attached_work_scope_id
         .clone()
@@ -4608,11 +4577,7 @@ async fn load_request_scope(
     conversation_id: &str,
     requested: Option<&crate::work_scope::ResourceScopeKey>,
 ) -> Result<(), AppError> {
-    let conversation = state
-        .db
-        .get_conversation(conversation_id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    let conversation = state.db.get_conversation(conversation_id).await?;
     let resolved =
         crate::resource_authority::resolve_resource_authority(state.runtime.db(), &conversation)
             .await
@@ -4728,12 +4693,7 @@ async fn stop_conversation_browser_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
     let resolved =
         crate::resource_authority::resolve_resource_authority(state.runtime.db(), &conversation)
             .await
@@ -4911,8 +4871,7 @@ async fn inspect_bash_handle(
         .runtime
         .db()
         .get_conversation(&query.conversation_id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+        .await?;
     let resolved =
         crate::resource_authority::resolve_resource_authority(state.runtime.db(), &conversation)
             .await
@@ -4980,12 +4939,7 @@ async fn get_system_prompt(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SystemPromptResponse>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     let is_coordinator = conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator;
     // Reflect the real prompt for named sub-agents: a sub-agent (one with a
@@ -5270,8 +5224,7 @@ async fn read_stream_init_messages_with_tail(
         query,
         last_sequence_id,
         db.get_conversation(conversation_id)
-            .await
-            .map_err(|e| AppError::NotFound(e.to_string()))?
+            .await?
             .transcript_generation,
     );
     if attempt > 1 {
@@ -5335,12 +5288,7 @@ async fn stream_conversation(
     if let Some(open_id) = query.open_id {
         init_trace.record_open_id(open_id);
     }
-    let mut conversation_for_runtime = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let mut conversation_for_runtime = state.runtime.db().get_conversation(&id).await?;
     if conversation_for_runtime.service_tier == phoenix_core::domain::llm_types::ServiceTier::Fast {
         let stale_model = conversation_for_runtime.model.clone();
         let stored_model = stale_model
@@ -5374,12 +5322,7 @@ async fn stream_conversation(
                     "reset unsupported persisted Fast mode before SSE initialization"
                 );
             } else {
-                conversation_for_runtime = state
-                    .runtime
-                    .db()
-                    .get_conversation(&id)
-                    .await
-                    .map_err(|e| AppError::NotFound(e.to_string()))?;
+                conversation_for_runtime = state.runtime.db().get_conversation(&id).await?;
             }
         }
     }
@@ -5598,12 +5541,7 @@ async fn upload_conversation_attachments(
     Path(id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<AttachmentUploadResponse>, AppError> {
-    state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    state.runtime.db().get_conversation(&id).await?;
     let (_metadata, files) = read_multipart_attachments(&id, multipart).await?;
     if files.is_empty() {
         return Err(AppError::BadRequest(
@@ -5801,6 +5739,7 @@ async fn cancel_conversation_boxed_body(
             | AppError::Forbidden(_)
             | AppError::UnprocessableEntity(_) => ("request_error", false),
             AppError::Internal(_)
+            | AppError::Unavailable(_)
             | AppError::TypedInternal { .. }
             | AppError::TranscriptSnapshotChanged => ("server_error", true),
         };
@@ -5829,12 +5768,7 @@ async fn cancel_conversation_inner(
     require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     // Provisioning cancellation is DB-owned because no conversation runtime
     // owns that lifecycle yet.
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     if matches!(conversation.state, ConvState::Provisioning { .. }) {
         let mut admitted = state.runtime.acquire_local_authority_pass().map_err(|()| {
@@ -6048,10 +5982,7 @@ pub(crate) fn map_ordinary_mutation_admission(
 }
 
 pub(crate) fn map_admission_db_error(error: DbError) -> AppError {
-    match error {
-        DbError::ConversationNotFound(id) => AppError::NotFound(id),
-        error => AppError::Internal(error.to_string()),
-    }
+    error.into()
 }
 
 pub(super) async fn require_ordinary_mutation_admission(
@@ -6107,12 +6038,7 @@ async fn upgrade_conversation_model(
     }
 
     // Validate conversation exists and is in a state that allows model change
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     admit_model_change(&state, &id).await?;
 
@@ -6247,11 +6173,7 @@ async fn list_continuation_handoff_candidates(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<crate::db::ContinuationHandoffCandidate>>, AppError> {
-    state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    state.db.get_conversation(&id).await?;
     state
         .db
         .continuation_handoff_candidates(&id)
@@ -6265,11 +6187,7 @@ async fn review_continuation_handoff(
     Path(id): Path<String>,
     Json(req): Json<crate::api::types::HandoffReviewRequest>,
 ) -> Result<Json<crate::runtime::HandoffReviewResponse>, AppError> {
-    let parent = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    let parent = state.db.get_conversation(&id).await?;
     let _product_admission = state
         .runtime
         .lock_product_message_admission(parent.product_conversation_id.as_str())
@@ -6286,11 +6204,7 @@ async fn review_continuation_handoff(
             "Handoff must not be empty".to_string(),
         ));
     }
-    let parent = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    let parent = state.db.get_conversation(&id).await?;
     let opening_authority = match &req.source {
         crate::api::types::ContinueHandoffSource::Manual => phoenix_core::domain::product_conversation::ContinuationOpeningAuthority::UserAuthorizedInstruction,
         crate::api::types::ContinueHandoffSource::Summary { .. } | crate::api::types::ContinueHandoffSource::Candidate { .. } => phoenix_core::domain::product_conversation::ContinuationOpeningAuthority::GeneratedPredecessorContext,
@@ -6349,11 +6263,7 @@ async fn trigger_continuation(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    let parent = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    let parent = state.db.get_conversation(&id).await?;
     let _product_admission = state
         .runtime
         .lock_product_message_admission(parent.product_conversation_id.as_str())
@@ -6367,15 +6277,7 @@ async fn trigger_continuation(
     require_ordinary_mutation_admission(&state, &id, "continuation retry").await?;
     let effective_state = match state.runtime.effective_conversation_state(&id).await {
         Some(runtime_state) => runtime_state,
-        None => {
-            state
-                .runtime
-                .db()
-                .get_conversation(&id)
-                .await
-                .map_err(|error| AppError::NotFound(error.to_string()))?
-                .state
-        }
+        None => state.runtime.db().get_conversation(&id).await?.state,
     };
     let operation_id = continuation_operation_id(effective_state);
     state
@@ -6420,12 +6322,7 @@ async fn cancel_steering_message(
     Path((id, message_id)): Path<(String, String)>,
 ) -> Result<Json<SuccessResponse>, AppError> {
     // 404 if the conversation does not exist; the removal itself is idempotent.
-    state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    state.runtime.db().get_conversation(&id).await?;
 
     // Serialize removal and publication with queue admission. This preserves
     // one durable mutation order and prevents a cancel event from overtaking
@@ -6607,12 +6504,7 @@ async fn dismiss_question(
         .map_err(map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
 
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     let ConvState::AwaitingUserResponse {
         request_authority, ..
@@ -6663,12 +6555,7 @@ async fn dismiss_error(
         .map_err(map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
 
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
 
     match &conv.state {
         ConvState::Error { error_kind, .. } if error_kind.is_user_resumable() => {}
@@ -7020,12 +6907,7 @@ async fn discard_unfinished_creation_inner(
     let _owner = state.runtime.acquire_local_authority_pass().map_err(|()| {
         AppError::Internal("runtime admission closed after fatal local authority loss".to_string())
     })?;
-    let conv = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|error| AppError::NotFound(error.to_string()))?;
+    let conv = state.runtime.db().get_conversation(&id).await?;
     if !is_unfinished_creation(&conv) {
         return Err(delete_removed());
     }
@@ -7146,12 +7028,7 @@ async fn get_by_slug_route(
     State(state): State<AppState>,
     Path(slug): Path<String>,
 ) -> Result<Json<ConversationRouteResponse>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation_by_slug(&slug)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation_by_slug(&slug).await?;
 
     Ok(Json(ConversationRouteResponse {
         id: conversation.id,
@@ -7165,13 +7042,8 @@ async fn get_by_slug(
 ) -> Result<Json<ConversationWithMessagesResponse>, AppError> {
     let conversation = match state.runtime.db().get_conversation_by_slug(&slug).await {
         Ok(conversation) => conversation,
-        Err(DbError::ConversationNotFound(_)) => state
-            .runtime
-            .db()
-            .get_conversation(&slug)
-            .await
-            .map_err(|e| AppError::NotFound(e.to_string()))?,
-        Err(e) => return Err(AppError::NotFound(e.to_string())),
+        Err(DbError::ConversationNotFound(_)) => state.runtime.db().get_conversation(&slug).await?,
+        Err(error) => return Err(error.into()),
     };
 
     let stable =
@@ -7374,8 +7246,9 @@ async fn canonicalize_within_roots_with_cwd(
     requested: &std::path::Path,
     cwd: Option<&str>,
 ) -> Result<PathBuf, AppError> {
-    let path = fs::canonicalize(requested)
-        .map_err(|_| AppError::NotFound("Path does not exist".to_string()))?;
+    let Ok(path) = fs::canonicalize(requested) else {
+        return Err(AppError::NotFound("Path does not exist".to_string()));
+    };
 
     let roots = read_root_allowlist(state, cwd).await;
 
@@ -7687,8 +7560,9 @@ async fn serve_preview_file(
     // Canonicalize before any check: resolves `.`, `..`, and symlinks so the
     // containment test below cannot be defeated by traversal. A path that does
     // not resolve is reported as not-found, indistinguishable from out-of-scope.
-    let path = fs::canonicalize(&requested)
-        .map_err(|_| AppError::NotFound("File does not exist".to_string()))?;
+    let Ok(path) = fs::canonicalize(&requested) else {
+        return Err(AppError::NotFound("File does not exist".to_string()));
+    };
 
     // Containment: the resolved path must live inside a directory Phoenix is
     // actively serving (a conversation working directory or skill tree). Without
@@ -7753,12 +7627,7 @@ async fn search_conversation_files(
     Path(id): Path<String>,
     Query(query): Query<FileSearchQuery>,
 ) -> Result<Json<FileSearchResponse>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     // Search the same directory that `message_expander::expand` resolves
     if conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator {
@@ -7952,12 +7821,7 @@ async fn search_conversation_code(
         return Ok(Json(CodeSearchResponse { items: Vec::new() }));
     }
 
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     let root = std::path::PathBuf::from(conversation.file_root());
     if !root.exists() {
@@ -8089,12 +7953,7 @@ async fn list_conversation_skills(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SkillsResponse>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     if conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator {
         return Err(AppError::BadRequest(
@@ -8253,12 +8112,7 @@ async fn list_conversation_tasks(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<TasksResponse>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     if conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator {
         return Err(AppError::BadRequest(
@@ -8314,12 +8168,7 @@ async fn get_conversation_task_count(
     Path(id): Path<String>,
     Query(query): Query<TaskCountQuery>,
 ) -> Result<Json<TaskCountResponse>, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
 
     if conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator {
         return Err(AppError::BadRequest(
@@ -8746,12 +8595,7 @@ async fn create_or_redirect_share(
     State(state): State<AppState>,
     Path(slug): Path<String>,
 ) -> Result<Redirect, AppError> {
-    let conversation = state
-        .runtime
-        .db()
-        .get_conversation_by_slug(&slug)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+    let conversation = state.runtime.db().get_conversation_by_slug(&slug).await?;
 
     let token = state
         .db
@@ -8810,8 +8654,7 @@ async fn get_shared_conversation(
         .runtime
         .db()
         .get_conversation(&conversation_id)
-        .await
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
+        .await?;
 
     let messages = state
         .runtime
@@ -9201,6 +9044,8 @@ pub(crate) enum AppError {
     /// 403 — the action is restricted to a caller on the server host.
     Forbidden(String),
     Internal(String),
+    /// 503 — the database could not answer now; a retry may succeed.
+    Unavailable(String),
     TranscriptSnapshotChanged,
     TypedInternal {
         message: String,
@@ -9222,6 +9067,7 @@ impl std::fmt::Display for AppError {
             | Self::NotFound(message)
             | Self::Forbidden(message)
             | Self::Internal(message)
+            | Self::Unavailable(message)
             | Self::TypedBadRequest { message, .. }
             | Self::TypedInternal { message, .. } => message,
             Self::TranscriptSnapshotChanged => "transcript changed during opening observation read",
@@ -9229,6 +9075,33 @@ impl std::fmt::Display for AppError {
             Self::UnprocessableEntity(detail) => &detail.error,
         };
         formatter.write_str(message)
+    }
+}
+
+/// The default answer to a failed database call. Clients act on a 404 as proof
+/// that the conversation is gone, so only a missing row may become one.
+impl From<DbError> for AppError {
+    fn from(error: DbError) -> Self {
+        match error {
+            DbError::ConversationNotFound(_) => Self::NotFound(error.to_string()),
+            DbError::Sqlx(ref cause) if database_unavailable(cause) => {
+                Self::Unavailable(error.to_string())
+            }
+            error => Self::Internal(error.to_string()),
+        }
+    }
+}
+
+fn database_unavailable(error: &sqlx::Error) -> bool {
+    const SQLITE_BUSY: u32 = 5;
+    const SQLITE_LOCKED: u32 = 6;
+    match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => true,
+        sqlx::Error::Database(error) => error
+            .code()
+            .and_then(|code| code.parse::<u32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED)),
+        _ => false,
     }
 }
 
@@ -9271,6 +9144,14 @@ impl IntoResponse for AppError {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse::new(msg.clone())),
+                )
+                    .into_response()
+            }
+            AppError::Unavailable(message) => {
+                tracing::error!(error = %message, "503 Service Unavailable");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse::typed(message, "database_unavailable")),
                 )
                     .into_response()
             }
