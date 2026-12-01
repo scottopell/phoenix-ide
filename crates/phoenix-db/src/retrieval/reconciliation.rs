@@ -92,11 +92,11 @@ impl ReconciliationRun {
 
     /// # Panics
     /// Panics if the status mutex was poisoned.
-    pub fn message_processed(&mut self) {
+    pub fn messages_processed(&mut self, count: usize) {
         if let ReconciliationStatus::Running { progress } =
             &mut *self.status.lock().expect("reconciliation status lock")
         {
-            progress.processed_messages += 1;
+            progress.processed_messages += count;
         }
     }
 
@@ -163,7 +163,7 @@ mod tests {
         let mut run = ReconciliationRun::start(status.clone()).unwrap();
         assert!(ReconciliationRun::start(status.clone()).is_err());
         run.phase(ReconciliationPhase::Messages);
-        run.message_processed();
+        run.messages_processed(1);
         assert!(matches!(
             *status.lock().unwrap(),
             ReconciliationStatus::Running {
