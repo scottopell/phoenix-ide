@@ -28,6 +28,7 @@ struct FixtureMarkdownScreen: View {
     static let samples: [(id: String, source: String)] = [
         ("text", text),
         ("tables", tables),
+        ("disclosures", disclosures),
     ]
 
     private static let text = """
@@ -108,6 +109,24 @@ struct FixtureMarkdownScreen: View {
         |---|
 
         After the tables.
+        """
+
+    private static let disclosures = """
+        <details><summary>Closed, with *emphasis* and `code`</summary>
+
+        Hidden until opened.
+
+        </details>
+
+        <details open><summary>Open</summary>
+
+        Body text with a [reference][r].
+
+        - item
+
+        </details>
+
+        [r]: https://example.com
         """
 }
 #endif

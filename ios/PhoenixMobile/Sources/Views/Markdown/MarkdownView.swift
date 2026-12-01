@@ -21,7 +21,7 @@ enum MarkdownSpacing {
         var crossesPadding = true
         for container in opened where crossesPadding {
             above = max(above, margin(container))
-            if case .quote = container { crossesPadding = false }
+            if container.hasPadding { crossesPadding = false }
         }
         if crossesPadding {
             above = max(above, top(row.kind, inQuote: inQuote(row), first: !opened.isEmpty))
@@ -31,7 +31,7 @@ enum MarkdownSpacing {
         for (index, container) in closed.enumerated() where crossesPadding {
             let sameList = index == 0 && opened.first.map(continuesList) ?? false
             below = max(below, sameList ? 4 : closing(container))
-            if case .quote = container { crossesPadding = false }
+            if container.hasPadding { crossesPadding = false }
         }
         if crossesPadding {
             below = max(below, bottom(previous.kind, inQuote: inQuote(previous), last: !closed.isEmpty))
@@ -55,6 +55,7 @@ enum MarkdownSpacing {
     private static func margin(_ container: MarkdownContainer) -> CGFloat {
         switch container {
         case .quote: 12
+        case .details: 9.6
         case .item(_, _, _, let opensList): opensList ? 8 : 4
         case .note: 4
         }
@@ -66,7 +67,7 @@ enum MarkdownSpacing {
         case .code: 8
         case .table: 12
         case .rule: 16
-        case .paragraph, .source, .empty: 0
+        case .paragraph, .source, .empty, .summary: 0
         }
     }
 
@@ -77,7 +78,44 @@ enum MarkdownSpacing {
         case .rule: 16
         case .paragraph, .source: inQuote || last ? 0 : 8
         case .empty: 0
+        case .summary: 9.6
         }
+    }
+}
+
+extension MarkdownContainer {
+    /// Its contents' margins do not cross its padding.
+    var hasPadding: Bool {
+        switch self {
+        case .quote, .details: true
+        case .item, .note: false
+        }
+    }
+}
+
+/// Which disclosures the user has opened or closed. Kept outside the rows, so
+/// that a row that is recycled, or a message that is parsed again, keeps it.
+@MainActor @Observable
+final class MarkdownExpansion {
+    static let shared = MarkdownExpansion()
+
+    struct Key: Hashable {
+        var messageID: String
+        /// The summary's `block_index`, or for one without text its row.
+        var blockIndex: UInt32?
+        var row: MarkdownRowID
+    }
+
+    private var chosen: [Key: Bool] = [:]
+
+    func isOpen(_ key: Key, by source: Bool) -> Bool { chosen[key] ?? source }
+
+    func set(_ key: Key, open: Bool) { chosen[key] = open }
+
+    static func key(_ row: MarkdownRow, _ text: MarkdownText, messageID: String) -> Key {
+        Key(
+            messageID: messageID, blockIndex: text.blockIndex,
+            row: text.blockIndex == nil ? row.id : MarkdownRowID(content: 0, ordinal: 0))
     }
 }
 
@@ -85,15 +123,29 @@ enum MarkdownSpacing {
 struct MarkdownView: View {
     let content: MarkdownContent
 
+    @Environment(\.markdownMessageID) private var messageID
+
+    /// Rows of closed disclosures are not drawn at all.
+    private var rows: [MarkdownRow] {
+        guard content.rows.contains(where: { $0.summary != nil }) else { return content.rows }
+        return content.rows.filter { row in
+            guard let position = row.summary,
+                  case .summary(let text, let open) = content.rows[position].kind
+            else { return true }
+            let key = MarkdownExpansion.key(content.rows[position], text, messageID: messageID)
+            return MarkdownExpansion.shared.isOpen(key, by: open)
+        }
+    }
+
     var body: some View {
+        let rows = rows
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(content.rows) { row in
-                let index = row.id.ordinal
+            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                 MarkdownRowView(
                     row: row,
-                    previous: index > 0 ? content.rows[index - 1] : nil,
-                    next: index + 1 < content.rows.count ? content.rows[index + 1] : nil,
-                    startsNotes: content.notesStart == index)
+                    previous: index > 0 ? rows[index - 1] : nil,
+                    next: index + 1 < rows.count ? rows[index + 1] : nil,
+                    startsNotes: content.notesStart == row.id.ordinal)
                     .equatable()
             }
         }
@@ -159,6 +211,10 @@ struct MarkdownRowView: View, Equatable {
             let ends = !(next.map { MarkdownSpacing.shared($0, after: row) > depth } ?? false)
             return AnyView(MarkdownQuote(
                 starts: starts, ends: ends, indents: indents, metrics: metrics) { inner })
+        case .details(let starts):
+            let ends = !(next.map { MarkdownSpacing.shared($0, after: row) > depth } ?? false)
+            return AnyView(MarkdownDisclosureBox(
+                starts: starts, ends: ends, metrics: metrics) { inner })
         case .item(let ordinal, let task, let starts, _):
             return AnyView(MarkdownItemLayout(
                 marker: starts ? MarkdownMarker(ordinal: ordinal, task: task, depth: itemDepth(depth)) : nil,
@@ -196,6 +252,7 @@ struct MarkdownRowView: View, Equatable {
         let spoken = row.containers.filter(\.starts).compactMap { container -> String? in
             switch container {
             case .quote: "Quote"
+            case .details: nil
             case .item(let ordinal, let task, _, _):
                 [ordinal.map { "\($0)." } ?? (task == nil ? "Bullet" : nil),
                  task.map { $0 ? "Completed" : "Not completed" }]
@@ -238,6 +295,8 @@ struct MarkdownRowView: View, Equatable {
                 .accessibilityElement()
                 .accessibilityLabel(label ?? "")
                 .accessibilityHidden(label == nil)
+        case .summary(let text, let open):
+            MarkdownSummaryRow(row: row, text: text, opensInSource: open, metrics: metrics)
         case .empty:
             Text(" ")
                 .font(Font(markerFont))
@@ -407,5 +466,99 @@ struct MarkdownCodeBlock: View {
         .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(uiColor: .separator), lineWidth: 1))
         .accessibilityIdentifier("markdown.code")
+    }
+}
+
+/// The web's bordered box, drawn row by row like a quote.
+struct MarkdownDisclosureBox<Content: View>: View {
+    let starts: Bool
+    let ends: Bool
+    let metrics: MarkdownMetrics
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: starts ? 4 : 0, bottomLeadingRadius: ends ? 4 : 0,
+            bottomTrailingRadius: ends ? 4 : 0, topTrailingRadius: starts ? 4 : 0)
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, metrics.space(12))
+            .padding(.top, starts ? metrics.space(8) : 0)
+            .padding(.bottom, ends ? metrics.space(8) : 0)
+            .background(Color(uiColor: .quaternarySystemFill), in: shape)
+            .overlay(MarkdownBoxEdges(starts: starts, ends: ends)
+                .stroke(Color(uiColor: .separator), lineWidth: 1))
+    }
+}
+
+/// The sides of a box, and the ends this row has.
+private struct MarkdownBoxEdges: Shape {
+    let starts: Bool
+    let ends: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for (from, to, drawn) in [
+            (CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.minX, y: rect.maxY), true),
+            (CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.maxY), true),
+            (CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY), starts),
+            (CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY), ends),
+        ] where drawn {
+            path.move(to: from)
+            path.addLine(to: to)
+        }
+        return path
+    }
+}
+
+/// A summary: its button, and its text, which can be selected.
+struct MarkdownSummaryRow: View {
+    let row: MarkdownRow
+    let text: MarkdownText
+    let opensInSource: Bool
+    let metrics: MarkdownMetrics
+
+    @Environment(\.markdownMessageID) private var messageID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// What the box and the button leave of a paragraph's width.
+    private var column: CGFloat { max(80, MarkdownBounds.column - metrics.space(24) - 44) }
+
+    private var key: MarkdownExpansion.Key {
+        MarkdownExpansion.key(row, text, messageID: messageID)
+    }
+
+    var body: some View {
+        let open = MarkdownExpansion.shared.isOpen(key, by: opensInSource)
+        HStack(alignment: .top, spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
+                    MarkdownExpansion.shared.set(key, open: !open)
+                }
+            } label: {
+                Image(systemName: open ? "chevron.down" : "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(text.string.isEmpty ? "Details" : text.string)
+            .accessibilityValue(open ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("markdown.disclosure")
+            let role = MarkdownRole(kind: .summary)
+            let shown = MarkdownBounds.prefix(text, role, metrics, column: column)
+            VStack(alignment: .leading, spacing: 0) {
+                SelectableTextBlock(text: shown ?? text, role: role, speaksOnlyLinks: true)
+                    .accessibilityHidden(
+                        MarkdownSpoken(label: nil, text: shown ?? text, isHeading: false).links.isEmpty)
+                if shown != nil { MarkdownShowAllButton(text: text, role: role) }
+            }
+            // Lines the first line up with the middle of the button.
+            .padding(.top, max(0, (44 - role.font(metrics).lineHeight) / 2))
+        }
+        .frame(minHeight: 44, alignment: .top)
+        // The button's own space stands in for the box's padding beside it.
+        .padding(.leading, -metrics.space(12))
+        .padding(.vertical, -metrics.space(6))
     }
 }

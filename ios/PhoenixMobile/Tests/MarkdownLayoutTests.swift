@@ -413,6 +413,35 @@ final class MarkdownLayoutTests: XCTestCase {
         XCTAssertNotEqual(try label("g"), "Bullet", "a later paragraph of an item has no marker")
     }
 
+    func testASummarysTextSpeaksOnlyItsLinks() throws {
+        let host = Host(
+            MarkdownView(content: content(
+                "<details><summary>a b</summary>\n\nx\n\n</details>\n\n"
+                    + "<details><summary>c [d](https://x.y/a) e</summary>\n\nx\n\n</details>")),
+            width: 390)
+        func view(_ text: String) throws -> MarkdownTextView {
+            try XCTUnwrap(host.textViews.first { $0.text == text } as? MarkdownTextView, text)
+        }
+        for text in ["a b", "c d e"] {
+            XCTAssertTrue(try view(text).ownsSpeech)
+            XCTAssertFalse(try view(text).isAccessibilityElement, text)
+        }
+        XCTAssertEqual(try view("a b").accessibilityElementCount(), 0)
+        XCTAssertEqual(try view("c d e").spokenElements.map(\.accessibilityLabel), ["d"])
+        XCTAssertEqual(try view("c d e").spokenElements[0].accessibilityTraits, .link)
+    }
+
+    func testALongSummaryIsBounded() throws {
+        let summary = String(repeating: "word ", count: 8_000)
+        let host = Host(
+            MarkdownView(content: content("<details><summary>\(summary)</summary>\n\nx\n\n</details>")),
+            width: 390)
+        let shown = try XCTUnwrap(host.textViews.first)
+        XCTAssertLessThan(shown.text.utf16.count, summary.utf16.count / 2)
+        XCTAssertTrue(summary.hasPrefix(shown.text))
+        XCTAssertLessThanOrEqual(shown.bounds.height, MarkdownBounds.size)
+    }
+
     func testATextWithLinksSpeaksItsLabelAndItsLinks() throws {
         var opened: [URL] = []
         let url = try XCTUnwrap(URL(string: "https://x.y/a"))
@@ -485,6 +514,55 @@ final class MarkdownLayoutTests: XCTestCase {
         let c = components(color)
         func linear(_ x: CGFloat) -> CGFloat { x <= 0.03928 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
         return 0.2126 * linear(c.0) + 0.7152 * linear(c.1) + 0.0722 * linear(c.2)
+    }
+
+    // MARK: - Disclosures
+
+    private func disclosure(_ attributes: String = "") -> MarkdownContent {
+        content("a\n\n<details\(attributes)><summary>Summary</summary>\n\nbody\n\n</details>\n\nb")
+    }
+
+    private func host(_ content: MarkdownContent, message: String) -> Host {
+        Host(MarkdownView(content: content).environment(\.markdownMessageID, message), width: 390)
+    }
+
+    func testADisclosureIsClosedUnlessTheSourceOpensIt() {
+        XCTAssertEqual(
+            host(disclosure(), message: "d-1").textViews.map(\.text), ["a", "Summary", "b"])
+        XCTAssertEqual(
+            host(disclosure(" open"), message: "d-1b").textViews.map(\.text),
+            ["a", "Summary", "body", "b"])
+    }
+
+    func testOpeningIsKeptOutsideTheRow() throws {
+        let content = disclosure()
+        guard case .summary(let text, _) = content.rows[1].kind else { return XCTFail("summary") }
+        let key = MarkdownExpansion.key(content.rows[1], text, messageID: "d-2")
+        let shown = host(content, message: "d-2")
+        MarkdownExpansion.shared.set(key, open: true)
+        shown.settle()
+        XCTAssertEqual(shown.textViews.map(\.text), ["a", "Summary", "body", "b"])
+        // A new view of the same message is open; another message is not.
+        XCTAssertEqual(host(content, message: "d-2").textViews.count, 4)
+        XCTAssertEqual(host(content, message: "d-3").textViews.count, 3)
+        MarkdownExpansion.shared.set(key, open: false)
+        shown.settle()
+        XCTAssertEqual(shown.textViews.map(\.text), ["a", "Summary", "b"])
+    }
+
+    func testTwoDisclosuresOpenSeparately() {
+        let one = "<details><summary>S</summary>b</details>"
+        let content = content("\(one)\n\n<details><summary></summary>c</details>\n\n\(one)")
+        let keys = content.rows.compactMap { row -> MarkdownExpansion.Key? in
+            guard case .summary(let text, _) = row.kind else { return nil }
+            return MarkdownExpansion.key(row, text, messageID: "d-4")
+        }
+        XCTAssertEqual(Set(keys).count, 3)
+    }
+
+    func testCollapsedBodiesStillCount() {
+        let indexes = disclosure().rows.flatMap { $0.texts.map(\.blockIndex) }
+        XCTAssertEqual(indexes, [0, 1, 2, 3])
     }
 
     // MARK: - Spacing

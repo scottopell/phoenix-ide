@@ -133,7 +133,7 @@ final class MarkdownTextView: UITextView {
     }
 
     override var isAccessibilityElement: Bool {
-        get { ownsSpeech ? spokenElements.isEmpty : super.isAccessibilityElement }
+        get { ownsSpeech ? spokenElements.isEmpty && spoken?.linksOnly != true : super.isAccessibilityElement }
         set { super.isAccessibilityElement = newValue }
     }
 
@@ -199,6 +199,8 @@ struct SelectableTextBlock: UIViewRepresentable {
     var alignment = NSTextAlignment.natural
     /// Spoken before the text: an item's marker, or a cell's column.
     var label: String?
+    /// Whether something beside the text speaks it, all but its links.
+    var speaksOnlyLinks = false
 
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.legibilityWeight) private var legibility
@@ -245,7 +247,8 @@ struct SelectableTextBlock: UIViewRepresentable {
         }
         let isHeading: Bool
         if case .heading = role.kind { isHeading = true } else { isHeading = false }
-        view.spoken = MarkdownSpoken(label: label, text: text, isHeading: isHeading)
+        view.spoken = MarkdownSpoken(
+            label: label, text: text, isHeading: isHeading, linksOnly: speaksOnlyLinks)
         view.follow = { [weak coordinator] url in coordinator?.follow(url) }
     }
 

@@ -24,6 +24,8 @@ final class MarkdownRowsTests: XCTestCase {
             return (starts ? marker : "~") + box
         case .note(let number, let starts):
             return starts ? "^\(number)" : "~"
+        case .details(let starts):
+            return starts ? "v" : "|"
         }
     }
 
@@ -39,6 +41,7 @@ final class MarkdownRowsTests: XCTestCase {
             case .table(let table):
                 let lines = table.rows.map { $0.map { show($0) }.joined(separator: " | ") }
                 body = "table " + lines.joined(separator: " / ")
+            case .summary(let text, let open): body = (open ? "open " : "shut ") + show(text)
             case .rule: body = "rule"
             case .empty: body = "empty"
             }
@@ -177,6 +180,16 @@ final class MarkdownRowsTests: XCTestCase {
             ordinal: 0, document: MarkdownParser.parse("a[^1]\n\n[^1]: n"))
         XCTAssertEqual(content.notesStart, 1)
         XCTAssertNil(MarkdownContent(ordinal: 0, document: MarkdownParser.parse("a")).notesStart)
+    }
+
+    func testDisclosuresHoldTheirBodiesRows() {
+        check("<details><summary>S *e*</summary>\n\n- a\n\nb\n\n</details>\n\nend", [
+            "v shut 0:S e", "| - p 1:a", "| p 2:b", "p 3:end",
+        ])
+        check("<details open><summary></summary>b</details>", ["v open nil:", "| p 0:b"])
+        check("a\n<details><summary>S", ["p 0:a <details><summary>S"])
+        let rows = rows("x\n\n<details><summary>S</summary>b</details>\n\ny")
+        XCTAssertEqual(rows.map(\.summary), [nil, nil, 1, nil])
     }
 
     func testDefinitions() {

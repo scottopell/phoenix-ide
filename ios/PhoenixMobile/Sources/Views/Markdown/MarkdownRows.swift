@@ -14,10 +14,13 @@ enum MarkdownContainer: Equatable, Sendable {
     /// `opensList` is true in the first item of its list.
     case item(ordinal: UInt64?, task: Bool?, starts: Bool, opensList: Bool)
     case note(number: UInt32, starts: Bool)
+    /// A disclosure: its summary's row, then its body's.
+    case details(starts: Bool)
 
     var starts: Bool {
         switch self {
-        case .quote(let starts), .item(_, _, let starts, _), .note(_, let starts): starts
+        case .quote(let starts), .item(_, _, let starts, _), .note(_, let starts),
+             .details(let starts): starts
         }
     }
 
@@ -27,6 +30,7 @@ enum MarkdownContainer: Equatable, Sendable {
         case .item(let ordinal, let task, _, let opensList):
             .item(ordinal: ordinal, task: task, starts: false, opensList: opensList)
         case .note(let number, _): .note(number: number, starts: false)
+        case .details: .details(starts: false)
         }
     }
 }
@@ -41,6 +45,8 @@ struct MarkdownRow: Equatable, Identifiable, Sendable {
         case source(MarkdownText)
         case table(MarkdownTable)
         case rule
+        /// What a disclosure shows when it is closed.
+        case summary(MarkdownText, open: Bool)
         /// An item or quote with no content, which still shows its marker.
         case empty
     }
@@ -48,10 +54,13 @@ struct MarkdownRow: Equatable, Identifiable, Sendable {
     var id: MarkdownRowID
     var containers: [MarkdownContainer]
     var kind: Kind
+    /// For a row in a disclosure's body, the position of its summary's row.
+    var summary: Int?
 
     var texts: [MarkdownText] {
         switch kind {
-        case .paragraph(let text), .heading(_, let text), .code(_, let text), .source(let text):
+        case .paragraph(let text), .heading(_, let text), .code(_, let text), .source(let text),
+             .summary(let text, _):
             [text]
         case .table(let table): table.rows.flatMap { $0 }
         case .rule, .empty: []
@@ -101,6 +110,12 @@ struct MarkdownContent: Equatable, Sendable {
                     .item(ordinal: ordinal, task: item.task, starts: $0, opensList: index == 0)
                 }
             }
+        case .details(let open, let text, let blocks):
+            let position = rows.count
+            add(.summary(text, open: open), containers + [.details(starts: true)])
+            let body = continued(containers) + [.details(starts: false)]
+            for block in blocks { append(block, in: body) }
+            for row in rows.indices.dropFirst(position + 1) { rows[row].summary = position }
         case .footnotes(let notes):
             for note in notes {
                 enclose(note.blocks, in: containers) { .note(number: note.number, starts: $0) }

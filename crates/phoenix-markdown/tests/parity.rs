@@ -13,28 +13,12 @@ struct Vector {
     blocks: Vec<Value>,
 }
 
-/// Vectors whose disclosures this crate shows as source. Each must still differ.
-const DISCLOSURES_AS_SOURCE: &[&str] = &[
-    "details-same",
-    "details-ml",
-    "details-2",
-    "details-3",
-    "details-5",
-    "details-6",
-    "details-7",
-    "details-10",
-    "details-11",
-    "details-12",
-    "details-13",
-    "details-14",
-    "details-15",
-    "details-16",
-];
-
 /// Vectors on which the parsers differ, as `specs/ios_client/markdown_parity.md`
 /// lists. Each must still differ, so that one that starts to match is noticed.
 const KNOWN_DIFFERENCES: &[&str] = &[
     "pipe-less-delimiter-that-starts-a-list",
+    "rejected-tag-tab-after-line-ending",
+    "rejected-tag-to-the-end-of-its-lines",
     "url-against-emphasis",
     "url-against-code",
     "url-against-underscores",
@@ -73,6 +57,9 @@ const KNOWN_DIFFERENCES: &[&str] = &[
     "fence-info-reference",
     "noncharacter-reference",
     "fence-left-open-in-quote-with-blanks",
+    "empty-item-in-list-after-paragraph",
+    "comment-left-open",
+    "disclosure-77",
     "note-after-reference",
     "note-before-paren-in-link",
     "image-of-note-label-reference",
@@ -183,6 +170,13 @@ fn block(block: &Block) -> Value {
                 .collect();
             json!({ "kind": "table", "align": align, "rows": rows })
         }
+        Block::Details {
+            open,
+            summary,
+            blocks: body,
+        } => json!({
+            "kind": "details", "open": open, "summary": text(summary), "blocks": blocks(body),
+        }),
         Block::Rule => json!({ "kind": "rule" }),
         Block::Source(text) => json!({ "kind": "source", "text": text.string }),
         Block::Footnotes(notes) => json!({
@@ -247,14 +241,11 @@ fn every_vector_matches_the_web() {
     let vectors: Vec<Vector> = serde_json::from_str(include_str!("parity.json")).unwrap();
     let mismatches: Vec<String> = vectors
         .iter()
-        .filter(|vector| {
-            let name = vector.name.as_str();
-            !DISCLOSURES_AS_SOURCE.contains(&name) && !KNOWN_DIFFERENCES.contains(&name)
-        })
+        .filter(|vector| !KNOWN_DIFFERENCES.contains(&vector.name.as_str()))
         .filter_map(mismatch)
         .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
-    for name in DISCLOSURES_AS_SOURCE.iter().chain(KNOWN_DIFFERENCES) {
+    for name in KNOWN_DIFFERENCES {
         let vector = vectors.iter().find(|vector| vector.name == *name).unwrap();
         assert!(mismatch(vector).is_some(), "{name} now matches the web");
     }

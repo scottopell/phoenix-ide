@@ -126,6 +126,12 @@ final class MarkdownParserTests: XCTestCase {
 
             <b>
 
+            <details open><summary>S</summary>
+
+            B
+
+            </details>
+
             [^1]: n
             """
         let link = MarkdownText.Target.link(try XCTUnwrap(URL(string: "https://x.y")))
@@ -151,11 +157,14 @@ final class MarkdownParserTests: XCTestCase {
                 ])),
             .rule,
             .source(MarkdownText(string: "<b>", blockIndex: 7)),
+            .details(
+                open: true, summary: MarkdownText(string: "S", blockIndex: 8),
+                [.paragraph(MarkdownText(string: "B", blockIndex: 9))]),
             .footnotes([MarkdownFootnote(
-                number: 1, blocks: [.paragraph(MarkdownText(string: "n", blockIndex: 8))])]),
+                number: 1, blocks: [.paragraph(MarkdownText(string: "n", blockIndex: 10))])]),
         ]
         XCTAssertEqual(
-            MarkdownParser.parse(source), MarkdownDocument(blocks: expected, nextBlockIndex: 9))
+            MarkdownParser.parse(source), MarkdownDocument(blocks: expected, nextBlockIndex: 11))
     }
 
     func testARefusedSourceIsShownAsItIs() {

@@ -17,6 +17,8 @@ indirect enum MarkdownBlock: Equatable, Sendable {
     case rule
     case source(MarkdownText)
     case footnotes([MarkdownFootnote])
+    /// A disclosure (REQ-CONV-025).
+    case details(open: Bool, summary: MarkdownText, [MarkdownBlock])
 }
 
 struct MarkdownItem: Equatable, Sendable {

@@ -12,12 +12,15 @@ struct MarkdownSpoken: Equatable {
     var label: String?
     var text: String
     var isHeading: Bool
+    /// Something beside the text speaks it, so that only its links are left to say.
+    var linksOnly: Bool
     var links: [Link]
 
-    init(label: String?, text: MarkdownText, isHeading: Bool) {
+    init(label: String?, text: MarkdownText, isHeading: Bool, linksOnly: Bool = false) {
         self.label = label
         self.text = text.string
         self.isHeading = isHeading
+        self.linksOnly = linksOnly
         links = []
         for span in text.spans {
             guard case .link(let url) = span.target else { continue }
@@ -30,7 +33,7 @@ struct MarkdownSpoken: Equatable {
     }
 
     /// Left to UIKit otherwise, which then reads line by line.
-    var isOwn: Bool { label != nil || isHeading || !links.isEmpty }
+    var isOwn: Bool { linksOnly || label != nil || isHeading || !links.isEmpty }
 
     /// The one link that is all of the text.
     var onlyLink: Link? {
@@ -73,6 +76,13 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
         let header: UIAccessibilityTraits = spoken.isHeading ? .header : []
         let text = spoken.text as NSString
         let whole = NSRange(location: 0, length: text.length)
+        func element(_ link: MarkdownSpoken.Link) -> MarkdownSpokenElement {
+            let element = MarkdownSpokenElement(view, range: link.range, url: link.url)
+            element.accessibilityLabel = text.substring(with: link.range)
+            element.accessibilityTraits = .link
+            return element
+        }
+        if spoken.linksOnly { return spoken.links.map { element($0) } }
         if let link = spoken.onlyLink {
             let element = MarkdownSpokenElement(view, range: link.range, url: link.url)
             let string = text.substring(with: link.range)
@@ -81,15 +91,10 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
             element.accessibilityTraits = header.union(.link)
             return [element]
         }
-        let element = MarkdownSpokenElement(view, range: whole, url: nil)
-        element.accessibilityLabel = spoken.label
-        element.accessibilityValue = spoken.text
-        element.accessibilityTraits = header.union(.staticText)
-        return [element] + spoken.links.map { link in
-            let element = MarkdownSpokenElement(view, range: link.range, url: link.url)
-            element.accessibilityLabel = text.substring(with: link.range)
-            element.accessibilityTraits = .link
-            return element
-        }
+        let all = MarkdownSpokenElement(view, range: whole, url: nil)
+        all.accessibilityLabel = spoken.label
+        all.accessibilityValue = spoken.text
+        all.accessibilityTraits = header.union(.staticText)
+        return [all] + spoken.links.map { element($0) }
     }
 }
