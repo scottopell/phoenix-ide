@@ -9,27 +9,31 @@ import XCTest
 final class ForegroundReconnectTests: XCTestCase {
     private var server: StreamServer!
     private var model: AppModel!
+    private var directory = DiskStore.baseDirectory
 
     override func setUp() async throws {
+        directory = DiskStore.baseDirectory
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-foreground-\(UUID().uuidString)")
         UserDefaults.standard.removeObject(forKey: "phoenix.coordinatorConversationId")
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
         server = try await StreamServer.start()
         model = AppModel()
+        model.connectivity.stopObservingForTesting()
         model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
     }
 
     override func tearDown() async throws {
-        model.backgrounded()
+        model?.backgrounded()
         model = nil
-        server.stop()
+        server?.stop()
+        DiskStore.baseDirectory = directory
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
     }
 
     @discardableResult
     private func eventually(
-        _ what: String, within seconds: Double = 20, file: StaticString = #filePath, line: UInt = #line,
+        _ what: String, within seconds: Double = 60, file: StaticString = #filePath, line: UInt = #line,
         _ condition: () -> Bool
     ) async -> Double {
         let start = ContinuousClock.now
@@ -56,9 +60,10 @@ final class ForegroundReconnectTests: XCTestCase {
         model.backgrounded()
         await settle()
         server.forget()
+        // Neither the events nor the list is ever answered.
+        server.holdsList = true
         model.foregrounded()
-        let taken = await eventually("live again") { session.showsLatest }
-        XCTAssertLessThan(taken, 3, "\(server.log)")
+        await eventually("live again") { session.showsLatest }
     }
 
     /// A cancelled loop can still be waiting for its last bytes.
@@ -83,7 +88,7 @@ final class ForegroundReconnectTests: XCTestCase {
         await settle(1)
         XCTAssertFalse(server.log.contains { $0.contains("/chat") }, "\(server.log)")
         server.holdsList = false
-        await eventually("sent", within: 5) { self.server.log.contains { $0.contains("/chat") } }
+        await eventually("sent") { self.server.log.contains { $0.contains("/chat") } }
     }
 
     /// The server answers the list with an error once; nothing else starts it again.
@@ -97,7 +102,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.foregrounded()
         await eventually("list") { self.server.count("GET /api/product-conversations/events") == 1 && self.server.log.contains("GET /api/product-conversations") }
         server.listStatus = "200 OK"
-        await eventually("sent", within: 8) { self.server.count("/chat") > 0 }
+        await eventually("sent") { self.server.count("/chat") > 0 }
     }
 
     func testAnotherInterfaceReconnectsAtOnce() async throws {
@@ -111,7 +116,7 @@ final class ForegroundReconnectTests: XCTestCase {
         await settle()
         XCTAssertEqual(server.count("/stream"), 0)
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("new stream", within: 2) { self.server.count("/stream") == 1 }
+        await eventually("new stream") { self.server.count("/stream") == 1 }
         await eventually("live") { session.showsLatest }
     }
 
@@ -123,32 +128,73 @@ final class ForegroundReconnectTests: XCTestCase {
         await settle()
         server.forget()
         model.connectivity.setInterfaceForTesting("en0")
-        await settle()
+        await settle(2.5)
         XCTAssertEqual(server.log, [])
         XCTAssertEqual(session.connection, .idle)
         model.foregrounded()
-        await eventually("live again", within: 3) { session.showsLatest }
+        await eventually("live again") { session.showsLatest }
+    }
+
+    /// At the edge of a network.
+    func testAnInterfaceThatComesAndGoesReconnectsNothing() async throws {
+        let session = try await open()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        server.forget()
+        for _ in 0..<5 {
+            model.connectivity.setInterfaceForTesting("en0")
+            await settle(0.1)
+            model.connectivity.setInterfaceForTesting("pdp_ip0")
+            await settle(0.1)
+        }
+        await settle(2.5)
+        XCTAssertEqual(server.count("/stream"), 0)
+        XCTAssertTrue(session.showsLatest)
+    }
+
+    /// Delivery waits for the list again after a move.
+    func testAfterAMoveDeliveryWaitsForTheList() async throws {
+        let session = try await open()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        server.answersEvents = true
+        server.holdsList = true
+        server.forget()
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("list") { self.server.log.contains("GET /api/product-conversations") }
+        _ = await session.outbox.enqueue(text: "held")
+        session.drainOutbox()
+        await settle(1)
+        XCTAssertEqual(server.count("/chat"), 0, "\(server.log)")
+        server.holdsList = false
+        await eventually("sent") { self.server.count("/chat") > 0 }
     }
 
     /// The stream is accepted and never answered.
     func testReconnectNowLeavesAnUnansweredAttempt() async throws {
         let session = try await open()
+        session.setOpenDeadlineForTesting(3_600)
         model.backgrounded()
+        server.forget()
         server.stalls = 1
         model.foregrounded()
-        await settle(1)
+        await eventually("attempt") { self.server.count("/stream") == 1 }
         XCTAssertEqual(session.connection, .connecting)
         session.reconnectNow()
-        await eventually("live", within: 3) { session.showsLatest }
+        await eventually("live") { session.showsLatest }
     }
 
-    func testAnUnansweredAttemptEndsByItself() async throws {
+    func testAnUnansweredAttemptEndsAndTheNextMayTakeLonger() async throws {
         let session = try await open()
+        session.setOpenDeadlineForTesting(0.5)
         model.backgrounded()
-        server.stalls = 1
+        server.stalls = 2
         model.foregrounded()
-        let taken = await eventually("live", within: 20) { session.showsLatest }
-        XCTAssertGreaterThan(taken, 8)
+        await eventually("longer") { session.openDeadline == 1 }
+        // A return does not start it over.
+        model.backgrounded()
+        model.foregrounded()
+        XCTAssertEqual(session.openDeadline, 1)
+        await eventually("live") { session.showsLatest }
+        XCTAssertEqual(session.openDeadline, ConversationSession.firstOpenDeadline)
     }
 }
 

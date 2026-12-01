@@ -136,7 +136,8 @@ WHEN the device reports no network path
 THE SYSTEM SHALL suspend reconnect attempts until the path returns rather
 than burning backoff cycles
 
-WHEN the device's network path moves to another interface without being lost
+WHEN the device's network path moves to another interface and stays there for
+a moment, without being lost
 OR the app returns to the foreground
 THE SYSTEM SHALL at once connect anew the stream of an open conversation, on
 connections made after the change
@@ -146,6 +147,7 @@ that is open but has sent no byte of its body cannot be told from one that is no
 
 WHEN the server does not answer a stream request within a bounded time
 THE SYSTEM SHALL abandon the attempt and reconnect as after a drop
+AND, until an attempt succeeds, allow the next one longer, up to a maximum
 
 WHEN a stream attempt is abandoned for a newer one, or paused
 THE SYSTEM SHALL NOT report a lost connection on its account

@@ -664,7 +664,6 @@ struct PhoenixAPI: Sendable {
     /// `URLSession.bytes` returns with the first byte of the body, not with the
     /// headers: a conversation's stream starts with its snapshot, the events
     /// stream with a keep-alive after 15 s.
-    static let streamOpenDeadline: TimeInterval = 10
     static let eventStreamOpenDeadline: TimeInterval = 25
 
     /// Requests from now on use new connections: the network has changed, or may have
@@ -714,7 +713,7 @@ struct PhoenixAPI: Sendable {
     /// SSEParser; each (re)connect delivers a fresh `init` snapshot including
     /// the server's replay ring, so no separate `after` bookkeeping is needed.
     func openStream(
-        conversationId: String, within deadline: TimeInterval = Self.streamOpenDeadline
+        conversationId: String, within deadline: TimeInterval
     ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         var req = try request(path: "api/conversations/\(conversationId)/stream")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")

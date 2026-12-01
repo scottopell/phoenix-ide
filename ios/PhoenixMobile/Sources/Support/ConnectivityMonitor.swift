@@ -11,6 +11,8 @@ final class ConnectivityMonitor {
     private(set) var isConstrained = false
 
     private var interface: String?
+    private var settling: Task<Void, Never>?
+    static let settlingTime = Duration.milliseconds(1_500)
 
     /// Callbacks fired when the path transitions offline -> online, or to
     /// another interface while online.
@@ -31,6 +33,9 @@ final class ConnectivityMonitor {
     }
 
     private func apply(_ path: NWPath) {
+        #if DEBUG
+        guard !ignoresPath else { return }
+        #endif
         isConstrained = path.isConstrained || path.isExpensive
         apply(online: path.status == .satisfied, interface: path.availableInterfaces.first?.name)
     }
@@ -38,14 +43,24 @@ final class ConnectivityMonitor {
     private func apply(online nowOnline: Bool, interface nowInterface: String?) {
         let wasOnline = isOnline
         isOnline = nowOnline
-        // Cellular to Wi-Fi need not pass through offline, and what was
-        // connected over the first does not move to the second.
-        let moved = nowOnline && interface != nil && nowInterface != nil && interface != nowInterface
-        interface = nowInterface ?? interface
-        if nowOnline && (!wasOnline || moved) {
+        settling?.cancel()
+        settling = nil
+        if nowOnline && !wasOnline {
+            interface = nowInterface ?? interface
             for callback in onRestore.values { callback() }
         } else if wasOnline && !nowOnline {
             for callback in onLoss.values { callback() }
+        } else if nowOnline, let nowInterface, nowInterface != interface {
+            // Cellular to Wi-Fi need not pass through offline, and what was
+            // connected over the first does not move to the second. At the edge
+            // of a network it can go back and forth, so it has to stay a moment.
+            guard interface != nil else { return interface = nowInterface }
+            settling = Task { [weak self] in
+                try? await Task.sleep(for: Self.settlingTime)
+                guard !Task.isCancelled, let self else { return }
+                interface = nowInterface
+                for callback in onRestore.values { callback() }
+            }
         }
     }
 
@@ -77,6 +92,14 @@ final class ConnectivityMonitor {
     }
 
     #if DEBUG
+    private var ignoresPath = false
+
+    /// The host's own network would otherwise report over what a test sets.
+    func stopObservingForTesting() {
+        ignoresPath = true
+        monitor.cancel()
+    }
+
     func setOnlineForTesting(_ online: Bool) {
         apply(online: online, interface: interface)
     }

@@ -62,6 +62,11 @@ final class ConversationSession {
     /// of one entry (resending a *different* entry is always safe).
     private var inFlight: Set<String> = []
     private var retryDelay: TimeInterval = 1
+    /// How long an attempt may take until the snapshot's first byte. It grows while
+    /// attempts run into it, also across returns and retries, so that a snapshot
+    /// that takes longer is reached.
+    static let firstOpenDeadline: TimeInterval = 20
+    private(set) var openDeadline = ConversationSession.firstOpenDeadline
     private var onConversationUpdate: ((Conversation) -> Void)?
     private var onHardDeleted: (String) -> Void
     private var viewIsActive = false
@@ -278,6 +283,10 @@ final class ConversationSession {
         api.abandonConnections()
         restartReading()
     }
+
+    #if DEBUG
+    func setOpenDeadlineForTesting(_ deadline: TimeInterval) { openDeadline = deadline }
+    #endif
 
     private func restartReading() {
         guard !streamBlockedUntilConfigurationChange else { return }
@@ -602,7 +611,8 @@ final class ConversationSession {
             do {
                 let (bytes, _) = try await api.openStream(
                     conversationId: conversationId,
-                    within: max(PhoenixAPI.streamOpenDeadline, retryDelay * 3))
+                    within: openDeadline)
+                defer { bytes.task.cancel() }
                 if Task.isCancelled { return }
                 connection = .live
                 for try await event in Self.decodedEvents(from: bytes) {
@@ -613,6 +623,9 @@ final class ConversationSession {
                 // promptly — the next init resyncs any missed state.
             } catch let error as APIError {
                 if Task.isCancelled { return }
+                if case .transport(let cause as URLError) = error, cause.code == .timedOut {
+                    openDeadline = min(openDeadline * 2, 90)
+                }
                 if error.isNotFound {
                     handleHardDeletion()
                     return
@@ -659,6 +672,7 @@ final class ConversationSession {
         switch event {
         case .initSnapshot(let snap):
             retryDelay = 1
+            openDeadline = Self.firstOpenDeadline
             let previousSequenceFloor = lastSequenceId
             let generationMatches = transcriptGeneration == snap.transcriptGeneration
             let mustReplayFromAnchor = replayFromPendingAnchor
