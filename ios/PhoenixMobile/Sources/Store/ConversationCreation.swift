@@ -84,6 +84,8 @@ final class ConversationCreation {
     private(set) var isSending = false
     /// How long to wait before the next exchange: longer while nothing answers.
     private(set) var pause = 1.0
+    /// Set when the form that shows this is closed: what it published is not opened then.
+    @ObservationIgnored var formIsClosed = false
     @ObservationIgnored private var isBusy = false
 
     /// A record of another server is shown, and never sent to this one.

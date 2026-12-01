@@ -153,6 +153,8 @@ struct NewConversationView: View {
             .onChange(of: cwd) { _, newValue in
                 scheduleValidation(newValue)
             }
+            .onAppear { creation?.formIsClosed = false }
+            .onDisappear { creation?.formIsClosed = true }
             .task {
                 restore()
                 if !cwd.isEmpty { scheduleValidation(cwd) }
@@ -242,8 +244,9 @@ struct NewConversationView: View {
         guard let creation, creation.record != nil else { return }
         while !Task.isCancelled, creation.state.isWaiting {
             if let api = model.api, model.connectivity.isOnline { await creation.step(api) }
-            // The form was closed meanwhile, so nothing is opened.
-            if Task.isCancelled { return }
+            // Not the task's cancellation: publishing clears what the task is keyed on, and
+            // so cancels it.
+            if creation.formIsClosed { return }
             if case .published(let row) = creation.state {
                 model.pendingOpenConversationId = row
                 dismiss()
