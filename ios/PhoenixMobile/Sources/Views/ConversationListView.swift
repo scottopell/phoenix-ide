@@ -90,8 +90,10 @@ struct ConversationListView: View {
                     $0.archived == true && $0.aggregateIdentity == conversationId
                 }) {
                     ProductHistoryView(productConversationId: history.aggregateIdentity)
+                        .id(conversationId)
                 } else if let session = model.session(for: conversationId) {
                     ConversationView(session: session)
+                        .id(conversationId)
                 } else {
                     Text("Configure a server first")
                 }
