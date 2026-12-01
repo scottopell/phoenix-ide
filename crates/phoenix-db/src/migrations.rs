@@ -12640,7 +12640,7 @@ async fn apply_migration_body(
             .await?;
     }
     if migration.version == 196 {
-        drop_close_attempts::log_recorded_leftovers(tx).await?;
+        drop_close_attempts::log_recorded_leftovers(tx).await;
     }
     if migration.version == 113 {
         let backfill = settle_historical_continuation::run(tx);

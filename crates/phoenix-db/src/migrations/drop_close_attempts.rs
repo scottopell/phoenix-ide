@@ -1,63 +1,82 @@
-use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
+use sqlx::{sqlite::SqliteRow, Row, Sqlite, SqliteConnection, Transaction};
 
 use crate::DbResult;
 
-const LOGGED_LEFTOVERS: usize = 50;
+const LOGGED_LEFTOVERS: i64 = 50;
 
-/// What an attempt recorded about resources it may have left on disk: planned
-/// quarantine and Git admin paths, and the detail of every unretired resource.
+/// What an attempt recorded about resources it may have left on disk, most
+/// useful first: unretired resources, quarantine paths, then the Git admin
+/// directories of attempts that left a resource unretired.
 async fn recorded_leftovers(
     connection: &mut SqliteConnection,
 ) -> DbResult<Vec<(String, String, String)>> {
     let rows = sqlx::query(
-        "SELECT attempt_id, 'quarantine' AS kind, final_tombstone_root_value AS value
-         FROM close_worktree_cleanup_plans WHERE final_tombstone_root_value IS NOT NULL
-         UNION ALL
-         SELECT attempt_id, 'git_admin_dir', administrative_dir_value
-         FROM close_worktree_cleanup_plans
-         UNION ALL
-         SELECT attempt_id, 'unretired_' || resource_kind, identity_value || ': ' || COALESCE(detail, '')
+        "SELECT 0 AS rank, attempt_id, 'unretired_' || resource_kind AS kind,
+                COALESCE(identity_value, 'unknown') || ': ' || COALESCE(detail, '') AS value
          FROM close_retirement_resources
          WHERE proof_kind NOT IN ('retired', 'absence_adopted')
-         ORDER BY 1, 2",
+         UNION ALL
+         SELECT 1, attempt_id, 'quarantine', final_tombstone_root_value
+         FROM close_worktree_cleanup_plans WHERE final_tombstone_root_value IS NOT NULL
+         UNION ALL
+         SELECT 2, attempt_id, 'git_admin_dir', COALESCE(administrative_dir_value, 'unknown')
+         FROM close_worktree_cleanup_plans plan
+         WHERE EXISTS (SELECT 1 FROM close_retirement_resources resource
+                       WHERE resource.attempt_id = plan.attempt_id
+                         AND resource.proof_kind NOT IN ('retired', 'absence_adopted'))
+         ORDER BY 1, 2, 3, 4
+         LIMIT ?1",
     )
+    .bind(LOGGED_LEFTOVERS + 1)
     .fetch_all(connection)
     .await?;
+    let text = |row: &SqliteRow, column: &str| {
+        row.try_get::<String, _>(column)
+            .unwrap_or_else(|_| "unreadable".to_string())
+    };
     Ok(rows
         .iter()
         .map(|row| {
-            let value: String = row.get("value");
-            let value = decode_hex_path(&value).chars().take(1_000).collect();
-            (row.get("attempt_id"), row.get("kind"), value)
+            let value = decode_hex_path(&text(row, "value"));
+            (
+                text(row, "attempt_id"),
+                text(row, "kind"),
+                value.chars().take(1_000).collect(),
+            )
         })
         .collect())
 }
 
-pub(super) async fn log_recorded_leftovers(tx: &mut Transaction<'_, Sqlite>) -> DbResult<()> {
-    let attempts: Vec<(String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT phase, close_outcome, COUNT(*) FROM close_obligations GROUP BY phase, close_outcome",
+/// Best effort: a diagnostic never decides whether the migration runs.
+pub(super) async fn log_recorded_leftovers(tx: &mut Transaction<'_, Sqlite>) {
+    let attempts = sqlx::query(
+        "SELECT phase || '/' || COALESCE(close_outcome, 'none') AS state, COUNT(*) AS count
+         FROM close_obligations GROUP BY 1",
     )
     .fetch_all(&mut **tx)
-    .await?;
-    for (phase, outcome, count) in attempts {
-        tracing::info!(
-            %phase,
-            outcome = outcome.as_deref().unwrap_or("none"),
-            count,
-            "Dropping recorded Close attempts"
-        );
+    .await;
+    match attempts {
+        Ok(rows) => {
+            for row in rows {
+                let state: String = row.try_get("state").unwrap_or_default();
+                let count: i64 = row.try_get("count").unwrap_or_default();
+                tracing::info!(%state, count, "Dropping recorded Close attempts");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "Could not count recorded Close attempts"),
     }
-    let leftovers = recorded_leftovers(tx).await?;
-    for (attempt_id, kind, value) in leftovers.iter().take(LOGGED_LEFTOVERS) {
-        tracing::info!(%attempt_id, %kind, %value, "Dropping recorded Close leftover; it may still exist");
+    match recorded_leftovers(tx).await {
+        Ok(leftovers) => {
+            let limit = usize::try_from(LOGGED_LEFTOVERS).unwrap_or(usize::MAX);
+            for (attempt_id, kind, value) in leftovers.iter().take(limit) {
+                tracing::info!(%attempt_id, %kind, %value, "Dropping recorded Close leftover; it may still exist");
+            }
+            if leftovers.len() > limit {
+                tracing::warn!(limit, "More Close leftovers were recorded than are logged");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "Could not read recorded Close leftovers"),
     }
-    if leftovers.len() > LOGGED_LEFTOVERS {
-        tracing::warn!(
-            omitted = leftovers.len() - LOGGED_LEFTOVERS,
-            "More Close leftovers were recorded than are logged"
-        );
-    }
-    Ok(())
 }
 
 fn decode_hex_path(value: &str) -> String {
@@ -107,13 +126,35 @@ mod tests {
         .unwrap();
         let found = recorded_leftovers(&mut connection).await.unwrap();
         let expected = [
-            ("a", "git_admin_dir", "/g"),
+            ("b", "unretired_worktree", "w: moved to /x"),
             ("a", "quarantine", "/q"),
             ("b", "git_admin_dir", "/h"),
-            ("b", "unretired_worktree", "w: moved to /x"),
         ]
         .map(|(attempt, kind, value)| (attempt.into(), kind.into(), value.into()));
         assert_eq!(found, expected);
+    }
+
+    #[tokio::test]
+    async fn unreadable_records_do_not_stop_the_log() {
+        let db = crate::Database::open_in_memory().await.unwrap();
+        let mut tx = db.pool().begin().await.unwrap();
+        super::log_recorded_leftovers(&mut tx).await;
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE close_worktree_cleanup_plans
+                 (attempt_id TEXT, final_tombstone_root_value BLOB, administrative_dir_value TEXT);
+             CREATE TEMP TABLE close_retirement_resources
+                 (attempt_id TEXT, resource_kind TEXT, identity_value TEXT, detail TEXT, proof_kind TEXT);
+             INSERT INTO close_worktree_cleanup_plans VALUES ('a', X'FF', NULL);
+             INSERT INTO close_retirement_resources VALUES ('b', 'worktree', NULL, NULL, 'residual');",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        super::log_recorded_leftovers(&mut tx).await;
+        let found = recorded_leftovers(&mut tx).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].2, "unknown: ");
+        assert_eq!(found[1].2, "unreadable");
     }
 
     #[test]
