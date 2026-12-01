@@ -232,11 +232,26 @@ describe('ProductConversation row actions', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('offers only the read-state action for offline History or mismatched callbacks', () => {
+  it('offers no actions for offline History or mismatched callbacks', () => {
     const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('empty', { lifecycle: { state: 'history' } })]} onProductConversationRename={vi.fn()} onProductConversationClose={vi.fn()} /></MemoryRouter>);
+    expect(view.queryByRole('button', { name: /^Actions for conversation/ })).not.toBeInTheDocument();
+  });
+
+  it('offers a closed row Delete and no read-state action', () => {
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('closed', { lifecycle: { state: 'history' } })]} onProductConversationDelete={vi.fn()} /></MemoryRouter>);
     fireEvent.click(view.getByRole('button', { name: /^Actions for conversation/ }));
-    const actions = view.getByLabelText(/^Actions for Root empty/);
-    expect(within(actions).getAllByRole('button').map((button) => button.textContent)).toEqual(['Mark as unread']);
+    const actions = within(view.getByLabelText(/^Actions for Root closed/)).getAllByRole('button');
+    expect(actions.map((button) => button.textContent)).toEqual(['Delete']);
+  });
+
+  it('shows no unread dot on a closed row, whatever read state it carries', () => {
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[
+      makeProductConversation('marked', { lifecycle: { state: 'history' }, read_state: { state: 'unread', reason: 'marked' } }),
+      makeProductConversation('active', { lifecycle: { state: 'history' }, read_state: { state: 'unread', reason: 'new_activity' } }),
+    ]} /></MemoryRouter>);
+    expect(view.container.querySelectorAll('.conv-item-main')).toHaveLength(2);
+    expect(view.container.querySelector('.conv-item-unread-dot')).toBeNull();
+    expect(view.queryByRole('img', { name: /Marked unread|New activity/ })).toBeNull();
   });
 
   it('shows unread state inline and toggles it from the row menu', async () => {

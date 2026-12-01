@@ -51,11 +51,15 @@ macro_rules! latest_head_message_id {
 }
 
 fn derive_read_state(
+    closed: bool,
     marked_unread: bool,
     read_through_message_id: Option<&str>,
     latest_message_id: Option<&str>,
     latest_message_type: Option<&str>,
 ) -> ProductConversationReadState {
+    if closed {
+        return ProductConversationReadState::Read;
+    }
     if marked_unread {
         return ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked);
     }
@@ -131,7 +135,7 @@ impl Database {
                  ) AS message_id
                  FROM head
              )
-             SELECT product.id AS product_conversation_id, product.kind,
+             SELECT product.id AS product_conversation_id, product.kind, product.ordinary_lifecycle,
                     state.read_through_message_id,
                     COALESCE(state.marked_unread, 0) AS marked_unread,
                     latest.message_id AS latest_message_id,
@@ -159,10 +163,12 @@ impl Database {
                 DbError::Serialization(format!("unknown product conversation kind {kind_text}"))
             })?;
             let read_through: Option<String> = row.try_get("read_through_message_id")?;
+            let lifecycle: Option<String> = row.try_get("ordinary_lifecycle")?;
             let marked_unread: i64 = row.try_get("marked_unread")?;
             let latest_id: Option<String> = row.try_get("latest_message_id")?;
             let latest_type: Option<String> = row.try_get("latest_message_type")?;
             let read_state = derive_read_state(
+                lifecycle.as_deref() == Some("history"),
                 marked_unread != 0,
                 read_through.as_deref(),
                 latest_id.as_deref(),
@@ -226,7 +232,8 @@ impl Database {
         Ok(())
     }
 
-    /// Explicitly mark the product unread, keeping its read cursor.
+    /// Explicitly mark the product unread, keeping its read cursor. A closed
+    /// product is never unread, so marking one stores nothing.
     ///
     /// # Errors
     ///
@@ -241,13 +248,19 @@ impl Database {
                  product_conversation_id, read_through_message_id, marked_unread
              )
              SELECT product.id, NULL, 1
-             FROM product_conversations product WHERE product.id = ?1
+             FROM product_conversations product
+             WHERE product.id = ?1 AND product.ordinary_lifecycle IS NOT 'history'
              ON CONFLICT(product_conversation_id) DO UPDATE SET marked_unread = 1",
         )
         .bind(product_conversation_id.as_str())
         .execute(&self.pool)
         .await?;
-        if result.rows_affected() == 0 {
+        if result.rows_affected() == 0
+            && self
+                .product_conversation_read_state(product_conversation_id)
+                .await?
+                .is_none()
+        {
             return Err(DbError::ConversationNotFound(
                 product_conversation_id.as_str().to_owned(),
             ));
@@ -551,11 +564,12 @@ mod tests {
             .iter()
             .any(|entry| entry.product_conversation_id == products[0]
                 && entry.read_state == new_activity));
-        assert_eq!(state_of(&db, &products[1]).await, new_activity);
-        assert_eq!(
-            state_of(&db, &products[2]).await,
-            ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked)
-        );
+        for product in &products[1..] {
+            assert_eq!(
+                state_of(&db, product).await,
+                ProductConversationReadState::Read
+            );
+        }
         let listed = db
             .list_ordinary_product_conversation_projections(ProductConversationListScope::Open)
             .await
@@ -647,6 +661,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn marking_a_closed_product_unread_stores_nothing() {
+        let db = Database::open_in_memory().await.unwrap();
+        let never_read = product_with_output(&db, "never-read").await;
+        let read = product_with_output(&db, "read").await;
+        db.mark_product_conversation_read(&read, ProductConversationReadAdvance::Acknowledge)
+            .await
+            .unwrap();
+        let stored = || async {
+            sqlx::query_as::<_, (String, Option<String>, i64)>(
+                "SELECT product_conversation_id, read_through_message_id, marked_unread
+                 FROM product_conversation_read_state ORDER BY product_conversation_id",
+            )
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+        };
+        for product in [&never_read, &read] {
+            close(&db, product).await;
+        }
+        let before = stored().await;
+        assert_eq!(before.len(), 1);
+        for product in [&never_read, &read] {
+            db.mark_product_conversation_unread(product).await.unwrap();
+            assert_eq!(
+                db.product_conversation_read_state(product).await.unwrap(),
+                Some(ProductConversationReadState::Read)
+            );
+        }
+        assert_eq!(stored().await, before);
+    }
+
+    #[tokio::test]
     async fn marking_unknown_product_is_not_found() {
         let db = Database::open_in_memory().await.unwrap();
         let missing = ProductConversationId::parse("missing-product").unwrap();
@@ -671,7 +717,7 @@ mod tests {
     #[test]
     fn explicit_mark_wins_over_cursor() {
         assert_eq!(
-            derive_read_state(true, Some("m1"), Some("m1"), Some("agent")),
+            derive_read_state(false, true, Some("m1"), Some("m1"), Some("agent")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked)
         );
     }
@@ -679,11 +725,11 @@ mod tests {
     #[test]
     fn non_user_message_after_cursor_is_new_activity() {
         assert_eq!(
-            derive_read_state(false, Some("m1"), Some("m2"), Some("agent")),
+            derive_read_state(false, false, Some("m1"), Some("m2"), Some("agent")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity)
         );
         assert_eq!(
-            derive_read_state(false, None, Some("m2"), Some("error")),
+            derive_read_state(false, false, None, Some("m2"), Some("error")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity)
         );
     }
@@ -691,15 +737,15 @@ mod tests {
     #[test]
     fn caught_up_user_authored_or_empty_is_read() {
         assert_eq!(
-            derive_read_state(false, Some("m2"), Some("m2"), Some("agent")),
+            derive_read_state(false, false, Some("m2"), Some("m2"), Some("agent")),
             ProductConversationReadState::Read
         );
         assert_eq!(
-            derive_read_state(false, Some("m1"), Some("m2"), Some("user")),
+            derive_read_state(false, false, Some("m1"), Some("m2"), Some("user")),
             ProductConversationReadState::Read
         );
         assert_eq!(
-            derive_read_state(false, None, None, None),
+            derive_read_state(false, false, None, None, None),
             ProductConversationReadState::Read
         );
     }

@@ -2060,6 +2060,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_answers_mark_unread_on_a_closed_conversation_with_read() {
+        let state = make_test_state().await;
+        let conversation = state
+            .db
+            .create_conversation("mark-closed", "mark-closed", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let id = conversation.product_conversation_id;
+        for (lifecycle, expected) in [("open", "unread"), ("history", "read")] {
+            sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = ?1 WHERE id = ?2")
+                .bind(lifecycle)
+                .bind(id.as_str())
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let response = create_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/product-conversations/{}/unread", id.as_str()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{lifecycle}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["state"], expected, "{lifecycle}");
+        }
+    }
+
+    #[tokio::test]
     async fn router_lists_pre_creation_current_management_root() {
         let state = make_test_state().await;
         let directory = tempfile::tempdir().unwrap();

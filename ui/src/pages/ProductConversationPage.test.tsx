@@ -2001,6 +2001,14 @@ describe('ProductConversationPage', () => {
     expect(props.conversationId).toBe('pc-aligned-prefix-tail');
   });
 
+  it.each([['open', 1], ['history', 0]] as const)('offers Mark unread in the header of an %s conversation %d time', async (lifecycle, count) => {
+    const { api } = await import('../api');
+    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({ ordinary_lifecycle: lifecycle }));
+    renderPage();
+    await waitForPageReady();
+    expect(screen.queryAllByText('Mark unread')).toHaveLength(count);
+  });
+
   it('refetches the authoritative aggregate when SSE changes member archive state', async () => {
     const { api } = await import('../api');
     vi.mocked(api.getProductConversationHistorySnapshot)

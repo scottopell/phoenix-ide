@@ -28,6 +28,9 @@ THE SYSTEM SHALL list no closed ones and SHALL read none of their transcripts to
 AND SHALL return the number of closed ones as `history_count`, as it does with `lifecycle=all`
 AND SHALL still return the Coordinator entry
 
+WHEN the client requests to mark a closed ordinary ProductConversation unread
+THE SYSTEM SHALL answer 200 with read state `read` and store nothing (REQ-CONV-027)
+
 WHILE no visible surface lists closed conversations
 THE web client SHALL request only Open product conversations
 

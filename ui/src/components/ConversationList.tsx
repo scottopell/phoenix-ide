@@ -176,8 +176,9 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
   onProductConversationDelete?: (row: ProductConversationListRow) => void;
   onProductConversationRename?: (row: ProductConversationListRow) => void;
 }) {
-  const unread = row.read_state.state === 'unread';
-  const unreadLabel = row.read_state.state === 'unread'
+  const closed = row.lifecycle.state === 'history';
+  const unread = !closed && row.read_state.state === 'unread';
+  const unreadLabel = unread && row.read_state.state === 'unread'
     ? (row.read_state.reason === 'marked' ? 'Marked unread' : 'New activity')
     : null;
   const classes = [
@@ -234,25 +235,28 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
           <PrBadge pr={row.cached_pr} interactive={!isMobileList} />
         </span>
       )}
+      {(!closed || canDelete) && (
       <div ref={menuRef} className="conv-item-menu-container product-conversation-actions">
           <button type="button" className="conv-item-menu-btn conv-action-btn"
             aria-label={`Actions for conversation ${displayTitle}`} aria-expanded={isMenuOpen}
             onClick={(event) => onToggleMenu(event, row.product_conversation_id)}>⋮</button>
           {isMenuOpen && <div className="conv-item-actions" aria-label={`Actions for ${displayTitle}`}>
-          <button
-            type="button"
-            className="conv-action-btn"
-            onClick={(event) => {
-              event.stopPropagation();
-              onCloseMenu();
-              const action = unread ? markProductConversationRead : markProductConversationUnread;
-              void action(row.product_conversation_id).catch(() => { /* list refresh shows the authoritative state */ });
-            }}
-            aria-label={`${unread ? 'Mark as read' : 'Mark as unread'}: ${displayTitle}`}
-            title={unread ? 'Mark as read' : 'Mark as unread to revisit later'}
-          >
-            {unread ? 'Mark as read' : 'Mark as unread'}
-          </button>
+          {!closed && (
+            <button
+              type="button"
+              className="conv-action-btn"
+              onClick={(event) => {
+                event.stopPropagation();
+                onCloseMenu();
+                const action = unread ? markProductConversationRead : markProductConversationUnread;
+                void action(row.product_conversation_id).catch(() => { /* list refresh shows the authoritative state */ });
+              }}
+              aria-label={`${unread ? 'Mark as read' : 'Mark as unread'}: ${displayTitle}`}
+              title={unread ? 'Mark as read' : 'Mark as unread to revisit later'}
+            >
+              {unread ? 'Mark as read' : 'Mark as unread'}
+            </button>
+          )}
           {canRename && onProductConversationRename && (
             <button
               type="button"
@@ -299,6 +303,7 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
           )}
           </div>}
       </div>
+      )}
     </li>
   );
 });
