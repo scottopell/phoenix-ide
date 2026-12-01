@@ -781,16 +781,13 @@ function RecallDisclosure({
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const restoreFocusRef = useRef(false);
-  const close = useCallback(() => {
-    restoreFocusRef.current = true;
-    setOpen(false);
-  }, []);
+  const wasOpenRef = useRef(false);
+  const close = useCallback(() => setOpen(false), []);
 
   // Once the panel is gone: its own first focus may still be pending when it closes.
   useLayoutEffect(() => {
-    if (restoreFocusRef.current) triggerRef.current?.focus();
-    restoreFocusRef.current = false;
+    if (wasOpenRef.current && !open) triggerRef.current?.focus();
+    wasOpenRef.current = open;
   }, [open]);
 
   return (
