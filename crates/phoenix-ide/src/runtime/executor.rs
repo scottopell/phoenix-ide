@@ -5885,6 +5885,57 @@ where
             || self.pending_direct_turn_terminal.is_some()
     }
 
+    /// Records this sub-agent's terminal and publishes the receipt it wrote, if
+    /// any. A sequence taken for a receipt that is not committed is filled: the
+    /// web waits for every number.
+    async fn record_own_terminal(
+        &mut self,
+        cause: phoenix_db::SubAgentTerminalCause,
+        admitted: &mut crate::runtime::AdmittedOperation,
+    ) -> Result<(), String> {
+        let allocated = std::sync::atomic::AtomicI64::new(0);
+        let broadcaster = self.broadcast_tx.clone();
+        let recorded = self
+            .storage
+            .update_state_and_record_sub_agent_terminal(
+                &self.context.conversation_id,
+                &self.state,
+                self.state_updated_at,
+                cause,
+                Utc::now(),
+                &|| {
+                    let sequence_id = broadcaster.next_seq();
+                    allocated.store(sequence_id, std::sync::atomic::Ordering::SeqCst);
+                    sequence_id
+                },
+            )
+            .await;
+        let allocated = allocated.into_inner();
+        match recorded {
+            Ok(Some(receipt)) => {
+                let _ = self
+                    .broadcast_tx
+                    .admitted_publication(admitted)
+                    .persisted_message(receipt);
+            }
+            Ok(None) => debug_assert_eq!(allocated, 0),
+            Err(error) => {
+                if allocated > 0 {
+                    let _ = self
+                        .broadcast_tx
+                        .send_reserved_seq(allocated, |sequence_id| SseEvent::Error {
+                            sequence_id,
+                            error: crate::runtime::user_facing_error::UserFacingError::with_action(
+                                "record the sub-agent's submission",
+                            ),
+                        });
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Persist the current state to the DB. When `broadcast` is true, also
     /// emit the `StateChange` SSE; the inline-drain path persists with
     /// `broadcast = false` to suppress an intermediate Idle flicker (task
@@ -5899,23 +5950,7 @@ where
             activation.validate_membership(&self.state)?;
         }
         let state_persisted = if let Some(cause) = self.pending_sub_agent_terminal.take() {
-            let receipt = self
-                .storage
-                .update_state_and_record_sub_agent_terminal(
-                    &self.context.conversation_id,
-                    &self.state,
-                    self.state_updated_at,
-                    cause,
-                    Utc::now(),
-                    self.broadcast_tx.next_seq(),
-                )
-                .await?;
-            if let Some(receipt) = receipt {
-                let _ = self
-                    .broadcast_tx
-                    .admitted_publication(admitted)
-                    .persisted_message(receipt);
-            }
+            self.record_own_terminal(cause, admitted).await?;
             true
         } else if let Some(child_id) = self.pending_sub_agent_acceptance.as_deref() {
             if self.context.is_coordinator {
@@ -28170,7 +28205,7 @@ mod steer_drain_detector_tests {
                     Utc::now(),
                     phoenix_db::SubAgentTerminalCause::Cancelled,
                     Utc::now(),
-                    0,
+                    &|| 0,
                 )
                 .await
                 .unwrap();
@@ -28211,6 +28246,281 @@ mod steer_drain_detector_tests {
         }
     }
 
+    async fn receipt_child() -> (
+        crate::db::Database,
+        ConversationRuntime<
+            crate::runtime::traits::DatabaseStorage,
+            Arc<MockLlmClient>,
+            Arc<MockToolExecutor>,
+        >,
+        tokio::sync::broadcast::Receiver<SseEvent>,
+        mpsc::Receiver<Event>,
+    ) {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        db.create_conversation("parent", "parent", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db.create_conversation("child", "child", "/tmp", false, Some("parent"), None)
+            .await
+            .unwrap();
+        db.admit_sub_agent_batch(&phoenix_db::SubAgentBatchAdmission {
+            batch_id: "batch".into(),
+            parent_conversation_id: "parent".into(),
+            parallel_work_qualified: false,
+            runs: vec![phoenix_db::SubAgentRunAdmission {
+                child_conversation_id: "child".into(),
+                execution_authority: phoenix_db::SubAgentExecutionAuthority::ReadOnly,
+            }],
+        })
+        .await
+        .unwrap();
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let broadcaster = SseBroadcaster::new(128, 40);
+        let events = broadcaster.subscribe();
+        let mut child = ConversationRuntime::new(
+            ConvContext::sub_agent(
+                "child",
+                PathBuf::from("/tmp"),
+                "test-model",
+                200_000,
+                16_384,
+                "parent",
+            ),
+            ConvState::LlmRequesting { attempt: 1 },
+            crate::runtime::traits::DatabaseStorage::new(db.clone()),
+            Arc::new(MockLlmClient::new("test-model")),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx,
+            broadcaster,
+        );
+        let (parent_tx, parent_rx) = mpsc::channel(4);
+        child.parent_dispatch = Some((
+            "parent".into(),
+            Arc::new(crate::runtime::TestConversationEventDispatcher::new(
+                parent_tx,
+            )),
+        ));
+        (db, child, events, parent_rx)
+    }
+
+    fn event_sequence(event: &SseEvent) -> i64 {
+        #[allow(clippy::wildcard_enum_match_arm)]
+        match event {
+            SseEvent::Message { message, .. } => message.sequence_id,
+            SseEvent::StateChange { sequence_id, .. }
+            | SseEvent::Error { sequence_id, .. }
+            | SseEvent::AgentDone { sequence_id, .. }
+            | SseEvent::LlmAttempt { sequence_id, .. }
+            | SseEvent::LlmFirstByte { sequence_id, .. }
+            | SseEvent::Token { sequence_id, .. }
+            | SseEvent::ConversationUpdate { sequence_id, .. } => *sequence_id,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    /// The web applies an event only at the sequence after the last it applied.
+    fn assert_terminal_reaches_a_contiguous_client(
+        name: &str,
+        events: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+        terminal: &ConvState,
+    ) -> Vec<SseEvent> {
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        let mut sequences: Vec<i64> = seen.iter().map(event_sequence).collect();
+        sequences.sort_unstable();
+        let expected: Vec<i64> = (41..).take(sequences.len()).collect();
+        assert_eq!(sequences, expected, "{name}");
+        assert!(
+            seen.iter().any(
+                |event| matches!(event, SseEvent::StateChange { state, .. } if state == terminal)
+            ),
+            "{name} published no terminal state: {seen:?}"
+        );
+        seen
+    }
+
+    fn submit_result_event(result: &str) -> Event {
+        use crate::state_machine::state::{SubmitResultInput, ToolCall, ToolInput};
+        Event::LlmResponse {
+            content: vec![phoenix_llm::ContentBlock::tool_use(
+                "call",
+                "submit_result",
+                serde_json::json!({ "result": result }),
+            )],
+            tool_calls: vec![ToolCall::new(
+                "call",
+                ToolInput::SubmitResult(SubmitResultInput {
+                    result: result.into(),
+                }),
+            )],
+            end_turn: true,
+            usage: phoenix_llm::Usage::default(),
+            request_id: "submission".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_sub_agent_terminal_is_published_without_a_sequence_gap() {
+        use crate::state_machine::event::CancelCause;
+        let response = |content: Vec<phoenix_llm::ContentBlock>, usage: phoenix_llm::Usage| {
+            Event::LlmResponse {
+                content,
+                tool_calls: vec![],
+                end_turn: true,
+                usage,
+                request_id: "response".into(),
+            }
+        };
+        let cases = [
+            ("submission", submit_result_event("done"), 1),
+            (
+                "implicit completion",
+                response(
+                    vec![phoenix_llm::ContentBlock::text("all done")],
+                    phoenix_llm::Usage::default(),
+                ),
+                0,
+            ),
+            (
+                "exhaustion",
+                response(
+                    vec![phoenix_llm::ContentBlock::text("too long")],
+                    phoenix_llm::Usage {
+                        input_tokens: 199_999,
+                        ..Default::default()
+                    },
+                ),
+                0,
+            ),
+            (
+                "Stop",
+                Event::UserCancel {
+                    reason: None,
+                    cause: CancelCause::UserRequested,
+                },
+                0,
+            ),
+            (
+                "timeout",
+                Event::UserCancel {
+                    reason: Some("timed out".into()),
+                    cause: CancelCause::Timeout,
+                },
+                0,
+            ),
+            ("turn limit", Event::GraceTurnExhausted { result: None }, 0),
+            (
+                "turn limit with text",
+                Event::GraceTurnExhausted {
+                    result: Some("partial".into()),
+                },
+                0,
+            ),
+            (
+                "runtime failure",
+                Event::LlmError {
+                    message: "bad request".into(),
+                    error_kind: crate::db::ErrorKind::InvalidRequest,
+                    attempt: 1,
+                    recovery_in_progress: false,
+                    observed_at: Utc::now(),
+                    resets_at: None,
+                },
+                0,
+            ),
+        ];
+        for (name, event, receipts) in cases {
+            let (db, mut child, mut events, _parent) = receipt_child().await;
+            child.process_event(event).await.unwrap();
+            assert!(
+                matches!(
+                    child.state,
+                    ConvState::Completed { .. } | ConvState::Failed { .. }
+                ),
+                "{name}: {:?}",
+                child.state
+            );
+            assert_terminal_reaches_a_contiguous_client(name, &mut events, &child.state);
+            let tools = db
+                .get_messages("child")
+                .await
+                .unwrap()
+                .iter()
+                .filter(|row| row.message_type == crate::db::MessageType::Tool)
+                .count();
+            assert_eq!(tools, receipts, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replayed_sub_agent_terminal_leaves_no_sequence_gap() {
+        let (db, mut child, mut events, _parent) = receipt_child().await;
+        let state = ConvState::Completed {
+            result: "done".into(),
+        };
+        db.update_child_state_and_record_sub_agent_terminal(
+            "child",
+            &state,
+            Utc::now(),
+            phoenix_db::SubAgentTerminalCause::SubmitResult,
+            Utc::now(),
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        child
+            .process_event(submit_result_event("done"))
+            .await
+            .unwrap();
+        assert_terminal_reaches_a_contiguous_client("replay", &mut events, &state);
+    }
+
+    #[tokio::test]
+    async fn a_failed_then_retried_submission_leaves_no_sequence_gap() {
+        let (db, mut child, mut events, mut parent) = receipt_child().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_receipt BEFORE INSERT ON messages
+             WHEN NEW.message_type = 'tool' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let _ = child.process_event(submit_result_event("done")).await;
+        assert!(parent.try_recv().is_err());
+        assert!(child.terminal_transition_retry.is_some());
+        sqlx::query("DROP TRIGGER refuse_receipt")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        child.retry_terminal_transition().await;
+        let state = ConvState::Completed {
+            result: "done".into(),
+        };
+        let seen = assert_terminal_reaches_a_contiguous_client("retry", &mut events, &state);
+        assert_eq!(
+            seen.iter()
+                .filter(|event| matches!(event, SseEvent::Error { .. }))
+                .count(),
+            1,
+            "the failed attempt fills the number it took"
+        );
+        let rows = db.get_messages("child").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(
+            parent.try_recv(),
+            Ok(Event::SubAgentResult { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn an_accepted_submission_is_answered_in_the_childs_own_history() {
         use crate::state_machine::state::{
@@ -28242,56 +28552,7 @@ mod steer_drain_detector_tests {
                 "Sub-agent error report recorded.",
             ),
         ] {
-            let db = crate::db::Database::open_in_memory().await.unwrap();
-            db.create_conversation("parent", "parent", "/tmp", true, None, None)
-                .await
-                .unwrap();
-            db.create_conversation("child", "child", "/tmp", false, Some("parent"), None)
-                .await
-                .unwrap();
-            db.admit_sub_agent_batch(&phoenix_db::SubAgentBatchAdmission {
-                batch_id: "batch".into(),
-                parent_conversation_id: "parent".into(),
-                parallel_work_qualified: false,
-                runs: vec![phoenix_db::SubAgentRunAdmission {
-                    child_conversation_id: "child".into(),
-                    execution_authority: phoenix_db::SubAgentExecutionAuthority::ReadOnly,
-                }],
-            })
-            .await
-            .unwrap();
-            let (event_tx, event_rx) = mpsc::channel(16);
-            let broadcaster = SseBroadcaster::new(128, 40);
-            let mut events = broadcaster.subscribe();
-            let mut child = ConversationRuntime::new(
-                ConvContext::sub_agent(
-                    "child",
-                    PathBuf::from("/tmp"),
-                    "test-model",
-                    200_000,
-                    16_384,
-                    "parent",
-                ),
-                ConvState::LlmRequesting { attempt: 1 },
-                crate::runtime::traits::DatabaseStorage::new(db.clone()),
-                Arc::new(MockLlmClient::new("test-model")),
-                Arc::new(MockToolExecutor::new()),
-                Arc::new(BrowserSessionManager::default()),
-                Arc::new(crate::tools::BashHandleRegistry::new()),
-                Arc::new(crate::tools::TmuxRegistry::new()),
-                Arc::new(ModelRegistry::new_empty()),
-                crate::terminal::ActiveTerminals::new(),
-                event_rx,
-                event_tx,
-                broadcaster,
-            );
-            let (parent_tx, mut parent_rx) = mpsc::channel(4);
-            child.parent_dispatch = Some((
-                "parent".into(),
-                Arc::new(crate::runtime::TestConversationEventDispatcher::new(
-                    parent_tx,
-                )),
-            ));
+            let (db, mut child, mut events, mut parent_rx) = receipt_child().await;
             child
                 .process_event(Event::LlmResponse {
                     content: vec![ContentBlock::tool_use("call", tool, input)],

@@ -557,7 +557,7 @@ pub trait StateStore: Send + Sync {
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
-        receipt_sequence: i64,
+        allocate_sequence: phoenix_db::ReceiptSequence<'_>,
     ) -> Result<Option<crate::db::Message>, String>;
 
     async fn update_state_and_accept_sub_agent(
@@ -1391,7 +1391,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
-        receipt_sequence: i64,
+        allocate_sequence: phoenix_db::ReceiptSequence<'_>,
     ) -> Result<Option<crate::db::Message>, String> {
         (**self)
             .update_state_and_record_sub_agent_terminal(
@@ -1400,7 +1400,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 state_updated_at,
                 cause,
                 terminal_at,
-                receipt_sequence,
+                allocate_sequence,
             )
             .await
     }
@@ -2913,7 +2913,7 @@ impl StateStore for DatabaseStorage {
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
-        receipt_sequence: i64,
+        allocate_sequence: phoenix_db::ReceiptSequence<'_>,
     ) -> Result<Option<crate::db::Message>, String> {
         match self
             .db
@@ -2923,7 +2923,7 @@ impl StateStore for DatabaseStorage {
                 state_updated_at,
                 cause,
                 terminal_at,
-                receipt_sequence,
+                allocate_sequence,
             )
             .await
         {

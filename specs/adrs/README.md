@@ -59,8 +59,6 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [299](299_keep-disk-worktree-inventory-read-only.md) | Keep Disk worktree inventory read-only | Accepted | REQ-DEPLOY-001, REQ-DEPLOY-004, REQ-DEPLOY-008 |
 | [300](300_close-is-a-rerunnable-inspect-then-retire-loop.md) | Close is a re-runnable inspect-then-retire loop | Proposed; would supersede ADR-286, branch-local ADR-288's retained-operation idempotence, and ADR-241 | REQ-WL-001–004, REQ-PROJ-028a; REQ-BED-029 |
 | [301](301_deliver-direct-google-tool-images-in-a-user-message.md) | Deliver direct Google tool-result images in a user message | Accepted; amends ADR-277 | REQ-LLM-004, REQ-BT-003, REQ-BT-006 |
-| [335](335_accepting-a-submission-answers-its-call.md) | Accepting a submission answers its call | Accepted | REQ-SA-003 |
-| [337](337_startup-repairs-newest-rounds.md) | Startup repairs newest rounds | Accepted | REQ-BED-007, REQ-SA-003 |
 | [302](302_machine-generated-inputs-are-not-navigation-stops.md) | Machine-generated inputs are not navigation stops | Accepted | REQ-CONV-022, REQ-CONV-023, REQ-CONV-023a, REQ-TRACK-005, REQ-GR-014, REQ-BED-020, REQ-SA-001 |
 | [303](303_compact-system-input-summary-may-wrap.md) | A collapsed system input's summary may wrap to two lines on narrow screens | Accepted; amends ADR-302 | REQ-CONV-023a |
 | [304](304_three-slot-desktop-conversation-layout.md) | Three-slot desktop conversation layout | Accepted; partially superseded by 311 | REQ-PF-019, REQ-CONV-007, REQ-CONV-014, REQ-CONV-023, REQ-CVT-002 |
@@ -70,6 +68,8 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
+| [335](335_accepting-a-submission-answers-its-call.md) | Accepting a submission answers its call | Accepted | REQ-SA-003 |
+| [337](337_startup-repairs-newest-rounds.md) | Startup repairs newest rounds | Accepted | REQ-BED-007, REQ-SA-003 |
 | [313](313_task-approval-performs-no-git-operations.md) | Task approval performs no Git operations | Accepted; supersedes approval-time Git in 023 | REQ-PROJ-004/006, REQ-BED-028/046, REQ-TAT-003/006 |
 | [330](330_pool-flight-record-is-independent-of-the-database-and-runtime.md) | The pool flight record is independent of the database and the runtime | Proposed | REQ-DEPLOY-007a, REQ-DEPLOY-007b, REQ-DEPLOY-007e |
 | [311](311_desktop-annotations-sit-in-the-conversation-margin.md) | Desktop annotations sit in the conversation margin | Accepted; partially supersedes 255, 304 and 305 | REQ-PF-019, REQ-CONV-014, REQ-CONV-023 |

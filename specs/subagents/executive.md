@@ -116,7 +116,7 @@ only the architectural seams.
 |-------------|--------|-------|
 | **REQ-SA-001:** Parallel Task Execution | ✅ Complete | Explore parallelism and bounds remain live; qualified Work batches are admitted atomically before child startup |
 | **REQ-SA-002:** Sub-Agent Isolation | ✅ Complete | Tool registries exclude `spawn_agents`, `ask_user_question`, `skill`, `propose_task`; sub-agents tagged `user_initiated = false` |
-| **REQ-SA-003:** Result Submission | ✅ Complete | Terminal evidence precedes addressed parent delivery; acceptance is idempotent and atomic with parent state persistence Accepting a submission writes the result of its call in the same transaction (`write_submission_receipt_tx`, ADR-335). |
+| **REQ-SA-003:** Result Submission | ✅ Complete | Terminal evidence precedes addressed parent delivery; acceptance is idempotent and atomic with parent state persistence. Accepting a submission writes the result of its call in the same transaction (`write_submission_receipt_tx`, ADR-335). |
 | **REQ-SA-004:** Parent Fan-In | ✅ Complete | Live unactivated closure retains every exact child as owed, commits parent pending membership and drains authentic outcomes through normal atomic acceptance. Duplicates converge without a second result; interrupted/restart ownership remains unqualified |
 | **REQ-SA-005:** Cancellation Propagation | Qualification pending for concurrent rounds | Native admission/activation and exact parent acceptance remain authoritative. Child ordinary siblings share the aggregate drain and complete checkpoint before Failed + NotifyParent; final source qualification is pending |
 | **REQ-SA-006:** Timeout Enforcement | ✅ Complete | `DEFAULT_SUBAGENT_TIMEOUT = 20 min`; deadline races in executor `select!` |

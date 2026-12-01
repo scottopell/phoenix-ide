@@ -25,8 +25,11 @@ normally, and until a restart the child's history could not be replayed to a mod
 
 Option 2. The transaction that records the terminal reads the child's newest assistant
 message and, when it carries exactly the accepted submission, writes the receipt startup
-repair would have written, with the same identity. The runtime allocates its sequence
-and publishes it.
+repair would have written, with the same identity. It does not compare
+clocks: the message is read under the write lock, so it is the one being accepted. The
+runtime allocates the receipt's sequence only when it is about to be inserted, publishes
+it, and fills that sequence if the transaction then fails, so a client never waits for a
+number nothing uses.
 
 ## Consequences
 

@@ -13,6 +13,10 @@ struct ChildTerminalProjection {
     receipt: Option<Message>,
 }
 
+/// Allocates the receipt's sequence. Called only once a receipt is certain to be
+/// inserted; if the transaction then fails, the caller owns the allocated number.
+pub type ReceiptSequence<'a> = &'a (dyn Fn() -> i64 + Send + Sync);
+
 /// Answer the child's submitting call in the transaction that accepts it. The
 /// newest agent message must carry exactly that submission; anything else is
 /// left for startup repair, which labels it.
@@ -22,18 +26,17 @@ async fn write_submission_receipt_tx(
     state_json: &str,
     cause: SubAgentTerminalCause,
     terminal_at: DateTime<Utc>,
-    sequence_id: i64,
+    allocate_sequence: ReceiptSequence<'_>,
 ) -> DbResult<Option<Message>> {
     let rows: Vec<OrphanToolHistoryRow> = sqlx::query_as(NEWEST_ROUND_SQL)
         .bind(child_conversation_id)
         .fetch_all(&mut **tx)
         .await?;
-    let Some((assistant_id, tool_use_id, text)) = recover_sub_agent_terminal_acknowledgement(
-        &rows,
-        Some(state_json),
-        Some(cause.as_db_str()),
-        Some(terminal_at.timestamp_micros()),
-    ) else {
+    // The rows are read under the write lock, so the newest assistant message is
+    // the one this terminal accepts whatever the clock has done since.
+    let Some((assistant_id, tool_use_id, text)) =
+        sub_agent_submission(&rows, state_json, cause.as_db_str())
+    else {
         return Ok(None);
     };
     let answered = rows.iter().any(|(_, _, message_type, content, _)| {
@@ -51,7 +54,7 @@ async fn write_submission_receipt_tx(
             &tool_use_id,
         ),
         conversation_id: child_conversation_id.to_string(),
-        sequence_id,
+        sequence_id: allocate_sequence(),
         message_type: MessageType::Tool,
         content: MessageContent::Tool(ToolContent::new(&tool_use_id, text, false)),
         display_data: None,
@@ -1723,8 +1726,8 @@ impl Database {
     }
 
     /// [`Self::update_child_state_and_record_sub_agent_terminal`], answering the
-    /// child's submitting call in the same transaction. `receipt_sequence` is the
-    /// receipt's allocated sequence. Returns the receipt if one was written.
+    /// child's submitting call in the same transaction. Returns the receipt if
+    /// one was written.
     ///
     /// # Errors
     ///
@@ -1737,7 +1740,7 @@ impl Database {
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
-        receipt_sequence: i64,
+        allocate_sequence: ReceiptSequence<'_>,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<Option<Message>>> {
         self.establish_child_terminal_projection(
             child_conversation_id,
@@ -1746,7 +1749,7 @@ impl Database {
             cause,
             terminal_at,
             ExistingChildTerminal::RequireExactProjection,
-            Some(receipt_sequence),
+            Some(allocate_sequence),
             TerminalEvidenceTransactionCut::None,
         )
         .await
@@ -1762,7 +1765,7 @@ impl Database {
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
         existing_terminal: ExistingChildTerminal,
-        receipt_sequence: Option<i64>,
+        receipt_sequence: Option<ReceiptSequence<'_>>,
         cut: TerminalEvidenceTransactionCut,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<ChildTerminalProjection>> {
         use crate::workflow::LocalAuthorityResult;
@@ -1879,14 +1882,14 @@ impl Database {
             return LocalAuthorityResult::DurableFactEstablished(Err(error.into()));
         }
         let receipt = match receipt_sequence {
-            Some(sequence_id) => {
+            Some(allocate_sequence) => {
                 match write_submission_receipt_tx(
                     &mut tx,
                     child_conversation_id,
                     &state_json,
                     cause,
                     terminal_at,
-                    sequence_id,
+                    allocate_sequence,
                 )
                 .await
                 {
@@ -3459,7 +3462,7 @@ mod tests {
             let db = submitted_child(tool, input).await;
             let at = Utc::now();
             let receipt = db
-                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, 9)
+                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
                 .await
                 .established()
                 .unwrap()
@@ -3490,7 +3493,7 @@ mod tests {
             assert_eq!(db.get_conversation("child").await.unwrap().state, state);
 
             let replayed = db
-                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, 10)
+                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 10)
                 .await
                 .established()
                 .unwrap()
@@ -3519,7 +3522,7 @@ mod tests {
                         cause,
                         at,
                         ExistingChildTerminal::RequireExactProjection,
-                        Some(9),
+                        Some(&|| 9),
                         cut,
                     )
                     .await;
@@ -3533,6 +3536,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_receipt_does_not_depend_on_the_clock_and_allocates_only_when_written() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let allocations = AtomicUsize::new(0);
+        let allocate = || {
+            allocations.fetch_add(1, Ordering::SeqCst);
+            9
+        };
+        let [(tool, input, state, cause, _), _] = submissions();
+        let db = submitted_child(tool, input.clone()).await;
+        let before_submission = Utc::now() - chrono::Duration::hours(1);
+        for expected in [1, 0] {
+            let receipt = db
+                .record_sub_agent_terminal_with_receipt(
+                    "child",
+                    &state,
+                    before_submission,
+                    cause,
+                    before_submission,
+                    &allocate,
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            assert_eq!(usize::from(receipt.is_some()), expected);
+            assert_eq!(allocations.load(Ordering::SeqCst), 1);
+        }
+        let db = submitted_child(tool, input).await;
+        let receipt = db
+            .record_sub_agent_terminal_with_receipt(
+                "child",
+                &state,
+                before_submission,
+                SubAgentTerminalCause::ImplicitCompletion,
+                before_submission,
+                &allocate,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(receipt.is_none());
+        assert_eq!(allocations.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -3572,7 +3621,7 @@ mod tests {
             let db = submitted_child(tool, input).await;
             let at = Utc::now();
             let receipt = db
-                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, 9)
+                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
                 .await
                 .established()
                 .unwrap()
@@ -3599,7 +3648,7 @@ mod tests {
                 at,
                 SubAgentTerminalCause::SubmitResult,
                 at,
-                9,
+                &|| 9,
             )
             .await
             .established()
