@@ -1,0 +1,4 @@
+module PhoenixMarkdownFFI {
+    header "phoenix_markdown.h"
+    export *
+}

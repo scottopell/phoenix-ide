@@ -4,3 +4,5 @@ PhoenixMobile/Info.plist
 # Xcode user state
 xcuserdata/
 DerivedData/
+# Built by scripts/build-ios-markdown.sh
+PhoenixMobile/Frameworks/

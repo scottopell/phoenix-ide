@@ -986,7 +986,9 @@ pub(crate) fn enrich_message_for_api(msg: &crate::db::Message) -> Value {
 /// Note: `seed_parent_slug` is left as `None` here. Call sites that need to
 /// render the seed breadcrumb (single-conversation fetch, SSE init) should
 /// use [`enrich_conversation_with_seed`] instead to resolve the parent slug.
-fn enrich_conversation(conv: &crate::db::Conversation) -> crate::runtime::EnrichedConversation {
+fn enrich_conversation<C: Clone>(
+    conv: &crate::db::Conversation<C>,
+) -> crate::runtime::EnrichedConversation<C> {
     crate::runtime::EnrichedConversation {
         conv_mode_label: conv.conv_mode.label().to_string(),
         branch_name: conv.conv_mode.branch_name().map(String::from),
@@ -1098,10 +1100,10 @@ async fn enrich_conversation_with_seed(
 /// by `sse_init` — and the terminal-selection composer label silently
 /// regressed from `From tmux pane main:1.0` to `From terminal` for ~5s
 /// windows. Codex review on PR #92.
-fn enrich_conversation_with_runtime(
+fn enrich_conversation_with_runtime<C: Clone>(
     state: &AppState,
-    conv: &crate::db::Conversation,
-) -> crate::runtime::EnrichedConversation {
+    conv: &crate::db::Conversation<C>,
+) -> crate::runtime::EnrichedConversation<C> {
     let mut enriched = enrich_conversation(conv);
     enriched.terminal_uses_tmux = state.runtime.tmux_registry().binary_available();
     enriched
@@ -1114,20 +1116,19 @@ fn enrich_conversation_with_runtime(
 /// - `ContextExhausted` without a continuation → `"needs_action"` (user must act)
 /// - All other states → delegate to `ConvState::presentation_mode()`
 fn conv_presentation_mode(conv: &crate::db::Conversation) -> &'static str {
-    if matches!(
-        conv.state,
-        crate::state_machine::ConvState::ContextExhausted { .. }
-    ) {
-        if conv.continued_in_conv_id.is_some() {
-            return "done";
-        }
-        return "needs_action";
-    }
-    conv.state.presentation_mode()
+    state_presentation_mode(&conv.state, conv.continued_in_conv_id.is_some())
 }
 
-fn conversation_resource_scope(
-    conv: &crate::db::Conversation,
+fn state_presentation_mode(state: &ConvState, continued: bool) -> &'static str {
+    match state {
+        ConvState::ContextExhausted { .. } if continued => "done",
+        ConvState::ContextExhausted { .. } => "needs_action",
+        state => state.presentation_mode(),
+    }
+}
+
+fn conversation_resource_scope<C>(
+    conv: &crate::db::Conversation<C>,
 ) -> crate::work_scope::ResourceScopeKey {
     match conv.attached_work_scope_id.clone() {
         Some(scope) => crate::work_scope::ResourceScopeKey::Work(scope),
@@ -1173,11 +1174,11 @@ async fn cached_pr_summary_for_conversation(
 
 async fn cached_pr_summaries_for_conversations(
     state: &AppState,
-    conversations: &[crate::db::Conversation],
+    conversations: &[phoenix_db::ListedConversation],
 ) -> Result<HashMap<String, crate::runtime::CachedPrSummary>, AppError> {
     let scopes: Vec<_> = conversations
         .iter()
-        .filter_map(|conv| conv.attached_work_scope_id.clone())
+        .filter_map(|row| row.attached_work_scope_id.clone())
         .collect();
     let associations = state
         .runtime
@@ -1272,6 +1273,29 @@ async fn ensure_coordinator(
     }))
 }
 
+fn listed_conversation_to_json(
+    state: &AppState,
+    conv: &phoenix_db::ListedConversation,
+    cached_pr: Option<&crate::runtime::CachedPrSummary>,
+) -> Value {
+    let (presentation_mode, requires_action) = match &conv.state {
+        phoenix_db::ListedConvState::ContinuedContextExhausted => ("done", false),
+        phoenix_db::ListedConvState::Read(read) => {
+            let continued = conv.continued_in_conv_id.is_some();
+            (
+                state_presentation_mode(read, continued),
+                state_requires_action(read, continued),
+            )
+        }
+    };
+    enriched_conversation_json(
+        enrich_conversation_with_runtime(state, conv),
+        presentation_mode,
+        requires_action,
+        cached_pr,
+    )
+}
+
 /// Serialize a conversation to JSON with `presentation_mode` included.
 ///
 /// Used by endpoints that return `serde_json::Value` (conversation list, etc.).
@@ -1284,17 +1308,27 @@ fn conversation_to_json(
     conv: &crate::db::Conversation,
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
 ) -> Value {
-    let mut val =
-        serde_json::to_value(enrich_conversation_with_runtime(state, conv)).unwrap_or(Value::Null);
+    enriched_conversation_json(
+        enrich_conversation_with_runtime(state, conv),
+        conv_presentation_mode(conv),
+        conv_requires_action(conv),
+        cached_pr,
+    )
+}
+
+fn enriched_conversation_json<C: crate::runtime::PublicState>(
+    enriched: crate::runtime::EnrichedConversation<C>,
+    presentation_mode: &str,
+    requires_action: bool,
+    cached_pr: Option<&crate::runtime::CachedPrSummary>,
+) -> Value {
+    let mut val = serde_json::to_value(enriched).unwrap_or(Value::Null);
     if let Value::Object(ref mut map) = val {
         map.insert(
             "presentation_mode".to_string(),
-            Value::String(conv_presentation_mode(conv).to_string()),
+            Value::String(presentation_mode.to_string()),
         );
-        map.insert(
-            "requires_action".to_string(),
-            Value::Bool(conv_requires_action(conv)),
-        );
+        map.insert("requires_action".to_string(), Value::Bool(requires_action));
         if let Some(pr) = cached_pr {
             map.insert(
                 "cached_pr".to_string(),
@@ -1418,8 +1452,12 @@ async fn conversation_to_json_with_seed(
 }
 
 fn conv_requires_action(conv: &crate::db::Conversation) -> bool {
-    match &conv.state {
-        ConvState::ContextExhausted { .. } => conv.continued_in_conv_id.is_none(),
+    state_requires_action(&conv.state, conv.continued_in_conv_id.is_some())
+}
+
+fn state_requires_action(state: &ConvState, continued: bool) -> bool {
+    match state {
+        ConvState::ContextExhausted { .. } => !continued,
         state => matches!(
             state.display_state(),
             crate::state_machine::state::DisplayState::AwaitingApproval
@@ -1463,9 +1501,9 @@ async fn list_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
-        .map(|c| {
-            let scope_key = conversation_resource_scope(c).stable_key();
-            conversation_to_json(&state, c, cached_prs.get(&scope_key))
+        .map(|row| {
+            let scope_key = conversation_resource_scope(row).stable_key();
+            listed_conversation_to_json(&state, row, cached_prs.get(&scope_key))
         })
         .collect();
 
@@ -1487,9 +1525,9 @@ async fn list_archived_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
-        .map(|c| {
-            let scope_key = conversation_resource_scope(c).stable_key();
-            conversation_to_json(&state, c, cached_prs.get(&scope_key))
+        .map(|row| {
+            let scope_key = conversation_resource_scope(row).stable_key();
+            listed_conversation_to_json(&state, row, cached_prs.get(&scope_key))
         })
         .collect();
 

@@ -221,7 +221,6 @@ class PreparationTests(unittest.TestCase):
 
         cases = [
             ("darwin", "arm64", "phoenix_ide-aarch64-apple-darwin"),
-            ("darwin", "x86_64", "phoenix_ide-x86_64-apple-darwin"),
             ("linux", "aarch64", "phoenix_ide-aarch64-unknown-linux-musl"),
             ("linux", "amd64", "phoenix_ide-x86_64-unknown-linux-musl"),
         ]
@@ -230,6 +229,25 @@ class PreparationTests(unittest.TestCase):
                  mock.patch.object(self.dev.sys, "platform", host_platform), \
                  mock.patch.object(platform, "machine", return_value=machine):
                 self.assertEqual(expected, self.dev._release_asset_name())
+
+
+    def test_intel_mac_refuses_every_published_release_before_any_action(self):
+        import platform
+
+        for selector in ("latest", "v0.13.2-rc.31", "v1.2.3"):
+            for machine in ("x86_64", "amd64"):
+                with self.subTest(selector=selector, machine=machine), \
+                     mock.patch.object(self.dev.sys, "platform", "darwin"), \
+                     mock.patch.object(platform, "machine", return_value=machine), \
+                     mock.patch.object(self.dev, "detect_prod_env") as backend, \
+                     mock.patch.object(self.dev, "_claim_launchd_deploy") as claim, \
+                     mock.patch.object(self.dev.subprocess, "run") as run:
+                    for deploy in (self.dev.cmd_prod_deploy, self.dev.launchd_prod_deploy):
+                        with self.assertRaisesRegex(SystemExit, "Intel Macs.*unsupported"):
+                            deploy(selector)
+                backend.assert_not_called()
+                claim.assert_not_called()
+                run.assert_not_called()
 
 
     def test_exact_rc_opt_in_validates_metadata_checksum_and_full_build_identity(self):
@@ -1095,7 +1113,6 @@ class PreparationTests(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
         for asset in (
             "phoenix_ide-aarch64-apple-darwin",
-            "phoenix_ide-x86_64-apple-darwin",
             "phoenix_ide-aarch64-unknown-linux-musl",
             "phoenix_ide-x86_64-unknown-linux-musl",
         ):
@@ -1110,7 +1127,6 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(1, preparation.count("git restore ui/dist/.gitkeep"))
         self.assertEqual(1, preparation.count('test -z "$(git status --porcelain)"'))
         self.assertIn("cargo build --locked --profile release-min", preparation)
-        self.assertIn('"runner":"macos-15-intel"', workflow)
         self.assertIn('"runner":"macos-15"', workflow)
         self.assertIn("runner: ubuntu-24.04-arm", workflow)
         self.assertIn("runner: ubuntu-latest", workflow)
