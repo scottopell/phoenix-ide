@@ -160,6 +160,9 @@ export function Sidebar({
     };
   }, [scheduleProductRefresh]);
   const lastArchiveRevealKeyRef = useRef<string | null>(null);
+  const snapshotSlugRef = useRef<string | null>(null);
+  /** History was opened by a closed conversation's route, not by the user. */
+  const revealedHistoryRef = useRef(false);
   const openProductConversations = productConversations.filter((row) => row.lifecycle.state === 'open');
   const archivedProductConversations = productConversations.filter((row) => row.lifecycle.state === 'history');
   useEffect(() => {
@@ -182,11 +185,14 @@ export function Sidebar({
   }), []);
   useEffect(() => {
     if (!activeSlug || !(location.pathname.startsWith('/product-conversations/') || location.pathname.startsWith('/c/'))) {
+      snapshotSlugRef.current = null;
       setActiveProductSnapshot(null);
       return;
     }
     let cancelled = false;
-    setActiveProductSnapshot(null);
+    // A list refresh keeps the snapshot it is about to replace; only a new route drops it.
+    if (snapshotSlugRef.current !== activeSlug) setActiveProductSnapshot(null);
+    snapshotSlugRef.current = activeSlug;
     api.getProductConversationSnapshot(activeSlug, { message_limit: 1 })
       .then((snapshot) => { if (!cancelled) setActiveProductSnapshot(snapshot); })
       .catch(() => { if (!cancelled) setActiveProductSnapshot(null); });
@@ -194,12 +200,14 @@ export function Sidebar({
   }, [activeSlug, location.pathname, productConversationListRevision]);
 
   const scopedActiveCount = openProductConversations.length;
-  const scopedArchivedCount = productList.historyCount ?? archivedProductConversations.length;
+  const scopedArchivedCount = productList.historyCount;
   const activeProductRouteIdentity = activeProductSnapshot?.product_conversation_id ?? activeSlug;
 
   useEffect(() => {
     if (!activeSlug) {
       lastArchiveRevealKeyRef.current = null;
+      if (revealedHistoryRef.current) setShowArchived(false);
+      revealedHistoryRef.current = false;
       return;
     }
     const inOpenProductList = openProductConversations.some(
@@ -218,8 +226,10 @@ export function Sidebar({
     if (lastArchiveRevealKeyRef.current === revealKey) return;
 
     if (inArchivedList && !inActiveList && !showArchived) {
+      revealedHistoryRef.current = true;
       setShowArchived(true);
     } else if (inActiveList && showArchived) {
+      revealedHistoryRef.current = false;
       setShowArchived(false);
     }
     lastArchiveRevealKeyRef.current = revealKey;
@@ -239,6 +249,7 @@ export function Sidebar({
   );
 
   const handleToggleArchived = useCallback(() => {
+    revealedHistoryRef.current = false;
     setShowArchived((prev) => !prev);
   }, []);
 
@@ -370,7 +381,7 @@ export function Sidebar({
           aria-pressed={showArchived}
         >
           <span>History</span>
-          <span className="sidebar-lifecycle-count">{productListAvailable ? scopedArchivedCount : '…'}</span>
+          <span className="sidebar-lifecycle-count">{scopedArchivedCount ?? '…'}</span>
         </button>
       </div>
       {productConversationsError && (
@@ -401,7 +412,7 @@ export function Sidebar({
           listAvailability={showArchived && !productList.historyLoaded
             ? (productList.error ? 'error' : 'loading')
             : listAvailability}
-          historyCount={productListAvailable ? scopedArchivedCount : null}
+          historyCount={scopedArchivedCount}
         />
       </div>
       <ProductConversationActionDialogs actions={productActions} />

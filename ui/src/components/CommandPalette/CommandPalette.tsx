@@ -20,7 +20,7 @@ import {
   notifyProductConversationListMayHaveChanged,
 } from '../../notifications';
 import { computeChainRoots } from '../../utils/chains';
-import { useProductConversationHistory } from '../../conversation/productConversationList';
+import { useProductConversationHistory, useProductConversationList } from '../../conversation/productConversationList';
 import { useFocusScope } from '../../hooks/useFocusScope';
 import { useIsDesktop } from '../../hooks/useMediaQuery';
 import { activeConversationFileRoot } from './fileRoot';
@@ -45,6 +45,7 @@ export function CommandPalette({ conversations, productConversations = [], activ
   const [state, setState] = useState<PaletteState>(initialState);
   const isDesktop = useIsDesktop();
   useProductConversationHistory(state.status === 'open');
+  const { historyFresh, historyLoaded, error: listError } = useProductConversationList();
   const navigate = useNavigate();
   const location = useLocation();
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -288,7 +289,7 @@ export function CommandPalette({ conversations, productConversations = [], activ
       if (debounceRef.current) clearTimeout(debounceRef.current);
       searchAbortRef.current?.abort();
     };
-  }, [isOpen, searchMode, searchScope, searchQuery]);
+  }, [isOpen, searchMode, searchScope, searchQuery, historyFresh]);
 
   // Global Cmd/Ctrl+P shortcut (REQ-CP-001)
   useEffect(() => {
@@ -426,6 +427,15 @@ export function CommandPalette({ conversations, productConversations = [], activ
           onHover={handleHover}
           onClick={handleClick}
         />
+        {state.mode === 'search' && state.scope !== 'conversation-content' && !historyFresh && (
+          <div className="cp-results-note" role="status">
+            {listError === null
+              ? 'Loading closed conversations…'
+              : historyLoaded
+                ? `Closed conversations may be out of date — ${listError}`
+                : `Closed conversations couldn't be loaded — ${listError}`}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -6,7 +6,9 @@ import { CommandPalette } from './CommandPalette';
 import { activeConversationFileRoot } from './fileRoot';
 import { createFileSource } from './sources/FileSource';
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
-import type { Conversation } from '../../api';
+import type { Conversation, ProductConversationListRow } from '../../api';
+import type { ReactNode } from 'react';
+import { __testing, useProductConversationList } from '../../conversation/productConversationList';
 
 const mocks = vi.hoisted(() => ({
   searchConversationFiles: vi.fn(),
@@ -60,6 +62,7 @@ function LocationProbe() {
 function renderPalette(
   activeConversation: Conversation,
   conversations: readonly Conversation[] = [activeConversation],
+  palette: ReactNode = <CommandPalette conversations={conversations} activeConversation={activeConversation} />,
 ) {
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
@@ -78,10 +81,7 @@ function renderPalette(
         closeFile: vi.fn(),
         openFileState: null,
       }}>
-        <CommandPalette
-          conversations={conversations}
-          activeConversation={activeConversation}
-        />
+        {palette}
         <LocationProbe />
       </FileExplorerContext.Provider>
     </MemoryRouter>,
@@ -106,13 +106,65 @@ afterEach(() => {
 });
 
 describe('CommandPalette lifecycle availability', () => {
-  it('asks for closed conversations only once opened', async () => {
-    const conversation = makeConversation();
-    renderPalette(conversation);
-    expect(mocks.listProductConversations).not.toHaveBeenCalled();
+  describe('closed conversations', () => {
+    const closedRow = {
+      product_conversation_id: 'pc-closed', canonical_route: '/c/closed-chat',
+      canonical_root: { transcript_row_id: 'root-closed', slug: 'closed-chat', title: 'Finished work' },
+      lifecycle: { state: 'history' }, latest_transcript_row_id: 'latest-closed', updated_at: '2026-01-01T00:00:00Z',
+      presentation: { kind: 'state', display_name: 'Finished work', presentation_mode: 'idle' },
+      read_state: { state: 'read' }, cached_pr: null, monitored: false, question_with_coordinator_since: null,
+    } as ProductConversationListRow;
+    function PaletteWithList() {
+      const { rows } = useProductConversationList();
+      return <CommandPalette conversations={[]} productConversations={rows} activeConversation={makeConversation()} />;
+    }
+    const open = () => {
+      renderPalette(makeConversation(), [], <PaletteWithList />);
+      fireEvent.keyDown(window, { key: 'p', metaKey: true });
+    };
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    let answer!: (value: unknown) => void;
+    let fail!: (error: Error) => void;
+    beforeEach(() => {
+      __testing.reset();
+      vi.useFakeTimers();
+      mocks.searchConversationFiles.mockResolvedValue({ items: [] });
+      mocks.searchConversationCode.mockResolvedValue({ items: [] });
+      mocks.listProductConversations.mockImplementation((_signal: unknown, lifecycle: string) => (
+        lifecycle === 'all'
+          ? new Promise((resolve, reject) => { answer = resolve; fail = reject; })
+          : Promise.resolve({ product_conversations: [], coordinator: null, history_count: 1 })
+      ));
+    });
+    afterEach(() => { __testing.reset(); vi.useRealTimers(); });
 
-    fireEvent.keyDown(window, { key: 'p', metaKey: true });
-    await waitFor(() => expect(mocks.listProductConversations).toHaveBeenCalledWith(expect.anything(), 'all'));
+    it('are requested only once the palette opens', async () => {
+      renderPalette(makeConversation(), [], <PaletteWithList />);
+      await settle();
+      expect(mocks.listProductConversations.mock.calls.map((call) => call[1])).toEqual(['open']);
+      fireEvent.keyDown(window, { key: 'p', metaKey: true });
+      expect(mocks.listProductConversations.mock.lastCall![1]).toBe('all');
+    });
+
+    it('appear without typing when they arrive after the search settled', async () => {
+      open();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Finished' } });
+      await settle();
+      expect(screen.queryByText('Finished work')).toBeNull();
+      expect(screen.getByText('Loading closed conversations…')).toBeInTheDocument();
+
+      await act(async () => answer({ product_conversations: [closedRow], coordinator: null, history_count: 1 }));
+      await settle();
+      expect(screen.getAllByText('Finished work').length).toBeGreaterThan(0);
+      expect(screen.queryByText('Loading closed conversations…')).toBeNull();
+    });
+
+    it('say so when they cannot be loaded', async () => {
+      open();
+      await settle();
+      await act(async () => fail(new Error('offline')));
+      expect(screen.getByText("Closed conversations couldn't be loaded — offline")).toBeInTheDocument();
+    });
   });
 
   it('does not offer Close for a continuation-linked row', () => {

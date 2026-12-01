@@ -1994,6 +1994,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_lists_product_conversations_by_lifecycle() {
+        let state = make_test_state().await;
+        for name in ["listed-open", "listed-closed"] {
+            state
+                .db
+                .create_conversation(name, name, "/tmp", true, None, None)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+             WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = 'listed-closed')",
+        )
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        state
+            .db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let (open, closed) = ("listed-open", "listed-closed");
+        for (query, expected) in [
+            ("", vec![closed, open]),
+            ("?lifecycle=all", vec![closed, open]),
+            ("?lifecycle=open", vec![open]),
+        ] {
+            let response = create_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/product-conversations{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let mut listed: Vec<_> = body["product_conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["latest_transcript_row_id"].as_str().unwrap())
+                .collect();
+            listed.sort_unstable();
+            assert_eq!(listed, expected, "{query}");
+            assert_eq!(body["history_count"], 1, "{query}");
+            assert!(body["coordinator"].is_object(), "{query}");
+        }
+        for query in ["?lifecycle=history", "?lifecycle=", "?lifecycle=Open"] {
+            let response = create_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/product-conversations{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        }
+    }
+
+    #[tokio::test]
     async fn router_lists_pre_creation_current_management_root() {
         let state = make_test_state().await;
         let directory = tempfile::tempdir().unwrap();

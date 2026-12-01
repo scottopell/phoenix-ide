@@ -54,7 +54,7 @@ export function ConversationListPage() {
   const { active: conversations, archived: archivedConversations } = useConversationsList();
   const [showArchived, setShowArchived] = useState(false);
   const productList = useProductConversationList();
-  useProductConversationHistory(showArchived);
+  useProductConversationHistory(showArchived && !isDesktop);
   const productConversations = productList.rows;
   const productListError = productList.error;
   const productListAvailable = productList.fresh || productList.fromCache;
@@ -223,7 +223,7 @@ export function ConversationListPage() {
   }
 
   const totalConversations = openProductConversations.length
-    + (productList.historyCount ?? archivedProductConversations.length);
+    + (productList.historyCount ?? 0);
 
   const authChip = credentialStatus && credentialStatus !== 'not_configured' ? (
     <button
@@ -294,7 +294,7 @@ export function ConversationListPage() {
               listAvailability={showArchived && !productList.historyLoaded
                 ? (productListError ? 'error' : 'loading')
                 : listAvailability}
-              historyCount={productListAvailable ? productList.historyCount ?? archivedProductConversations.length : null}
+              historyCount={productList.historyCount}
               productConversations={openProductConversations}
               archivedProductConversations={archivedProductConversations}
               showArchived={showArchived}

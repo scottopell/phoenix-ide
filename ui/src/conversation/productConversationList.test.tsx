@@ -302,8 +302,8 @@ describe('useProductConversationList', () => {
       rerender({ wanted: false });
       await act(() => refreshProductConversationList());
       expect(list.mock.lastCall![1]).toBe('open');
-      expect(ids(result.current.rows)).toEqual(['open']);
-      expect(result.current.historyLoaded).toBe(false);
+      expect(ids(result.current.rows)).toEqual(['open', 'closed']);
+      expect([result.current.historyLoaded, result.current.historyFresh]).toEqual([true, false]);
     });
 
     it('stay requested until the last surface that lists them goes away', async () => {
@@ -334,11 +334,64 @@ describe('useProductConversationList', () => {
       expect(result.current.historyLoaded).toBe(true);
     });
 
-    it('are not cached', async () => {
-      serve();
+    const reload = () => { __testing.resetCachedSnapshotForTests(); };
+
+    it('survive a reload and an open-only answer, offline too', async () => {
+      const list = serve();
+      const first = renderHook(useBoth, { initialProps: { wanted: true } });
+      await waitFor(() => expect(first.result.current.historyFresh).toBe(true));
+      first.rerender({ wanted: false });
+      await act(() => refreshProductConversationList());
+      first.unmount();
+      reload();
+      list.mockRejectedValue(new Error('offline'));
+      const second = renderHook(useBoth, { initialProps: { wanted: true } });
+      await waitFor(() => expect(second.result.current.error).toBe('offline'));
+      expect(ids(second.result.current.rows)).toEqual(['open', 'closed']);
+      expect([second.result.current.historyCount, second.result.current.historyLoaded, second.result.current.historyFresh])
+        .toEqual([1, true, false]);
+    });
+
+    it('have an unknown count without a cache and the cached one after a reload', async () => {
+      const pending = deferred<Awaited<ReturnType<typeof api.listProductConversations>>>();
+      vi.spyOn(api, 'listProductConversations').mockReturnValue(pending.promise);
+      const first = renderHook(useBoth, { initialProps: { wanted: false } });
+      expect(first.result.current.historyCount).toBeNull();
+      await act(async () => pending.resolve({ product_conversations: [row('open')], coordinator: null, history_count: 7 }));
+      first.unmount();
+      reload();
+      vi.spyOn(api, 'listProductConversations').mockReturnValue(new Promise(() => {}));
+      const second = renderHook(useBoth, { initialProps: { wanted: false } });
+      expect([second.result.current.historyCount, second.result.current.historyLoaded]).toEqual([7, false]);
+    });
+
+    it('come from a cache that predates the count', () => {
+      localStorage.setItem(__testing.cacheKey, JSON.stringify({
+        product_conversations: [row('open'), closed('closed')], coordinator: null,
+      }));
+      reload();
+      vi.spyOn(api, 'listProductConversations').mockReturnValue(new Promise(() => {}));
+      const { result } = renderHook(useBoth, { initialProps: { wanted: false } });
+      expect([result.current.historyCount, result.current.historyLoaded]).toEqual([1, true]);
+    });
+
+    it('drop out when a full answer no longer lists them', async () => {
+      const list = serve();
       const { result } = renderHook(useBoth, { initialProps: { wanted: true } });
-      await waitFor(() => expect(result.current.historyLoaded).toBe(true));
-      expect(ids(JSON.parse(localStorage.getItem(__testing.cacheKey)!).product_conversations)).toEqual(['open']);
+      await waitFor(() => expect(ids(result.current.rows)).toEqual(['open', 'closed']));
+      list.mockResolvedValue({ product_conversations: [row('open')], coordinator: null, history_count: 0 });
+      await act(() => refreshProductConversationList());
+      expect(ids(result.current.rows)).toEqual(['open']);
+    });
+
+    it('give way to the open row of the same conversation', async () => {
+      const list = serve();
+      const { result, rerender } = renderHook(useBoth, { initialProps: { wanted: true } });
+      await waitFor(() => expect(result.current.historyFresh).toBe(true));
+      rerender({ wanted: false });
+      list.mockResolvedValue({ product_conversations: [row('closed')], coordinator: null, history_count: 0 });
+      await act(() => refreshProductConversationList());
+      expect(result.current.rows.map((r) => r.lifecycle.state)).toEqual(['open']);
     });
 
     it('change the count when a row is closed or deleted locally', async () => {

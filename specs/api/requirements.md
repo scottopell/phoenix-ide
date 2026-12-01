@@ -15,9 +15,15 @@ AND include conversation ID, slug, working directory, state, and timestamps
 WHEN the client requests History conversations
 THE SYSTEM SHALL return closed conversations separately from Open conversations
 
-WHEN the client requests only Open product conversations
+WHEN the client requests `GET /api/product-conversations` with `lifecycle=all` or without `lifecycle`
+THE SYSTEM SHALL list the Open and closed ordinary product conversations
+
+WHEN `lifecycle` has any value other than `all` or `open`
+THE SYSTEM SHALL answer 400
+
+WHEN the client requests `GET /api/product-conversations` with `lifecycle=open`
 THE SYSTEM SHALL list no closed ones and SHALL read none of their transcripts to do so
-AND SHALL return the number of closed ones
+AND SHALL return the number of closed ones as `history_count`, as it does with `lifecycle=all`
 AND SHALL still return the Coordinator entry
 
 WHILE no visible surface lists closed conversations

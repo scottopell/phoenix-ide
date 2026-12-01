@@ -51,15 +51,11 @@ macro_rules! latest_head_message_id {
 }
 
 fn derive_read_state(
-    closed: bool,
     marked_unread: bool,
     read_through_message_id: Option<&str>,
     latest_message_id: Option<&str>,
     latest_message_type: Option<&str>,
 ) -> ProductConversationReadState {
-    if closed {
-        return ProductConversationReadState::Read;
-    }
     if marked_unread {
         return ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked);
     }
@@ -121,6 +117,11 @@ impl Database {
                    AND parent_conversation_id IS NULL
                    AND runtime_role IN ('user', 'coordinator')
                    AND continued_in_conv_id IS NULL
+                   AND (?2 IS NULL OR EXISTS (
+                       SELECT 1 FROM product_conversations scoped
+                       WHERE scoped.id = conversations.product_conversation_id
+                         AND (scoped.ordinary_lifecycle = ?2 OR scoped.kind = 'coordinator')
+                   ))
              ), latest AS MATERIALIZED (
                  SELECT head.product_conversation_id, (
                      SELECT message.message_id FROM messages message
@@ -130,7 +131,7 @@ impl Database {
                  ) AS message_id
                  FROM head
              )
-             SELECT product.id AS product_conversation_id, product.kind, product.ordinary_lifecycle,
+             SELECT product.id AS product_conversation_id, product.kind,
                     state.read_through_message_id,
                     COALESCE(state.marked_unread, 0) AS marked_unread,
                     latest.message_id AS latest_message_id,
@@ -158,12 +159,10 @@ impl Database {
                 DbError::Serialization(format!("unknown product conversation kind {kind_text}"))
             })?;
             let read_through: Option<String> = row.try_get("read_through_message_id")?;
-            let lifecycle: Option<String> = row.try_get("ordinary_lifecycle")?;
             let marked_unread: i64 = row.try_get("marked_unread")?;
             let latest_id: Option<String> = row.try_get("latest_message_id")?;
             let latest_type: Option<String> = row.try_get("latest_message_type")?;
             let read_state = derive_read_state(
-                lifecycle.as_deref() == Some("history"),
                 marked_unread != 0,
                 read_through.as_deref(),
                 latest_id.as_deref(),
@@ -273,7 +272,47 @@ mod tests {
             .read_state
     }
 
+    const OPEN_STEPS_PER_CLOSED: u64 = 45;
+
+    async fn product_with_output(db: &Database, name: &str) -> ProductConversationId {
+        let conversation = db
+            .create_conversation(name, name, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db.add_message(
+            &format!("output-{name}"),
+            &conversation.id,
+            &MessageContent::agent(vec![ContentBlock::text("output")]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        conversation.product_conversation_id
+    }
+
+    async fn close(db: &Database, product: &ProductConversationId) {
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+        )
+        .bind(product.as_str())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn scope_steps(db: &Database) -> [u64; 2] {
+        [
+            scoped_vm_steps(db, ProductConversationListScope::Open).await,
+            scoped_vm_steps(db, ProductConversationListScope::All).await,
+        ]
+    }
+
     async fn list_vm_steps(db: &Database) -> u64 {
+        scoped_vm_steps(db, ProductConversationListScope::All).await
+    }
+
+    async fn scoped_vm_steps(db: &Database, scope: ProductConversationListScope) -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         let steps = std::sync::Arc::new(AtomicU64::new(0));
         let observed = std::sync::Arc::clone(&steps);
@@ -285,7 +324,7 @@ mod tests {
                 true
             });
         }
-        db.list_product_conversation_read_states(ProductConversationListScope::All)
+        db.list_product_conversation_read_states(scope)
             .await
             .unwrap();
         let mut connection = db.pool().acquire().await.unwrap();
@@ -474,53 +513,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_products_are_read_and_outside_the_open_scope() {
+    async fn the_open_scope_leaves_out_closed_products_and_keeps_the_coordinator() {
         let db = Database::open_in_memory().await.unwrap();
         db.get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
             .await
             .unwrap();
         let mut products = Vec::new();
         for name in ["open", "closed", "closed-marked"] {
-            let conversation = db
-                .create_conversation(name, name, "/tmp", true, None, None)
-                .await
-                .unwrap();
-            db.add_message(
-                &format!("output-{name}"),
-                &conversation.id,
-                &MessageContent::agent(vec![ContentBlock::text("output")]),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-            products.push(conversation.product_conversation_id);
+            products.push(product_with_output(&db, name).await);
         }
         db.mark_product_conversation_unread(&products[2])
             .await
             .unwrap();
-        for product in &products {
-            assert_ne!(
-                state_of(&db, product).await,
-                ProductConversationReadState::Read
-            );
-        }
         for product in &products[1..] {
-            sqlx::query(
-                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
-            )
-            .bind(product.as_str())
-            .execute(db.pool())
-            .await
-            .unwrap();
-            assert_eq!(
-                state_of(&db, product).await,
-                ProductConversationReadState::Read
-            );
-            assert_eq!(
-                db.product_conversation_read_state(product).await.unwrap(),
-                Some(ProductConversationReadState::Read)
-            );
+            close(&db, product).await;
         }
         let open = db
             .list_product_conversation_read_states(ProductConversationListScope::Open)
@@ -530,13 +536,17 @@ mod tests {
         assert!(open
             .iter()
             .any(|entry| entry.kind == ProductConversationKind::Coordinator));
+        let new_activity =
+            ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity);
         assert!(open
             .iter()
             .any(|entry| entry.product_conversation_id == products[0]
-                && entry.read_state
-                    == ProductConversationReadState::Unread(
-                        ProductConversationUnreadReason::NewActivity
-                    )));
+                && entry.read_state == new_activity));
+        assert_eq!(state_of(&db, &products[1]).await, new_activity);
+        assert_eq!(
+            state_of(&db, &products[2]).await,
+            ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked)
+        );
         let listed = db
             .list_ordinary_product_conversation_projections(ProductConversationListScope::Open)
             .await
@@ -561,6 +571,30 @@ mod tests {
         .unwrap();
         assert_eq!(all().await.unwrap().len(), 2);
         assert_eq!(db.count_history_product_conversations().await.unwrap(), 1);
+    }
+
+    /// A closed product may cost its index entries, not a transcript lookup.
+    #[tokio::test]
+    async fn the_open_scope_looks_up_no_latest_message_of_a_closed_product() {
+        const CLOSED: u64 = 40;
+        let db = Database::open_in_memory().await.unwrap();
+        db.get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        product_with_output(&db, "open").await;
+        let [open_before, all_before] = scope_steps(&db).await;
+        for index in 0..CLOSED {
+            let product = product_with_output(&db, &format!("closed-{index}")).await;
+            close(&db, &product).await;
+        }
+        let [open_after, all_after] = scope_steps(&db).await;
+        let per_closed = [
+            (open_after - open_before) / CLOSED,
+            (all_after - all_before) / CLOSED,
+        ];
+        println!("steps per closed product, open and all: {per_closed:?}");
+        assert!(per_closed[0] <= OPEN_STEPS_PER_CLOSED, "{per_closed:?}");
+        assert!(per_closed[1] > OPEN_STEPS_PER_CLOSED, "{per_closed:?}");
     }
 
     #[tokio::test]
@@ -588,7 +622,7 @@ mod tests {
     #[test]
     fn explicit_mark_wins_over_cursor() {
         assert_eq!(
-            derive_read_state(false, true, Some("m1"), Some("m1"), Some("agent")),
+            derive_read_state(true, Some("m1"), Some("m1"), Some("agent")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::Marked)
         );
     }
@@ -596,11 +630,11 @@ mod tests {
     #[test]
     fn non_user_message_after_cursor_is_new_activity() {
         assert_eq!(
-            derive_read_state(false, false, Some("m1"), Some("m2"), Some("agent")),
+            derive_read_state(false, Some("m1"), Some("m2"), Some("agent")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity)
         );
         assert_eq!(
-            derive_read_state(false, false, None, Some("m2"), Some("error")),
+            derive_read_state(false, None, Some("m2"), Some("error")),
             ProductConversationReadState::Unread(ProductConversationUnreadReason::NewActivity)
         );
     }
@@ -608,15 +642,15 @@ mod tests {
     #[test]
     fn caught_up_user_authored_or_empty_is_read() {
         assert_eq!(
-            derive_read_state(false, false, Some("m2"), Some("m2"), Some("agent")),
+            derive_read_state(false, Some("m2"), Some("m2"), Some("agent")),
             ProductConversationReadState::Read
         );
         assert_eq!(
-            derive_read_state(false, false, Some("m1"), Some("m2"), Some("user")),
+            derive_read_state(false, Some("m1"), Some("m2"), Some("user")),
             ProductConversationReadState::Read
         );
         assert_eq!(
-            derive_read_state(false, false, None, None, None),
+            derive_read_state(false, None, None, None),
             ProductConversationReadState::Read
         );
     }

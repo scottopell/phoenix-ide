@@ -103,6 +103,7 @@ describe('Sidebar — ProductConversation navigation', () => {
         makeProductConversation('pc-open', { canonical_root: { transcript_row_id: 'root-open', slug: 'root-open', title: 'Open Root' } }),
         makeProductConversation('pc-archived', { lifecycle: { state: 'history' }, canonical_root: { transcript_row_id: 'root-archived', slug: 'root-archived', title: 'Archived Root' } }),
       ],
+      coordinator: null, history_count: 1,
     });
   });
 
@@ -578,6 +579,53 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(await findByRole('button', { name: 'Actions for conversation History Product' })).toBeInTheDocument();
     expect(apiMock.listProductConversations.mock.calls[0]?.[1]).toBe('open');
     expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all');
+  });
+
+  it('returns to Open, and stops loading closed ones, when a revealed closed conversation is left', async () => {
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => ({
+      product_conversations: lifecycle === 'all' ? [makeProductConversation('pc-history', { lifecycle: { state: 'history' } })] : [],
+      coordinator: null, history_count: 1,
+    }));
+    apiMock.getProductConversationSnapshot.mockResolvedValue({
+      product_conversation_id: 'pc-history', ordinary_lifecycle: 'history', segments: [],
+    });
+    const sidebar = (slug: string | null) => (
+      <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug={slug} onConversationCreated={vi.fn()} />
+      </MemoryRouter>
+    );
+    const { rerender, getByRole } = render(sidebar('pc-history'));
+    await waitFor(() => expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'true'));
+    rerender(sidebar(null));
+    await waitFor(() => expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'false'));
+    await act(async () => { await refreshProductConversationList(); });
+    expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('open');
+  });
+
+  it('keeps the route\'s snapshot while a list refresh rereads it', async () => {
+    const row = makeProductConversation('pc-history', { lifecycle: { state: 'history' } });
+    apiMock.listProductConversations.mockResolvedValue({ product_conversations: [row], coordinator: null, history_count: 1 });
+    apiMock.deleteChain.mockResolvedValueOnce({ success: true, outcome: { type: 'deleted', deleted_conversation_ids: [] } });
+    apiMock.getProductConversationSnapshot.mockResolvedValueOnce({
+      product_conversation_id: 'pc-history', ordinary_lifecycle: 'history',
+      segments: [{ transcript_row_id: 'middle-id', slug: 'middle-slug' }],
+    });
+    const Where = () => <output data-testid="where">{useLocation().pathname}</output>;
+    const { findByRole, getByRole, getByTestId } = render(
+      <MemoryRouter initialEntries={['/product-conversations/middle-slug']}>
+        <Where />
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="middle-slug" onConversationCreated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    const menu = await findByRole('button', { name: /^Actions for conversation/ });
+    apiMock.getProductConversationSnapshot.mockReturnValue(new Promise(() => {}));
+    act(() => { notifyProductConversationListMayHaveChanged(); });
+    await waitFor(() => expect(apiMock.getProductConversationSnapshot).toHaveBeenCalledTimes(2));
+    fireEvent.click(menu);
+    fireEvent.click(getByRole('button', { name: /^Delete conversation/ }));
+    fireEvent.click(getByRole('button', { name: 'Delete' }));
+    // Only the snapshot knows that middle-slug belongs to the deleted conversation.
+    await waitFor(() => expect(getByTestId('where')).toHaveTextContent(/^\/$/));
   });
 
   it('does not load closed conversations for a collapsed sidebar', async () => {
