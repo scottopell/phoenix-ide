@@ -241,7 +241,7 @@ describe('ProductConversation row actions', () => {
     const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('closed', { lifecycle: { state: 'history' } })]} onProductConversationDelete={vi.fn()} /></MemoryRouter>);
     fireEvent.click(view.getByRole('button', { name: /^Actions for conversation/ }));
     const actions = within(view.getByLabelText(/^Actions for Root closed/)).getAllByRole('button');
-    expect(actions.map((button) => button.textContent)).toEqual(['Delete']);
+    expect(actions.map((button) => button.textContent)).toEqual(['Delete permanently']);
   });
 
   it('shows no unread dot on a closed row, whatever read state it carries', () => {
