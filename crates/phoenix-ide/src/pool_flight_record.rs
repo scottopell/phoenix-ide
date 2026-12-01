@@ -22,7 +22,8 @@ const FILES: u64 = 8;
 const TICK: Duration = Duration::from_millis(250);
 const PROBE_EVERY: Duration = Duration::from_secs(1);
 const HEALTH_EVERY: Duration = Duration::from_secs(60);
-const STEP: Duration = Duration::from_millis(1);
+/// More than any file system rounds a modification time by.
+const STEP: Duration = Duration::from_secs(2);
 const FATAL_WRITE_BOUND: Duration = Duration::from_secs(2);
 
 #[derive(Serialize)]
@@ -212,7 +213,9 @@ impl Files {
         let after = self.newest.and_then(|newest| newest.checked_add(STEP));
         let modified = after.map_or(now, |after| after.max(now));
         // A record in the wrong place is worth more than none.
-        let _ = file.set_modified(modified);
+        if let Err(error) = file.set_modified(modified) {
+            tracing::debug!(kind = ?error.kind(), "flight record keeps the clock's time");
+        }
         file.sync_all()?;
         let path = self.directory.join(format!("{}.{slot}.json", self.name));
         std::fs::rename(&staged, path)?;
