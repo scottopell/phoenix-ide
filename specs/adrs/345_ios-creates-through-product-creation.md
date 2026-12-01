@@ -8,7 +8,16 @@
 
 iOS posted to `/api/conversations/new` without a mode, which is Direct: every tool, in the directory itself, at once. The web creates through `/api/product-conversations/new`, which gives a Git repository its own worktree and no writing tools until a plan is approved. The user asked that iPhone chats plan first.
 
+## Options considered
+
+1. Keep Direct, and let the form ask for a worktree. The safe way would be a choice made each time.
+2. Product creation, falling back to Direct when it fails. A failure would silently do what the user asked not to happen.
+3. Product creation only.
+
 ## Decision
+
+Choose option 3.
+
 
 iOS uses product creation only. The Direct endpoint and its client are removed, so no failure can fall back to it. A request and its identifier are saved before the first send and replayed unchanged; after the server has answered, it is only asked about. A request leaves the device only when the server published it, rejected it, or answered for it and the user stopped showing, edited or discarded it; when the user stops showing one saved for another server; or with the local data. Another server is one at another address: two names of one server look like two.
 
