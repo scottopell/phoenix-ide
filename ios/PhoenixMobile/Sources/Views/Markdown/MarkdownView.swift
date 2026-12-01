@@ -259,26 +259,84 @@ struct MarkdownItemLayout<Content: View>: View {
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             if let marker {
-                Text(marker.text)
-                    .lineLimit(1)
-                    .fixedSize()
+                drawn(MarkdownGlyph.text(marker.text, font))
                     .padding(.trailing, metrics.space(6))
                     .frame(minWidth: indents ? metrics.space(24) : 0, alignment: .trailing)
-                    .accessibilityHidden(true)
                 if let task = marker.task {
-                    Image(systemName: task ? "checkmark.square.fill" : "square")
+                    drawn(MarkdownGlyph.box(checked: task, font))
                         .padding(.trailing, metrics.space(6))
-                        .accessibilityHidden(true)
                 }
             } else {
                 Color.clear.frame(width: indents ? metrics.space(24) : 0, height: 1)
             }
             content()
         }
-        .font(Font(font))
-        .foregroundStyle(Color(uiColor: muted ? MarkdownColor.muted : .label))
-        // Spoken with the text (`MarkdownRowView.label`).
         .accessibilityElement(children: .contain)
+    }
+
+    /// Drawn, and so no element of its own: it is spoken with the text
+    /// (`MarkdownRowView.label`).
+    private func drawn(_ glyph: MarkdownGlyph) -> some View {
+        MarkdownGlyphView(glyph: glyph, color: muted ? MarkdownColor.muted : .label)
+            .frame(width: glyph.size.width, height: glyph.size.height)
+            .accessibilityHidden(true)
+    }
+}
+
+/// A list marker or a task box, as something to draw.
+struct MarkdownGlyph {
+    let size: CGSize
+    let draw: (UIColor) -> Void
+
+    static func text(_ string: String, _ font: UIFont) -> MarkdownGlyph {
+        let size = (string as NSString).size(withAttributes: [.font: font])
+        return MarkdownGlyph(size: CGSize(width: ceil(size.width), height: ceil(size.height))) { color in
+            (string as NSString).draw(
+                at: .zero, withAttributes: [.font: font, .foregroundColor: color])
+        }
+    }
+
+    static func box(checked: Bool, _ font: UIFont) -> MarkdownGlyph {
+        let image = UIImage(
+            systemName: checked ? "checkmark.square.fill" : "square",
+            withConfiguration: UIImage.SymbolConfiguration(font: font)) ?? UIImage()
+        return MarkdownGlyph(size: image.size) { color in
+            image.withTintColor(color, renderingMode: .alwaysOriginal).draw(at: .zero)
+        }
+    }
+}
+
+private struct MarkdownGlyphView: UIViewRepresentable {
+    let glyph: MarkdownGlyph
+    let color: UIColor
+
+    final class Drawing: UIView {
+        var content: (glyph: MarkdownGlyph, color: UIColor)? {
+            didSet { setNeedsDisplay() }
+        }
+
+        override func draw(_ rect: CGRect) {
+            guard let content else { return }
+            content.glyph.draw(content.color.resolvedColor(with: traitCollection))
+        }
+    }
+
+    func makeUIView(context: Context) -> Drawing {
+        let view = Drawing()
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.contentMode = .redraw
+        view.registerForTraitChanges(
+            [UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]
+        ) { (view: Drawing, _: UITraitCollection) in
+            view.setNeedsDisplay()
+        }
+        return view
+    }
+
+    func updateUIView(_ view: Drawing, context: Context) {
+        view.content = (glyph, color)
     }
 }
 
