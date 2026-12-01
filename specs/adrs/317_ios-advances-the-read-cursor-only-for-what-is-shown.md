@@ -24,15 +24,16 @@ identity; the list does.
 
 ## Decision
 
-Option 2. Opening acknowledges in one attempt and everything later only observes.
-Archived history does not advance the cursor: its view can show a cached copy, and
-its row already offers the action. Option 3 is filed as a task.
+Option 2. Opening, which includes a notification tap for the conversation already
+shown, acknowledges in one attempt and everything later only observes. Closed
+conversations are never unread (REQ-CONV-027), so their history advances nothing.
+Option 3 is filed as a task.
 
 ## Consequences
 
 - **Positive:** a phone that is behind, covered or in the background changes nothing.
 - **Negative:** an explicit mark survives an opening whose attempt failed, until the
-  conversation is opened again. Archived rows keep their dot.
+  conversation is opened again.
 - **Negative:** one list request per advance, and for Ember one more, since its list
   entry names no row. A debounce bounds bursts, not steady traffic.
 - **Negative:** leaving within about a second of a message may leave it unread.

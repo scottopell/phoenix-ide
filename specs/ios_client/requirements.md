@@ -902,8 +902,6 @@ AND SHALL NOT retry an acknowledgement that was attempted and did not succeed, b
 
 The read request names no message, so the server advances through the latest message it has on arrival. Output that arrives within the round trip after that list response, or that the client has not yet drawn, can be marked read.
 
-Opening a closed conversation's read-only history SHALL NOT change its read state; the row offers that action.
-
 WHEN the user swipes a conversation row, or long-presses the Ember entry
 THE SYSTEM SHALL offer to mark it unread or read
 
