@@ -7,7 +7,6 @@ browser=$1
 target=$2
 case "$target" in
   aarch64-apple-darwin) expected_arch=arm64 ;;
-  x86_64-apple-darwin) expected_arch=x86_64 ;;
   *) echo 'Unsupported browser CLI target' >&2; exit 1 ;;
 esac
 : "${MACOS_SIGNING_IDENTITY:?}"
