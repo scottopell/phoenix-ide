@@ -498,8 +498,6 @@ final class AppModel {
         aggregateEventTask = nil
         aggregateEventTaskId = nil
         guard let api, isForeground else { return }
-        for session in sessions.values { session.suspendDeliveryForReconciliation() }
-        for session in drainSessions.values { session.suspendDeliveryForReconciliation() }
         api.abandonConnections()
         startAggregateEventStream(
             api: api,
