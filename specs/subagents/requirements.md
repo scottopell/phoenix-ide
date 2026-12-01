@@ -89,6 +89,10 @@ THE SYSTEM SHALL transition the sub-agent to a terminal state
 AND persist terminal evidence before reporting the outcome
 AND resolve the receiving parent from the child's durable parent-conversation identity
 
+WHEN the system accepts a sub-agent's submission
+THE SYSTEM SHALL record a result for the submitting call, under the identity derived from that assistant message and tool call, in the same transaction as the child's terminal state and cause
+AND the result SHALL read "Sub-agent result recorded." for `submit_result` and "Sub-agent error report recorded." for `submit_error`, and SHALL NOT be an error
+
 WHEN startup repairs a missing receipt for the terminal tool call of a sub-agent
 AND the persisted call exactly agrees with the durable child terminal cause and outcome
 THE SYSTEM SHALL acknowledge that submission using the original assistant and tool call identity

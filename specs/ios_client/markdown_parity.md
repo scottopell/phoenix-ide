@@ -17,7 +17,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Soft and hard break | soft break is a space, two spaces or backslash a line | rendered | same | golden |
 | Strikethrough | `~~x~~` and `~x~` | PM "detects %s and preserves full GFM AST parity"; MC "keeps finalized agent message strikethrough and email autolinks enabled" | both forms | golden |
 | Inline code | tinted rounded box; `short-atomic` when 1-12 characters without space, else `breakable` | MC "classifies finalized table columns and inline code at the renderer boundary"; ST; `index.css` | box; token kind applies in cells | shared vectors |
-| Lists, nested, start, loose | native markers, start number kept, 24px indent, empty item kept | rendered | same; an empty item shows its marker | golden |
+| Lists, nested, start, loose | native markers, start number kept, 24px indent, empty item kept | rendered | same, except the spacing of a loose list; an empty item shows its marker | golden |
 | Task lists | disabled checkbox for `-`, `+` and ordered items | MC "keeps finalized agent message task lists enabled for plus and ordered markers"; PM | drawn box, "Completed"/"Not completed" | golden, label |
 | Quote | accent bar, tint, nests; an empty quote is an empty box | `index.css` blockquote (CSS); rendered | same; an empty quote has the height of a line and keeps the marker of the item around it | golden, capture |
 | Rule | line | `index.css` hr (CSS) | same | golden |
@@ -57,7 +57,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Column kinds | numeric, atomic, compact, prose, label from body text | MC "classifies finalized table columns and inline code at the renderer boundary"; ST expects atomic, atomic, label | port `classifyTableColumn` | shared vectors |
 | Column widths | numeric and atomic never wrap; compact 5.5rem/26vw to 11rem/42vw; label 5.5rem/24vw to 16rem/48vw; prose 10rem/44vw to 30rem/76vw | `index.css` `[data-column-kind]` (CSS) | same limits, scaled by Dynamic Type | layout |
 | Alignment | left, center, right from the delimiter row; unspecified is left | rendered, `index.css` (CSS) | same, natural leading when unspecified | golden, layout |
-| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; VoiceOver header | capture, accessibility |
+| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; a cell is spoken after its column's and row's headers | capture, accessibility |
 | Inline formatting in cells | bold, code, links | ST (`strong`, `code` token kinds) | same | golden, capture |
 | Short row | padded with empty cells | rendered | same | golden |
 | Too many cells | extra cells are dropped | rendered | dropped, as on the web; copying the message keeps them | golden |
@@ -217,6 +217,29 @@ Other:
   the note, at the first line that is not indented. Natively that line stays in the
   note (`table-like-lines-in-referenced-note`), so when nothing refers to the note
   **the line is not shown** (`table-like-lines-in-note`).
+- A loose list has a tight list's spacing natively: the block model does not record
+  which a list is.
+- Text is bounded in the transcript: at most about 3,500 points of one paragraph,
+  heading, code block or source block are drawn, and a line of code at most as wide.
+  "Show all" opens the whole text, where it scrolls and can be selected and copied.
+  The web draws everything.
+- A form feed takes no space natively.
+- VoiceOver hears a marker with its text and not as an element of its own.
+- Tables: a column is never narrower than its longest word. On the web the column's
+  `max-width` wins, and a longer word is drawn over the next cell.
+- Tables: a date such as `2024-11-30` can break at its hyphens on the web and not
+  natively. Between ends of lines the system's rules apply: a long address may break
+  after a slash, which the web does not do.
+- Tables: at most 100 rows, 400 cells, 40 columns, 20,000 characters and 2,000 of one
+  cell (fewer at larger text sizes) are drawn. "Show all" opens the whole table as
+  Markdown text. The web draws everything. The column kinds are those of the part drawn.
+- Tables: the web's own table background and its row hover are absent, so stripes are
+  seen here. Padding grows with the text, up to 1.4 times; the web's is 8 and 12 pixels.
+- Tables: without a label or prose column, the spare width is shared equally, as on
+  the web.
+- Tables: with several windows on iPad, `vw` is the width of the first one.
+- Tables: a cell copied with its table has no inline styles, and characters Markdown
+  would read are escaped, except in addresses.
 - Text: a vertical tab or form feed at the end of a line is space natively, and is
   dropped (`vertical-tab-in-text`).
 - **Text is lost** natively: a line like a link definition with a vertical tab or

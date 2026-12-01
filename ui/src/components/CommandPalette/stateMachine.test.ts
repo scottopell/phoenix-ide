@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { initialState, transition } from './stateMachine';
+import type { PaletteItem, PaletteState } from './types';
 
 function openPalette() {
   return transition(initialState, { type: 'OPEN' });
@@ -121,5 +122,25 @@ describe('command palette async search status', () => {
 
     const ready = transition(loading, { type: 'SET_RESULTS', results: [] });
     expect(ready).toMatchObject({ searchStatus: { kind: 'ready' } });
+  });
+
+  it.each([
+    { hoverIndex: null, results: ['c', 'd'], expected: 1 },
+    { hoverIndex: null, results: ['d'], expected: 0 },
+    { hoverIndex: 2, results: ['a', 'd'], expected: 1 },
+    { hoverIndex: 0, results: ['d', 'e'], expected: 0 },
+    { hoverIndex: 0, results: [], expected: 0 },
+  ])('keeps the highlight near where it was when its item vanished (%o)', ({ hoverIndex, results, expected }) => {
+    const item = (id: string): PaletteItem => ({ id, title: id, category: 'Conversations', sourceId: 'conversations', metadata: {} });
+    const open: PaletteState = {
+      status: 'open', rawInput: 'x', query: 'x', mode: 'search', scope: 'global',
+      results: ['a', 'b', 'c'].map(item), selectedIndex: 1, searchStatus: { kind: 'ready' },
+    };
+    const vanished = open.results[hoverIndex ?? 1]!.id;
+    const next = transition(open, {
+      type: 'REPLACE_SOURCE_RESULTS', sourceId: 'conversations', hoverIndex,
+      results: results.filter((id) => id !== vanished).map(item),
+    }, []);
+    expect(next.status === 'open' && next.selectedIndex).toBe(expected);
   });
 });

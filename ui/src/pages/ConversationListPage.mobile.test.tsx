@@ -134,6 +134,11 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     render(<MemoryRouter initialEntries={['/']}><ConversationListPage /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: /history/i }));
     expect(await screen.findByText('Unable to load closed conversations — offline')).toBeInTheDocument();
+    const notice = document.querySelectorAll('.list-refresh-notice');
+    expect(notice).toHaveLength(1);
+    const header = screen.getByRole('button', { name: /history/i });
+    expect(header.compareDocumentPosition(notice[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notice[0]!.compareDocumentPosition(document.querySelector('#conv-list')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByText('No History conversations')).toBeNull();
   });
 
@@ -167,7 +172,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     await act(async () => request.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(screen.queryByTitle('Loading conversations')).toBeNull();
     expect(screen.getByText('No Open conversations')).toBeInTheDocument();
-    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it('shows an initial load failure without claiming cached or empty data, then retries to real empty success', async () => {
@@ -184,12 +189,12 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     expect(screen.queryByText('No Open conversations')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
     expect(screen.getByTitle('Loading conversations')).toBeInTheDocument();
     await act(async () => retry.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(screen.queryByTitle('Loading conversations')).toBeNull();
     expect(screen.getByText('No Open conversations')).toBeInTheDocument();
-    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it('orders the pinned mobile header as toolbar, Ember, then Open and History', async () => {

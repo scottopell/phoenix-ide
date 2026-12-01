@@ -4931,7 +4931,7 @@ mod tests {
         .unwrap();
         assert_eq!(stored, ("blob".to_string(), oversized_len));
         let decoding_snapshot = db
-            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, None, 1)
+            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, 1)
             .await;
         assert!(matches!(
             decoding_snapshot,

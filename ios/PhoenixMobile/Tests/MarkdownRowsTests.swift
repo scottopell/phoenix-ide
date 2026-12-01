@@ -16,9 +16,9 @@ final class MarkdownRowsTests: XCTestCase {
 
     private func show(_ container: MarkdownContainer) -> String {
         switch container {
-        case .quote:
-            return ">"
-        case .item(let ordinal, let task, let starts):
+        case .quote(let starts):
+            return starts ? ">" : "."
+        case .item(let ordinal, let task, let starts, _):
             let marker = ordinal.map { "\($0)." } ?? "-"
             let box = task.map { $0 ? "[x]" : "[ ]" } ?? ""
             return (starts ? marker : "~") + box
@@ -74,6 +74,14 @@ final class MarkdownRowsTests: XCTestCase {
         check("- > a\n  > b\n\n  c", ["- > p 0:a b", "~ p 1:c"])
     }
 
+    func testOnlyTheFirstItemOpensItsList() {
+        let opens = rows("- a\n- b\n\n1. c\n2. d").map { row -> Bool in
+            guard case .item(_, _, _, let opens)? = row.containers.first else { return false }
+            return opens
+        }
+        XCTAssertEqual(opens, [true, false, true, false])
+    }
+
     func testTaskItems() throws {
         check("- [ ] todo **b**\n- [x] done\n- \\[ ] literal", [
             "-[ ] p 0:todo b", "-[x] p 1:done", "- p 2:[ ] literal",
@@ -105,7 +113,7 @@ final class MarkdownRowsTests: XCTestCase {
 
     func testQuotes() {
         check("> q\n>\n> > nested\n>\n> - item", [
-            "> p 0:q", "> > p 1:nested", "> - p 2:item",
+            "> p 0:q", ". > p 1:nested", ". - p 2:item",
         ])
     }
 
@@ -115,7 +123,15 @@ final class MarkdownRowsTests: XCTestCase {
         check("- >\n\n  text", ["- > empty", "~ p 0:text"])
         check("- a\n- >\n- b", ["- p 0:a", "- > empty", "- p 1:b"])
         check("3. >\n4. b", ["3. > empty", "4. p 0:b"])
-        check("> >\n>\n> a", ["> > empty", "> p 0:a"])
+        check("> >\n>\n> a", ["> > empty", ". p 0:a"])
+    }
+
+    func testAnEmptyQuoteKeepsItsListOpen() {
+        let opens = rows("- >\n- b").map { row -> Bool in
+            guard case .item(_, _, _, let opens)? = row.containers.first else { return false }
+            return opens
+        }
+        XCTAssertEqual(opens, [true, false])
     }
 
     /// The task box of an item whose only content is an empty quote, which the
@@ -175,7 +191,8 @@ final class MarkdownRowsTests: XCTestCase {
         check("- one\n\n  two\n\n  - nested\n- last", [
             "- p 0:one", "~ p 1:two", "~ - p 2:nested", "- p 3:last",
         ])
-        check("> - a\n> - b\n\nend", ["> - p 0:a", "> - p 1:b", "p 2:end"])
+        check("> - a\n> - b\n\nend", ["> - p 0:a", ". - p 1:b", "p 2:end"])
+        check("> a\n\n<!-- -->\n\n> b", ["> p 0:a", "src 1:<!-- -->", "> p 2:b"])
         check("a\n\n<div>x</div>\n\nb", ["p 0:a", "src 1:<div>x</div>", "p 2:b"])
         check("| a | b |\n|-|-|\n|  | 2 |", ["table 0:a | 1:b / nil: | 2:2"])
         check("![](https://x.y/i.png) t", ["p 0:Image t"])
@@ -303,7 +320,13 @@ final class MarkdownRowsTests: XCTestCase {
         let count = MarkdownMessage.parseCount
         XCTAssertEqual(MarkdownMessage.contents(sources), first)
         XCTAssertEqual(MarkdownMessage.parseCount, count)
-        // The same text at another position has other indexes and identities.
+        // The same text elsewhere in the message has another identity.
+        for ordinal in [1, 3] {
+            let row = MarkdownMessage.contents([(ordinal, "c")])[0].rows[0]
+            XCTAssertEqual(row.id, MarkdownRowID(content: ordinal, ordinal: 0))
+            XCTAssertEqual(row.texts[0].blockIndex, 0)
+        }
+        // After another text it has other indexes.
         XCTAssertEqual(
             MarkdownMessage.contents([(0, "x"), (2, "c")])[1].rows[0].texts[0].blockIndex, 1)
     }
