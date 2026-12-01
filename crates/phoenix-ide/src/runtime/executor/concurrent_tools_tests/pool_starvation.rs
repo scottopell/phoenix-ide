@@ -297,17 +297,25 @@ async fn settle_while_starved(
         .accept_foreground_observation(observation)
         .unwrap()
         .unwrap();
+    let settled = std::cell::Cell::new(false);
+    let settle = async {
+        let outcome = Box::pin(runtime.process_event(event)).await;
+        settled.set(true);
+        outcome
+    };
     let retried = async {
-        while db.pool_observer().settlement_retries().0 == 0 {
+        // A settlement that fails before it waits again ends this too.
+        while db.pool_observer().settlement_retries().0 == 0 && !settled.get() {
             tokio::task::yield_now().await;
         }
         during.await;
         drop(held);
     };
-    let settled = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(Box::pin(runtime.process_event(event)), retried).0
-    });
-    settled.await.expect("the wait is bounded")
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(settle, retried).0
+    })
+    .await
+    .expect("the wait is bounded")
 }
 
 async fn starved_batch(
