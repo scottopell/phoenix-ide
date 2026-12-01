@@ -630,12 +630,27 @@ c_packages = sorted(name for name, dependencies in re.findall(
     r'\[\[package\]\]\nname = "([^"]+)"\n(?:[a-z].*\n)*?dependencies = \[\n((?: .*\n)*)\]', Path('Cargo.lock').read_text())
     if re.search(r'^ "(cc|cmake)( [^"]*)?",$', dependencies, re.M) and name not in ('cmake', 'iana-time-zone-haiku'))
 assert f"for package in {' '.join(c_packages)}; do" in server_step, c_packages
-assert '"profile.release-min.package.$package.debug=false"' in server_step
+build_shell = '\n'.join(line[10:] for line in server_step.split('        run: |\n', 1)[1].split('\n        env:', 1)[0].splitlines())
+with tempfile.TemporaryDirectory() as temporary:
+    cargo = Path(temporary) / 'cargo'
+    cargo.write_text('#!/usr/bin/env python3\nimport json, os, sys\n'
+                     'with open(os.environ["CALLS"], "a") as log: log.write(json.dumps(sys.argv[1:]) + "\\n")\n')
+    cargo.chmod(0o755)
+    calls = Path(temporary) / 'calls'
+    subprocess.run(['bash', '-e', '-c', build_shell.replace('${{ matrix.target }}', 'the-target')], check=True,
+                   env=dict(os.environ, PATH=f"{temporary}:{os.environ['PATH']}", CALLS=str(calls)))
+    without_debug = [argument for package in c_packages
+                     for argument in ('--config', f'profile.release-min.package.{package}.debug=false')]
+    assert [json.loads(line) for line in calls.read_text().splitlines()] == [[
+        'rustc', *without_debug, '-p', 'phoenix_ide', '--bin', 'phoenix_ide', '--profile', 'release-min',
+        '--features', 'phoenix_ide/datadog-tracing', '--target', 'the-target',
+        '--', '-C', 'link-arg=-Wl,--build-id=sha1']], calls.read_text()
 
 split_step = linux_job.split('      - name: Split and verify Linux server symbols\n', 1)[1].split('      - name: ', 1)[0]
 upload_step = linux_job.split('      - uses: actions/upload-artifact@', 1)[1]
 for step in (server_step, split_step, upload_step):
-    assert not re.search(r'^        (if|continue-on-error):', step, re.M), step
+    assert not re.search(r'^        (if|continue-on-error|shell):', step, re.M), step
+assert not re.search(r'^    (continue-on-error|defaults):', linux_job, re.M)
 assert 'scripts/' not in split_step, 'a retried tag has only its own scripts'
 split_shell = '\n'.join(line[10:] for line in split_step.split('        run: |\n', 1)[1].splitlines())
 fake_tool = r"""#!/usr/bin/env python3
