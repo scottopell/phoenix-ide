@@ -2172,7 +2172,7 @@ pre:hover .copy-btn {
 }
 
 /* Modal */
-#modal-overlay {
+.modal-overlay {
   position: fixed;
   inset: 0;
   background: rgb(0 0 0 / 70%);
@@ -2181,10 +2181,6 @@ pre:hover .copy-btn {
   justify-content: center;
   z-index: 200;
   padding: 16px;
-}
-
-#modal-overlay.hidden {
-  display: none;
 }
 
 .modal {
