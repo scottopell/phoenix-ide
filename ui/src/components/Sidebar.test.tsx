@@ -713,7 +713,8 @@ describe('Sidebar — ProductConversation navigation', () => {
       </MemoryRouter>,
     );
     fireEvent.click(await findByRole('button', { name: 'History 3' }));
-    expect(await findByText('Unable to load closed conversations')).toBeInTheDocument();
+    expect(await findByText('Unable to load closed conversations — offline')).toBeInTheDocument();
+    expect(document.querySelectorAll('.list-refresh-notice')).toHaveLength(1);
   });
 
   it('does not load closed conversations for a collapsed sidebar', async () => {

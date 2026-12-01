@@ -285,7 +285,7 @@ export function ConversationListPage() {
                 ? (productListError ? 'error' : 'loading')
                 : listAvailability}
               historyCount={productList.historyCount}
-              refreshNotice={<ListRefreshNotice list={productList} showsHistory={showArchived} detailed />}
+              refreshNotice={<ListRefreshNotice list={productList} showsHistory={showArchived} />}
               productConversations={openProductConversations}
               archivedProductConversations={archivedProductConversations}
               showArchived={showArchived}

@@ -199,14 +199,18 @@ export function Sidebar({
   const scopedArchivedCount = productList.historyCount;
   const activeProductRouteIdentity = activeProductSnapshot?.product_conversation_id ?? activeSlug;
 
-  const activeIsClosed = activeSlug !== null && (
-    archivedProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
-    || activeProductSnapshot?.ordinary_lifecycle === 'history'
-    // The reveal below also trusts the row-level list when nothing above places the route.
-    || (activeProductSnapshot === null
-      && !openProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
-      && archivedConversations.some((c) => matchesRouteSegment(c, activeSlug)))
+  const inOpenProductList = activeSlug !== null && openProductConversations.some(
+    (row) => productRowMatchesRoute(row, activeProductRouteIdentity),
   );
+  const inHistoryProductList = activeSlug !== null && (
+    archivedProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
+    || (!inOpenProductList && activeProductSnapshot?.ordinary_lifecycle === 'history')
+  );
+  const productRouteResolved = inOpenProductList || inHistoryProductList;
+  const activeIsOpen = inOpenProductList
+    || (!productRouteResolved && activeSlug !== null && conversations.some((c) => matchesRouteSegment(c, activeSlug)));
+  const activeIsClosed = !activeIsOpen && (inHistoryProductList
+    || (!productRouteResolved && activeSlug !== null && archivedConversations.some((c) => matchesRouteSegment(c, activeSlug))));
   // A revealed History asks for closed rows only while the route that revealed it is shown.
   useProductConversationHistory(showArchived && !collapsed && (!historyRevealed || activeIsClosed));
 
@@ -217,30 +221,19 @@ export function Sidebar({
       setHistoryRevealed(false);
       return;
     }
-    const inOpenProductList = openProductConversations.some(
-      (row) => productRowMatchesRoute(row, activeProductRouteIdentity),
-    );
-    const inHistoryProductList = archivedProductConversations.some(
-      (row) => productRowMatchesRoute(row, activeProductRouteIdentity),
-    ) || (!inOpenProductList && activeProductSnapshot?.ordinary_lifecycle === 'history');
-    const productRouteResolved = inOpenProductList || inHistoryProductList;
-    const inActiveList = inOpenProductList
-      || (!productRouteResolved && conversations.some((c) => matchesRouteSegment(c, activeSlug)));
-    const inArchivedList = inHistoryProductList
-      || (!productRouteResolved && archivedConversations.some((c) => matchesRouteSegment(c, activeSlug)));
-    if (!inActiveList && !inArchivedList) return;
-    const revealKey = `${activeSlug}:${inActiveList ? 'open' : 'history'}`;
+    if (!activeIsOpen && !activeIsClosed) return;
+    const revealKey = `${activeSlug}:${activeIsOpen ? 'open' : 'history'}`;
     if (lastArchiveRevealKeyRef.current === revealKey) return;
 
-    if (inArchivedList && !inActiveList && !showArchived) {
+    if (activeIsClosed && !showArchived) {
       setHistoryRevealed(true);
       setShowArchived(true);
-    } else if (inActiveList && showArchived) {
+    } else if (activeIsOpen && showArchived) {
       setHistoryRevealed(false);
       setShowArchived(false);
     }
     lastArchiveRevealKeyRef.current = revealKey;
-  }, [activeSlug, activeProductRouteIdentity, activeProductSnapshot, archivedConversations, archivedProductConversations, conversations, historyRevealed, openProductConversations, showArchived]);
+  }, [activeSlug, activeIsClosed, activeIsOpen, historyRevealed, showArchived]);
 
   const handleNewClick = useCallback(() => {
     navigate('/new');
