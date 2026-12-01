@@ -692,8 +692,9 @@ fn document() -> impl Strategy<Value = String> {
         "www.u.v W",
         "a@u.vw W",
         "W[^1]",
-        "[^n]: W W",
-        "- [^m]: W W",
+        // Labels differ: of two notes with one label, a reference hides the later.
+        "[^nW]: W W",
+        "- [^mW]: W W",
         "| W |",
         "W `W` W",
         "***W***",
