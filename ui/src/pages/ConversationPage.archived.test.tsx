@@ -1022,6 +1022,18 @@ describe('ConversationPage message delivery reconciliation', () => {
     expect(sendMessage.mock.calls[0]?.[1]).toBe('continue');
   });
 
+  it.each([
+    [{ type: 'completed' }, null],
+    [{ type: 'failed', message: 'could not finish' }, 'could not finish'],
+  ] as const)('shows a finished sub-agent without an error about its state (%o)', async (state, reason) => {
+    renderPage(makeConversation({ state, parent_conversation_id: 'parent' }));
+    await screen.findByText('keep this history visible');
+    expect(screen.queryByText('Unable to read conversation state')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    if (reason) expect(screen.getByText('Sub-agent failed').parentElement).toHaveTextContent(reason);
+    else expect(screen.queryByText('Sub-agent failed')).toBeNull();
+  });
+
   it('shows unreadable state without provider recovery actions or composer', async () => {
     renderPage(makeConversation({ state: { type: 'client_decode_error', message: 'Unknown state' } }));
 

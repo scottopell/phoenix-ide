@@ -1227,6 +1227,13 @@ mod tests {
             ConvState::Terminal,
         ];
 
+        // Clients decode the tag; `ConvStateKind` is what they are checked against.
+        for state in &all {
+            let tag = serde_json::to_value(state).unwrap()["type"].clone();
+            assert_eq!(tag, state.kind().as_str());
+            assert_eq!(tag, serde_json::to_value(state.kind()).unwrap());
+        }
+
         for state in &all {
             // Independent restatement of the predicate. Exhaustive (no
             // `_` arm) so a new variant fails to compile here.
@@ -1512,6 +1519,97 @@ pub enum ForcedToolRetirement {
     #[default]
     NotObserved,
     Observed,
+}
+
+/// The `type` tag of a [`ConvState`], as clients receive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub enum ConvStateKind {
+    Idle,
+    LlmRequesting,
+    ServerOverloadRetrying,
+    ToolExecuting,
+    CancellingTool,
+    AwaitingSubAgents,
+    CancellingSubAgents,
+    Error,
+    AwaitingContinuation,
+    RecoverableContinuationFailure,
+    AwaitingRecovery,
+    AwaitingTaskApproval,
+    AwaitingUserResponse,
+    ContextExhausted,
+    HandedOff,
+    Terminal,
+    Completed,
+    Failed,
+    Provisioning,
+    CreationFailed,
+    CreationCancelled,
+    SeededLlmRequesting,
+}
+
+impl ConvStateKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::LlmRequesting => "llm_requesting",
+            Self::ServerOverloadRetrying => "server_overload_retrying",
+            Self::ToolExecuting => "tool_executing",
+            Self::CancellingTool => "cancelling_tool",
+            Self::AwaitingSubAgents => "awaiting_sub_agents",
+            Self::CancellingSubAgents => "cancelling_sub_agents",
+            Self::Error => "error",
+            Self::AwaitingContinuation => "awaiting_continuation",
+            Self::RecoverableContinuationFailure => "recoverable_continuation_failure",
+            Self::AwaitingRecovery => "awaiting_recovery",
+            Self::AwaitingTaskApproval => "awaiting_task_approval",
+            Self::AwaitingUserResponse => "awaiting_user_response",
+            Self::ContextExhausted => "context_exhausted",
+            Self::HandedOff => "handed_off",
+            Self::Terminal => "terminal",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Provisioning => "provisioning",
+            Self::CreationFailed => "creation_failed",
+            Self::CreationCancelled => "creation_cancelled",
+            Self::SeededLlmRequesting => "seeded_llm_requesting",
+        }
+    }
+}
+
+impl ConvState {
+    #[must_use]
+    pub const fn kind(&self) -> ConvStateKind {
+        match self {
+            Self::Idle => ConvStateKind::Idle,
+            Self::LlmRequesting { .. } => ConvStateKind::LlmRequesting,
+            Self::ServerOverloadRetrying { .. } => ConvStateKind::ServerOverloadRetrying,
+            Self::ToolExecuting { .. } => ConvStateKind::ToolExecuting,
+            Self::CancellingTool { .. } => ConvStateKind::CancellingTool,
+            Self::AwaitingSubAgents { .. } => ConvStateKind::AwaitingSubAgents,
+            Self::CancellingSubAgents { .. } => ConvStateKind::CancellingSubAgents,
+            Self::Error { .. } => ConvStateKind::Error,
+            Self::AwaitingContinuation { .. } => ConvStateKind::AwaitingContinuation,
+            Self::RecoverableContinuationFailure { .. } => {
+                ConvStateKind::RecoverableContinuationFailure
+            }
+            Self::AwaitingRecovery { .. } => ConvStateKind::AwaitingRecovery,
+            Self::AwaitingTaskApproval { .. } => ConvStateKind::AwaitingTaskApproval,
+            Self::AwaitingUserResponse { .. } => ConvStateKind::AwaitingUserResponse,
+            Self::ContextExhausted { .. } => ConvStateKind::ContextExhausted,
+            Self::HandedOff { .. } => ConvStateKind::HandedOff,
+            Self::Terminal => ConvStateKind::Terminal,
+            Self::Completed { .. } => ConvStateKind::Completed,
+            Self::Failed { .. } => ConvStateKind::Failed,
+            Self::Provisioning { .. } => ConvStateKind::Provisioning,
+            Self::CreationFailed { .. } => ConvStateKind::CreationFailed,
+            Self::CreationCancelled { .. } => ConvStateKind::CreationCancelled,
+            Self::SeededLlmRequesting { .. } => ConvStateKind::SeededLlmRequesting,
+        }
+    }
 }
 
 /// Conversation state

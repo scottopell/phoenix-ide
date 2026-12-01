@@ -17183,30 +17183,7 @@ fn parse_datetime(s: &str) -> DateTime<Utc> {
 }
 
 pub(crate) const fn conv_state_kind(state: &ConvState) -> &'static str {
-    match state {
-        ConvState::Idle => "idle",
-        ConvState::LlmRequesting { .. } => "llm_requesting",
-        ConvState::ServerOverloadRetrying { .. } => "server_overload_retrying",
-        ConvState::ToolExecuting { .. } => "tool_executing",
-        ConvState::CancellingTool { .. } => "cancelling_tool",
-        ConvState::AwaitingSubAgents { .. } => "awaiting_sub_agents",
-        ConvState::CancellingSubAgents { .. } => "cancelling_sub_agents",
-        ConvState::Error { .. } => "error",
-        ConvState::AwaitingContinuation { .. } => "awaiting_continuation",
-        ConvState::RecoverableContinuationFailure { .. } => "recoverable_continuation_failure",
-        ConvState::AwaitingRecovery { .. } => "awaiting_recovery",
-        ConvState::AwaitingTaskApproval { .. } => "awaiting_task_approval",
-        ConvState::AwaitingUserResponse { .. } => "awaiting_user_response",
-        ConvState::ContextExhausted { .. } => "context_exhausted",
-        ConvState::HandedOff { .. } => "handed_off",
-        ConvState::Terminal => "terminal",
-        ConvState::Completed { .. } => "completed",
-        ConvState::Failed { .. } => "failed",
-        ConvState::Provisioning { .. } => "provisioning",
-        ConvState::CreationFailed { .. } => "creation_failed",
-        ConvState::CreationCancelled { .. } => "creation_cancelled",
-        ConvState::SeededLlmRequesting { .. } => "seeded_llm_requesting",
-    }
+    state.kind().as_str()
 }
 
 #[cfg(test)]
