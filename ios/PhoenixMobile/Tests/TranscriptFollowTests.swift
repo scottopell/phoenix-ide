@@ -16,10 +16,11 @@ final class TranscriptFollowTests: XCTestCase {
     private struct Screen: View {
         let model: Model
         let messages: [Message]
+        let session: ConversationSession?
         var body: some View {
             ConversationTranscriptView(
                 messages: messages, toolIndex: [:], streamingText: model.text,
-                streamingRequestId: "follow")
+                streamingRequestId: "follow", outboxSession: session)
                 .frame(width: 390, height: model.height)
                 .frame(height: 600, alignment: .top)
         }
@@ -32,7 +33,7 @@ final class TranscriptFollowTests: XCTestCase {
         window?.rootViewController?.view.layoutIfNeeded()
     }
 
-    private func transcript(_ model: Model) throws -> UIScrollView {
+    private func transcript(_ model: Model, _ session: ConversationSession? = nil) throws -> UIScrollView {
         let messages = try (0..<30).map { index in
             try JSONDecoder().decode(Message.self, from: Data(
                 #"{"message_id":"f\#(index)","sequence_id":\#(index + 1),"message_type":"agent","content":[{"type":"text","text":"Message \#(index), long enough that it takes up more than a single line of the screen."}]}"#.utf8))
@@ -40,7 +41,7 @@ final class TranscriptFollowTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
-        window.rootViewController = UIHostingController(rootView: Screen(model: model, messages: messages))
+        window.rootViewController = UIHostingController(rootView: Screen(model: model, messages: messages, session: session))
         window.isHidden = false
         self.window = window
         settle(0.8)
@@ -144,18 +145,99 @@ final class TranscriptFollowTests: XCTestCase {
         let body = String(repeating: "A long body that is hidden at first. ", count: 30)
         let source = "Start.\n\n<details><summary>S</summary>\n\n\(body)\n\n</details>"
         let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(source))
-        guard case .summary(let text, _) = content.rows[1].kind else { return XCTFail("summary") }
+        guard case .summary = content.rows[1].kind else { return XCTFail("summary") }
         let view = try transcript(Model(source))
         view.contentOffset.y -= 60
         settle()
         let place = view.contentOffset.y
         let key = MarkdownExpansion.key(
-            content.rows[1], text, messageID: MarkdownExpansion.streamingID("follow"))
+            content.rows[1], messageID: MarkdownExpansion.streamingID("follow"))
         MarkdownExpansion.shared.set(key, open: true)
         settle()
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
         XCTAssertGreaterThan(view.contentSize.height, view.bounds.maxY + 300, "it did open")
         MarkdownExpansion.shared.set(key, open: false)
+    }
+
+    // MARK: - Queued messages
+
+    private func session() -> ConversationSession {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-follow-\(UUID().uuidString)")
+        return ConversationSession(
+            conversationId: "c-follow",
+            api: PhoenixAPI(
+                baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+            connectivity: ConnectivityMonitor())
+    }
+
+    private func queue(_ session: ConversationSession, _ count: Int, _ name: String = "queued") async {
+        for index in 0..<count { _ = await session.outbox.enqueue(text: "\(name) \(index)") }
+    }
+
+    func testWhatWasJustSentIsShownAlsoFarUp() async throws {
+        let session = session()
+        // Few enough that the reply is still on screen at the bottom: a lazy stack
+        // may drop what is not.
+        await queue(session, 3)
+        let view = try transcript(Model("Start."), session)
+        view.contentOffset.y -= 900
+        settle()
+        let place = view.contentOffset.y
+        await queue(session, 1, "sent")
+        settle()
+        XCTAssertGreaterThan(view.contentOffset.y, place + 700)
+        XCTAssertLessThan(below(view), 0)
+    }
+
+    func testNothingMovesWhenAQueuedMessageLeavesOrIsRetried() async throws {
+        let session = session()
+        await queue(session, 6)
+        let view = try transcript(Model("Start."), session)
+        view.contentOffset.y -= 900
+        settle()
+        let place = view.contentOffset.y
+        let ids = session.outbox.visibleEntries.map(\.localId)
+        session.outbox.markFailed(ids[0], error: "no")
+        session.outbox.retry(ids[0])
+        await session.outbox.dismiss(ids[5])
+        settle()
+        XCTAssertEqual(session.outbox.visibleEntries.count, 5)
+        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
+    }
+
+    /// The reply grows into the space below it, and then its end is kept in view. The
+    /// queued messages are pushed down, and are not scrolled to.
+    func testWithATallQueueTheReplysEndIsFollowedAndNotPassed() async throws {
+        let session = session()
+        await queue(session, 14)
+        let model = Model("Start.")
+        let view = try transcript(model, session)
+        for _ in 0..<80 where !below(view).isFinite || below(view) < -250 {
+            view.contentOffset.y -= 40
+            settle(0.03)
+        }
+        settle()
+        XCTAssertEqual(below(view), -250, accuracy: 60)
+        let place = view.contentOffset.y
+        grow(model, 1)
+        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "it grows into free space")
+        grow(model, 14)
+        XCTAssertGreaterThan(view.contentOffset.y, place + 20)
+        XCTAssertEqual(below(view), 0, accuracy: 25, "the bubble's end, not the queue's")
+    }
+
+    func testReadingTheQueueBelowTheReplyIsNotMoved() async throws {
+        let session = session()
+        await queue(session, 40)
+        let model = Model("Start.")
+        let view = try transcript(model, session)
+        // The bubble's end is above the top edge, and this is not the very bottom.
+        view.contentOffset.y -= 300
+        settle()
+        let place = view.contentOffset.y
+        grow(model, 4)
+        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
     }
 
     func testTheBottomStaysInViewWhenTheKeyboardTakesSpace() throws {

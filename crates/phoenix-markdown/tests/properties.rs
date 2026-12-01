@@ -410,6 +410,20 @@ fn a_note_nothing_refers_to_is_shown_where_it_stands() {
             &["t1", "[^a]: x", "z", "y"],
         ),
         ("[^a]: [^b]: x", &["[^a]:", "[^b]: x"]),
+        // A hidden definition refers to nothing.
+        (
+            "t[^a]\n\n[^a]: x\n\n[^a]: y[^b]\n\n[^b]: z",
+            &["t1", "[^b]: z", "x"],
+        ),
+        (
+            "t[^a]\n\n[^a]: x[^b]\n\n[^a]: y[^c]\n\n[^b]: z\n\n[^c]: w",
+            &["t1", "[^c]: w", "x2", "z"],
+        ),
+        ("> [^n]: a\n>\n> b", &["[^n]: a", "b"]),
+        (
+            "<details><summary>S</summary>\n\na\n\n[^n]: b\n\n</details>\n\nc",
+            &["S", "a", "[^n]: b", "c"],
+        ),
     ] {
         let expected: Vec<(Option<u32>, String)> = (0..)
             .map(Some)
