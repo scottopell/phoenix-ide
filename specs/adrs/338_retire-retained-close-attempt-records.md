@@ -1,0 +1,28 @@
+# ADR-338: Retire retained Close attempt records
+
+- **Status:** Proposed
+- **Date:** 2026-12-01
+- **Affects:** REQ-GR-015; the Close attempt schema
+
+## Context
+
+[ADR-300](300_close-is-a-rerunnable-inspect-then-retire-loop.md) removed the retained Close operation and left the existing tables as a separate migration decision. After the code that wrote those tables was deleted, triggers still consulted them: an attempt left in any phase but `completed` aborted archival, deletion, continuation and sub-agent admission, with no code able to complete it.
+
+REQ-GR-015 also required a mandatory Coordinator notification for each durably recorded Close cleanup failure. ADR-300 Close records no such failure; its result goes to the caller.
+
+## Options considered
+
+1. **Keep the tables and drop only the triggers.** Smallest change, but leaves a large schema with no writer and no reader.
+2. **Complete leftover attempts by data migration and keep everything.** The triggers would stay one stray row away from blocking a conversation again.
+3. **Drop the tables and their triggers, keeping unrelated rules of shared triggers.** Selected.
+
+## Decision
+
+Choose option 3. Triggers that also enforce other rules are recreated without the Close clause. Mandatory Close events already in the outbox are kept, without a reference to the dropped failure row, and new ones are rejected. The mandatory cleanup-failure clauses of REQ-GR-015 are withdrawn.
+
+## Consequences
+
+- **Positive:** No leftover Close row can block work, because none can exist.
+- **Negative:** Attempt history is deleted: inspection fingerprints, recorded losses, per-resource dispositions and timings. Outcome messages in the transcripts remain.
+- **Negative:** The change is one-way. Returning to a release that reads these tables requires a matching database restore offline, as [ADR-230](230_simplify-macos-deployment-to-candidate-migration-and-manual-recovery.md) already requires for a downgrade.
+- **Negative:** The Coordinator is no longer told of a Close cleanup failure it did not request.

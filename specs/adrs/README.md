@@ -68,6 +68,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [308](308_browser-launches-are-bound-to-their-owner.md) | Browser launches are bound to their owner | Accepted | REQ-BROWSER-000–001 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
+| [338](338_retire-retained-close-attempt-records.md) | Retire retained Close attempt records | Proposed | REQ-GR-015 |
 | [332](332_releases-support-only-apple-silicon-macs.md) | Releases support only Apple Silicon Macs | Accepted | REQ-DESKTOP-REL-002/004/005/010–014, REQ-PD-017 |
 | [313](313_task-approval-performs-no-git-operations.md) | Task approval performs no Git operations | Accepted; supersedes approval-time Git in 023 | REQ-PROJ-004/006, REQ-BED-028/046, REQ-TAT-003/006 |
 | [334](334_closed-conversations-are-never-unread.md) | Closed conversations are never unread | Accepted | REQ-CONV-027, REQ-API-001 |
