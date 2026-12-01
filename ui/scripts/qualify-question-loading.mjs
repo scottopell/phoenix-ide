@@ -107,6 +107,7 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
     if (p === '/api/telemetry/product-conversation-open' || p === '/api/telemetry/conversation-open' || p === '/api/telemetry/conversation-view') return route.fulfill({ status: 204, body: '' });
     if (p === '/api/product-conversations/events') return route.fulfill({ contentType: 'text/event-stream', body: ': synthetic aggregate stream\n\n' });
     if (p === '/api/product-conversations/question-product/read') return json({ state: 'read' });
+    if (p.endsWith('/proposals')) return json({ proposals: [] });
     if (p === '/api/auth/status') return json({ auth_required: false, authenticated: true });
     if (p === '/api/coordinator/questions' && route.request().method() === 'GET') { feedLoaded = true; return json(pendingQuestions); }
     if (/\/api\/coordinator\/questions\/[^/]+\/(answer|dismiss)$/.test(p) && route.request().method() === 'POST') {
@@ -135,7 +136,7 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
     if (p === '/api/conversation-reads/snapshot' && route.request().method() === 'POST') return json({ conversation, messages, agent_working: false, presentation_mode: 'idle', context_window_size: 128000 });
     if (p === '/api/conversation-reads/stream' && route.request().method() === 'GET') return route.fulfill({ contentType: 'text/event-stream', body: `event: init\ndata: ${JSON.stringify(init)}\n\n` });
     if (p === '/api/conversations' || p === '/api/conversations/archived') return json({ conversations: [] });
-    if (p === '/api/coordinator/watches' || p === '/api/coordinator/close-watches' || p === '/api/coordinator/bash/live' || p.endsWith('/reminders')) return json([]);
+    if (p === '/api/coordinator/watches' || p === '/api/coordinator/close-watches' || p === '/api/coordinator/bash/live' || p.endsWith('/reminders') || p.endsWith('/fork-proposals')) return json([]);
     if (p === '/api/product-conversations') return json({ product_conversations: [], coordinator: null });
     if (p === '/api/env') return json({ home_dir: '/tmp/question-qualification' });
     if (p === '/api/files/list' && route.request().method() === 'GET') return json({ items: [] });
