@@ -164,7 +164,7 @@ Close records no cleanup failure, so nothing produces a mandatory event and the 
 
 The persistence producer covers modern question request IDs, task-approval wait entry, and legacy question wait entry through the existing outbox. Identity-less entries allocate the occurrence ID in the state/outbox transaction; repeated identical pending state does not allocate another event, and historical enrollment does not replay it. No additional wait lifecycle table or scheduler is introduced.
 
-Lightweight successor-schema verification passes 23 tests, including inherited mandatory Close obligations and approval wait admission/unsubscribe fences. Rust regressions for identity-less entry/re-entry, restored state, historical enrollment, and nonterminal active turns are authored but await hosted execution. Actual dispatcher-to-subscriber resume and full restart/race acceptance remain open; task 46007 is not complete. Earlier standalone-seam counts above are historical evidence, not qualification of this extension.
+Rust regressions for identity-less entry/re-entry, restored state, historical enrollment, and nonterminal active turns are authored but await hosted execution. Actual dispatcher-to-subscriber resume and full restart/race acceptance remain open; task 46007 is not complete. Earlier standalone-seam counts above are historical evidence, not qualification of this extension.
 
 
 ## Local Coordinator home delivery

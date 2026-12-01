@@ -141,6 +141,9 @@ WHEN Phoenix starts
 THE SYSTEM SHALL perform no Close effects
 AND SHALL leave any worktree found at a retirement path for the next Close request
 
+THE SYSTEM SHALL keep no per-attempt Close record: attempts, runs, inspections, losses, retirement evidence, cleanup plans and cleanup failures are not retained, and data recorded for them is retired without conversion
+AND SHALL NOT track or delete an on-disk quarantine directory left by such a record
+
 **Rationale:** Every Close effect is idempotent: stopping a stopped process, retiring an absent tmux server and deleting an absent directory are no-ops. A Close that always starts from current state therefore cannot repeat a completed effect, without any record of which effects completed.
 
 ---

@@ -5,6 +5,8 @@ use phoenix_core::domain::sm_state::{ContinuationSummaryRequest, ConvState};
 use super::{run_pending_migrations, run_through_for_test};
 use crate::{Database, RerunnableCloseFinish};
 
+const MIGRATION: &str = include_str!("drop_close_attempts.sql");
+
 const PHASES: [&str; 5] = [
     "awaiting_blocker_resolution",
     "settling_active_work",
@@ -110,19 +112,39 @@ async fn unfinished_attempt_aborts_archival_before_196() {
 
 #[tokio::test]
 async fn no_schema_object_mentions_the_dropped_tables() {
+    let names = |keyword: &str| -> Vec<&'static str> {
+        MIGRATION
+            .lines()
+            .filter_map(|line| line.strip_prefix(keyword))
+            .map(|rest| rest.trim_matches([' ', ';']))
+            .map(|rest| rest.split_whitespace().next().unwrap())
+            .collect()
+    };
+    let recreated = names("CREATE TRIGGER ");
+    let gone_triggers: Vec<_> = names("DROP TRIGGER ")
+        .into_iter()
+        .filter(|name| !recreated.contains(name))
+        .collect();
+    let gone_relations = [names("DROP TABLE "), names("DROP VIEW ")].concat();
+    assert_eq!((gone_triggers.len(), gone_relations.len()), (197, 40));
     for phase in PHASES {
         let db = migrated(phase).await;
-        let left: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_schema
-             WHERE name GLOB 'close_*' OR name GLOB 'native_close_*'
-                OR sql LIKE '%close\\_obligations%' ESCAPE '\\'
-                OR sql LIKE '%close\\_attempt\\_%' ESCAPE '\\'
-                OR sql LIKE '%REFERENCES close\\_%' ESCAPE '\\'
-                OR sql LIKE '%native\\_close\\_%' ESCAPE '\\'",
-        )
-        .fetch_all(db.pool())
-        .await
-        .unwrap();
+        let schema: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        let left: Vec<String> = schema
+            .into_iter()
+            .filter(|(name, sql)| {
+                gone_triggers.contains(&name.as_str())
+                    || gone_relations.contains(&name.as_str())
+                    || sql
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| gone_relations.contains(&word))
+            })
+            .map(|(name, _)| name)
+            .collect();
         assert_eq!(left, Vec::<String>::new());
         assert!(sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(db.pool())

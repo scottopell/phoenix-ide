@@ -31,6 +31,8 @@ mod question_resolutions;
 mod retire_commission_review;
 mod settle_historical_continuation;
 
+mod drop_close_attempts;
+
 #[cfg(test)]
 mod drop_close_attempts_tests;
 
@@ -12636,6 +12638,9 @@ async fn apply_migration_body(
         sqlx::query("PRAGMA defer_foreign_keys = ON")
             .execute(&mut **tx)
             .await?;
+    }
+    if migration.version == 196 {
+        drop_close_attempts::log_recorded_leftovers(tx).await?;
     }
     if migration.version == 113 {
         let backfill = settle_historical_continuation::run(tx);
