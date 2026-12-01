@@ -27,9 +27,13 @@ Option 2. The transaction that records the terminal reads the child's newest ass
 message and, when it carries exactly the accepted submission, writes the receipt startup
 repair would have written, with the same identity. It does not compare
 clocks: the message is read under the write lock, so it is the one being accepted. The
-runtime allocates the receipt's sequence only when it is about to be inserted, publishes
-it, and fills that sequence if the transaction then fails, so a client never waits for a
-number nothing uses.
+runtime allocates the receipt's sequence only when it is about to be inserted and
+publishes it. If the transaction then fails, the attempt is retried under another number
+and an update that changes nothing uses the first, so a client neither waits for a number
+nothing uses nor shows a failure that is not final. Every failed attempt that took a
+number needs one of these, because holding the number open would stall every event after
+it. An unclassified commit passes nothing on: it may be the receipt, and the runtime
+stops.
 
 ## Consequences
 

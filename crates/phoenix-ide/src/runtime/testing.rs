@@ -827,6 +827,7 @@ pub struct InMemoryStorage {
     tool_round_persist_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     tool_round_persist_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     fail_sub_agent_acceptance_once: Mutex<bool>,
+    fail_sub_agent_terminal_after_allocation: Mutex<Option<String>>,
     fail_sub_agent_backstop: AtomicBool,
     unclassified_sub_agent_summary: AtomicBool,
     fail_message_add: Mutex<bool>,
@@ -1010,6 +1011,7 @@ impl InMemoryStorage {
             tool_round_persist_started: Mutex::new(None),
             tool_round_persist_release: Mutex::new(None),
             fail_sub_agent_acceptance_once: Mutex::new(false),
+            fail_sub_agent_terminal_after_allocation: Mutex::new(None),
             fail_sub_agent_backstop: AtomicBool::new(false),
             unclassified_sub_agent_summary: AtomicBool::new(false),
             fail_message_add: Mutex::new(false),
@@ -1105,6 +1107,14 @@ impl InMemoryStorage {
 
     pub fn set_fail_steering_load(&self, fail: bool) {
         self.fail_steering_load.store(fail, Ordering::SeqCst);
+    }
+
+    /// The next terminal allocates its receipt's sequence, then fails with `error`.
+    pub fn fail_sub_agent_terminal_after_allocation(&self, error: &str) {
+        *self
+            .fail_sub_agent_terminal_after_allocation
+            .lock()
+            .unwrap() = Some(error.to_string());
     }
 
     pub fn fail_sub_agent_acceptance_once(&self) {
@@ -2611,8 +2621,17 @@ impl StateStore for InMemoryStorage {
         state_updated_at: chrono::DateTime<chrono::Utc>,
         cause: phoenix_db::SubAgentTerminalCause,
         terminal_at: chrono::DateTime<chrono::Utc>,
-        _allocate_sequence: phoenix_db::ReceiptSequence<'_>,
+        allocate_sequence: phoenix_db::ReceiptSequence<'_>,
     ) -> Result<Option<crate::db::Message>, String> {
+        let failure = self
+            .fail_sub_agent_terminal_after_allocation
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(error) = failure {
+            allocate_sequence();
+            return Err(error);
+        }
         self.update_state(conv_id, state, state_updated_at).await?;
         self.sub_agent_terminals
             .lock()

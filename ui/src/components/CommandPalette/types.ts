@@ -39,6 +39,7 @@ export type PaletteEvent =
   | { type: 'SEARCH_WARMING'; message: string }
   | { type: 'SEARCH_ERROR'; message: string }
   | { type: 'SET_RESULTS'; results: PaletteItem[] }
+  | { type: 'REPLACE_SOURCE_RESULTS'; sourceId: string; results: PaletteItem[]; hoverIndex: number | null }
   | { type: 'SELECT_NEXT' }
   | { type: 'SELECT_PREV' }
   | { type: 'CONFIRM' };

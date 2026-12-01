@@ -5920,14 +5920,17 @@ where
             }
             Ok(None) => debug_assert_eq!(allocated, 0),
             Err(error) => {
-                if allocated > 0 {
+                // An unclassified commit may have used the number for the receipt, and
+                // the runtime stops. Otherwise nothing holds it, and the attempt is
+                // retried under another; an update that changes nothing passes it on
+                // without showing a failure that is not final.
+                if allocated > 0 && !error.starts_with("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED:") {
                     let _ = self
                         .broadcast_tx
-                        .send_reserved_seq(allocated, |sequence_id| SseEvent::Error {
+                        .admitted_publication(admitted)
+                        .reserved_event(allocated, |sequence_id| SseEvent::ConversationUpdate {
                             sequence_id,
-                            error: crate::runtime::user_facing_error::UserFacingError::with_action(
-                                "record the sub-agent's submission",
-                            ),
+                            update: crate::runtime::ConversationMetadataUpdate::default(),
                         });
                 }
                 return Err(error);
@@ -28485,40 +28488,89 @@ mod steer_drain_detector_tests {
     }
 
     #[tokio::test]
-    async fn a_failed_then_retried_submission_leaves_no_sequence_gap() {
-        let (db, mut child, mut events, mut parent) = receipt_child().await;
-        sqlx::query(
-            "CREATE TRIGGER refuse_receipt BEFORE INSERT ON messages
-             WHEN NEW.message_type = 'tool' BEGIN SELECT RAISE(ABORT, 'refused'); END",
-        )
-        .execute(db.pool())
-        .await
-        .unwrap();
-        let _ = child.process_event(submit_result_event("done")).await;
-        assert!(parent.try_recv().is_err());
-        assert!(child.terminal_transition_retry.is_some());
-        sqlx::query("DROP TRIGGER refuse_receipt")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        child.retry_terminal_transition().await;
-        let state = ConvState::Completed {
-            result: "done".into(),
-        };
-        let seen = assert_terminal_reaches_a_contiguous_client("retry", &mut events, &state);
-        assert_eq!(
-            seen.iter()
-                .filter(|event| matches!(event, SseEvent::Error { .. }))
-                .count(),
-            1,
-            "the failed attempt fills the number it took"
-        );
-        let rows = db.get_messages("child").await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(matches!(
-            parent.try_recv(),
-            Ok(Event::SubAgentResult { .. })
-        ));
+    async fn failed_then_retried_submissions_leave_no_sequence_gap() {
+        // An insert refused at once, and a commit refused by a deferred foreign key.
+        for refuse in [
+            "SELECT RAISE(ABORT, 'refused')",
+            "INSERT INTO refused_commit VALUES ('absent')",
+        ] {
+            let (db, mut child, mut events, mut parent) = receipt_child().await;
+            for sql in [
+                "CREATE TABLE refused_commit(
+                     id TEXT REFERENCES conversations(id) DEFERRABLE INITIALLY DEFERRED
+                 )"
+                .to_string(),
+                format!(
+                    "CREATE TRIGGER refuse_receipt BEFORE INSERT ON messages
+                     WHEN NEW.message_type = 'tool' BEGIN {refuse}; END"
+                ),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+            }
+            let _ = child.process_event(submit_result_event("done")).await;
+            child.retry_terminal_transition().await;
+            assert!(parent.try_recv().is_err(), "{refuse}");
+            assert!(child.terminal_transition_retry.is_some(), "{refuse}");
+            assert!(!child.fatal_local_authority_fence.is_closed(), "{refuse}");
+            sqlx::query("DROP TRIGGER refuse_receipt")
+                .execute(db.pool())
+                .await
+                .unwrap();
+            child.retry_terminal_transition().await;
+            let state = ConvState::Completed {
+                result: "done".into(),
+            };
+            let seen = assert_terminal_reaches_a_contiguous_client(refuse, &mut events, &state);
+            assert_eq!(
+                seen.iter()
+                    .filter(|event| matches!(event, SseEvent::ConversationUpdate { .. }))
+                    .count(),
+                2,
+                "{refuse}: each failed attempt passes on the number it took"
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|event| matches!(event, SseEvent::Error { .. })),
+                "{refuse}"
+            );
+            let rows = db.get_messages("child").await.unwrap();
+            assert_eq!(rows.len(), 2, "{refuse}");
+            assert!(
+                matches!(parent.try_recv(), Ok(Event::SubAgentResult { .. })),
+                "{refuse}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclassified_terminal_does_not_reuse_the_receipts_sequence_number() {
+        for (error, fillers) in [
+            ("ordinary failure", 1),
+            ("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: commit", 0),
+        ] {
+            let (mut child, storage) = build_runtime_with_state_and_queue(
+                "unclassified-child",
+                ConvState::LlmRequesting { attempt: 1 },
+                vec![],
+            );
+            child.context.is_sub_agent = true;
+            storage.fail_sub_agent_terminal_after_allocation(error);
+            let mut events = child.broadcast_tx.subscribe();
+            assert!(child
+                .process_event(submit_result_event("done"))
+                .await
+                .is_err());
+            let mut updates = 0;
+            while let Ok(event) = events.try_recv() {
+                updates += usize::from(matches!(event, SseEvent::ConversationUpdate { .. }));
+                assert!(!matches!(event, SseEvent::Error { .. }), "{error}");
+            }
+            assert_eq!(updates, fillers, "{error}");
+        }
     }
 
     #[tokio::test]
