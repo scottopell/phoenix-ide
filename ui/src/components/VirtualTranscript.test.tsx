@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
+import { Profiler, StrictMode, useCallback, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
 import { initialTranscriptPositioningState, reduceTranscriptPositioning, transcriptPositioningCommandKey, type TranscriptPositioningInput, type TranscriptPositioningEvent } from '../conversation/transcriptPositioning';
 import type { HistoryScrollCommand } from '../conversation/historyExpansion';
 
@@ -2582,5 +2582,81 @@ describe('VirtualTranscript', () => {
     expect(renderCalls.mock.calls.length).toBe(callsAfterBoundary);
     expect(ranges.length).toBeGreaterThan(rangesBeforeSameRangeScroll);
     expect(ranges.at(-1)?.viewportTop).toBe(10);
+  });
+
+  describe('rows follow the viewport when something recomputes before the scroll event', () => {
+    const items = makeItems(60, 20);
+    const getKey = (item: TestItem) => item.id;
+    const mount = (props: Partial<Parameters<typeof VirtualTranscript<TestItem>>[0]> = {}, onRender: () => void = () => {}) => {
+      const ref = { current: null as VirtualTranscriptHandle | null };
+      const view = (extra: typeof props = {}) => <Profiler id="list" onRender={onRender}><VirtualTranscript ref={ref} ariaLabel="Transcript" items={items} getKey={getKey}
+        estimatedExtent={20} overscan={20} initialTail={false} renderItem={renderRow} {...props} {...extra} /></Profiler>;
+      const { rerender } = render(view());
+      return { ref, scroller: document.querySelector<HTMLElement>('.virtual-transcript')!, rerender: (extra: typeof props) => rerender(view(extra)) };
+    };
+    const readers: [string, (handle: VirtualTranscriptHandle) => void][] = [
+      ['interruptPosition', (handle) => handle.interruptPosition()],
+      ['physicalSnapshot', (handle) => { handle.physicalSnapshot(); }],
+      ['measureOffsetForIndex', (handle) => { handle.measureOffsetForIndex(5); }],
+    ];
+
+    it.each(readers)('%s', (_name, read) => {
+      const { ref, scroller } = mount();
+      for (const top of [600, 1_000, 200]) {
+        scroller.scrollTop = top;
+        act(() => read(ref.current!));
+        fireEvent.scroll(scroller);
+        expect(rowIndexes()).toContain(top / 20);
+        expect(rowIndexes()).toContain(top / 20 + 4);
+      }
+    });
+
+    it.each(readers)('%s when the scroll is the echo of its own write', (_name, read) => {
+      const { ref, scroller } = mount();
+      // Measured beforehand, so that mounting row 36 does not settle the jump again.
+      scroller.scrollTop = 660;
+      fireEvent.scroll(scroller);
+      act(() => ref.current!.scrollToIndex(30, 'start'));
+      expect(rowIndexes()).not.toContain(36);
+      scroller.scrollTop = 601;
+      expect(ref.current!.isProgrammaticScroll(601)).toBe(true);
+      act(() => read(ref.current!));
+      fireEvent.scroll(scroller);
+      expect(rowIndexes()).toContain(36);
+    });
+
+    it('withdrawn positioning authority', () => {
+      const { ref, scroller, rerender } = mount({ positioningAuthority: { kind: 'command', commandKey: 'a' } });
+      act(() => ref.current!.scrollToOwnedIndex('a', 10, 'start'));
+      scroller.scrollTop = 800;
+      rerender({ positioningAuthority: { kind: 'command', commandKey: 'b' } });
+      expect(rowIndexes()).toContain(40);
+      scroller.scrollTop = 400;
+      fireEvent.scroll(scroller);
+      expect(rowIndexes()).toContain(20);
+    });
+
+    it('a taller viewport', () => {
+      const { ref, scroller } = mount();
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 300 });
+      act(() => { ref.current!.physicalSnapshot(); });
+      act(() => resizeObservers.at(-1)!.triggerEntries([[scroller, 300]]));
+      expect(rowIndexes()).toContain(14);
+    });
+
+    it('renders nothing again while the rows on screen stay right', () => {
+      let renders = 0;
+      const { ref, scroller } = mount({ overscan: 200 }, () => { renders += 1; });
+      scroller.scrollTop = 4;
+      fireEvent.scroll(scroller);
+      expect(renders).toBeGreaterThan(0);
+      const before = [renders, rowIndexes().join()];
+      for (const top of [5, 8, 11, 14]) {
+        scroller.scrollTop = top;
+        act(() => ref.current!.interruptPosition());
+        fireEvent.scroll(scroller);
+      }
+      expect([renders, rowIndexes().join()]).toEqual(before);
+    });
   });
 });

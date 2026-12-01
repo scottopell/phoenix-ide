@@ -125,6 +125,16 @@ type PositionOwner = { kind: 'unowned' }
   | { kind: 'command'; commandKey: string }
   | { kind: 'settled'; commandKey: string; viewKey: string | null };
 
+/** Everything a render takes from the store, besides the items. */
+interface RenderedGeometry {
+  startIndex: number;
+  endIndex: number;
+  topSpacer: number;
+  bottomSpacer: number;
+  totalExtent: number;
+  pinned: boolean;
+}
+
 interface PhysicalStore<T> {
   items: readonly T[];
   keys: string[];
@@ -159,6 +169,8 @@ interface PhysicalStore<T> {
     selector: VirtualTranscriptTarget | undefined;
   } | null;
   pinned: boolean;
+  /** What React last put on screen; null before the first commit. */
+  committed: RenderedGeometry | null;
   revision: number;
   /** Physical-minus-layout offset of the rendered block, rendered through
    *  the top spacer (mid-scroll anchor compensation, REQ-VT-004). */
@@ -419,6 +431,29 @@ function computeRange<T>(store: PhysicalStore<T>): TranscriptRange | null {
   });
 }
 
+function renderedGeometry<T>(store: PhysicalStore<T>): RenderedGeometry {
+  const { range, pinned } = store;
+  const totalExtent = totalPhysicalExtent(store);
+  const rowsEnd = (range && itemPhysicalEnd(store, range.endIndex)) ?? store.headerExtent;
+  return {
+    startIndex: range?.startIndex ?? -1,
+    endIndex: range?.endIndex ?? -1,
+    topSpacer: range ? Math.max(0, (store.layout.itemAt(range.startIndex)?.offset ?? 0) + store.drift) : 0,
+    bottomSpacer: Math.max(0, totalExtent - rowsEnd),
+    totalExtent,
+    pinned,
+  };
+}
+
+/** Whether the screen shows something else than the store now holds. A handler
+ *  that asks whether to publish must ask this, not whether its own recompute
+ *  changed the store: another one may already have changed it unpublished. */
+function commitIsStale<T>(store: PhysicalStore<T>): boolean {
+  const { committed } = store;
+  const next = renderedGeometry(store);
+  return committed === null || (Object.keys(next) as (keyof RenderedGeometry)[]).some((key) => next[key] !== committed[key]);
+}
+
 function setScrollerScrollTop<T>(store: PhysicalStore<T>, nextTop: number): boolean {
   if (retireUnauthorizedPosition(store)) return false;
   const scroller = store.scroller;
@@ -642,17 +677,10 @@ function applyAnchor<T>(store: PhysicalStore<T>, anchor: PhysicalAnchor | null):
   return effectiveAnchor;
 }
 
-function recomputeViewport<T>(store: PhysicalStore<T>): { rangeChanged: boolean; pinnedChanged: boolean } {
-  const prevRange = store.range;
-  const prevPinned = store.pinned;
-  const nextRange = computeRange(store);
-  const nextPinned = computePinned(store);
-  const rangeChanged = prevRange?.startIndex !== nextRange?.startIndex || prevRange?.endIndex !== nextRange?.endIndex;
-  const pinnedChanged = prevPinned !== nextPinned;
-  store.range = nextRange;
-  store.pinned = nextPinned;
+function recomputeViewport<T>(store: PhysicalStore<T>): void {
+  store.range = computeRange(store);
+  store.pinned = computePinned(store);
   store.revision += 1;
-  return { rangeChanged, pinnedChanged };
 }
 
 function recompute<T>(store: PhysicalStore<T>): void {
@@ -761,7 +789,7 @@ function handleResizeEntries<T>({ store, publish }: StorePublisher<T>, entries: 
     setScrollerScrollTop(store, store.pendingScrollTop);
   }
 
-  if (viewportChanged || revealed) {
+  if (viewportChanged || revealed || commitIsStale(store)) {
     if (viewportChanged && wasPinned && (store.tailFollowAllowed || store.scroller?.classList.contains('reaction-dock-reserved'))) {
       setScrollerScrollTop(store, totalPhysicalExtent(store));
     }
@@ -816,6 +844,7 @@ function createStore<T>(props: VirtualTranscriptProps<T>): PhysicalStore<T> {
     positioningViewKey: props.positioningViewKey ?? null,
     pendingTarget: null,
     pinned: true,
+    committed: null,
     revision: 0,
     drift: 0,
     lastScrollAtMs: Number.NEGATIVE_INFINITY,
@@ -1107,8 +1136,12 @@ function VirtualTranscriptInner<T>(
     onRangeChange?.(buildPhysicalSnapshot(store));
   }, [onRangeChange, store, store.range, store.revision]);
 
-  const totalExtent = totalPhysicalExtent(store);
-  const pinned = store.pinned;
+  const geometry = renderedGeometry(store);
+  const { totalExtent, pinned, topSpacer, bottomSpacer } = geometry;
+
+  useLayoutEffect(() => {
+    store.committed = geometry;
+  });
 
   useLayoutEffect(() => {
     onTotalExtentChange?.(totalExtent);
@@ -1244,8 +1277,8 @@ function VirtualTranscriptInner<T>(
     if (isProgrammaticScrollTop(current, current.scroller.scrollTop)) {
       current.viewportTop = current.scroller.scrollTop;
       if (current.preservedViewport) current.preservedViewport.top = current.viewportTop;
-      const { rangeChanged, pinnedChanged } = recomputeViewport(current);
-      if (rangeChanged || pinnedChanged || current.pendingScrollTop !== null) {
+      recomputeViewport(current);
+      if (commitIsStale(current) || current.pendingScrollTop !== null) {
         publish();
       } else {
         lastNotifiedRangeRevisionRef.current = current.revision;
@@ -1259,8 +1292,8 @@ function VirtualTranscriptInner<T>(
     if (current.preservedViewport) current.preservedViewport.top = current.viewportTop;
     current.viewportExtent = viewportExtentForScroller(current.scroller);
     current.activeAnchor = captureTopAnchor(current);
-    const { rangeChanged, pinnedChanged } = recomputeViewport(current);
-    if (rangeChanged || pinnedChanged || current.pendingScrollTop !== null) {
+    recomputeViewport(current);
+    if (commitIsStale(current) || current.pendingScrollTop !== null) {
       publish();
     } else {
       lastNotifiedRangeRevisionRef.current = current.revision;
@@ -1321,13 +1354,6 @@ function VirtualTranscriptInner<T>(
   const visibleItems = range
     ? items.slice(range.startIndex, range.endIndex + 1)
     : [];
-  const topSpacer = range
-    ? Math.max(0, (store.layout.itemAt(range.startIndex)?.offset ?? 0) + store.drift)
-    : 0;
-  const rangePhysicalEnd = range ? itemPhysicalEnd(store, range.endIndex) ?? store.headerExtent : store.headerExtent;
-  const bottomSpacer = range
-    ? Math.max(0, totalPhysicalExtent(store) - rangePhysicalEnd)
-    : Math.max(0, totalPhysicalExtent(store) - store.headerExtent);
   const rootClassName = className ? `virtual-transcript ${className}` : 'virtual-transcript';
 
   // tabIndex: keys scroll the nearest scrollable ancestor of the focused
