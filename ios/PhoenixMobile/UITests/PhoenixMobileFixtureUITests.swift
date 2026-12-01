@@ -193,11 +193,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         field.tap()
         element("fixture.shrink").tap()
         let card = app.scrollViews.containing(.any, identifier: "state.questionCard").firstMatch
+        var frames = (field: CGRect.zero, card: CGRect.zero)
         XCTAssertTrue(eventually {
-            card.frame.height <= 131
-                && field.frame.minY >= card.frame.minY - 1
-                && field.frame.maxY <= card.frame.maxY + 1
-        }, "field \(field.frame) card \(card.frame)")
+            let cardFrame = card.frame
+            frames = (field.frame, cardFrame)
+            return frames.card.height <= 131
+                && frames.field.minY >= frames.card.minY - 1
+                && frames.field.maxY <= frames.card.maxY + 1
+        }, "field \(frames.field) card \(frames.card)")
     }
 
     func testExpandedPlanAtTheLargestSizeScrollsToItsControls() {
@@ -306,10 +309,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }, "\(cardHeights())", file: file, line: line)
     }
 
-    private func eventually(_ condition: @escaping () -> Bool) -> Bool {
-        let expectation = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in condition() }, object: nil)
-        return XCTWaiter().wait(for: [expectation], timeout: 5) == .completed
+    /// Asks again for five seconds. An answer that is being read when they end is
+    /// still taken: a slow machine can need that long to read a few frames once.
+    private func eventually(_ condition: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(5)
+        repeat {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        } while Date() < end
+        return condition()
     }
 
     private static let largestSize = "UICTContentSizeCategoryAccessibilityXXXL"

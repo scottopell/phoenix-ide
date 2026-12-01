@@ -30,7 +30,7 @@
   color: var(--accent-green);
 }
 
-.task-approval-context-cue--new-conversation .task-approval-context-cue__recommendation {
+.task-approval-context-cue--compact .task-approval-context-cue__recommendation {
   color: var(--accent-yellow);
 }
 

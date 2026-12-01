@@ -688,17 +688,12 @@ pub enum Event {
     /// Matches the `TaskApprovalDecided(conversation, decision)` trigger in
     /// `specs/bedrock/bedrock.allium` (the surface's `provides:` block plus
     /// the four `UserApprovesTaskCurrentConversation` /
-    /// `UserApprovesTaskFreshWorkConversation` / `UserProvidesFeedback` /
+    /// `UserApprovesTaskCompactAndContinue` / `UserProvidesFeedback` /
     /// `UserRejectsTask` rules). The HTTP wire type `TaskApprovalResponse`
     /// in `api/types.rs` is unrelated — it's the response body, not the
     /// lifecycle event.
     TaskApprovalDecided {
         outcome: TaskApprovalOutcome,
-    },
-    /// Internal completion event emitted after fresh task approval creates the
-    /// successor Work conversation.
-    TaskHandoffComplete {
-        successor_conv_id: String,
     },
 
     // Ask user question events (REQ-AUQ-001)
@@ -827,7 +822,6 @@ impl Event {
             Event::ContinuationError { .. } => "ContinuationError",
             Event::UserTriggerContinuation { .. } => "UserTriggerContinuation",
             Event::TaskApprovalDecided { .. } => "TaskApprovalDecided",
-            Event::TaskHandoffComplete { .. } => "TaskHandoffComplete",
             Event::UserQuestionResponse { .. } => "UserQuestionResponse",
             Event::UserQuestionDismissed { .. } => "UserQuestionDismissed",
             Event::DismissError => "DismissError",
@@ -977,9 +971,6 @@ pub struct QuestionAnswerSource {
 pub enum ParentOnlyEvent {
     TaskApprovalDecided {
         outcome: TaskApprovalOutcome,
-    },
-    TaskHandoffComplete {
-        successor_conv_id: String,
     },
     UserQuestionResponse {
         source: Option<QuestionAnswerSource>,
@@ -1245,11 +1236,6 @@ impl TryFrom<Event> for ParentEvent {
                     outcome,
                 }))
             }
-            Event::TaskHandoffComplete { successor_conv_id } => {
-                Ok(ParentEvent::Parent(ParentOnlyEvent::TaskHandoffComplete {
-                    successor_conv_id,
-                }))
-            }
             Event::UserQuestionResponse {
                 source,
                 request_id,
@@ -1481,7 +1467,6 @@ impl TryFrom<Event> for SubAgentEvent {
             // against firing for sub-agents.
             Event::ToolRoundComplete { .. }
             | Event::TaskApprovalDecided { .. }
-            | Event::TaskHandoffComplete { .. }
             | Event::UserQuestionResponse { .. }
             | Event::UserQuestionDismissed { .. }
             | Event::DismissError
@@ -1536,7 +1521,6 @@ impl ParentEvent {
             ParentEvent::Core(e) => e.variant_name(),
             ParentEvent::Parent(e) => match e {
                 ParentOnlyEvent::TaskApprovalDecided { .. } => "TaskApprovalDecided",
-                ParentOnlyEvent::TaskHandoffComplete { .. } => "TaskHandoffComplete",
                 ParentOnlyEvent::UserQuestionResponse { .. } => "UserQuestionResponse",
                 ParentOnlyEvent::UserQuestionDismissed { .. } => "UserQuestionDismissed",
                 ParentOnlyEvent::DismissError => "DismissError",
@@ -1569,7 +1553,7 @@ mod spec_runtime_name_alignment_tests {
     use crate::domain::sm_state::TaskApprovalOutcome;
 
     /// Lock the event variant name to the spec trigger name. The four
-    /// `UserApprovesTaskCurrentConversation` / `UserApprovesTaskFreshWorkConversation`
+    /// `UserApprovesTaskCurrentConversation` / `UserApprovesTaskCompactAndContinue`
     /// / `UserProvidesFeedback` / `UserRejectsTask` rules in
     /// `specs/bedrock/bedrock.allium` subscribe to
     /// `TaskApprovalDecided(conversation, decision)`; the bedrock + auth

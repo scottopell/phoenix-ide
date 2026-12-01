@@ -903,3 +903,5 @@ THE SYSTEM SHALL show it as read without opening it
 
 Read state SHALL be stored by the server per ProductConversation so every client sees the same state and continuation does not reset it. A conversation whose latest message is user-authored SHALL NOT be unread solely because of that message. The list SHALL distinguish an explicit unread mark from new activity.
 
+A closed conversation SHALL never be shown as unread or offer to be marked unread.
+

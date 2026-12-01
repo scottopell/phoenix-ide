@@ -93,20 +93,31 @@ Components), and XcodeGen (`brew install xcodegen`). Once the checkout has
 `scripts/build-ios-markdown.sh`, also rustup with the two iOS targets: the script
 prints the command when one is missing.
 
-Then, with the Apple account signed in under Xcode → Settings → Accounts, from a clean
-checkout of `main` (this checks neither CI nor `main`; that is on you):
+Then, with the Apple account signed in under Xcode → Settings → Accounts, Xcode opened
+once since the Mac started, and `gh` signed in, from a clean checkout of the head of
+`main`:
 
 ```bash
-python3 scripts/ios_release.py archive /tmp/PhoenixMobile.xcarchive
+APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py local upload
 ```
 
-```bash
-APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py validate /tmp/PhoenixMobile.xcarchive
-```
+It requires the head of `main` and a passing iOS CI run for the same sources, and builds
+from a new checkout of that commit, so this one can change meanwhile. It runs the unit
+and fixture UI tests on a simulator it creates and deletes, which needs the simulator of
+Xcode's iOS SDK installed, then archives, checks, signs, checks again and uploads. The
+archive stays in `~/Library/Developer/PhoenixReleases`, and a failure to sign or upload it
+prints the command that goes on from there. Nothing deletes these archives: they
+accumulate until you do. `local validate` stops before the
+upload. App Store Connect's "What to Test" is typed there, not uploaded; this prints a
+draft from the commits since the last build:
 
 ```bash
-APPLE_TEAM_ID=<team id> python3 scripts/ios_release.py upload /tmp/PhoenixMobile.xcarchive
+python3 scripts/ios_release.py notes <commit of the last build>
 ```
+
+The archive check accepts one plain app. Adding a resource bundle, a storyboard, or a deployment
+target that makes Xcode embed a Swift compatibility dylib, will be refused by name until
+the check allows it.
 
 `validate` uploads nothing, but it reaches Apple: it may create a certificate and
 profile in the account, and Xcode may write a certificate's **private key to your login

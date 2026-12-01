@@ -778,6 +778,13 @@ final class AppModel {
     private(set) var nudgeAuthorizationHint: String?
     /// Set by a notification tap; the list view navigates and clears it.
     var pendingOpenConversationId: String?
+    /// How often a notification tap opened each conversation: a view that stays
+    /// on screen through one learns of it here.
+    private(set) var notificationOpens: [String: Int] = [:]
+
+    func noteNotificationOpen(_ conversationId: String) {
+        notificationOpens[conversationId, default: 0] += 1
+    }
 
     func resolvedNavigationConversationId(
         aggregateId: String?,
@@ -1095,6 +1102,32 @@ final class AppModel {
             return false
         }
         return true
+    }
+
+    /// Advance the read cursor of the conversation whose row is on screen.
+    /// Conversation payloads carry no ProductConversation identity, and the
+    /// server advances through the latest message of the newest row. So each
+    /// attempt fetches the list, and sends only if it names this row as that
+    /// one and the caller cancelled nothing and still shows its latest message.
+    func advanceRead(
+        viewing rowId: String,
+        advance: ProductConversationReadAdvance,
+        showsLatest: @MainActor () -> Bool
+    ) async {
+        guard let api, connectivity.isOnline else { return }
+        let startedGeneration = apiGeneration
+        guard let page = try? await api.listConversationPage() else { return }
+        let identity: String?
+        if rowId == coordinatorConversationId {
+            // Its list entry names no row.
+            guard let head = try? await api.getCoordinatorProjection(), head.id == rowId else { return }
+            identity = page.coordinator?.product_conversation_id
+        } else {
+            identity = page.conversations.first { $0.transcriptRowIdentity == rowId }?.serverIdentity
+        }
+        guard let identity, !Task.isCancelled, apiGeneration == startedGeneration, showsLatest()
+        else { return }
+        await advanceRead(productConversationId: identity, advance: advance)
     }
 
     /// Advance the server read cursor for a conversation the user is looking
