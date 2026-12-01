@@ -285,6 +285,16 @@ HOSTILE = {
     "a library as the executable": in_app("PhoenixMobile", binary(file_type=6)),
     "an x86 executable": in_app("PhoenixMobile", binary(cpu=0x01000007)),
     "a fat executable": in_app("PhoenixMobile", bytes.fromhex("cafebabe") + b"\0" * 64),
+    "entitlements behind a NUL in the section name": in_app(
+        "PhoenixMobile", binary(commands=[segment("__entitlements\0x")])),
+    "wrapped bitcode": in_app("data.bin", bytes.fromhex("dec0170b") + b"\0" * 16),
+    "raw bitcode": in_app("data.bin", bytes.fromhex("4243c0de") + b"\0" * 16),
+    "a nested Info.plist": in_app("folder/Info.plist"),
+    "a platform Info.plist": in_app("Info-iphoneos.plist"),
+    "a device Info.plist": in_app("Info~ipad.plist"),
+    "a platform bundle ID": edited(APP_INFO, lambda info: info.update({"CFBundleIdentifier-iphoneos": "com.example"})),
+    "a device bundle ID": edited(APP_INFO, lambda info: info.update({"CFBundleIdentifier~ipad": "com.example"})),
+    "a platform executable": edited(APP_INFO, lambda info: info.update({"CFBundleExecutable-iphoneos": "Other"})),
     "a truncated executable": in_app("PhoenixMobile", binary(commands=[SIGNATURE])[:34]),
     "an endless load command": in_app("PhoenixMobile", binary(commands=[struct.pack("<2I", 1, 0)])),
 }
@@ -315,7 +325,8 @@ class ArchiveTests(unittest.TestCase):
     def test_building_checks_the_real_archive(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "PhoenixMobile.xcarchive"
-            with mock.patch.object(release, "run"), mock.patch.object(release, "check_app"), \
+            with mock.patch.object(release, "run"), mock.patch.object(release, "xcodebuild"), \
+                    mock.patch.object(release, "check_app"), \
                     mock.patch.object(release, "check_archive") as check, mock.patch("builtins.print"):
                 release.archive(path)
             self.assertEqual(check.call_args.args[0], path)
@@ -360,7 +371,7 @@ class SigningTests(unittest.TestCase):
             if len(modes) == 2:
                 raise release.ReleaseError("export failed")
 
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(release, "run", run):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(release, "xcodebuild", run):
             arguments = (Path("a.xcarchive"), TEAM, list(KEY.values()), "export", Path(directory))
             release.export(*arguments)
             self.assertFalse((Path(directory) / "key.p8").exists())
@@ -438,6 +449,97 @@ class SigningTests(unittest.TestCase):
         ):
             with self.subTest(details):
                 self.assertTrue(release.signature_problems(good, details, TEAM))
+
+
+class XcodebuildTests(unittest.TestCase):
+    FAILURE = [
+        "note: starting", 'Created bundle at path "/var/folders/x/T/Phoenix Mobile_1.xcdistributionlogs".',
+        "error: exportArchive Copy failed", "error: exportArchive Copy failed", "** EXPORT FAILED **",
+    ]
+
+    def run_fake(self, script):
+        """Runs xcodebuild() with a real process that stands in for it."""
+        real, seen = release.subprocess.Popen, {}
+
+        def popen(command, **options):
+            seen.update(command=command, env=options["env"])
+            return real(["/bin/sh", "-c", script], **options)
+
+        with mock.patch.object(release.subprocess, "Popen", popen), mock.patch("builtins.print") as shown:
+            release.xcodebuild(["-exportArchive", "-authenticationKeyID", "KEYID12345"])
+        return seen, shown
+
+    def test_only_the_system_s_tools_are_in_its_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/opt/local/bin:/usr/bin", "DEVELOPER_DIR": "/x"}):
+            seen, _ = self.run_fake('test "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin')
+        self.assertEqual(seen["command"][0], "/usr/bin/xcodebuild")
+        self.assertEqual(seen["env"]["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+        self.assertEqual(seen["env"]["DEVELOPER_DIR"], "/x")
+
+    def test_a_failure_shows_its_errors_and_not_the_command(self):
+        with self.assertRaises(release.ReleaseError) as raised:
+            self.run_fake("echo 'error: exportArchive Copy failed'; exit 70")
+        self.assertIn("Copy failed", str(raised.exception))
+        self.assertNotIn("KEYID12345", str(raised.exception))
+
+    def test_output_is_shown_as_it_comes(self):
+        _, shown = self.run_fake("echo one; echo two >&2")
+        self.assertEqual([call.args[0] for call in shown.call_args_list], ["one\n", "two\n"])
+
+    def test_the_failure_names_each_error_once_and_the_log(self):
+        self.assertEqual(release.xcodebuild_failure("-exportArchive", self.FAILURE).splitlines(), [
+            "xcodebuild -exportArchive failed:",
+            "  error: exportArchive Copy failed",
+            "logs: /var/folders/x/T/Phoenix Mobile_1.xcdistributionlogs",
+        ])
+
+    def test_without_an_error_line_the_last_lines_are_shown(self):
+        self.assertIn("  line 9", release.xcodebuild_failure("archive", [f"line {n}" for n in range(10)]))
+
+    def test_a_missing_account_says_to_open_xcode(self):
+        for line in ("error: exportArchive No Accounts", "missing Xcode-Token"):
+            self.assertIn("Open Xcode once", release.xcodebuild_failure("-exportArchive", [line]))
+        self.assertNotIn("Open Xcode", release.xcodebuild_failure("-exportArchive", self.FAILURE))
+
+
+class LocalTests(unittest.TestCase):
+    def local(self, mode="upload", status="", team=TEAM, gate=None):
+        steps = []
+
+        def git_output(command, *_):
+            return {"status": status, "rev-parse": "a" * 40 + "\n"}[command]
+
+        with mock.patch.dict(os.environ, {"APPLE_TEAM_ID": team}), mock.patch("builtins.print"), \
+                mock.patch.object(release, "git_output", git_output), \
+                mock.patch.object(release, "gate", gate or (lambda sha: steps.append(("gate", sha)))), \
+                mock.patch.object(release, "archive", lambda path: steps.append("archive")), \
+                mock.patch.object(release, "ship", lambda path, upload: steps.append(("ship", upload))):
+            release.local(mode)
+        return steps
+
+    def test_it_gates_then_builds_then_ships(self):
+        self.assertEqual(self.local(), [("gate", "a" * 40), "archive", ("ship", True)])
+        self.assertEqual(self.local("validate")[-1], ("ship", False))
+
+    def test_it_refuses_before_building(self):
+        def closed(_):
+            raise release.ReleaseError("main is now")
+
+        for arguments in ({"mode": "archive"}, {"status": " M ios/x"}, {"team": ""}, {"gate": closed}):
+            with self.subTest(arguments), self.assertRaises(release.ReleaseError), \
+                    mock.patch.object(release, "xcodebuild", side_effect=AssertionError):
+                self.local(**arguments)
+
+    def test_notes_take_a_commit_and_only_what_ci_covers(self):
+        for since in ("--output=x", "main", "HEAD~1"):
+            with self.assertRaises(release.ReleaseError):
+                release.notes(since)
+        with mock.patch.object(release, "git_output", return_value="feat(ios): x\n") as git:
+            self.assertEqual(release.notes("a" * 40), "feat(ios): x")
+        self.assertIn(":(glob)ios/**", git.call_args.args)
+        self.assertIn("--", git.call_args.args)
+        with mock.patch.object(release, "git_output", return_value=""):
+            self.assertEqual(release.notes("a" * 40), "No app changes.")
 
 
 class WorkflowTests(unittest.TestCase):

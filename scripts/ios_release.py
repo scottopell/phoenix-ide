@@ -6,6 +6,9 @@
   ios_release.py archive ARCHIVE       build an unsigned Release archive and check it
   ios_release.py validate ARCHIVE      sign and export it, check the result, upload nothing
   ios_release.py upload ARCHIVE        validate, then upload to TestFlight
+  ios_release.py local validate        all of the above for the head of main, from a clean checkout,
+  ios_release.py local upload          then print what to test
+  ios_release.py notes SINCE           what changed in the app between two commits, SINCE and HEAD
 
 Signing needs APPLE_TEAM_ID. With APP_STORE_CONNECT_KEY_ID, APP_STORE_CONNECT_ISSUER_ID and
 APP_STORE_CONNECT_API_KEY it signs with that key; with none of the three, as the Xcode account.
@@ -62,6 +65,10 @@ REQUIRED_REASON_SELECTORS = {
 DEBUG_MARKERS = (b"FixtureAppLaunch", b"FixtureScenario", b"-ui-testing-reset")
 
 
+# Export runs rsync by name against Apple's own: a MacPorts or Homebrew one first in PATH breaks it.
+XCODE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
 class ReleaseError(Exception):
     pass
 
@@ -71,6 +78,33 @@ def run(command, **options):
         return subprocess.run(command, check=True, **options)
     except (subprocess.CalledProcessError, OSError) as error:
         raise ReleaseError(f"{command[0]} {command[1]} failed: {error}") from error
+
+
+def xcodebuild(arguments, **options):
+    """Shows the output as it comes. A failure carries its last errors, not the command line."""
+    environment = os.environ | {"PATH": XCODE_PATH}
+    lines = []
+    with subprocess.Popen(
+        ["/usr/bin/xcodebuild", *arguments], env=environment, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, errors="replace", **options,
+    ) as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            lines.append(line.rstrip("\n"))
+    if process.returncode:
+        raise ReleaseError(xcodebuild_failure(arguments[0], lines))
+
+
+def xcodebuild_failure(action, lines):
+    errors = [line.strip() for line in lines if re.search(r"\berror:", line)] or [line.strip() for line in lines[-5:]]
+    message = [f"xcodebuild {action} failed:", *(f"  {line}" for line in list(dict.fromkeys(errors))[-8:])]
+    if any("No Accounts" in line or "missing Xcode-Token" in line for line in lines):
+        message.append("Xcode gave no account. Open Xcode once and try again; if that does not help, sign in")
+        message.append("under Xcode > Settings > Accounts.")
+    logs = [found[0] for line in lines if (found := re.search(r"/[^\"]*\.xcdistributionlogs", line))]
+    if logs:
+        message.append(f"logs: {logs[-1]}")
+    return "\n".join(message)
 
 
 # --- gate -------------------------------------------------------------------------------------
@@ -173,8 +207,8 @@ def archive(path):
         run(["/bin/bash", str(markdown)], cwd=ROOT)
     run(["xcodegen", "generate"], cwd=PROJECT)
     number = build_number()
-    run([
-        "xcodebuild", "archive", "-project", "PhoenixMobile.xcodeproj", "-scheme", "PhoenixMobile",
+    xcodebuild([
+        "archive", "-project", "PhoenixMobile.xcodeproj", "-scheme", "PhoenixMobile",
         "-configuration", "Release", "-destination", "generic/platform=iOS", "-archivePath", str(path),
         f"CURRENT_PROJECT_VERSION={number}", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGN_IDENTITY=",
     ], cwd=PROJECT)
@@ -199,11 +233,12 @@ MACH_O_MAGICS = {
     for magic in ("feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")
 }
 MH_EXECUTE, MH_DSYM = 2, 10
+BITCODE_MAGICS = {bytes.fromhex("dec0170b"), bytes.fromhex("4243c0de")}
 LC_SEGMENT_64, LC_CODE_SIGNATURE = 0x19, 0x1D
 
 
 def is_code(content):
-    return content[:4] in MACH_O_MAGICS or content[:8] == b"!<arch>\n"
+    return content[:4] in MACH_O_MAGICS | BITCODE_MAGICS or content[:8] == b"!<arch>\n"
 
 
 def mach_o(content):
@@ -222,7 +257,7 @@ def mach_o(content):
                 (section_count,) = struct.unpack_from("<I", content, offset + 64)
                 for index in range(section_count):
                     (name,) = struct.unpack_from("16s", content, offset + 72 + 80 * index)
-                    sections.add(name.rstrip(b"\0").decode("latin-1"))
+                    sections.add(name.split(b"\0", 1)[0].decode("latin-1"))
             offset += size
     except struct.error as error:
         raise ReleaseError("malformed Mach-O") from error
@@ -252,6 +287,8 @@ def nested_code_problems(app, signed):
         signing = name in SIGNING_FILES
         if name in NESTED_CODE_FOLDERS or name.endswith(NESTED_BUNDLES):
             problems.append(f"the app contains {relative}")
+        elif re.fullmatch(r"info(-.*|~.*)?\.plist", name) and relative != Path("Info.plist"):
+            problems.append(f"the app contains another Info.plist: {relative}")
         elif name.endswith((".xcent", ".entitlements")) or (
             signing and (not signed or path.parent != app)
         ):
@@ -333,6 +370,10 @@ def archive_problems(path, number):
     for key, value in {"CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": "PhoenixMobile"}.items():
         if info.get(key) != value:
             problems.append(f"the app's {key} is {info.get(key)!r}, not {value!r}")
+    # A platform suffix would override the key that was just checked.
+    for key in info:
+        if re.match(r"(CFBundleIdentifier|CFBundleExecutable|CFBundleVersion)[-~]", key):
+            problems.append(f"the app's Info.plist has {key}")
     problems += nested_code_problems(app, signed=False)
     problems += executable_problems((app / "PhoenixMobile").read_bytes())
     if (path / "dSYMs").exists():
@@ -488,7 +529,7 @@ def export(path, team, key, destination, work):
     options = work / f"{destination}.plist"
     options.write_bytes(plistlib.dumps(export_options(team, destination)))
     command = [
-        "xcodebuild", "-exportArchive", "-archivePath", str(path), "-exportPath", str(work / destination),
+        "-exportArchive", "-archivePath", str(path), "-exportPath", str(work / destination),
         "-exportOptionsPlist", str(options), "-allowProvisioningUpdates",
     ]
     key_path = work / "key.p8"
@@ -501,7 +542,7 @@ def export(path, team, key, destination, work):
         if key:
             with open(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
                 file.write(key[2].rstrip("\n") + "\n")
-        run(command)
+        xcodebuild(command)
     finally:
         key_path.unlink(missing_ok=True)
     return work / destination
@@ -511,6 +552,8 @@ def ship(path, upload):
     team, key = credentials(os.environ)
     number = archive_number(path)
     check_archive(path, number)
+    # Extended attributes are not part of what was checked, and codesign refuses some.
+    run(["/usr/bin/xattr", "-cr", str(path)])
     check_app(archived_app(path), number)
     with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
         work = Path(directory)
@@ -535,16 +578,55 @@ def ship(path, upload):
             print(f"build {number} uploaded; App Store Connect now processes it")
 
 
+# --- by hand ------------------------------------------------------------------------------------
+
+
+def git_output(*arguments):
+    return run(["git", *arguments], cwd=ROOT, capture_output=True, text=True).stdout
+
+
+def notes(since):
+    """What to test: the subjects of the commits since then that touch what iOS CI covers."""
+    if not re.fullmatch(r"[0-9a-f]{7,40}", since):
+        raise ReleaseError("SINCE must be a commit SHA")
+    pathspecs = [f":(glob){path}" for path in ci_paths((ROOT / WORKFLOW).read_text())]
+    subjects = git_output("log", "--no-merges", "--format=%s", f"{since}..HEAD", "--", *pathspecs)
+    return subjects.strip() or "No app changes."
+
+
+def local(mode):
+    """The hosted workflow's checks and steps, signed with the Xcode account."""
+    if mode not in ("validate", "upload"):
+        raise ReleaseError("local takes validate or upload")
+    if not re.fullmatch(r"[A-Z0-9]{10}", os.environ.get("APPLE_TEAM_ID", "")):
+        raise ReleaseError("APPLE_TEAM_ID must be the 10-character team ID")  # before a long build
+    if git_output("status", "--porcelain").strip():
+        raise ReleaseError("the checkout has uncommitted changes")
+    sha = git_output("rev-parse", "HEAD").strip()
+    gate(sha)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "PhoenixMobile.xcarchive"
+        archive(path)
+        ship(path, upload=mode == "upload")
+    print(f"built from {sha}; for What to Test, run: ios_release.py notes SHA_OF_THE_LAST_BUILD")
+
+
 def main(arguments):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["gate", "head", "archive", "validate", "upload"])
-    parser.add_argument("target", help="a commit SHA for gate and head, an .xcarchive path otherwise")
+    parser.add_argument("command", choices=["gate", "head", "archive", "validate", "upload", "local", "notes"])
+    parser.add_argument("target", help="a commit SHA for gate and head, validate or upload for local, an .xcarchive path otherwise")
     options = parser.parse_args(arguments)
     if options.command == "gate":
         gate(options.target)
         return
     if options.command == "head":
         require_head(options.target)
+        return
+    if options.command == "local":
+        local(options.target)
+        return
+    if options.command == "notes":
+        print(notes(options.target))
         return
     path = Path(os.path.abspath(options.target))  # resolve() would follow a symlinked archive
     if path.suffix != ".xcarchive":
