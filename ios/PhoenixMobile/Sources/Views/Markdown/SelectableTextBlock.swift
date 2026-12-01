@@ -31,11 +31,11 @@ final class MarkdownLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
             guard value != nil else { return }
             MarkdownColor.codeBackground.setFill()
             let range = glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            enumerateEnclosingRects(
-                forGlyphRange: range,
-                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
-                in: container
-            ) { rect, _ in
+            // One box per line, around the code alone.
+            enumerateLineFragments(forGlyphRange: range) { _, _, _, line, _ in
+                let part = NSIntersectionRange(line, range)
+                guard part.length > 0 else { return }
+                let rect = self.boundingRect(forGlyphRange: part, in: container)
                 let box = rect.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -2, dy: 1)
                 UIBezierPath(roundedRect: box, cornerRadius: 4).fill()
             }

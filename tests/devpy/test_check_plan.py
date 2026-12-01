@@ -783,10 +783,12 @@ class CheckPlanTests(unittest.TestCase):
                 self.assertNotIn("spec-shape", active)
 
     def test_markdown_parity_vectors_run_rust_and_web_tests(self):
-        path = "crates/phoenix-markdown/tests/parity.json"
-        cats = self.dev._categorize_changed_paths({path})
-        self.assertIn("RUST", cats)
-        self.assertIn("UI", cats)
+        for name in ("parity.json", "table_columns.json"):
+            with self.subTest(name=name):
+                cats = self.dev._categorize_changed_paths(
+                    {f"crates/phoenix-markdown/tests/{name}"})
+                self.assertIn("RUST", cats)
+                self.assertIn("UI", cats)
 
     def test_devpy_dependency_changes_run_devpy_tests(self):
         paths = (

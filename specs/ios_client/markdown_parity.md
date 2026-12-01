@@ -57,7 +57,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Column kinds | numeric, atomic, compact, prose, label from body text | MC "classifies finalized table columns and inline code at the renderer boundary"; ST expects atomic, atomic, label | port `classifyTableColumn` | shared vectors |
 | Column widths | numeric and atomic never wrap; compact 5.5rem/26vw to 11rem/42vw; label 5.5rem/24vw to 16rem/48vw; prose 10rem/44vw to 30rem/76vw | `index.css` `[data-column-kind]` (CSS) | same limits, scaled by Dynamic Type | layout |
 | Alignment | left, center, right from the delimiter row; unspecified is left | rendered, `index.css` (CSS) | same, natural leading when unspecified | golden, layout |
-| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; VoiceOver header | capture, accessibility |
+| Header and stripes | weight 600, tint; even rows striped | `index.css` th, `tr:nth-child(even)` (CSS) | same; a cell is spoken after its column's and row's headers | capture, accessibility |
 | Inline formatting in cells | bold, code, links | ST (`strong`, `code` token kinds) | same | golden, capture |
 | Short row | padded with empty cells | rendered | same | golden |
 | Too many cells | extra cells are dropped | rendered | dropped, as on the web; copying the message keeps them | golden |
@@ -225,6 +225,21 @@ Other:
   The web draws everything.
 - A form feed takes no space natively.
 - VoiceOver hears a marker with its text and not as an element of its own.
+- Tables: a column is never narrower than its longest word. On the web the column's
+  `max-width` wins, and a longer word is drawn over the next cell.
+- Tables: a date such as `2024-11-30` can break at its hyphens on the web and not
+  natively. Between ends of lines the system's rules apply: a long address may break
+  after a slash, which the web does not do.
+- Tables: at most 100 rows, 400 cells, 40 columns, 20,000 characters and 2,000 of one
+  cell (fewer at larger text sizes) are drawn. "Show all" opens the whole table as
+  Markdown text. The web draws everything. The column kinds are those of the part drawn.
+- Tables: the web's own table background and its row hover are absent, so stripes are
+  seen here. Padding grows with the text, up to 1.4 times; the web's is 8 and 12 pixels.
+- Tables: without a label or prose column, the spare width is shared equally, as on
+  the web.
+- Tables: with several windows on iPad, `vw` is the width of the first one.
+- Tables: a cell copied with its table has no inline styles, and characters Markdown
+  would read are escaped, except in addresses.
 - Text: a vertical tab or form feed at the end of a line is space natively, and is
   dropped (`vertical-tab-in-text`).
 - **Text is lost** natively: a line like a link definition with a vertical tab or
