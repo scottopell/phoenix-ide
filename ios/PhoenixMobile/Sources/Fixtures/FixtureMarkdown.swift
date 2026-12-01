@@ -6,6 +6,9 @@ struct FixtureMarkdownScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                if ProcessInfo.processInfo.arguments.contains(FixtureSpoken.flag) {
+                    FixtureSpokenPanel()
+                }
                 ForEach(Self.samples, id: \.id) { sample in
                     AgentMessageView(
                         messageID: sample.id,

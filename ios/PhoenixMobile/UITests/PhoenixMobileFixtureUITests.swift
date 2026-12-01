@@ -363,10 +363,37 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             app.debugDescription)
     }
 
+    /// What the query above counts, against what VoiceOver would stop at. The
+    /// controls are a hidden text and a shown one.
+    func testVoiceOverStopsAtNoMarker() throws {
+        launchFixture(.markdown, ["-fixture-spoken"])
+        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        element("fixture.spoken.read").tap()
+        let panel = element("fixture.spoken")
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        let spoken = try XCTUnwrap(panel.value as? String).split(separator: "\n").map(String.init)
+        let listed = { (text: String) in
+            self.app.staticTexts.matching(NSPredicate(format: "label == %@", text)).count
+        }
+        let markers = ["\u{2022}", "\u{25E6}", "\u{25AA}", "1.", "3.", "4."]
+        let counts = (markers + ["\u{2023}", "\u{2043}"]).map { "\($0)=\(listed($0))" }
+        let report = "MARKERS listed \(counts) spoken \(spoken)"
+        print(report)
+        print(app.debugDescription)
+        let attachment = XCTAttachment(string: report + "\n" + app.debugDescription)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        let marks = spoken.compactMap { $0.split(separator: "|").first.map(String.init) }
+        XCTAssertTrue(marks.contains("\u{2043}"), "the shown control was not found: \(report)")
+        XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|control row") }, report)
+        XCTAssertTrue(spoken.contains { $0.hasPrefix("Bullet|one") }, report)
+        for marker in markers { XCTAssertFalse(marks.contains(marker), report) }
+    }
+
     private func launchFixture(
-        _ fixture: FixtureID, contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
+        _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
-        app.launchArguments = ["-fixture", fixture.rawValue]
+        app.launchArguments = ["-fixture", fixture.rawValue] + arguments
         if dark { app.launchArguments.append("-fixture-dark") }
         if let wrapper { app.launchArguments += ["-fixture-wrapper", wrapper] }
         if let contentSize {
