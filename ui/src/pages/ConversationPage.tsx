@@ -2044,7 +2044,7 @@ function ConversationPageContent({
 
   const openExistingContinuation = useCallback(async () => {
     if (readOnly || isArchived || !conversation?.id || convStateForChildren.type !== 'context_exhausted') return;
-    if (convStateForChildren.summary === undefined) throw new Error('The handoff has not loaded. Reload this page and try again.');
+    if (convStateForChildren.summary === undefined) return;
     const ownerGeneration = conversationRouteOwnerRef.current.generation;
     const res = await api.continueConversation(conversation.id, {
       handoff: convStateForChildren.summary,
@@ -2441,7 +2441,10 @@ function ConversationPageContent({
           </div>
         </div>
       )}
-      {(convStateForChildren.type === 'context_exhausted' || (convStateForChildren.type === 'recoverable_continuation_failure' && convStateForChildren.error_kind === 'context_capacity_conflict')) && (
+      {convStateForChildren.type === 'context_exhausted' && convStateForChildren.summary === undefined && (
+        <div className="context-exhausted-summary" role="status">Loading handoff…</div>
+      )}
+      {((convStateForChildren.type === 'context_exhausted' && convStateForChildren.summary !== undefined) || (convStateForChildren.type === 'recoverable_continuation_failure' && convStateForChildren.error_kind === 'context_capacity_conflict')) && (
         <ContextExhaustedHandoff
           key={conversation.id}
           capacityConflict={convStateForChildren.type === 'recoverable_continuation_failure'}

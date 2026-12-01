@@ -54,7 +54,7 @@ pub(crate) fn repository_identity_is_structurally_local_path(identity: &str) -> 
     Path::new(identity).is_absolute()
 }
 
-fn candidate_for_conv_branch(conv: &crate::db::Conversation) -> Option<PrBranchCandidate> {
+fn candidate_for_conv_branch<S>(conv: &crate::db::Conversation<S>) -> Option<PrBranchCandidate> {
     let branch_name = conv.conv_mode.branch_name()?;
     let worktree_path = conv.conv_mode.worktree_path()?;
     let repo_root = phoenix_core::git::detect_git_repo_root(Path::new(worktree_path))?;
@@ -181,7 +181,7 @@ async fn collect_targets(db: &Database) -> Result<Vec<PollTarget>, String> {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
 
-    for conv in conversations.into_iter().map(|row| row.conversation) {
+    for conv in conversations {
         let worktree_path = match &conv.conv_mode {
             ConvMode::Work { worktree_path, .. } | ConvMode::Branch { worktree_path, .. } => {
                 worktree_path.to_string()

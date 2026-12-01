@@ -2010,30 +2010,24 @@ const PROMPT_TAIL_AFTER_SQL: &str =
      WHERE conversation_id = ?1 AND sequence_id > ?2
      ORDER BY sequence_id ASC";
 
-/// A conversation as a list returns it.
-#[derive(Debug, Clone)]
-pub struct ListedConversation {
-    /// Its state's summary is unread, and blank, when `summary_omitted`.
-    pub conversation: Conversation,
-    /// The conversation has already continued, so its continuation summary was not read.
-    pub summary_omitted: bool,
-}
-
-/// State columns for a list: an already continued conversation's summary is not read.
+/// State column for a list: NULL for a context-exhausted conversation that has continued, whose
+/// summary only exact reads use.
 macro_rules! listed_state {
     () => {
         "CASE WHEN c.continued_in_conv_id IS NOT NULL AND c.state_kind = 'context_exhausted'
-                         THEN '{\"type\":\"context_exhausted\",\"summary\":\"\"}' ELSE c.state END AS state,
-                    (c.continued_in_conv_id IS NOT NULL AND c.state_kind = 'context_exhausted') AS summary_omitted"
+                         THEN NULL ELSE c.state END AS state"
     };
 }
 
 fn parse_listed_conversation_row(row: SqliteRow) -> Result<ListedConversation, sqlx::Error> {
-    let summary_omitted = row.try_get("summary_omitted")?;
-    Ok(ListedConversation {
-        conversation: parse_conversation_row(row)?,
-        summary_omitted,
-    })
+    let state = match row.try_get::<Option<String>, _>("state")? {
+        Some(json) => ListedConvState::Read(conv_state_from_json(
+            &row.try_get::<String, _>("id")?,
+            &json,
+        )),
+        None => ListedConvState::ContinuedContextExhausted,
+    };
+    conversation_from_row(row, state)
 }
 
 impl Database {
@@ -15740,20 +15734,30 @@ fn conv_mode_from_row(row: &SqliteRow, conv_id: &str) -> ConvMode {
 /// Parse a conversation row from the database
 #[allow(clippy::needless_pass_by_value)] // sqlx try_map passes rows by value
 fn parse_conversation_row(row: SqliteRow) -> Result<Conversation, sqlx::Error> {
+    let state = conv_state_from_json(
+        &row.try_get::<String, _>("id")?,
+        &row.try_get::<String, _>("state")?,
+    );
+    conversation_from_row(row, state)
+}
+
+fn conv_state_from_json(id: &str, state_json: &str) -> ConvState {
+    match serde_json::from_str(state_json) {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::warn!(conv_id = %id, error = %e, raw = %state_json, "Failed to deserialize ConvState, defaulting to Idle");
+            ConvState::Idle
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn conversation_from_row<S>(row: SqliteRow, state: S) -> Result<Conversation<S>, sqlx::Error> {
     let id: String = row.try_get("id")?;
     let product_conversation_id = row
         .try_get::<String, _>("product_conversation_id")?
         .parse::<phoenix_core::domain::product_conversation::ProductConversationId>()
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-
-    let state_json: String = row.try_get("state")?;
-    let state: ConvState = match serde_json::from_str(&state_json) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(conv_id = %id, error = %e, raw = %state_json, "Failed to deserialize ConvState, defaulting to Idle");
-            ConvState::Idle
-        }
-    };
 
     // conv_mode: reconstruct from the normalized cm_* columns.
     let conv_mode: ConvMode = conv_mode_from_row(&row, &id);
@@ -18891,7 +18895,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .all(|row| row.conversation.id != "conv-hidden-delete"));
+            .all(|row| row.id != "conv-hidden-delete"));
         assert!(db.get_conversation("conv-hidden-delete").await.is_ok());
     }
 
@@ -21287,13 +21291,7 @@ mod tests {
         .await
         .unwrap();
 
-        let listed = db
-            .list_conversations()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.conversation)
-            .collect::<Vec<_>>();
+        let listed = db.list_conversations().await.unwrap();
         assert_eq!(
             listed
                 .into_iter()
@@ -21301,13 +21299,7 @@ mod tests {
                 .and_then(|conversation| conversation.effort),
             Some(ModelEffort::Low)
         );
-        let listed = db
-            .list_conversations()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.conversation)
-            .collect::<Vec<_>>();
+        let listed = db.list_conversations().await.unwrap();
         assert_eq!(
             listed
                 .into_iter()
@@ -29040,13 +29032,7 @@ mod tests {
         assert_eq!(parent.continued_in_conv_id, Some("conv-child".to_string()));
 
         // List paths surface the same field.
-        let list = db
-            .list_conversations()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.conversation)
-            .collect::<Vec<_>>();
+        let list = db.list_conversations().await.unwrap();
         let from_list = list.iter().find(|c| c.id == "conv-parent").unwrap();
         assert_eq!(
             from_list.continued_in_conv_id,
@@ -29589,13 +29575,7 @@ mod tests {
         assert_eq!(refreshed_parent.continued_in_conv_id, Some(ids[0].clone()));
 
         // No phantom third conversation exists.
-        let all = db
-            .list_conversations()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.conversation)
-            .collect::<Vec<_>>();
+        let all = db.list_conversations().await.unwrap();
         assert_eq!(
             all.len(),
             2,
@@ -29756,13 +29736,7 @@ mod tests {
         assert_eq!(refreshed.continued_in_conv_id, None);
 
         // No new conversation created.
-        let all = db
-            .list_conversations()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.conversation)
-            .collect::<Vec<_>>();
+        let all = db.list_conversations().await.unwrap();
         assert_eq!(all.len(), 1);
     }
 
@@ -30078,7 +30052,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .any(|row| row.conversation.id == continuation.id));
+            .any(|row| row.id == continuation.id));
         db.update_conversation_state(
             &continuation.id,
             &ConvState::ContextExhausted {
@@ -30100,7 +30074,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|row| row.conversation.id)
+            .map(|row| row.id)
             .collect();
         assert!(!listed_ids.contains(&coordinator.id));
         assert!(!listed_ids.contains(&continuation.id));
@@ -30130,16 +30104,14 @@ mod tests {
             ContinueOutcome::Created(_)
         ));
         let check = |rows: Vec<ListedConversation>| {
-            let find = |id: &str| rows.iter().find(|row| row.conversation.id == id).unwrap();
-            assert!(find("continued").summary_omitted);
+            let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+            let continued = find("continued");
+            assert_eq!(continued.state, ListedConvState::ContinuedContextExhausted);
             assert_eq!(
-                find("continued").conversation.state,
-                ConvState::ContextExhausted {
-                    summary: String::new()
-                }
+                serde_json::to_value(continued).unwrap()["state"],
+                serde_json::json!({"type": "context_exhausted"})
             );
-            assert!(!find("live").summary_omitted);
-            assert_eq!(find("live").conversation.state, exhausted());
+            assert_eq!(find("live").state, ListedConvState::Read(exhausted()));
         };
         check(db.list_conversations().await.unwrap());
         sqlx::query("UPDATE conversations SET archived = 1 WHERE id IN ('continued', 'live')")
@@ -30557,13 +30529,7 @@ mod tests {
         assert_eq!(fetched_named.title, Some("auth refactor".to_string()));
 
         // List queries also project the column.
-        let listed = db
-            .list_conversations()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.conversation)
-            .collect::<Vec<_>>();
+        let listed = db.list_conversations().await.unwrap();
         let named = listed.iter().find(|c| c.id == "conv-named").unwrap();
         assert_eq!(named.title, Some("auth refactor".to_string()));
     }
