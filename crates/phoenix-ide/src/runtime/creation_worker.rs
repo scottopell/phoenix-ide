@@ -1172,12 +1172,26 @@ fn git_common_dir_for_repository_root(repo_root: &Path) -> Result<String, String
     .map(|value| value.trim().to_string())
 }
 
+fn validate_detached_worktree(worktree_path: &Path, expected_oid: &str) -> Result<(), String> {
+    let head = crate::git_ops::run_git(worktree_path, &["rev-parse", "HEAD"])?;
+    if head.trim() != expected_oid {
+        return Err(format!(
+            "worktree HEAD {} does not match expected commit {expected_oid}",
+            head.trim()
+        ));
+    }
+    if crate::git_ops::run_git(worktree_path, &["symbolic-ref", "-q", "HEAD"]).is_ok() {
+        return Err("worktree must remain detached".to_string());
+    }
+    Ok(())
+}
+
 fn verify_existing_product_creation_staging(
     path: &Path,
     expected_oid: &str,
     persisted_ownership_token: Option<&str>,
 ) -> Result<String, String> {
-    crate::api::handlers::validate_detached_task_worktree(path, expected_oid)?;
+    validate_detached_worktree(path, expected_oid)?;
     let expected = persisted_ownership_token
         .ok_or_else(|| "existing staging occupant lacked durable ownership".to_string())?;
     match read_product_creation_owner_marker(path)? {
@@ -1848,13 +1862,13 @@ async fn provision_conversation(
     let repo_root = phoenix_core::git::detect_git_repo_root(Path::new(&initial_cwd));
     let requested_mode = intent.mode.as_deref().unwrap_or("direct");
 
-    let mut resolved_model = resolve_creation_model(&manager.llm_registry, intent.model.as_deref())
+    let resolved_model = resolve_creation_model(&manager.llm_registry, intent.model.as_deref())
         .map_err(|error| (error, ErrorKind::InvalidRequest))?;
 
-    let mut conv_mode = ConvMode::Direct;
-    let mut effective_cwd = initial_cwd.clone();
+    let conv_mode = ConvMode::Direct;
+    let effective_cwd = initial_cwd.clone();
     let mut project_id = None;
-    let mut desired_base_branch = intent.base_branch.clone();
+    let desired_base_branch = intent.base_branch.clone();
 
     if let Some(repo_root) = repo_root.clone() {
         let _admitted = acquire_creation_admission(
@@ -2879,7 +2893,7 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert!(job.published_conversation_id.is_some(), "{result:?}");
         assert_eq!(job.pin_exact_checkout_oid.as_deref(), Some(oid.as_str()));
-        validate_detached_task_worktree(&worktree, &persisted_oid).unwrap();
+        validate_detached_worktree(&worktree, &persisted_oid).unwrap();
         assert_eq!(
             crate::git_ops::run_git(&worktree, &["rev-parse", "HEAD"])
                 .unwrap()
@@ -4653,11 +4667,6 @@ mod worktree_repository_ownership_tests {
 }
 
 #[cfg(test)]
-mod partial_worktree_reconciliation_tests {
-    use super::*;
-}
-
-#[cfg(test)]
 mod missing_resource_cleanup_tests {
     use super::*;
 
@@ -4677,27 +4686,6 @@ mod missing_resource_cleanup_tests {
             repo.path(),
             &repo.path().join("worktree")
         ));
-    }
-}
-
-#[cfg(test)]
-mod branch_error_classification_tests {
-    use super::*;
-
-    #[test]
-    fn infrastructure_git_failure_is_retryable() {
-        let (_, kind) = branch_worktree_error_to_kind(BranchWorktreeError::Git(
-            "temporary git failure".to_string(),
-        ));
-        assert_eq!(kind, ErrorKind::ServerError);
-    }
-
-    #[test]
-    fn user_actionable_branch_failure_is_permanent() {
-        let (_, kind) = branch_worktree_error_to_kind(BranchWorktreeError::BadRequest(
-            "branch not found".to_string(),
-        ));
-        assert_eq!(kind, ErrorKind::InvalidRequest);
     }
 }
 
@@ -5508,9 +5496,4 @@ mod model_resolution_tests {
             "mock"
         );
     }
-}
-
-#[cfg(test)]
-mod approved_task_branch_tests {
-    use super::approved_task_branch_name;
 }

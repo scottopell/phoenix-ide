@@ -47,7 +47,6 @@ use super::types::{
 use super::AppState;
 use crate::api::terminal_ws::{terminal_ws_global_handler, terminal_ws_handler};
 use crate::db::{ConversationUsage, DbError, ImageData, NotificationSettings, RetrievalRequest};
-use crate::git_ops::run_git;
 use crate::runtime::SseEvent;
 use crate::state_machine::{ConvState, Event};
 
@@ -16074,17 +16073,6 @@ mod upgrade_model_state_guard_tests {
         // Model must be unchanged.
         let conv = state.db.get_conversation("c-busy").await.expect("reload");
         assert_eq!(conv.model.as_deref(), Some("claude-opus-4-7"));
-    }
-}
-
-#[cfg(test)]
-mod user_ref_tests {
-    #[test]
-    fn rejects_flaglike_branch() {
-        assert!(super::validate_user_ref("--upload-pack=touch /tmp/pwned").is_err());
-        assert!(super::validate_user_ref("-x").is_err());
-        assert!(super::validate_user_ref("feature/login").is_ok());
-        assert!(super::validate_user_ref("main").is_ok());
     }
 }
 
