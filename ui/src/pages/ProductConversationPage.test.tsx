@@ -3241,12 +3241,12 @@ describe('ProductConversationPage', () => {
     expect(trigger).toHaveFocus();
     expect(screen.queryByLabelText('recall draft')).not.toBeInTheDocument();
     act(() => resolveOpenChain?.(makeChain()));
-    expect(await screen.findByLabelText('recall draft')).toHaveFocus();
+    await waitFor(() => expect(screen.getByLabelText('recall draft')).toHaveFocus());
 
     fireEvent.click(screen.getByRole('button', { name: 'Close Recall' }));
     expect(trigger).toHaveFocus();
     fireEvent.click(trigger);
-    expect(await screen.findByLabelText('recall draft')).toHaveFocus();
+    await waitFor(() => expect(screen.getByLabelText('recall draft')).toHaveFocus());
 
     cleanup();
     vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValueOnce(makeSnapshot({
@@ -3256,7 +3256,7 @@ describe('ProductConversationPage', () => {
     renderPage();
     await waitForPageReady();
     fireEvent.click(screen.getByRole('button', { name: 'Recall' }));
-    expect(await screen.findByRole('button', { name: 'Close Recall' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Close Recall' })).toHaveFocus());
     expect(screen.getByLabelText('recall draft')).toBeDisabled();
   });
 
@@ -3269,7 +3269,7 @@ describe('ProductConversationPage', () => {
     fireEvent.click(trigger);
 
     expect(await screen.findByTestId('chain-qa-column')).toBeInTheDocument();
-    expect(await screen.findByLabelText('recall draft')).toHaveFocus();
+    await waitFor(() => expect(screen.getByLabelText('recall draft')).toHaveFocus());
     await waitFor(() => expect(api.getChain).toHaveBeenCalledWith('root-chain'));
     await waitFor(() => expect(screen.getByTestId('chain-qa-persisted-count')).toHaveTextContent('1'));
     expect(chainStream.subscribe).toHaveBeenCalledWith('root-chain', expect.any(Function), expect.any(Function));
@@ -3293,6 +3293,33 @@ describe('ProductConversationPage', () => {
     expect(screen.queryByTestId('chain-qa-column')).not.toBeInTheDocument();
     expect(chainStream.close).toHaveBeenCalledTimes(1);
     expect(trigger).toHaveFocus();
+  });
+
+  it('restores trigger focus when the trigger itself closes Recall, every time', async () => {
+    renderPage();
+    await waitForPageReady();
+    const trigger = screen.getByRole('button', { name: 'Recall' });
+    for (const close of [
+      () => fireEvent.click(trigger),
+      () => fireEvent.keyDown(window, { key: 'Escape' }),
+      () => fireEvent.click(trigger),
+    ]) {
+      fireEvent.click(trigger);
+      await waitFor(() => expect(screen.getByLabelText('recall draft')).toHaveFocus());
+      close();
+      expect(screen.queryByTestId('chain-qa-column')).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+    }
+  });
+
+  it('keeps the draft focused when Recall closes and reopens at once', async () => {
+    renderPage();
+    await waitForPageReady();
+    const trigger = screen.getByRole('button', { name: 'Recall' });
+    fireEvent.click(trigger);
+    await waitFor(() => expect(screen.getByLabelText('recall draft')).toHaveFocus());
+    act(() => { trigger.click(); trigger.click(); });
+    expect(screen.getByLabelText('recall draft')).toHaveFocus();
   });
 
   it('restores trigger focus when Escape comes before the draft has taken its first focus', async () => {

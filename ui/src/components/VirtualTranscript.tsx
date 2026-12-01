@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useReducer,
@@ -1144,8 +1145,16 @@ function VirtualTranscriptInner<T>(
   const geometry = renderedGeometry(store);
   const { totalExtent, pinned, topSpacer, bottomSpacer } = geometry;
 
-  useLayoutEffect(() => {
+  // A time-sliced render may commit rows the store has since moved on from. Read
+  // before refs attach: what they change, a render before the scroll event would
+  // anchor to the position the reader has already left.
+  const renderOvertakenRef = useRef(false);
+  useInsertionEffect(() => {
     store.committed = geometry;
+    renderOvertakenRef.current = commitIsStale(store);
+  });
+  useLayoutEffect(() => {
+    if (renderOvertakenRef.current) publish();
   });
 
   useLayoutEffect(() => {
