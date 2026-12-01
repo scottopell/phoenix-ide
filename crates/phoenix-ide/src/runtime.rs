@@ -1962,7 +1962,7 @@ impl SseBroadcaster {
 
 /// Typed update for conversation metadata pushed mid-session.
 /// Each field is `Option` — only populated fields are serialized to the client.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ConversationMetadataUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
