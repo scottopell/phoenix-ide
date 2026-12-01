@@ -410,3 +410,120 @@ async fn shutdown_ends_a_reads_wait_at_once() {
         assert_eq!(db.pool_observer().settlement_retries(), (1, 0), "{which:?}");
     }
 }
+
+/// Each write that settles a completion, up to the point that matters here: it
+/// takes its connection before it looks at anything, so the rows may be absent.
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    State,
+    SteeringDrain,
+    ToolRoundWithObligation,
+    ToolRoundAndState,
+    StateAndReplay,
+    ChildTerminal,
+    ParentAcceptance,
+}
+
+const WRITES: [Write; 7] = [
+    Write::State,
+    Write::SteeringDrain,
+    Write::ToolRoundWithObligation,
+    Write::ToolRoundAndState,
+    Write::StateAndReplay,
+    Write::ChildTerminal,
+    Write::ParentAcceptance,
+];
+
+async fn write(db: &Database, which: Write) {
+    let state = crate::ConvState::Idle;
+    let now = chrono::Utc::now();
+    let assistant = crate::Message {
+        origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
+        message_id: "assistant".into(),
+        conversation_id: "absent".into(),
+        sequence_id: 1,
+        message_type: crate::MessageType::Agent,
+        content: crate::MessageContent::agent(vec![]),
+        display_data: None,
+        usage_data: None,
+        created_at: now,
+    };
+    match which {
+        Write::State => drop(db.update_conversation_state_at("absent", &state, now).await),
+        Write::SteeringDrain => drop(
+            db.commit_steering_drain("absent", &[assistant], &state, now)
+                .await,
+        ),
+        Write::ToolRoundWithObligation => {
+            let obligation = crate::workflow::DirectTurnTerminalObligationInput {
+                turn_id: phoenix_workflow::TurnAuthorityId(1),
+                expected_generation: 0,
+                terminal: phoenix_workflow::TurnTerminal::Cancelled,
+                projection: crate::workflow::PersistedConversationProjection {
+                    state,
+                    state_updated_at: now,
+                },
+                response_message_id: None,
+            };
+            drop(
+                db.persist_tool_round_with_terminal_obligation_at_cut(
+                    "absent",
+                    &assistant,
+                    &[],
+                    &obligation,
+                    crate::TerminalEvidenceTransactionCut::None,
+                )
+                .await,
+            );
+        }
+        Write::ToolRoundAndState => drop(
+            db.persist_tool_round_and_state("absent", &assistant, &[], &state, now)
+                .await,
+        ),
+        Write::StateAndReplay => drop(
+            db.update_state_and_replay(
+                "absent",
+                &state,
+                now,
+                &phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear,
+            )
+            .await,
+        ),
+        Write::ChildTerminal => drop(
+            db.update_child_state_and_record_sub_agent_terminal(
+                "absent",
+                &state,
+                now,
+                crate::sub_agent_lifecycle::SubAgentTerminalCause::SubmitResult,
+                now,
+            )
+            .await,
+        ),
+        Write::ParentAcceptance => drop(
+            db.update_parent_state_and_accept_sub_agent("absent", &state, now, "child", now)
+                .await,
+        ),
+    }
+}
+
+#[tokio::test]
+async fn each_write_of_a_settlement_waits_again() {
+    for which in WRITES {
+        let (_directory, db) = hooked().await;
+        let held = hold_all(&db).await;
+        let (settlement, _ended) = wait(2);
+        let finished = std::cell::Cell::new(false);
+        let writing = async {
+            settling(settlement, write(&db, which)).await;
+            finished.set(true);
+        };
+        let release = async {
+            while retries(&db) == 0 && !finished.get() {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+        };
+        bounded(async { tokio::join!(writing, release) }).await;
+        assert_eq!(db.pool_observer().settlement_retries(), (1, 0), "{which:?}");
+    }
+}

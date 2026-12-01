@@ -501,6 +501,52 @@ async fn the_same_wait_without_a_stop_asks_the_model() {
     assert!(runtime.llm_task_handle.is_some());
 }
 
+/// Starved only between the two reads, so the wait is the steering queue's read.
+#[tokio::test]
+async fn the_steering_queues_read_waits_again_too() {
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, db) = last_settlement(directory.path(), "read-queue").await;
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let mut runtime = runtime.with_steering_projection_gate(Arc::clone(&gate));
+    let closed = Arc::clone(&gate).lock_owned().await;
+    let observation = runtime.foreground_dispatch.observe().await;
+    let event = runtime
+        .accept_foreground_observation(observation)
+        .unwrap()
+        .unwrap();
+    let before = Arc::strong_count(&gate);
+    let settled = std::cell::Cell::new(false);
+    let settle = async {
+        let outcome = Box::pin(runtime.process_event(event)).await;
+        settled.set(true);
+        outcome
+    };
+    let starve = async {
+        // The settlement clones the gate to wait on it, after its first read.
+        while Arc::strong_count(&gate) == before && !settled.get() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!settled.get(), "the settlement waits at the gate");
+        let mut held = Vec::new();
+        for _ in 0..db.pool().options().get_max_connections() {
+            held.push(db.pool().acquire().await.unwrap());
+        }
+        drop(closed);
+        while db.pool_observer().settlement_retries().0 == 0 && !settled.get() {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(settle, starve).0
+    })
+    .await
+    .expect("the wait is bounded")
+    .unwrap();
+    assert!(!runtime.fatal_local_authority_fence.is_closed());
+    assert_eq!(db.pool_observer().settlement_retries(), (1, 0));
+}
+
 #[tokio::test]
 async fn shutdown_during_a_reads_wait_ends_it_at_once() {
     let directory = tempfile::tempdir().unwrap();
