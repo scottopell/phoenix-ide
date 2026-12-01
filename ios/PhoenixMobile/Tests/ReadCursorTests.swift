@@ -4,21 +4,24 @@ import XCTest
 
 @testable import PhoenixMobile
 
-/// REQ-IOS-023: viewing a conversation acknowledges it once, then observes new
-/// messages. The real view runs against a local HTTP server whose init event,
+/// REQ-IOS-023. The real view runs against a local HTTP server whose init event,
 /// like the real one, carries no ProductConversation identity.
 @MainActor
 final class ReadCursorTests: XCTestCase {
     private let coordinatorKey = "phoenix.coordinatorConversationId"
     private var server: ReadServer!
     private var model: AppModel!
+    private var screen: Screen!
     private var window: UIWindow?
     private var previousDirectory: URL!
+    private var previousInterval: Duration!
 
     override func setUp() async throws {
         previousDirectory = DiskStore.baseDirectory
+        previousInterval = ReadCursor.interval
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-read-cursor-\(UUID().uuidString)")
+        ReadCursor.interval = .milliseconds(20)
         UserDefaults.standard.removeObject(forKey: coordinatorKey)
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
         server = try await ReadServer.start()
@@ -32,6 +35,7 @@ final class ReadCursorTests: XCTestCase {
         model = nil
         server.stop()
         DiskStore.baseDirectory = previousDirectory
+        ReadCursor.interval = previousInterval
         UserDefaults.standard.removeObject(forKey: coordinatorKey)
     }
 
@@ -40,19 +44,23 @@ final class ReadCursorTests: XCTestCase {
         model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
     }
 
-    /// Shows the conversation and waits for the server's init event.
-    private func open(_ row: String) async throws -> ConversationSession {
-        let session = try XCTUnwrap(model.session(for: row))
+    /// Pushes the conversations in order and waits for the last one's init event.
+    @discardableResult
+    private func open(_ rows: String..., phase: ScenePhase = .active) async throws -> ConversationSession {
+        screen = Screen()
+        screen.phase = phase
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(
-            rootView: NavigationStack { ConversationView(session: session) }
-                .environment(model)
-                .environment(\.scenePhase, .active))
+        window.rootViewController = UIHostingController(rootView: Host(screen: screen, model: model))
         window.makeKeyAndVisible()
         self.window = window
-        await eventually("the init event arrived") { session.conversation != nil }
+        for row in rows {
+            screen.path.append(row)
+            let session = try XCTUnwrap(model.session(for: row))
+            await eventually("\(row) shows its latest message") { session.showsLatest }
+        }
+        let session = try XCTUnwrap(model.session(for: rows[rows.count - 1]))
         XCTAssertNil(session.conversation?.product_conversation_id)
         return session
     }
@@ -64,126 +72,327 @@ final class ReadCursorTests: XCTestCase {
         XCTAssertTrue(condition(), "never: \(what); requests: \(server.advances)", file: file, line: line)
     }
 
-    private func settle() async { try? await Task.sleep(for: .milliseconds(500)) }
+    private func settle() async { try? await Task.sleep(for: .milliseconds(600)) }
 
-    private func receiveMessage(in session: ConversationSession) throws {
-        session.receive(.message(seq: 100, message: try JSONDecoder().decode(
-            Message.self,
-            from: Data(#"{"message_id":"m100","sequence_id":100,"message_type":"agent","content":[]}"#.utf8))))
+    private func receiveMessage(_ number: Int, in session: ConversationSession) throws {
+        let json = #"{"message_id":"m\#(number)","sequence_id":\#(number),"message_type":"agent","content":[]}"#
+        session.receive(.message(
+            seq: Int64(number), message: try JSONDecoder().decode(Message.self, from: Data(json.utf8))))
     }
 
-    private func assertOneAcknowledgementThenObserved(
-        of id: String, in session: ConversationSession, file: StaticString = #filePath, line: UInt = #line
-    ) async throws {
-        await eventually("acknowledged", file: file, line: line) { self.server.advances.first == "\(id) acknowledged" }
+    /// Settled after opening: `id` acknowledged exactly once, and nothing else but observations of it.
+    private func assertAcknowledgedOnce(
+        _ id: String, file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        await eventually("acknowledged", file: file, line: line) { !self.server.advances.isEmpty }
         await settle()
-        let before = server.advances.count
-        try receiveMessage(in: session)
-        await eventually("observed", file: file, line: line) { self.server.advances.count > before }
-        XCTAssertEqual(server.advances.last, "\(id) observed", file: file, line: line)
-        XCTAssertEqual(
-            server.advances.filter { $0 != "\(id) observed" }, ["\(id) acknowledged"], file: file, line: line)
+        XCTAssertEqual(server.advances.first, "\(id) acknowledged", file: file, line: line)
+        XCTAssertEqual(Set(server.advances.dropFirst()).subtracting(["\(id) observed"]), [], file: file, line: line)
     }
+
+    private func assertNextMessageIsObserved(
+        _ id: String, in session: ConversationSession, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        server.forgetAdvances()
+        try receiveMessage(100, in: session)
+        await eventually("observed", file: file, line: line) { !self.server.advances.isEmpty }
+        await settle()
+        XCTAssertEqual(Set(server.advances), ["\(id) observed"], file: file, line: line)
+    }
+
+    // MARK: Opening
 
     func testOpeningAcknowledgesOnceAndALaterMessageIsObserved() async throws {
         server.products = [(id: "product-X", row: "X", root: "X")]
         try makeModel()
         await model.refreshList()
         let session = try await open("X")
-        try await assertOneAcknowledgementThenObserved(of: "product-X", in: session)
+        await assertAcknowledgedOnce("product-X")
         XCTAssertEqual(model.listStore.readState(forAggregateId: "product-X"), .read)
+        try await assertNextMessageIsObserved("product-X", in: session)
     }
 
-    func testAConversationOpenedBeforeItsListRowIsAcknowledgedWhenTheRowArrives() async throws {
+    func testANewConversationNeedsNoEarlierListAndNeverSendsItsRowId() async throws {
         try makeModel()
-        let session = try await open("X")
+        model.listStore.upsert(try JSONDecoder().decode(Conversation.self, from: Data(#"{"id":"X"}"#.utf8)))
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        try await open("X")
+        await assertAcknowledgedOnce("product-X")
+    }
+
+    func testAConversationOpenedBeforeItsListRowIsObservedWhenTheRowArrives() async throws {
+        try makeModel()
+        try await open("X")
         await settle()
         XCTAssertEqual(server.advances, [])
         server.products = [(id: "product-X", row: "X", root: "X")]
         await model.refreshList()
-        try await assertOneAcknowledgementThenObserved(of: "product-X", in: session)
-    }
-
-    func testANewConversationFetchesTheListRatherThanUseItsRowId() async throws {
-        try makeModel()
-        model.listStore.upsert(try JSONDecoder().decode(Conversation.self, from: Data(#"{"id":"X"}"#.utf8)))
-        server.products = [(id: "product-X", row: "X", root: "X")]
-        let session = try await open("X")
-        try await assertOneAcknowledgementThenObserved(of: "product-X", in: session)
+        await eventually("observed") { !self.server.advances.isEmpty }
+        XCTAssertEqual(Set(server.advances), ["product-X observed"])
     }
 
     func testEmberIsAcknowledgedByItsOwnEntry() async throws {
         UserDefaults.standard.set("E", forKey: coordinatorKey)
-        server.coordinator = "product-ember"
+        server.coordinator = (id: "product-ember", row: "E")
         try makeModel()
-        await model.refreshList()
         let session = try await open("E")
-        try await assertOneAcknowledgementThenObserved(of: "product-ember", in: session)
+        await assertAcknowledgedOnce("product-ember")
+        try await assertNextMessageIsObserved("product-ember", in: session)
     }
 
-    func testEmberOpenedBeforeItsEntryIsAcknowledgedWhenTheEntryArrives() async throws {
+    func testEmberOpenedBeforeItsEntryIsObservedOnTheNextMessage() async throws {
         UserDefaults.standard.set("E", forKey: coordinatorKey)
         try makeModel()
         let session = try await open("E")
         await settle()
         XCTAssertEqual(server.advances, [])
-        server.coordinator = "product-ember"
-        await model.refreshList()
-        try await assertOneAcknowledgementThenObserved(of: "product-ember", in: session)
+        server.coordinator = (id: "product-ember", row: "E")
+        try await assertNextMessageIsObserved("product-ember", in: session)
     }
 
-    func testAnEarlierRowOfAContinuedConversationAdvancesNothing() async throws {
-        server.products = [(id: "product-X", row: "Y", root: "X")]
+    // MARK: Output the user has not seen
+
+    func testARowContinuedElsewhereStopsAdvancingBeforeTheListCatchesUp() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
         try makeModel()
         await model.refreshList()
         let session = try await open("X")
-        try receiveMessage(in: session)
+        await assertAcknowledgedOnce("product-X")
+
+        server.products = [(id: "product-X", row: "Y", root: "X")]
+        server.forgetAdvances()
+        try receiveMessage(100, in: session)
+        await settle()
+        screen.phase = .inactive
+        await settle()
+        screen.phase = .active
+        await settle()
+        XCTAssertEqual(server.advances, [])
+        XCTAssertEqual(model.listStore.conversations.map(\.transcriptRowIdentity), ["X"])
+    }
+
+    func testARowContinuedBeforeItWasOpenedFromAStaleListAdvancesNothing() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        try makeModel()
+        await model.refreshList()
+        server.products = [(id: "product-X", row: "Y", root: "X")]
+        try await open("X")
         await settle()
         XCTAssertEqual(server.advances, [])
     }
 
-    func testTriggersDuringARequestBecomeOneObservation() async {
+    func testARememberedEmberRowContinuedElsewhereAdvancesNothing() async throws {
+        UserDefaults.standard.set("E", forKey: coordinatorKey)
+        server.coordinator = (id: "product-ember", row: "E2")
+        try makeModel()
+        try await open("E")
+        await settle()
+        XCTAssertEqual(server.advances, [])
+    }
+
+    func testAStreamLostDuringTheListFetchSendsNothing() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        try makeModel()
+        server.holdsList = true
+        let session = try await open("X")
+        await eventually("the list was asked for") { self.server.heldLists > 0 }
+        session.pauseForBackground()
+        server.holdsList = false
+        await settle()
+        XCTAssertEqual(server.advances, [])
+    }
+
+    // MARK: Not on screen
+
+    func testDismissingDuringTheListFetchSendsNothing() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        try makeModel()
+        server.holdsList = true
+        try await open("X")
+        await eventually("the list was asked for") { self.server.heldLists > 0 }
+        screen.path = []
+        await settle()
+        server.holdsList = false
+        await settle()
+        XCTAssertEqual(server.advances, [])
+    }
+
+    func testLeavingTheForegroundDuringTheListFetchSendsNothing() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        try makeModel()
+        server.holdsList = true
+        try await open("X")
+        await eventually("the list was asked for") { self.server.heldLists > 0 }
+        screen.phase = .inactive
+        await settle()
+        server.holdsList = false
+        await settle()
+        XCTAssertEqual(server.advances, [])
+    }
+
+    func testAnInactiveSceneAdvancesNothingUntilItIsActive() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        try makeModel()
+        try await open("X", phase: .inactive)
+        await settle()
+        XCTAssertEqual(server.advances, [])
+        screen.phase = .active
+        await assertAcknowledgedOnce("product-X")
+    }
+
+    func testAConversationCoveredByEmberAdvancesNothing() async throws {
+        UserDefaults.standard.set("E", forKey: coordinatorKey)
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        server.coordinator = (id: "product-ember", row: "E")
+        try makeModel()
+        await model.refreshList()
+        try await open("X", "E")
+        await eventually("Ember was acknowledged") { self.server.advances.contains("product-ember acknowledged") }
+        await settle()
+        server.forgetAdvances()
+        try receiveMessage(100, in: try XCTUnwrap(model.session(for: "X")))
+        screen.phase = .inactive
+        await settle()
+        screen.phase = .active
+        await settle()
+        XCTAssertEqual(Set(server.advances).subtracting(["product-ember observed"]), [])
+    }
+
+    // MARK: Unread marks
+
+    func testAFailedAcknowledgementIsNeverReplayedAsOne() async throws {
+        server.products = [(id: "product-X", row: "X", root: "X")]
+        server.failsAdvances = true
+        try makeModel()
+        let session = try await open("X")
+        await eventually("an attempt") { !self.server.advances.isEmpty }
+        await settle()
+        server.failsAdvances = false
+        try await assertNextMessageIsObserved("product-X", in: session)
+    }
+
+    // MARK: Replacing the path (a notification tap)
+
+    func testReplacingThePathAtEqualDepthAcknowledgesTheNewConversation() async throws {
+        server.products = [(id: "product-A", row: "A", root: "A"), (id: "product-B", row: "B", root: "B")]
+        try makeModel()
+        await model.refreshList()
+        try await open("A")
+        await assertAcknowledgedOnce("product-A")
+        server.forgetAdvances()
+        screen.path = ["B"]
+        await eventually("B was acknowledged") { self.server.advances.contains("product-B acknowledged") }
+        await settle()
+        XCTAssertFalse(server.advances.contains { $0.hasPrefix("product-A") })
+    }
+
+    func testReplacingThePathAtEqualDepthGivesTheViewNewState() async throws {
+        screen = Screen()
+        let recorder = StateRecorder()
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: ProbeHost(screen: screen, recorder: recorder))
+        window.makeKeyAndVisible()
+        self.window = window
+        screen.path = ["A"]
+        await eventually("A was shown") { recorder.states["A"] != nil }
+        await settle()
+        screen.path = ["B"]
+        await eventually("B was shown") { recorder.states["B"] != nil }
+        XCTAssertNotEqual(recorder.states["A"], recorder.states["B"])
+    }
+
+    // MARK: The cursor alone
+
+    func testTriggersDuringAnAttemptBecomeOneObservation() async {
         let cursor = ReadCursor()
         var sent: [ProductConversationReadAdvance] = []
-        func trigger() async {
-            await cursor.advance(identity: { "p" }, refresh: { false }) { _, advance in
+        func trigger() {
+            cursor.trigger(rowId: "X") { advance in
                 sent.append(advance)
                 if sent.count == 1 {
-                    await trigger()
-                    await trigger()
+                    trigger()
+                    trigger()
                 }
-                return true
             }
         }
-        await trigger()
+        cursor.appeared()
+        trigger()
+        await settle()
         XCTAssertEqual(sent, [.acknowledged, .observed])
     }
 
-    func testAFailedAcknowledgementIsTriedAgainAsOne() async {
+    func testAttemptsAreAtLeastAnIntervalApart() async {
+        ReadCursor.interval = .seconds(60)
         let cursor = ReadCursor()
-        var sent: [ProductConversationReadAdvance] = []
-        for _ in 0..<3 {
-            await cursor.advance(identity: { "p" }, refresh: { false }) { _, advance in
-                sent.append(advance)
-                return sent.count > 1
-            }
+        var attempts = 0
+        cursor.appeared()
+        for _ in 0..<5 {
+            cursor.trigger(rowId: "X") { _ in attempts += 1 }
+            try? await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(sent, [.acknowledged, .acknowledged, .observed])
+        XCTAssertEqual(attempts, 1)
+        cursor.disappeared()
     }
 
-    func testARowTheListNeverNamesStopsFetchingIt() async {
+    func testATriggerOffScreenDoesNothing() async {
         let cursor = ReadCursor()
-        var fetches = 0
-        for _ in 0..<10 {
-            await cursor.advance(
-                identity: { nil },
-                refresh: {
-                    fetches += 1
-                    return true
-                },
-                send: { _, _ in true })
+        var attempts = 0
+        cursor.trigger(rowId: "X") { _ in attempts += 1 }
+        cursor.appeared()
+        cursor.disappeared()
+        cursor.trigger(rowId: "X") { _ in attempts += 1 }
+        await settle()
+        XCTAssertEqual(attempts, 0)
+    }
+}
+
+@MainActor
+@Observable
+private final class Screen {
+    var path: [String] = []
+    var phase: ScenePhase = .active
+}
+
+private struct Host: View {
+    @Bindable var screen: Screen
+    let model: AppModel
+
+    var body: some View {
+        NavigationStack(path: $screen.path) {
+            Text("list").navigationDestination(for: String.self) { row in
+                if let session = model.session(for: row) { ConversationView(session: session) }
+            }
         }
-        XCTAssertEqual(fetches, 3)
+        .environment(model)
+        .environment(\.scenePhase, screen.phase)
+    }
+}
+
+@MainActor
+private final class StateRecorder {
+    var states: [String: UUID] = [:]
+}
+
+private struct ProbeHost: View {
+    @Bindable var screen: Screen
+    let recorder: StateRecorder
+
+    var body: some View {
+        NavigationStack(path: $screen.path) {
+            Text("list").navigationDestination(for: String.self) { Probe(row: $0, recorder: recorder) }
+        }
+    }
+}
+
+private struct Probe: View {
+    let row: String
+    let recorder: StateRecorder
+    @State private var state = UUID()
+
+    var body: some View {
+        Text(row).onChange(of: row, initial: true) { recorder.states[row] = state }
     }
 }
 
@@ -193,7 +402,10 @@ private final class ReadServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "read-cursor-server")
     private let lock = NSLock()
     private var storedProducts: [(id: String, row: String, root: String)] = []
-    private var storedCoordinator: String?
+    private var storedCoordinator: (id: String, row: String)?
+    private var storedHoldsList = false
+    private var storedFailsAdvances = false
+    private var held: [NWConnection] = []
     private var storedAdvances: [String] = []
     private var open: [NWConnection] = []
 
@@ -202,12 +414,34 @@ private final class ReadServer: @unchecked Sendable {
         set { lock.withLock { storedProducts = newValue } }
     }
 
-    var coordinator: String? {
+    /// While set, list requests wait for their answer.
+    var holdsList: Bool {
+        get { lock.withLock { storedHoldsList } }
+        set {
+            let waiting: [NWConnection] = lock.withLock {
+                storedHoldsList = newValue
+                defer { if !newValue { held = [] } }
+                return newValue ? [] : held
+            }
+            for connection in waiting { finish(connection, "200 OK", list()) }
+        }
+    }
+
+    var heldLists: Int { lock.withLock { held.count } }
+
+    var failsAdvances: Bool {
+        get { lock.withLock { storedFailsAdvances } }
+        set { lock.withLock { storedFailsAdvances = newValue } }
+    }
+
+    func forgetAdvances() { lock.withLock { storedAdvances = [] } }
+
+    var coordinator: (id: String, row: String)? {
         get { lock.withLock { storedCoordinator } }
         set { lock.withLock { storedCoordinator = newValue } }
     }
 
-    /// "<identity> <kind>" for every read request, in order.
+    /// "<identity> <kind>" for every read request, in order, including failed ones.
     var advances: [String] { lock.withLock { storedAdvances } }
 
     var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
@@ -258,7 +492,14 @@ private final class ReadServer: @unchecked Sendable {
         let path = request[1].components(separatedBy: "?")[0].split(separator: "/").map(String.init)
         switch (request[0], path.count, path.last) {
         case ("GET", 2, "product-conversations"):
-            finish(connection, "200 OK", list())
+            let holds: Bool = lock.withLock {
+                if storedHoldsList { held.append(connection) }
+                return storedHoldsList
+            }
+            if !holds { finish(connection, "200 OK", list()) }
+        case ("GET", 3, "coordinator"):
+            guard let coordinator else { return finish(connection, "404 Not Found", "{}") }
+            finish(connection, "200 OK", #"{"conversation":{"id":"\#(coordinator.row)"}}"#)
         case ("GET", 4, "stream"):
             let event = """
             {"type":"init","sequence_id":0,"conversation":{"id":"\(path[2])","state":{"type":"idle"}},"messages":[],\
@@ -270,7 +511,8 @@ private final class ReadServer: @unchecked Sendable {
         case ("POST", 4, "read"):
             let kind = body.contains("acknowledged") ? "acknowledged" : "observed"
             lock.withLock { storedAdvances.append("\(path[2]) \(kind)") }
-            finish(connection, "200 OK", #"{"state":"read"}"#)
+            let fails = failsAdvances
+            finish(connection, fails ? "503 Service Unavailable" : "200 OK", fails ? "{}" : #"{"state":"read"}"#)
         default:
             finish(connection, "503 Service Unavailable", "{}")
         }
@@ -294,7 +536,7 @@ private final class ReadServer: @unchecked Sendable {
             """
         }
         let entry = coordinator.map {
-            #"{"product_conversation_id":"\#($0)","read_state":{"state":"unread","reason":"new_activity"}}"#
+            #"{"product_conversation_id":"\#($0.id)","read_state":{"state":"unread","reason":"new_activity"}}"#
         } ?? "null"
         return "{\"product_conversations\":[\(rows.joined(separator: ","))],\"coordinator\":\(entry)}"
     }

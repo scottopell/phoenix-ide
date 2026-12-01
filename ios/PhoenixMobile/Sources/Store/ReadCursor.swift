@@ -1,40 +1,64 @@
 import Foundation
 
-/// Advances the server's read cursor for one visit to a conversation: one
-/// acknowledgement, then observations, which never clear an unread mark.
-/// Triggers that arrive while a request is out become one more request.
+/// When a conversation on screen advances the server's read cursor
+/// (REQ-IOS-023). Opening it acknowledges, in one attempt. Everything after,
+/// that attempt failing included, only observes: an acknowledgement sent later
+/// could clear an unread mark made since.
+///
+/// One attempt runs at a time and at most one per `interval`; triggers that
+/// arrive meanwhile become one more. Leaving the screen cancels it.
 @MainActor
 final class ReadCursor {
-    private var acknowledgedId: String?
-    private var isAdvancing = false
+    /// Test seam.
+    static var interval: Duration = .seconds(5)
+
+    private var rowId: String?
+    private var isOpening = true
+    private var isOnScreen = false
+    private var task: Task<Void, Never>?
     private var triggeredAgain = false
-    /// A row the list never names must not refetch the list on every message.
-    private var refreshesLeft = 3
 
     nonisolated init() {}
 
-    /// `identity` is read again after every wait. `refresh` fetches what
-    /// supplies it, and returns whether it did.
-    func advance(
-        identity: () -> String?,
-        refresh: () async -> Bool,
-        send: (String, ProductConversationReadAdvance) async -> Bool
-    ) async {
-        guard !isAdvancing else {
+    func appeared() { isOnScreen = true }
+
+    func disappeared() {
+        isOnScreen = false
+        stop()
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        triggeredAgain = false
+    }
+
+    /// `attempt` must check for cancellation before it sends anything.
+    func trigger(
+        rowId: String, attempt: @escaping @MainActor (ProductConversationReadAdvance) async -> Void
+    ) {
+        // A view can be handed another conversation without being replaced.
+        if rowId != self.rowId {
+            stop()
+            self.rowId = rowId
+            isOpening = true
+        }
+        guard isOnScreen else { return }
+        guard task == nil else {
             triggeredAgain = true
             return
         }
-        isAdvancing = true
-        defer { isAdvancing = false }
-        repeat {
-            if identity() == nil, refreshesLeft > 0, await refresh() {
-                refreshesLeft -= 1
-            }
-            triggeredAgain = false
-            guard let id = identity() else { continue }
-            let advance: ProductConversationReadAdvance =
-                acknowledgedId == id ? .observed : .acknowledged
-            if await send(id, advance), advance == .acknowledged { acknowledgedId = id }
-        } while triggeredAgain
+        task = Task {
+            repeat {
+                triggeredAgain = false
+                let advance: ProductConversationReadAdvance = isOpening ? .acknowledged : .observed
+                isOpening = false
+                await attempt(advance)
+                try? await Task.sleep(for: Self.interval)
+                // Cancelled: `task` is no longer this one.
+                guard !Task.isCancelled else { return }
+            } while triggeredAgain
+            task = nil
+        }
     }
 }

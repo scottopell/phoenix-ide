@@ -70,21 +70,29 @@ struct ConversationView: View {
         } message: {
             Text(session.lastErrorToast ?? "")
         }
-        .onAppear { session.start() }
-        .onDisappear { session.closeView() }
-        .onChange(of: model.readIdentity(forTranscriptRowId: session.conversationId), initial: true) { advanceRead() }
+        .onAppear {
+            session.start()
+            readCursor.appeared()
+            advanceRead()
+        }
+        .onDisappear {
+            readCursor.disappeared()
+            session.closeView()
+        }
+        .onChange(of: session.showsLatest) { advanceRead() }
+        .onChange(of: model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)) { advanceRead() }
         .onChange(of: session.messages.last?.message_id) { advanceRead() }
-        .onChange(of: scenePhase) { if scenePhase == .active { advanceRead() } }
+        .onChange(of: scenePhase) {
+            if scenePhase == .active { advanceRead() } else { readCursor.stop() }
+        }
         .onChange(of: model.connectivity.isOnline) { advanceRead() }
     }
 
     private func advanceRead() {
-        guard scenePhase == .active else { return }
-        Task {
-            await readCursor.advance(
-                identity: { model.readIdentity(forTranscriptRowId: session.conversationId) },
-                refresh: { await model.refreshListForReadIdentity() },
-                send: { await model.advanceRead(productConversationId: $0, advance: $1) })
+        guard scenePhase == .active, session.showsLatest else { return }
+        readCursor.trigger(rowId: session.conversationId) { [model, session] advance in
+            await model.advanceRead(
+                viewing: session.conversationId, advance: advance, showsLatest: { session.showsLatest })
         }
     }
 

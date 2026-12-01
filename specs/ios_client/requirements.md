@@ -865,6 +865,10 @@ THE SYSTEM SHALL show the server's read state for each conversation row and for 
 
 WHILE the user views a conversation with the app active
 THE SYSTEM SHALL acknowledge it on open and observe new messages as they arrive, using the shared read contract of `specs/conversation-ui/requirements.md` REQ-CONV-027
+AND SHALL advance it only while the transcript shown is the conversation's newest row and is current with the server
+AND SHALL NOT retry an acknowledgement that did not succeed, because a retry could clear an unread mark made since
+
+Opening a closed conversation's read-only history SHALL NOT change its read state; the row offers that action.
 
 WHEN the user swipes a conversation row, or long-presses the Ember entry
 THE SYSTEM SHALL offer to mark it unread or read
