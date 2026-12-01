@@ -335,6 +335,24 @@ async fn a_settlement_waits_again_and_keeps_the_process_up() {
     ));
 }
 
+/// The round's last result takes another write than the ones before it.
+#[tokio::test]
+async fn the_last_settlement_of_a_round_waits_again_too() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("last.db");
+    let db = crate::db::Database::open_for_settlement_wait_test(path.to_str().unwrap(), FIRST_WAIT)
+        .await;
+    let mut runtime = preparing(&db, "last", 2).await;
+    assert!(settle_one(&mut runtime).await);
+    settle_while_starved(&mut runtime, &db, async {})
+        .await
+        .unwrap();
+    assert!(!runtime.fatal_local_authority_fence.is_closed());
+    assert_eq!(db.pool_observer().settlement_retries(), (1, 0));
+    let messages = db.get_messages("last").await.unwrap();
+    assert_eq!(messages.len(), 3, "the assistant message and both results");
+}
+
 /// A Stop during the wait is seen at once, does not end it, and applies before
 /// anything else launches.
 #[tokio::test]
@@ -399,9 +417,13 @@ async fn shutdown_during_the_wait_ends_it_without_waiting_out_the_budget() {
             let _ = tokio::time::timeout(Duration::from_secs(5), hold.acquire()).await;
         });
         let ended = async {
-            while db.pool_observer().settlement_retries() != (1, 0) {
-                tokio::task::yield_now().await;
-            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while db.pool_observer().settlement_retries() != (1, 0) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the closed fence ends the one wait");
             let waited = started.get().map(|at| at.elapsed());
             released.add_permits(1);
             waited

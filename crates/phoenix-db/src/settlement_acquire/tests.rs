@@ -3,8 +3,8 @@ use crate::{Database, SqliteWorkloadCollector};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-const ACQUIRE: Duration = Duration::from_secs(1);
-const BUDGET: Duration = Duration::from_millis(2_500);
+const ACQUIRE: Duration = Duration::from_secs(2);
+const BUDGET: Duration = Duration::from_secs(3);
 const BOUND: Duration = Duration::from_secs(20);
 
 /// One connection, so holding it is holding the pool.
@@ -81,8 +81,10 @@ async fn a_connection_that_comes_free_during_the_extra_wait_settles_the_write() 
 async fn outside_a_settlement_nothing_waits_again() {
     let (_directory, db, _other) = database(Duration::ZERO).await;
     let _held = db.pool().acquire().await.unwrap();
+    let started = Instant::now();
     let error = bounded(db.begin_settlement_write()).await.unwrap_err();
     assert!(matches!(error, sqlx::Error::PoolTimedOut));
+    assert!(started.elapsed() < ACQUIRE + ACQUIRE / 2);
     assert_eq!(retries(&db), 0);
 }
 
@@ -115,7 +117,11 @@ async fn an_attempt_gets_only_what_is_left_of_the_budget() {
         .unwrap_err();
     let waited = started.elapsed();
     assert!(waited >= BUDGET, "{waited:?}");
-    assert!(waited < ACQUIRE + BUDGET + ACQUIRE, "{waited:?}");
+    // The last attempt has one second left; a renewed one would take two.
+    assert!(
+        waited < ACQUIRE + BUDGET + Duration::from_millis(800),
+        "{waited:?}"
+    );
 }
 
 #[tokio::test]
@@ -129,12 +135,14 @@ async fn shutdown_ends_the_wait_without_waiting_out_the_budget() {
             tokio::task::yield_now().await;
         }
         ended.cancel();
+        Instant::now()
     };
-    let (began, ()) = bounded(async {
+    let (began, cancelled_at) = bounded(async {
         tokio::join!(settling(settlement, db.begin_settlement_write()), shutdown)
     })
     .await;
     assert!(matches!(began.unwrap_err(), sqlx::Error::PoolTimedOut));
+    assert!(cancelled_at.elapsed() < ACQUIRE / 2);
     assert_eq!(db.pool_observer().settlement_retries(), (1, 0));
 }
 

@@ -948,7 +948,7 @@ impl ForegroundDispatch {
         };
         batch.calls.iter().all(|call| match &call.phase {
             CallPhase::Preparing(preparation) => preparation.is_finished(),
-            phase => matches!(phase, CallPhase::Unissued),
+            phase => matches!(phase, CallPhase::Unissued | CallPhase::Retired),
         })
     }
 
