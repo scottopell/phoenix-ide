@@ -25,6 +25,7 @@ import type { ManagedResourceCategory } from '../generated/ManagedResourceCatego
 import { formatGitShaForDisplay } from '../utils';
 import { ReleaseUpdatePanel } from './ReleaseUpdatePanel';
 import { OperationalObservations } from './OperationalObservations';
+import architectureDocUrl from 'virtual:architecture-doc-url';
 import './AboutDeploymentPage.css';
 
 const RESOURCE_POLL_MS = 1_000;
@@ -1148,6 +1149,7 @@ export function AboutDeploymentPage() {
         <section className="view active">
           <div className="view-header">
             <h2>About this deployment</h2>
+            <a className="settings-inline-btn" href={architectureDocUrl}>Architecture</a>
             <div className="view-header-actions">
               <button
                 type="button"

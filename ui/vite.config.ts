@@ -1,3 +1,4 @@
+import { architectureDocsPlugin } from './scripts/architectureDocs';
 import { frontendSource, viewReporterBuild } from './qualification/viewReporterBuild';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -170,11 +171,15 @@ const isLadle = process.env.PHOENIX_LADLE === '1';
 // https://vitejs.dev/config/
 export default defineConfig(isLadle ? {
   define: sourceDefines,
-  plugins: [gitkeep()],
+  plugins: [{
+    name: 'architecture-doc-url-ladle-stub',
+    resolveId(id) { return id === 'virtual:architecture-doc-url' ? '\0virtual:architecture-doc-url' : null; },
+    load(id) { return id === '\0virtual:architecture-doc-url' ? 'export default "/assets/architecture-ladle.html"' : null; },
+  }, gitkeep()],
   server: { fs: { allow: [resolve(__dirname), realpathSync(resolve(__dirname, 'node_modules'))] } },
 } : {
   define: sourceDefines,
-  plugins: [viewReporterBuild(), react(), shikiLangPrune(), gitkeep()],
+  plugins: [architectureDocsPlugin(), viewReporterBuild(), react(), shikiLangPrune(), gitkeep()],
   server: {
     allowedHosts: true,
     ...(httpsServer ? { https: httpsServer } : {}),

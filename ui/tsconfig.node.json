@@ -7,7 +7,8 @@
     "moduleResolution": "bundler",
     "allowSyntheticDefaultImports": true,
     "strict": true,
+    "target": "ES2022",
     "noEmit": true
   },
-  "include": ["vite.config.ts", "vite.controlled-functional.config.ts", "qualification/viewReporterBuild.ts"]
+  "include": ["vite.config.ts", "vite.controlled-functional.config.ts", "qualification/viewReporterBuild.ts", "scripts/architectureDocs.ts", "scripts/architectureEvidence.ts", "scripts/architectureDocs.test.ts"]
 }
