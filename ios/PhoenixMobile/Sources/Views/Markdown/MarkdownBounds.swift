@@ -51,6 +51,56 @@ enum MarkdownBounds {
         return nil
     }
 
+    /// The end of `text` that is as large as `prefix` would draw, or nil for all of
+    /// it. A part of its own: its ranges are not the whole text's.
+    static func suffix(
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics,
+        column: CGFloat = MarkdownBounds.column
+    ) -> MarkdownText? {
+        let string = text.string as NSString
+        guard string.length > alwaysFits else { return nil }
+        let isCode = role.kind == .code
+        let fontSize = role.fontSize(metrics)
+        let lineHeight = isCode ? MarkdownCodeSize.lineHeight(metrics) : fontSize * 1.4
+        let maxLines = Int(size / lineHeight)
+        let advance = isCode ? MarkdownCodeSize.advance(metrics) : fontSize * 0.55
+        let perLine = Int((isCode ? size : column) / advance)
+        var lines = 1
+        var used = 0
+        var index = string.length
+        while index > 0 {
+            let unit = string.character(at: index - 1)
+            if isLineEnd(unit) {
+                lines += 1
+                used = 0
+            } else {
+                used += unit == 0x09 ? 8 : unit < 0x80 ? 1 : 2
+                if used > perLine {
+                    // A line of code that is too wide is all that is drawn.
+                    if isCode { break }
+                    lines += 1
+                    used = unit == 0x09 ? 8 : unit < 0x80 ? 1 : 2
+                }
+            }
+            if lines > maxLines { break }
+            index -= 1
+        }
+        guard index > 0 else { return nil }
+        let character = string.rangeOfComposedCharacterSequence(at: index - 1)
+        let start = NSMaxRange(character)
+        let kept = NSRange(location: start, length: string.length - start)
+        guard kept.length > 0 else { return nil }
+        return MarkdownText(
+            string: string.substring(with: kept),
+            spans: text.spans.compactMap { span in
+                var range = NSIntersectionRange(span.range, kept)
+                guard range.length > 0 else { return nil }
+                range.location -= start
+                return MarkdownText.Span(range: range, style: span.style, target: span.target)
+            },
+            blockIndex: nil)
+    }
+
     /// At most `units` of `text`, or nil for all of it.
     static func prefix(_ text: MarkdownText, units: Int) -> MarkdownText? {
         text.string.utf16.count > units ? cut(text, at: units) : nil

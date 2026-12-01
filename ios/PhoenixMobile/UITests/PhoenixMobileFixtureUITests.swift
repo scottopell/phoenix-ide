@@ -70,6 +70,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    func testStreamingTextIsShownAtOnce() {
+        launchFixture(.normal)
+        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        let text = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Streaming tail with fixed timing'")).firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+    }
+
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
         for (name, dark, size) in [
             ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),

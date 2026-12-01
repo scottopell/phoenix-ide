@@ -150,6 +150,7 @@ enum MarkdownTextCache {
 
     private static let strings = NSCache<Key, NSAttributedString>()
     private static let sizes = NSCache<Key, NSValue>()
+    private static let words = NSCache<Key, NSNumber>()
 
     /// How many texts have been built and laid out, for the performance gates.
     private(set) static var buildCount = 0
@@ -160,11 +161,14 @@ enum MarkdownTextCache {
         sizes.countLimit = 8_192
         // A key keeps its text.
         sizes.totalCostLimit = 8 * 1024 * 1024
+        words.countLimit = 8_192
+        words.totalCostLimit = 2 * 1024 * 1024
     }()
 
     static func removeAll() {
         strings.removeAllObjects()
         sizes.removeAllObjects()
+        words.removeAllObjects()
     }
 
     static func attributed(
@@ -195,6 +199,17 @@ enum MarkdownTextCache {
     /// The widest run that may not be broken: a word, except where the web lets
     /// it break anywhere, in longer inline code and in links.
     static func widestWord(
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
+    ) -> CGFloat {
+        _ = limit
+        let key = Key(text, role, metrics, width: 0)
+        if let hit = words.object(forKey: key) { return CGFloat(hit.doubleValue) }
+        let widest = measuredWord(text, role, metrics)
+        words.setObject(NSNumber(value: Double(widest)), forKey: key, cost: text.string.utf16.count * 2)
+        return widest
+    }
+
+    private static func measuredWord(
         _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
     ) -> CGFloat {
         let string = text.string as NSString
@@ -232,7 +247,7 @@ enum MarkdownTextCache {
             && !trimmed.unicodeScalars.contains(where: MarkdownColumnKind.isSpace)
     }
 
-    private static func build(
+    static func build(
         _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
     ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()

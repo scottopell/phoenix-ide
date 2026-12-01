@@ -226,4 +226,51 @@ final class ConversationSessionReducerTests: XCTestCase {
         XCTAssertTrue(session.outbox.visibleEntries.isEmpty)
         XCTAssertEqual(session.outbox.entries.first?.status, .reconciled)
     }
+
+    /// What the user opened in a reply goes with the reply, or with nothing.
+    @MainActor
+    func testWhatWasOpenedInAStreamingReplyMovesToItsMessageOrIsDropped() throws {
+        let expansion = MarkdownExpansion.shared
+        let session = makeSession()
+        let row = MarkdownRowID(content: 0, ordinal: 0)
+        func key(_ id: String) -> MarkdownExpansion.Key { .init(messageID: id, blockIndex: 0, row: row) }
+        func isOpen(_ id: String) -> Bool { expansion.isOpen(key(id), by: false) }
+        func stream(_ request: String, _ seq: Int64) {
+            session.receive(.token(seq: seq, text: "a", requestId: request))
+            expansion.set(key(MarkdownExpansion.streamingID(request)), open: true)
+        }
+        session.receive(.stateChange(
+            seq: 1, state: .string("llm_requesting"), presentationMode: "working", stateUpdatedAt: nil))
+        stream("reducer-r1", 2)
+        XCTAssertEqual(session.streamingRequestId, "reducer-r1")
+        let json = #"{"message_id":"reducer-m1","sequence_id":3,"message_type":"agent","content":[]}"#
+        session.receive(.message(
+            seq: 3, message: try JSONDecoder().decode(Message.self, from: Data(json.utf8))))
+        XCTAssertNil(session.streamingRequestId)
+        XCTAssertTrue(isOpen("reducer-m1"))
+        XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("reducer-r1")))
+
+        stream("reducer-r2", 4)
+        session.receive(.token(seq: 5, text: "b", requestId: "reducer-r3"))
+        XCTAssertEqual(session.streamingText, "b")
+        XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("reducer-r2")), "retried")
+
+        stream("reducer-r3", 6)
+        func reconnect(replaying events: [JSONValue], tip: Int64) throws {
+            session.receive(.initSnapshot(.init(
+                conversation: try conversation(), messages: [], agentWorking: true,
+                presentationMode: "working", lastSequenceId: tip, pendingAnchorSequenceId: 3,
+                pendingEvents: events, pendingTruncated: events.isEmpty)))
+        }
+        let replayed = try self.json(
+            #"{"type":"token","sequence_id":6,"text":"a","request_id":"reducer-r3"}"#)
+        try reconnect(replaying: [replayed], tip: 6)
+        XCTAssertTrue(isOpen(MarkdownExpansion.streamingID("reducer-r3")), "the same reply")
+        try reconnect(replaying: [], tip: 6)
+        XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("reducer-r3")), "lost")
+        session.receive(.token(seq: 7, text: "a", requestId: "reducer-r3"))
+        expansion.set(key(MarkdownExpansion.streamingID("reducer-r3")), open: true)
+        session.receive(.agentDone(seq: 8))
+        XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("reducer-r3")))
+    }
 }

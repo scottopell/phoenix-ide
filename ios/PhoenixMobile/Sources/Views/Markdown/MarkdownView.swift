@@ -110,7 +110,31 @@ final class MarkdownExpansion {
 
     func isOpen(_ key: Key, by source: Bool) -> Bool { chosen[key] ?? source }
 
-    func set(_ key: Key, open: Bool) { chosen[key] = open }
+    @ObservationIgnored private var changedAt = Date.distantPast
+
+    /// Whether a disclosure is opening or closing on the screen.
+    var isBeingChanged: Bool { -changedAt.timeIntervalSinceNow < 0.3 }
+
+    func set(_ key: Key, open: Bool) {
+        changedAt = .now
+        chosen[key] = open
+    }
+
+    /// What a text is called while it arrives: it is not yet a message.
+    static func streamingID(_ requestID: String?) -> String { "streaming/\(requestID ?? "")" }
+
+    /// The text of `requestID` is now `messageID`, or will never be a message. A
+    /// block's index is the same in both; a row's place in the message may not be.
+    func finish(_ requestID: String, as messageID: String?) {
+        let streaming = Self.streamingID(requestID)
+        for (key, open) in chosen where key.messageID == streaming {
+            chosen[key] = nil
+            guard let messageID, key.blockIndex != nil else { continue }
+            var moved = key
+            moved.messageID = messageID
+            chosen[moved] = open
+        }
+    }
 
     func removeAll() { chosen.removeAll() }
 
@@ -240,10 +264,12 @@ struct MarkdownRowView: View, Equatable {
     @ViewBuilder
     private func tail(_ text: MarkdownText, _ kind: MarkdownRole.Kind) -> some View {
         let role = MarkdownRole(kind: kind, muted: muted)
-        if text.string.utf16.count > MarkdownTailText.textViewLimit {
-            MarkdownTailText(text: text, role: role, metrics: metrics)
+        // Its end is what is arriving.
+        let shown = MarkdownBounds.suffix(text, role, metrics, column: column) ?? text
+        if shown.string.utf16.count > MarkdownTailText.textViewLimit {
+            MarkdownTailText(text: shown, role: role, metrics: metrics)
         } else {
-            SelectableTextBlock(text: text, role: role, label: label)
+            SelectableTextBlock(text: shown, role: role, label: label, isTail: true)
         }
     }
 
@@ -308,7 +334,8 @@ struct MarkdownRowView: View, Equatable {
         case .code(_, let text):
             MarkdownCodeBlock(text: text, metrics: metrics, label: label, isTail: isTail)
         case .table(let table):
-            MarkdownTableView(table: table, metrics: metrics, label: label, muted: muted)
+            MarkdownTableView(
+                table: table, metrics: metrics, label: label, muted: muted, isTail: isTail)
         case .rule:
             Rectangle()
                 .fill(Color(uiColor: .separator))
@@ -464,7 +491,9 @@ struct MarkdownCodeBlock: View {
 
     var body: some View {
         let role = MarkdownRole(kind: .code)
-        if let shown = MarkdownBounds.prefix(text, role, metrics) {
+        if isTail {
+            box(MarkdownBounds.suffix(text, role, metrics) ?? text)
+        } else if let shown = MarkdownBounds.prefix(text, role, metrics) {
             VStack(alignment: .leading, spacing: 0) {
                 box(shown)
                 MarkdownShowAllButton(text: text, role: role)

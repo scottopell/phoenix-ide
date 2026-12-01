@@ -114,12 +114,22 @@ final class MarkdownTextView: UITextView {
         didSet {
             guard spoken != oldValue else { return }
             accessibilityLabel = spoken?.label
-            spokenElements = spoken.map { MarkdownSpokenElement.elements($0, in: self) } ?? []
+            areElementsCurrent = false
         }
     }
 
+    private var areElementsCurrent = false
+    private var elements: [MarkdownSpokenElement] = []
+
     /// Empty when the view is itself the element.
-    private(set) var spokenElements: [MarkdownSpokenElement] = []
+    /// Made when asked for, and kept while the text grows: VoiceOver holds on to them.
+    var spokenElements: [MarkdownSpokenElement] {
+        if !areElementsCurrent {
+            elements = spoken.map { MarkdownSpokenElement.elements($0, in: self, reusing: elements) } ?? []
+            areElementsCurrent = true
+        }
+        return elements
+    }
 
     var ownsSpeech: Bool { spoken?.isOwn ?? false }
 
@@ -201,6 +211,9 @@ struct SelectableTextBlock: UIViewRepresentable {
     var label: String?
     /// Whether something beside the text speaks it, all but its links.
     var speaksOnlyLinks = false
+    /// Whether the text may still grow. Nothing of it is cached then, as its
+    /// prefixes would push out texts that are drawn again.
+    var isTail = false
 
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.legibilityWeight) private var legibility
@@ -238,7 +251,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         coordinator.messageID = messageID
         coordinator.selectionMenu = selectionMenu
         let content = Coordinator.Content(
-            text: text, role: role, metrics: metrics, alignment: alignment)
+            text: text, role: role, metrics: metrics, alignment: alignment, isCached: !isTail)
         // Assigning the text drops a held selection.
         if coordinator.content?.isSame(as: content) != true {
             coordinator.content = content
@@ -262,9 +275,14 @@ struct SelectableTextBlock: UIViewRepresentable {
             return proposal.replacingUnspecifiedDimensions()
         case .fill:
             guard let width = proposal.width, width > 0, width.isFinite else { return nil }
-            return CGSize(
-                width: width,
-                height: MarkdownTextCache.size(text, role, metrics, width: width).height)
+            guard isTail else {
+                return CGSize(
+                    width: width,
+                    height: MarkdownTextCache.size(text, role, metrics, width: width).height)
+            }
+            let content = Coordinator.Content(
+                text: text, role: role, metrics: metrics, alignment: alignment, isCached: false)
+            return CGSize(width: width, height: context.coordinator.height(content, width: width))
         }
     }
 
@@ -275,6 +293,7 @@ struct SelectableTextBlock: UIViewRepresentable {
             var role: MarkdownRole
             var metrics: MarkdownMetrics
             var alignment: NSTextAlignment
+            var isCached: Bool
 
             func isSame(as other: Content) -> Bool {
                 role == other.role && metrics == other.metrics && alignment == other.alignment
@@ -298,7 +317,9 @@ struct SelectableTextBlock: UIViewRepresentable {
             }
 
             @MainActor var attributed: NSAttributedString {
-                let shared = MarkdownTextCache.attributed(text, role, metrics)
+                let shared = isCached
+                    ? MarkdownTextCache.attributed(text, role, metrics)
+                    : MarkdownTextCache.build(text, role, metrics)
                 guard alignment != .natural, shared.length > 0,
                       let base = shared.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
                         as? NSParagraphStyle,
@@ -354,6 +375,18 @@ struct SelectableTextBlock: UIViewRepresentable {
                   let item = selectionMenu?(selection)
             else { return nil }
             return UIMenu(children: [item] + suggestedActions)
+        }
+
+        private var measured: (content: Content, width: CGFloat, height: CGFloat)?
+
+        /// A layout pass asks more than once.
+        func height(_ content: Content, width: CGFloat) -> CGFloat {
+            if let measured, measured.width == width, measured.content.isSame(as: content) {
+                return measured.height
+            }
+            let height = MarkdownLayout.measure(content.attributed, width: width).height
+            measured = (content, width, height)
+            return height
         }
 
         func updated() { updates += 1 }

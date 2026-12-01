@@ -93,6 +93,13 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | An incomplete disclosure is not promoted | SD "does not promote an incomplete disclosure containing real unfinished quote code" | shared vectors |
 | Containers and disclosures are not split | SD "keeps complete root containers and disclosures together" | golden |
 
+- The last text of a reply that is arriving is bounded as a finished one is, and shows
+  its end. A finished text shows its start, with "Show all".
+- A row is drawn again when it is no longer the last one, so a selection in the last
+  row, made while the reply arrives, is lost.
+- Of what was opened in a reply that is arriving, a disclosure with an empty summary is
+  closed again when the reply is finished.
+
 ## Known parser differences
 
 The native parser is pulldown-cmark; the web's is micromark. Names in parentheses

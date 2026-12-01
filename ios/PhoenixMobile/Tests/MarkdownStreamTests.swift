@@ -74,6 +74,235 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(strings(stream), ["second"])
     }
 
+    // MARK: - The bubble
+
+    @Observable
+    final class Arriving {
+        var text: String
+        var isShown = true
+        init(_ text: String) { self.text = text }
+    }
+
+    private struct BubbleScreen: View {
+        let arriving: Arriving
+        let request: String?
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                if arriving.isShown { StreamingBubble(text: arriving.text, requestID: request) }
+            }
+        }
+    }
+
+    /// The texts on screen, in a window tall enough for what is to come.
+    private func hostedBubble(_ arriving: Arriving, request: String? = nil) -> () -> [String] {
+        let controller = UIHostingController(rootView: BubbleScreen(arriving: arriving, request: request)
+            .frame(width: 390, height: 600, alignment: .top))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        window.windowScene = UIApplication.shared.connectedScenes.lazy
+            .compactMap { $0 as? UIWindowScene }.first
+        window.rootViewController = controller
+        window.isHidden = false
+        windows.append(window)
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        return {
+            for _ in 0..<4 {
+                controller.view.layoutIfNeeded()
+                self.settle(0.02)
+            }
+            return all(controller.view).compactMap { ($0 as? UITextView)?.text }
+        }
+    }
+
+    func testTheBubbleShowsItsTextAtOnceAndAsItGrows() {
+        let arriving = Arriving("first words")
+        let shown = hostedBubble(arriving)
+        XCTAssertEqual(shown(), ["first words"])
+        arriving.text += " and more\n\nsecond"
+        settle(0.3)
+        XCTAssertEqual(shown(), ["first words and more", "second"])
+    }
+
+    func testTheBubbleComesBackAfterItHasDisappeared() {
+        let arriving = Arriving("first words")
+        let shown = hostedBubble(arriving)
+        XCTAssertEqual(shown(), ["first words"])
+        arriving.isShown = false
+        XCTAssertEqual(shown(), [])
+        arriving.isShown = true
+        XCTAssertEqual(shown(), ["first words"])
+    }
+
+    // MARK: - Disclosures
+
+    private let disclosure = "<details><summary>S</summary>\n\nbody\n\n</details>\n\nend"
+
+    func testWhatIsOpenedInTheBubbleStaysWithItsMessage() throws {
+        let expansion = MarkdownExpansion.shared
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(disclosure))
+        let row = content.rows[0]
+        guard case .summary(let text, let open) = row.kind else { return XCTFail("summary") }
+        func isOpen(_ id: String) -> Bool {
+            expansion.isOpen(MarkdownExpansion.key(row, text, messageID: id), by: open)
+        }
+        func openInBubble(_ request: String) {
+            expansion.set(
+                MarkdownExpansion.key(row, text, messageID: MarkdownExpansion.streamingID(request)), open: true)
+        }
+        openInBubble("r1")
+        XCTAssertTrue(isOpen(MarkdownExpansion.streamingID("r1")))
+        XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("r2")), "another reply's")
+        XCTAssertFalse(isOpen(""))
+        expansion.finish("r1", as: "m1")
+        XCTAssertTrue(isOpen("m1"))
+        XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("r1")))
+        openInBubble("r2")
+        expansion.finish("r2", as: nil)
+        XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("r2")))
+        XCTAssertFalse(isOpen("m2"))
+    }
+
+    func testTheBubbleDrawsWhatWasOpenedInItsOwnReply() throws {
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(disclosure))
+        guard case .summary(let text, _) = content.rows[0].kind else { return XCTFail("summary") }
+        XCTAssertEqual(hostedBubble(Arriving(disclosure), request: "r3")(), ["S", "end"])
+        MarkdownExpansion.shared.set(
+            MarkdownExpansion.key(
+                content.rows[0], text, messageID: MarkdownExpansion.streamingID("r3")), open: true)
+        XCTAssertEqual(hostedBubble(Arriving(disclosure), request: "r3")(), ["S", "body", "end"])
+        XCTAssertEqual(hostedBubble(Arriving(disclosure), request: "r4")(), ["S", "end"])
+    }
+
+    func testAChangeByTheUserIsToldApartFromTextThatArrives() {
+        let expansion = MarkdownExpansion.shared
+        settle(0.35)
+        XCTAssertFalse(expansion.isBeingChanged)
+        expansion.set(.init(
+            messageID: "d-change", blockIndex: 0, row: MarkdownRowID(content: 0, ordinal: 0)), open: true)
+        XCTAssertTrue(expansion.isBeingChanged)
+        settle(0.35)
+        XCTAssertFalse(expansion.isBeingChanged)
+    }
+
+    // MARK: - Bounds and caches
+
+    func testALongTailShowsItsEndWithinTheBound() throws {
+        let words = (0..<3_000).map { "w\($0)" }.joined(separator: " ")
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(words))
+            let (height, _) = host(MarkdownView(content: content, isStreaming: true), width: 390, size: size)
+            XCTAssertLessThanOrEqual(height, MarkdownBounds.size + 200, "\(size)")
+            let metrics = MarkdownMetrics(size, legibility: nil)
+            let end = try XCTUnwrap(MarkdownBounds.suffix(
+                MarkdownText(string: words), MarkdownRole(kind: .body), metrics))
+            XCTAssertTrue(words.hasSuffix(end.string))
+            XCTAssertTrue(end.string.hasSuffix("w2999"))
+            XCTAssertNil(end.blockIndex)
+            let start = try XCTUnwrap(MarkdownBounds.prefix(
+                MarkdownText(string: words), MarkdownRole(kind: .body), metrics))
+            XCTAssertEqual(
+                Double(end.string.utf16.count) / Double(start.string.utf16.count), 1, accuracy: 0.2)
+        }
+    }
+
+    func testGrowingCodeShowsItsLastLines() {
+        let code = (0..<400).map { "line \($0)" }.joined(separator: "\n")
+        let metrics = MarkdownMetrics(.large, legibility: nil)
+        let end = MarkdownBounds.suffix(MarkdownText(string: code), MarkdownRole(kind: .code), metrics)
+        XCTAssertEqual(end?.string.split(separator: "\n").last, "line 399")
+        XCTAssertLessThan(end?.string.utf16.count ?? .max, code.utf16.count)
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse("```\n" + code))
+        let height = host(MarkdownView(content: content, isStreaming: true), width: 390, size: .large).0
+        XCTAssertLessThanOrEqual(height, MarkdownBounds.size + 100)
+    }
+
+    func testASuffixMovesItsSpansAndKeepsCharactersWhole() throws {
+        let body = MarkdownRole(kind: .body)
+        let metrics = MarkdownMetrics(.accessibility5, legibility: nil)
+        let string = String(repeating: "👩‍👩‍👧 ", count: 800) + "end"
+        let end = (string as NSString).range(of: "end", options: .backwards)
+        let text = MarkdownText(
+            string: string, spans: [.init(range: end, style: .strong, target: nil)], blockIndex: 4)
+        let shown = try XCTUnwrap(MarkdownBounds.suffix(text, body, metrics))
+        XCTAssertEqual((shown.string as NSString).substring(with: shown.spans[0].range), "end")
+        XCTAssertTrue(shown.string.allSatisfy { "👩‍👩‍👧 end".contains($0) })
+        XCTAssertNil(MarkdownBounds.suffix(MarkdownText(string: "short"), body, metrics))
+    }
+
+    /// A tail's prefixes would push out what is drawn again.
+    func testATailIsNotCached() {
+        MarkdownTextCache.removeAll()
+        let tail = "a tail that nothing else draws"
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(tail))
+        let before = (MarkdownTextCache.buildCount, MarkdownTextCache.measureCount)
+        _ = host(MarkdownView(content: content, isStreaming: true), width: 390, size: .large)
+        XCTAssertEqual(MarkdownTextCache.buildCount, before.0)
+        XCTAssertEqual(MarkdownTextCache.measureCount, before.1)
+        _ = host(MarkdownView(content: content), width: 390, size: .large)
+        XCTAssertGreaterThan(MarkdownTextCache.measureCount, before.1)
+    }
+
+    private func table(_ rows: Int) -> MarkdownTable {
+        let lines = (0..<rows).map { "| row \($0) | some words here | value \($0) | a longer cell of prose, number \($0) |" }
+        let source = "| a | b | c | d |\n|---|---|---|---|\n" + lines.joined(separator: "\n")
+        for case .table(let table) in MarkdownParser.parse(source).blocks { return table }
+        fatalError("no table")
+    }
+
+    func testAnArrivingTableIsLaidOutOncePerTextAndNotCached() {
+        let metrics = MarkdownMetrics(.large, legibility: nil)
+        func lay(_ table: MarkdownTable, cached: Bool) -> Int {
+            let before = MarkdownTableCache.layoutCount
+            _ = MarkdownTableCache.layout(
+                table, metrics, available: 361, viewport: 391, isCached: cached)
+            return MarkdownTableCache.layoutCount - before
+        }
+        XCTAssertEqual(lay(table(3), cached: false), 1)
+        XCTAssertEqual(lay(table(3), cached: false), 0, "in the same pass")
+        XCTAssertEqual(lay(table(4), cached: false), 1)
+        XCTAssertEqual(lay(table(3), cached: false), 1, "nothing kept the first")
+        XCTAssertEqual(lay(table(3), cached: true), 1)
+        XCTAssertEqual(lay(table(3), cached: true), 0)
+        XCTAssertGreaterThan(MarkdownTableCache.cost(table(100)), 100 * 4 * 64)
+    }
+
+    /// Printed, as a machine's speed is no test.
+    func testWhatATableOfAHundredRowsCosts() {
+        let metrics = MarkdownMetrics(.large, legibility: nil)
+        MarkdownTextCache.removeAll()
+        func time(_ work: () -> Void) -> Double {
+            let start = Date()
+            work()
+            return -start.timeIntervalSinceNow * 1_000
+        }
+        let tables = (90...100).map(table)
+        let first = time {
+            _ = MarkdownTableCache.layout(tables[0], metrics, available: 360, viewport: 390, isCached: false)
+        }
+        let next = tables.dropFirst().map { table in
+            time { _ = MarkdownTableCache.layout(table, metrics, available: 360, viewport: 390, isCached: false) }
+        }
+        print("TABLE first \(first) ms, then \(next) ms")
+        XCTAssertLessThan(next.sorted()[next.count / 2], max(first, 1))
+    }
+
+    /// VoiceOver holds on to the elements it has been given.
+    func testATailsElementsStayTheSameWhileItGrows() throws {
+        let view = MarkdownTextView(frame: .zero, textContainer: nil)
+        func speak(_ source: String) -> [MarkdownSpokenElement] {
+            for case .paragraph(let text) in MarkdownParser.parse(source).blocks {
+                view.spoken = MarkdownSpoken(label: nil, text: text, isHeading: false)
+            }
+            return view.spokenElements
+        }
+        let before = speak("a [b](https://x.y) c")
+        let after = speak("a [b](https://x.y) c d [e](https://x.z)")
+        XCTAssertEqual(before.count, 2)
+        XCTAssertEqual(after.count, 3)
+        XCTAssertTrue(before[0] === after[0] && before[1] === after[1])
+        XCTAssertEqual(after[0].accessibilityValue, "a b c d e")
+        XCTAssertEqual(after[2].accessibilityLabel, "e")
+    }
+
     // MARK: - Same result as a finished message
 
     private let source = """

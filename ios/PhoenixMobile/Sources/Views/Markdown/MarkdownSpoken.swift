@@ -46,13 +46,12 @@ struct MarkdownSpoken: Equatable {
 /// A text with links, or one link in it.
 final class MarkdownSpokenElement: UIAccessibilityElement {
     private weak var view: MarkdownTextView?
-    private let range: NSRange
-    private let url: URL?
+    private var range: NSRange
+    private var url: URL?
 
-    init(_ view: MarkdownTextView, range: NSRange, url: URL?) {
+    private init(_ view: MarkdownTextView) {
         self.view = view
-        self.range = range
-        self.url = url
+        range = NSRange(location: 0, length: 0)
         super.init(accessibilityContainer: view)
     }
 
@@ -70,31 +69,49 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
         return true
     }
 
-    @MainActor
-    static func elements(_ spoken: MarkdownSpoken, in view: MarkdownTextView) -> [MarkdownSpokenElement] {
+    private struct Stop {
+        var label: String?
+        var value: String?
+        var traits: UIAccessibilityTraits
+        var range: NSRange
+        var url: URL?
+    }
+
+    private static func stops(_ spoken: MarkdownSpoken) -> [Stop] {
         guard !spoken.links.isEmpty else { return [] }
         let header: UIAccessibilityTraits = spoken.isHeading ? .header : []
         let text = spoken.text as NSString
-        let whole = NSRange(location: 0, length: text.length)
-        func element(_ link: MarkdownSpoken.Link) -> MarkdownSpokenElement {
-            let element = MarkdownSpokenElement(view, range: link.range, url: link.url)
-            element.accessibilityLabel = text.substring(with: link.range)
-            element.accessibilityTraits = .link
+        let links = spoken.links.map { link in
+            Stop(
+                label: text.substring(with: link.range), value: nil, traits: .link,
+                range: link.range, url: link.url)
+        }
+        if spoken.linksOnly { return links }
+        if let link = spoken.onlyLink {
+            let string = text.substring(with: link.range)
+            return [Stop(
+                label: spoken.label ?? string, value: spoken.label == nil ? nil : string,
+                traits: header.union(.link), range: link.range, url: link.url)]
+        }
+        let all = Stop(
+            label: spoken.label, value: spoken.text, traits: header.union(.staticText),
+            range: NSRange(location: 0, length: text.length), url: nil)
+        return [all] + links
+    }
+
+    /// `old` elements stay the same stops, as far as there are any.
+    @MainActor
+    static func elements(
+        _ spoken: MarkdownSpoken, in view: MarkdownTextView, reusing old: [MarkdownSpokenElement]
+    ) -> [MarkdownSpokenElement] {
+        stops(spoken).enumerated().map { index, stop in
+            let element = index < old.count ? old[index] : MarkdownSpokenElement(view)
+            element.range = stop.range
+            element.url = stop.url
+            element.accessibilityLabel = stop.label
+            element.accessibilityValue = stop.value
+            element.accessibilityTraits = stop.traits
             return element
         }
-        if spoken.linksOnly { return spoken.links.map { element($0) } }
-        if let link = spoken.onlyLink {
-            let element = MarkdownSpokenElement(view, range: link.range, url: link.url)
-            let string = text.substring(with: link.range)
-            element.accessibilityLabel = spoken.label ?? string
-            element.accessibilityValue = spoken.label == nil ? nil : string
-            element.accessibilityTraits = header.union(.link)
-            return [element]
-        }
-        let all = MarkdownSpokenElement(view, range: whole, url: nil)
-        all.accessibilityLabel = spoken.label
-        all.accessibilityValue = spoken.text
-        all.accessibilityTraits = header.union(.staticText)
-        return [all] + spoken.links.map { element($0) }
     }
 }

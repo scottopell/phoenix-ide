@@ -92,6 +92,7 @@ struct ConversationView: View {
                     messages: session.messages,
                     toolIndex: session.toolUseIndex,
                     streamingText: session.streamingText,
+                    streamingRequestId: session.streamingRequestId,
                     outboxSession: session)
                 StateDetailView(session: session, availableHeight: availableHeight)
                 ComposerView(session: session, draft: $draft)
@@ -157,6 +158,7 @@ struct ConversationTranscriptView: View {
     let messages: [Message]
     let toolIndex: [String: ToolUseRef]
     let streamingText: String
+    var streamingRequestId: String?
     var outboxSession: ConversationSession?
 
     var body: some View {
@@ -168,12 +170,14 @@ struct ConversationTranscriptView: View {
                             .id(message.message_id)
                     }
                     if !streamingText.isEmpty {
-                        StreamingBubble(text: streamingText)
+                        StreamingBubble(text: streamingText, requestID: streamingRequestId)
                             .id("streaming")
                             // Text is drawn after it arrives, at most ten times
                             // a second, so follow what is drawn.
                             .background(GeometryReader { geometry in
                                 Color.clear.onChange(of: geometry.size.height) {
+                                    // What the user opens grows downwards where it is.
+                                    guard !MarkdownExpansion.shared.isBeingChanged else { return }
                                     proxy.scrollTo("bottom", anchor: .bottom)
                                 }
                             })
@@ -232,27 +236,6 @@ struct ConnectionStateBody: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 3)
             .background(.thinMaterial)
-    }
-}
-
-/// In-flight LLM text from token events.
-struct StreamingBubble: View {
-    let text: String
-    @State private var stream = MarkdownStream()
-
-    var body: some View {
-        Group {
-            if let content = stream.content {
-                MarkdownView(content: content, isStreaming: true)
-                    .modifier(AgentBubble())
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: text, initial: true) { stream.update(text) }
-        .onDisappear { stream.cancel() }
-        .onAppear { stream.update(text) }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("message.streaming")
     }
 }
 
