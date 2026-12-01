@@ -28505,7 +28505,10 @@ mod steer_drain_detector_tests {
                      WHEN NEW.message_type = 'tool' BEGIN {refuse}; END"
                 ),
             ] {
-                sqlx::query(&sql).execute(db.pool()).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
             }
             let _ = child.process_event(submit_result_event("done")).await;
             child.retry_terminal_transition().await;
