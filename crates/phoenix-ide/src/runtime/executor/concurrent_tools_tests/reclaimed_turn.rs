@@ -13,6 +13,7 @@ use phoenix_workflow::{
 /// A runtime was away for longer than its claim lasts, so the worker sent the turn's
 /// event twice, under two attempts. On a real database only the second may start it.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // One turn, claimed twice, from acceptance to launch.
 async fn a_reclaimed_turns_first_event_asks_the_model_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("reclaimed.db");

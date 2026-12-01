@@ -26068,11 +26068,11 @@ mod steer_drain_detector_tests {
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn conversation_runtime_dispatches_real_zero_and_normal_bash_waits() {
+        use tokio::io::AsyncReadExt;
+
         if !crate::tools::bash::native_launcher_available() {
             return;
         }
-        use tokio::io::AsyncReadExt;
-
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("runtime-started");
         let release = temp.path().join("release");
