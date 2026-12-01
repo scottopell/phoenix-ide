@@ -596,7 +596,13 @@ with tempfile.TemporaryDirectory() as temporary:
         assert output.read_text() == f'browser_cli={expected}\n'
 
 linux_job = job_sections['build-linux']
-# Each extra workspace binary repeats a fat-LTO link, so server builds name the only one shipped.
+# macOS alone overrides the shared profile, for the whole job: the two Cargo builds
+# would otherwise compile their common dependencies twice.
+mac_profile = ('    env:\n      CARGO_PROFILE_RELEASE_MIN_LTO: thin\n'
+               '      CARGO_PROFILE_RELEASE_MIN_CODEGEN_UNITS: "16"\n    runs-on: ')
+assert mac_profile in build_macos_job
+assert workflow.count('CARGO_PROFILE_') == build_macos_job.count('CARGO_PROFILE_') == 2
+# Each extra workspace binary repeats the LTO link, so server builds name the only one shipped.
 for section, expected in [(linux_job, ['release-min', 'release']), (build_macos_job, ['release-min'])]:
     builds = [line.strip() for line in section.splitlines()
               if line.strip().startswith('cargo build') and 'phoenix-browser' not in line]
