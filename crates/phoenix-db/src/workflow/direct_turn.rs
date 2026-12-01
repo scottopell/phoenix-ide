@@ -7988,9 +7988,9 @@ mod tests {
                 "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
                  INSERT OR IGNORE INTO durable_turns (
                      turn_id, workflow_id, conversation_id, client_turn_key, prepared_fingerprint,
-                     disposition, generation, terminal_kind, owns_conversation
+                     prepared_payload, disposition, generation, terminal_kind, owns_conversation
                  ) SELECT 1000000 + i, 1000000 + i, 'conv-a', 'settled-' || i, 'fingerprint',
-                          'Runtime', 1, 'Completed', 0 FROM n",
+                          zeroblob(4096), 'Runtime', 1, 'Completed', 0 FROM n",
             )
             .bind(settled)
             .execute(&mut *connection)
@@ -8065,9 +8065,9 @@ mod tests {
             let inserted = sqlx::query(
                 "INSERT INTO durable_turns (
                      workflow_id, conversation_id, client_turn_key, prepared_fingerprint,
-                     disposition, generation, terminal_kind, owns_conversation
+                     prepared_payload, disposition, generation, terminal_kind, owns_conversation
                  ) SELECT 1 + MAX(workflow_id), ?1, 'key-' || hex(randomblob(8)), 'fingerprint',
-                          ?2, 1, ?3, ?4 FROM durable_turns",
+                          x'00', ?2, 1, ?3, ?4 FROM durable_turns",
             )
             .bind(conversation)
             .bind(disposition)
