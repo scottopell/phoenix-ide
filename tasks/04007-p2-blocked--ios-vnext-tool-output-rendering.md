@@ -6,7 +6,7 @@ Give every current Phoenix tool invocation and result an intentional, legible na
 
 ## Dependencies
 
-Blocked by ProductConversation migration and the rendering fixture harness.
+Blocked by message annotations (42005): this is audit Phase 3 work, and both edit the message views. The `patch` renderer comes first. The fixture harness is done, and renderers do not depend on the migration.
 
 ## Scope
 

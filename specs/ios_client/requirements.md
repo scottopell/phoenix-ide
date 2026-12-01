@@ -149,6 +149,14 @@ OR a reconnect receives a definitive not-found response for that conversation
 THE SYSTEM SHALL remove its transcript, snapshot, outbox, and list entry
 AND disable further interaction with the deleted conversation
 
+WHEN reconciliation compares local state with an applied server list
+THE SYSTEM SHALL NOT treat a row id standing in for a missing ProductConversation
+identity as an owned or removed ProductConversation, though a server-supplied
+identity equal to the row id is one
+AND SHALL remove no session, outbox, snapshot, draft or tombstone for a row that
+the newly applied list, or a known server relation, places in a surviving
+ProductConversation
+
 **Rationale:** Mirrors the web client's connection machine against the
 server contract in `specs/sse_wire/sse_wire.allium`; the init-as-resync
 design means the client never needs gap detection.
@@ -266,6 +274,29 @@ AND stream in-flight agent text from token events
 AND fall back to a compact JSON rendering for unrecognized content shapes
 rather than omitting them
 
+WHEN rendering agent text, streaming or finalized
+THE SYSTEM SHALL present headings, ordered, unordered, task and nested lists,
+fenced and indented code, block quotes, tables, thematic breaks, links,
+emphasis, strikethrough and inline code as native block and inline structures
+AND present `<details>` and `<summary>` as a native disclosure according to
+REQ-CONV-025
+AND keep code and tables readable at any width by scrolling them horizontally
+without scrolling the transcript horizontally
+AND interpret Markdown as the web conversation renderer does, as
+`markdown_parity.md` states feature by feature, including footnotes, hidden
+reference definitions, dropped table cells beyond the header's columns, and an
+empty box for an empty fence
+AND show raw HTML, and content nested deeper than the renderer's limit, as source
+text
+AND open only absolute http, https and mailto links
+AND use the same block presentation for streaming and finalized text, so that
+finalizing a message does not change how its text is laid out
+AND SHALL NOT run scripts, load remote images, or render raw HTML
+
+WHEN agent text is finalized
+THE SYSTEM SHALL make the text of every block selectable with native selection
+handles, to any sub-range within that block, and copyable
+
 WHEN rendering a tool invocation or result
 THE SYSTEM SHALL dispatch on the tool name to a native renderer when one
 exists
@@ -323,6 +354,15 @@ detail area between transcript and composer:
   dismiss action
 - any unhandled state whose presentation mode is error renders a visible
   error card rather than disappearing
+
+WHEN rendering the state detail area
+THE SYSTEM SHALL describe the state in words meant for a person rather than in
+protocol identifiers
+AND SHALL NOT repeat in an inline status line what a visible needs-action or
+error card already states
+
+WHEN the user opens a conversation whose state requires them
+THE SYSTEM SHALL show its needs-action or error card in view
 
 WHEN the server state permits cancellation
 THE SYSTEM SHALL expose the cancel control, including while provisioning, or awaiting recovery
@@ -456,7 +496,8 @@ silent double-apply.
 
 ### REQ-IOS-014: Versioned Persistence
 
-WHEN a durable store (outbox, conversation snapshot, conversation list)
+WHEN a durable store (outbox, composer draft, conversation snapshot,
+conversation list)
 is written
 THE SYSTEM SHALL wrap the payload in an envelope carrying a schema version
 
@@ -822,6 +863,33 @@ AND SHALL expose truthful accessible naming and disabled-state feedback.
 
 ---
 
+### REQ-IOS-027: TestFlight Distribution
+
+WHEN a TestFlight build is uploaded by the hosted workflow
+THE SYSTEM SHALL require the build commit to be the head of `main`, again at signing
+AND require the newest completed, uncancelled iOS CI run on `main` covering the same iOS sources to have passed
+
+WHEN the workflow signs or uploads
+THE SYSTEM SHALL expose signing credentials only in a protected environment, to a job that installs and builds nothing and that verifies the archive it received
+AND remove credential files when that step ends, including on failure
+
+WHEN an archive is about to be signed
+THE SYSTEM SHALL refuse it, before any credential reaches the signing tool, unless it holds exactly the one unsigned app, with no link, nested bundle, embedded entitlement or code besides the app's executable
+
+WHEN a build is prepared for upload
+THE SYSTEM SHALL give it the UTC minute of its archive as build number
+AND SHALL refuse it when its version, bundle identifier, SDK, export-compliance declaration or signature is not the intended one, when its binary contains Debug-only code, or when it uses a required-reason API that its privacy manifest does not declare
+
+THE SYSTEM SHALL offer a validate mode that archives, signs and exports without uploading
+
+Uploaded builds SHALL be restricted to internal testing.
+
+**Rationale:** The app holds the server password and messages that exist nowhere
+else until delivered, so a build must be traceable to reviewed sources and must
+install over the previous one.
+
+---
+
 ### REQ-IOS-023: Unread Conversations and Mark Unread
 
 WHEN the native conversation list refreshes
@@ -843,8 +911,371 @@ WHEN the native conversation list renders a conversation
 THE SYSTEM SHALL present its state indicator, title, unread indicator, and cached pull request badge on a single line
 AND SHALL NOT show the slug, branch, or relative date in the row
 
+THE SYSTEM SHALL distinguish working, needs-you, error, idle, done and unknown
+in the state indicator by shape as well as color, so that each is identifiable
+in grayscale
+AND SHALL expose the state in words to accessibility
+AND SHALL scale the indicator with Dynamic Type
+
 WHEN the title and pull request badge cannot fit on one line
 THE SYSTEM SHALL truncate the title first and move the badge to a second line rather than hide it
 
 The pull request badge SHALL show the number and, when not open, its state, and SHALL expose the number, state, and review feedback status to accessibility.
 
+---
+
+### REQ-IOS-025: Annotate Agent Messages
+
+WHEN the user selects non-empty text wholly within one text block of a finalized
+agent message
+AND the conversation accepts chat
+THE SYSTEM SHALL offer Add note in the native edit menu beside the system
+selection actions
+AND leave native selection, handles, copying and scrolling unchanged
+AND SHALL NOT offer it for streaming text, tool interfaces, user or queued
+messages, state cards, or editable fields
+
+WHEN accessibility navigation focuses an eligible text block
+THE SYSTEM SHALL offer Add note for the whole block as an accessibility action,
+without requiring a selection gesture
+
+WHEN the user chooses Add note
+THE SYSTEM SHALL show a dock directly above the composer with a short source
+preview, a note field, Add to message and dismiss
+AND retain the exact selected text and source identity after native selection
+clears
+AND SHALL NOT open the software keyboard until the user activates the note field
+AND keep the dock within the visible area above the keyboard
+
+WHILE the dock holds note text
+THE SYSTEM SHALL require Add to message or explicit discard before another
+passage replaces it
+
+WHEN the user activates Add to message with a non-blank note
+THE SYSTEM SHALL add one annotation owning the complete quotation, its source
+identity and the note to that conversation's draft exactly once
+AND preserve draft text and the transcript reading position
+AND dismiss the dock and acknowledge the addition accessibly
+AND SHALL NOT submit a message or focus the composer
+
+THE SYSTEM SHALL give each annotation a stable number in creation order
+AND SHALL NOT renumber the others or reuse a number while the draft or its
+unresolved submission holds any annotation
+AND highlight each annotated passage and show its number beside it without
+changing the message text, restoring both when the passage's row is rebuilt
+AND expose every number where several annotations begin on the same line
+
+WHILE an annotation's sheet row has focus, it is open, or it was the target of a
+successful jump and the chip still has focus
+THE SYSTEM SHALL distinguish its passage and number from the others
+
+WHILE the draft or its unresolved submission holds annotations
+THE SYSTEM SHALL show one chip above the composer, with a touch target of at
+least 44 by 44 points, that states how many notes are attached and offers no
+bulk removal
+AND keep the chip, draft field and send control usable at 390 points wide with
+the keyboard shown and at every Dynamic Type size
+
+WHEN the user activates the chip
+THE SYSTEM SHALL open one modal sheet listing the annotations in creation order
+with number, quotation excerpt and note preview
+AND show how many rows are hidden above or below when the list scrolls
+AND give each row controls to open it, jump to its passage, and remove it, each
+at least 44 by 44 points
+AND keep the sheet open and every row in place until the user closes it, leaving
+an inert placeholder where an annotation was removed or its submission resolved
+
+WHEN the user opens an annotation from the sheet
+THE SYSTEM SHALL show its complete quotation and editable note within the same
+sheet, saving edits as they are typed, with removal and jump to passage
+AND on return place accessibility focus on the row it came from
+
+WHEN the user repeats a tap at the point that removed a row, or that moved
+between the list and the annotation
+THE SYSTEM SHALL NOT remove another annotation or send a message as a result of
+that repetition
+
+WHEN an annotation is removed
+THE SYSTEM SHALL remove its highlight and number together without changing
+unrelated draft text or annotations
+AND move accessibility focus to an adjacent row, or when none remains to the
+sheet's close control
+
+WHEN the sheet closes
+THE SYSTEM SHALL move accessibility focus to the chip, or to the composer when
+no annotations remain, without scrolling the transcript
+
+WHEN the user requests a jump to a passage
+THE SYSTEM SHALL close the sheet only if the passage is found
+AND otherwise keep it open and explain that the passage is unavailable
+
+WHEN an annotation's quotation no longer matches the text at its anchor, or its
+message is not present
+THE SYSTEM SHALL keep the annotation editable and sendable with its stored
+quotation
+AND SHALL NOT highlight any other passage in its place
+
+WHILE an annotation's submission is unresolved
+THE SYSTEM SHALL show that it is sending, prevent editing and removing it, and
+keep it available to open read-only and to jump to its passage
+
+WHILE the conversation does not accept chat
+THE SYSTEM SHALL keep the draft, its annotations and its unfinished note
+readable and their passages reachable
+AND SHALL NOT add, edit, remove or send any of them
+
+WHEN the user sends a message with annotations
+THE SYSTEM SHALL produce the same message text as the web client for the same
+draft text, quotation, source message identity and note, isolating the quotation
+from surrounding Markdown
+AND trim surrounding whitespace from the draft text only, before formatting
+AND send it through one ordinary queue entry together with any staged images,
+whether the conversation is idle, offline, or mid-turn
+AND accept annotations without draft text as a non-empty message
+
+An annotation's anchor is its message, block index, UTF-16 range within that
+block's rendered text, and quotation. The block index counts the message's
+selectable text blocks from zero in reading order, across all of its agent text
+content, and never restarts within a message. Each paragraph, heading, code block,
+table cell (header first, then row by row), disclosure summary and source block is
+one block when its rendered text is non-empty. A list item's nested blocks and a
+disclosure's contents follow it and count whether or not they are shown. A
+footnote's blocks count after the body, in footnote order. Quotes and lists are
+containers, not blocks, and their children count. Rules, list markers, task markers
+and empty text do not count.
+
+Rendered text is exactly the text view's string. Task boxes, bullets, ordinals,
+footnote numbers beside their notes, and code info strings are drawn outside it; a
+footnote reference is its number; a soft break is one space and a hard break one
+newline; a code block drops its one trailing newline; an image is its alt text, or
+"Image" when that is empty.
+
+**Rationale:** Reacting to specific passages of a reply is a core feedback
+journey, at a desk or on the move. The presentation follows the compact web
+layout in `specs/prose-feedback/requirements.md` (REQ-PF-018, REQ-PF-019) so the
+two clients behave alike; ownership differs as REQ-IOS-026 requires.
+
+---
+
+### REQ-IOS-026: Durable Composer Draft
+
+THE SYSTEM SHALL own one composer draft per transcript row, holding its text,
+staged images, annotations, and an unfinished note in the dock
+AND keep that draft across navigation, backgrounding, process termination and
+relaunch
+
+A draft belongs to one transcript row, known when that row's composer opens and
+never changed; a row's composer edits only that row's draft.
+
+A draft is non-empty when it has text, images, notes, an unfinished note, or a
+submission.
+
+WHEN a composer is shown for a transcript row
+THE SYSTEM SHALL show every other non-empty draft of the same ProductConversation
+above that composer as a read-only block
+
+WHEN the ProductConversation is in History, or no composer is shown for it
+THE SYSTEM SHALL show all its non-empty drafts as the same read-only blocks in
+whichever view is shown, including the History view
+
+WHEN a draft is shown as a block
+THE SYSTEM SHALL show its text, images, notes, unfinished note and submission
+AND offer Copy text, giving the text, the formatted notes, the unfinished note in
+the same form, and any submission's text and notes
+AND allow its images to be viewed and shared
+AND offer Discard, with confirmation, unless the draft holds a submission
+AND SHALL NOT append it to another draft or send it
+
+WHILE a row does not accept chat
+THE SYSTEM SHALL offer Copy text, image viewing and sharing, and confirmed
+Discard for that row's own draft as for a block
+
+WHERE blocks are shown, or would be if a draft were non-empty
+THE SYSTEM SHALL also show every visible queue entry of every known row of that
+ProductConversation whose composer is not shown, with its text, images, status,
+and withholding or failure reason
+AND offer Copy text, image viewing and sharing, and for failed and
+recoverable-inconsistency entries Retry and Discard according to REQ-IOS-002
+AND show an entry and the submission it came from once
+AND say when a draft or outbox of such a row cannot be read
+
+WHEN deciding which drafts belong to the same ProductConversation
+THE SYSTEM SHALL follow only relations the server supplied, from the list's row
+map, Product History, or a lookup by row id
+AND store with each relation which of those supplied it
+AND SHALL NOT record a row id as a ProductConversation identity that the server
+did not supply
+AND treat an identity equal to the row id that has no stored source as unknown
+AND treat a stored Coordinator mark as the relation of Ember's drafts, which are
+never looked up
+AND keep a draft with no known relation and show it when its own row is opened
+
+WHEN a server-supplied relation is known for a non-empty draft
+THE SYSTEM SHALL store that relation and its source with the draft
+AND replace it only with a newer server-supplied one
+AND keep it when a list omits that ProductConversation, until the draft is
+removed
+
+WHILE online, after each list refresh and when any conversation opens
+THE SYSTEM SHALL look up every row that has a stored unmarked draft or a visible
+queue entry, is not known to be the Coordinator's, and whose relation is absent
+or is only its own row id standing in for one
+AND delete nothing because a lookup by row id failed or found nothing
+AND ignore a result from an earlier sign-in or cache generation
+
+WHEN the draft changes
+THE SYSTEM SHALL save it within one second, coalescing changes made meanwhile
+AND save pending changes at once when the conversation closes, the app leaves
+the foreground, or the user sends
+
+WHEN a save, a recorded submission, a removal or a queue entry is treated as
+durable
+THE SYSTEM SHALL require evidence that its revision, or a newer revision with
+the same effect, was actually written
+AND SHALL NOT treat a superseded or failed write or removal as that evidence
+
+THE SYSTEM SHALL exclude stored drafts from device backup
+AND protect them so that they are readable after the first unlock following a
+restart
+
+WHEN a draft cannot be saved
+THE SYSTEM SHALL keep it usable in memory
+AND state that it may not survive a restart
+AND retry on later changes
+
+WHEN the draft store is unreadable or written by a newer app version
+THE SYSTEM SHALL, when a composer needs the draft, use an empty in-memory draft in
+place of the stored one until the process ends, and state that drafts in this
+conversation cannot be saved
+AND treat the stored draft as unread and SHALL NOT load it again in that process
+AND SHALL NOT write or remove the stored file because the in-memory draft was
+edited, sent, emptied or discarded; only permanent deletion, sign-out and clearing
+local data remove it
+
+WHEN the conversation's stored outbox is unreadable or written by a newer app
+version
+THE SYSTEM SHALL refuse the send, record no submission, keep the draft editable,
+and explain why
+
+WHILE staged images exceed the attachment budget of REQ-IOS-015
+THE SYSTEM SHALL keep them all and refuse the send until the user removes some
+
+WHEN the user sends a draft
+THE SYSTEM SHALL durably record the sent contents in the draft as a submission
+under the identity of the queue entry that will carry them, before that entry is
+created
+AND, when the submission cannot be recorded, create no queue entry, return the
+contents to editing, and explain the failure
+AND, when the draft store is unreadable or newer, record the submission in
+memory only
+
+WHEN the submission is recorded
+THE SYSTEM SHALL, if the conversation still accepts chat, create its queue entry
+according to REQ-IOS-002 with the chat text, staged images and annotations
+formatted as REQ-IOS-025 requires
+AND persist on that entry a mark that it came from a recorded draft, until the
+server accepts the entry; an entry from a submission recorded in memory only
+carries no mark
+AND show the contents as that queue entry and as sending notes rather than as
+editable text
+AND, if the conversation no longer accepts chat, create no entry and return the
+contents to editing
+
+WHEN the queue entry is durably persisted
+THE SYSTEM SHALL remove the submission from the draft
+AND keep text, images and annotations added after the send
+AND SHALL NOT attempt delivery of the entry until that removal is durable,
+unless the submission was recorded in memory only
+
+WHEN any delivery attempt is made for a row, by an open conversation or by the
+persisted-queue sweep
+THE SYSTEM SHALL first try to load that row's draft if it is unread and run
+first-load recovery
+AND withhold a marked entry only while that draft cannot be read or holds an
+unresolved submission with that entry's local id
+AND withhold an unmarked entry only while an in-memory submission with that local
+id has not been durably queued
+AND treat a missing draft as read and empty
+AND keep a withheld entry visible as queued with the reason
+AND deliver other entries regardless of a withheld one
+AND try loading again on each delivery trigger, unless an in-memory draft stands
+in for the stored one
+
+THE SYSTEM SHALL include in the persisted-queue sweep every row whose stored
+draft holds a submission, or whose draft has not been read in this process,
+whether its outbox file is missing, empty, or holds no sendable entry
+
+WHILE a submission is unresolved
+THE SYSTEM SHALL accept further editing
+AND SHALL NOT start another send from that draft
+AND retry the failed write on the delivery triggers of REQ-IOS-004
+
+WHEN a draft holding a submission is first loaded after the process starts
+THE SYSTEM SHALL remove the submission if a queue entry with its identity is in
+the persisted outbox
+AND resume persisting that entry if it is only in memory
+AND return its text, images and annotations to the draft, ahead of anything
+added later and keeping annotation numbers, only when the entry is absent both
+in memory and on disk
+AND, while the outbox is unreadable or written by a newer app version, show the
+submission's text, images and notes read-only with the reason, allow copying the
+text, and decide when the outbox becomes readable
+
+WHILE the draft of any known row of a ProductConversation holds a submission, or
+cannot be read
+THE SYSTEM SHALL block Close and archive of that ProductConversation, and explain
+why
+
+WHEN a delivered entry is rejected, or fails in transport
+THE SYSTEM SHALL leave it to REQ-IOS-002 and SHALL NOT restore its contents to
+the draft
+
+WHEN a draft whose store is writable becomes empty
+THE SYSTEM SHALL remove its stored file
+
+WHEN the conversation moves to History
+THE SYSTEM SHALL keep its draft
+
+WHEN a ProductConversation is permanently deleted, by either the live or the
+reconciled path
+THE SYSTEM SHALL first resolve every row of it known from the deletion event, the
+list row map, the history cache, sessions and the relations stored with drafts,
+which remain available after a list has dropped the ProductConversation
+AND fence all those rows' drafts, whether or not a draft exists, rejecting any
+earlier or in-flight save that would recreate them
+AND durably remove every one of those files before removing the history cache,
+any session's conversation, or any remaining list relation, and before notifying
+any owner of the deletion
+AND remove the outboxes of the same rows
+AND, on a failure or a generation change, leave the stored drafts and their
+relations in place so that the deletion is retried, including after a relaunch
+AND delete only its own draft for a row with no known relation
+
+WHEN reconciliation decides which ProductConversations were deleted
+THE SYSTEM SHALL count a draft only under an ordinary ProductConversation whose
+relation to that row came from a server list, Product History or lookup response,
+and never under the Coordinator's
+AND compare a list only with relations known before that list was requested
+AND treat omission from a list as deletion only when a list supplied the stored
+relation; otherwise require a definitive not-found response for that
+ProductConversation's identity, so that one still being provisioned, which lists
+omit, keeps its drafts
+
+WHEN the user signs out or clears local data
+THE SYSTEM SHALL remove every draft and submission, and the stored creation
+attempt of the New-conversation form
+AND reject any earlier or in-flight save that would recreate them
+AND name unsent drafts in the confirmation
+
+These rules cover composers of existing transcript rows. The New-conversation
+message belongs to its creation form and creation attempt, never to an IosDraft,
+and is not carried into the created row's draft.
+
+Photos being loaded but not yet staged are not part of the draft.
+
+**Rationale:** The client's promise is that it does not lose the user's words.
+That includes words not yet sent. The recorded submission makes the handoff to
+the outbox recoverable at every point: the same contents are never both editable
+and queued after a relaunch, and never neither. The precise lifecycle is
+specified in `ios_draft.allium`. Review contributions from the prose reader keep
+their own binding and persistence rules in REQ-IOS-021.

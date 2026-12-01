@@ -280,6 +280,9 @@ final class ConversationStateTests: XCTestCase {
             StateDetailView.fallbackErrorMessage(
                 type: "recoverable_continuation_failure", state: continuation),
             "handoff failed")
+        XCTAssertEqual(
+            StateDetailView.fallbackErrorMessage(type: "made_up_state", state: nil),
+            "Something went wrong. See the web UI.")
     }
 
     func testMissingTypeBecomesUnknown() {

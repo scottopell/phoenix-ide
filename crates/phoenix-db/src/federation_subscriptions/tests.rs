@@ -1965,46 +1965,6 @@ async fn terminal_evidence_expires_at_the_immutable_deadline_and_leaves_the_gap_
     assert_eq!(release_reason.as_deref(), Some("expired"));
 }
 
-#[tokio::test]
-async fn cancel_close_restores_gap_authorization_without_reactivating_subscription() {
-    let f = Fixture::new().await;
-    f.emit("expired-before-close", TerminalFactOutcome::Completed, NOW)
-        .await;
-    let SubscriptionReplay::Gap { gap } = f.replay(0, NOW + MAX_DISCONNECTED_AGE_US).await else {
-        panic!("expired payload must produce a gap");
-    };
-    let expected_gap = gap.clone();
-    let delivery = SubscriptionDelivery::Gap { gap };
-    f.db.begin_close_foundation(
-        &f.source.product_conversation_id,
-        &TranscriptConversationId::parse(&f.source.id).unwrap(),
-        "cancellable-gap-close",
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        authorize_source(&f, &delivery).await,
-        SubscriptionAuthorization::Refresh
-    );
-    f.db.cancel_close_before_retirement("cancellable-gap-close")
-        .await
-        .unwrap();
-    assert!(matches!(
-        authorize_source(&f, &delivery).await,
-        SubscriptionAuthorization::Authorized { .. }
-    ));
-    f.emit(
-        "after-cancelled-close",
-        TerminalFactOutcome::Cancelled,
-        NOW + MAX_DISCONNECTED_AGE_US + 1,
-    )
-    .await;
-    assert!(matches!(
-        f.replay(0, NOW + MAX_DISCONNECTED_AGE_US + 1).await,
-        SubscriptionReplay::Gap { gap: retry } if retry == expected_gap
-    ));
-}
-
 async fn consumer_for_source(f: &Fixture) -> (Database, RemoteSubscription, String) {
     let db = Database::open_in_memory().await.unwrap();
     let reference = SubscriptionReference {
@@ -2024,98 +1984,9 @@ async fn consumer_for_source(f: &Fixture) -> (Database, RemoteSubscription, Stri
 }
 
 async fn close_to_history(f: &Fixture) {
-    use phoenix_core::domain::close::CloseAttemptId;
-    let attempt = CloseAttemptId::parse("subscription-close").unwrap();
-    f.db.begin_close_foundation(
-        &f.source.product_conversation_id,
-        &TranscriptConversationId::parse(&f.source.id).unwrap(),
-        attempt.as_str(),
-    )
-    .await
-    .unwrap();
-    f.db.begin_close_idle_settlement(attempt.as_str())
+    f.db.finish_rerunnable_close(&f.source.product_conversation_id, &f.source.id, "closed")
         .await
         .unwrap();
-    f.db.advance_close_settlement_when_quiescent(attempt.as_str())
-        .await
-        .unwrap();
-    f.db.replace_close_inspection(crate::close_foundation::ReplaceCloseInspectionRequest {
-        attempt_id: attempt.clone(),
-        scopes: vec![],
-    })
-    .await
-    .unwrap();
-    let scopes: Vec<String> =
-        sqlx::query_scalar("SELECT scope FROM close_attempt_scopes WHERE attempt_id = ?1")
-            .bind(attempt.as_str())
-            .fetch_all(f.db.pool())
-            .await
-            .unwrap();
-    let snapshot =
-        f.db.get_close_obligation(attempt.as_str())
-            .await
-            .unwrap()
-            .snapshot()
-            .unwrap()
-            .clone();
-    let resources =
-        f.db.capture_close_retirement_inventory(
-            crate::close_foundation::CaptureCloseRetirementInventoryRequest {
-                attempt_id: attempt.clone(),
-                snapshot,
-                scopes: scopes
-                    .into_iter()
-                    .map(|scope| {
-                        crate::close_foundation::CaptureCloseRetirementInventoryScopeRequest {
-                            scope: phoenix_core::work_scope::WorkScopeId::parse(scope).unwrap(),
-                            inventory: phoenix_core::domain::close::CloseOwnedResourceInventory {
-                                worktree: None,
-                                work_scopes: std::collections::BTreeSet::default(),
-                                bash_process_groups: std::collections::BTreeSet::default(),
-                                tmux_servers: std::collections::BTreeSet::default(),
-                                pty_sessions: std::collections::BTreeSet::default(),
-                                browser_sessions: std::collections::BTreeSet::default(),
-                                equivalent_live_resources: std::collections::BTreeSet::default(),
-                            },
-                        }
-                    })
-                    .collect(),
-            },
-        )
-        .await
-        .unwrap();
-    for resource in resources {
-        f.db.record_close_retirement_dispatch(
-            crate::close_foundation::RecordCloseRetirementDispatchRequest {
-                attempt_id: attempt.clone(),
-                scope: resource.scope.clone(),
-                snapshot: resource.snapshot.clone(),
-                resource: resource.resource.clone(),
-            },
-        )
-        .await
-        .unwrap();
-        f.db.record_close_retirement_evidence(
-            crate::close_foundation::RecordCloseRetirementEvidenceRequest {
-                attempt_id: attempt.clone(),
-                scope: resource.scope,
-                snapshot: resource.snapshot,
-                resource: resource.resource,
-                outcome: phoenix_core::domain::close::RetirementOutcome::Retired,
-                detail: None,
-            },
-        )
-        .await
-        .unwrap();
-    }
-    f.db.complete_close_retirement(&attempt).await.unwrap();
-    let lifecycle: String =
-        sqlx::query_scalar("SELECT ordinary_lifecycle FROM product_conversations WHERE id = ?1")
-            .bind(f.source.product_conversation_id.as_str())
-            .fetch_one(f.db.pool())
-            .await
-            .unwrap();
-    assert_eq!(lifecycle, "history");
 }
 
 #[tokio::test]

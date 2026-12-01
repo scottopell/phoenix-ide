@@ -3,6 +3,7 @@ import { ConversationContext } from './ConversationContext';
 import { DraftContext } from './DraftContext';
 import type { ConversationStore } from './ConversationStore';
 import { api } from '../api';
+import type { Conversation, ProductConversationListResponse } from '../api';
 import { cacheDB } from '../cache';
 import { clearLastViewer } from '../storage/lastViewerStorage';
 import { clearTerminalPaneStorage } from '../storage/terminalPaneStorage';
@@ -15,7 +16,25 @@ import {
 } from '../notifications';
 
 const POLL_INTERVAL_MS = 5000;
+/** Longest a poll reuses the archived rows it already holds. */
+const ARCHIVED_REUSE_MS = 60_000;
+
+/** A poll may reuse archived rows; every other refresh reads them. */
+type RefreshKind = 'poll' | 'full';
+interface LoadedRows {
+  activeIds: ReadonlySet<string>;
+  archived: Conversation[];
+  /** When the archived answer arrived; null when a poll may not reuse it. */
+  archivedAt: number | null;
+}
 const AGGREGATE_EVENT_RETRY_MAX_MS = 30_000;
+
+/** The list carries the Coordinator beside its rows; both are authoritative. */
+function authoritativeIdentities(response: ProductConversationListResponse): ReadonlySet<string> {
+  const identities = new Set(response.product_conversations.map((row) => row.product_conversation_id));
+  if (response.coordinator) identities.add(response.coordinator.product_conversation_id);
+  return identities;
+}
 
 export function subscribeToAggregateDeletionEvents(): () => void {
   let source: EventSource | null = null;
@@ -29,11 +48,9 @@ export function subscribeToAggregateDeletionEvents(): () => void {
     source = openedSource;
     openedSource.onopen = () => {
       void api.listProductConversations()
-        .then(({ product_conversations: rows }) => {
+        .then((response) => {
           if (stopped) return;
-          notifyProductConversationsReconciled(new Set(rows.map((row) => (
-            row.product_conversation_id
-          ))));
+          notifyProductConversationsReconciled(authoritativeIdentities(response));
           notifyProductConversationListMayHaveChanged();
         })
         .catch(() => {
@@ -82,11 +99,9 @@ export function subscribeToAggregateDeletionEvents(): () => void {
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
       void api.listProductConversations()
-        .then(({ product_conversations: rows }) => {
+        .then((response) => {
           if (stopped) return;
-          notifyProductConversationsReconciled(new Set(rows.map((row) => (
-            row.product_conversation_id
-          ))));
+          notifyProductConversationsReconciled(authoritativeIdentities(response));
           notifyProductConversationListMayHaveChanged();
           connect();
         })
@@ -115,11 +130,13 @@ export function subscribeToAggregateDeletionEvents(): () => void {
  * the server's `listConversations` / `listArchivedConversations`
  * endpoints in this order:
  *
- *   1. Cache-first hydrate via `cacheDB.getAllConversations()`. The
- *      monotonic guard inside `upsertSnapshot` keeps stale cache rows
- *      from clobbering data SSE has already pushed into a live atom.
- *   2. Network refresh of both list endpoints when online; persist
- *      successful fetches back to the cache.
+ *   1. Until a read has filled the store, hydrate it from
+ *      `cacheDB.getAllConversations()`. The monotonic guard inside
+ *      `upsertSnapshot` keeps stale cache rows from clobbering data SSE
+ *      has already pushed into a live atom.
+ *   2. When online, read the active rows and write them to the store, then
+ *      reuse or read the archived rows ({@link loadRows}); persist both to
+ *      the cache.
  *
  * In-flight coalescing: a `__refreshInFlight` flag on the store
  * prevents concurrent refreshes from stacking up. Pokes that arrive
@@ -140,7 +157,7 @@ export function subscribeToAggregateDeletionEvents(): () => void {
  * trailing fire ran. (Today no caller awaits, but the contract should
  * hold by default.)
  */
-async function refreshOnce(store: ConversationStore): Promise<void> {
+async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full'): Promise<void> {
   // Flags live on the store so they're shared across every consumer
   // that might trigger a refresh (the driver, post-mutation pokes from
   // ConversationListPage handlers, the onConversationCreated callback
@@ -148,10 +165,13 @@ async function refreshOnce(store: ConversationStore): Promise<void> {
   const f = store as ConversationStore & {
     __refreshInFlight?: boolean;
     __refreshPending?: boolean;
+    __refreshPendingKind?: RefreshKind;
+    __refreshLoaded?: LoadedRows;
     __refreshPendingPromise?: Promise<void> | undefined;
     __refreshPendingResolve?: (() => void) | undefined;
   };
   if (f.__refreshInFlight) {
+    if (kind === 'full' || f.__refreshPendingKind === undefined) f.__refreshPendingKind = kind;
     if (!f.__refreshPending) {
       f.__refreshPending = true;
       f.__refreshPendingPromise = new Promise<void>((resolve) => {
@@ -162,24 +182,28 @@ async function refreshOnce(store: ConversationStore): Promise<void> {
     return f.__refreshPendingPromise!;
   }
   f.__refreshInFlight = true;
+  // Survives a failed or offline full refresh, so a later poll completes it.
+  if (kind === 'full' && f.__refreshLoaded) f.__refreshLoaded = { ...f.__refreshLoaded, archivedAt: null };
   try {
-    try {
-      const cached = await cacheDB.getAllConversations();
-      if (cached.length > 0) {
-        store.upsertSnapshots(cached);
+    // The cache can hold older reused rows, so it only seeds a store no read has filled.
+    if (!f.__refreshLoaded) {
+      try {
+        const cached = await cacheDB.getAllConversations();
+        if (cached.length > 0) {
+          store.upsertSnapshots(cached);
+        }
+      } catch {
+        // Cache failures are non-fatal — we'll fall through to network.
       }
-    } catch {
-      // Cache failures are non-fatal — we'll fall through to network.
     }
 
     if (!navigator.onLine) return;
 
-    const [freshActive, freshArchived] = await Promise.all([
-      api.listConversations(),
-      api.listArchivedConversations(),
-    ]);
-    store.upsertSnapshots(freshActive, { allowEqualTimestampSlugMove: true });
-    store.upsertSnapshots(freshArchived, { allowEqualTimestampSlugMove: true });
+    const { freshActive, freshArchived, archivedRead, loaded } = await loadRows(f.__refreshLoaded, (rows) => {
+      store.upsertSnapshots(rows, { allowEqualTimestampSlugMove: true });
+    });
+    if (archivedRead) store.upsertSnapshots(freshArchived, { allowEqualTimestampSlugMove: true });
+    f.__refreshLoaded = loaded;
     try {
       await cacheDB.syncConversations([...freshActive, ...freshArchived]);
     } catch {
@@ -192,6 +216,8 @@ async function refreshOnce(store: ConversationStore): Promise<void> {
     f.__refreshInFlight = false;
     if (f.__refreshPending) {
       f.__refreshPending = false;
+      const pendingKind = f.__refreshPendingKind;
+      delete f.__refreshPendingKind;
       const pendingResolve = f.__refreshPendingResolve;
       // `delete` rather than `= undefined` satisfies
       // `exactOptionalPropertyTypes: true` — the field's type is `T | absent`,
@@ -202,9 +228,50 @@ async function refreshOnce(store: ConversationStore): Promise<void> {
       // not when it starts. A failed trailing fire still resolves (the
       // outer try/catch swallows network errors), so awaiters never
       // hang on a transient outage.
-      void refreshOnce(store).then(() => pendingResolve?.());
+      void refreshOnce(store, pendingKind).then(() => pendingResolve?.());
     }
   }
+}
+
+/**
+ * A chat that is archived leaves the active rows, so the archived rows are
+ * reread when an active row is gone, and otherwise once a minute. Active rows
+ * are read first: a chat archived between the two reads is then in both
+ * answers rather than neither.
+ */
+async function loadRows(
+  previous: LoadedRows | undefined,
+  onActive: (rows: Conversation[]) => void,
+): Promise<{
+  freshActive: Conversation[];
+  freshArchived: Conversation[];
+  archivedRead: boolean;
+  loaded: LoadedRows;
+}> {
+  const freshActive = await api.listConversations();
+  onActive(freshActive);
+  const activeIds = new Set(freshActive.map((row) => row.id));
+  const gone = [...previous?.activeIds ?? []].filter((id) => !activeIds.has(id));
+  if (previous && gone.length === 0 && mayReuseArchived(previous.archivedAt)) {
+    const archived = previous.archived.filter((row) => !activeIds.has(row.id));
+    return {
+      freshActive, freshArchived: archived, archivedRead: false, loaded: { ...previous, activeIds, archived },
+    };
+  }
+  const freshArchived = await api.listArchivedConversations();
+  const archivedIds = new Set(freshArchived.map((row) => row.id));
+  // A row in neither answer moved between the reads or was deleted: the next poll looks again.
+  const settled = gone.every((id) => archivedIds.has(id));
+  return {
+    freshActive, freshArchived, archivedRead: true,
+    loaded: { activeIds, archived: freshArchived, archivedAt: settled ? Date.now() : null },
+  };
+}
+
+function mayReuseArchived(archivedAt: number | null): boolean {
+  if (archivedAt === null) return false;
+  const age = Date.now() - archivedAt;
+  return age >= 0 && age < ARCHIVED_REUSE_MS;
 }
 
 /** Test-only handle on the private refresh implementation. Not part of
@@ -256,7 +323,7 @@ export function useConversationsRefreshDriver(): void {
     );
   }
   // Stable refresh function for use inside effects.
-  const refresh = useCallback(() => refreshOnce(store), [store]);
+  const refresh = useCallback((kind?: RefreshKind) => refreshOnce(store, kind), [store]);
   // Ref so listeners don't re-bind every render.
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -266,7 +333,7 @@ export function useConversationsRefreshDriver(): void {
     void refreshRef.current();
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
-        void refreshRef.current();
+        void refreshRef.current('poll');
         // Read state (including the Global conversation's) lives on the
         // product list, which ordinary snapshot changes alone don't refresh.
         notifyProductConversationListMayHaveChanged();

@@ -1,0 +1,753 @@
+-- allium: 3
+-- ios_draft.allium
+--
+-- Scope: The lifecycle of one transcript row's durable composer draft on iOS,
+--        from editing and annotation through the crash-safe handoff to the
+--        durable local message queue.
+--
+-- Includes: draft ownership and persistence; annotation creation, numbering,
+--           editing and removal; the recorded submission; delivery gating;
+--           relaunch recovery; and permanent deletion.
+--
+-- Excludes: selection, dock, chip and sheet presentation (REQ-IOS-025);
+--           Markdown rendering; block presentation, relation lookup, storage format and save coalescing
+--           (REQ-IOS-026); prose-reader review contributions (see
+--           ./ios_prose_feedback.allium); and queue delivery once an entry may
+--           be posted (see ../user_message_queue/user_message_queue.allium).
+
+use "./ios_client_lifecycle.allium" as lifecycle
+use "../user_message_queue/user_message_queue.allium" as queue
+
+------------------------------------------------------------
+-- Helpers
+------------------------------------------------------------
+
+-- is_blank(text) -> Boolean
+--   True when text contains no non-whitespace characters.
+-- next_annotation_number(draft) -> Integer
+--   draft.highest_annotation_number + 1, or 1 when the draft holds no
+--   annotation and no submission.
+-- format_annotated_message(text, annotations) -> String
+--   The web formatter's output for the same text and annotations, in number
+--   order. Surrounding whitespace is trimmed from text only.
+-- images_within_budget(images) -> Boolean
+--   REQ-IOS-015's attachment budget.
+-- annotations_of(draft) -> List<AnnotationContent>
+--   The draft's annotations in number order, as immutable contents.
+-- joined_text(first, second) -> String
+--   Both texts in order, separated by a blank line when neither is blank.
+-- joined_images(first, second) -> List<queue/ImageData>
+--   Both image lists in order, without dropping any.
+-- server_relation(row) -> ServerRelation?
+--   The newest relation a list, Product History or a lookup supplied, or null. A
+--   row id the server did not supply as an identity is never one, and an identity
+--   equal to the row id with no recorded source is unknown.
+-- draft_is_empty(draft) -> Boolean
+--   True when text is blank and there are no images, annotations, unfinished
+--   note, or submission.
+-- same_product_conversation(a, b) -> Boolean
+--   True when server-supplied relations place both rows in one
+--   ProductConversation, or both rows carry the Coordinator mark. A row id
+--   standing in for a missing identity is not a relation.
+-- shown_as_block(draft) -> Boolean
+--   True when the draft is not empty and either another row's composer is shown
+--   with same_product_conversation, or no composer is shown for its
+--   ProductConversation, as in History.
+-- draft_store_is_writable(row) -> Boolean
+--   False when the stored draft is unreadable or from a newer app version, and
+--   for the rest of the process once an in-memory draft stands in for it, even
+--   if the file becomes readable. While false, no save or removal is requested
+--   because the in-memory draft changed.
+-- persisted_outbox_is_readable(scope) -> Boolean
+--   False when the stored outbox is unreadable or from a newer app version.
+--   Also false while the loaded outbox instance cannot write, so the answer
+--   never differs between the stored file and the instance.
+--   A missing outbox is readable and empty.
+-- draft_can_be_read(row) -> Boolean
+--   Tries to load an unread draft first, unless an in-memory draft stands in for
+--   the stored one. True when the stored draft is missing or loaded; false while
+--   it is unreadable, from a newer app version, or stood in for.
+-- memory_outbox_contains(scope, local_id) -> Boolean
+-- persisted_outbox_contains(scope, local_id) -> Boolean
+--   True when the readable persisted outbox holds that entry in any visible
+--   status.
+
+------------------------------------------------------------
+-- Value Types
+------------------------------------------------------------
+
+value TextAnchor {
+    message_id: String
+    sequence_id: Integer
+    block_index: Integer
+    utf16_start: Integer
+    utf16_end: Integer
+    quotation: String
+}
+
+value ServerRelation {
+    product_conversation_id: String
+    source: RelationSource
+}
+
+value AnnotationContent {
+    number: Integer
+    anchor: TextAnchor
+    note: String
+}
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+enum RelationSource {
+    list
+    | product_history
+    | lookup
+}
+
+enum SubmissionStage {
+    recording
+    | queued
+    | clearing
+    | recovering
+}
+
+------------------------------------------------------------
+-- External Entities
+------------------------------------------------------------
+
+-- One transcript row, the permanent owner of its draft.
+external entity IosDraftRow {
+    scope: queue/ConversationScope
+    coordinator: Boolean
+    accepts_chat: Boolean
+    permanently_deleted: Boolean
+    local_data_cleared: Boolean
+}
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+entity IosDraft {
+    row: IosDraftRow
+    text: String
+    images: List<queue/ImageData>
+    highest_annotation_number: Integer
+    relation: ServerRelation?
+
+    annotations: IosAnnotation with draft = this
+    unfinished_note: IosUnfinishedNote with draft = this
+    submission: IosDraftSubmission with draft = this
+}
+
+entity IosAnnotation {
+    draft: IosDraft
+    number: Integer
+    anchor: TextAnchor
+    note: String
+}
+
+entity IosUnfinishedNote {
+    draft: IosDraft
+    anchor: TextAnchor
+    note: String
+}
+
+-- The persisted mark on a queue entry made from a durably recorded submission,
+-- removed when the server accepts the entry or it leaves the queue. A
+-- memory_only submission creates none. The entry's scope names the draft's row.
+entity DraftBoundEntry {
+    entry: queue/LocalQueueEntry
+}
+
+-- Contents owned by a send whose handoff is incomplete. Its local_id is the
+-- queue entry's. memory_only marks a submission whose store is not writable,
+-- which no relaunch can observe.
+entity IosDraftSubmission {
+    draft: IosDraft
+    scope: draft.row.scope
+    local_id: String
+    text: String
+    images: List<queue/ImageData>
+    annotations: List<AnnotationContent>
+    memory_only: Boolean
+    stage: SubmissionStage
+
+    transitions stage {
+        recording -> queued
+        recording -> recovering
+        recovering -> queued
+        recovering -> clearing
+        queued -> clearing
+    }
+}
+
+-- Permanent rejection of saves that began before the row was deleted.
+entity DeletedDraftFence {
+    row: IosDraftRow
+}
+
+------------------------------------------------------------
+-- Rules -- editing
+------------------------------------------------------------
+
+rule DraftCreated {
+    -- REQ-IOS-026
+    when: DraftNeeded(row)
+
+    requires: not exists IosDraft{row: row}
+    requires: not exists DeletedDraftFence{row: row}
+
+    ensures: IosDraft.created(
+        row: row,
+        text: "",
+        images: empty_list,
+        highest_annotation_number: 0,
+        relation: server_relation(row)
+    )
+}
+
+rule NewerServerRelationIsStored {
+    -- REQ-IOS-026
+    when: ServerRelationSupplied(draft, relation)
+
+    ensures: draft.relation = relation
+    ensures: DraftSaveRequested(draft: draft)
+
+    @guidance
+        -- Raised for a list, Product History or lookup response that names the
+        -- row, and not for a list that omits it. A stand-in never raises it.
+        -- An empty draft has no file to save.
+}
+
+rule UserEditsDraft {
+    -- REQ-IOS-026
+    when: UserEditsDraftContent(draft, text, images)
+
+    requires: draft.row.accepts_chat
+
+    ensures: draft.text = text
+    ensures: draft.images = images
+    ensures: DraftSaveRequested(draft: draft)
+}
+
+rule UserStartsNote {
+    -- REQ-IOS-025
+    when: UserChoosesAddNote(draft, anchor)
+
+    requires: draft.row.accepts_chat
+    requires: not is_blank(anchor.quotation)
+    requires: not exists draft.unfinished_note or is_blank(draft.unfinished_note.note)
+
+    ensures:
+        if exists draft.unfinished_note:
+            not exists draft.unfinished_note
+    ensures: IosUnfinishedNote.created(
+        draft: draft,
+        anchor: anchor,
+        note: ""
+    )
+    ensures: DraftSaveRequested(draft: draft)
+}
+
+rule UserEditsUnfinishedNote {
+    -- REQ-IOS-025
+    when: UserTypesNote(unfinished, note)
+
+    requires: unfinished.draft.row.accepts_chat
+
+    ensures: unfinished.note = note
+    ensures: DraftSaveRequested(draft: unfinished.draft)
+}
+
+rule UserDiscardsUnfinishedNote {
+    -- REQ-IOS-025
+    when: UserDiscardsNote(unfinished)
+
+    requires: unfinished.draft.row.accepts_chat
+
+    let draft = unfinished.draft
+
+    ensures: not exists unfinished
+    ensures: DraftSaveRequested(draft: draft)
+}
+
+rule UserAddsNoteToMessage {
+    -- REQ-IOS-025
+    when: UserActivatesAddToMessage(unfinished)
+
+    requires: unfinished.draft.row.accepts_chat
+    requires: not is_blank(unfinished.note)
+
+    let draft = unfinished.draft
+    let number = next_annotation_number(draft)
+
+    ensures: IosAnnotation.created(
+        draft: draft,
+        number: number,
+        anchor: unfinished.anchor,
+        note: unfinished.note
+    )
+    ensures: draft.highest_annotation_number = number
+    ensures: not exists unfinished
+    ensures: DraftSaveRequested(draft: draft)
+}
+
+rule UserEditsAnnotation {
+    -- REQ-IOS-025
+    when: UserEditsAnnotationNote(annotation, note)
+
+    requires: annotation.draft.row.accepts_chat
+
+    ensures: annotation.note = note
+    ensures: DraftSaveRequested(draft: annotation.draft)
+}
+
+rule UserDiscardsBlock {
+    -- REQ-IOS-026
+    when: UserConfirmsBlockDiscard(draft)
+
+    requires: shown_as_block(draft) or not draft.row.accepts_chat
+    requires: not exists draft.submission
+
+    ensures: DraftRemovalRequested(row: draft.row)
+    ensures:
+        if draft_store_is_writable(draft.row):
+            DraftFileRemovalRequested(row: draft.row)
+
+    @guidance
+        -- Where the store is not writable, an in-memory draft stands in for the
+        -- stored file. Discarding it leaves that file and the stand-in state.
+}
+
+rule UserRemovesAnnotation {
+    -- REQ-IOS-025
+    when: UserRemovesAnnotation(annotation)
+
+    requires: annotation.draft.row.accepts_chat
+
+    ensures: not exists annotation
+    ensures: DraftSaveRequested(draft: annotation.draft)
+}
+
+------------------------------------------------------------
+-- Rules -- handoff to the queue
+------------------------------------------------------------
+
+rule UserSendsDraft {
+    -- REQ-IOS-026
+    when: UserSendsDraft(draft, local_id)
+
+    requires: draft.row.accepts_chat
+    requires: not exists draft.submission
+    requires: persisted_outbox_is_readable(draft.row.scope)
+    requires: images_within_budget(draft.images)
+    requires:
+        not is_blank(draft.text)
+        or draft.images != empty_list
+        or draft.annotations.count > 0
+
+    ensures: IosDraftSubmission.created(
+        draft: draft,
+        local_id: local_id,
+        text: draft.text,
+        images: draft.images,
+        annotations: annotations_of(draft),
+        memory_only: not draft_store_is_writable(draft.row),
+        stage: recording
+    )
+    ensures: draft.text = ""
+    ensures: draft.images = empty_list
+    ensures:
+        for annotation in draft.annotations:
+            not exists annotation
+    ensures: SubmissionRecordRequested(draft: draft, local_id: local_id)
+
+    @guidance
+        -- The transfer into the submission and its disk write are one versioned
+        -- save of the whole draft file. The unfinished note stays in the draft.
+        -- A memory_only submission needs no write and records at once.
+}
+
+rule RecordedSubmissionEntersQueue {
+    -- REQ-IOS-002, REQ-IOS-026
+    when: SubmissionRecorded(submission)
+
+    requires: submission.stage = recording
+    requires: submission.draft.row.accepts_chat
+
+    ensures: submission.stage = queued
+    ensures:
+        let entry = queue/LocalQueueEntry.created(
+            scope: submission.scope,
+            local_id: submission.local_id,
+            text: format_annotated_message(
+                submission.text,
+                submission.annotations
+            ),
+            images: submission.images,
+            status: queue/pending,
+            accepted_by_server: false,
+            visible: true
+        )
+        if not submission.memory_only:
+            DraftBoundEntry.created(entry: entry)
+    ensures: OutboxPersistRequested(
+        scope: submission.scope,
+        local_id: submission.local_id
+    )
+}
+
+rule RecordedSubmissionWithoutChatReturnsToEditing {
+    -- REQ-IOS-026
+    when: SubmissionRecorded(submission)
+
+    requires: submission.stage = recording
+    requires: not submission.draft.row.accepts_chat
+
+    ensures: SubmissionContentsReturned(
+        draft: submission.draft,
+        submission: submission
+    )
+}
+
+rule UnrecordedSubmissionReturnsToEditing {
+    -- REQ-IOS-026
+    when: SubmissionRecordFailed(submission)
+
+    requires: submission.stage = recording
+
+    let draft = submission.draft
+
+    ensures: SubmissionContentsReturned(draft: draft, submission: submission)
+    ensures: SendRefusedStorageUnavailable(draft: draft)
+}
+
+rule SubmissionContentsReturnToDraft {
+    -- REQ-IOS-026
+    when: SubmissionContentsReturned(draft, submission)
+
+    ensures: draft.text = joined_text(submission.text, draft.text)
+    ensures: draft.images = joined_images(submission.images, draft.images)
+    ensures:
+        for content in submission.annotations:
+            IosAnnotation.created(
+                draft: draft,
+                number: content.number,
+                anchor: content.anchor,
+                note: content.note
+            )
+    ensures: not exists submission
+    ensures: DraftSaveRequested(draft: draft)
+
+    @guidance
+        -- Returned images may exceed the attachment budget together with ones
+        -- staged since. They are all kept; REQ-IOS-015's budget blocks the next
+        -- send until the user removes some.
+}
+
+rule DurableEntryClearsRecordedSubmission {
+    -- REQ-IOS-026
+    when: OutboxPersisted(scope, local_id)
+
+    let submission = IosDraftSubmission{scope: scope, local_id: local_id}
+
+    requires: exists submission
+    requires: submission.stage = queued
+    requires: not submission.memory_only
+
+    ensures: submission.stage = clearing
+    ensures: SubmissionClearRequested(
+        draft: submission.draft,
+        local_id: local_id
+    )
+}
+
+rule DurableEntryReleasesMemoryOnlySubmission {
+    -- REQ-IOS-026
+    when: OutboxPersisted(scope, local_id)
+
+    let submission = IosDraftSubmission{scope: scope, local_id: local_id}
+
+    requires: exists submission
+    requires: submission.stage = queued
+    requires: submission.memory_only
+
+    ensures: not exists submission
+    ensures: QueueEntryMayBeDelivered(scope: scope, local_id: local_id)
+
+    @guidance
+        -- OutboxPersisted is raised by every successful write covering the
+        -- entry, including the delivery drain's own write before it posts.
+}
+
+rule DurableClearReleasesSubmission {
+    -- REQ-IOS-004, REQ-IOS-026
+    when: SubmissionClearPersisted(submission)
+
+    requires: submission.stage = clearing
+
+    let scope = submission.scope
+    let local_id = submission.local_id
+
+    ensures: not exists submission
+    ensures: QueueEntryMayBeDelivered(scope: scope, local_id: local_id)
+}
+
+rule ReleasedEntryTriggersDelivery {
+    -- REQ-IOS-004, REQ-IOS-026
+    when: QueueEntryMayBeDelivered(scope, local_id)
+
+    ensures:
+        for session in lifecycle/IosConversationSessions where session.scope = scope:
+            lifecycle/QueueDeliveryTriggerOccurrence.created(session: session)
+}
+
+rule AcceptedEntryReleasesDraftBinding {
+    -- REQ-IOS-026
+    when: binding: DraftBoundEntry.entry.accepted_by_server becomes true
+
+    ensures: not exists binding
+}
+
+rule HiddenEntryReleasesDraftBinding {
+    -- REQ-IOS-026
+    when: binding: DraftBoundEntry.entry.visible becomes false
+
+    ensures: not exists binding
+}
+
+rule SessionTriggerReachesUnresolvedSubmission {
+    -- REQ-IOS-004, REQ-IOS-026
+    when: trigger: lifecycle/QueueDeliveryTriggerOccurrence.created
+
+    ensures:
+        for submission in IosDraftSubmissions where submission.scope = trigger.session.scope:
+            DraftDeliveryTrigger(submission: submission)
+}
+
+rule DeliveryTriggerRetriesOutboxPersist {
+    -- REQ-IOS-004, REQ-IOS-026
+    when: DraftDeliveryTrigger(submission)
+
+    requires: submission.stage = queued
+
+    ensures: OutboxPersistRequested(
+        scope: submission.scope,
+        local_id: submission.local_id
+    )
+}
+
+rule DeliveryTriggerRetriesSubmissionClear {
+    -- REQ-IOS-004, REQ-IOS-026
+    when: DraftDeliveryTrigger(submission)
+
+    requires: submission.stage = clearing
+
+    ensures: SubmissionClearRequested(
+        draft: submission.draft,
+        local_id: submission.local_id
+    )
+}
+
+rule DeliveryTriggerRetriesRecovery {
+    -- REQ-IOS-026
+    when: DraftDeliveryTrigger(submission)
+
+    requires: submission.stage = recovering
+
+    ensures: SubmissionRecoveryAttempted(submission: submission)
+}
+
+------------------------------------------------------------
+-- Rules -- relaunch
+------------------------------------------------------------
+
+rule DraftWithSubmissionFirstLoadedInProcess {
+    -- REQ-IOS-026
+    when: DraftWithSubmissionFirstLoaded(submission)
+
+    ensures: submission.stage = recovering
+    ensures: SubmissionRecoveryAttempted(submission: submission)
+
+    @guidance
+        -- The stage is not stored; a loaded submission starts at recording
+        -- and no write of this process is outstanding for it. A draft
+        -- is loaded once per process, by its composer or by the first delivery
+        -- attempt for its row, the sweep's included; showing its conversation
+        -- again uses the loaded draft and never repeats this. The sweep visits
+        -- every row whose stored draft holds a submission or is unread, whatever
+        -- its outbox file holds.
+}
+
+rule RehydratedSubmissionFoundInOutbox {
+    -- REQ-IOS-026
+    when: SubmissionRecoveryAttempted(submission)
+
+    requires: submission.stage = recovering
+    requires: persisted_outbox_is_readable(submission.scope)
+    requires: persisted_outbox_contains(submission.scope, submission.local_id)
+
+    ensures: submission.stage = clearing
+    ensures: SubmissionClearRequested(
+        draft: submission.draft,
+        local_id: submission.local_id
+    )
+}
+
+rule RehydratedSubmissionOnlyInMemory {
+    -- REQ-IOS-026
+    when: SubmissionRecoveryAttempted(submission)
+
+    requires: submission.stage = recovering
+    requires: persisted_outbox_is_readable(submission.scope)
+    requires: not persisted_outbox_contains(
+        submission.scope,
+        submission.local_id
+    )
+    requires: memory_outbox_contains(submission.scope, submission.local_id)
+
+    ensures: submission.stage = queued
+    ensures: OutboxPersistRequested(
+        scope: submission.scope,
+        local_id: submission.local_id
+    )
+}
+
+rule RehydratedSubmissionAbsentFromOutbox {
+    -- REQ-IOS-026
+    when: SubmissionRecoveryAttempted(submission)
+
+    requires: submission.stage = recovering
+    requires: persisted_outbox_is_readable(submission.scope)
+    requires: not persisted_outbox_contains(
+        submission.scope,
+        submission.local_id
+    )
+    requires: not memory_outbox_contains(submission.scope, submission.local_id)
+
+    ensures: SubmissionContentsReturned(
+        draft: submission.draft,
+        submission: submission
+    )
+
+    @guidance
+        -- Absence means the entry never became durable: delivery, and so every
+        -- path that prunes an entry, waits for the durable clear. The
+        -- persisted DraftBoundEntry makes every delivery attempt load the
+        -- draft before it posts.
+}
+
+rule RehydratedSubmissionWaitsForReadableOutbox {
+    -- REQ-IOS-014, REQ-IOS-026
+    when: SubmissionRecoveryAttempted(submission)
+
+    requires: submission.stage = recovering
+    requires: not persisted_outbox_is_readable(submission.scope)
+
+    ensures: SubmissionHeldForReadableOutbox(submission: submission)
+}
+
+------------------------------------------------------------
+-- Rules -- deletion
+------------------------------------------------------------
+
+rule RowDeletionFencesDraft {
+    -- REQ-IOS-005, REQ-IOS-026
+    when: row: IosDraftRow.permanently_deleted becomes true
+
+    ensures: DeletedDraftFence.created(row: row)
+    ensures: DraftRemovalRequested(row: row)
+    ensures: DraftFileRemovalRequested(row: row)
+
+    @guidance
+        -- Deleting a ProductConversation first resolves every row known from
+        -- the deletion event, list row map, history cache, sessions and the
+        -- relations stored with drafts, then makes permanently_deleted true for all of them. Every
+        -- draft file is durably removed before the history cache, any session's
+        -- conversation or any list relation is removed, and before any owner is
+        -- notified. A list refresh may already have dropped the row map, so
+        -- the stored relation is what makes a failed or interrupted removal
+        -- retryable, including after a relaunch. A row with no known relation deletes only its own draft.
+}
+
+rule ClearingLocalDataRemovesDraft {
+    -- REQ-IOS-026
+    when: row: IosDraftRow.local_data_cleared becomes true
+
+    ensures: DraftRemovalRequested(row: row)
+    ensures: DraftFileRemovalRequested(row: row)
+
+    @guidance
+        -- The file removal reserves a newer revision than every earlier save,
+        -- so those saves cannot recreate the file. The row stays
+        -- usable.
+}
+
+rule RequestedRemovalRemovesDraft {
+    -- REQ-IOS-026
+    when: DraftRemovalRequested(row)
+
+    let draft = IosDraft{row: row}
+
+    requires: exists draft
+
+    ensures:
+        for annotation in draft.annotations:
+            not exists annotation
+    ensures:
+        if exists draft.unfinished_note:
+            not exists draft.unfinished_note
+    ensures:
+        if exists draft.submission:
+            not exists draft.submission
+    ensures: not exists draft
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+invariant OneDraftPerRow {
+    for a in IosDrafts:
+        for b in IosDrafts:
+            a != b implies a.row != b.row
+}
+
+invariant OneSubmissionPerDraft {
+    for a in IosDraftSubmissions:
+        for b in IosDraftSubmissions:
+            a != b implies a.draft != b.draft
+}
+
+invariant AnnotationNumbersAreUnique {
+    for a in IosAnnotations:
+        for b in IosAnnotations:
+            (a != b and a.draft = b.draft) implies a.number != b.number
+}
+
+invariant UnresolvedSubmissionsAreNeverPosted {
+    for submission in IosDraftSubmissions where not memory_only:
+        not queue/PostAttempts.any(
+            attempt => attempt.entry.scope = submission.scope
+                and attempt.entry.local_id = submission.local_id
+        )
+}
+
+invariant DeletedRowsHaveNoDraft {
+    for fence in DeletedDraftFences:
+        not exists IosDraft{row: fence.row}
+}
+
+invariant OneUnfinishedNotePerDraft {
+    for a in IosUnfinishedNotes:
+        for b in IosUnfinishedNotes:
+            a != b implies a.draft != b.draft
+}
+
+invariant StoredNumberCoversAnnotations {
+    for annotation in IosAnnotations:
+        annotation.number <= annotation.draft.highest_annotation_number
+}

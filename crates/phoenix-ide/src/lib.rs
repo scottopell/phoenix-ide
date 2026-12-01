@@ -2092,43 +2092,6 @@ mod reconcile_worktrees_tests {
     }
 
     #[tokio::test]
-    async fn preserves_history_scope_while_close_recovery_remains_active() {
-        let (_git_tmp, repo_root) = init_repo();
-        let db = fresh_db().await;
-        let project = db
-            .find_or_create_project(repo_root.to_str().unwrap())
-            .await
-            .unwrap();
-        let (wt_path, mode) = work_mode_at(&repo_root, "close-recovery", "task-close-recovery");
-        add_worktree(&repo_root, &wt_path, "task-close-recovery");
-        seed_work_conv(
-            &db,
-            "close-recovery",
-            "close-recovery",
-            &wt_path,
-            &mode,
-            &project.id,
-        )
-        .await;
-        set_state(&db, "close-recovery", &ConvState::Terminal).await;
-        let conversation = db.get_conversation("close-recovery").await.unwrap();
-        db.begin_close_foundation(
-            &conversation.product_conversation_id,
-            &phoenix_core::domain::close::TranscriptConversationId::parse("close-recovery")
-                .unwrap(),
-            "startup-close-recovery",
-        )
-        .await
-        .unwrap();
-        move_product_conversation_to_history(&db, "close-recovery").await;
-
-        reconcile_worktrees(&db).await;
-
-        assert!(std::path::Path::new(&wt_path).exists());
-        assert!(branch_exists(&repo_root, "task-close-recovery"));
-    }
-
-    #[tokio::test]
     async fn retains_clean_history_scope_after_handoff_chain_terminates() {
         let (_git_tmp, repo_root) = init_repo();
         let db = fresh_db().await;

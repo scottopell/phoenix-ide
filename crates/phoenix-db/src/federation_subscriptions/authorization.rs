@@ -33,7 +33,7 @@ impl Database {
         let (after, through) = delivery.bounds().map_err(invalid)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let enrollment_id = federation_send_enrollment_id_tx(&mut tx, authority).await?;
-        let row = sqlx::query("SELECT s.state, e.revoked_at_us, p.ordinary_lifecycle, EXISTS(SELECT 1 FROM close_obligations o WHERE o.product_conversation_id = s.product_id AND o.phase != 'completed') AS closing FROM federation_subscriptions s JOIN federation_enrollments e ON e.id = s.enrollment_id JOIN product_conversations p ON p.id = s.product_id WHERE s.id = ?1 AND s.enrollment_id = ?2 AND s.product_id = ?3")
+        let row = sqlx::query("SELECT s.state, e.revoked_at_us, p.ordinary_lifecycle FROM federation_subscriptions s JOIN federation_enrollments e ON e.id = s.enrollment_id JOIN product_conversations p ON p.id = s.product_id WHERE s.id = ?1 AND s.enrollment_id = ?2 AND s.product_id = ?3")
             .bind(subscription.to_string()).bind(enrollment_id.to_string()).bind(product.as_str()).fetch_optional(&mut *tx).await?.ok_or_else(|| invalid("subscription binding unavailable"))?;
         let (kind, event, transcript, outcome, gap_reason, gap_failed_at) = match delivery {
             SubscriptionDelivery::Fact { fact } => (
@@ -134,9 +134,6 @@ impl Database {
         };
         if let Some(reason) = rejection {
             return Ok(SubscriptionAuthorization::Rejected { reason });
-        }
-        if row.try_get::<bool, _>("closing")? {
-            return Ok(SubscriptionAuthorization::Refresh);
         }
         match delivery {
             SubscriptionDelivery::Fact { fact } => {

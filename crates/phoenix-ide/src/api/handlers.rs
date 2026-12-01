@@ -5862,12 +5862,6 @@ async fn send_chat(
                     "conversation_busy",
                 )))
             }
-            crate::send_chat_service::SendChatServiceError::CloseAdmissionFenced => {
-                AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                    "Conversation is closing and cannot accept new work.".to_string(),
-                    "close_admission_fenced",
-                )))
-            }
             crate::send_chat_service::SendChatServiceError::HistoryUnavailable => {
                 AppError::Conflict(Box::new(ConflictErrorResponse::new(
                     "Conversation is archived and unavailable for messaging.".to_string(),
@@ -6250,12 +6244,6 @@ pub(crate) fn map_ordinary_mutation_admission(
         )
         | phoenix_db::MessageTargetAdmission::StandaloneAvailable => Ok(()),
         phoenix_db::MessageTargetAdmission::Aggregate(
-            phoenix_db::ProductConversationAdmission::Refused(_),
-        ) => Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            format!("Close admission fence rejects {operation}"),
-            "close_admission_fenced",
-        )))),
-        phoenix_db::MessageTargetAdmission::Aggregate(
             phoenix_db::ProductConversationAdmission::History(_),
         )
         | phoenix_db::MessageTargetAdmission::StandaloneArchived => {
@@ -6275,12 +6263,6 @@ pub(super) fn map_hard_delete_admission(
             phoenix_db::ProductConversationAdmission::History(_),
         )
         | phoenix_db::MessageTargetAdmission::StandaloneArchived => Ok(()),
-        phoenix_db::MessageTargetAdmission::Aggregate(
-            phoenix_db::ProductConversationAdmission::Refused(_),
-        ) => Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close admission fence rejects permanent delete",
-            "close_admission_fenced",
-        )))),
         phoenix_db::MessageTargetAdmission::Aggregate(
             phoenix_db::ProductConversationAdmission::Accepted { .. },
         )
@@ -14525,7 +14507,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 .create_conversation(&id, &id, "/tmp", true, None, None)
                 .await
                 .expect("create target");
-            sqlx::query("DROP TABLE close_obligations")
+            sqlx::query("ALTER TABLE product_conversations RENAME TO broken_product_conversations")
                 .execute(state.db.pool())
                 .await
                 .expect("break admission storage");
@@ -14545,11 +14527,8 @@ pub(crate) mod hard_delete_cascade_tests {
 
     #[test]
     fn ordinary_and_hard_delete_admission_outcomes_are_complementary() {
-        use phoenix_core::domain::close::{CloseAttemptId, ClosePhase};
         use phoenix_core::domain::product_conversation::ProductConversationId;
-        use phoenix_db::{
-            CloseAdmissionFence, MessageTargetAdmission, ProductConversationAdmission,
-        };
+        use phoenix_db::{MessageTargetAdmission, ProductConversationAdmission};
 
         let product_id = ProductConversationId::parse("product-admission").expect("product id");
         let cases = [
@@ -14559,17 +14538,6 @@ pub(crate) mod hard_delete_cascade_tests {
                 }),
                 None,
                 Some("target_unavailable"),
-            ),
-            (
-                MessageTargetAdmission::Aggregate(ProductConversationAdmission::Refused(
-                    CloseAdmissionFence {
-                        product_conversation_id: product_id.clone(),
-                        attempt_id: CloseAttemptId::parse("attempt-admission").expect("attempt id"),
-                        phase: ClosePhase::SettlingActiveWork,
-                    },
-                )),
-                Some("close_admission_fenced"),
-                Some("close_admission_fenced"),
             ),
             (
                 MessageTargetAdmission::Aggregate(ProductConversationAdmission::History(
@@ -14642,11 +14610,8 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn cancel_endpoint_rejects_close_fenced_and_history_targets_without_side_effects() {
-        for (id, expected_error) in [
-            ("cancel-close-fenced", "close_admission_fenced"),
-            ("cancel-history", "target_unavailable"),
-        ] {
+    async fn cancel_endpoint_rejects_history_targets_without_side_effects() {
+        for (id, expected_error) in [("cancel-history", "target_unavailable")] {
             let state = make_test_state().await;
             state
                 .db
@@ -14654,26 +14619,13 @@ pub(crate) mod hard_delete_cascade_tests {
                 .await
                 .expect("create");
             let conversation = state.db.get_conversation(id).await.expect("load");
-            if expected_error == "close_admission_fenced" {
-                state
-                    .db
-                    .begin_close_foundation(
-                        &conversation.product_conversation_id,
-                        &phoenix_core::domain::close::TranscriptConversationId::parse(id)
-                            .expect("transcript id"),
-                        &format!("{id}-attempt"),
-                    )
-                    .await
-                    .expect("begin close");
-            } else {
-                sqlx::query(
-                    "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
-                )
-                .bind(conversation.product_conversation_id.as_str())
-                .execute(state.db.pool())
-                .await
-                .expect("mark history");
-            }
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(state.db.pool())
+            .await
+            .expect("mark history");
 
             let error = cancel_conversation(State(state.clone()), Path(id.to_string()))
                 .await
@@ -16027,41 +15979,18 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn chain_delete_rejects_open_and_close_fenced_aggregates_without_cleanup() {
-        for (prefix, expected_error) in [
-            ("open-chain", "target_unavailable"),
-            ("closing-chain", "close_admission_fenced"),
-        ] {
+    async fn chain_delete_rejects_open_aggregates_without_cleanup() {
+        for (prefix, expected_error) in [("open-chain", "target_unavailable")] {
             let state = make_test_state().await;
             let root_id = format!("{prefix}-a");
             let leaf_id = format!("{prefix}-b");
             build_chain_for_test(&state, &[&root_id, &leaf_id]).await;
-            let root = state
-                .db
-                .get_conversation(&root_id)
-                .await
-                .expect("load chain root");
             let root_scope = conversation_scope(&state, &root_id).await;
             let _ = state
                 .runtime
                 .bash_handles()
                 .get_or_create(&root_scope)
                 .await;
-
-            if expected_error == "close_admission_fenced" {
-                state
-                    .db
-                    .begin_close_foundation(
-                        &root.product_conversation_id,
-                        &phoenix_core::domain::close::TranscriptConversationId::parse(
-                            leaf_id.clone(),
-                        )
-                        .expect("transcript id"),
-                        &format!("{prefix}-attempt"),
-                    )
-                    .await
-                    .expect("begin Close");
-            }
 
             let error = crate::api::chains::delete_chain_handler(
                 axum::extract::State(state.clone()),
@@ -18382,37 +18311,6 @@ mod upgrade_model_state_guard_tests {
     }
 
     #[tokio::test]
-    async fn rejects_switch_while_close_admission_is_fenced() {
-        let state = make_test_state().await;
-        seed(&state, "c-closing").await;
-        let conv = state.db.get_conversation("c-closing").await.expect("load");
-        state
-            .db
-            .begin_close_foundation(
-                &conv.product_conversation_id,
-                &phoenix_core::domain::close::TranscriptConversationId::parse(conv.id.clone())
-                    .expect("transcript id"),
-                "upgrade-model-close-attempt",
-            )
-            .await
-            .expect("begin close");
-
-        let err = upgrade(&state, "c-closing", "claude-sonnet-5")
-            .await
-            .expect_err("Close fence must reject model changes");
-        assert!(matches!(
-            err,
-            AppError::Conflict(detail) if detail.error_type == "close_admission_fenced"
-        ));
-        let reloaded = state
-            .db
-            .get_conversation("c-closing")
-            .await
-            .expect("reload");
-        assert_eq!(reloaded.model.as_deref(), Some("claude-opus-4-7"));
-    }
-
-    #[tokio::test]
     async fn rejects_switch_while_llm_request_in_flight() {
         let state = make_test_state().await;
         seed(&state, "c-busy").await;
@@ -19779,12 +19677,12 @@ mod chat_authority_tests {
         assert!(queue[0].skill_invocation.is_none());
     }
 
+    /// Regression for FM-7: DB row says `Idle`, live runtime says `LlmRequesting`.
+    /// `POST /chat` must queue the message as a steering directive, not reject it
+    /// with `AgentBusy` after a spurious `200 OK`.
     #[tokio::test]
-    async fn public_literal_chat_keeps_close_and_history_admission() {
-        for (id, expected) in [
-            ("literal-closing", "close_admission_fenced"),
-            ("literal-history", "target_unavailable"),
-        ] {
+    async fn public_literal_chat_keeps_history_admission() {
+        for (id, expected) in [("literal-history", "target_unavailable")] {
             let state = make_state().await;
             state
                 .db
@@ -19792,25 +19690,13 @@ mod chat_authority_tests {
                 .await
                 .unwrap();
             let conversation = state.db.get_conversation(id).await.unwrap();
-            if expected == "close_admission_fenced" {
-                state
-                    .db
-                    .begin_close_foundation(
-                        &conversation.product_conversation_id,
-                        &phoenix_core::domain::close::TranscriptConversationId::parse(id).unwrap(),
-                        "literal-close-attempt",
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                sqlx::query(
-                    "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
-                )
-                .bind(conversation.product_conversation_id.as_str())
-                .execute(state.db.pool())
-                .await
-                .unwrap();
-            }
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
             let body = serde_json::json!({"text": "/spears @Cargo.toml", "message_id": "m", "expansion_policy": "literal_text"});
             let response = public_chat_post(&state, id, &body).await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -19826,9 +19712,6 @@ mod chat_authority_tests {
         }
     }
 
-    /// Regression for FM-7: DB row says `Idle`, live runtime says `LlmRequesting`.
-    /// `POST /chat` must queue the message as a steering directive, not reject it
-    /// with `AgentBusy` after a spurious `200 OK`.
     #[tokio::test]
     async fn live_llm_requesting_routes_to_steering_despite_idle_db_row() {
         let state = make_state().await;
@@ -21675,61 +21558,6 @@ mod handoff_capacity_api_tests {
     }
 
     #[tokio::test]
-    async fn handoff_capacity_routes_obey_close_fence() {
-        let state = make_test_state().await;
-        let conversation = state
-            .db
-            .create_conversation("capacity-close", "capacity-close", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        state
-            .db
-            .update_conversation_state(
-                &conversation.id,
-                &ConvState::ContextExhausted {
-                    summary: "original".to_string(),
-                },
-            )
-            .await
-            .unwrap();
-        state
-            .db
-            .begin_close_foundation(
-                &conversation.product_conversation_id,
-                &phoenix_core::domain::close::TranscriptConversationId::parse(
-                    conversation.id.clone(),
-                )
-                .unwrap(),
-                "capacity-close-attempt",
-            )
-            .await
-            .unwrap();
-        for action in ["trigger-continuation", "handoff-review", "continue"] {
-            let (status, _) = post(
-                &state,
-                &conversation.id,
-                action,
-                serde_json::json!({"handoff":"original", "message_id":"opening", "shorten":true}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CONFLICT, "{action}");
-        }
-        assert!(state
-            .db
-            .continuation_handoff_candidates(&conversation.id)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(state
-            .db
-            .get_conversation(&conversation.id)
-            .await
-            .unwrap()
-            .continued_in_conv_id
-            .is_none());
-    }
-
-    #[tokio::test]
     async fn already_reserved_successor_is_returned_without_revalidating_losing_handoff() {
         let state = make_test_state().await;
         let conversation = state
@@ -22007,21 +21835,12 @@ mod handoff_capacity_api_tests {
     }
 
     #[tokio::test]
-    async fn continuation_admission_preserves_close_and_history_conflict_types() {
-        for (id, close, error_type, error) in [
-            (
-                "continue-closing",
-                true,
-                "close_admission_fenced",
-                "Close admission fence rejects continuation admission",
-            ),
-            (
-                "continue-history",
-                false,
-                "target_unavailable",
-                "Conversation is unavailable for continuation admission",
-            ),
-        ] {
+    async fn continuation_admission_preserves_history_conflict_type() {
+        for (id, error_type, error) in [(
+            "continue-history",
+            "target_unavailable",
+            "Conversation is unavailable for continuation admission",
+        )] {
             let state = make_test_state().await;
             state
                 .db
@@ -22039,25 +21858,13 @@ mod handoff_capacity_api_tests {
                 .await
                 .unwrap();
             let conversation = state.db.get_conversation(id).await.unwrap();
-            if close {
-                state
-                    .db
-                    .begin_close_foundation(
-                        &conversation.product_conversation_id,
-                        &phoenix_core::domain::close::TranscriptConversationId::parse(id).unwrap(),
-                        "literal-close-attempt",
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                sqlx::query(
-                    "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
-                )
-                .bind(conversation.product_conversation_id.as_str())
-                .execute(state.db.pool())
-                .await
-                .unwrap();
-            }
+            sqlx::query(
+                "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+            )
+            .bind(conversation.product_conversation_id.as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
             let before = state.db.get_conversation(id).await.unwrap();
             let messages = serde_json::to_value(state.db.get_messages(id).await.unwrap()).unwrap();
             let (status, body) = post(

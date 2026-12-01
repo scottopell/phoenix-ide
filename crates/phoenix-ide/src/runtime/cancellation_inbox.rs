@@ -211,9 +211,7 @@ impl AcknowledgedEventSender {
                 ordinary,
                 cancellation,
             } => {
-                let AcknowledgedRuntimeRequest::Event(request) = request else {
-                    return ordinary.send(request).await;
-                };
+                let AcknowledgedRuntimeRequest::Event(request) = request;
                 let Event::UserCancel { reason, cause } = request.event else {
                     return ordinary
                         .send(AcknowledgedRuntimeRequest::Event(request))
@@ -258,19 +256,6 @@ impl AcknowledgedEventSender {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::native_close_application::{
-        NativeCloseApplicationError, NativeCloseInitialRequest, NativeCloseObserveRequest,
-        NativeCloseRetryRequest,
-    };
-    use crate::runtime::scope_liveness_tests::test_manager;
-    use phoenix_core::domain::close::{CloseAttemptId, CloseRunOrdinal};
-    use phoenix_core::domain::db_schema::SourceToolCall;
-    use phoenix_core::domain::product_conversation::ProductConversationId;
-    use phoenix_db::native_close::{
-        NativeCloseInitialResult, NativeCloseReceipt, NativeCloseRunRef,
-    };
-    use std::sync::Arc;
-    use tokio::sync::Mutex;
 
     struct EventReceiptPeer {
         outcome: oneshot::Receiver<Result<AcknowledgedEventOutcome, String>>,
@@ -357,9 +342,7 @@ mod tests {
             cancellation_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        let AcknowledgedRuntimeRequest::Event(request) = ordinary_rx.try_recv().unwrap() else {
-            panic!("ordinary event must reach the ordinary acknowledged inbox");
-        };
+        let AcknowledgedRuntimeRequest::Event(request) = ordinary_rx.try_recv().unwrap();
         assert!(std::ptr::eq(request.as_ref(), original));
         assert!(matches!(request.event, Event::DismissError));
         peer.assert_round_trip(request.acknowledgement, request.retirement);
@@ -376,10 +359,7 @@ mod tests {
             cause: CancelCause::Timeout,
         });
 
-        let AcknowledgedRuntimeRequest::Event(request) = sender.send(request).await.unwrap_err().0
-        else {
-            panic!("send failure must return the Stop envelope");
-        };
+        let AcknowledgedRuntimeRequest::Event(request) = sender.send(request).await.unwrap_err().0;
         assert!(matches!(
             ordinary_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -403,9 +383,7 @@ mod tests {
 
         sender.send(request).await.unwrap();
 
-        let AcknowledgedRuntimeRequest::Event(request) = receiver.try_recv().unwrap() else {
-            panic!("test receiver must still see the submitted Stop event");
-        };
+        let AcknowledgedRuntimeRequest::Event(request) = receiver.try_recv().unwrap();
         assert!(matches!(
             request.event,
             Event::UserCancel {
@@ -414,129 +392,5 @@ mod tests {
             }
         ));
         peer.assert_round_trip(request.acknowledgement, request.retirement);
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)] // Keep all three envelope/reply ownership cases together.
-    async fn native_close_requests_keep_their_envelopes_and_replies() {
-        let backend = Arc::new(test_manager().await);
-        let source = SourceToolCall {
-            message_id: "close-message".into(),
-            tool_use_id: "close-tool".into(),
-        };
-        let referenced = NativeCloseRunRef {
-            target: ProductConversationId::parse("close-target").unwrap(),
-            attempt_id: CloseAttemptId::parse("close-attempt").unwrap(),
-            run_ordinal: CloseRunOrdinal::INITIAL,
-        };
-        let (events, _events_rx) = mpsc::channel(1);
-        let (ordinary, mut ordinary_rx) = mpsc::channel(1);
-        let (_events, sender, mut cancellation_rx) = channel(events, ordinary);
-
-        let (response, mut initial_reply) = oneshot::channel();
-        let initial = Box::new(NativeCloseInitialRequest {
-            source: source.clone(),
-            backend: Arc::clone(&backend),
-            target: referenced.target.clone(),
-            admitted: backend.acquire_local_authority_pass().unwrap(),
-            target_gate: Arc::new(Mutex::new(())).try_lock_owned().unwrap(),
-            response,
-        });
-        let original = std::ptr::from_ref(initial.as_ref());
-        sender
-            .send(AcknowledgedRuntimeRequest::ExecuteNativeCloseInitial(
-                initial,
-            ))
-            .await
-            .unwrap();
-        let AcknowledgedRuntimeRequest::ExecuteNativeCloseInitial(initial) =
-            ordinary_rx.try_recv().unwrap()
-        else {
-            panic!("Close Initial must reach the ordinary acknowledged inbox");
-        };
-        assert!(std::ptr::eq(initial.as_ref(), original));
-        let receipt = NativeCloseInitialResult::Replay(NativeCloseReceipt {
-            request_id: uuid::Uuid::nil(),
-            admitted: referenced.clone(),
-        });
-        initial.response.send(Ok(receipt.clone())).unwrap();
-        assert_eq!(initial_reply.try_recv().unwrap(), Ok(receipt));
-
-        let (response, mut observe_reply) = oneshot::channel();
-        let observe = Box::new(NativeCloseObserveRequest {
-            source: source.clone(),
-            referenced: referenced.clone(),
-            admitted: backend.acquire_local_authority_pass().unwrap(),
-            target_gate: Arc::new(Mutex::new(())).try_lock_owned().unwrap(),
-            response,
-        });
-        let original = std::ptr::from_ref(observe.as_ref());
-        sender
-            .send(AcknowledgedRuntimeRequest::ExecuteNativeCloseObserve(
-                observe,
-            ))
-            .await
-            .unwrap();
-        let AcknowledgedRuntimeRequest::ExecuteNativeCloseObserve(observe) =
-            ordinary_rx.try_recv().unwrap()
-        else {
-            panic!("Close Observe must reach the ordinary acknowledged inbox");
-        };
-        assert!(std::ptr::eq(observe.as_ref(), original));
-        observe
-            .response
-            .send(Err(NativeCloseApplicationError::SourceRefused))
-            .unwrap();
-        assert!(matches!(
-            observe_reply.try_recv(),
-            Ok(Err(NativeCloseApplicationError::SourceRefused))
-        ));
-
-        let (response, mut retry_reply) = oneshot::channel();
-        let retry = Box::new(NativeCloseRetryRequest {
-            source,
-            target: referenced.target,
-            attempt_id: referenced.attempt_id,
-            failed_run_ordinal: referenced.run_ordinal,
-            backend: Arc::clone(&backend),
-            admitted: backend.acquire_local_authority_pass().unwrap(),
-            target_gate: Arc::new(Mutex::new(())).try_lock_owned().unwrap(),
-            attempt_gate: Arc::new(Mutex::new(())).try_lock_owned().unwrap(),
-            response,
-        });
-        let original = std::ptr::from_ref(retry.as_ref());
-        sender
-            .send(AcknowledgedRuntimeRequest::ExecuteNativeCloseRetry(retry))
-            .await
-            .unwrap();
-        let AcknowledgedRuntimeRequest::ExecuteNativeCloseRetry(retry) =
-            ordinary_rx.try_recv().unwrap()
-        else {
-            panic!("Close Retry must reach the ordinary acknowledged inbox");
-        };
-        assert!(std::ptr::eq(retry.as_ref(), original));
-
-        ordinary_rx.close();
-        let AcknowledgedRuntimeRequest::ExecuteNativeCloseRetry(retry) = sender
-            .send(AcknowledgedRuntimeRequest::ExecuteNativeCloseRetry(retry))
-            .await
-            .unwrap_err()
-            .0
-        else {
-            panic!("send failure must return the Close Retry envelope");
-        };
-        assert!(std::ptr::eq(retry.as_ref(), original));
-        retry
-            .response
-            .send(Err(NativeCloseApplicationError::SourceRefused))
-            .unwrap();
-        assert!(matches!(
-            retry_reply.try_recv(),
-            Ok(Err(NativeCloseApplicationError::SourceRefused))
-        ));
-        assert!(matches!(
-            cancellation_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
     }
 }

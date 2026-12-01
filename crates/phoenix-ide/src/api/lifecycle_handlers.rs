@@ -109,12 +109,6 @@ async fn require_task_lifecycle_admission(
         )
         | phoenix_db::MessageTargetAdmission::StandaloneAvailable => Ok(()),
         phoenix_db::MessageTargetAdmission::Aggregate(
-            phoenix_db::ProductConversationAdmission::Refused(_),
-        ) => Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "Close admission fence rejects task decision",
-            "close_admission_fenced",
-        )))),
-        phoenix_db::MessageTargetAdmission::Aggregate(
             phoenix_db::ProductConversationAdmission::History(_),
         )
         | phoenix_db::MessageTargetAdmission::StandaloneArchived => {

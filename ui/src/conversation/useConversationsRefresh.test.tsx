@@ -7,13 +7,13 @@
 // the wrong conversation.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, act, waitFor } from '@testing-library/react';
+import { cleanup, render, act, waitFor } from '@testing-library/react';
 import { useContext } from 'react';
 import {
   ConversationProvider,
   ConversationStore,
 } from './';
-import { subscribeToAggregateDeletionEvents } from './useConversationsRefresh';
+import { subscribeToAggregateDeletionEvents, useConversationsRefresh } from './useConversationsRefresh';
 import { ConversationContext } from './ConversationContext';
 import { DraftContext } from './DraftContext';
 import type { DraftStore } from './DraftStore';
@@ -22,8 +22,9 @@ import {
   setLastViewer,
 } from '../storage/lastViewerStorage';
 import { terminalPaneStorageKey } from '../storage/terminalPaneStorage';
-import type { Conversation } from '../api';
+import { api, type Conversation, type ProductConversationListRow } from '../api';
 import {
+  subscribeProductConversationsReconciled,
   subscribeProductConversationListRevision,
   subscribeProductConversationSnapshotChanged,
 } from '../notifications';
@@ -113,6 +114,34 @@ describe('aggregate deletion event subscription', () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it.each(['open', 'retry'])('reports the Coordinator as authoritative on %s', async (via) => {
+    vi.useFakeTimers();
+    const instances: Array<{ onopen: (() => void) | null; onerror: (() => void) | null }> = [];
+    class FakeEventSource {
+      onerror: (() => void) | null = null;
+      onopen: (() => void) | null = null;
+      close = vi.fn();
+      constructor() { instances.push(this); }
+      addEventListener() {}
+    }
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+    vi.mocked(api.listProductConversations).mockResolvedValueOnce({
+      product_conversations: [{ product_conversation_id: 'ordinary' } as ProductConversationListRow],
+      coordinator: { product_conversation_id: 'ember', read_state: { state: 'read' } },
+    });
+    const reconciled = vi.fn();
+    const stop = subscribeProductConversationsReconciled(reconciled);
+    const unsubscribe = subscribeToAggregateDeletionEvents();
+    if (via === 'open') instances[0]!.onopen!();
+    else instances[0]!.onerror!();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect([...reconciled.mock.calls[0]![0] as Set<string>]).toEqual(['ordinary', 'ember']);
+    unsubscribe();
+    stop();
+    // The list notification is module state: let it fire before real timers return.
+    await vi.runOnlyPendingTimersAsync();
+  });
+
   it('keeps exponential stream backoff across successful REST reconciliation', async () => {
     vi.useFakeTimers();
     const delays: number[] = [];
@@ -161,6 +190,67 @@ describe('aggregate deletion event subscription', () => {
 
     expect(instances).toHaveLength(1);
     expect(instances[0]!.close).toHaveBeenCalledOnce();
+  });
+});
+
+describe('useConversationsRefreshDriver requests', () => {
+  const active = vi.mocked(api.listConversations);
+  const archived = vi.mocked(api.listArchivedConversations);
+  const counts = () => [active.mock.calls.length, archived.mock.calls.length];
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const visibility = { value: 'visible' as DocumentVisibilityState };
+  let refresh: () => Promise<void>;
+
+  function Capture() {
+    refresh = useConversationsRefresh().refresh;
+    return null;
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    visibility.value = 'visible';
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility.value);
+    active.mockClear();
+    archived.mockClear();
+    render(<ConversationProvider><Capture /></ConversationProvider>);
+    await advance(0);
+    expect(counts()).toEqual([1, 1]);
+  });
+  afterEach(async () => {
+    cleanup();
+    await vi.runOnlyPendingTimersAsync();
+    vi.restoreAllMocks();
+    active.mockImplementation(() => Promise.resolve([]));
+    archived.mockImplementation(() => Promise.resolve([]));
+    vi.mocked(api.listProductConversations).mockImplementation(() => Promise.resolve({ product_conversations: [], coordinator: null }));
+    vi.useRealTimers();
+  });
+
+  it('polls active rows every 5 seconds and archived rows once a minute', async () => {
+    await advance(55_000);
+    expect(counts()).toEqual([12, 1]);
+    await advance(5_000);
+    expect(counts()).toEqual([13, 2]);
+  });
+
+  it('does not poll while hidden', async () => {
+    visibility.value = 'hidden';
+    await advance(60_000);
+    expect(counts()).toEqual([1, 1]);
+  });
+
+  it.each([
+    ['coming online', () => { window.dispatchEvent(new Event('online')); }],
+    ['a deletion', () => {
+      window.dispatchEvent(new CustomEvent('phoenix:conversation-hard-deleted', { detail: { conversationId: 'gone' } }));
+    }],
+    ['an explicit refresh', () => { void refresh(); }],
+  ])('reads both after %s', async (_, trigger) => {
+    await advance(5_000);
+    expect(counts()).toEqual([2, 1]);
+    act(trigger);
+    await advance(0);
+    expect(counts()).toEqual([3, 2]);
   });
 });
 
