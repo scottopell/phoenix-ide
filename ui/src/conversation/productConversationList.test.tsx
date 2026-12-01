@@ -162,7 +162,7 @@ describe('useProductConversationList', () => {
     vi.useFakeTimers();
     const recovery = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }>();
     const hungRequest = (signal?: AbortSignal) => new Promise<never>((_resolve, reject) => {
-      signal?.addEventListener('abort', () => reject(new Error('list timed out')), { once: true });
+      signal?.addEventListener('abort', () => reject(new Error('the server did not answer in time')), { once: true });
     });
     const list = vi.spyOn(api, 'listProductConversations')
       .mockImplementationOnce(hungRequest)
@@ -172,13 +172,13 @@ describe('useProductConversationList', () => {
     const invalidations = window.setInterval(notifyProductConversationListMayHaveChanged, 5_000);
     await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
     expect(list).toHaveBeenCalledTimes(2);
-    expect(result.current.error).toBe('list timed out');
+    expect(result.current.error).toBe('the server did not answer in time');
     expect(result.current.fresh).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     window.clearInterval(invalidations);
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     expect(list).toHaveBeenCalledTimes(3);
-    expect(result.current.error).toBe('list timed out');
+    expect(result.current.error).toBe('the server did not answer in time');
     expect(result.current.fresh).toBe(false);
     await act(async () => recovery.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     expect(result.current.error).toBeNull();
@@ -300,7 +300,11 @@ describe('useProductConversationList', () => {
     expect(result.current.retryOutcome?.succeeded).toBe(true);
     expect(result.current.retryOutcome?.attempt).not.toBe(failed?.attempt);
 
+    const succeeded = result.current.retryOutcome;
     list.mockResolvedValueOnce({ product_conversations: [], coordinator: null, history_count: 0 });
+    await act(() => refreshProductConversationList());
+    expect(result.current.retryOutcome).toBe(succeeded);
+    list.mockRejectedValueOnce(new Error('offline again'));
     await act(() => refreshProductConversationList());
     expect(result.current.retryOutcome).toBeNull();
   });

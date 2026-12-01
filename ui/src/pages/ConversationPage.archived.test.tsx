@@ -1030,6 +1030,7 @@ describe('ConversationPage message delivery reconciliation', () => {
     await screen.findByText('keep this history visible');
     expect(screen.queryByText('Unable to read conversation state')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByTestId('terminal-panel')).toBeNull();
     if (reason) expect(screen.getByText('Sub-agent failed').parentElement).toHaveTextContent(reason);
     else expect(screen.queryByText('Sub-agent failed')).toBeNull();
   });

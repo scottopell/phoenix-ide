@@ -13,7 +13,7 @@ export interface ProductConversationListSnapshot {
   error: string | null;
   /** The user asked to retry and no request has answered since. */
   retrying: boolean;
-  /** How the last answered retry ended; null once another refresh has answered. */
+  /** How the last answered retry ended. A success outlives the refreshes that follow it. */
   retryOutcome: { succeeded: boolean; attempt: number } | null;
   /** True once the server has answered at least once in this page session. */
   fresh: boolean;
@@ -113,10 +113,16 @@ export function refreshProductConversationList(): Promise<void> {
   return fetchProductConversationList();
 }
 
+function refreshFailure(error: unknown, signal: AbortSignal): string {
+  if (signal.aborted) return 'the server did not answer in time';
+  return error instanceof Error ? error.message : 'Failed to refresh conversations';
+}
+
 let retryAttempts = 0;
 
 function answered(succeeded: boolean): ProductConversationListSnapshot['retryOutcome'] {
-  return snapshot.retrying ? { succeeded, attempt: ++retryAttempts } : null;
+  if (snapshot.retrying) return { succeeded, attempt: ++retryAttempts };
+  return succeeded && snapshot.retryOutcome?.succeeded ? snapshot.retryOutcome : null;
 }
 
 /** Retry after a failure; a newer refresh takes the retry over. */
@@ -150,7 +156,7 @@ function fetchProductConversationList(): Promise<void> {
     })
     .catch((error: unknown) => {
       if (inFlight?.controller !== controller) return;
-      publish({ ...snapshot, retrying: false, retryOutcome: answered(false), error: error instanceof Error ? error.message : 'Failed to refresh conversations' });
+      publish({ ...snapshot, retrying: false, retryOutcome: answered(false), error: refreshFailure(error, controller.signal) });
     })
     .finally(() => {
       window.clearTimeout(timeout);

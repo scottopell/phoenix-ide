@@ -29,7 +29,9 @@
 
 .list-refresh-notice__retry {
   flex-shrink: 0;
+  min-width: 5em;
   padding: 0;
+  text-align: right;
   border: none;
   background: none;
   color: var(--accent-blue);
