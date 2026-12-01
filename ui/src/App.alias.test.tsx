@@ -532,6 +532,18 @@ describe('ProductConversationAliasRedirect', () => {
     expect(screen.queryAllByRole('button', { name: 'Retry' })).toHaveLength(alerts);
   });
 
+  it.each([
+    ['an authoritative 404', new ApiResponseError('not aggregate', 404), 'canceled'],
+    ['a server error', new ApiResponseError('unavailable', 503), 'failed'],
+    ['a failed request', new Error('offline'), 'failed'],
+  ])('ends the journey of a row with no product conversation (%s)', async (_name, error, outcome) => {
+    const finish = vi.spyOn(ViewJourneyLifecycle.prototype, 'finish');
+    vi.mocked(api.getProductConversationSnapshot).mockRejectedValue(error);
+    renderAlias('sub-agent', '/c/sub-agent');
+    await screen.findByTestId('embedded-fallback');
+    await waitFor(() => expect(finish.mock.calls).toEqual([[outcome]]));
+  });
+
   it('retains ordinary non-aggregate direct-route behavior after an authoritative 404', async () => {
     vi.mocked(api.getProductConversationSnapshot)
       .mockRejectedValueOnce(new ApiResponseError('not aggregate', 404));
