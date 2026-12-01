@@ -3295,6 +3295,40 @@ describe('ProductConversationPage', () => {
     expect(trigger).toHaveFocus();
   });
 
+  it('restores trigger focus when Escape comes before the draft has taken its first focus', async () => {
+    renderPage();
+    await waitForPageReady();
+    const trigger = screen.getByRole('button', { name: 'Recall' });
+    expect(trigger).not.toHaveFocus();
+    trigger.focus();
+    const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean | undefined };
+    const previous = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+    // act would run the draft's focus effect before any key could arrive.
+    actEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+    let focusedAtEscape: Element | null = null;
+    try {
+      chainQaColumnSpy.mockImplementation((props: Record<string, unknown>) => {
+        if (!props['autoFocusActive'] || focusedAtEscape !== null) return;
+        // Longer than React's time slice, so its effects wait for another task.
+        const end = performance.now() + 30;
+        while (performance.now() < end) { /* block */ }
+        queueMicrotask(() => {
+          focusedAtEscape = document.activeElement;
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        });
+      });
+      trigger.click();
+      await vi.waitFor(() => expect(focusedAtEscape).not.toBeNull());
+      await vi.waitFor(() => expect(trigger).toHaveAttribute('aria-expanded', 'false'));
+      expect(focusedAtEscape).toBe(trigger);
+      expect(screen.queryByTestId('chain-qa-column')).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+    } finally {
+      chainQaColumnSpy.mockReset();
+      actEnvironment.IS_REACT_ACT_ENVIRONMENT = previous;
+    }
+  });
+
   it('streams Recall through the existing chain reducer and refetches persisted completion', async () => {
     const { api } = await import('../api');
     renderPage();
