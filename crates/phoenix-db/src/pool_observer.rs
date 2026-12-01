@@ -99,6 +99,12 @@ pub struct ConnectionHolder {
     pub operation: &'static str,
 }
 
+impl std::fmt::Debug for PoolObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PoolObserver")
+    }
+}
+
 /// Lives in the connection's `SQLite` context, so closing the connection, however
 /// that happens, frees the slot.
 pub(crate) struct ConnectionSlot {
