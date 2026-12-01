@@ -20000,3 +20000,168 @@ mod conversation_route_tests {
         assert_eq!(product["transcript_row_id"], root.id);
     }
 }
+
+#[cfg(test)]
+mod retired_disk_cleanup_tests {
+    use super::*;
+
+    fn git(path: &std::path::Path, args: &[&str]) -> String {
+        crate::git_ops::run_git(path, args).unwrap()
+    }
+
+    fn detached_work_conversation(
+        path: &std::path::Path,
+    ) -> phoenix_core::domain::db_schema::Conversation {
+        use phoenix_core::domain::db_schema::{ConvMode, Conversation, NonEmptyString};
+        use phoenix_core::domain::product_conversation::ProductConversationId;
+        use phoenix_core::domain::sm_state::ConvState;
+        use phoenix_core::work_scope::{RuntimeRole, WorkScopeId};
+        let now = chrono::Utc::now();
+        Conversation {
+            id: "detached".to_string(),
+            product_conversation_id: ProductConversationId::parse("detached").unwrap(),
+            slug: Some("detached".to_string()),
+            title: Some("Detached".to_string()),
+            cwd: path.to_string_lossy().to_string(),
+            parent_conversation_id: None,
+            user_initiated: true,
+            state: ConvState::Terminal,
+            state_updated_at: now,
+            created_at: now,
+            updated_at: now,
+            archived: true,
+            model: None,
+            effort: None,
+            service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
+            project_id: None,
+            conv_mode: ConvMode::Work {
+                branch_name: NonEmptyString::new("task-approved").unwrap(),
+                worktree_path: NonEmptyString::new(path.to_string_lossy().to_string()).unwrap(),
+                base_branch: NonEmptyString::new("main").unwrap(),
+                task_id: NonEmptyString::new("17002").unwrap(),
+                task_title: NonEmptyString::new("Detached").unwrap(),
+            },
+            runtime_role: RuntimeRole::User,
+            attached_work_scope_id: Some(WorkScopeId::parse("detached-scope").unwrap()),
+            desired_base_branch: None,
+            message_count: 0,
+            transcript_generation: 1,
+            seed_parent_id: None,
+            seed_label: None,
+            continued_in_conv_id: None,
+
+            llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+            spawned_from_conversation_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_disk_cleanup_endpoint_leaves_worktree_and_registration_intact() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header::AUTHORIZATION, Request};
+        use phoenix_core::domain::instance_identity::OwnerPassword;
+        use tower::ServiceExt;
+
+        let mut state = super::hard_delete_cascade_tests::make_test_state().await;
+        state.password = Some(OwnerPassword::parse("disk-test-password".to_string()).unwrap());
+        let owner_bearer = "Bearer disk-test-password";
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-b", "main"]);
+        git(repo.path(), &["config", "user.email", "test@example.com"]);
+        git(repo.path(), &["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("task.md"), "tracked file").unwrap();
+        git(repo.path(), &["add", "task.md"]);
+        git(repo.path(), &["commit", "-m", "tracked file"]);
+        let target = repo.path().join(".phoenix/worktrees/leftover");
+        let path = target.to_str().unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        git(
+            repo.path(),
+            &["worktree", "add", "-b", "task-approved", path, "main"],
+        );
+        std::fs::write(target.join("untracked.txt"), "keep this").unwrap();
+        let before = git(repo.path(), &["worktree", "list", "--porcelain"]);
+        let branch_before = git(repo.path(), &["rev-parse", "refs/heads/task-approved"]);
+
+        let mode = detached_work_conversation(&target).conv_mode;
+        let owner = state
+            .db
+            .create_conversation_with_project(
+                "disk-leftover",
+                "disk-leftover",
+                path,
+                true,
+                None,
+                None,
+                None,
+                &mode,
+                None,
+                None,
+                None,
+                phoenix_core::llm_language::LlmLanguage::default(),
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .update_conversation_state(&owner.id, &crate::state_machine::ConvState::Terminal)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+        )
+        .bind(owner.product_conversation_id.as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+        let router = create_router(state);
+        let inventory = router
+            .clone()
+            .oneshot(
+                Request::get("/api/deployment/disk")
+                    .header(AUTHORIZATION, owner_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inventory.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(inventory.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let rows = body["managed_worktrees"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["path"] == path).unwrap();
+        assert_eq!(row["size"]["kind"], "measured");
+        assert_eq!(row["branch_name"], "task-approved");
+        assert_eq!(row["disposition"]["kind"], "leftover");
+        assert_eq!(row["disposition"]["source_conversation_id"], owner.id);
+        assert!(row["disposition"].get("cleanup_allowed").is_none());
+
+        let response = router
+            .oneshot(
+                Request::post("/api/deployment/disk/managed-worktrees/cleanup")
+                    .header(AUTHORIZATION, owner_bearer)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "path": path }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(response.status().is_client_error());
+        assert_eq!(
+            git(repo.path(), &["worktree", "list", "--porcelain"]),
+            before
+        );
+        assert_eq!(
+            git(repo.path(), &["rev-parse", "refs/heads/task-approved"]),
+            branch_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("untracked.txt")).unwrap(),
+            "keep this"
+        );
+    }
+}
