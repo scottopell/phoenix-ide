@@ -281,7 +281,9 @@ export function ConversationListPage() {
           <>
             {productListError && (
               <div role="status" className="coordinator-error">
-                <span>{productList.fromCache
+                <span>{showArchived && !productList.historyLoaded
+                  ? `Unable to load closed conversations — ${productListError}`
+                  : productList.fromCache
                   ? `Showing cached conversations — ${productListError}`
                   : productList.fresh
                     ? `Showing last loaded conversations — ${productListError}`

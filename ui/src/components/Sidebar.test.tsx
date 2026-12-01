@@ -628,6 +628,20 @@ describe('Sidebar — ProductConversation navigation', () => {
     await waitFor(() => expect(getByTestId('where')).toHaveTextContent(/^\/$/));
   });
 
+  it('does not claim to show closed conversations it never loaded', async () => {
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => {
+      if (lifecycle === 'all') throw new Error('offline');
+      return { product_conversations: [makeProductConversation('pc-open')], coordinator: null, history_count: 3 };
+    });
+    const { findByRole, findByText } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug={null} onConversationCreated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await findByRole('button', { name: 'History 3' }));
+    expect(await findByText('Unable to load closed conversations')).toBeInTheDocument();
+  });
+
   it('does not load closed conversations for a collapsed sidebar', async () => {
     const row = makeProductConversation('pc-history', { lifecycle: { state: 'history' } });
     apiMock.listProductConversations.mockResolvedValue({ product_conversations: [], coordinator: null, history_count: 1 });

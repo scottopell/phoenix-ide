@@ -126,6 +126,17 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('open');
   });
 
+  it('does not claim to show closed conversations it never loaded', async () => {
+    vi.mocked(api.listProductConversations).mockImplementation(async (_signal, lifecycle) => {
+      if (lifecycle === 'all') throw new Error('offline');
+      return { product_conversations: [productConversation()], coordinator: null, history_count: 3 };
+    });
+    render(<MemoryRouter initialEntries={['/']}><ConversationListPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: /history/i }));
+    expect(await screen.findByText('Unable to load closed conversations — offline')).toBeInTheDocument();
+    expect(screen.queryByText('No History conversations')).toBeNull();
+  });
+
   it('loads closed conversations only when History is chosen', async () => {
     const closed = productConversation();
     closed.lifecycle = { state: 'history' } as ProductConversationListRow['lifecycle'];

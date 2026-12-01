@@ -386,7 +386,9 @@ export function Sidebar({
       </div>
       {productConversationsError && (
         <div className="sidebar-refresh-error" role="status">
-          <span>{productList.fromCache
+          <span>{showArchived && !productList.historyLoaded
+            ? 'Unable to load closed conversations'
+            : productList.fromCache
             ? 'Showing cached conversations'
             : productList.fresh
               ? 'Showing last loaded conversations'
