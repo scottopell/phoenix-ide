@@ -554,6 +554,14 @@ private struct ProductHistoryView: View {
                         .background(.thinMaterial)
                 }
             }
+            if cached != nil, error == .notFound {
+                Text("Unavailable on the server. This is the copy on this device.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 3)
+                    .background(.thinMaterial)
+            }
             Group {
                 if let cached {
                     List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
@@ -568,9 +576,9 @@ private struct ProductHistoryView: View {
                     }
                 } else if error == .notFound {
                     ContentUnavailableView(
-                        "Conversation deleted",
-                        systemImage: "trash",
-                        description: Text("This Product History is no longer available."))
+                        "History unavailable",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text("The server has no such conversation."))
                 } else if let error {
                     ContentUnavailableView(
                         "Unable to load history",
@@ -599,8 +607,7 @@ private struct ProductHistoryView: View {
                 return
             } catch let loadError as ProductHistoryLoadError {
                 onlineRefreshSucceeded = false
-                if loadError == .notFound { cached = nil }
-                if cached == nil {
+                if cached == nil || loadError == .notFound {
                     error = loadError
                 }
             } catch {

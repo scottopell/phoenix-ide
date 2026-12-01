@@ -70,6 +70,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [340](340_fork-proposals-are-retired.md) | Fork proposals are retired | Accepted | REQ-PROJ-033/036, REQ-CLI-010 |
 | [342](342_only-close-removes-worktrees.md) | Only Close removes an existing conversation's worktree | Accepted | REQ-BED-032 |
 | [343](343_permanent-delete-is-removed.md) | Permanent delete is removed | Accepted | REQ-BED-031B, REQ-BED-032, REQ-API-006 |
+| [348](348_new-conversations-have-one-shape.md) | New conversations have one shape | Accepted | REQ-SEED-002, REQ-TASKS-UI-005, REQ-PROJ-002 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -519,3 +520,5 @@ Goals schema extraction and refusal of unsupported migration lineages are govern
 Goal admission requires explicit automatic continuation without locking existing Goal management or the OFF gesture: [192](192_goal-admission-requires-explicit-auto-continue.md), implementing REQ-GOAL-AC-001–004.
 
 Exact installed predecessor retention with same-transaction verified database recovery evidence is governed by [281](281_retain-exact-installed-predecessor-for-manual-recovery.md), implementing REQ-LDD-034 and REQ-COMP-023.
+
+iOS does not delete local data on a not-found response: [346](346_ios-does-not-delete-on-a-not-found-response.md), implementing REQ-IOS-005.

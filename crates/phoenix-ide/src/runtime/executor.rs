@@ -21593,7 +21593,7 @@ mod explore_prompt_cache_shape_tests {
     use crate::runtime::testing::{InMemoryStorage, MockLlmClient};
     use crate::runtime::traits::ToolExecutor;
     use crate::state_machine::{ConvContext, Event};
-    use crate::system_prompt::{snapshot_next_taskmd_id_hint, ModeContext};
+    use crate::system_prompt::ModeContext;
     use crate::tools::{BrowserSessionManager, ToolContext, ToolOutput};
     use async_trait::async_trait;
     use phoenix_llm::{ContentBlock, LlmResponse, ModelRegistry, ToolDefinition, Usage};
@@ -21881,9 +21881,7 @@ mod explore_prompt_cache_shape_tests {
             "# Task Title\n",
         )
         .unwrap();
-        let hinted_id = snapshot_next_taskmd_id_hint(temp.path(), "tasks")
-            .expect("taskmd marker should produce hint")
-            .to_string();
+        let hinted_id = taskmd_core::ids::next_id(&tasks_dir);
 
         let conv_id = "explore-cache-shape";
         let mut context = ConvContext::new(

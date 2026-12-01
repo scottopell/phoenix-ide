@@ -63,7 +63,7 @@ Hosted qualification covers Rust, cargo-fmt, Clippy, UI/spec, task, E2E, musl pr
 
 ## Rehomed Project Requirements
 
-REQ-PROJ-000, REQ-PROJ-001, REQ-PROJ-002, REQ-PROJ-005, REQ-PROJ-005A, REQ-PROJ-017, REQ-PROJ-022, REQ-PROJ-028, and REQ-PROJ-029 retain their immutable IDs in this spec. Their unified Git-backed creation behavior is partially implemented by the ordinary web creation path; legacy compatibility creation remains until its separately tracked retirement.
+REQ-PROJ-000, REQ-PROJ-001, REQ-PROJ-002, REQ-PROJ-005, REQ-PROJ-017, REQ-PROJ-022, REQ-PROJ-028, and REQ-PROJ-029 retain their immutable IDs in this spec. Their unified Git-backed creation behavior is partially implemented by the ordinary web creation path; compatibility creation (`/api/conversations/new`) is Direct only. REQ-PROJ-005A is reserved with no behavior.
 
 ## Merge Gate
 

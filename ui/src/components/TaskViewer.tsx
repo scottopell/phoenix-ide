@@ -1,17 +1,17 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import type { TaskEntry } from '../api';
-import { useConversationSnapshot, useCreateConversationWithStore } from '../conversation';
-import { generateUUID } from '../utils/uuid';
-import { useModels } from '../hooks/useModels';
+import { api, type TaskEntry } from '../api';
+import { useConversationSnapshot } from '../conversation';
+import { prefillNewConversation, readNewConversationDraft, repositoryDirectory } from '../newConversationDraft';
+import { activeProductCreationRequestId } from '../productCreationStore';
+import { ConfirmDialog } from './ConfirmDialog';
 import './TaskViewer.css';
 
 interface TaskViewerProps {
   task: TaskEntry;
   tasksDir?: string | null;
   /** Slug of the conversation the user is currently viewing. TaskViewer reads
-   *  the live conversation row from the store; it is used as the seed parent
-   *  when starting a "work on this task" sub-conversation. */
+   *  the live conversation row from the store for its directory. */
   activeSlug: string;
   readOnly?: boolean;
   onBack: () => void;
@@ -26,14 +26,12 @@ const STATUS_CLASS: Record<string, string> = {
   'wont-do': 'task-viewer-status-wont-do',
 };
 
+const STILL_CREATING = 'A conversation is still being created from New in this tab. Finish or discard it first.';
 const TERMINAL_STATUSES = new Set(['done', 'wont-do']);
-const routeForConversation = (conv: { id: string; slug?: string | null }) => `/c/${conv.id}`;
 
 
 export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBack }: TaskViewerProps) {
   const navigate = useNavigate();
-  const createConversationWithStore = useCreateConversationWithStore();
-  const { models, defaultModel } = useModels();
   // Read the parent conversation live from the store rather than receiving a
   // snapshot threaded through props — the store is the single source of truth
   // (task 08684) so cwd/model/id never go stale here.
@@ -42,7 +40,13 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
   const [rawContent, setRawContent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [seeding, setSeeding] = useState(false);
+  const [confirmReplace, setConfirmReplace] = useState<string | null>(null);
+  const [opening, setOpening] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [seedError, setSeedError] = useState<string | null>(null);
 
   // Prefer the path the backend already resolved (REQ-TASK-PANEL-START); fall
@@ -56,6 +60,7 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
     setLoading(true);
     setError(null);
     setContent(null);
+    setRawContent(null);
 
     fetch(`/api/files/read?path=${encodeURIComponent(filePath)}`)
       .then(async (resp) => {
@@ -88,46 +93,40 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
   const isTerminal = TERMINAL_STATUSES.has(task.status);
   // The button needs the task body to build the prompt. We can show it as soon
   // as content is loaded; until then it's disabled with a loading hint.
-  const canStartWork = !readOnly && !isTerminal && parentConversation !== null && !parentConversation.archived;
+  const canStartWork = !readOnly && !isTerminal && parentConversation !== null && !parentConversation.archived && !parentConversation.parent_conversation_id;
 
-  const handleStartWork = async () => {
-    if (!parentConversation || rawContent === null) return;
-    setSeeding(true);
-    setSeedError(null);
-    try {
-      const promptText = buildTaskPrompt(task, rawContent);
-      const seedLabel = `Work on task ${task.id}: ${task.slug}`;
-      const messageId = generateUUID();
-      const clientConversationId = generateUUID();
-      try {
-        localStorage.setItem(`seed-draft:${clientConversationId}`, promptText);
-      } catch {
-        // ignore — non-fatal
-      }
-      const parentModelIsAvailable = parentConversation.model !== null
-        && models.some(model => model.id === parentConversation.model);
-      const seedModel = parentModelIsAvailable ? parentConversation.model : defaultModel;
-      if (!seedModel) throw new Error('No model is available');
-      const newConv = await createConversationWithStore(
-        parentConversation.cwd,
-        '', // empty — server accepts empty text when seed_parent_id is set
-        messageId,
-        seedModel,
-        null,
-        [],
-        'auto',
-        null,
-        parentConversation.id,
-        seedLabel,
-        [],
-        null,
-        clientConversationId,
-      );
-      navigate(routeForConversation(newConv));
-    } catch (err) {
-      setSeedError(err instanceof Error ? err.message : 'Failed to start task');
-      setSeeding(false);
+  const draftRefusal = (): 'creating' | 'draft' | null => {
+    if (activeProductCreationRequestId()) return 'creating';
+    const existing = readNewConversationDraft();
+    return existing.trim() && rawContent !== null && existing !== buildTaskPrompt(task, rawContent) ? 'draft' : null;
+  };
+
+  const openNewConversation = async (replaceDraft: string | null) => {
+    if (!parentConversation || rawContent === null || opening) return;
+    setConfirmReplace(null);
+    setOpening(true);
+    const cwd = await repositoryDirectory(parentConversation, api.validateCwd);
+    if (!mounted.current) return;
+    setOpening(false);
+    // The draft may have changed in another tab while the directory was checked.
+    const refusal = draftRefusal();
+    if (refusal === 'creating') {
+      setSeedError(STILL_CREATING);
+    } else if (refusal === 'draft' && readNewConversationDraft() !== replaceDraft) {
+      setConfirmReplace(readNewConversationDraft());
+    } else if (!prefillNewConversation(buildTaskPrompt(task, rawContent), cwd)) {
+      setSeedError('Could not save the draft in this browser, so nothing was changed.');
+    } else {
+      navigate('/new');
     }
+  };
+
+  const handleStartWork = () => {
+    setSeedError(null);
+    const refusal = draftRefusal();
+    if (refusal === 'creating') setSeedError(STILL_CREATING);
+    else if (refusal === 'draft') setConfirmReplace(readNewConversationDraft());
+    else void openNewConversation(null);
   };
 
   return (
@@ -141,20 +140,30 @@ export function TaskViewer({ task, tasksDir, activeSlug, readOnly = false, onBac
           <button
             className="task-viewer-start-work"
             onClick={handleStartWork}
-            disabled={seeding || rawContent === null}
+            disabled={rawContent === null || opening}
             title={
               rawContent === null
                 ? 'Loading task content...'
-                : `Start a new conversation pre-filled with this task`
+                : 'Open New conversation with this task filled in'
             }
           >
-            {seeding ? 'Starting...' : 'Start working'}
+            {opening ? 'Opening...' : 'Start working'}
           </button>
         )}
       </div>
       {seedError && (
         <div className="task-viewer-seed-error">{seedError}</div>
       )}
+
+      <ConfirmDialog
+        visible={confirmReplace !== null}
+        title="Replace unsent draft?"
+        message="New conversation already holds an unsent draft. Starting this task replaces it."
+        confirmText="Replace draft"
+        danger
+        onConfirm={() => void openNewConversation(confirmReplace)}
+        onCancel={() => setConfirmReplace(null)}
+      />
 
       <div className="task-viewer-body">
         {/* Details section */}
@@ -218,8 +227,7 @@ function stripFrontmatter(content: string): string {
   return lines.slice(endIdx + 1).join('\n').trim();
 }
 
-/** Build the seed-draft prompt the user will see in the new conversation's
- *  input area. The body is the full task markdown including frontmatter — we
+/** Build the prompt the user will see in New conversation's input. The body is the full task markdown including frontmatter — we
  *  hand the LLM the same view a developer would see when opening the file. */
 function buildTaskPrompt(task: TaskEntry, body: string): string {
   return `I want to work on task ${task.id}.

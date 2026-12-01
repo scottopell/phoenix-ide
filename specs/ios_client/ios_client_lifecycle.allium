@@ -82,6 +82,7 @@ entity IosConversationSession {
     transitions state {
         dormant -> connecting
         dormant -> offline
+        dormant -> deleted
         connecting -> live
         connecting -> waiting_to_retry
         connecting -> offline
@@ -95,10 +96,13 @@ entity IosConversationSession {
         live -> dormant
         waiting_to_retry -> connecting
         waiting_to_retry -> offline
+        waiting_to_retry -> deleted
         waiting_to_retry -> dormant
         offline -> connecting
+        offline -> deleted
         offline -> dormant
-        terminal: blocked, deleted
+        blocked -> deleted
+        terminal: deleted
     }
 }
 
@@ -360,6 +364,20 @@ rule LiveStreamClosed {
     )
 }
 
+rule NotFoundWhileConnecting {
+    -- REQ-IOS-005: not evidence of a deletion, so nothing is removed.
+    when: ConversationNotFound(session)
+
+    requires: session.state = connecting
+
+    ensures: session.state = waiting_to_retry
+    ensures: session.retry_attempt = session.retry_attempt + 1
+    ensures: RetryWindow.created(
+        session: session,
+        delay_attempt: session.retry_attempt + 1
+    )
+}
+
 rule RetryWindowElapsed {
     when: RetryElapsed(session)
 
@@ -507,26 +525,7 @@ rule HardDeletionEventReceived {
     -- REQ-IOS-005
     when: ConversationHardDeleted(session)
 
-    requires: session.state = live
-
-    ensures: session.state = deleted
-    ensures: session.view_open = false
-    ensures: session.interaction_enabled = false
-    ensures: not exists session.cache
-    ensures: not exists session.delivery_owner
-    ensures: not exists session.retry_window
-    ensures:
-        for attempt in queue/PostAttempts where entry.scope = session.scope:
-            not exists attempt
-        for entry in queue/LocalQueueEntries where scope = session.scope:
-            not exists entry
-    ensures: ConversationClientStateDeletionOccurrence.created(session: session)
-}
-
-rule HardDeletionConfirmedWhileConnecting {
-    when: ConversationNotFound(session)
-
-    requires: session.state = connecting
+    requires: session.state != deleted
 
     ensures: session.state = deleted
     ensures: session.view_open = false

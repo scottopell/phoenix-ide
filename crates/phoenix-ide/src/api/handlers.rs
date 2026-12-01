@@ -50,9 +50,6 @@ use super::types::{
 use super::AppState;
 use crate::api::terminal_ws::{terminal_ws_global_handler, terminal_ws_handler};
 use crate::db::{ConversationUsage, DbError, ImageData, NotificationSettings, RetrievalRequest};
-use crate::git_ops::{
-    check_branch_conflict, create_worktree, materialize_branch, run_git, BranchConflict, GitOpError,
-};
 use crate::runtime::SseEvent;
 use crate::state_machine::{ConvState, Event};
 
@@ -3143,14 +3140,6 @@ async fn create_conversation_with_id(
         ));
     }
 
-    if let Some(mode) = req.mode.as_deref() {
-        if !matches!(mode, "direct" | "managed" | "branch" | "auto") {
-            return Err(AppError::BadRequest(format!(
-                "Invalid mode '{mode}'. Expected one of: direct, managed, branch, auto"
-            )));
-        }
-    }
-
     if let Ok(conv) = state.runtime.db().get_conversation(&id).await {
         if let Some(existing_job) = state
             .runtime
@@ -3228,6 +3217,12 @@ async fn create_conversation_with_id(
         }
     }
 
+    if let Some(mode) = req.mode.as_deref().filter(|mode| *mode != "direct") {
+        return Err(AppError::BadRequest(format!(
+            "Mode '{mode}' was removed. Omit it, or start a conversation from New."
+        )));
+    }
+
     if state.llm_registry.get(&req.model).is_none() {
         let available = state.llm_registry.available_models().join(", ");
         return Err(AppError::BadRequest(format!(
@@ -3244,7 +3239,6 @@ async fn create_conversation_with_id(
         }
     }
 
-    let requested_mode = req.mode.as_deref().unwrap_or("direct");
     let persisted_prompt_text = req.text.clone();
 
     let short_id: String = id.chars().take(8).collect();
@@ -3254,10 +3248,6 @@ async fn create_conversation_with_id(
     let desired_base_branch = req.base_branch.as_deref();
     let shell_model = selected_model.clone();
     let intent_model = Some(req.model.clone());
-    let resolved_mode_for_intent = match requested_mode {
-        "direct" => None,
-        other => Some(other.to_string()),
-    };
     // New conversations are pinned to the current global default LLM language.
     // Once set, this conversation (and all its chain continuations / sub-agents)
     // stays in that language even if the global default later changes.
@@ -3325,7 +3315,7 @@ async fn create_conversation_with_id(
             })
             .collect(),
         files: validated_files,
-        mode: resolved_mode_for_intent,
+        mode: None,
         base_branch: req.base_branch.clone(),
         checkout_ref: req.checkout_ref.clone(),
         seed_parent_id: req.seed_parent_id.clone(),
@@ -3451,209 +3441,6 @@ async fn create_conversation_with_attachments(
 ) -> Result<Json<ConversationResponse>, AppError> {
     let (req, raw_files) = read_multipart_create_parts(multipart).await?;
     create_conversation_with_id(state, req, raw_files).await
-}
-
-// ============================================================
-// Branch Mode Worktree Creation (REQ-PROJ-024)
-// ============================================================
-
-pub(crate) struct BranchWorktreeInfo {
-    pub(crate) branch_name: String,
-    pub(crate) worktree_path: String,
-    pub(crate) base_branch: String,
-}
-
-pub(crate) enum BranchWorktreeError {
-    Conflict { slug: String },
-    Git(String),
-    BadRequest(String),
-}
-
-/// Reject a client-supplied git ref that could be misparsed as a command-line
-/// option when it later reaches a `git` invocation (argument injection). Git
-/// branch names cannot begin with `-`, so this rejects no legitimate input
-/// while closing the `-`-prefixed-ref vector at the HTTP boundary — before the
-/// name is interpolated into any `git worktree add` / `rev-parse` argv.
-pub(crate) fn validate_user_ref(name: &str) -> Result<(), AppError> {
-    if name.starts_with('-') {
-        return Err(AppError::BadRequest(format!(
-            "Invalid branch name '{name}': must not begin with '-'"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_detached_task_worktree(
-    worktree_path: &std::path::Path,
-    approved_commit_oid: &str,
-) -> Result<(), String> {
-    let head = run_git(worktree_path, &["rev-parse", "HEAD"])?;
-    if head.trim() != approved_commit_oid {
-        return Err(format!(
-            "approved-task worktree HEAD {} does not match approved commit {approved_commit_oid}",
-            head.trim()
-        ));
-    }
-    if run_git(worktree_path, &["symbolic-ref", "-q", "HEAD"]).is_ok() {
-        return Err("approved-task worktree must remain detached".to_string());
-    }
-    Ok(())
-}
-
-pub(crate) fn create_detached_task_worktree_blocking(
-    repo_root: &str,
-    target_path: &std::path::Path,
-    approved_branch: &str,
-) -> Result<String, BranchWorktreeError> {
-    let repo = std::path::Path::new(repo_root);
-    let parent = target_path.parent().ok_or_else(|| {
-        BranchWorktreeError::Git("detached worktree target has no parent directory".to_string())
-    })?;
-    std::fs::create_dir_all(parent).map_err(|error| BranchWorktreeError::Git(error.to_string()))?;
-    run_git(
-        repo,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            target_path.to_string_lossy().as_ref(),
-            approved_branch,
-        ],
-    )
-    .map_err(|error| BranchWorktreeError::Git(error.clone()))?;
-    Ok(target_path.to_string_lossy().to_string())
-}
-
-/// Create a git worktree for an existing branch. Runs on a blocking thread.
-/// Create a git worktree for an existing branch. Runs on a blocking thread.
-///
-/// Delegates to `git_ops::{materialize_branch, check_branch_conflict, create_worktree}`.
-pub(crate) fn create_branch_worktree_blocking(
-    repo_root: &str,
-    conv_id: &str,
-    branch_name: &str,
-    db: &crate::db::Database,
-) -> Result<BranchWorktreeInfo, BranchWorktreeError> {
-    let cwd = std::path::Path::new(repo_root);
-
-    if run_git(cwd, &["rev-parse", "--is-inside-work-tree"]).is_err() {
-        return Err(BranchWorktreeError::BadRequest(
-            "Directory is not a git repository".to_string(),
-        ));
-    }
-
-    let current_branch = run_git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_else(|_| "HEAD".to_string())
-        .trim()
-        .to_string();
-    let default_branch = run_git(cwd, &["symbolic-ref", "refs/remotes/origin/HEAD"])
-        .ok()
-        .and_then(|s| {
-            s.trim()
-                .strip_prefix("refs/remotes/origin/")
-                .map(String::from)
-        })
-        .unwrap_or_else(|| current_branch.clone());
-
-    materialize_branch(cwd, branch_name).map_err(|e| match e {
-        GitOpError::BranchNotFound(b) => {
-            BranchWorktreeError::BadRequest(format!("Branch '{b}' not found locally or at origin"))
-        }
-        other => BranchWorktreeError::Git(other.to_string()),
-    })?;
-
-    // REQ-PROJ-025: check if branch is already checked out BEFORE attempting worktree add.
-    match check_branch_conflict(cwd, db, branch_name) {
-        Ok(()) => {}
-        Err(BranchConflict::PhoenixConversation { slug }) => {
-            return Err(BranchWorktreeError::Conflict { slug });
-        }
-        Err(BranchConflict::ExternalCheckout { branch, location }) => {
-            return Err(BranchWorktreeError::BadRequest(format!(
-                "Branch '{branch}' is already checked out in {location}. \
-                 Git doesn't allow a branch to be checked out in two places at once. \
-                 Switch to a different branch there first, or use Direct mode."
-            )));
-        }
-    }
-
-    let worktree_path_str =
-        create_worktree(cwd, conv_id, branch_name, None).map_err(|e| match e {
-            GitOpError::Io(msg) | GitOpError::Git(msg) => BranchWorktreeError::Git(msg),
-            GitOpError::BranchNotFound(branch) => BranchWorktreeError::BadRequest(format!(
-                "Branch '{branch}' not found locally or at origin"
-            )),
-        })?;
-
-    tracing::info!(
-        branch = %branch_name,
-        worktree = %worktree_path_str,
-        "Created Branch-mode worktree (REQ-PROJ-024)"
-    );
-
-    Ok(BranchWorktreeInfo {
-        branch_name: branch_name.to_string(),
-        worktree_path: worktree_path_str,
-        base_branch: default_branch,
-    })
-}
-
-// ============================================================
-// Managed Mode Early Worktree (REQ-PROJ-028)
-// ============================================================
-
-/// Create a worktree at conversation start for Managed mode so the agent
-/// explores the selected base branch, not the main checkout.
-///
-/// Creates a temporary branch `task-pending-{conv_id_prefix}` from the
-/// base branch. At approval time, `execute_approve_task_blocking` detects
-/// the existing worktree and renames the branch.
-pub(crate) enum ManagedWorktreeError {
-    /// User-input failure (e.g. branch doesn't exist locally or at origin).
-    BadRequest(String),
-    /// Infrastructure failure (worktree creation, generic git errors).
-    Git(String),
-}
-
-pub(crate) fn create_managed_explore_worktree_blocking(
-    repo_root: &str,
-    conv_id: &str,
-    base_branch: &str,
-    checkout_ref: Option<&str>,
-) -> Result<String, ManagedWorktreeError> {
-    let cwd = std::path::Path::new(repo_root);
-
-    materialize_branch(cwd, base_branch).map_err(|e| match e {
-        GitOpError::BranchNotFound(b) => ManagedWorktreeError::BadRequest(format!(
-            "Branch '{b}' not found locally or at origin",
-        )),
-        other => ManagedWorktreeError::Git(other.to_string()),
-    })?;
-
-    let id_prefix: String = conv_id.chars().take(8).collect();
-    let temp_branch = format!("task-pending-{id_prefix}");
-
-    let worktree_path_str = create_worktree(
-        cwd,
-        conv_id,
-        &temp_branch,
-        checkout_ref.or(Some(base_branch)),
-    )
-    .map_err(|e| {
-        ManagedWorktreeError::Git(format!(
-            "Failed to create early worktree from '{base_branch}': {e}",
-        ))
-    })?;
-
-    tracing::info!(
-        conv_id = %conv_id,
-        base_branch = %base_branch,
-        temp_branch = %temp_branch,
-        worktree = %worktree_path_str,
-        "Created early Managed-mode worktree (REQ-PROJ-028)"
-    );
-
-    Ok(worktree_path_str)
 }
 
 // ============================================================
@@ -9617,7 +9404,7 @@ mod conversation_cwd_validation_tests {
         let conversation_id = uuid::Uuid::new_v4().to_string();
         let mut request = create_request("/".to_string());
         request.conversation_id = Some(conversation_id.clone());
-        request.mode = Some("managed".to_string());
+        request.mode = Some("direct".to_string());
 
         let _response = create_conversation_with_id(state.clone(), request, Vec::new())
             .await
@@ -9668,22 +9455,6 @@ mod conversation_cwd_validation_tests {
         );
     }
 
-    #[tokio::test]
-    async fn explicit_worktree_mode_outside_git_returns_provisioning_shell() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("managed".to_string());
-
-        let Json(response) = create_conversation_with_id(state, req, Vec::new())
-            .await
-            .expect("managed intent accepted before git validation");
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
-    }
-
     fn init_git_repo(path: &std::path::Path) {
         crate::git_ops::run_git(path, &["init", "--initial-branch=main"]).expect("git init");
         crate::git_ops::run_git(path, &["commit", "--allow-empty", "-m", "init"])
@@ -9691,19 +9462,130 @@ mod conversation_cwd_validation_tests {
     }
 
     #[tokio::test]
-    async fn managed_mode_without_base_branch_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("managed".to_string());
+    async fn new_creation_refuses_every_mode_but_direct() {
+        for mode in ["managed", "branch", "auto", "approved_task", "other"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            init_git_repo(tmp.path());
+            let state = hard_delete_cascade_tests::make_test_state().await;
+            let mut req = create_request(tmp.path().to_string_lossy().to_string());
+            let id = uuid::Uuid::new_v4().to_string();
+            req.conversation_id = Some(id.clone());
+            req.mode = Some(mode.to_string());
 
-        let Json(response) = create_conversation_with_id(state, req, Vec::new())
+            let error = create_conversation_with_id(state.clone(), req, Vec::new())
+                .await
+                .expect_err("removed mode");
+            assert!(
+                matches!(&error, AppError::BadRequest(message) if message.contains("was removed")),
+                "{mode}: {error:?}"
+            );
+            assert!(state.db.get_conversation(&id).await.is_err(), "{mode}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_managed_job_fails_cleans_its_worktree_and_can_be_discarded() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().canonicalize().expect("repo");
+        init_git_repo(&repo);
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut req = create_request(repo.to_string_lossy().to_string());
+        req.conversation_id = Some(id.clone());
+        let _ = create_conversation_with_id(state.clone(), req, Vec::new())
             .await
-            .expect("managed intent accepted before base validation");
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
+            .expect("accept");
+        sqlx::query(
+            "UPDATE conversation_creation_jobs
+             SET intent_json = json_set(intent_json, '$.mode', 'managed', '$.base_branch', 'main')
+             WHERE conversation_id = ?1",
+        )
+        .bind(&id)
+        .execute(state.db.pool())
+        .await
+        .expect("store an old-mode job");
+
+        // The worker that materialized the worktree stopped; its lease expired.
+        let then = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let crate::db::CreationClaimOutcome::Claimed(job) = state
+            .db
+            .claim_next_conversation_creation_job(
+                &phoenix_core::domain::creation_protocol::CreationWorkerId("old".into()),
+                &phoenix_core::domain::creation_protocol::CreationClaimToken("old".into()),
+                then,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .expect("claim")
+        else {
+            panic!("job must be claimable")
+        };
+        let phoenix_core::domain::creation_protocol::CreationStatus::Claimed(claim) =
+            job.protocol.status.clone()
+        else {
+            panic!("job must be claimed")
+        };
+        let worktree = repo.join(".phoenix/worktrees").join(&id);
+        let branch = format!("task-pending-{}", id.chars().take(8).collect::<String>());
+        let path = worktree.to_str().unwrap().to_string();
+        let reserved = state
+            .db
+            .reserve_conversation_creation_resource(
+                "old:worktree",
+                &job.id,
+                &claim,
+                repo.to_str().unwrap(),
+                &path,
+                then,
+            )
+            .await
+            .expect("reserve");
+        assert!(!matches!(
+            reserved,
+            crate::db::CreationCasOutcome::ClaimLost
+        ));
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        crate::git_ops::run_git(&repo, &["worktree", "add", "-b", &branch, &path, "main"])
+            .expect("worktree");
+        let present = state
+            .db
+            .mark_creation_resource_present(&job.id, &claim, &path, then)
+            .await
+            .expect("present");
+        assert!(!matches!(present, crate::db::CreationCasOutcome::ClaimLost));
+
+        for _ in 0..2 {
+            crate::runtime::creation_worker::drain_pending_jobs(&state.runtime)
+                .await
+                .expect("drain");
+        }
+
+        let conversation = state.db.get_conversation(&id).await.expect("shell");
+        assert!(
+            matches!(
+                &conversation.state,
+                ConvState::CreationFailed { error, .. } if error.contains("was removed")
+            ),
+            "{:?}",
+            conversation.state
+        );
+        assert!(!worktree.exists());
+        let refs = crate::git_ops::run_git(&repo, &["for-each-ref", "refs/heads"]).unwrap();
+        assert!(!refs.contains(&branch), "{refs}");
+        assert!(refs.contains("refs/heads/main"), "{refs}");
+        let listed = crate::git_ops::run_git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!listed.contains(&id), "{listed}");
+
+        let _ = discard_unfinished_creation(State(state.clone()), Path(id.clone()))
+            .await
+            .expect("discard");
+        assert!(
+            state
+                .db
+                .get_conversation(&id)
+                .await
+                .expect("shell")
+                .archived
         );
     }
 
@@ -9763,60 +9645,6 @@ mod conversation_cwd_validation_tests {
             .expect("idempotent retry returns existing shell before git checks");
 
         assert_eq!(response.conversation["id"].as_str(), Some(conv_id.as_str()));
-    }
-
-    #[tokio::test]
-    async fn auto_mode_stale_checkout_ref_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("auto".to_string());
-        req.checkout_ref = Some("does-not-exist".to_string());
-
-        let Json(response) = create_conversation_with_id(state.clone(), req, Vec::new())
-            .await
-            .expect("auto create accepts shell before worker ref validation");
-
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
-        let conv_id = response.conversation["id"].as_str().expect("id");
-        let job = state
-            .db
-            .get_conversation_creation_job_for_conversation(conv_id)
-            .await
-            .expect("load job")
-            .expect("job");
-        assert_eq!(job.intent.checkout_ref.as_deref(), Some("does-not-exist"));
-    }
-
-    #[tokio::test]
-    async fn managed_mode_nonexistent_base_branch_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("managed".to_string());
-        req.base_branch = Some("does-not-exist".to_string());
-
-        let Json(response) = create_conversation_with_id(state.clone(), req, Vec::new())
-            .await
-            .expect("managed create accepts shell before worker ref validation");
-
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
-        let conv_id = response.conversation["id"].as_str().expect("id");
-        let job = state
-            .db
-            .get_conversation_creation_job_for_conversation(conv_id)
-            .await
-            .expect("load job")
-            .expect("job");
-        assert_eq!(job.intent.base_branch.as_deref(), Some("does-not-exist"));
     }
 
     #[tokio::test]
@@ -9919,24 +9747,6 @@ mod conversation_cwd_validation_tests {
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn branch_mode_nonexistent_branch_is_deferred_to_worker() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
-        let state = hard_delete_cascade_tests::make_test_state().await;
-        let mut req = create_request(tmp.path().to_string_lossy().to_string());
-        req.mode = Some("branch".to_string());
-        req.base_branch = Some("does-not-exist".to_string());
-
-        let Json(response) = create_conversation_with_id(state, req, Vec::new())
-            .await
-            .expect("branch intent accepted before git validation");
-        assert_eq!(
-            response.conversation["state"]["type"].as_str(),
-            Some("provisioning")
-        );
     }
 
     #[tokio::test]
@@ -16171,17 +15981,6 @@ mod upgrade_model_state_guard_tests {
 }
 
 #[cfg(test)]
-mod user_ref_tests {
-    #[test]
-    fn rejects_flaglike_branch() {
-        assert!(super::validate_user_ref("--upload-pack=touch /tmp/pwned").is_err());
-        assert!(super::validate_user_ref("-x").is_err());
-        assert!(super::validate_user_ref("feature/login").is_ok());
-        assert!(super::validate_user_ref("main").is_ok());
-    }
-}
-
-#[cfg(test)]
 mod file_read_tests {
     use super::*;
     use crate::chain_qa::ChainQa;
@@ -20190,11 +19989,11 @@ mod conversation_route_tests {
 }
 
 #[cfg(test)]
-mod detached_task_worktree_tests {
+mod retired_disk_cleanup_tests {
     use super::*;
 
     fn git(path: &std::path::Path, args: &[&str]) -> String {
-        run_git(path, args).unwrap()
+        crate::git_ops::run_git(path, args).unwrap()
     }
 
     fn detached_work_conversation(
@@ -20350,39 +20149,6 @@ mod detached_task_worktree_tests {
         assert_eq!(
             std::fs::read_to_string(target.join("untracked.txt")).unwrap(),
             "keep this"
-        );
-    }
-
-    #[test]
-    fn detached_task_target_is_pinned_to_approved_oid_after_branch_moves() {
-        let repo = tempfile::tempdir().unwrap();
-        git(repo.path(), &["init", "-b", "main"]);
-        git(repo.path(), &["config", "user.email", "test@example.com"]);
-        git(repo.path(), &["config", "user.name", "Test"]);
-        std::fs::write(repo.path().join("task.md"), "approved").unwrap();
-        git(repo.path(), &["add", "task.md"]);
-        git(repo.path(), &["commit", "-m", "approved"]);
-        let approved_oid = git(repo.path(), &["rev-parse", "HEAD"]).trim().to_string();
-        git(repo.path(), &["branch", "task-approved", &approved_oid]);
-        std::fs::write(repo.path().join("task.md"), "moved").unwrap();
-        git(repo.path(), &["add", "task.md"]);
-        git(repo.path(), &["commit", "-m", "source moved"]);
-        let moved_oid = git(repo.path(), &["rev-parse", "HEAD"]).trim().to_string();
-        git(repo.path(), &["branch", "-f", "task-approved", &moved_oid]);
-
-        let target = repo.path().join(".phoenix/worktrees/detached-target");
-        create_detached_task_worktree_blocking(
-            repo.path().to_str().unwrap(),
-            &target,
-            &approved_oid,
-        )
-        .unwrap_or_else(|_| panic!("create detached approved target"));
-        assert_eq!(git(&target, &["rev-parse", "HEAD"]).trim(), approved_oid);
-        validate_detached_task_worktree(&target, &approved_oid).unwrap();
-        assert!(validate_detached_task_worktree(&target, &moved_oid).is_err());
-        assert_eq!(
-            git(repo.path(), &["rev-parse", "--verify", "task-approved"]).trim(),
-            moved_oid
         );
     }
 }

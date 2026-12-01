@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use std::path::{Path, PathBuf};
 
-use crate::git_ops::{find_branch_in_worktree_list, materialize_branch, run_git, GitOpError};
+use crate::git_ops::{find_branch_in_worktree_list, run_git};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogicalBaseBranch(String);
@@ -18,34 +18,6 @@ pub(crate) struct GitStartPoint {
     checkout_ref: CheckoutRef,
     tree_ref: TreeRef,
     reserved_oid: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GitStartError {
-    BranchNotFound(String),
-    Git(String),
-}
-
-impl std::fmt::Display for GitStartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BranchNotFound(branch) => {
-                write!(f, "Branch '{branch}' not found locally or at origin")
-            }
-            Self::Git(message) => f.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for GitStartError {}
-
-impl From<GitOpError> for GitStartError {
-    fn from(value: GitOpError) -> Self {
-        match value {
-            GitOpError::BranchNotFound(branch) => Self::BranchNotFound(branch),
-            GitOpError::Git(message) | GitOpError::Io(message) => Self::Git(message),
-        }
-    }
 }
 
 impl GitStartPoint {
@@ -90,16 +62,6 @@ impl GitStartPoint {
 
     pub(crate) fn reserved_oid(&self) -> Option<&str> {
         self.reserved_oid.as_deref()
-    }
-
-    pub(crate) fn for_create_request(
-        repo_root: &Path,
-        base_branch: &str,
-        checkout_ref: Option<&str>,
-    ) -> Result<Self, GitStartError> {
-        let checkout = checkout_ref.unwrap_or(base_branch);
-        resolve_checkout_for_materialized_use(repo_root, checkout)?;
-        Ok(Self::new(base_branch, checkout, checkout))
     }
 
     pub(crate) fn for_inline_discovery(
@@ -178,19 +140,6 @@ pub(crate) fn resolve_tree_ref_without_fetch(repo_root: &Path, branch: &str) -> 
         (false, true) => Some(remote),
         (true, false) => Some(branch.to_string()),
         (false, false) => None,
-    }
-}
-
-fn resolve_checkout_for_materialized_use(
-    repo_root: &Path,
-    checkout: &str,
-) -> Result<(), GitStartError> {
-    if is_explicit_ref(checkout) {
-        verify_commit(repo_root, checkout)
-            .then_some(())
-            .ok_or_else(|| GitStartError::Git(format!("Git ref '{checkout}' not found")))
-    } else {
-        materialize_branch(repo_root, checkout).map_err(Into::into)
     }
 }
 
@@ -453,25 +402,6 @@ mod tests {
         git(repo.path(), &["checkout", "-q", "feature"]);
 
         assert!(GitStartPoint::for_default_task_start(repo.path()).is_none());
-    }
-
-    #[test]
-    fn explicit_create_ref_is_not_materialized_as_branch() {
-        let (_origin, clone) = repo_with_origin();
-        let start =
-            GitStartPoint::for_create_request(clone.path(), "main", Some("origin/main")).unwrap();
-        assert_eq!(start.logical_base(), "main");
-        assert_eq!(start.checkout_ref(), "origin/main");
-        assert_eq!(start.tree_ref(), "origin/main");
-    }
-
-    #[test]
-    fn normal_create_branch_materializes_and_stays_logical() {
-        let (_origin, clone) = repo_with_origin();
-        let start = GitStartPoint::for_create_request(clone.path(), "main", None).unwrap();
-        assert_eq!(start.logical_base(), "main");
-        assert_eq!(start.checkout_ref(), "main");
-        assert_eq!(start.tree_ref(), "main");
     }
 
     #[test]
