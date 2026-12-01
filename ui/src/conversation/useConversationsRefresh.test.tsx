@@ -22,8 +22,9 @@ import {
   setLastViewer,
 } from '../storage/lastViewerStorage';
 import { terminalPaneStorageKey } from '../storage/terminalPaneStorage';
-import type { Conversation } from '../api';
+import { api, type Conversation, type ProductConversationListRow } from '../api';
 import {
+  subscribeProductConversationsReconciled,
   subscribeProductConversationListRevision,
   subscribeProductConversationSnapshotChanged,
 } from '../notifications';
@@ -111,6 +112,34 @@ describe('aggregate deletion event subscription', () => {
     });
     unsubscribe();
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each(['open', 'retry'])('reports the Coordinator as authoritative on %s', async (via) => {
+    vi.useFakeTimers();
+    const instances: Array<{ onopen: (() => void) | null; onerror: (() => void) | null }> = [];
+    class FakeEventSource {
+      onerror: (() => void) | null = null;
+      onopen: (() => void) | null = null;
+      close = vi.fn();
+      constructor() { instances.push(this); }
+      addEventListener() {}
+    }
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+    vi.mocked(api.listProductConversations).mockResolvedValueOnce({
+      product_conversations: [{ product_conversation_id: 'ordinary' } as ProductConversationListRow],
+      coordinator: { product_conversation_id: 'ember', read_state: { state: 'read' } },
+    });
+    const reconciled = vi.fn();
+    const stop = subscribeProductConversationsReconciled(reconciled);
+    const unsubscribe = subscribeToAggregateDeletionEvents();
+    if (via === 'open') instances[0]!.onopen!();
+    else instances[0]!.onerror!();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect([...reconciled.mock.calls[0]![0] as Set<string>]).toEqual(['ordinary', 'ember']);
+    unsubscribe();
+    stop();
+    // The list notification is module state: let it fire before real timers return.
+    await vi.runOnlyPendingTimersAsync();
   });
 
   it('keeps exponential stream backoff across successful REST reconciliation', async () => {

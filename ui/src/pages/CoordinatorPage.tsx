@@ -33,28 +33,39 @@ function GlobalActiveWatches({ onCount }: { onCount: (count: ActivityCount) => v
   useEffect(() => {
     let cancelled = false;
     let inFlight = false;
+    // A resume or reconnect during a request may not trust its answer.
+    let pending = false;
     const refresh = async () => {
       if (inFlight) return;
       inFlight = true;
-      try {
-        const value = await api.listActiveCoordinatorWatches();
-        if (!cancelled) { setWatches(value); setError(null); onCount(value.length); }
-      } catch {
-        if (!cancelled) { setError('Could not refresh active watches'); onCount(null); }
-      } finally {
-        inFlight = false;
-      }
+      do {
+        pending = false;
+        try {
+          const value = await api.listActiveCoordinatorWatches();
+          if (!cancelled) { setWatches(value); setError(null); onCount(value.length); }
+        } catch {
+          if (!cancelled) { setError('Could not refresh active watches'); onCount(null); }
+        }
+      } while (pending && !cancelled && document.visibilityState === 'visible');
+      inFlight = false;
     };
-    const refreshIfVisible = () => {
+    const poll = () => {
       if (document.visibilityState === 'visible') void refresh();
     };
+    const resume = () => {
+      if (document.visibilityState !== 'visible') return;
+      pending = true;
+      void refresh();
+    };
     void refresh();
-    const timer = window.setInterval(refreshIfVisible, WATCH_POLL_INTERVAL_MS);
-    document.addEventListener('visibilitychange', refreshIfVisible);
+    const timer = window.setInterval(poll, WATCH_POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refreshIfVisible);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('online', resume);
     };
   }, [onCount]);
 
