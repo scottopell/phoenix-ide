@@ -481,8 +481,7 @@ pub(crate) fn run_git_capped(
 /// Returns `"origin/<base>"` when the remote-tracking ref exists, falling
 /// back to bare `"<base>"` for local-only repos with no remote.
 ///
-/// Phoenix never moves local branches, so a bare `<base>` drifts stale while
-/// upstream advances; every diff comparison goes through this helper.
+/// A bare local `<base>` can be stale.
 pub(crate) fn effective_base_ref(cwd: &Path, base_branch: &str) -> String {
     crate::git_start::effective_base_ref(cwd, base_branch)
 }
