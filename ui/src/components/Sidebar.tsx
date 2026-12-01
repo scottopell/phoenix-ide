@@ -12,6 +12,7 @@ import {
   useProductConversationList,
 } from '../conversation/productConversationList';
 import { EmberEntry } from './EmberEntry';
+import { ListRefreshNotice } from './ListRefreshNotice';
 import { productConversationPresentationIndicator } from './ConversationList.presentation';
 import { ProductConversationActionDialogs } from './ProductConversationActionDialogs';
 import {
@@ -101,7 +102,6 @@ export function Sidebar({
   const [showArchived, setShowArchived] = useState(false);
   const productList = useProductConversationList();
   const productConversations = productList.rows;
-  const productConversationsError = productList.error;
   const productListAvailable = productList.fresh || productList.fromCache;
   const listAvailability = productListAvailable
     ? 'available'
@@ -115,7 +115,9 @@ export function Sidebar({
     getProductConversationListRevision,
   );
   const refreshScheduledRef = useRef<number | null>(null);
-  const [activeProductSnapshot, setActiveProductSnapshot] = useState<Awaited<ReturnType<typeof api.getProductConversationSnapshot>> | null>(null);
+  const [routeSnapshot, setRouteSnapshot] = useState<{ slug: string; snapshot: Awaited<ReturnType<typeof api.getProductConversationSnapshot>> } | null>(null);
+  // A snapshot says nothing about any route but the one it was read for.
+  const activeProductSnapshot = routeSnapshot?.slug === activeSlug ? routeSnapshot.snapshot : null;
 
   const shouldNavigateHomeOnDelete = useCallback((row: ProductConversationListRow) => {
     const productId = row.product_conversation_id;
@@ -159,7 +161,6 @@ export function Sidebar({
     };
   }, [scheduleProductRefresh]);
   const lastArchiveRevealKeyRef = useRef<string | null>(null);
-  const snapshotSlugRef = useRef<string | null>(null);
   /** History was opened by a closed conversation's route, not by the user. */
   const [historyRevealed, setHistoryRevealed] = useState(false);
   const openProductConversations = productConversations.filter((row) => row.lifecycle.state === 'open');
@@ -184,17 +185,13 @@ export function Sidebar({
   }), []);
   useEffect(() => {
     if (!activeSlug || !(location.pathname.startsWith('/product-conversations/') || location.pathname.startsWith('/c/'))) {
-      snapshotSlugRef.current = null;
-      setActiveProductSnapshot(null);
+      setRouteSnapshot(null);
       return;
     }
     let cancelled = false;
-    // A list refresh keeps the snapshot it is about to replace; only a new route drops it.
-    if (snapshotSlugRef.current !== activeSlug) setActiveProductSnapshot(null);
-    snapshotSlugRef.current = activeSlug;
     api.getProductConversationSnapshot(activeSlug, { message_limit: 1 })
-      .then((snapshot) => { if (!cancelled) setActiveProductSnapshot(snapshot); })
-      .catch(() => { if (!cancelled) setActiveProductSnapshot(null); });
+      .then((snapshot) => { if (!cancelled) setRouteSnapshot({ slug: activeSlug, snapshot }); })
+      .catch(() => { if (!cancelled) setRouteSnapshot(null); });
     return () => { cancelled = true; };
   }, [activeSlug, location.pathname, productConversationListRevision]);
 
@@ -202,10 +199,18 @@ export function Sidebar({
   const scopedArchivedCount = productList.historyCount;
   const activeProductRouteIdentity = activeProductSnapshot?.product_conversation_id ?? activeSlug;
 
-  const activeIsClosed = activeSlug !== null && (
-    archivedProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
-    || activeProductSnapshot?.ordinary_lifecycle === 'history'
+  const inOpenProductList = activeSlug !== null && openProductConversations.some(
+    (row) => productRowMatchesRoute(row, activeProductRouteIdentity),
   );
+  const inHistoryProductList = activeSlug !== null && (
+    archivedProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
+    || (!inOpenProductList && activeProductSnapshot?.ordinary_lifecycle === 'history')
+  );
+  const productRouteResolved = inOpenProductList || inHistoryProductList;
+  const activeIsOpen = inOpenProductList
+    || (!productRouteResolved && activeSlug !== null && conversations.some((c) => matchesRouteSegment(c, activeSlug)));
+  const activeIsClosed = !activeIsOpen && (inHistoryProductList
+    || (!productRouteResolved && activeSlug !== null && archivedConversations.some((c) => matchesRouteSegment(c, activeSlug))));
   // A revealed History asks for closed rows only while the route that revealed it is shown.
   useProductConversationHistory(showArchived && !collapsed && (!historyRevealed || activeIsClosed));
 
@@ -216,30 +221,19 @@ export function Sidebar({
       setHistoryRevealed(false);
       return;
     }
-    const inOpenProductList = openProductConversations.some(
-      (row) => productRowMatchesRoute(row, activeProductRouteIdentity),
-    );
-    const inHistoryProductList = archivedProductConversations.some(
-      (row) => productRowMatchesRoute(row, activeProductRouteIdentity),
-    ) || (!inOpenProductList && activeProductSnapshot?.ordinary_lifecycle === 'history');
-    const productRouteResolved = inOpenProductList || inHistoryProductList;
-    const inActiveList = inOpenProductList
-      || (!productRouteResolved && conversations.some((c) => matchesRouteSegment(c, activeSlug)));
-    const inArchivedList = inHistoryProductList
-      || (!productRouteResolved && archivedConversations.some((c) => matchesRouteSegment(c, activeSlug)));
-    if (!inActiveList && !inArchivedList) return;
-    const revealKey = `${activeSlug}:${inActiveList ? 'open' : 'history'}`;
+    if (!activeIsOpen && !activeIsClosed) return;
+    const revealKey = `${activeSlug}:${activeIsOpen ? 'open' : 'history'}`;
     if (lastArchiveRevealKeyRef.current === revealKey) return;
 
-    if (inArchivedList && !inActiveList && !showArchived) {
+    if (activeIsClosed && !showArchived) {
       setHistoryRevealed(true);
       setShowArchived(true);
-    } else if (inActiveList && showArchived) {
+    } else if (activeIsOpen && showArchived) {
       setHistoryRevealed(false);
       setShowArchived(false);
     }
     lastArchiveRevealKeyRef.current = revealKey;
-  }, [activeSlug, activeProductRouteIdentity, activeProductSnapshot, archivedConversations, archivedProductConversations, conversations, historyRevealed, openProductConversations, showArchived]);
+  }, [activeSlug, activeIsClosed, activeIsOpen, historyRevealed, showArchived]);
 
   const handleNewClick = useCallback(() => {
     navigate('/new');
@@ -390,18 +384,7 @@ export function Sidebar({
           <span className="sidebar-lifecycle-count">{scopedArchivedCount ?? '…'}</span>
         </button>
       </div>
-      {productConversationsError && (
-        <div className="sidebar-refresh-error" role="status">
-          <span>{showArchived && !productList.historyLoaded
-            ? 'Unable to load closed conversations'
-            : productList.fromCache
-            ? 'Showing cached conversations'
-            : productList.fresh
-              ? 'Showing last loaded conversations'
-              : 'Unable to load conversations'}</span>
-          <button type="button" onClick={() => void refreshProductConversationList()}>Retry</button>
-        </div>
-      )}
+      <ListRefreshNotice list={productList} showsHistory={showArchived} />
       <LocalServicesPanel />
       <div className="sidebar-list">
         <ConversationList

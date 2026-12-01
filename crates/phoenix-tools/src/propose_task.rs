@@ -5,7 +5,7 @@
 //! fallback and should never be called in practice.
 //!
 //! The tool references an existing markdown file on disk in the conversation's
-//! working directory. The agent (in Explore mode) writes/edits that file via
+//! working directory. The agent writes/edits that file via
 //! `patch` — task content lives on disk, not in the tool call, so revisions are
 //! file edits instead of round-tripping the full plan through tool args. A
 //! taskmd 1.0 filename (`NNNNN-pX-status--slug.md`) is one accepted form (it
@@ -29,8 +29,9 @@ impl Tool for ProposeTaskTool {
     }
 
     fn description(&self) -> String {
-        "Propose a task for the user to review and approve. This is the \
-         gateway from Explore mode (read-only) to Work mode (write access). \
+        "Propose a task for the user to review and approve. Approval records the \
+         task as your objective and, if you were limited to planning, gives \
+         you write access. \
          Pass the path to a markdown file in your working directory — either \
          an existing file you want to begin working on, or one you created \
          with `patch` in this conversation. The body is free-form markdown, \
@@ -40,7 +41,7 @@ impl Tool for ProposeTaskTool {
          brainstorming) under your project's tasks directory — that gives the \
          task a stable id/priority/status/slug. (taskmd files MUST live under \
          the tasks directory; a non-taskmd `.md` file works too as a plain \
-         brief with no metadata, and can live anywhere in the worktree.) This \
+         brief with no metadata, and can live anywhere in your working directory.) This \
          must be the only tool call in the response."
             .to_string()
     }
@@ -52,7 +53,7 @@ impl Tool for ProposeTaskTool {
             "properties": {
                 "task_file": {
                     "type": "string",
-                    "description": "Path (relative to your working directory) to an existing markdown (.md) file. Prefer a taskmd 1.0 filename (NNNNN-pX-status--slug.md) under your project's tasks directory — it derives id/priority/status/slug from the name. A taskmd-pattern filename is ONLY accepted under the tasks directory; any other .md file (e.g. docs/plan.md) is treated as a plain task brief (title from its first `# H1`, no metadata) and may live anywhere in the worktree."
+                    "description": "Path (relative to your working directory) to an existing markdown (.md) file. Prefer a taskmd 1.0 filename (NNNNN-pX-status--slug.md) under your project's tasks directory — it derives id/priority/status/slug from the name. A taskmd-pattern filename is ONLY accepted under the tasks directory; any other .md file (e.g. docs/plan.md) is treated as a plain task brief (title from its first `# H1`, no metadata) and may live anywhere in your working directory."
                 }
             }
         })
@@ -63,5 +64,21 @@ impl Tool for ProposeTaskTool {
             "propose_task was not intercepted by the state machine. \
              This is a bug — please report it.",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn description_does_not_assume_a_planning_mode_or_worktree() {
+        let advertised = format!(
+            "{}{}",
+            ProposeTaskTool.description(),
+            ProposeTaskTool.input_schema()
+        );
+        assert!(!advertised.contains("Explore mode"));
+        assert!(!advertised.contains("worktree"));
     }
 }

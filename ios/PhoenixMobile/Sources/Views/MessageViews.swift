@@ -34,7 +34,7 @@ struct MessageView: View {
                 UserMessageView(content: message.content, origin: message.inputOrigin)
             }
         case "agent":
-            AgentMessageView(content: message.content)
+            AgentMessageView(messageID: message.message_id, content: message.content)
         case "tool":
             ToolResultMessageView(content: message.content, toolUse: invokingToolUse)
         case "error":
@@ -187,30 +187,56 @@ struct UserMessageView: View {
 /// Agent content is a block array: text blocks render as prose, tool_use
 /// blocks as collapsed cards.
 struct AgentMessageView: View {
+    let messageID: String
     let content: JSONValue
 
+    /// The message's text blocks by their position in the content array.
+    private var markdown: [Int: MarkdownContent] {
+        Dictionary(uniqueKeysWithValues: MarkdownMessage.contents(Self.texts(content)).map {
+            ($0.ordinal, $0)
+        })
+    }
+
+    /// Only these are Markdown, and counted by `block_index`.
+    static func texts(_ content: JSONValue) -> [(ordinal: Int, source: String)] {
+        guard let blocks = content.arrayValue else {
+            return content.stringValue.map { [(0, $0)] } ?? []
+        }
+        return blocks.enumerated().compactMap { ordinal, block in
+            guard block["type"]?.stringValue == "text",
+                  let text = block["text"]?.stringValue, !text.isEmpty
+            else { return nil }
+            return (ordinal, text)
+        }
+    }
+
     var body: some View {
+        let markdown = markdown
         VStack(alignment: .leading, spacing: 6) {
             if let blocks = content.arrayValue {
-                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                    blockView(block)
+                ForEach(Array(blocks.enumerated()), id: \.offset) { ordinal, block in
+                    blockView(block, markdown: markdown[ordinal])
                 }
+            } else if let text = markdown[0] {
+                proseView(text)
             } else {
-                proseView(content.stringValue ?? content.compactDescription)
+                Text(content.compactDescription)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .modifier(AgentBubble())
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.markdownMessageID, messageID)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("message.agent")
     }
 
     @ViewBuilder
-    private func blockView(_ block: JSONValue) -> some View {
+    private func blockView(_ block: JSONValue, markdown: MarkdownContent?) -> some View {
         switch block["type"]?.stringValue {
         case "text":
-            if let text = block["text"]?.stringValue, !text.isEmpty {
-                proseView(text)
-            }
+            if let markdown { proseView(markdown) }
         case "tool_use":
             ToolUseBlockView(block: block)  // dispatches to native renderers
         case "thinking", "redacted_thinking":
@@ -227,25 +253,18 @@ struct AgentMessageView: View {
         }
     }
 
-    private func proseView(_ text: String) -> some View {
-        // Markdown when it parses; plain text otherwise. Full fidelity
-        // (code fences, tables) is a non-goal for v1.
-        Group {
-            if let attributed = try? AttributedString(
-                markdown: text,
-                options: AttributedString.MarkdownParsingOptions(
-                    interpretedSyntax: .inlineOnlyPreservingWhitespace))
-            {
-                Text(attributed)
-            } else {
-                Text(text)
-            }
-        }
-        .font(.body)
-        .textSelection(.enabled)
-        .padding(10)
-        .background(Color(.secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+    private func proseView(_ content: MarkdownContent) -> some View {
+        MarkdownView(content: content).modifier(AgentBubble())
+    }
+}
+
+/// The box around an agent's text, finished or streaming.
+struct AgentBubble: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(10)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
