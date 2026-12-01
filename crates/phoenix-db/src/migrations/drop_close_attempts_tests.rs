@@ -2,7 +2,7 @@ use chrono::Utc;
 use phoenix_core::domain::db_schema::{InputOrigin, MessageContent};
 use phoenix_core::domain::sm_state::{ContinuationSummaryRequest, ConvState};
 
-use super::{run_pending_migrations, run_through_for_test};
+use super::run_through_for_test;
 use crate::{Database, RerunnableCloseFinish};
 
 const MIGRATION: &str = include_str!("drop_close_attempts.sql");
@@ -151,7 +151,7 @@ async fn no_schema_object_mentions_the_dropped_tables() {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
+        assert_eq!(run_through_for_test(db.pool(), 196).await.unwrap(), 0);
     }
 }
 

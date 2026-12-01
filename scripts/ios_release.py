@@ -160,8 +160,8 @@ def xcodebuild_failure(action, lines):
     errors = [line.strip() for line in lines if re.search(r"\berror:", line)] or [line.strip() for line in lines[-5:]]
     message = [f"xcodebuild {action} failed:", *(f"  {line}" for line in list(dict.fromkeys(errors))[-8:])]
     if any("No Accounts" in line or "missing Xcode-Token" in line for line in lines):
-        message.append("Xcode gave no account. Open Xcode once and try again; if that does not help, sign in")
-        message.append("under Xcode > Settings > Accounts.")
+        message.append("Xcode gave no account. Open Xcode > Settings > Accounts, even if Xcode is already open, and")
+        message.append("try again; sign in there only if the account is missing.")
     logs = [found[0] for line in lines if (found := re.search(r"/[^\"]*\.xcdistributionlogs", line))]
     if logs:
         message.append(f"logs: {logs[-1]}")

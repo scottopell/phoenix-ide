@@ -50,7 +50,6 @@ import { BrowserProfileResponseView, STRUCTURED_PROFILE_ACTIONS } from './Browse
 import { deriveToolStripItems, type ToolStripItem } from './agentTurnToolStrip';
 import { buildAgentTextFragments, buildKeywordSearchOutputProjection, buildMarkdownDisplayBlocks, buildPatchOutputProjection, buildReadFileOutputProjection, buildSearchOutputProjection, buildSubAgentCardFragments, buildTerminalToolResultProjection, type ConversationTextFragment, type ConversationFragmentRevealTarget, type TerminalToolResultFamily } from './viewer-find/searchProjections';
 import { bashInputCopyText, cleanToolThoughts as cleanThoughts, formatToolInput, isBashToolInput, skillCommandFromInput, skillResultVisibleText, truncateToolInputValue as truncateValue } from './toolInputDisplay';
-import { ForkProposalAffordance } from './ForkProposalAffordance';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
 import { ConversationMarkdownTable } from './conversationMarkdownTable';
 import { inlineCodeTokenKind } from './conversationMarkdownTableSemantics';
@@ -3017,13 +3016,6 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
   const isShortOutput = resultLength < OUTPUT_AUTO_EXPAND_THRESHOLD;
   const isSubAgentResult = !!(result?.display_data && isSubAgentSummaryData(result.display_data));
 
-  // Legacy tool results carry the proposal ID used to look up inline status.
-  const forkProposalId: string | undefined = (() => {
-    const dd = result?.display_data as Record<string, unknown> | undefined;
-    const v = dd?.['fork_proposal_id'];
-    return typeof v === 'string' && v.length > 0 ? v : undefined;
-  })();
-
   // Get the raw input for copying (not the formatted display)
   if (name === 'skill') {
     return (
@@ -3251,9 +3243,6 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
           activeHighlight={toolActiveHighlight}
         />
       )}
-
-      {/* Historical fork proposal status */}
-      {forkProposalId && <ForkProposalAffordance proposalId={forkProposalId} />}
     </div>
     </>
   );
