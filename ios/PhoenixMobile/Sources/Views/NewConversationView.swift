@@ -19,6 +19,8 @@ struct NewConversationView: View {
     @State private var errorText: String?
     @State private var validationTask: Task<Void, Never>?
     @State private var creation: ConversationCreation?
+    /// The old attempt's text while it is in the form as it was.
+    @State private var oldText: String?
 
     /// An attempt an earlier version saved, for an endpoint this one does not use.
     private static let oldAttemptStoreName = "pending-conversation-creation"
@@ -145,6 +147,9 @@ struct NewConversationView: View {
                     .accessibilityIdentifier("newConversation.create")
                 }
             }
+            .onChange(of: firstMessage) { _, text in
+                if let oldText, text != oldText { forgetOldAttempt() }
+            }
             .onChange(of: cwd) { _, newValue in
                 scheduleValidation(newValue)
             }
@@ -222,6 +227,13 @@ struct NewConversationView: View {
             return
         }
         errorText = nil
+        forgetOldAttempt()
+    }
+
+    /// Once the text is sent or changed it is not to come back; until then it is not to be lost.
+    private func forgetOldAttempt() {
+        oldText = nil
+        DiskStore.remove(name: Self.oldAttemptStoreName)
     }
 
     /// Runs while this sheet is open. What is not finished goes on when it is opened
@@ -230,6 +242,8 @@ struct NewConversationView: View {
         guard let creation, creation.record != nil else { return }
         while !Task.isCancelled, creation.state.isWaiting {
             if let api = model.api, model.connectivity.isOnline { await creation.step(api) }
+            // The form was closed meanwhile, so nothing is opened.
+            if Task.isCancelled { return }
             if case .published(let row) = creation.state {
                 model.pendingOpenConversationId = row
                 dismiss()
@@ -257,7 +271,7 @@ struct NewConversationView: View {
             firstMessage = request.objective
         } else if let old = DiskStore.load(OldAttempt.self, name: Self.oldAttemptStoreName) {
             // It may have arrived, so sending it again is for the user to decide.
-            DiskStore.remove(name: Self.oldAttemptStoreName)
+            oldText = old.text
             cwd = old.cwd
             firstMessage = old.text
             errorText = "An earlier chat may have been created. Check the list before you send this again."

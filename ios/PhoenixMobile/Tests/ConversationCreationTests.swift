@@ -28,6 +28,7 @@ final class ConversationCreationTests: XCTestCase {
         private(set) var jobs: [String: Data] = [:]
         private(set) var posts: [(body: Data, known: Bool)] = []
         private(set) var asked = 0
+        var duringAsk: () -> Void = {}
         private(set) var cancelled: [String] = []
         private(set) var deleted: [String] = []
         /// Answers about a request nobody made.
@@ -60,6 +61,7 @@ final class ConversationCreationTests: XCTestCase {
 
         func productCreation(requestId: String) async throws -> CreationStatus {
             asked += 1
+            await MainActor.run { duringAsk() }
             switch fault() {
             case .lostBefore, .lostAfter: throw lost
             case .http(let status): throw APIError.http(status: status, body: "")
@@ -310,6 +312,7 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertTrue(creation.state.isWaiting)
         ConversationCreationTests.clear()
         let refused = make(), other = Server()
+        other.duringAsk = { XCTAssertFalse(refused.isSending, "the request is not out any more") }
         XCTAssertTrue(refused.start(request))
         other.faults = [.http(409)]
         await refused.step(other)

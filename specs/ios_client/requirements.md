@@ -278,15 +278,14 @@ AND send that same request, and no other, until the server has answered for it
 AND only ask about it after that, as `specs/conversation-creation/requirements.md`
 REQ-CCR-001 describes
 AND NOT create another conversation while one is saved
-AND, while a send of it is under way, keep the creation form open, for no longer
-than the request's own time limit
+AND, while the request is out, keep the creation form open
 
 A saved request may not have left the device. While one is saved,
 THE SYSTEM SHALL show so outside the creation form
 AND say that it is lost when the user clears local data or signs out
 
-THE SYSTEM SHALL release a saved request as rejected only when the server
-certainly has no creation for it. After a send that may have arrived, only an
+THE SYSTEM SHALL release a saved request as rejected only on an answer that the
+server does not create it. After a send that may have arrived, only an
 answer about the request itself is such; a successful response that cannot be
 decoded is not. After an answer that the identifier is in use, THE SYSTEM SHALL
 ask what for before it releases the request.

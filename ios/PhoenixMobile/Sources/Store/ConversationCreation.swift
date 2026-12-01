@@ -196,6 +196,7 @@ final class ConversationCreation {
             accept(accepted.product_conversation_id)
             state = .waiting(nil)
         } catch {
+            isSending = false
             guard isCurrent(record) else { return }
             // It says that the server has this identifier, so ask what for.
             if case .http(status: 409, _) = error as? APIError, await ask(api, record) { return }
