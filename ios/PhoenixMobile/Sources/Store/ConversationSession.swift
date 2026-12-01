@@ -197,6 +197,7 @@ final class ConversationSession {
     func replaceAPI(_ api: PhoenixAPI) {
         self.api = api
         streamBlockedUntilConfigurationChange = false
+        isUnavailable = false
         if viewIsActive {
             streamTask?.cancel()
             streamTask = nil
@@ -638,7 +639,7 @@ final class ConversationSession {
                    cause.code == .timedOut {
                     grownDeadline = min(grownDeadline * 2, 90)
                 }
-                if error.isNotFound { isUnavailable = true }
+                isUnavailable = error.isNotFound
                 if case .certificatePinMismatch = error {
                     lastErrorToast = error.errorDescription
                     connection = .idle
@@ -652,6 +653,7 @@ final class ConversationSession {
                 }
             } catch {
                 if Task.isCancelled { return }
+                isUnavailable = false
             }
 
             // The events also end when this loop is cancelled, and the

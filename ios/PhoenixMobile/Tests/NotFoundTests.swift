@@ -79,6 +79,29 @@ final class NotFoundTests: XCTestCase {
         XCTAssertFalse(session.isUnavailable)
     }
 
+    /// What failed last is what is said.
+    func testALostConnectionIsNotAnUnavailableChat() async throws {
+        let session = try XCTUnwrap(model.session(for: "X"))
+        session.receive(initial())
+        session.start()
+        await eventually("unavailable") { session.isUnavailable }
+        listener.cancel()
+        await eventually("a network failure") { !session.isUnavailable }
+        guard case .waitingToRetry = session.connection else {
+            return XCTFail("\(session.connection)")
+        }
+        XCTAssertEqual(session.messages.map(\.message_id), ["m"])
+    }
+
+    func testAnotherServerIsNotUnavailable() async throws {
+        let session = try XCTUnwrap(model.session(for: "X"))
+        session.start()
+        await eventually("unavailable") { session.isUnavailable }
+        session.replaceAPI(try XCTUnwrap(PhoenixAPI(
+            baseURL: URL(string: "http://127.0.0.1:9")!, password: nil, allowSelfSigned: false)))
+        XCTAssertFalse(session.isUnavailable)
+    }
+
     func testAnUnsentMessageToAChatThatIsNotFoundIsKeptAsFailed() async throws {
         let session = try XCTUnwrap(model.session(for: "X"))
         session.receive(initial())

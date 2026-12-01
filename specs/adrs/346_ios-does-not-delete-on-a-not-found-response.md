@@ -6,7 +6,7 @@
 
 ## Context
 
-The app took a 404 to a conversation's stream, or to a Product History request, as proof that the conversation had been deleted, and removed its transcript, snapshot and unsent messages. The server answers 404 to a stream for any failure to read the conversation from its database, so a fault there destroys what only the device holds.
+The app took a 404 to a conversation's stream, or to a Product History request, as proof that the conversation had been deleted, and removed its transcript, snapshot and unsent messages. A server can answer 404 to a stream for any failure to read the conversation from its database, so a fault there destroys what only the device holds.
 
 ## Options considered
 
@@ -21,6 +21,7 @@ Choose option 2. A 404 shows the conversation, or its history, as unavailable, a
 ## Consequences
 
 - A deleted conversation that was open shows as unavailable until its event or the next list.
+- A chat that no list ever named keeps its snapshot and unsent messages on the device, with no row to reach them.
 - Unsent messages to it stay visible; sending them fails and shows why.
 
 ## References

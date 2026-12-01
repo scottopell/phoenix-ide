@@ -82,10 +82,12 @@ entity IosConversationSession {
     transitions state {
         dormant -> connecting
         dormant -> offline
+        dormant -> deleted
         connecting -> live
         connecting -> waiting_to_retry
         connecting -> offline
         connecting -> blocked
+        connecting -> deleted
         connecting -> dormant
         live -> connecting
         live -> waiting_to_retry
@@ -94,10 +96,13 @@ entity IosConversationSession {
         live -> dormant
         waiting_to_retry -> connecting
         waiting_to_retry -> offline
+        waiting_to_retry -> deleted
         waiting_to_retry -> dormant
         offline -> connecting
+        offline -> deleted
         offline -> dormant
-        terminal: blocked, deleted
+        blocked -> deleted
+        terminal: deleted
     }
 }
 
@@ -371,7 +376,6 @@ rule NotFoundWhileConnecting {
         session: session,
         delay_attempt: session.retry_attempt + 1
     )
-    ensures: UnavailabilityShown(session: session)
 }
 
 rule RetryWindowElapsed {
@@ -521,7 +525,7 @@ rule HardDeletionEventReceived {
     -- REQ-IOS-005
     when: ConversationHardDeleted(session)
 
-    requires: session.state = live
+    requires: session.state != deleted
 
     ensures: session.state = deleted
     ensures: session.view_open = false

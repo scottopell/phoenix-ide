@@ -170,6 +170,11 @@ conversation
 THE SYSTEM SHALL show it as unavailable and remove nothing
 AND, for a stream, reconnect as after a drop
 
+WHEN an applied server list omits a conversation that is still being provisioned
+AND the server answers that there is no such conversation
+THE SYSTEM SHALL remove its row
+AND remove its local data only if a server list supplied its identity
+
 WHEN reconciliation compares local state with an applied server list
 THE SYSTEM SHALL NOT treat a row id standing in for a missing ProductConversation
 identity as an owned or removed ProductConversation, though a server-supplied
@@ -1294,9 +1299,8 @@ relation to that row came from a server list, Product History or lookup response
 and never under the Coordinator's
 AND compare a list only with relations known before that list was requested
 AND treat omission from a list as deletion only when a list supplied the stored
-relation; otherwise require a definitive not-found response for that
-ProductConversation's identity, so that one still being provisioned, which lists
-omit, keeps its drafts
+relation; omission alone, without one, is not a deletion, so that one still being
+provisioned, which lists omit, keeps its drafts
 
 WHEN the user signs out or clears local data
 THE SYSTEM SHALL remove every draft and submission, and the stored creation
