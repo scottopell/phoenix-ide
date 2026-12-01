@@ -25996,11 +25996,26 @@ mod steer_drain_detector_tests {
 
     #[tokio::test]
     async fn real_bash_wait_zero_and_normal_bounds_preserve_child_without_replay() {
+        use tokio::io::AsyncReadExt;
+
         if !crate::tools::bash::native_launcher_available() {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("started");
+        let ready_path = temp.path().join("ready");
+        nix::unistd::mkfifo(
+            &ready_path,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let mut ready = tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(&ready_path)
+            .unwrap();
+        // Keep the reader from reporting EOF before the child opens its writer.
+        let _ready_writer = tokio::net::unix::pipe::OpenOptions::new()
+            .open_sender(&ready_path)
+            .unwrap();
         let registry = Arc::new(crate::tools::BashHandleRegistry::new());
         let context = ToolContext::new(
             CancellationToken::new(),
@@ -26019,7 +26034,7 @@ mod steer_drain_detector_tests {
             .run(
                 serde_json::json!({
                     "op": "run",
-                    "cmd": "printf x >> started; sleep 3",
+                    "cmd": "printf x >> started; printf r > ready; sleep 3",
                     "wait_seconds": 0
                 }),
                 context.clone(),
@@ -26028,6 +26043,11 @@ mod steer_drain_detector_tests {
         let run_value: serde_json::Value = serde_json::from_str(run.output()).unwrap();
         assert_eq!(run_value["status"], "still_running");
         let handle = run_value["handle"].as_str().unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), ready.read_u8())
+            .await
+            .expect("the child starts")
+            .unwrap();
 
         for wait_seconds in [0, 1] {
             let waited = bash
