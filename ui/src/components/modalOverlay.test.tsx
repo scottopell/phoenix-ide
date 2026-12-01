@@ -26,6 +26,11 @@ describe('dialogs cover the page', () => {
     expect({ position, inset, zIndex }).toEqual({ position: 'fixed', inset: '0', zIndex: '200' });
   });
 
+  it('the question panel is raised while it holds a dialog', () => {
+    const css = readFileSync('src/components/QuestionPanel.css', 'utf8');
+    expect(css).toMatch(/^\.question-panel:has\(\.modal-overlay\) \{\s*z-index: 200;/m);
+  });
+
   it('a text selection dragged out of the rename field does not cancel', () => {
     const onCancel = vi.fn();
     render(
