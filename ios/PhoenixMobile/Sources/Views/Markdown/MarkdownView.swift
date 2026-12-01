@@ -521,6 +521,9 @@ struct MarkdownSummaryRow: View {
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// What the box and the button leave of a paragraph's width.
+    private var column: CGFloat { max(80, MarkdownBounds.column - metrics.space(24) - 44) }
+
     private var key: MarkdownExpansion.Key {
         MarkdownExpansion.key(row, text, messageID: messageID)
     }
@@ -542,9 +545,16 @@ struct MarkdownSummaryRow: View {
             .accessibilityLabel(text.string.isEmpty ? "Details" : text.string)
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("markdown.disclosure")
-            SelectableTextBlock(text: text, role: MarkdownRole(kind: .summary))
-                // Lines the first line up with the middle of the button.
-                .padding(.top, max(0, (44 - MarkdownRole(kind: .summary).font(metrics).lineHeight) / 2))
+            let role = MarkdownRole(kind: .summary)
+            let shown = MarkdownBounds.prefix(text, role, metrics, column: column)
+            VStack(alignment: .leading, spacing: 0) {
+                SelectableTextBlock(text: shown ?? text, role: role, speaksOnlyLinks: true)
+                    .accessibilityHidden(
+                        MarkdownSpoken(label: nil, text: shown ?? text, isHeading: false).links.isEmpty)
+                if shown != nil { MarkdownShowAllButton(text: text, role: role) }
+            }
+            // Lines the first line up with the middle of the button.
+            .padding(.top, max(0, (44 - role.font(metrics).lineHeight) / 2))
         }
         .frame(minHeight: 44, alignment: .top)
         // The button's own space stands in for the box's padding beside it.

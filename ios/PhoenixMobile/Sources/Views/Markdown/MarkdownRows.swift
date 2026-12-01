@@ -115,7 +115,7 @@ struct MarkdownContent: Equatable, Sendable {
             add(.summary(text, open: open), containers + [.details(starts: true)])
             let body = continued(containers) + [.details(starts: false)]
             for block in blocks { append(block, in: body) }
-            for row in rows.indices where row > position { rows[row].summary = position }
+            for row in rows.indices.dropFirst(position + 1) { rows[row].summary = position }
         case .footnotes(let notes):
             for note in notes {
                 enclose(note.blocks, in: containers) { .note(number: note.number, starts: $0) }

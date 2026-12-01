@@ -594,6 +594,18 @@ fn hostile_shapes() -> Vec<(String, String)> {
     ] {
         shapes.push((unit.to_owned(), unit.repeat(SIZE / unit.len())));
     }
+    // Each opener's terminator lies past the end of its paragraph.
+    for (open, close) in [
+        ("<?", "?>"),
+        ("<!--a", "-->"),
+        ("<![CDATA[", "]]>"),
+        ("<!a ", ">"),
+    ] {
+        shapes.push((
+            format!("{open:?} closed after the paragraph"),
+            format!("x {} <details >\n\n{close}", open.repeat(SIZE / open.len())),
+        ));
+    }
     shapes.push((
         "references in a note with a long label".to_owned(),
         format!(

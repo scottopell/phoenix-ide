@@ -332,65 +332,68 @@ impl<'a> Recognizer<'a> {
     /// The text is parsed in windows that double while they hold neither, so that
     /// all of them together are at most a few times the message. `None` when the
     /// budget is spent.
-    fn next_root(&mut self, cursor: usize) -> Option<Next> {
-        let first = self
-            .candidates
-            .partition_point(|(start, _)| *start < cursor);
-        let Some(next) = self.candidates.get(first).map(|(start, _)| *start) else {
-            return Some(Next::End);
-        };
-        if let Some(marker) = self.marker_at(cursor) {
-            return Some(Next::Marker(marker));
-        }
-        if self.horizon.contains(&cursor) && self.is_paragraph(cursor, next)? {
-            return Some(Next::Paragraph(cursor..self.horizon.end));
-        }
-        let mut from = cursor;
-        let mut size = next - cursor + 256;
-        loop {
-            let end = self.line_end(from.saturating_add(size));
-            let whole = end == self.source.len();
-            let blocks = self.parse(from..end)?;
-            let mut settled = from;
-            for (range, kind) in blocks {
-                let range = from + range.start..from + range.end;
-                let rest = self.source.get(range.end..end).unwrap_or_default();
-                if !whole && rest.trim().is_empty() {
-                    break;
-                }
-                // The web reads a definition's title over the lines of any block.
-                if let Some(title_end) = self.definitions_end(settled, range.start) {
-                    return self.next_root(title_end);
-                }
-                match kind {
-                    Root::Html => {
-                        let text = self.source.get(range.clone()).unwrap_or_default();
-                        let start = range.end - text.trim_start().len();
-                        if self.is_candidate(start) {
-                            return Some(Next::Marker(start));
-                        }
-                    }
-                    Root::Paragraph => {
-                        let at = self
-                            .candidates
-                            .partition_point(|(start, _)| *start < range.start);
-                        let holds = self.candidates.get(at);
-                        if holds.is_some_and(|(start, _)| *start < range.end) {
-                            return Some(Next::Paragraph(range));
-                        }
-                    }
-                    Root::Opaque => {}
-                }
-                settled = range.end;
-            }
-            if whole {
+    fn next_root(&mut self, mut cursor: usize) -> Option<Next> {
+        'cursor: loop {
+            let first = self
+                .candidates
+                .partition_point(|(start, _)| *start < cursor);
+            let Some(next) = self.candidates.get(first).map(|(start, _)| *start) else {
                 return Some(Next::End);
+            };
+            if let Some(marker) = self.marker_at(cursor) {
+                return Some(Next::Marker(marker));
             }
-            // Blocks that are settled need not be parsed again.
-            if settled > from && self.starts_line(settled) {
-                from = settled;
+            if self.horizon.contains(&cursor) && self.is_paragraph(cursor, next)? {
+                return Some(Next::Paragraph(cursor..self.horizon.end));
             }
-            size = size.saturating_mul(2);
+            let mut from = cursor;
+            let mut size = next - cursor + 256;
+            loop {
+                let end = self.line_end(from.saturating_add(size));
+                let whole = end == self.source.len();
+                let blocks = self.parse(from..end)?;
+                let mut settled = from;
+                for (range, kind) in blocks {
+                    let range = from + range.start..from + range.end;
+                    let rest = self.source.get(range.end..end).unwrap_or_default();
+                    if !whole && rest.trim().is_empty() {
+                        break;
+                    }
+                    // The web reads a definition's title over the lines of any block.
+                    if let Some(title_end) = self.definitions_end(settled, range.start) {
+                        cursor = title_end;
+                        continue 'cursor;
+                    }
+                    match kind {
+                        Root::Html => {
+                            let text = self.source.get(range.clone()).unwrap_or_default();
+                            let start = range.end - text.trim_start().len();
+                            if self.is_candidate(start) {
+                                return Some(Next::Marker(start));
+                            }
+                        }
+                        Root::Paragraph => {
+                            let at = self
+                                .candidates
+                                .partition_point(|(start, _)| *start < range.start);
+                            let holds = self.candidates.get(at);
+                            if holds.is_some_and(|(start, _)| *start < range.end) {
+                                return Some(Next::Paragraph(range));
+                            }
+                        }
+                        Root::Opaque => {}
+                    }
+                    settled = range.end;
+                }
+                if whole {
+                    return Some(Next::End);
+                }
+                // Blocks that are settled need not be parsed again.
+                if settled > from && self.starts_line(settled) {
+                    from = settled;
+                }
+                size = size.saturating_mul(2);
+            }
         }
     }
 
@@ -573,8 +576,11 @@ struct Inline<'a> {
     quotes: [Vec<usize>; 2],
     /// Where each line of only blanks starts.
     blanks: Vec<usize>,
-    /// For a terminator that was looked for and not found: from where.
+    /// For a title's closing that was looked for and not found: from where.
     missing: HashMap<&'static str, usize>,
+    /// Where each terminator that was looked for is. A search for the next one
+    /// would read the rest of the message again for each that lies past a limit.
+    terminators: HashMap<&'static str, Vec<usize>>,
 }
 
 impl<'a> Inline<'a> {
@@ -607,6 +613,7 @@ impl<'a> Inline<'a> {
             quotes: [positions(source, b'"'), positions(source, b'\'')],
             blanks,
             missing: HashMap::new(),
+            terminators: HashMap::new(),
         }
     }
 
@@ -887,14 +894,13 @@ impl<'a> Inline<'a> {
     }
 
     fn find(&mut self, close: &'static str, from: usize, end: usize) -> Option<usize> {
-        if self.missing.get(close).is_some_and(|at| *at <= from) {
-            return None;
-        }
-        let Some(offset) = self.source.get(from..).and_then(|rest| rest.find(close)) else {
-            self.missing.insert(close, from);
-            return None;
-        };
-        let found = from + offset + close.len();
+        let source = self.source;
+        let starts = self
+            .terminators
+            .entry(close)
+            .or_insert_with(|| source.match_indices(close).map(|(at, _)| at).collect());
+        let next = starts.partition_point(|start| *start < from);
+        let found = starts.get(next)? + close.len();
         (found <= end).then_some(found)
     }
 
