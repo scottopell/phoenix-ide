@@ -49,7 +49,7 @@ final class ConversationListStore {
     /// Changes on every list mutation, including non-destructive upserts.
     /// Background fetches use this separately from foreground refresh merging.
     private var externalMutationGeneration = 0
-    /// Updates of rows the server had listed, by aggregate: an open conversation sends
+    /// Updates of rows that were there already, by aggregate: an open conversation sends
     /// them at any time, also while a list is read. They do not make that list stale.
     private var liveUpdateGeneration = 0
     private var liveUpdatedAt: [String: Int] = [:]
@@ -354,9 +354,16 @@ final class ConversationListStore {
         for row in conversations
             where liveUpdatedAt[row.aggregateIdentity, default: 0] > token.liveUpdateGeneration
         {
+            if row.serverIdentity == nil,
+               !fresh.contains(where: { $0.aggregateIdentity == row.aggregateIdentity })
+            {
+                // Nothing a list could lack.
+                preservedByAggregate[row.aggregateIdentity] = row
+                continue
+            }
             // Continued into another row, closed, or gone: read again.
             guard let listed = fresh.first(where: { $0.aggregateIdentity == row.aggregateIdentity }),
-                  listed.id == row.id, listed.archived == row.archived
+                  listed.id == row.id, (listed.archived ?? false) == (row.archived ?? false)
             else { return false }
             preservedByAggregate[row.aggregateIdentity] = listed.projecting(row)
         }
@@ -396,9 +403,10 @@ final class ConversationListStore {
         }
         if lastRefreshed == nil { lastRefreshed = Date() }
         let aggregateIdentity = conversation.aggregateIdentity
-        if conversations.contains(where: {
+        // No list has Ember's row, so none can be made stale by it.
+        if conversation.isCoordinator || conversations.contains(where: {
             $0.aggregateIdentity == aggregateIdentity && $0.id == conversation.id
-                && $0.serverIdentity != nil && $0.archived == conversation.archived
+                && ($0.archived ?? false) == (conversation.archived ?? false)
         }) {
             liveUpdateGeneration += 1
             liveUpdatedAt[aggregateIdentity] = liveUpdateGeneration

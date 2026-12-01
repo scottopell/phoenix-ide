@@ -177,6 +177,52 @@ final class ConversationListStoreTests: XCTestCase {
         }
     }
 
+    /// Ember's row is in no list, and Ember can be busy.
+    @MainActor
+    func testEmbersUpdatesDoNotMakeAListStale() throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-list-tests-\(UUID().uuidString)")
+        let store = ConversationListStore()
+        let one = try conversation(id: "one", aggregateId: "pc-1", title: "one")
+        var ember = try conversation(id: "ember", title: "Ember")
+        ember.runtime_role = "coordinator"
+        for mode in ["working", "idle", "working"] {
+            let token = store.externalRefreshToken()
+            ember.presentation_mode = mode
+            store.upsert(ember)
+            XCTAssertTrue(store.applyExternal([one], startedAt: token), mode)
+            XCTAssertEqual(
+                store.conversations.first { $0.id == "ember" }?.presentation_mode, mode)
+        }
+        // A row of a chat the server has not named, already there and busy.
+        store.upsert(try conversation(id: "stand-in", title: "Creating"))
+        let token = store.externalRefreshToken()
+        store.upsert(try conversation(id: "stand-in", title: "Created"))
+        XCTAssertTrue(store.applyExternal([one], startedAt: token))
+        XCTAssertEqual(store.conversations.first { $0.id == "stand-in" }?.title, "Created")
+        // A list that has it is the one to say which conversation it is.
+        let listing = store.externalRefreshToken()
+        store.upsert(try conversation(id: "stand-in", title: "Busy"))
+        XCTAssertTrue(store.applyExternal(
+            [one, try conversation(id: "stand-in", aggregateId: "pc-2", title: "Named")], startedAt: listing))
+        XCTAssertEqual(store.conversations.filter { $0.id == "stand-in" }.map(\.aggregateIdentity), ["pc-2"])
+    }
+
+    /// A row cached before the field, against a list that says it is open.
+    @MainActor
+    func testARowThatDoesNotSayItIsClosedIsOpen() throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-list-tests-\(UUID().uuidString)")
+        let store = ConversationListStore()
+        var row = try conversation(id: "one", aggregateId: "pc-1", title: "t")
+        XCTAssertTrue(store.applyExternal([row], startedAt: store.externalRefreshToken()))
+        let token = store.externalRefreshToken()
+        row.archived = nil
+        store.upsert(row)
+        XCTAssertTrue(store.applyExternal(
+            [try conversation(id: "one", aggregateId: "pc-1", title: "t")], startedAt: token))
+    }
+
     @MainActor
     func testRemoveByTranscriptRowIdRemovesAggregateRow() throws {
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory

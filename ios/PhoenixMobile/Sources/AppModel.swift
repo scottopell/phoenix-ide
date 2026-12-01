@@ -516,9 +516,12 @@ final class AppModel {
                         // A list that was asked for before this stream may lack what
                         // came in between. It is let finish, and another one read.
                         if started == nil { _ = await self.aggregateReconciliationTask?.value }
+                        // What runs now may be a successor's, started by a move or a return.
+                        if Task.isCancelled { return }
                         guard let reconciliation = started ?? self.startAggregateReconciliation(),
                               await reconciliation.value
                         else { throw AggregateReconciliationIncomplete() }
+                        if Task.isCancelled { return }
                         reconciliationRequired = false
                     }
                     var parser = SSEParser()
