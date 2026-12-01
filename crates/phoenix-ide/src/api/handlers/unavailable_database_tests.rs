@@ -49,7 +49,6 @@ fn conversation_routes(id: &str) -> Vec<(&'static str, String, Option<Value>)> {
         ("DELETE", conversation("/browser-session"), None),
         ("DELETE", conversation("/steering-queue/m"), None),
         ("POST", conversation("/cancel"), None),
-        ("POST", conversation("/delete"), None),
         ("POST", conversation("/archive"), None),
         ("POST", conversation("/dismiss-error"), None),
         ("POST", conversation("/approve-task"), None),

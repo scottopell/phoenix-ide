@@ -2381,13 +2381,14 @@ export const api = {
     return resp.json();
   },
 
-  async deleteConversation(convId: string): Promise<{ ok: boolean }> {
+  /** Discard a creation that never finished; the server refuses every other state. */
+  async discardUnfinishedCreation(convId: string): Promise<{ ok: boolean }> {
     const resp = await fetch(`/api/conversations/${convId}/delete`, {
       method: 'POST',
     });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({})) as { error?: string; error_type?: string };
-      throw new ApiResponseError(err.error ?? 'Failed to delete', resp.status, err.error_type);
+      throw new ApiResponseError(err.error ?? 'Failed to discard', resp.status, err.error_type);
     }
     return resp.json();
   },
@@ -2917,25 +2918,6 @@ export const api = {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to archive chain');
     }
-  },
-
-  /** DELETE /api/chains/:rootId — hard-delete every member of the chain.
-   *  Refused atomically (no partial wipe) if any member is busy. */
-  async deleteChain(rootId: string): Promise<{
-    success: boolean;
-    outcome: { type: 'deleted'; deleted_conversation_ids: string[] } | { type: 'already_absent' };
-  }> {
-    const resp = await fetch(`/api/chains/${encodeURIComponent(rootId)}`, {
-      method: 'DELETE',
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      if (resp.status === 409) {
-        throw new ConflictError(err as ConflictErrorDetail);
-      }
-      throw new ApiResponseError(err.error || 'Failed to delete chain', resp.status, err.error_type);
-    }
-    return resp.json();
   },
 
 };

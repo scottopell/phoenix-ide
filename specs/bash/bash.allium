@@ -1216,19 +1216,19 @@ rule HandleKillNotFound {
 }
 
 ------------------------------------------------------------
--- Rules — conversation hard-delete cascade
+-- Rules — terminal cleanup cascade
 ------------------------------------------------------------
 
 -- These execution-row cascade rules apply only when the ProductConversation
--- is not being retired. Aggregate Close/Delete uses durable retirement authority:
+-- is not being retired. Aggregate Close uses durable retirement authority:
 -- same-aggregate continuation/subagent rows do not veto resource cleanup; only
 -- a distinct still-Open aggregate retains a scope, with identity conflicts surfaced.
--- REQ-BASH-006, REQ-BASH-WS-002: conversation hard-delete tears down the
+-- REQ-BASH-006, REQ-BASH-WS-002: terminal cleanup tears down the
 -- ResourceScope's handle table only when no live conversation OTHER THAN the one
--- being deleted still owns the same ResourceScope. The cascade receives the
--- deleted conversation's ResourceScope (via resolve_bash_lifecycle_scope) and a preservation
+-- ending still owns the same ResourceScope. The cascade receives the
+-- ending conversation's ResourceScope (via resolve_bash_lifecycle_scope) and a preservation
 -- signal `inheritor_scope` — Some(owner_scope) iff a live conversation
--- other than the deleted one resolves to that scope (a continuation that
+-- other than the ending one resolves to that scope (a continuation that
 -- inherits it, or a live sibling such as a Work-mode sub-agent sharing its
 -- parent's scope). A live conversation here is one that is BOTH non-terminal
 -- in state AND not archived, determined from the conversation rows in the
@@ -1238,14 +1238,13 @@ rule HandleKillNotFound {
 -- whose surviving owner is handle-less. An archived conversation does not count
 -- as a live owner even while its state row still reads non-terminal, because
 -- archiving a chain archives earlier members before the leaf's cascade runs.
--- The deleted conversation is excluded from that
--- enumeration: the cascade runs before its terminal-state write, so it still
--- reads non-terminal, and excluding it is what lets the scope tear down when it
--- is the last live owner. The cascade tears down only when the signal is absent —
+-- The ending conversation is excluded from that
+-- enumeration, so the decision does not depend on whether its terminal state is
+-- already written. The cascade tears down only when the signal is absent —
 -- kills any live handles and drops every handle (live or tombstoned) in the
 -- table. Mirrors cascade_terminal_on_delete / cascade_browser_on_delete.
 rule HandlesTornDownWhenNoInheritor {
-    when: ConversationHardDeleted(conversation, inheritor_scope)
+    when: CleanupCascadeRunFor(conversation, inheritor_scope)
 
     let owner_scope = resolve_bash_lifecycle_scope(conversation)
 
@@ -1259,13 +1258,12 @@ rule HandlesTornDownWhenNoInheritor {
     ensures: not exists Handle{owner_scope: owner_scope}
 
     @guidance
-        -- The conversation-delete path runs synchronously in the deletion
-        -- transaction. Live processes are killed immediately (SIGKILL, no
+        -- Live processes are killed immediately (SIGKILL, no
         -- grace, since no agent is left to observe a graceful close).
 }
 
--- REQ-BASH-WS-002: conversation hard-delete preserves the ResourceScope's handle
--- table when a non-terminal conversation other than the one being deleted
+-- REQ-BASH-WS-002: terminal cleanup preserves the ResourceScope's handle
+-- table when a non-terminal conversation other than the one ending
 -- still owns the same ResourceScope — a continuation that inherits it, or a live
 -- sibling such as a Work-mode sub-agent sharing its parent's scope. The
 -- surviving owner keeps the running processes and tombstones; a handle spawned
@@ -1273,16 +1271,18 @@ rule HandlesTornDownWhenNoInheritor {
 -- analysis: ordinary continuation retains its exact parent scope, including
 -- Direct/non-Git continuation. A new transcript is not a new resource owner.
 rule HandlesPreservedOnScopeMatch {
-    when: ConversationHardDeleted(conversation, inheritor_scope)
+    when: CleanupCascadeRunFor(conversation, inheritor_scope)
 
     let owner_scope = resolve_bash_lifecycle_scope(conversation)
 
     requires: inheritor_scope = Some(owner_scope)
 
     ensures: not KillSignalSentForAllLiveHandles
-        -- The ResourceScope's running processes are left alive for the inheritor.
-    ensures: exists Handle{owner_scope: owner_scope}
-        -- Handles and tombstones are left intact.
+        -- The ResourceScope's running processes are left alive for the inheritor,
+        -- except Restricted handles the ending conversation created: those are
+        -- killed and removed.
+    ensures: RestrictedHandlesCreatedByRemoved(conversation)
+        -- Every other handle and tombstone is left intact.
 
     @guidance
         -- The skip is observable only as a `debug` log line — the absence of
@@ -1436,7 +1436,7 @@ surface AgentBashAccess {
     @guarantee NoSilentEviction
         -- Within a single Phoenix process lifetime, a handle handed to the
         -- agent will remain peekable until either the owning ResourceScope is
-        -- torn down (a conversation in the scope is hard-deleted and no
+        -- torn down (a sub-agent on the scope ends, or it Closes, and no
         -- surviving conversation inherits the scope) or the Phoenix process
         -- exits. A handle survives a continuation boundary within its
         -- ResourceScope. The agent will never be told a handle is gone without

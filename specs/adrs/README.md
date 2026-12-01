@@ -69,6 +69,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [331](331_opening-history-does-not-read-all-of-it.md) | Opening history does not read all of it | Accepted | REQ-API-030/034, REQ-CONV-023 |
 | [340](340_fork-proposals-are-retired.md) | Fork proposals are retired | Accepted | REQ-PROJ-033/036, REQ-CLI-010 |
 | [342](342_only-close-removes-worktrees.md) | Only Close removes an existing conversation's worktree | Accepted | REQ-BED-032 |
+| [343](343_permanent-delete-is-removed.md) | Permanent delete is removed | Accepted | REQ-BED-031B, REQ-BED-032, REQ-API-006 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [338](338_retire-retained-close-attempt-records.md) | Retire retained Close attempt records | Accepted | REQ-GR-015, REQ-WL-002c, REQ-BED-031B, REQ-BED-032, REQ-DWF-CHAT-015, REQ-CR-018 |
@@ -84,6 +85,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [310](310_bash-and-mcp-children-get-an-explicit-environment.md) | Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant | Proposed | REQ-BASH-019, REQ-MCP-021 |
 | [309](309_ios-feedback-starts-from-durable-transcript-annotations.md) | iOS feedback starts from durable transcript annotations | Accepted | REQ-IOS-010, REQ-IOS-011, REQ-IOS-024–026 |
 | [339](339_native-markdown-shows-unreferenced-footnotes.md) | Native Markdown shows footnotes that nothing refers to | Accepted; amends ADR-312 | REQ-IOS-010, REQ-IOS-025 |
+| [341](341_startup-reconcile-compares-pages.md) | The startup reconcile compares pages | Proposed | REQ-RET-003 |
 | [312](312_native-markdown-is-parsed-in-rust.md) | Native conversation Markdown is parsed in Rust | Accepted; amended by 339 | REQ-IOS-010, REQ-IOS-025 |
 | [290](290_compact-model-visible-tool-output.md) | Compact model-visible tool output, separate from typed displays | Accepted | REQ-BASH-002, REQ-BASH-004, REQ-BASH-017, REQ-RQD-010 |
 | [291](291_clearable-previews-in-state-changing-results.md) | Clearable previews inside state-changing tool results | Accepted | REQ-STR-002, REQ-STR-004, REQ-STR-013, REQ-PATCH-007 |
