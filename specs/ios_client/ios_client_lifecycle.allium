@@ -386,7 +386,7 @@ rule UserReconnects {
     -- REQ-IOS-007
     when: ReconnectRequested(session)
 
-    requires: session.state = waiting_to_retry
+    requires: session.state in { connecting, waiting_to_retry }
     requires: NetworkPathAvailable()
 
     ensures: session.state = connecting

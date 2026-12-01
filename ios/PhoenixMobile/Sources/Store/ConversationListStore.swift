@@ -49,6 +49,10 @@ final class ConversationListStore {
     /// Changes on every list mutation, including non-destructive upserts.
     /// Background fetches use this separately from foreground refresh merging.
     private var externalMutationGeneration = 0
+    /// Updates of rows the server had listed, by aggregate: an open conversation sends
+    /// them at any time, also while a list is read. They do not make that list stale.
+    private var liveUpdateGeneration = 0
+    private var liveUpdatedAt: [String: Int] = [:]
     /// Server-pushed rows received after the current full refresh began,
     /// keyed by ProductConversation aggregate identity.
     private var upsertsDuringRefresh: [String: Conversation] = [:]
@@ -322,12 +326,14 @@ final class ConversationListStore {
     struct ExternalRefreshToken: Equatable {
         fileprivate let generation: Int
         fileprivate let readStateGeneration: Int
+        fileprivate let liveUpdateGeneration: Int
     }
 
     func externalRefreshToken() -> ExternalRefreshToken {
         ExternalRefreshToken(
             generation: externalMutationGeneration,
-            readStateGeneration: readStateGeneration)
+            readStateGeneration: readStateGeneration,
+            liveUpdateGeneration: liveUpdateGeneration)
     }
 
     func canApplyExternal(startedAt token: ExternalRefreshToken) -> Bool {
@@ -342,9 +348,19 @@ final class ConversationListStore {
         startedAt token: ExternalRefreshToken
     ) -> Bool {
         guard canApplyExternal(startedAt: token) else { return false }
-        let preservedByAggregate = Dictionary(uniqueKeysWithValues: localRows.map {
+        var preservedByAggregate = Dictionary(uniqueKeysWithValues: localRows.map {
             ($0.aggregateIdentity, $0)
         })
+        for row in conversations
+            where liveUpdatedAt[row.aggregateIdentity, default: 0] > token.liveUpdateGeneration
+        {
+            // Where the two disagree about more than the row's contents, read again.
+            guard let listed = fresh.first(where: { $0.aggregateIdentity == row.aggregateIdentity }),
+                  listed.id == row.id, listed.archived == row.archived,
+                  listed.product_close_action == row.product_close_action
+            else { return false }
+            preservedByAggregate[row.aggregateIdentity] = row
+        }
         apply(Self.merging(fresh, preserving: preservedByAggregate))
         if let page {
             let localChanges = readStateChangedAt
@@ -380,8 +396,16 @@ final class ConversationListStore {
             conversation = conversation.adopting(identity, source: existing?.identity_source)
         }
         if lastRefreshed == nil { lastRefreshed = Date() }
-        externalMutationGeneration += 1
         let aggregateIdentity = conversation.aggregateIdentity
+        if conversations.contains(where: {
+            $0.aggregateIdentity == aggregateIdentity && $0.id == conversation.id
+                && $0.serverIdentity != nil && $0.archived == conversation.archived
+        }) {
+            liveUpdateGeneration += 1
+            liveUpdatedAt[aggregateIdentity] = liveUpdateGeneration
+        } else {
+            externalMutationGeneration += 1
+        }
         if isRefreshing {
             exclusionsDuringRefresh.remove(aggregateIdentity)
             upsertsDuringRefresh[aggregateIdentity] = conversation
@@ -493,6 +517,7 @@ final class ConversationListStore {
         generation += 1
         refreshToken = nil
         externalMutationGeneration += 1
+        liveUpdatedAt.removeAll()
         upsertsDuringRefresh.removeAll()
         exclusionsDuringRefresh.removeAll()
         readStatesDuringRefresh.removeAll()

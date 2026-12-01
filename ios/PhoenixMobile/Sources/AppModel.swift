@@ -314,6 +314,8 @@ final class AppModel {
     private var aggregateEventTaskId: UUID?
     private var aggregateReconciliationTask: Task<Bool, Never>?
     private(set) var aggregateReconciliationId: UUID?
+    /// Set while sessions may not deliver, until a list has been applied.
+    private var deliveryAwaitsList = false
     private var isForeground = true
 
     /// Sessions for conversations the user has opened, kept alive so their
@@ -522,6 +524,7 @@ final class AppModel {
             }
             var backoff = AggregateEventStreamBackoff()
             var reconciliationRequired = reconcileOnOpen
+            var isFirstAttempt = true
             while !Task.isCancelled {
                 guard let self, self.apiGeneration == generation, self.isForeground else { return }
                 if !self.connectivity.isOnline {
@@ -530,15 +533,21 @@ final class AppModel {
                 }
                 var streamWasHealthy = false
                 do {
-                    // The list does not wait for the stream, whose first byte can
-                    // be as late as the server's keep-alive: delivery waits for it.
-                    let reconciliation = reconciliationRequired
-                        ? self.startAggregateReconciliation() : nil
+                    // After a return or a move the list does not wait for the stream,
+                    // whose first byte can be as late as the server's keep-alive:
+                    // delivery waits for it. A stream that does not open is no reason
+                    // to start it over.
+                    let startsNow = isFirstAttempt && reconcileOnOpen
+                        || self.deliveryAwaitsList && self.aggregateReconciliationTask == nil
+                    isFirstAttempt = false
+                    let started = startsNow ? self.startAggregateReconciliation() : nil
                     let bytes = try await api.openProductConversationEventStream()
                     defer { bytes.task.cancel() }
                     if Task.isCancelled { return }
                     if reconciliationRequired {
-                        guard let reconciliation, await reconciliation.value
+                        guard let reconciliation = started ?? self.aggregateReconciliationTask
+                                ?? self.startAggregateReconciliation(),
+                              await reconciliation.value
                         else { throw AggregateReconciliationIncomplete() }
                         reconciliationRequired = false
                     }
@@ -1913,6 +1922,7 @@ final class AppModel {
     private func startAggregateReconciliation() -> Task<Bool, Never>? {
         guard isForeground, connectivity.isOnline, api != nil else { return nil }
         aggregateReconciliationTask?.cancel()
+        deliveryAwaitsList = true
         for session in sessions.values { session.suspendDeliveryForReconciliation() }
         for session in drainSessions.values { session.suspendDeliveryForReconciliation() }
         let id = UUID()
@@ -1923,6 +1933,7 @@ final class AppModel {
             guard self.aggregateReconciliationId == id else { return false }
             self.aggregateReconciliationTask = nil
             self.aggregateReconciliationId = nil
+            if reconciled { self.deliveryAwaitsList = false }
             if reconciled, let api = self.api, self.isForeground, self.connectivity.isOnline {
                 self.startAggregateEventStream(api: api, generation: self.apiGeneration)
             }

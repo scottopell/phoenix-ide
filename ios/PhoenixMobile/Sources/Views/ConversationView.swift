@@ -228,7 +228,8 @@ struct ConnectionStateBody: View {
         case .live, .idle:
             EmptyView()
         case .connecting:
-            Group {
+            // Not a Group: what follows is the container's, and stays when its content changes.
+            VStack(spacing: 0) {
                 if connectingIsSlow {
                     retryButton("Connecting…", label: "Connecting")
                 } else {

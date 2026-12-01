@@ -134,6 +134,35 @@ final class ConversationListStoreTests: XCTestCase {
         XCTAssertEqual(store.conversations.first?.title, "SSE update")
     }
 
+    /// An open conversation that is busy would otherwise keep every list out.
+    @MainActor
+    func testALiveUpdateOfAListedRowDoesNotMakeAListStale() throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-list-tests-\(UUID().uuidString)")
+        let store = ConversationListStore()
+        func row(_ title: String, _ id: String = "one", archived: Bool = false) throws -> Conversation {
+            try conversation(id: id, aggregateId: "pc-1", title: title, archived: archived)
+        }
+        XCTAssertTrue(store.applyExternal([try row("listed")], startedAt: store.externalRefreshToken()))
+
+        var token = store.externalRefreshToken()
+        store.upsert(try row("live"))
+        let other = try conversation(id: "two", aggregateId: "pc-2", title: "new")
+        XCTAssertTrue(store.applyExternal([try row("stale"), other], startedAt: token))
+        XCTAssertEqual(Set(store.conversations.compactMap(\.title)), ["live", "new"])
+
+        // The next list is newer than the update.
+        XCTAssertTrue(store.applyExternal([try row("newer"), other], startedAt: store.externalRefreshToken()))
+        XCTAssertEqual(Set(store.conversations.compactMap(\.title)), ["newer", "new"])
+
+        // A list that has the row closed, continued or not at all is read again.
+        for list in [[try row("x", archived: true)], [try row("x", "next")], [other]] {
+            token = store.externalRefreshToken()
+            store.upsert(try row("live"))
+            XCTAssertFalse(store.applyExternal(list, startedAt: token))
+        }
+    }
+
     @MainActor
     func testRemoveByTranscriptRowIdRemovesAggregateRow() throws {
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory

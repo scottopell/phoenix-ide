@@ -105,6 +105,61 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("sent") { self.server.count("/chat") > 0 }
     }
 
+    /// The list takes longer than the events stream's first two waits.
+    func testAStreamThatCannotOpenDoesNotStartTheListOver() async throws {
+        let session = try await open()
+        await model.refreshList()
+        model.backgrounded()
+        _ = await session.outbox.enqueue(text: "queued")
+        server.forget()
+        server.eventsFail = true
+        server.holdsList = true
+        model.foregrounded()
+        await eventually("retries") { self.server.count("/events") >= 4 }
+        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.log)")
+        XCTAssertEqual(server.count("/chat"), 0)
+        server.holdsList = false
+        await eventually("sent") { self.server.count("/chat") > 0 }
+        let retries = server.count("/events")
+        await eventually("more retries") { self.server.count("/events") > retries }
+        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.log)")
+        // Nor does it suspend delivery again.
+        server.forget()
+        _ = await session.outbox.enqueue(text: "later")
+        session.drainOutbox()
+        await eventually("sent too") { self.server.count("/chat") > 0 }
+    }
+
+    func testAReturnAndAMoveStartAListOver() async throws {
+        _ = try await open()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        model.backgrounded()
+        server.forget()
+        server.holdsList = true
+        func lists() -> Int { server.log.filter { $0 == "GET /api/product-conversations" }.count }
+        model.foregrounded()
+        await eventually("a list") { lists() == 1 }
+        model.backgrounded()
+        model.foregrounded()
+        await eventually("another after a return") { lists() == 2 }
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("another after a move") { lists() == 3 }
+    }
+
+    /// The system can report a path without naming an interface, or one twice.
+    func testAnUpdateThatNamesNoInterfaceDoesNotEndAMove() async throws {
+        let session = try await open()
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        server.forget()
+        model.connectivity.setInterfaceForTesting("en0")
+        await settle(0.2)
+        model.connectivity.setInterfaceForTesting(nil)
+        await settle(0.2)
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("new stream") { self.server.count("/stream") == 1 }
+        await eventually("live") { session.showsLatest }
+    }
+
     func testAnotherInterfaceReconnectsAtOnce() async throws {
         let session = try await open()
         model.foregrounded()
@@ -262,6 +317,7 @@ private final class StreamServer: @unchecked Sendable {
     private var heldLists: [NWConnection] = []
     private var storedStalls = 0
     private var storedDelay = 0.0
+    private var storedEventsFail = false
     private var storedAnswersEvents = false
     private var storedListStatus = "200 OK"
 
@@ -279,6 +335,11 @@ private final class StreamServer: @unchecked Sendable {
     var answersEvents: Bool {
         get { lock.withLock { storedAnswersEvents } }
         set { lock.withLock { storedAnswersEvents = newValue } }
+    }
+
+    var eventsFail: Bool {
+        get { lock.withLock { storedEventsFail } }
+        set { lock.withLock { storedEventsFail = newValue } }
     }
 
     var snapshotDelay: Double {
@@ -348,6 +409,7 @@ private final class StreamServer: @unchecked Sendable {
     private func route(_ connection: NWConnection, _ request: String) {
         lock.withLock { storedLog.append(request) }
         if request.hasSuffix("/api/product-conversations/events") {
+            if eventsFail { return answer(connection, "{}", "503 Service Unavailable") }
             // Open, and silent unless asked.
             send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + (answersEvents ? "event: ping\ndata: {}\n\n" : ""))
         } else if request.hasSuffix("/stream") {

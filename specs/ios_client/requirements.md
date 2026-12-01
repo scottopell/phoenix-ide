@@ -202,7 +202,8 @@ AND show, on the send control, that submission will queue rather than send
 
 WHEN the stream is disconnected but the device is online
 THE SYSTEM SHALL show a reconnecting indicator inline with the conversation
-AND, while waiting to retry, let the user reconnect at once from the indicator
+AND, while waiting to retry or connecting for long, let the user reconnect at
+once from the indicator
 
 **Rationale:** Trust in the queue requires always knowing which mode the
 app is in. Indicators are inline and quiet when everything is healthy.

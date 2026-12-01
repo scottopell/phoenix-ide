@@ -12,6 +12,7 @@ final class ConnectivityMonitor {
 
     private var interface: String?
     private var settling: Task<Void, Never>?
+    private var settlingInterface: String?
     static let settlingTime = Duration.milliseconds(1_500)
 
     /// Callbacks fired when the path transitions offline -> online, or to
@@ -43,24 +44,33 @@ final class ConnectivityMonitor {
     private func apply(online nowOnline: Bool, interface nowInterface: String?) {
         let wasOnline = isOnline
         isOnline = nowOnline
-        settling?.cancel()
-        settling = nil
+        if nowOnline != wasOnline { settle(on: nil) }
         if nowOnline && !wasOnline {
             interface = nowInterface ?? interface
             for callback in onRestore.values { callback() }
         } else if wasOnline && !nowOnline {
             for callback in onLoss.values { callback() }
-        } else if nowOnline, let nowInterface, nowInterface != interface {
+        } else if nowOnline, let nowInterface {
             // Cellular to Wi-Fi need not pass through offline, and what was
             // connected over the first does not move to the second. At the edge
             // of a network it can go back and forth, so it has to stay a moment.
             guard interface != nil else { return interface = nowInterface }
-            settling = Task { [weak self] in
-                try? await Task.sleep(for: Self.settlingTime)
-                guard !Task.isCancelled, let self else { return }
-                interface = nowInterface
-                for callback in onRestore.values { callback() }
-            }
+            settle(on: nowInterface == interface ? nil : nowInterface)
+        }
+    }
+
+    private func settle(on next: String?) {
+        guard next != settlingInterface else { return }
+        settling?.cancel()
+        settling = nil
+        settlingInterface = next
+        guard let next else { return }
+        settling = Task { [weak self] in
+            try? await Task.sleep(for: Self.settlingTime)
+            guard !Task.isCancelled, let self else { return }
+            settlingInterface = nil
+            interface = next
+            for callback in onRestore.values { callback() }
         }
     }
 
@@ -104,7 +114,7 @@ final class ConnectivityMonitor {
         apply(online: online, interface: interface)
     }
 
-    func setInterfaceForTesting(_ name: String) {
+    func setInterfaceForTesting(_ name: String?) {
         apply(online: isOnline, interface: name)
     }
     #endif
