@@ -14,6 +14,35 @@ use crate::{CloseProjection, Database, DbError, DbResult, MessageContent, Messag
 // Shared by native routing and integrations that offer native conversation links.
 pub(crate) const ORDINARY_PRODUCT_ROUTE_PREDICATE: &str = "p.kind = 'ordinary' AND c.runtime_role = 'user' AND c.parent_conversation_id IS NULL AND NOT EXISTS (SELECT 1 FROM product_creation_jobs creation WHERE creation.product_conversation_id = p.id AND creation.status <> 'published')";
 
+/// Roots a list shows, for queries joining `conversations root` to `product_conversations product`.
+macro_rules! listed_root_predicate {
+    () => {
+        "AND root.user_initiated = 1
+                   AND root.runtime_role = 'user'
+                   AND root.parent_conversation_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM product_creation_jobs creation
+                       WHERE creation.product_conversation_id = root.product_conversation_id
+                         AND creation.status <> 'published'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversation_creation_jobs creation
+                       WHERE creation.conversation_id = root.id
+                         AND creation.status <> 'ready'
+                   )
+                   AND NOT (root.archived = 1 AND EXISTS (
+                       SELECT 1 FROM conversation_creation_jobs job
+                       WHERE job.conversation_id = root.id AND job.status = 'deletion_pending'
+                   ))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversations predecessor
+                       WHERE predecessor.product_conversation_id = root.product_conversation_id
+                         AND predecessor.continued_in_conv_id = root.id
+                   )
+"
+    };
+}
+
 /// Which ordinary product conversations a list read returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductConversationListScope {
@@ -683,35 +712,16 @@ impl Database {
         &self,
         scope: ProductConversationListScope,
     ) -> DbResult<Vec<ProductConversationListProjection>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "WITH RECURSIVE transcript(product_conversation_id, id, ordinal) AS (
                  SELECT root.product_conversation_id, root.id, 0
                  FROM conversations root
                  JOIN product_conversations product ON product.id = root.product_conversation_id
                  WHERE product.kind = 'ordinary'
                    AND (?1 IS NULL OR product.ordinary_lifecycle = ?1)
-                   AND root.user_initiated = 1
-                   AND root.runtime_role = 'user'
-                   AND root.parent_conversation_id IS NULL
-                   AND NOT EXISTS (
-                       SELECT 1 FROM product_creation_jobs creation
-                       WHERE creation.product_conversation_id = root.product_conversation_id
-                         AND creation.status <> 'published'
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM conversation_creation_jobs creation
-                       WHERE creation.conversation_id = root.id
-                         AND creation.status <> 'ready'
-                   )
-                   AND NOT (root.archived = 1 AND EXISTS (
-                       SELECT 1 FROM conversation_creation_jobs job
-                       WHERE job.conversation_id = root.id AND job.status = 'deletion_pending'
-                   ))
-                   AND NOT EXISTS (
-                       SELECT 1 FROM conversations predecessor
-                       WHERE predecessor.product_conversation_id = root.product_conversation_id
-                         AND predecessor.continued_in_conv_id = root.id
-                   )
+",
+            listed_root_predicate!(),
+            "
                  UNION ALL
                  SELECT transcript.product_conversation_id, successor.id, transcript.ordinal + 1
                  FROM transcript
@@ -752,7 +762,7 @@ impl Database {
              JOIN activity ON activity.product_conversation_id = product.id
              WHERE product.kind = 'ordinary'
              ORDER BY activity.updated_at DESC, product.id ASC",
-        )
+        ))
         .bind(scope.lifecycle())
         .fetch_all(&self.pool)
         .await?;
@@ -765,10 +775,15 @@ impl Database {
     ///
     /// Returns a database error if the count query fails.
     pub async fn count_history_product_conversations(&self) -> DbResult<i64> {
-        Ok(sqlx::query_scalar(
-            "SELECT COUNT(*) FROM product_conversations
-             WHERE kind = 'ordinary' AND ordinary_lifecycle = 'history'",
-        )
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT COUNT(DISTINCT root.product_conversation_id)
+             FROM conversations root
+             JOIN product_conversations product ON product.id = root.product_conversation_id
+             WHERE product.kind = 'ordinary'
+               AND product.ordinary_lifecycle = 'history'
+",
+            listed_root_predicate!()
+        ))
         .fetch_one(&self.pool)
         .await?)
     }

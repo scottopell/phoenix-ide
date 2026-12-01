@@ -549,6 +549,18 @@ mod tests {
             vec![&products[0]]
         );
         assert_eq!(db.count_history_product_conversations().await.unwrap(), 2);
+        let all =
+            || db.list_ordinary_product_conversation_projections(ProductConversationListScope::All);
+        assert_eq!(all().await.unwrap().len(), 3);
+        sqlx::query(
+            "UPDATE conversations SET user_initiated = 0 WHERE product_conversation_id = ?1",
+        )
+        .bind(products[1].as_str())
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(all().await.unwrap().len(), 2);
+        assert_eq!(db.count_history_product_conversations().await.unwrap(), 1);
     }
 
     #[tokio::test]
