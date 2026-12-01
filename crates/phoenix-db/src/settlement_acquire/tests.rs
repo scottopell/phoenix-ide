@@ -106,6 +106,19 @@ async fn attempts_and_budget_are_shared_by_every_write_of_a_settlement() {
     assert_eq!(db.pool_observer().settlement_retries(), (2, 0));
 }
 
+/// The budget is far from spent, so only the number of attempts can end this.
+#[tokio::test]
+async fn the_number_of_attempts_is_bounded_by_itself() {
+    let (_directory, db, _other) = database(Duration::ZERO).await;
+    let _held = db.pool().acquire().await.unwrap();
+    let settlement =
+        SettlementWait::bounded(CancellationToken::new(), 2, Duration::from_secs(3_600));
+    bounded(settling(settlement, db.begin_settlement_write()))
+        .await
+        .unwrap_err();
+    assert_eq!(db.pool_observer().settlement_retries(), (2, 0));
+}
+
 #[tokio::test]
 async fn an_attempt_gets_only_what_is_left_of_the_budget() {
     let (_directory, db, _other) = database(Duration::ZERO).await;
