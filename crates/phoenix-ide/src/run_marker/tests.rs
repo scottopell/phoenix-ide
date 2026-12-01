@@ -30,7 +30,7 @@ fn start(
     data_dir: &Path,
     fatal_log: Option<&Path>,
     marker: &Marker,
-) -> std::io::Result<(File, Option<UncleanPreviousRun>)> {
+) -> std::io::Result<(File, Option<UnfinishedPreviousRun>)> {
     let mut file = reopen(data_dir)?;
     let previous = take_previous(&mut file, data_dir, fatal_log, marker)?;
     write(&mut file, marker)?;
@@ -116,11 +116,11 @@ fn a_restart_of_the_host_is_told_apart_from_an_unknown_one() {
 #[test]
 fn a_marker_that_is_not_understood_is_still_an_unclean_end() {
     let oversized = format!(
-        "{:9000}{}",
+        "R{:9000}{}",
         "",
         serde_json::to_string(&marker("2026-01-01T00:00:00Z", Some("boot"))).unwrap()
     );
-    for text in [&b"{"[..], b"not json", &[0xff; 9000], oversized.as_bytes()] {
+    for text in [&b"R{"[..], b"not json", &[0xff; 9000], oversized.as_bytes()] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(NAME), text).unwrap();
         let now = marker("2026-01-02T00:00:00Z", Some("boot"));
@@ -132,7 +132,10 @@ fn a_marker_that_is_not_understood_is_still_an_unclean_end() {
         );
         drop(file);
         let written = std::fs::read(dir.path().join(NAME)).unwrap();
-        assert_eq!(serde_json::from_slice::<Marker>(&written).unwrap(), now);
+        assert_eq!(
+            serde_json::from_slice::<Marker>(&written[1..]).unwrap(),
+            now
+        );
     }
 }
 
@@ -146,7 +149,10 @@ fn a_server_that_still_runs_is_not_an_unclean_end_and_keeps_its_marker() {
         std::io::ErrorKind::WouldBlock
     );
     let written = std::fs::read(dir.path().join(NAME)).unwrap();
-    assert_eq!(serde_json::from_slice::<Marker>(&written).unwrap(), first);
+    assert_eq!(
+        serde_json::from_slice::<Marker>(&written[1..]).unwrap(),
+        first
+    );
 }
 
 #[test]
@@ -195,7 +201,7 @@ fn ending_child() {
     ) else {
         return;
     };
-    if end == "unwritten" {
+    if end.starts_with("unwritten") {
         limit_file_size(0);
     }
     begin(Path::new(&data), None, Utc::now());
@@ -209,7 +215,26 @@ fn ending_child() {
             drop(guard);
             touch();
         }
+        "asked" => {
+            stop_requested();
+            std::process::exit(70);
+        }
+        "signalled" => {
+            stop_signals_are_awaited();
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
+            std::process::exit(70);
+        }
+        "asked again" => {
+            finish();
+            stop_requested();
+        }
         "finished" => finish(),
+        "unwritten and reported" => {
+            println!(
+                "PREVIOUS {:?}",
+                previous().and_then(|it| it.run).map(|run| run.pid)
+            );
+        }
         "unwritten" => stop_after_a_failed_write(Path::new(&data)),
         "finished and touched" => {
             finish();
@@ -225,6 +250,9 @@ fn only_a_finished_shutdown_empties_the_marker() {
         ("fatal", false),
         ("panic", false),
         ("touched", false),
+        ("asked", false),
+        ("signalled", false),
+        ("asked again", true),
         ("finished", true),
         ("finished and touched", true),
     ] {
@@ -237,7 +265,9 @@ fn only_a_finished_shutdown_empties_the_marker() {
             .output()
             .unwrap();
         let metadata = std::fs::metadata(dir.path().join(NAME)).unwrap();
-        assert_eq!(metadata.len() == 0, clean, "{end}");
+        assert_eq!(metadata.len() <= 1, clean, "{end}");
+        let asked = std::fs::read(dir.path().join(NAME)).unwrap().first() == Some(&STOPPING);
+        assert_eq!(asked, matches!(end, "asked" | "signalled"), "{end}");
         assert!(metadata.modified().unwrap() > before, "{end}");
     }
 }
@@ -284,4 +314,63 @@ fn a_marker_that_could_not_be_written_neither_swallows_a_stop_nor_empties_anothe
         let kept = std::fs::read_to_string(dir.path().join(format!("kept-{i}"))).unwrap();
         assert_eq!(kept, "kept");
     }
+}
+
+#[test]
+fn a_requested_stop_that_did_not_finish_is_not_an_unclean_end() {
+    for (state, end) in [
+        (RUNNING, UnfinishedRunEnd::Unclean),
+        (STOPPING, UnfinishedRunEnd::RequestedStopUnfinished),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let now = marker("2026-01-01T00:00:00Z", Some("boot"));
+        let (file, _) = start(dir.path(), None, &now).unwrap();
+        mark(file.as_raw_fd(), state);
+        drop(file);
+        let previous = start(dir.path(), None, &now).unwrap().1.unwrap();
+        assert_eq!(previous.end, end);
+        assert_eq!(previous.run.unwrap().pid, 7);
+    }
+}
+
+#[test]
+fn a_stop_that_arrives_as_a_shutdown_finishes_is_still_a_clean_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = marker("2026-01-01T00:00:00Z", Some("boot"));
+    let (file, _) = start(dir.path(), None, &now).unwrap();
+    file.set_len(0).unwrap();
+    mark(file.as_raw_fd(), STOPPING);
+    drop(file);
+    assert_eq!(start(dir.path(), None, &now).unwrap().1, None);
+}
+
+#[test]
+fn a_shorter_marker_leaves_nothing_of_a_longer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = marker("2026-01-01T00:00:00Z", Some(&"b".repeat(300)));
+    drop(start(dir.path(), None, &long).unwrap());
+    let short = marker("2026-01-02T00:00:00Z", None);
+    drop(start(dir.path(), None, &short).unwrap());
+    let written = std::fs::read(dir.path().join(NAME)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Marker>(&written[1..]).unwrap(),
+        short
+    );
+}
+
+#[test]
+fn a_previous_run_is_reported_and_kept_when_this_one_cannot_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = marker("2026-01-01T00:00:00Z", Some("boot"));
+    drop(start(dir.path(), None, &first).unwrap());
+    let left = std::fs::read(dir.path().join(NAME)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", "run_marker::tests::ending_child"])
+        .env("PHOENIX_TEST_ENDING_CHILD", "unwritten and reported")
+        .env("PHOENIX_TEST_ENDING_CHILD_DATA", dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("PREVIOUS Some(7)"), "{said}");
+    assert_eq!(std::fs::read(dir.path().join(NAME)).unwrap(), left);
 }

@@ -520,6 +520,7 @@ WHEN a thread panics
 THE SYSTEM SHALL write a backtrace to the structured log and, when one is configured, to the latest-fatal destination
 AND SHALL record the build version and commit, the executable's load address, its link identity where the platform provides one, and at most 64 innermost return addresses
 AND SHALL add function names only when the executable has them, and SHALL say when it does not or when the stack is too deep to name
+AND SHALL write what it has before it resolves any name, and the names afterwards
 AND SHALL bound the message and the backtrace it writes
 AND SHALL call the hook that was installed before it.
 
@@ -536,12 +537,16 @@ THE SYSTEM SHALL mark itself as running in one private file in its data director
 AND SHALL empty that mark only when a shutdown has finished, or when a stop signal ends the process before the server waits for one.
 
 WHEN a server starts and finds the mark of a run that is no longer running
-THE SYSTEM SHALL log one warning and show, with the deployment observations until Phoenix starts after a clean end, the version, commit, process and start time of that run, its last sign of life to about a minute, whether the host restarted since, and the paths of diagnostics written during that run
+THE SYSTEM SHALL, before it changes the mark, log one line and show, with the deployment observations until Phoenix starts after a clean end, the version, commit, process and start time of that run, its last recorded sign of life, whether the host restarted since, and the paths of diagnostics dated between that run's start and this one
+AND SHALL tell a run that was asked to stop and ended before its shutdown finished from one that nothing asked to stop, and warn only of the second
 AND SHALL report an unclean end without those details when the mark cannot be understood.
+
+WHEN a stop signal arrives
+THE SYSTEM SHALL record the request in the mark as the signal is delivered, without depending on the async runtime.
 
 THE SYSTEM SHALL treat a stop requested by SIGTERM, SIGINT or SIGHUP that finishes as a clean end, and a process that was killed, aborted, stopped by fatal authority loss, or failed to start as an unclean one. An invocation that does not serve SHALL neither read nor change the mark.
 
-THE SYSTEM SHALL NOT report a server that is still running as ended. Failure to read, lock or write the mark SHALL NOT change startup, shutdown or exit status.
+THE SYSTEM SHALL NOT report a server that is still running as ended. An error in reading, locking or writing the mark SHALL NOT change startup, shutdown or exit status.
 
 The contents of diagnostics SHALL NOT be read or shown. No history of runs is kept.
 

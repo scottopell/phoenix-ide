@@ -33,10 +33,20 @@ ends. Addresses are read from the unwinder into a fixed array; names come from
 
 - **Positive:** every way of dying looks the same to the next start, with no handler that has
   to run while dying.
-- **Negative:** a stop that a service manager ends by force, because it took too long, is
-  reported as unclean.
+- **Neutral:** a stop that a service manager ends by force is common, because a shutdown may
+  take longer than it allows. The signal handler records that a stop was requested, so such
+  an end is shown as a stop that did not finish, not as an unclean one. A run that crashes
+  while it stops is shown the same way.
 - **Negative:** in a released macOS executable the addresses can be named only with a symbol
   file of the same link, which is not kept.
-- **Negative:** the stop signals get a small handler until the server waits for them.
-- **Negative:** only the previous run is known, and only the latest fatal record is kept.
+- **Negative:** the stop signals keep a handler of this process below the runtime's own.
+- **Negative:** only the previous run is known, so a restart loop shows its last crash only,
+  and only the latest fatal record is kept.
+- **Negative:** a run that could not lock or write the mark leaves none, and says so in its log.
+  When it could not write, the older mark stays and is reported again.
+- **Negative:** a build from before this decision ignores the mark, so after a rollback and a
+  return the notice can be old. It shows the dates of the run it is about.
+- **Negative:** the last recorded sign of life is the start of the run when the health thread
+  did not start.
+- **Negative:** a file system that does not answer holds a startup or a shutdown at the mark.
 - **Neutral:** a clock that moved can place diagnostics outside the run that wrote them.

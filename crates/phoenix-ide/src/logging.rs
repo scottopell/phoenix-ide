@@ -49,26 +49,41 @@ pub(crate) fn process_log_config() -> &'static LogConfig {
 }
 
 thread_local! {
-    /// The backtrace the logging hook took, for the fatal hook it chains to.
-    static LOGGED_BACKTRACE: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    /// What the logging hook hands to the fatal hook it chains to, and gets back.
+    static TRACE: std::cell::Cell<Option<backtrace::Trace>> = const { std::cell::Cell::new(None) };
+    static NAMES: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }
+
+/// Counts fatal records, so that names are added only to the latest.
+static FATAL_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn install_fatal_diagnostic_hook() {
     process_log_config();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let trace = LOGGED_BACKTRACE
+        let trace = TRACE
             .try_with(std::cell::Cell::take)
             .ok()
             .flatten()
-            .unwrap_or_else(backtrace::capture);
+            .unwrap_or_else(backtrace::Trace::capture);
         let message = backtrace::Bounded::of(backtrace::MESSAGE_BYTES, info);
-        record_fatal_diagnostic(&format!("panic: {message}\n{trace}"));
+        let record = record_fatal_diagnostic(&format!("panic: {message}\n{}", trace.addresses));
         previous_hook(info);
+        let names = trace.names();
+        if FATAL_RECORDS.load(std::sync::atomic::Ordering::SeqCst) == record {
+            record_fatal_diagnostic(&format!("panic: {message}\n{}\n{names}", trace.addresses));
+        }
+        let _ = NAMES.try_with(|slot| slot.set(Some(names)));
     }));
 }
 
-pub(crate) fn record_fatal_diagnostic(message: &(impl std::fmt::Display + ?Sized)) {
+pub(crate) fn record_fatal_diagnostic(message: &(impl std::fmt::Display + ?Sized)) -> u64 {
+    let record = FATAL_RECORDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    write_fatal_record(message);
+    record
+}
+
+fn write_fatal_record(message: &(impl std::fmt::Display + ?Sized)) {
     let config = process_log_config();
     let Some(path) = config.fatal_file.as_deref() else {
         return;
@@ -867,16 +882,21 @@ fn install_panic_hook() {
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("Box<dyn Any>");
         let message = backtrace::Bounded::of(backtrace::MESSAGE_BYTES, &message);
-        let trace = backtrace::capture();
+        let trace = backtrace::Trace::capture();
         tracing::error!(
             panic.location = %location,
             panic.message = %message,
-            panic.backtrace = %trace,
+            panic.backtrace = %trace.addresses,
             "panic"
         );
-        let _ = LOGGED_BACKTRACE.try_with(|slot| slot.set(Some(trace)));
+        let _ = TRACE.try_with(|slot| slot.set(Some(trace)));
         default_hook(info);
-        let _ = LOGGED_BACKTRACE.try_with(std::cell::Cell::take);
+        // The fatal hook resolves them when it is installed, as it is in the server.
+        let trace = TRACE.try_with(std::cell::Cell::take).ok().flatten();
+        let names = NAMES.try_with(std::cell::Cell::take).ok().flatten();
+        if let Some(names) = names.or_else(|| trace.map(|trace| trace.names())) {
+            tracing::error!(panic.location = %location, panic.names = %names, "panic backtrace names");
+        }
     }));
 }
 

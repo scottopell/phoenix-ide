@@ -112,7 +112,7 @@ pub fn install_fatal_diagnostic_hook() {
 
 /// Preserve a fatal server error even when structured logging failed to start.
 pub fn record_fatal_diagnostic(error: &(impl std::fmt::Display + ?Sized)) {
-    logging::record_fatal_diagnostic(error);
+    let _ = logging::record_fatal_diagnostic(error);
 }
 
 /// Assemble the static deployment facts reported by `GET /api/deployment`.

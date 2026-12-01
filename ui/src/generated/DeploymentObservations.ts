@@ -3,6 +3,6 @@ import type { DiagnosticSinkObservation } from "./DiagnosticSinkObservation";
 import type { DiskSpaceMeasurementError } from "./DiskSpaceMeasurementError";
 import type { FailureObservation } from "./FailureObservation";
 import type { FilesystemSpaceObservation } from "./FilesystemSpaceObservation";
-import type { UncleanPreviousRun } from "./UncleanPreviousRun";
+import type { UnfinishedPreviousRun } from "./UnfinishedPreviousRun";
 
-export type DeploymentObservations = { observed_at: string, low_space_warning_bytes: number, filesystems: Array<FilesystemSpaceObservation>, measurement_errors: Array<DiskSpaceMeasurementError>, failures: Array<FailureObservation>, local_authority_failure_boundary: string | null, unclean_previous_run: UncleanPreviousRun | null, sinks: DiagnosticSinkObservation, };
+export type DeploymentObservations = { observed_at: string, low_space_warning_bytes: number, filesystems: Array<FilesystemSpaceObservation>, measurement_errors: Array<DiskSpaceMeasurementError>, failures: Array<FailureObservation>, local_authority_failure_boundary: string | null, unfinished_previous_run: UnfinishedPreviousRun | null, sinks: DiagnosticSinkObservation, };

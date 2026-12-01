@@ -135,7 +135,7 @@ fn image() -> Option<Image> {
     // The program headers follow the ELF header in every executable we link.
     const PROGRAM_HEADERS: usize = 64;
     // SAFETY: reads the auxiliary vector of this process.
-    let headers = unsafe { libc::getauxval(libc::AT_PHDR) } as usize;
+    let headers = usize::try_from(unsafe { libc::getauxval(libc::AT_PHDR) }).ok()?;
     let base = headers.checked_sub(PROGRAM_HEADERS)?;
     (headers != 0).then_some(Image { base, id: None })
 }
@@ -166,43 +166,62 @@ fn has_names(backtrace: &str) -> bool {
     named > unnamed
 }
 
-fn append_names(text: &mut String, backtrace: &dyn fmt::Display) {
-    let names = Bounded::of(NAMES_BYTES, backtrace);
-    if has_names(&names) {
-        text.push('\n');
-        text.push_str(&names);
-    } else {
-        text.push_str("\nnames unavailable in this binary");
+/// Where the thread was: written before anything is resolved.
+pub(super) struct Trace {
+    pub(super) addresses: String,
+    deep: bool,
+}
+
+impl Trace {
+    /// Addresses with what is needed to name them later.
+    pub(super) fn capture() -> Self {
+        let frames = walk();
+        let mut text = String::with_capacity(FRAMES * 22 + 256);
+        let _ = write!(
+            text,
+            "build {} {}",
+            env!("CARGO_PKG_VERSION"),
+            env!("PHOENIX_GIT_SHA")
+        );
+        if let Some(image) = image() {
+            let _ = write!(text, " base {:#x}", image.base);
+            if let Some(id) = image.id {
+                let _ = write!(text, " uuid {}", uuid::Uuid::from_bytes(id));
+            }
+        }
+        text.push_str("\nframes");
+        for address in frames.addresses.iter().take(frames.count) {
+            let _ = write!(text, " {address:#x}");
+        }
+        if frames.more {
+            text.push_str(" ...");
+        }
+        Self {
+            addresses: text,
+            deep: frames.more,
+        }
+    }
+
+    /// Function names, or why there are none. This can be slow: a local build
+    /// resolves them from its debug information.
+    pub(super) fn names(&self) -> String {
+        #[cfg(test)]
+        tests::before_names();
+        if self.deep {
+            // Capturing names stores every frame of the stack.
+            return "names omitted: deep stack".to_owned();
+        }
+        names(&std::backtrace::Backtrace::force_capture())
     }
 }
 
-/// Addresses with what is needed to name them later, then names if there are any.
-pub(super) fn capture() -> String {
-    let frames = walk();
-    let mut text = String::with_capacity(FRAMES * 22 + 256);
-    let _ = write!(
-        text,
-        "build {} {}",
-        env!("CARGO_PKG_VERSION"),
-        env!("PHOENIX_GIT_SHA")
-    );
-    if let Some(image) = image() {
-        let _ = write!(text, " base {:#x}", image.base);
-        if let Some(id) = image.id {
-            let _ = write!(text, " uuid {}", uuid::Uuid::from_bytes(id));
-        }
+fn names(backtrace: &dyn fmt::Display) -> String {
+    let names = Bounded::of(NAMES_BYTES, backtrace);
+    if has_names(&names) {
+        names
+    } else {
+        "names unavailable in this binary".to_owned()
     }
-    text.push_str("\nframes");
-    for address in frames.addresses.iter().take(frames.count) {
-        let _ = write!(text, " {address:#x}");
-    }
-    if frames.more {
-        // Capturing names stores every frame of the stack, so a deep one has none.
-        text.push_str(" ...\nnames omitted: deep stack");
-        return text;
-    }
-    append_names(&mut text, &std::backtrace::Backtrace::force_capture());
-    text
 }
 
 #[cfg(test)]
@@ -236,10 +255,9 @@ mod tests {
     #[test]
     fn names_stop_at_their_limit() {
         let long = format!("   0: {}\n", "n".repeat(2 * NAMES_BYTES));
-        let mut text = String::new();
-        append_names(&mut text, &long);
-        assert_eq!(text.len(), NAMES_BYTES + 1);
-        assert!(text.starts_with("\n   0: nnn"));
+        let text = names(&long);
+        assert_eq!(text.len(), NAMES_BYTES);
+        assert!(text.starts_with("   0: nnn"));
     }
 
     #[test]
@@ -259,7 +277,8 @@ mod tests {
     #[inline(never)]
     fn at_depth(depth: usize) -> String {
         if depth == 0 {
-            return capture();
+            let trace = Trace::capture();
+            return format!("{}\n{}", trace.addresses, trace.names());
         }
         std::hint::black_box(at_depth(std::hint::black_box(depth - 1)))
     }
@@ -278,7 +297,12 @@ mod tests {
 
     #[test]
     fn a_shallow_stack_has_addresses_inside_the_image_and_names() {
-        let text = std::thread::spawn(capture).join().unwrap();
+        let text = std::thread::spawn(|| {
+            let trace = Trace::capture();
+            format!("{}\n{}", trace.addresses, trace.names())
+        })
+        .join()
+        .unwrap();
         assert!(text.len() <= NAMES_BYTES + 4 * 1024);
         assert!(text.starts_with(concat!("build ", env!("CARGO_PKG_VERSION"), " ")));
         let hex = |word: &str| usize::from_str_radix(word.trim_start_matches("0x"), 16).unwrap();
@@ -298,13 +322,19 @@ mod tests {
             .map(hex)
             .collect();
         assert!(frames.len() > 2, "{text}");
-        let here = capture as fn() -> String as usize;
+        let here = Trace::capture as fn() -> Trace as usize;
         assert!(here > base);
         assert!(
             frames.iter().any(|frame| frame.abs_diff(here) < 64 * 1024),
             "{text}"
         );
-        assert!(text.contains("backtrace::capture"), "{text}");
+        assert!(
+            text.contains("Trace::capture")
+                || text.contains("Trace>::capture")
+                || text.contains("Trace::names")
+                || text.contains("Trace>::names"),
+            "{text}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -323,6 +353,48 @@ mod tests {
     fn down(depth: usize) -> usize {
         assert!(std::hint::black_box(depth) > 0, "bottom");
         std::hint::black_box(down(depth - 1)) + 1
+    }
+
+    /// Holds the named child where names would be resolved.
+    pub(super) fn before_names() {
+        if std::env::var_os("PHOENIX_TEST_PANICKING_CHILD").is_some_and(|kind| kind == "stuck") {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_known_is_written_before_names_are_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, fatal) = (dir.path().join("a.log"), dir.path().join("fatal"));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "logging::backtrace::tests::panicking_child",
+            ])
+            .env("PHOENIX_TEST_PANICKING_CHILD", "stuck")
+            .env("PHOENIX_LOG_FILE", &log)
+            .env("PHOENIX_FATAL_LOG_FILE", &fatal)
+            .env("PHOENIX_LOG_STDOUT", "false")
+            .env("PHOENIX_TRACE_EXPORTER", "none")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let written = |path: &std::path::Path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|text| text.contains("a plain panic") && text.contains("frames 0x"))
+        };
+        while !(written(&log) && written(&fatal)) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let both = (written(&log), written(&fatal));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(both, (true, true));
     }
 
     /// The process that `a_panic_is_recorded_...` starts. Does nothing otherwise.
@@ -419,6 +491,18 @@ mod tests {
                 "{kind}: {line}"
             );
             assert!(logged.contains("\nframes 0x"), "{kind}: {logged}");
+            let named = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .find(|line| line.contains("panic.names"))
+                .unwrap_or_else(|| panic!("{kind}: no names were logged"))
+                .to_owned();
+            let named = serde_json::from_str::<serde_json::Value>(&named).unwrap();
+            let named = named["fields"]["panic.names"].as_str().unwrap();
+            assert!(recorded.contains(named), "{kind}: {recorded}");
+            if kind == "plain" {
+                assert!(named.contains("panicking_child"), "{named}");
+            }
             assert!(
                 line.len() < 64 * 1024 && recorded.len() < 24 * 1024,
                 "{kind}"

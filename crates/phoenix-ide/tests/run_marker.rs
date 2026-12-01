@@ -2,7 +2,7 @@
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -193,8 +193,9 @@ fn a_killed_or_aborted_server_is_reported_by_the_next_one_only() {
         assert!(warning.contains("WARN"), "{warning}");
         assert!(warning.contains(&pid.to_string()), "{warning}");
         let shown = observations(port);
-        let shown = &shown["unclean_previous_run"];
+        let shown = &shown["unfinished_previous_run"];
         assert_eq!(shown["run"]["pid"], pid);
+        assert_eq!(shown["end"], "unclean");
         assert_eq!(shown["run"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(shown["host_restart"], "not_restarted");
         second.end_with(Signal::SIGTERM);
@@ -202,7 +203,7 @@ fn a_killed_or_aborted_server_is_reported_by_the_next_one_only() {
         let port = free_port();
         let third = Server::spawn(home.command(port)).listening();
         assert!(!third.said(UNCLEAN));
-        assert!(observations(port)["unclean_previous_run"].is_null());
+        assert!(observations(port)["unfinished_previous_run"].is_null());
     }
 }
 
@@ -217,6 +218,56 @@ fn observations(port: u16) -> serde_json::Value {
         .await
         .unwrap()
     })
+}
+
+#[test]
+fn a_requested_stop_that_overruns_is_told_apart_from_an_unclean_end() {
+    for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        let home = Home::new();
+        let port = free_port();
+        let first = Server::spawn(home.command(port)).listening();
+        // A request that never finishes keeps the shutdown waiting. The server asks
+        // for the rest of it once it is in flight.
+        let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        held.set_read_timeout(Some(BOUND)).unwrap();
+        held.write_all(
+            b"POST /api/conversations/new HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+              Content-Type: application/json\r\nContent-Length: 100\r\n\
+              Expect: 100-continue\r\n\r\n",
+        )
+        .unwrap();
+        let mut reply = [0_u8; 12];
+        held.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 100");
+        let pid = first.child.id();
+        let deadline = Instant::now() + BOUND;
+        first.signal(signal);
+        while !home.marker_text().starts_with('S') {
+            assert!(Instant::now() < deadline, "{signal} was not recorded");
+            std::thread::yield_now();
+        }
+        let said = first.end_with(Signal::SIGKILL);
+        assert!(
+            !said
+                .iter()
+                .any(|line| line.contains("Graceful shutdown complete")),
+            "the stop finished: nothing was tested"
+        );
+
+        let port = free_port();
+        let second = Server::spawn(home.command(port)).listening();
+        assert!(!second.said(UNCLEAN), "{signal}");
+        let line = second
+            .seen
+            .iter()
+            .find(|line| line.contains("did not finish in time"))
+            .unwrap_or_else(|| panic!("{signal} was not reported"));
+        assert!(line.contains("INFO"), "{line}");
+        let shown = observations(port);
+        let shown = &shown["unfinished_previous_run"];
+        assert_eq!(shown["end"], "requested_stop_unfinished");
+        assert_eq!(shown["run"]["pid"], pid);
+    }
 }
 
 #[test]

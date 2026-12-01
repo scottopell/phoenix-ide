@@ -266,6 +266,7 @@ pub async fn shutdown_signal() {
     #[cfg(not(test))]
     let received = signals.await;
 
+    crate::run_marker::stop_requested();
     handle_shutdown_signal(received, activation());
 }
 

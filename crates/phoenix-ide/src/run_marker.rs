@@ -2,8 +2,10 @@
 //!
 //! One file in the data directory holds the running server's identity and is
 //! emptied when a shutdown finishes. Text found at startup is a run that did not.
-//! The file's lock tells an unclean end from a server that is still running.
-//! Nothing here can stop a startup or a shutdown.
+//! Its first byte says whether a stop had been requested. The file's lock tells a
+//! run that ended from a server that is still running. An error here changes
+//! neither a startup nor a shutdown; a file system that does not answer holds
+//! both, as it does for every other file they use.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,8 @@ use std::time::SystemTime;
 const NAME: &str = "run-marker.json";
 const MAX_BYTES: u64 = 4 * 1024;
 const MAX_EVIDENCE: usize = 8;
+const RUNNING: u8 = b'R';
+const STOPPING: u8 = b'S';
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Marker {
@@ -41,34 +45,45 @@ pub enum HostRestart {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct UncleanRunIdentity {
+pub struct UnfinishedRunIdentity {
     pub pid: u32,
     pub version: String,
     pub git_sha: String,
     pub started_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub enum UnfinishedRunEnd {
+    /// Nothing asked it to stop.
+    Unclean,
+    /// It was asked to stop and ended before its shutdown finished.
+    RequestedStopUnfinished,
+}
+
 /// The run before this one did not finish a shutdown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct UncleanPreviousRun {
+pub struct UnfinishedPreviousRun {
+    pub end: UnfinishedRunEnd,
     /// `None` when the marker could not be understood.
-    pub run: Option<UncleanRunIdentity>,
-    /// Accurate to about a minute.
+    pub run: Option<UnfinishedRunIdentity>,
+    /// Refreshed about once a minute while the health thread runs.
     pub last_sign_of_life: Option<DateTime<Utc>>,
     pub host_restart: HostRestart,
-    /// Diagnostics written during that run.
+    /// Diagnostics dated between that run's start and this one.
     pub evidence_paths: Vec<String>,
 }
 
 static MARKER: Mutex<Option<File>> = Mutex::new(None);
-static PREVIOUS: OnceLock<UncleanPreviousRun> = OnceLock::new();
-/// The marker to empty when a stop signal ends the process at once, if there is one.
-static EARLY: AtomicI32 = AtomicI32::new(-1);
+static PREVIOUS: OnceLock<UnfinishedPreviousRun> = OnceLock::new();
+/// The marker, for the signal handler. Its file is never closed.
+static DESCRIPTOR: AtomicI32 = AtomicI32::new(-1);
 /// Whether stop signals now run the shutdown that clears the marker.
 static AWAITED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn previous() -> Option<UncleanPreviousRun> {
+pub(crate) fn previous() -> Option<UnfinishedPreviousRun> {
     PREVIOUS.get().cloned()
 }
 
@@ -81,22 +96,34 @@ pub(crate) fn begin(data_dir: &Path, fatal_log: Option<&Path>, started_at: DateT
         boot: phoenix_browser::boot_identity(),
         started_at,
     };
-    if let Err(error) = open(data_dir).and_then(|mut file| {
-        let previous = take_previous(&mut file, data_dir, fatal_log, &marker)?;
-        // Before the marker is written, so that a stop never leaves it behind.
-        EARLY.store(file.as_raw_fd(), Ordering::SeqCst);
-        catch_early_stop_signals();
-        // The descriptor must not outlive the file in the handler.
-        write(&mut file, &marker).inspect_err(|_| EARLY.store(-1, Ordering::SeqCst))?;
-        if let Some(previous) = previous {
+    let mut file = match open(data_dir) {
+        Ok(file) => file,
+        Err(error) => return unavailable(&error),
+    };
+    // Reported first: what the previous run left must not depend on a write.
+    match take_previous(&mut file, data_dir, fatal_log, &marker) {
+        Ok(Some(previous)) => {
             report(&previous);
             let _ = PREVIOUS.set(previous);
         }
-        *lock() = Some(file);
-        Ok(())
-    }) {
-        tracing::warn!(kind = ?error.kind(), "run marker unavailable; an unclean end of this run will not be noticed");
+        Ok(None) => {}
+        Err(error) => return unavailable(&error),
     }
+    // Before the marker is written, so that a stop never leaves it behind.
+    DESCRIPTOR.store(file.as_raw_fd(), Ordering::SeqCst);
+    catch_stop_signals();
+    if let Err(error) = write(&mut file, &marker) {
+        DESCRIPTOR.store(-1, Ordering::SeqCst);
+        unavailable(&error);
+        // A handler may be using the descriptor: it must not become another file's.
+        std::mem::forget(file);
+        return;
+    }
+    *lock() = Some(file);
+}
+
+fn unavailable(error: &std::io::Error) {
+    tracing::warn!(kind = ?error.kind(), "run marker unavailable; an unclean end of this run will not be noticed");
 }
 
 /// The last sign of life, for a run that ends without finishing a shutdown.
@@ -108,12 +135,28 @@ pub(crate) fn touch() {
     }
 }
 
+/// A stop was requested. The signal handler has said so already, except for a
+/// signal whose handler was not ours to replace.
+pub(crate) fn stop_requested() {
+    mark(DESCRIPTOR.load(Ordering::SeqCst), STOPPING);
+}
+
+fn mark(descriptor: libc::c_int, state: u8) {
+    if descriptor >= 0 {
+        // SAFETY: async-signal-safe, writes one byte of a live local, and the
+        // descriptor stays the marker's.
+        unsafe { libc::pwrite(descriptor, (&raw const state).cast(), 1, 0) };
+    }
+}
+
 /// The shutdown finished. Emptied in place: the lock belongs to this file.
 pub(crate) fn finish() {
     let Some(file) = lock().take() else { return };
+    DESCRIPTOR.store(-1, Ordering::SeqCst);
     if let Err(error) = file.set_len(0).and_then(|()| file.sync_all()) {
-        tracing::warn!(kind = ?error.kind(), "run marker not cleared; the next start will report an unclean end");
+        tracing::warn!(kind = ?error.kind(), "run marker not cleared; the next start will report an unfinished end");
     }
+    std::mem::forget(file);
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Option<File>> {
@@ -145,29 +188,48 @@ fn take_previous(
     data_dir: &Path,
     fatal_log: Option<&Path>,
     marker: &Marker,
-) -> std::io::Result<Option<UncleanPreviousRun>> {
+) -> std::io::Result<Option<UnfinishedPreviousRun>> {
     let last_sign_of_life = file.metadata()?.modified().ok();
     let mut text = Vec::new();
     std::io::Read::by_ref(file)
         .take(MAX_BYTES)
         .read_to_end(&mut text)?;
-    Ok((!text.is_empty()).then(|| unclean(&text, last_sign_of_life, data_dir, fatal_log, marker)))
+    // A signal that arrived while a shutdown finished leaves its byte alone.
+    let Some((state, text)) = text.split_first().filter(|(_, text)| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let end = if *state == STOPPING {
+        UnfinishedRunEnd::RequestedStopUnfinished
+    } else {
+        UnfinishedRunEnd::Unclean
+    };
+    Ok(Some(unfinished(
+        end,
+        text,
+        last_sign_of_life,
+        data_dir,
+        fatal_log,
+        marker,
+    )))
 }
 
 fn write(file: &mut File, marker: &Marker) -> std::io::Result<()> {
-    file.set_len(0)?;
+    let mut text = vec![RUNNING];
+    serde_json::to_writer(&mut text, marker)?;
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&serde_json::to_vec(marker)?)?;
+    file.write_all(&text)?;
+    file.set_len(text.len() as u64)?;
     file.sync_all()
 }
 
-fn unclean(
+fn unfinished(
+    end: UnfinishedRunEnd,
     text: &[u8],
     last_sign_of_life: Option<SystemTime>,
     data_dir: &Path,
     fatal_log: Option<&Path>,
     now: &Marker,
-) -> UncleanPreviousRun {
+) -> UnfinishedPreviousRun {
     let before: Option<Marker> = serde_json::from_slice(text).ok();
     let boot = before.as_ref().and_then(|before| before.boot.as_ref());
     let host_restart = match (boot, now.boot.as_ref()) {
@@ -178,8 +240,9 @@ fn unclean(
     let evidence_paths = before.as_ref().map_or_else(Vec::new, |before| {
         evidence(data_dir, fatal_log, before.started_at, now.started_at)
     });
-    UncleanPreviousRun {
-        run: before.map(|before| UncleanRunIdentity {
+    UnfinishedPreviousRun {
+        end,
+        run: before.map(|before| UnfinishedRunIdentity {
             pid: before.pid,
             version: before.version,
             git_sha: before.git_sha,
@@ -223,25 +286,38 @@ fn evidence(
         .collect()
 }
 
-fn report(previous: &UncleanPreviousRun) {
+fn report(previous: &UnfinishedPreviousRun) {
     let run = previous.run.as_ref();
-    tracing::warn!(
-        previous_pid = run.map(|run| run.pid),
-        previous_version = run.map(|run| run.version.as_str()),
-        previous_git_sha = run.map(|run| run.git_sha.as_str()),
-        previous_started_at = run.map(|run| run.started_at.to_rfc3339()),
-        last_sign_of_life = previous.last_sign_of_life.map(|time| time.to_rfc3339()),
-        host_restart = ?previous.host_restart,
-        evidence = ?previous.evidence_paths,
-        "the previous run ended uncleanly"
-    );
+    macro_rules! line {
+        ($level:ident, $message:literal) => {
+            tracing::$level!(
+                previous_pid = run.map(|run| run.pid),
+                previous_version = run.map(|run| run.version.as_str()),
+                previous_git_sha = run.map(|run| run.git_sha.as_str()),
+                previous_started_at = run.map(|run| run.started_at.to_rfc3339()),
+                last_sign_of_life = previous.last_sign_of_life.map(|time| time.to_rfc3339()),
+                host_restart = ?previous.host_restart,
+                evidence = ?previous.evidence_paths,
+                $message
+            )
+        };
+    }
+    match previous.end {
+        UnfinishedRunEnd::Unclean => line!(warn, "the previous run ended uncleanly"),
+        UnfinishedRunEnd::RequestedStopUnfinished => line!(
+            info,
+            "a requested stop of the previous run did not finish in time"
+        ),
+    }
 }
 
 const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
-/// Until the server waits for stop signals, one ends the process at once. That is
-/// a requested stop too, so it empties the marker on its way out.
-fn catch_early_stop_signals() {
+/// Until the server waits for stop signals, one ends the process at once: that is a
+/// requested stop too, so it empties the marker on its way out. Afterwards the
+/// runtime calls this handler before its own, and it records the request, which a
+/// process that is then killed could no longer do.
+fn catch_stop_signals() {
     for signal in STOP_SIGNALS {
         // SAFETY: the handler only makes async-signal-safe calls. A signal that was
         // ignored when this process began stays ignored.
@@ -253,7 +329,7 @@ fn catch_early_stop_signals() {
                 continue;
             }
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = early_stop as extern "C" fn(libc::c_int) as usize;
+            action.sa_sigaction = on_stop as extern "C" fn(libc::c_int) as usize;
             action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&raw mut action.sa_mask);
             libc::sigaction(signal, &raw const action, std::ptr::null_mut());
@@ -261,27 +337,42 @@ fn catch_early_stop_signals() {
     }
 }
 
-extern "C" fn early_stop(signal: libc::c_int) {
-    if AWAITED.load(Ordering::SeqCst) {
-        return;
-    }
-    let descriptor = EARLY.swap(-1, Ordering::SeqCst);
-    // SAFETY: each call is async-signal-safe, and the marker stays open until
-    // `finish`, which runs only after `stop_signals_are_awaited`.
+extern "C" fn on_stop(signal: libc::c_int) {
+    // SAFETY: each call is async-signal-safe, the marker's file is never closed, and
+    // the interrupted code gets its `errno` back.
     unsafe {
-        if descriptor >= 0 {
-            libc::ftruncate(descriptor, 0);
+        let errno = errno_location();
+        let before = *errno;
+        if AWAITED.load(Ordering::SeqCst) {
+            mark(DESCRIPTOR.load(Ordering::SeqCst), STOPPING);
+        } else {
+            let descriptor = DESCRIPTOR.swap(-1, Ordering::SeqCst);
+            if descriptor >= 0 {
+                libc::ftruncate(descriptor, 0);
+            }
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
         }
-        libc::signal(signal, libc::SIG_DFL);
-        libc::raise(signal);
+        *errno = before;
+    }
+}
+
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: both return this thread's own location.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        libc::__errno_location()
     }
 }
 
 /// The server now waits for stop signals, which run the shutdown that clears the
-/// marker. Their runtime calls the handlers installed before it, which do nothing.
+/// marker.
 pub(crate) fn stop_signals_are_awaited() {
     AWAITED.store(true, Ordering::SeqCst);
-    EARLY.store(-1, Ordering::SeqCst);
 }
 
 #[cfg(test)]

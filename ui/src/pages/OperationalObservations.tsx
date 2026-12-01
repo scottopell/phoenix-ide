@@ -3,7 +3,7 @@ import { api } from '../api';
 import { formatGitShaForDisplay } from '../utils';
 import type { DeploymentObservations } from '../generated/DeploymentObservations';
 import type { FailureBoundary } from '../generated/FailureBoundary';
-import type { UncleanPreviousRun } from '../generated/UncleanPreviousRun';
+import type { UnfinishedPreviousRun } from '../generated/UnfinishedPreviousRun';
 
 const LABELS: Record<FailureBoundary, string> = {
   ordinary_tool_settlement: 'Required tool settlement',
@@ -39,24 +39,25 @@ function configured(boundary: FailureBoundary, sinks: DeploymentObservations['si
   }
 }
 
-const HOST_RESTART: Record<UncleanPreviousRun['host_restart'], string> = {
+const HOST_RESTART: Record<UnfinishedPreviousRun['host_restart'], string> = {
   restarted: 'The machine has restarted since.',
   not_restarted: 'The machine has not restarted since.',
   unknown: 'Whether the machine restarted since is unknown.',
 };
 
-function PreviousRun({ previous }: { previous: UncleanPreviousRun }) {
+function PreviousRun({ previous }: { previous: UnfinishedPreviousRun }) {
   const { run, last_sign_of_life: lastSign, evidence_paths: evidence } = previous;
+  const unclean = previous.end === 'unclean';
   return (
-    <div role="status" className="settings-section__error">
-      <strong>The previous run ended uncleanly.</strong>{' '}
+    <div role="status" className={unclean ? 'settings-section__error' : 'settings-section__hint'}>
+      <strong>{unclean ? 'The previous run ended uncleanly.' : 'A requested stop of the previous run did not finish in time.'}</strong>{' '}
       {run
         ? <>Version {run.version} (<code>{formatGitShaForDisplay(run.git_sha)}</code>, pid {run.pid}), started {new Date(run.started_at).toLocaleString()}. </>
         : <>Its details could not be read. </>}
-      {lastSign && <>Last sign of life about {new Date(lastSign).toLocaleString()}. </>}
+      {lastSign && <>Last recorded sign of life: {new Date(lastSign).toLocaleString()}. </>}
       {HOST_RESTART[previous.host_restart]}
       {evidence.length > 0 && <ul className="deploy-space-locations">
-        {evidence.map((path) => <li key={path}>Written during that run: <code>{path}</code></li>)}
+        {evidence.map((path) => <li key={path}>Dated between that run’s start and this one: <code>{path}</code></li>)}
       </ul>}
       <p className="settings-section__hint">Shown until Phoenix starts after a clean stop.</p>
     </div>
@@ -98,7 +99,7 @@ export function OperationalObservations() {
       {sample && (
         <>
           <p className="settings-section__hint">{error ? 'Stale' : loading ? 'Refreshing' : 'Observed'} at {new Date(sample.observed_at).toLocaleString()}</p>
-          {sample.unclean_previous_run && <PreviousRun previous={sample.unclean_previous_run} />}
+          {sample.unfinished_previous_run && <PreviousRun previous={sample.unfinished_previous_run} />}
           <p className="settings-section__hint">Low-space warning threshold: {(sample.low_space_warning_bytes / 1024 ** 3).toFixed(2)} GiB.</p>
           {sample.filesystems.map((filesystem) => (
             <div className="deploy-space-observation" key={filesystem.locations.map((location) => location.path).join('|')}>

@@ -26,7 +26,7 @@ function sample(overrides: Partial<DeploymentObservations> = {}): DeploymentObse
       { boundary: 'trace_export', count: 0, last_observed_at: null },
     ],
     local_authority_failure_boundary: null,
-    unclean_previous_run: null,
+    unfinished_previous_run: null,
     sinks: { structured_queue_drops: 3, trace_failure_coverage: 'otlp_export_results', stdout_configured: true, structured_file_configured: true, fatal_diagnostic_configured: false },
     ...overrides,
   };
@@ -60,7 +60,8 @@ describe('operational observations', () => {
     ['not_restarted', /The machine has not restarted since/],
     ['unknown', /Whether the machine restarted since is unknown/],
   ] as const)('shows what is known of a run that ended uncleanly (%s)', async (hostRestart, text) => {
-    observe.mockResolvedValue(sample({ unclean_previous_run: {
+    observe.mockResolvedValue(sample({ unfinished_previous_run: {
+      end: 'unclean',
       run: { pid: 4321, version: '1.2.3', git_sha: '0123456789abcdef0123456789abcdef01234567', started_at: '2026-11-05T08:00:00Z' },
       last_sign_of_life: '2026-11-05T09:59:00Z',
       host_restart: hostRestart,
@@ -70,20 +71,34 @@ describe('operational observations', () => {
     const notice = await screen.findByRole('status');
     expect(notice).toHaveTextContent('The previous run ended uncleanly.');
     expect(notice).toHaveTextContent(/Version 1\.2\.3 .*pid 4321/);
-    expect(notice).toHaveTextContent(/Last sign of life about/);
+    expect(notice).toHaveTextContent(/Last recorded sign of life:/);
     expect(notice).toHaveTextContent(text);
     expect(screen.getByText('/server/fatal.log')).toBeInTheDocument();
     expect(screen.getByText('/server/pool-flight-record/record.1.json')).toBeInTheDocument();
   });
 
+  it('does not call a requested stop that overran an unclean end', async () => {
+    observe.mockResolvedValue(sample({ unfinished_previous_run: {
+      end: 'requested_stop_unfinished',
+      run: { pid: 4321, version: '1.2.3', git_sha: '0123456789abcdef0123456789abcdef01234567', started_at: '2026-11-05T08:00:00Z' },
+      last_sign_of_life: '2026-11-05T09:59:00Z', host_restart: 'not_restarted', evidence_paths: [],
+    } }));
+    render(<OperationalObservations />);
+    const notice = await screen.findByRole('status');
+    expect(notice).toHaveTextContent('A requested stop of the previous run did not finish in time.');
+    expect(notice).not.toHaveTextContent('uncleanly');
+    expect(notice).not.toHaveClass('settings-section__error');
+  });
+
   it('shows an unclean end whose details could not be read', async () => {
-    observe.mockResolvedValue(sample({ unclean_previous_run: {
+    observe.mockResolvedValue(sample({ unfinished_previous_run: {
+      end: 'unclean',
       run: null, last_sign_of_life: null, host_restart: 'unknown', evidence_paths: [],
     } }));
     render(<OperationalObservations />);
     const notice = await screen.findByRole('status');
     expect(notice).toHaveTextContent('Its details could not be read.');
-    expect(notice).not.toHaveTextContent('Last sign of life');
+    expect(notice).not.toHaveTextContent('Last recorded sign');
     expect(notice.querySelector('ul')).toBeNull();
   });
 
