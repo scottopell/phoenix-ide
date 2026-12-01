@@ -12,6 +12,7 @@ import {
   useProductConversationList,
 } from '../conversation/productConversationList';
 import { EmberEntry } from './EmberEntry';
+import { ListRefreshNotice } from './ListRefreshNotice';
 import { productConversationPresentationIndicator } from './ConversationList.presentation';
 import { ProductConversationActionDialogs } from './ProductConversationActionDialogs';
 import {
@@ -101,7 +102,6 @@ export function Sidebar({
   const [showArchived, setShowArchived] = useState(false);
   const productList = useProductConversationList();
   const productConversations = productList.rows;
-  const productConversationsError = productList.error;
   const productListAvailable = productList.fresh || productList.fromCache;
   const listAvailability = productListAvailable
     ? 'available'
@@ -205,6 +205,10 @@ export function Sidebar({
   const activeIsClosed = activeSlug !== null && (
     archivedProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
     || activeProductSnapshot?.ordinary_lifecycle === 'history'
+    // The reveal below also trusts the row-level list when nothing above places the route.
+    || (activeProductSnapshot === null
+      && !openProductConversations.some((row) => productRowMatchesRoute(row, activeProductRouteIdentity))
+      && archivedConversations.some((c) => matchesRouteSegment(c, activeSlug)))
   );
   // A revealed History asks for closed rows only while the route that revealed it is shown.
   useProductConversationHistory(showArchived && !collapsed && (!historyRevealed || activeIsClosed));
@@ -390,18 +394,7 @@ export function Sidebar({
           <span className="sidebar-lifecycle-count">{scopedArchivedCount ?? '…'}</span>
         </button>
       </div>
-      {productConversationsError && (
-        <div className="sidebar-refresh-error" role="status">
-          <span>{showArchived && !productList.historyLoaded
-            ? 'Unable to load closed conversations'
-            : productList.fromCache
-            ? 'Showing cached conversations'
-            : productList.fresh
-              ? 'Showing last loaded conversations'
-              : 'Unable to load conversations'}</span>
-          <button type="button" onClick={() => void refreshProductConversationList()}>Retry</button>
-        </div>
-      )}
+      <ListRefreshNotice list={productList} showsHistory={showArchived} />
       <LocalServicesPanel />
       <div className="sidebar-list">
         <ConversationList
