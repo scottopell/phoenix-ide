@@ -134,7 +134,7 @@ fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32
     };
     // By the definition they are in, or `None` for the body.
     let mut references: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
-    let mut open: Vec<usize> = Vec::new();
+    let mut open: Vec<Option<usize>> = Vec::new();
     let mut defined: HashSet<usize> = HashSet::new();
     // Open containers, the document included.
     let mut depth = 1;
@@ -143,10 +143,10 @@ fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 depth += 1;
                 let id = id(label);
-                if depth <= MAX_DEPTH + 1 {
-                    defined.insert(id);
-                }
-                open.push(id);
+                // A later definition of a label is hidden when the label is
+                // referred to, and what is hidden refers to nothing.
+                let first = depth <= MAX_DEPTH + 1 && defined.insert(id);
+                open.push(first.then_some(id));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
                 depth -= 1;
@@ -154,10 +154,14 @@ fn number_footnotes(events: &[(Event<'_>, Range<usize>)]) -> HashMap<String, u32
             }
             Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => depth += 1,
             Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => depth -= 1,
-            Event::FootnoteReference(label) if depth <= MAX_DEPTH + 1 => references
-                .entry(open.last().copied())
-                .or_default()
-                .push(id(label)),
+            Event::FootnoteReference(label)
+                if depth <= MAX_DEPTH + 1 && open.last() != Some(&None) =>
+            {
+                references
+                    .entry(open.last().copied().flatten())
+                    .or_default()
+                    .push(id(label));
+            }
             Event::FootnoteReference(_)
             | Event::Start(_)
             | Event::End(_)
