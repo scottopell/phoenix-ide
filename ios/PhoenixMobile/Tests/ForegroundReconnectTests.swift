@@ -31,6 +31,10 @@ final class ForegroundReconnectTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
     }
 
+    /// A stream that is silent for 45 s is connected anew by itself, so what something
+    /// else is to bring about must be seen before that.
+    private let beforeIdle = 30.0
+
     @discardableResult
     private func eventually(
         _ what: String, within seconds: Double = 60, file: StaticString = #filePath, line: UInt = #line,
@@ -100,7 +104,7 @@ final class ForegroundReconnectTests: XCTestCase {
         server.listStatus = "404 Not Found"
         server.answersEvents = true
         model.foregrounded()
-        await eventually("list") { self.server.count("GET /api/product-conversations/events") == 1 && self.server.log.contains("GET /api/product-conversations") }
+        await eventually("list", within: beforeIdle) { self.server.count("GET /api/product-conversations/events") == 1 && self.server.log.contains("GET /api/product-conversations") }
         server.listStatus = "200 OK"
         await eventually("sent") { self.server.count("/chat") > 0 }
     }
@@ -165,7 +169,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.foregrounded()
         await eventually("another after a return") { lists() == 2 }
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("another after a move") { lists() == 3 }
+        await eventually("another after a move", within: beforeIdle) { lists() == 3 }
     }
 
     /// The system can report a path without naming an interface.
@@ -176,7 +180,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.connectivity.setInterfaceForTesting("en0")
         await settle(0.2)
         model.connectivity.setInterfaceForTesting(nil)
-        await eventually("new stream") { self.server.count("/stream") == 1 }
+        await eventually("new stream", within: beforeIdle) { self.server.count("/stream") == 1 }
         await eventually("live") { session.showsLatest }
     }
 
@@ -191,7 +195,7 @@ final class ForegroundReconnectTests: XCTestCase {
         await settle()
         XCTAssertEqual(server.count("/stream"), 0)
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("new stream") { self.server.count("/stream") == 1 }
+        await eventually("new stream", within: beforeIdle) { self.server.count("/stream") == 1 }
         await eventually("live") { session.showsLatest }
     }
 
@@ -236,7 +240,7 @@ final class ForegroundReconnectTests: XCTestCase {
         // Waiting when the move comes, and added after it.
         _ = await session.outbox.enqueue(text: "waiting")
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("list") { self.server.log.contains("GET /api/product-conversations") }
+        await eventually("list", within: beforeIdle) { self.server.log.contains("GET /api/product-conversations") }
         _ = await session.outbox.enqueue(text: "held")
         session.drainOutbox()
         await settle(1)
@@ -323,7 +327,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.foregrounded()
         await eventually("stuck") { self.server.count("/stream") == 1 }
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("live after a move") { session.showsLatest }
+        await eventually("live after a move", within: beforeIdle) { session.showsLatest }
     }
 }
 
