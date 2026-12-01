@@ -882,6 +882,10 @@ AND SHALL refuse it when its version, bundle identifier, SDK, export-compliance 
 
 THE SYSTEM SHALL offer a validate mode that archives, signs and exports without uploading
 
+WHEN the local release command builds a commit
+THE SYSTEM SHALL apply the hosted gate, build from a new checkout of that commit, run the unit and fixture UI tests before archiving, and require the commit to still be the head of `main` before signing
+AND keep the archive, with the command that goes on from it, when signing or uploading fails
+
 Uploaded builds SHALL be restricted to internal testing.
 
 **Rationale:** The app holds the server password and messages that exist nowhere
@@ -893,13 +897,21 @@ install over the previous one.
 ### REQ-IOS-023: Unread Conversations and Mark Unread
 
 WHEN the native conversation list refreshes
-THE SYSTEM SHALL show the server's read state for each conversation row and for the Ember entry, distinguishing new activity from an explicit unread mark
+THE SYSTEM SHALL show the server's read state for each open conversation row and for the Ember entry, distinguishing new activity from an explicit unread mark
 
 WHILE the user views a conversation with the app active
-THE SYSTEM SHALL acknowledge it on open and observe new messages as they arrive, using the shared read contract of `specs/conversation-ui/requirements.md` REQ-CONV-027
+THE SYSTEM SHALL acknowledge it when it is first shown current and on screen, and again when a notification tap opens it, whether it is shown or covered, and observe new messages as they arrive, using the shared read contract of `specs/conversation-ui/requirements.md` REQ-CONV-027
+AND SHALL request an advance only while the transcript is on screen and its stream has delivered the server's snapshot, and only after a list response requested for that advance named its row as the conversation's newest
+AND SHALL NOT retry an acknowledgement that was attempted and did not succeed, because a retry could clear an unread mark made since
 
-WHEN the user swipes a conversation row, or long-presses the Ember entry
+The read request names no message, so the server advances through the latest message it has on arrival. Output that arrives within the round trip after that list response, or that the client has not yet drawn, can be marked read.
+
+WHEN the user swipes an open conversation row, or long-presses the Ember entry
 THE SYSTEM SHALL offer to mark it unread or read
+
+WHEN a conversation row is closed
+THE SYSTEM SHALL show it as read whatever read state the server has for it
+AND SHALL NOT offer to mark it unread or read
 
 Read-state changes SHALL be online-only operations. The cached offline list SHALL NOT show read state rather than show a stale one.
 

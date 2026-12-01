@@ -103,6 +103,7 @@ describe('Sidebar — ProductConversation navigation', () => {
         makeProductConversation('pc-open', { canonical_root: { transcript_row_id: 'root-open', slug: 'root-open', title: 'Open Root' } }),
         makeProductConversation('pc-archived', { lifecycle: { state: 'history' }, canonical_root: { transcript_row_id: 'root-archived', slug: 'root-archived', title: 'Archived Root' } }),
       ],
+      coordinator: null, history_count: 1,
     });
   });
 
@@ -192,7 +193,7 @@ describe('Sidebar — ProductConversation navigation', () => {
   });
 
   it('keeps an uncached empty list in loading state across route changes until the first snapshot succeeds', async () => {
-    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null }) => void;
+    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }) => void;
     apiMock.listProductConversations.mockReturnValueOnce(new Promise((resolve) => { resolveList = resolve; }));
     function RouteHarness() {
       const { pathname } = useLocation();
@@ -223,7 +224,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(signal.aborted).toBe(false);
 
     await act(async () => {
-      resolveList({ product_conversations: [], coordinator: null });
+      resolveList({ product_conversations: [], coordinator: null, history_count: 0 });
     });
     expect(getByRole('button', { name: 'Open 0' })).toBeInTheDocument();
     expect(getByRole('list', { name: '' })).toHaveTextContent('No Open conversations');
@@ -233,7 +234,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     { label: 'empty', rows: [] },
     { label: 'nonempty', rows: [makeProductConversation('pc-recovered')] },
   ])('shows an initial failure and retries to a successful $label snapshot', async ({ rows }) => {
-    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null }) => void;
+    let resolveList!: (value: { product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }) => void;
     apiMock.listProductConversations.mockReset();
     apiMock.listProductConversations
       .mockRejectedValueOnce(new Error('offline'))
@@ -250,7 +251,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(getByRole('list', { name: '' })).toHaveTextContent('Loading conversations');
     expect(queryByText('No Open conversations')).toBeNull();
     await act(async () => {
-      resolveList({ product_conversations: rows, coordinator: null });
+      resolveList({ product_conversations: rows, coordinator: null, history_count: 0 });
     });
     if (rows.length > 0) {
       expect(container.querySelector('[data-product-conversation-id="pc-recovered"]')).not.toBeNull();
@@ -260,7 +261,7 @@ describe('Sidebar — ProductConversation navigation', () => {
   });
 
   it('preserves cached-empty provenance and count when refresh fails', async () => {
-    localStorage.setItem('phoenix:product-conversation-list:v1', JSON.stringify({ product_conversations: [], coordinator: null }));
+    localStorage.setItem('phoenix:product-conversation-list:v1', JSON.stringify({ product_conversations: [], coordinator: null, history_count: 0 }));
     (globalThis as { __phoenixResetProductConversationListSnapshot?: () => void })
       .__phoenixResetProductConversationListSnapshot?.();
     apiMock.listProductConversations.mockRejectedValueOnce(new Error('offline'));
@@ -285,7 +286,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     apiMock.listProductConversations.mockReset();
     apiMock.listProductConversations
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ product_conversations: [makeProductConversation('pc-recovered')], coordinator: null });
+      .mockResolvedValueOnce({ product_conversations: [makeProductConversation('pc-recovered')], coordinator: null, history_count: 0 });
 
     const { container, getByRole } = render(
       <MemoryRouter initialEntries={['/c/root-pc-cached']}>
@@ -481,6 +482,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     });
     apiMock.listProductConversations
       .mockResolvedValueOnce({ product_conversations: [row] })
+      .mockResolvedValueOnce({ product_conversations: [row] })
       .mockRejectedValueOnce(new Error('refresh failed'));
 
     const { getByRole, container } = render(
@@ -495,7 +497,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     fireEvent.click(getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-history"]')).toBeNull());
-    await waitFor(() => expect(apiMock.listProductConversations).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(apiMock.listProductConversations).toHaveBeenCalledTimes(3));
     expect(container.querySelector('[data-product-conversation-id="pc-history"]')).toBeNull();
   });
 
@@ -554,6 +556,138 @@ describe('Sidebar — ProductConversation navigation', () => {
 
     await waitFor(() => expect(container.querySelector('.confirm-dialog[title="Delete Conversation"]')).toBeNull());
     expect(queryByText('not found')).toBeNull();
+  });
+
+  it('reveals a closed conversation that the open list does not hold', async () => {
+    const row = makeProductConversation('pc-history', {
+      lifecycle: { state: 'history' },
+      canonical_root: { transcript_row_id: 'history-root', slug: 'history-root', title: 'History Product' },
+    });
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => ({
+      product_conversations: lifecycle === 'all' ? [row] : [], coordinator: null, history_count: 1,
+    }));
+    apiMock.getProductConversationSnapshot.mockResolvedValue({
+      product_conversation_id: 'pc-history',
+      ordinary_lifecycle: 'history',
+      segments: [{ transcript_row_id: 'history-root', slug: 'history-root' }],
+    });
+    const { findByRole } = render(
+      <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="pc-history" onConversationCreated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    expect(await findByRole('button', { name: 'Actions for conversation History Product' })).toBeInTheDocument();
+    expect(apiMock.listProductConversations.mock.calls[0]?.[1]).toBe('open');
+    expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all');
+  });
+
+  it('returns to Open, and stops loading closed ones, when a revealed closed conversation is left', async () => {
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => ({
+      product_conversations: lifecycle === 'all' ? [makeProductConversation('pc-history', { lifecycle: { state: 'history' } })] : [],
+      coordinator: null, history_count: 1,
+    }));
+    apiMock.getProductConversationSnapshot.mockResolvedValue({
+      product_conversation_id: 'pc-history', ordinary_lifecycle: 'history', segments: [],
+    });
+    const sidebar = (slug: string | null) => (
+      <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug={slug} onConversationCreated={vi.fn()} />
+      </MemoryRouter>
+    );
+    const { rerender, getByRole } = render(sidebar('pc-history'));
+    await waitFor(() => expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'true'));
+    rerender(sidebar(null));
+    await waitFor(() => expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'false'));
+    await act(async () => { await refreshProductConversationList(); });
+    expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('open');
+  });
+
+  it('requests no closed conversations once a revealed one is left for an open one', async () => {
+    const opened = makeProductConversation('pc-open');
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => ({
+      product_conversations: lifecycle === 'all'
+        ? [opened, makeProductConversation('pc-history', { lifecycle: { state: 'history' } })] : [opened],
+      coordinator: null, history_count: 1,
+    }));
+    apiMock.getProductConversationSnapshot.mockResolvedValueOnce({
+      product_conversation_id: 'pc-history', ordinary_lifecycle: 'history', segments: [],
+    });
+    const sidebar = (slug: string) => (
+      <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug={slug} onConversationCreated={vi.fn()} />
+      </MemoryRouter>
+    );
+    const { rerender } = render(sidebar('pc-history'));
+    await waitFor(() => expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all'));
+    // An open route the list cannot place until its snapshot answers.
+    let answer!: (snapshot: unknown) => void;
+    apiMock.getProductConversationSnapshot.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    apiMock.listProductConversations.mockClear();
+    rerender(sidebar('middle-of-open'));
+    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => answer({ product_conversation_id: 'pc-open', ordinary_lifecycle: 'open', segments: [] }));
+    await act(async () => { await refreshProductConversationList(); });
+    expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
+  });
+
+  it('keeps the route\'s snapshot while a list refresh rereads it', async () => {
+    const row = makeProductConversation('pc-history', { lifecycle: { state: 'history' } });
+    apiMock.listProductConversations.mockResolvedValue({ product_conversations: [row], coordinator: null, history_count: 1 });
+    apiMock.deleteChain.mockResolvedValueOnce({ success: true, outcome: { type: 'deleted', deleted_conversation_ids: [] } });
+    apiMock.getProductConversationSnapshot.mockResolvedValueOnce({
+      product_conversation_id: 'pc-history', ordinary_lifecycle: 'history',
+      segments: [{ transcript_row_id: 'middle-id', slug: 'middle-slug' }],
+    });
+    const Where = () => <output data-testid="where">{useLocation().pathname}</output>;
+    const { findByRole, getByRole, getByTestId } = render(
+      <MemoryRouter initialEntries={['/product-conversations/middle-slug']}>
+        <Where />
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="middle-slug" onConversationCreated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    const menu = await findByRole('button', { name: /^Actions for conversation/ });
+    apiMock.getProductConversationSnapshot.mockReturnValue(new Promise(() => {}));
+    act(() => { notifyProductConversationListMayHaveChanged(); });
+    await waitFor(() => expect(apiMock.getProductConversationSnapshot).toHaveBeenCalledTimes(2));
+    fireEvent.click(menu);
+    fireEvent.click(getByRole('button', { name: /^Delete conversation/ }));
+    fireEvent.click(getByRole('button', { name: 'Delete' }));
+    // Only the snapshot knows that middle-slug belongs to the deleted conversation.
+    await waitFor(() => expect(getByTestId('where')).toHaveTextContent(/^\/$/));
+  });
+
+  it('does not claim to show closed conversations it never loaded', async () => {
+    apiMock.listProductConversations.mockImplementation(async (_signal: unknown, lifecycle: string) => {
+      if (lifecycle === 'all') throw new Error('offline');
+      return { product_conversations: [makeProductConversation('pc-open')], coordinator: null, history_count: 3 };
+    });
+    const { findByRole, findByText } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug={null} onConversationCreated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await findByRole('button', { name: 'History 3' }));
+    expect(await findByText('Unable to load closed conversations')).toBeInTheDocument();
+  });
+
+  it('does not load closed conversations for a collapsed sidebar', async () => {
+    const row = makeProductConversation('pc-history', { lifecycle: { state: 'history' } });
+    apiMock.listProductConversations.mockResolvedValue({ product_conversations: [], coordinator: null, history_count: 1 });
+    apiMock.getProductConversationSnapshot.mockResolvedValue({
+      product_conversation_id: row.product_conversation_id,
+      ordinary_lifecycle: 'history',
+      segments: [{ transcript_row_id: 'latest-pc-history', slug: 'root-pc-history' }],
+    });
+    const sidebar = (collapsed: boolean) => (
+      <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
+        <Sidebar collapsed={collapsed} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="pc-history" onConversationCreated={vi.fn()} />
+      </MemoryRouter>
+    );
+    const { rerender } = render(sidebar(false));
+    await waitFor(() => expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all'));
+    rerender(sidebar(true));
+    await act(async () => { await refreshProductConversationList(); });
+    expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('open');
   });
 
   it('leaves an intermediate aggregate member route after History Delete', async () => {

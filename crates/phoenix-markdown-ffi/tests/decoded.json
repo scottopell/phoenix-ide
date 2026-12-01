@@ -245,5 +245,7 @@
 {"name":"titled-definition-as-header","next":8,"blocks":[["paragraph",["|-|-| | x | y |",7,[]]]]},
 {"name":"unreferenced-sharp-s-label","next":8,"blocks":[["paragraph",["t[^ß]",7,[]]]]},
 {"name":"lone-unreferenced-note","next":8,"blocks":[["paragraph",["end",7,[]]]]},
-{"name":"html-line-after-repeated-note","next":9,"blocks":[["paragraph",["t1",7,[[1,2,"",1]]]],["footnotes",[[1,[["paragraph",["first",8,[]]]]]]]]}
+{"name":"html-line-after-repeated-note","next":9,"blocks":[["paragraph",["t1",7,[[1,2,"",1]]]],["footnotes",[[1,[["paragraph",["first",8,[]]]]]]]]},
+{"name":"task-escaped","next":9,"blocks":[["list",null,[["item",[["paragraph",["[ ] literal",7,[]]]]],["done",[["paragraph",["[ ] b",8,[]]]]]]]]},
+{"name":"task-escaped-loose","next":9,"blocks":[["list",null,[["item",[["paragraph",["[x] a",7,[]]]]],["item",[["paragraph",["\\[ ] b",8,[]]]]]]]]}
 ]

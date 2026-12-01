@@ -17,6 +17,23 @@ AND represent it there as an absent field rather than an empty one, while exact 
 WHEN the client requests History conversations
 THE SYSTEM SHALL return closed conversations separately from Open conversations
 
+WHEN the client requests `GET /api/product-conversations` with `lifecycle=all` or without `lifecycle`
+THE SYSTEM SHALL list the Open and closed ordinary product conversations
+
+WHEN `lifecycle` has any value other than `all` or `open`
+THE SYSTEM SHALL answer 400
+
+WHEN the client requests `GET /api/product-conversations` with `lifecycle=open`
+THE SYSTEM SHALL list no closed ones and SHALL read none of their transcripts to do so
+AND SHALL return the number of closed ones as `history_count`, as it does with `lifecycle=all`
+AND SHALL still return the Coordinator entry
+
+WHEN the client requests to mark a closed ordinary ProductConversation unread
+THE SYSTEM SHALL answer 200 with read state `read` and store nothing (REQ-CONV-027)
+
+WHILE no visible surface lists closed conversations
+THE web client SHALL request only Open product conversations
+
 WHEN the server projects aggregate lifecycle to streaming clients
 THE SYSTEM SHALL use the product-conversation Open/History lifecycle carrier consistently as the authoritative stream/list lifecycle fact
 AND SHALL NOT require a separate row-local `conversation_became_terminal` event for reconnect or listing correctness

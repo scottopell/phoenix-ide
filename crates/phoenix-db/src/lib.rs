@@ -144,8 +144,8 @@ pub use product_conversation_read::{
     ProductConversationAggregate, ProductConversationCloseAvailability,
     ProductConversationCloseUnavailableReason, ProductConversationHandoff,
     ProductConversationListLifecycle, ProductConversationListProjection,
-    ProductConversationSegment, ProductConversationSnapshotRead, ProductConversationSource,
-    ProductConversationSourceKind, ProductConversationTranscriptRow,
+    ProductConversationListScope, ProductConversationSegment, ProductConversationSnapshotRead,
+    ProductConversationSource, ProductConversationSourceKind, ProductConversationTranscriptRow,
     ProductConversationWorkIdentity, ResolvedProductConversation,
 };
 pub use retrieval::{

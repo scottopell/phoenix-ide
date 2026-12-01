@@ -77,13 +77,11 @@ async fn ensure_task_approval_authorized(
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
             .task_approval_authority();
-    if approval_authority
-        == crate::resource_authority::TaskApprovalAuthority::GitBackedActiveWorkScope
-    {
+    if approval_authority == crate::resource_authority::TaskApprovalAuthority::ActiveWorkScope {
         Ok(())
     } else {
         Err(AppError::BadRequest(
-            "Task approval requires an active Git-backed WorkScope".to_string(),
+            "Task approval requires an active WorkScope".to_string(),
         ))
     }
 }
@@ -575,7 +573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approve_task_rejects_direct_unowned_cwd() {
+    async fn approve_task_accepts_a_direct_workspace_outside_git() {
         let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
         let id = "direct-unowned-approval";
         state
@@ -584,14 +582,9 @@ mod tests {
             .await
             .expect("conversation");
         let conversation = state.db.get_conversation(id).await.expect("conversation");
-        let error = ensure_task_approval_authorized(&state, &conversation)
+        ensure_task_approval_authorized(&state, &conversation)
             .await
-            .expect_err("unowned cwd rejects approval");
-        assert!(matches!(
-            error,
-            AppError::BadRequest(message)
-                if message == "Task approval requires an active Git-backed WorkScope"
-        ));
+            .expect("a direct workspace can be approved without a repository");
     }
 
     #[test]

@@ -503,6 +503,9 @@ fn build_system_prompt_with_snapshot(
             }
             ModeContext::Direct => {
                 prompt.push_str(llm_language::mode_direct(language));
+                if !is_sub_agent {
+                    prompt.push_str(llm_language::mode_direct_plan_review(language));
+                }
             }
             ModeContext::Branch {
                 branch_name,
@@ -541,6 +544,35 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn only_direct_parents_are_told_about_propose_task() {
+        let tmp = TempDir::new().unwrap();
+        for language in [
+            LlmLanguage::PhoenixNative,
+            LlmLanguage::Adhd,
+            LlmLanguage::Caveman,
+        ] {
+            for is_sub_agent in [false, true] {
+                let prompt = build_system_prompt_with_options(
+                    tmp.path(),
+                    "tasks",
+                    is_sub_agent,
+                    Some(&ModeContext::Direct),
+                    Some(tmp.path()),
+                    None,
+                    language,
+                    None,
+                    phoenix_core::llm_language::ExploreBashPromptCapability::Unavailable,
+                );
+                assert_eq!(
+                    prompt.contains("`propose_task`"),
+                    !is_sub_agent,
+                    "{language:?} sub_agent={is_sub_agent}"
+                );
+            }
+        }
+    }
 
     fn coordinator_prompt_with_builtins(language: LlmLanguage) -> String {
         let temp = TempDir::new().unwrap();

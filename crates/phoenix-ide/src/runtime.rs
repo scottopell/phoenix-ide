@@ -2483,7 +2483,45 @@ fn approved_managed_registry(
     {
         return Ok(None);
     }
-    ToolRegistry::git_backed_writing_parent(agents, writing_tools).map(Some)
+    ToolRegistry::writing_parent(agents, writing_tools).map(Some)
+}
+
+/// The tools an ordinary parent starts with, and the writing tools an approval
+/// adds when it starts restricted.
+fn ordinary_parent_registry(
+    mode: &ConvMode,
+    authority: crate::work_scope::ResourceAuthority,
+    approved_objective: Option<&phoenix_core::task_handoff::ApprovedTaskSnapshot>,
+    agents: Vec<phoenix_agents::AgentDefinition>,
+    writing_tools: crate::tools::WritingConversationTools,
+    tasks_dir_name: &str,
+    explore_policy: ExploreToolPolicy,
+) -> Result<(ToolRegistry, Option<crate::tools::WritingConversationTools>), String> {
+    let approved = approved_managed_registry(
+        mode,
+        authority,
+        approved_objective,
+        agents.clone(),
+        writing_tools.clone(),
+    )?;
+    if let Some(registry) = approved {
+        return Ok((registry, None));
+    }
+    match mode {
+        ConvMode::Explore { .. } | ConvMode::DetachedProductCreation { .. } => Ok((
+            ToolRegistry::explore(tasks_dir_name, agents, explore_policy),
+            Some(writing_tools),
+        )),
+        ConvMode::AttachedWorkChild => {
+            Err("Attached Work child requires sub-agent runtime role".to_string())
+        }
+        ConvMode::Direct
+        | ConvMode::Work { .. }
+        | ConvMode::Branch { .. }
+        | ConvMode::DetachedApprovedTask { .. } => {
+            Ok((ToolRegistry::writing_parent(agents, writing_tools)?, None))
+        }
+    }
 }
 
 fn sub_agent_registry_for_authority(
@@ -6308,7 +6346,6 @@ impl RuntimeManager {
                 )
             }
         } else {
-            use crate::db::ConvMode;
             if is_coordinator {
                 let coordinator_catalog =
                     crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(
@@ -6340,48 +6377,15 @@ impl RuntimeManager {
                     conv.product_conversation_id.clone(),
                     conv.id.clone(),
                 );
-                let approved_registry = approved_managed_registry(
+                let (registry, upgrade_writing_tools) = ordinary_parent_registry(
                     &conv.conv_mode,
                     context.resource_authority,
                     approved_task_objective.as_ref(),
                     agent_catalog.to_vec(),
-                    writing_tools.clone(),
+                    writing_tools,
+                    &context.tasks_dir_name,
+                    ExploreToolPolicy::from_platform(&self.platform),
                 )?;
-                let (registry, upgrade_writing_tools) = match (approved_registry, conv.conv_mode) {
-                    (Some(registry), _) => (registry, None),
-                    (None, ConvMode::Explore { .. } | ConvMode::DetachedProductCreation { .. }) => {
-                        (
-                            ToolRegistry::explore(
-                                &context.tasks_dir_name,
-                                agent_catalog.to_vec(),
-                                ExploreToolPolicy::from_platform(&self.platform),
-                            ),
-                            Some(writing_tools),
-                        )
-                    }
-                    (None, ConvMode::AttachedWorkChild) => {
-                        return Err(
-                            "Attached Work child requires sub-agent runtime role".to_string()
-                        );
-                    }
-                    (None, ConvMode::Direct) => (
-                        ToolRegistry::direct(agent_catalog.to_vec())
-                            .try_with_writing_conversation_tools(writing_tools)?,
-                        None,
-                    ),
-                    (
-                        None,
-                        ConvMode::Work { .. }
-                        | ConvMode::Branch { .. }
-                        | ConvMode::DetachedApprovedTask { .. },
-                    ) => (
-                        ToolRegistry::git_backed_writing_parent(
-                            agent_catalog.to_vec(),
-                            writing_tools,
-                        )?,
-                        None,
-                    ),
-                };
                 let reminder_tool = crate::reminder_service::tool(self, conv.id.clone());
                 let close_tool = crate::coordinator_tools::close_conversation::self_close_tool(
                     self,
@@ -8294,7 +8298,7 @@ mod bash_lifecycle_bridge_tests {
 
 #[cfg(test)]
 mod approved_objective_registry_tests {
-    use super::approved_managed_registry;
+    use super::{approved_managed_registry, ordinary_parent_registry};
     use crate::tools::{ToolContext, ToolOutput};
     use crate::work_scope::ResourceAuthority;
     use async_trait::async_trait;
@@ -8336,6 +8340,41 @@ mod approved_objective_registry_tests {
 
         async fn run(&self, _input: Value, _ctx: ToolContext) -> ToolOutput {
             ToolOutput::success("ok")
+        }
+    }
+
+    #[test]
+    fn direct_parent_can_propose_before_and_after_an_approved_objective() {
+        for objective in [None, Some(approved_objective())] {
+            let (registry, upgrade) = ordinary_parent_registry(
+                &ConvMode::Direct,
+                ResourceAuthority::Work,
+                objective.as_ref(),
+                vec![],
+                crate::tools::WritingConversationTools::new(
+                    Arc::new(WritingMarker("search_conversations")),
+                    Arc::new(WritingMarker("read_conversation")),
+                    Arc::new(WritingMarker("query_database")),
+                    Arc::new(WritingMarker("send_conversation_message")),
+                )
+                .unwrap(),
+                "tasks",
+                crate::tools::ExploreToolPolicy::from_platform(
+                    &phoenix_core::platform::PlatformCapability::None {
+                        details: "test".to_string(),
+                    },
+                ),
+            )
+            .unwrap();
+            assert!(upgrade.is_none());
+            let names: std::collections::HashSet<_> = registry
+                .definitions()
+                .into_iter()
+                .map(|definition| definition.name)
+                .collect();
+            for tool in ["propose_task", "bash", "patch", "search_conversations"] {
+                assert!(names.contains(tool), "missing {tool}");
+            }
         }
     }
 

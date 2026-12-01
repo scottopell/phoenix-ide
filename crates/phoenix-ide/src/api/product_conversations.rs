@@ -187,7 +187,9 @@ pub async fn rename_product_conversation(
         conversation_actions::rename_from_user_api(&state.runtime, &reference, &req.title).await?;
     let projection = state
         .db
-        .list_ordinary_product_conversation_projections()
+        .list_ordinary_product_conversation_projections(
+            phoenix_db::ProductConversationListScope::All,
+        )
         .await
         .map_err(db_to_app)?
         .into_iter()
@@ -280,7 +282,9 @@ pub async fn regenerate_product_conversation_name(
     }
     let projection = state
         .db
-        .list_ordinary_product_conversation_projections()
+        .list_ordinary_product_conversation_projections(
+            phoenix_db::ProductConversationListScope::All,
+        )
         .await
         .map_err(db_to_app)?
         .into_iter()
@@ -375,17 +379,42 @@ pub async fn put_coordinator_automatic_continuation(
     .map(Json)
 }
 
+/// Closed conversations are listed unless the client asks for open ones only.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListLifecycle {
+    #[default]
+    All,
+    Open,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProductConversationListQuery {
+    #[serde(default)]
+    pub lifecycle: ListLifecycle,
+}
+
 pub async fn list_product_conversations(
     State(state): State<AppState>,
+    Query(query): Query<ProductConversationListQuery>,
 ) -> Result<Json<ProductConversationListResponse>, AppError> {
+    let scope = match query.lifecycle {
+        ListLifecycle::All => phoenix_db::ProductConversationListScope::All,
+        ListLifecycle::Open => phoenix_db::ProductConversationListScope::Open,
+    };
+    let history_count = state
+        .db
+        .count_history_product_conversations()
+        .await
+        .map_err(db_to_app)?;
     let projections = state
         .db
-        .list_ordinary_product_conversation_projections()
+        .list_ordinary_product_conversation_projections(scope)
         .await
         .map_err(db_to_app)?;
     let read_states = state
         .db
-        .list_product_conversation_read_states()
+        .list_product_conversation_read_states(scope)
         .await
         .map_err(db_to_app)?;
     let coordinator = read_states
@@ -431,6 +460,7 @@ pub async fn list_product_conversations(
     Ok(Json(ProductConversationListResponse {
         product_conversations: rows,
         coordinator,
+        history_count,
     }))
 }
 
@@ -1903,6 +1933,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_lists_product_conversations_by_lifecycle() {
+        let state = make_test_state().await;
+        for name in ["listed-open", "listed-closed"] {
+            state
+                .db
+                .create_conversation(name, name, "/tmp", true, None, None)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+             WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = 'listed-closed')",
+        )
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        state
+            .db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let (open, closed) = ("listed-open", "listed-closed");
+        for (query, expected) in [
+            ("", vec![closed, open]),
+            ("?lifecycle=all", vec![closed, open]),
+            ("?lifecycle=open", vec![open]),
+        ] {
+            let response = create_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/product-conversations{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let mut listed: Vec<_> = body["product_conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["latest_transcript_row_id"].as_str().unwrap())
+                .collect();
+            listed.sort_unstable();
+            assert_eq!(listed, expected, "{query}");
+            assert_eq!(body["history_count"], 1, "{query}");
+            assert!(body["coordinator"].is_object(), "{query}");
+        }
+        for query in ["?lifecycle=history", "?lifecycle=", "?lifecycle=Open"] {
+            let response = create_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/product-conversations{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn router_answers_mark_unread_on_a_closed_conversation_with_read() {
+        let state = make_test_state().await;
+        let conversation = state
+            .db
+            .create_conversation("mark-closed", "mark-closed", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let id = conversation.product_conversation_id;
+        for (lifecycle, expected) in [("open", "unread"), ("history", "read")] {
+            sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = ?1 WHERE id = ?2")
+                .bind(lifecycle)
+                .bind(id.as_str())
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let response = create_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/product-conversations/{}/unread", id.as_str()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{lifecycle}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["state"], expected, "{lifecycle}");
+        }
+    }
+
+    #[tokio::test]
     async fn router_lists_pre_creation_current_management_root() {
         let state = make_test_state().await;
         let directory = tempfile::tempdir().unwrap();
@@ -3102,7 +3232,9 @@ mod tests {
         assert!(body.get("status").is_none());
         let projection = state
             .db
-            .list_ordinary_product_conversation_projections()
+            .list_ordinary_product_conversation_projections(
+                phoenix_db::ProductConversationListScope::All,
+            )
             .await
             .unwrap()
             .into_iter()

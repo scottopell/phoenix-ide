@@ -6,7 +6,9 @@ import { CommandPalette } from './CommandPalette';
 import { activeConversationFileRoot } from './fileRoot';
 import { createFileSource } from './sources/FileSource';
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
-import type { Conversation } from '../../api';
+import type { Conversation, ProductConversationListRow } from '../../api';
+import type { ReactNode } from 'react';
+import { __testing, useProductConversationList } from '../../conversation/productConversationList';
 
 const mocks = vi.hoisted(() => ({
   searchConversationFiles: vi.fn(),
@@ -60,6 +62,7 @@ function LocationProbe() {
 function renderPalette(
   activeConversation: Conversation,
   conversations: readonly Conversation[] = [activeConversation],
+  palette: ReactNode = <CommandPalette conversations={conversations} activeConversation={activeConversation} />,
 ) {
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
@@ -78,10 +81,7 @@ function renderPalette(
         closeFile: vi.fn(),
         openFileState: null,
       }}>
-        <CommandPalette
-          conversations={conversations}
-          activeConversation={activeConversation}
-        />
+        {palette}
         <LocationProbe />
       </FileExplorerContext.Provider>
     </MemoryRouter>,
@@ -106,6 +106,157 @@ afterEach(() => {
 });
 
 describe('CommandPalette lifecycle availability', () => {
+  describe('closed conversations', () => {
+    const closedRow = {
+      product_conversation_id: 'pc-closed', canonical_route: '/c/closed-chat',
+      canonical_root: { transcript_row_id: 'root-closed', slug: 'closed-chat', title: 'Finished work' },
+      lifecycle: { state: 'history' }, latest_transcript_row_id: 'latest-closed', updated_at: '2026-01-01T00:00:00Z',
+      presentation: { kind: 'state', display_name: 'Finished work', presentation_mode: 'idle' },
+      read_state: { state: 'read' }, cached_pr: null, monitored: false, question_with_coordinator_since: null,
+    } as ProductConversationListRow;
+    function PaletteWithList() {
+      const { rows } = useProductConversationList();
+      return <CommandPalette conversations={[]} productConversations={rows} activeConversation={makeConversation()} />;
+    }
+    const open = () => {
+      renderPalette(makeConversation(), [], <PaletteWithList />);
+      fireEvent.keyDown(window, { key: 'p', metaKey: true });
+    };
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    let answer!: (value: unknown) => void;
+    let fail!: (error: Error) => void;
+    beforeEach(() => {
+      __testing.reset();
+      vi.useFakeTimers();
+      mocks.searchConversationFiles.mockResolvedValue({ items: [] });
+      mocks.searchConversationCode.mockResolvedValue({ items: [] });
+      mocks.listProductConversations.mockImplementation((_signal: unknown, lifecycle: string) => (
+        lifecycle === 'all'
+          ? new Promise((resolve, reject) => { answer = resolve; fail = reject; })
+          : Promise.resolve({ product_conversations: [], coordinator: null, history_count: 1 })
+      ));
+    });
+    afterEach(() => { __testing.reset(); vi.useRealTimers(); });
+
+    it('are requested only once the palette opens', async () => {
+      renderPalette(makeConversation(), [], <PaletteWithList />);
+      await settle();
+      expect(mocks.listProductConversations.mock.calls.map((call) => call[1])).toEqual(['open']);
+      fireEvent.keyDown(window, { key: 'p', metaKey: true });
+      expect(mocks.listProductConversations.mock.lastCall![1]).toBe('all');
+    });
+
+    it('appear without typing when they arrive after the search settled', async () => {
+      open();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Finished' } });
+      await settle();
+      expect(screen.queryByText('Finished work')).toBeNull();
+      expect(screen.getByText('Loading closed conversations…')).toBeInTheDocument();
+
+      await act(async () => answer({ product_conversations: [closedRow], coordinator: null, history_count: 1 }));
+      await settle();
+      expect(screen.getAllByText('Finished work').length).toBeGreaterThan(0);
+      expect(screen.queryByText('Loading closed conversations…')).toBeNull();
+    });
+
+    const row = (id: string, title: string, state: 'open' | 'history', updated: string) => ({
+      ...closedRow, product_conversation_id: `pc-${id}`, canonical_route: `/c/${id}`,
+      canonical_root: { transcript_row_id: `root-${id}`, slug: id, title }, latest_transcript_row_id: `latest-${id}`,
+      updated_at: updated, presentation: { ...closedRow.presentation, display_name: title },
+      lifecycle: state === 'history' ? { state } : { state, close_action: { availability: 'available' } },
+    }) as ProductConversationListRow;
+    const openRows = [row('work-a', 'work alpha', 'open', '2026-01-01T00:00:00Z'), row('work-b', 'work beta', 'open', '2026-01-01T00:00:00Z')];
+    const serveOpen = () => mocks.listProductConversations.mockImplementation((_signal: unknown, lifecycle: string) => (
+      lifecycle === 'all'
+        ? new Promise((resolve, reject) => { answer = resolve; fail = reject; })
+        : Promise.resolve({ product_conversations: openRows, coordinator: null, history_count: 1 })
+    ));
+    const arrive = async () => {
+      await act(async () => answer({
+        product_conversations: [row('work', 'work', 'history', '2026-02-01T00:00:00Z'), ...openRows],
+        coordinator: null, history_count: 1,
+      }));
+      await settle();
+    };
+    const openAfterList = async () => {
+      renderPalette(makeConversation(), [], <PaletteWithList />);
+      await settle();
+      fireEvent.keyDown(window, { key: 'p', metaKey: true });
+      await settle();
+    };
+    const selected = () => document.querySelector('.cp-result.selected .cp-result-title')?.textContent;
+
+    it.each(['keyboard', 'mouse'])('join the results without moving a %s highlight, and Enter opens it', async (how) => {
+      serveOpen();
+      await openAfterList();
+
+      const input = screen.getByRole('textbox');
+      fireEvent.change(input, { target: { value: 'work' } });
+      await settle();
+      const titles = () => [...document.querySelectorAll('.cp-result-title')].map((node) => node.textContent);
+      const before = titles();
+      expect(before.length).toBeGreaterThan(1);
+      if (how === 'keyboard') fireEvent.keyDown(input, { key: 'ArrowDown' });
+      else fireEvent.mouseMove(document.querySelectorAll('.cp-result')[1]!);
+      const highlighted = selected();
+      expect(highlighted).toBe(before[1]);
+
+      await arrive();
+      expect(titles()).toHaveLength(before.length + 1);
+      expect(titles().indexOf(highlighted!)).not.toBe(1);
+      expect(selected()).toBe(highlighted);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(screen.getByTestId('location')).toHaveTextContent(highlighted === 'work alpha' ? '/c/work-a' : '/c/work-b');
+    });
+
+    it('do not repeat the file and code searches', async () => {
+      serveOpen();
+      await openAfterList();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'work' } });
+      await settle();
+      const searches = () => [mocks.searchConversationFiles.mock.calls.length, mocks.searchConversationCode.mock.calls.length];
+      const before = searches();
+      await arrive();
+      expect(searches()).toEqual(before);
+    });
+
+    it('neither abort nor repeat a conversation content search', async () => {
+      serveOpen();
+      let signal: AbortSignal | undefined;
+      mocks.searchConversationContent.mockImplementation((...args: unknown[]) => {
+        signal = args.find((arg): arg is AbortSignal => arg instanceof AbortSignal);
+        return new Promise(() => {});
+      });
+      await openAfterList();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'c needle' } });
+      await settle();
+      expect(mocks.searchConversationContent).toHaveBeenCalledTimes(1);
+      await arrive();
+      expect(mocks.searchConversationContent).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(false);
+    });
+
+    it('are included when they arrive while the search is running', async () => {
+      serveOpen();
+      let files!: (value: unknown) => void;
+      mocks.searchConversationFiles.mockImplementation(() => new Promise((resolve) => { files = resolve; }));
+      await openAfterList();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'work' } });
+      await settle();
+      await arrive();
+      await act(async () => files({ items: [] }));
+      await settle();
+      expect([...document.querySelectorAll('.cp-result-title')].map((node) => node.textContent)).toContain('work');
+    });
+
+    it('say so when they cannot be loaded', async () => {
+      open();
+      await settle();
+      await act(async () => fail(new Error('offline')));
+      expect(screen.getByText("Closed conversations couldn't be loaded — offline")).toBeInTheDocument();
+    });
+  });
+
   it('does not offer Close for a continuation-linked row', () => {
     const root = makeConversation({ id: 'root-id', slug: 'root', continued_in_conv_id: 'leaf-id' });
     const leaf = makeConversation({ id: 'leaf-id', slug: 'leaf' });

@@ -494,6 +494,13 @@ impl Builder<'_> {
         let Some(Frame::Item(item)) = self.frames.last_mut() else {
             return;
         };
+        // A tight item's text starts after its escape.
+        let before = start
+            .checked_sub(1)
+            .and_then(|at| self.source.as_bytes().get(at));
+        if before == Some(&b'\\') {
+            return;
+        }
         let marker = self.source.as_bytes().get(start..start + 4);
         let Some(&[b'[', mark, b']', b' ' | b'\t' | b'\n']) = marker else {
             return;
