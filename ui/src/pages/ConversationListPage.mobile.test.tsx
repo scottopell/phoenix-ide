@@ -112,6 +112,22 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     });
   });
 
+  it('loads closed conversations only when History is chosen', async () => {
+    const closed = productConversation();
+    closed.lifecycle = { state: 'history' } as ProductConversationListRow['lifecycle'];
+    vi.mocked(api.listProductConversations).mockImplementation(async (_signal, lifecycle) => ({
+      product_conversations: lifecycle === 'all' ? [closed] : [], coordinator: null, history_count: 1,
+    }));
+    render(<MemoryRouter initialEntries={['/']}><ConversationListPage /></MemoryRouter>);
+    const history = await screen.findByRole('button', { name: /history/i });
+    expect(history).toHaveTextContent('1');
+    expect(vi.mocked(api.listProductConversations).mock.calls.map((call) => call[1])).not.toContain('all');
+
+    fireEvent.click(history);
+    expect(await screen.findByText(closed.canonical_root.title!)).toBeInTheDocument();
+    expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('all');
+  });
+
   it('keeps a ready mobile page loading until an uncached product-list request succeeds', async () => {
     const request = deferred<{ product_conversations: ProductConversationListRow[]; coordinator: null, history_count: 0 }>();
     vi.mocked(api.listProductConversations).mockReturnValue(request.promise);

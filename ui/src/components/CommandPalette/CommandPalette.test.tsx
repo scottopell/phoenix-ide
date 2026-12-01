@@ -106,6 +106,15 @@ afterEach(() => {
 });
 
 describe('CommandPalette lifecycle availability', () => {
+  it('asks for closed conversations only once opened', async () => {
+    const conversation = makeConversation();
+    renderPalette(conversation);
+    expect(mocks.listProductConversations).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: 'p', metaKey: true });
+    await waitFor(() => expect(mocks.listProductConversations).toHaveBeenCalledWith(expect.anything(), 'all'));
+  });
+
   it('does not offer Close for a continuation-linked row', () => {
     const root = makeConversation({ id: 'root-id', slug: 'root', continued_in_conv_id: 'leaf-id' });
     const leaf = makeConversation({ id: 'leaf-id', slug: 'leaf' });
