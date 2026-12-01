@@ -54,6 +54,8 @@ interface ConversationListProps {
   sidebarMode?: boolean;
   listDensity?: 'full' | 'mobile' | 'sidebar';
   authChip?: ReactNode;
+  /** Shown between the header and the rows. */
+  refreshNotice?: ReactNode;
   utilityActions?: ReactNode;
   emptyScopeLabel?: string | null;
   footer?: ReactNode;
@@ -330,6 +332,7 @@ export function ConversationList({
   sidebarMode,
   listDensity,
   authChip,
+  refreshNotice,
   utilityActions,
   emptyScopeLabel,
   footer,
@@ -553,6 +556,8 @@ export function ConversationList({
           </div>
         </div>
       )}
+
+      {refreshNotice}
 
       <ul id="conv-list">
         {isEmpty ? (

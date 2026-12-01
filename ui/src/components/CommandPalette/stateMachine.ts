@@ -111,7 +111,7 @@ export function transition(
       const kept = results.findIndex((item) => (
         item.sourceId === highlighted?.sourceId && item.id === highlighted.id
       ));
-      return { ...state, results, selectedIndex: Math.max(kept, 0) };
+      return { ...state, results, selectedIndex: kept >= 0 ? kept : Math.max(0, Math.min(event.hoverIndex ?? state.selectedIndex, results.length - 1)) };
     }
 
     case 'SELECT_NEXT': {
