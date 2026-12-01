@@ -897,13 +897,17 @@ install over the previous one.
 ### REQ-IOS-023: Unread Conversations and Mark Unread
 
 WHEN the native conversation list refreshes
-THE SYSTEM SHALL show the server's read state for each conversation row and for the Ember entry, distinguishing new activity from an explicit unread mark
+THE SYSTEM SHALL show the server's read state for each open conversation row and for the Ember entry, distinguishing new activity from an explicit unread mark
 
 WHILE the user views a conversation with the app active
 THE SYSTEM SHALL acknowledge it on open and observe new messages as they arrive, using the shared read contract of `specs/conversation-ui/requirements.md` REQ-CONV-027
 
-WHEN the user swipes a conversation row, or long-presses the Ember entry
+WHEN the user swipes an open conversation row, or long-presses the Ember entry
 THE SYSTEM SHALL offer to mark it unread or read
+
+WHEN a conversation row is closed
+THE SYSTEM SHALL show it as read whatever read state the server has for it
+AND SHALL NOT offer to mark it unread or read
 
 Read-state changes SHALL be online-only operations. The cached offline list SHALL NOT show read state rather than show a stale one.
 
