@@ -15,3 +15,11 @@
   color: var(--text-muted);
   border-bottom: 1px solid var(--border-color);
   }
+
+/* Only the desktop layout gives this page a height to fill. */
+@media (width <= 1024px) {
+  .conversation-alias-fallback {
+    height: 100vh;
+    height: 100dvh;
+  }
+}

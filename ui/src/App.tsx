@@ -261,10 +261,13 @@ export function ProductConversationAliasRedirect({ reference }: { reference: str
   if (activeFallback) {
     return (
       <main ref={journey.attach} className="conversation-alias-fallback">
-        <div role="alert" className="conversation-alias-fallback__status">
-          Conversation route unavailable.
-          <button type="button" onClick={() => { setFallbackSnapshot(null); setRetryToken((n) => n + 1); }}>Retry</button>
-        </div>
+        {/* A 404 is an answer: the route is a row of its own, such as a sub-agent's. */}
+        {activeFallback.aggregateResolutionUnavailable && (
+          <div role="alert" className="conversation-alias-fallback__status">
+            Conversation route unavailable.
+            <button type="button" onClick={() => { setFallbackSnapshot(null); setRetryToken((n) => n + 1); }}>Retry</button>
+          </div>
+        )}
         <EmbeddedConversationPage
           slug={activeFallback.rowSlug}
           suppressCanonicalization
