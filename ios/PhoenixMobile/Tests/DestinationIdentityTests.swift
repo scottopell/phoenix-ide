@@ -1,0 +1,199 @@
+import Network
+import SwiftUI
+import XCTest
+
+@testable import PhoenixMobile
+
+/// A notification tap over an open conversation replaces the navigation path at
+/// equal depth, where SwiftUI keeps a destination's state unless the destination
+/// has an identity. Runs the app's own list against a local server.
+@MainActor
+final class DestinationIdentityTests: XCTestCase {
+    private var server: ConversationServer!
+    private var model: AppModel!
+    private var window: UIWindow!
+    private var previousDirectory: URL!
+
+    override func setUp() async throws {
+        previousDirectory = DiskStore.baseDirectory
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-destination-identity-\(UUID().uuidString)")
+        UserDefaults.standard.removeObject(forKey: "phoenix.coordinatorConversationId")
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+        server = try await ConversationServer.start()
+        model = AppModel()
+        model.installAPIForTesting(baseURL: try XCTUnwrap(URL(string: server.url)))
+        await model.refreshList()
+        XCTAssertEqual(Set(model.listStore.conversations.map(\.id)), ["A", "B"])
+
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(
+            rootView: ConversationListView().environment(model).environment(\.scenePhase, .active))
+        window.makeKeyAndVisible()
+    }
+
+    override func tearDown() async throws {
+        window?.isHidden = true
+        window?.rootViewController = nil
+        window = nil
+        model?.backgrounded()
+        model = nil
+        server.stop()
+        DiskStore.baseDirectory = previousDirectory
+    }
+
+    private func eventually(
+        _ what: String, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool
+    ) async {
+        for _ in 0..<200 where !condition() { try? await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertTrue(condition(), "never: \(what)", file: file, line: line)
+    }
+
+    private func settle() async { try? await Task.sleep(for: .milliseconds(800)) }
+
+    private func tapNotification(for row: String) { model.pendingOpenConversationId = row }
+
+    private func session(_ row: String) throws -> ConversationSession {
+        try XCTUnwrap(model.session(for: row))
+    }
+
+    /// The composers on screen.
+    private func composers() -> [UITextView] {
+        func textViews(in view: UIView) -> [UITextView] {
+            (view as? UITextView).map { [$0] } ?? view.subviews.flatMap { textViews(in: $0) }
+        }
+        return textViews(in: window)
+    }
+
+    private func openAndType(_ draft: String, in row: String) async throws {
+        tapNotification(for: row)
+        let opened = try session(row)
+        await eventually("\(row) is live") { opened.connection == .live && opened.conversation != nil }
+        await eventually("\(row)'s composer") { self.composers().count == 1 }
+        let composer = try XCTUnwrap(composers().first)
+        XCTAssertTrue(composer.becomeFirstResponder())
+        composer.insertText(draft)
+        await settle()
+        XCTAssertEqual(composers().map(\.text), [draft])
+    }
+
+    func testADraftIsNotLeftInTheComposerOfTheConversationOpenedOverIt() async throws {
+        try await openAndType("for A only", in: "A")
+        tapNotification(for: "B")
+        await settle()
+        XCTAssertEqual(composers().map(\.text), [""])
+    }
+
+    func testTheConversationOpenedOverAnotherStartsAndTheOtherStops() async throws {
+        tapNotification(for: "A")
+        let first = try session("A")
+        await eventually("A is live") { first.connection == .live && first.conversation != nil }
+        tapNotification(for: "B")
+        let second = try session("B")
+        await eventually("B is live") { second.connection == .live && second.conversation != nil }
+        await eventually("A's stream closed and B's is open") { self.server.streams == ["B"] }
+    }
+
+    func testANotificationForTheConversationOnScreenKeepsItsDraft() async throws {
+        try await openAndType("still for A", in: "A")
+        tapNotification(for: "A")
+        await settle()
+        XCTAssertEqual(composers().map(\.text), ["still for A"])
+    }
+}
+
+/// Lists the conversations A and B, and streams an init event for each.
+private final class ConversationServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "destination-identity-server")
+    private let lock = NSLock()
+    private var open: [NWConnection] = []
+    private var storedStreams: [String] = []
+
+    /// The conversations whose stream the app holds open, oldest first.
+    var streams: [String] { lock.withLock { storedStreams } }
+
+    var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
+
+    private init() throws { listener = try NWListener(using: .tcp, on: .any) }
+
+    static func start() async throws -> ConversationServer {
+        let server = try ConversationServer()
+        server.listener.newConnectionHandler = { [weak server] in server?.serve($0) }
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            server.listener.stateUpdateHandler = { state in
+                if case .ready = state {
+                    server.listener.stateUpdateHandler = nil
+                    ready.resume()
+                }
+            }
+            server.listener.start(queue: server.queue)
+        }
+        return server
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.withLock { open.forEach { $0.cancel() } }
+    }
+
+    private func serve(_ connection: NWConnection) {
+        lock.withLock { open.append(connection) }
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
+            guard let self, let data else { return connection.cancel() }
+            let request = String(decoding: data, as: UTF8.self).components(separatedBy: " ")
+            let path = request[1].components(separatedBy: "?")[0].split(separator: "/").map(String.init)
+            if request[0] == "GET", path == ["api", "product-conversations"] {
+                self.answer(connection, "200 OK", self.list)
+            } else if request[0] == "GET", path.count == 4, path[3] == "stream" {
+                let event = """
+                {"type":"init","sequence_id":0,"conversation":{"id":"\(path[2])","state":{"type":"idle"}},"messages":[],\
+                "agent_working":false,"presentation_mode":"idle","last_sequence_id":0,"pending_anchor_sequence_id":0,\
+                "pending_events":[],"pending_truncated":false,"transcript_generation":1,"transcript_coverage":"complete"}
+                """
+                self.lock.withLock { self.storedStreams.append(path[2]) }
+                self.awaitClose(connection, stream: path[2])
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                connection.send(
+                    content: Data("\(head)event: init\ndata: \(event)\n\n".utf8),
+                    completion: .contentProcessed { _ in })
+            } else {
+                self.answer(connection, "503 Service Unavailable", "{}")
+            }
+        }
+    }
+
+    private func awaitClose(_ connection: NWConnection, stream: String) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] _, _, isComplete, error in
+            guard let self else { return }
+            guard isComplete || error != nil else { return self.awaitClose(connection, stream: stream) }
+            self.lock.withLock {
+                if let index = self.storedStreams.firstIndex(of: stream) { self.storedStreams.remove(at: index) }
+            }
+            connection.cancel()
+        }
+    }
+
+    private func answer(_ connection: NWConnection, _ status: String, _ body: String) {
+        let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
+            + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    private var list: String {
+        let rows = ["A", "B"].map { row in
+            """
+            {"product_conversation_id":"product-\(row)","canonical_route":"/product-conversations/product-\(row)",\
+            "canonical_root":{"transcript_row_id":"\(row)","slug":null,"title":"\(row)"},\
+            "lifecycle":{"state":"open","close_action":{"availability":"available"}},\
+            "latest_transcript_row_id":"\(row)","updated_at":"2025-01-02T03:04:05Z",\
+            "presentation":{"kind":"state","display_name":"\(row)","presentation_mode":"idle"},\
+            "read_state":{"state":"read"},"cached_pr":null}
+            """
+        }
+        return "{\"product_conversations\":[\(rows.joined(separator: ","))],\"coordinator\":null}"
+    }
+}

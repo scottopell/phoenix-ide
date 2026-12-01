@@ -1024,45 +1024,124 @@ async fn run_product_creation_until_closed(
     if let Some(policy) = &policy {
         policy.observe_renewal(renewed_at);
     }
-    let mut processing = std::pin::pin!(processing);
-    let mut heartbeat = tokio::time::interval(heartbeat_interval);
-    heartbeat.tick().await;
-    loop {
-        tokio::select! {
-            biased;
-            _ = crate::tls::wait_for_fatal_local_authority(&mut fatal) => {
-                return Err("product creation stopped after fatal local authority closure".to_string());
+    let heartbeat = tokio::sync::Mutex::new(tokio::time::interval(heartbeat_interval));
+    every_heartbeat(&heartbeat).await;
+    let driven = drive_while_renewing(
+        processing,
+        async {
+            crate::tls::wait_for_fatal_local_authority(&mut fatal).await;
+        },
+        || async {
+            #[cfg(test)]
+            if let Some(policy) = &policy {
+                policy
+                    .heartbeats
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .expect("test must retain the heartbeat controller until work ends");
+                return Some(
+                    manager
+                        .db()
+                        .test_product_creation_now()
+                        .expect("controlled heartbeat requires the shared creation clock"),
+                );
             }
-            result = &mut processing => return result,
-            renewed_at = async {
-                #[cfg(test)]
-                if let Some(policy) = &policy {
-                    policy.heartbeats.lock().await.recv().await
-                        .expect("test must retain the heartbeat controller until work ends");
-                    return Some(manager.db().test_product_creation_now()
-                        .expect("controlled heartbeat requires the shared creation clock"));
-                }
-                heartbeat.tick().await;
-                None::<chrono::DateTime<chrono::Utc>>
-            } => {
+            every_heartbeat(&heartbeat).await;
+            None::<chrono::DateTime<chrono::Utc>>
+        },
+        |renewed_at: Option<chrono::DateTime<chrono::Utc>>| {
+            let renewed_at = renewed_at.unwrap_or_else(chrono::Utc::now);
+            #[cfg(test)]
+            let policy = policy.clone();
+            async move {
                 let _admitted = manager.acquire_local_authority_pass().map_err(|()| {
-                    "product creation claim renewal rejected after fatal local authority closure".to_string()
+                    "product creation claim renewal rejected after fatal local authority closure"
+                        .to_string()
                 })?;
-                let renewed_at = renewed_at.unwrap_or_else(chrono::Utc::now);
-                let renewed = manager.db().renew_product_creation_claim(
-                    request_id,
-                    claim,
-                    renewed_at,
-                    lease,
-                ).await.map_err(|error| error.to_string())?;
+                let renewed = manager
+                    .db()
+                    .renew_product_creation_claim(request_id, claim, renewed_at, lease)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 if !renewed {
-                    return Err("product creation claim was lost during heartbeat renewal".to_string());
+                    return Err(
+                        "product creation claim was lost during heartbeat renewal".to_string()
+                    );
                 }
                 #[cfg(test)]
                 if let Some(policy) = &policy {
                     policy.observe_renewal(renewed_at);
                 }
+                Ok(())
             }
+        },
+    )
+    .await;
+    match driven {
+        Driven::Finished(result) => result,
+        Driven::Closed => {
+            Err("product creation stopped after fatal local authority closure".to_string())
+        }
+        Driven::NotRenewed(error) => Err(error),
+    }
+}
+
+async fn every_heartbeat(heartbeat: &tokio::sync::Mutex<tokio::time::Interval>) {
+    heartbeat.lock().await.tick().await;
+}
+
+enum Driven<T, E> {
+    Finished(T),
+    Closed,
+    NotRenewed(E),
+}
+
+/// Runs a claimed job while its claim is renewed. The job is polled while a renewal
+/// waits, because it may own the connection that renewal needs. A renewal that has
+/// started is always seen to its end, also when the job finishes or the owner closes.
+async fn drive_while_renewing<T, E, Tick, TickFuture, RenewFuture>(
+    processing: impl std::future::Future<Output = T>,
+    closure: impl std::future::Future<Output = ()>,
+    mut next_tick: impl FnMut() -> TickFuture,
+    mut renew: impl FnMut(Tick) -> RenewFuture,
+) -> Driven<T, E>
+where
+    TickFuture: std::future::Future<Output = Tick>,
+    RenewFuture: std::future::Future<Output = Result<(), E>>,
+{
+    let mut job = Some(Box::pin(processing));
+    let mut closure = std::pin::pin!(closure);
+    loop {
+        let tick = tokio::select! {
+            biased;
+            () = &mut closure => return Driven::Closed,
+            result = job.as_mut().expect("unfinished job") => return Driven::Finished(result),
+            tick = next_tick() => tick,
+        };
+        let mut renewal = std::pin::pin!(renew(tick));
+        let mut finished = None;
+        let mut closed = false;
+        let renewed = loop {
+            tokio::select! {
+                biased;
+                () = &mut closure, if !closed => {
+                    closed = true;
+                    job = None;
+                }
+                result = async { job.as_mut().expect("guarded job").await }, if job.is_some() => {
+                    job = None;
+                    finished = Some(result);
+                }
+                renewed = &mut renewal => break renewed,
+            }
+        };
+        match (finished, closed, renewed) {
+            (Some(result), _, _) => return Driven::Finished(result),
+            (None, true, _) => return Driven::Closed,
+            (None, false, Err(error)) => return Driven::NotRenewed(error),
+            (None, false, Ok(())) => {}
         }
     }
 }
@@ -1618,21 +1697,29 @@ where
     Closure: FnOnce() -> ClosureFuture,
     ClosureFuture: std::future::Future<Output = ()>,
 {
-    let mut processing = std::pin::pin!(processing());
-    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(10));
-    heartbeat.tick().await;
-    let closure = closure();
-    tokio::pin!(closure);
-    loop {
-        tokio::select! {
-            result = &mut processing => return result,
-            () = &mut closure => return Ok(CreationDrainControl::StopDrain),
-            _ = heartbeat.tick() => {
-                if matches!(renew().await?, crate::db::CreationCasOutcome::ClaimLost) {
-                    return Ok(CreationDrainControl::StopDrain);
+    let heartbeat =
+        tokio::sync::Mutex::new(tokio::time::interval(std::time::Duration::from_secs(10)));
+    every_heartbeat(&heartbeat).await;
+    let driven = drive_while_renewing(
+        processing(),
+        closure(),
+        || every_heartbeat(&heartbeat),
+        |()| {
+            let renewal = renew();
+            async move {
+                match renewal.await {
+                    Ok(crate::db::CreationCasOutcome::ClaimLost) => Err(Ok(())),
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(Err(error)),
                 }
             }
-        }
+        },
+    )
+    .await;
+    match driven {
+        Driven::Finished(result) => result,
+        Driven::Closed | Driven::NotRenewed(Ok(())) => Ok(CreationDrainControl::StopDrain),
+        Driven::NotRenewed(Err(error)) => Err(error),
     }
 }
 
@@ -1645,13 +1732,13 @@ async fn process_claimed_job(
     };
     let job_id = job.id.clone();
     let mut fatal = manager.fatal_local_authority_receiver();
-    process_claimed_job_until_closed(
+    Box::pin(process_claimed_job_until_closed(
         || process_job(manager, job),
         || renew_creation_claim_with_admission(manager, &job_id, &claim),
         || async move {
             crate::tls::wait_for_fatal_local_authority(&mut fatal).await;
         },
-    )
+    ))
     .await
 }
 
@@ -5300,6 +5387,145 @@ mod runtime_bootstrap_settlement_tests {
         ));
         tokio::time::advance(std::time::Duration::from_secs(30)).await;
         assert_eq!(renewals.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    /// The job owns the only connection the renewal could use, and lets go of it as
+    /// soon as it is polled. A renewal that waits must not stop that from happening.
+    #[tokio::test]
+    async fn a_waiting_renewal_keeps_its_job_polled_so_the_job_can_release_the_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open_migrated_for_test(
+            directory.path().join("renewal.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut held = Vec::new();
+        for _ in 1..db.pool().options().get_max_connections() {
+            held.push(db.pool().acquire().await.unwrap());
+        }
+        let (renewing_tx, renewing_rx) = tokio::sync::oneshot::channel();
+        let (renewed_tx, renewed_rx) = tokio::sync::oneshot::channel();
+        let (job_pool, renewal_pool) = (db.pool().clone(), db.pool().clone());
+        let mut signals = Some((renewing_tx, renewed_tx));
+        tokio::time::pause();
+        let worker = process_claimed_job_until_closed(
+            || async move {
+                let connection = job_pool.acquire().await.unwrap();
+                renewing_rx.await.unwrap();
+                drop(connection);
+                renewed_rx.await.unwrap();
+                Ok(CreationDrainControl::Continue)
+            },
+            move || {
+                let signals = signals.take();
+                let pool = renewal_pool.clone();
+                async move {
+                    if let Some((renewing, renewed)) = signals {
+                        tokio::time::resume();
+                        renewing.send(()).unwrap();
+                        drop(pool.acquire().await.map_err(|error| error.to_string())?);
+                        renewed.send(()).unwrap();
+                    }
+                    Ok(crate::db::CreationCasOutcome::Applied)
+                }
+            },
+            std::future::pending::<()>,
+        );
+        let control = tokio::time::timeout(std::time::Duration::from_secs(25), Box::pin(worker))
+            .await
+            .expect("a renewal waiting for a connection stopped the job that held it")
+            .unwrap();
+        assert!(matches!(control, CreationDrainControl::Continue));
+        drop(held);
+    }
+
+    #[derive(Clone, Copy)]
+    enum DuringRenewal {
+        Nothing,
+        JobFinishes,
+        OwnerCloses,
+    }
+
+    /// Starts a renewal, lets one thing happen while it waits, then lets it end.
+    /// Returns the outcome, whether the renewal completed, and whether the job was
+    /// already dropped while the renewal still waited.
+    async fn renewal_in_flight(
+        during: DuringRenewal,
+        outcome: Result<(), &'static str>,
+    ) -> (Driven<&'static str, &'static str>, bool, bool) {
+        let completed = std::cell::Cell::new(false);
+        let (to_job, to_owner, release) = (
+            tokio::sync::Notify::new(),
+            tokio::sync::Notify::new(),
+            tokio::sync::Notify::new(),
+        );
+        let owners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job_owner = CountingOwner::acquire(&owners);
+        let driven = drive_while_renewing(
+            async {
+                let _owner = job_owner;
+                tokio::time::timeout(std::time::Duration::from_secs(30), to_job.notified())
+                    .await
+                    .expect("the job's signal is bounded by the driver's caller");
+                "done"
+            },
+            to_owner.notified(),
+            || std::future::ready(()),
+            |()| async {
+                match during {
+                    DuringRenewal::Nothing => {}
+                    DuringRenewal::JobFinishes => to_job.notify_one(),
+                    DuringRenewal::OwnerCloses => to_owner.notify_one(),
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(30), release.notified())
+                    .await
+                    .expect("the caller releases the renewal");
+                completed.set(true);
+                outcome
+            },
+        );
+        let mut driven = std::pin::pin!(driven);
+        let early = std::future::poll_fn(|cx| {
+            use std::future::Future as _;
+            let ready = (0..8).any(|_| driven.as_mut().poll(cx).is_ready());
+            std::task::Poll::Ready(ready)
+        })
+        .await;
+        assert!(!early, "returned while its renewal was still in flight");
+        let job_gone = owners.load(std::sync::atomic::Ordering::Acquire) == 0;
+        release.notify_one();
+        let driven = tokio::time::timeout(std::time::Duration::from_secs(10), driven)
+            .await
+            .expect("the renewal's end releases the driver");
+        (driven, completed.get(), job_gone)
+    }
+
+    #[tokio::test]
+    async fn a_job_that_finishes_during_a_renewal_waits_for_it_and_keeps_its_result() {
+        for outcome in [Ok(()), Err("claim lost")] {
+            let (driven, completed, job_gone) =
+                renewal_in_flight(DuringRenewal::JobFinishes, outcome).await;
+            assert!(matches!(driven, Driven::Finished("done")));
+            assert!(completed && job_gone);
+        }
+    }
+
+    #[tokio::test]
+    async fn closure_during_a_renewal_drops_the_job_at_once_and_sees_the_renewal_out() {
+        for outcome in [Ok(()), Err("claim lost")] {
+            let (driven, completed, job_gone) =
+                renewal_in_flight(DuringRenewal::OwnerCloses, outcome).await;
+            assert!(matches!(driven, Driven::Closed));
+            assert!(completed && job_gone);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_claim_stops_an_unfinished_job() {
+        let (driven, completed, job_gone) =
+            renewal_in_flight(DuringRenewal::Nothing, Err("claim lost")).await;
+        assert!(matches!(driven, Driven::NotRenewed("claim lost")));
+        assert!(completed && !job_gone);
     }
 
     struct CountingOwner(Arc<std::sync::atomic::AtomicUsize>);

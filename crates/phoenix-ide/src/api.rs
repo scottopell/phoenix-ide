@@ -244,7 +244,7 @@ impl AppState {
                 })
                 .map_err(std::io::Error::other)?;
             tokio::spawn(async move {
-                let result = reconcile.await;
+                let result = phoenix_db::operation("retrieval_reconcile", reconcile).await;
                 match result {
                     Ok(stats) => tracing::info!(
                         indexed = stats.indexed,
