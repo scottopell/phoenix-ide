@@ -289,7 +289,10 @@ async fn each_read_before_the_save_waits_again() {
             }
             drop(held);
         };
-        let reading = settling(settlement, reads_before_the_save(read(&db, which)));
+        let reading = Box::pin(settling(
+            settlement,
+            reads_before_the_save(read(&db, which)),
+        ));
         let (outcome, ()) = bounded(async { tokio::join!(reading, release) }).await;
         outcome.unwrap_or_else(|error| panic!("{which:?}: {error}"));
         assert_eq!(db.pool_observer().settlement_retries(), (1, 0), "{which:?}");
@@ -416,7 +419,10 @@ async fn shutdown_ends_a_reads_wait_at_once() {
             ended.cancel();
             Instant::now()
         };
-        let reading = settling(settlement, reads_before_the_save(read(&db, which)));
+        let reading = Box::pin(settling(
+            settlement,
+            reads_before_the_save(read(&db, which)),
+        ));
         let (outcome, cancelled_at) = bounded(async { tokio::join!(reading, shutdown) }).await;
         outcome.unwrap_err();
         assert!(cancelled_at.elapsed() < ACQUIRE / 2, "{which:?}");
@@ -527,7 +533,7 @@ async fn each_write_of_a_settlement_waits_again() {
         let (settlement, _ended) = wait(2);
         let finished = std::cell::Cell::new(false);
         let writing = async {
-            settling(settlement, write(&db, which)).await;
+            Box::pin(settling(settlement, write(&db, which))).await;
             finished.set(true);
         };
         let release = async {
