@@ -279,9 +279,7 @@ pub async fn require_current_control_tx(
          WHERE b.owner_id=? AND b.turn_id=? AND b.workflow_id=? AND b.admitted_stopped=0
              AND p.kind='ordinary' AND p.ordinary_lifecycle='open'
              AND t.disposition='Runtime' AND t.terminal_kind IS NULL
-             AND t.owns_conversation=1
-             AND NOT EXISTS(SELECT 1 FROM close_obligations o
-                 WHERE o.product_conversation_id=p.id AND o.phase<>'completed'))",
+             AND t.owns_conversation=1)",
     )
     .bind(owner.as_str())
     .bind(execution.turn_id())
@@ -452,7 +450,7 @@ impl Database {
         let mut connection = self.pool().acquire().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         let mut epoch = gate.lock().await;
-        let authorized_owner: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_conversations p WHERE p.id=? AND p.kind='ordinary' AND p.ordinary_lifecycle='open' AND NOT EXISTS(SELECT 1 FROM close_obligations o WHERE o.product_conversation_id=p.id AND o.phase!='completed'))")
+        let authorized_owner: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_conversations p WHERE p.id=? AND p.kind='ordinary' AND p.ordinary_lifecycle='open')")
             .bind(input.owner.as_str()).fetch_one(&mut *tx).await?;
         if !authorized_owner {
             return Err(ControlError::OwnerUnavailable);

@@ -3026,7 +3026,6 @@ fn map_db_not_found(e: DbError) -> AppError {
         | DbError::SubAgentLifecycleConflict(_)
         | DbError::ContinuationPrecondition(_)
         | DbError::CloseFoundationConflict(_)
-        | DbError::CloseAdmissionFenced(_)
         | DbError::ProductConversationUnavailable(_)
         | DbError::SteeringQueueFull
         | DbError::ProductCreationClaimLost

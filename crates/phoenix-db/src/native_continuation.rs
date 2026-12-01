@@ -187,7 +187,7 @@ impl Database {
                 ));
             }
 
-            crate::close_foundation::require_product_conversation_admission_tx(
+            crate::product_admission::require_product_conversation_admission_tx(
                 &mut tx,
                 request.predecessor_transcript_id,
             )

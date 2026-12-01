@@ -309,7 +309,6 @@ fn classify_management_result(
         Err(
             error @ (phoenix_db::DbError::ReminderInvalid(_)
             | phoenix_db::DbError::ConversationNotFound(_)
-            | phoenix_db::DbError::CloseAdmissionFenced(_)
             | phoenix_db::DbError::ProductConversationUnavailable(_)),
         ) => LocalAuthorityResult::DurableFactEstablished(Err(error)),
         Err(error) => {

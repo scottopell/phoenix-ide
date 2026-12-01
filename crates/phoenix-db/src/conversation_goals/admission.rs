@@ -8,9 +8,11 @@ pub(super) async fn require_target_tx(
     owner: &ProductConversationId,
     expected_transcript: &str,
 ) -> Result<ConvState> {
-    let admitted =
-        crate::close_foundation::require_product_conversation_admission_tx(tx, expected_transcript)
-            .await?;
+    let admitted = crate::product_admission::require_product_conversation_admission_tx(
+        tx,
+        expected_transcript,
+    )
+    .await?;
     if &admitted != owner {
         return Err(GoalDbError::TargetChanged);
     }

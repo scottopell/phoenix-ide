@@ -8,7 +8,7 @@ use phoenix_core::work_scope::RuntimeRole;
 use sqlx::{sqlite::SqliteRow, Connection, Row, SqliteConnection};
 use tracing::Instrument;
 
-use crate::{CloseProjection, Database, DbError, DbResult, MessageContent, MessageType};
+use crate::{Database, DbError, DbResult, MessageContent, MessageType};
 
 // Shared by native routing and integrations that offer native conversation links.
 pub(crate) const ORDINARY_PRODUCT_ROUTE_PREDICATE: &str = "p.kind = 'ordinary' AND c.runtime_role = 'user' AND c.parent_conversation_id IS NULL AND NOT EXISTS (SELECT 1 FROM product_creation_jobs creation WHERE creation.product_conversation_id = p.id AND creation.status <> 'published')";
@@ -37,7 +37,6 @@ pub enum ProductConversationCloseAvailability {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductConversationCloseUnavailableReason {
-    ActiveCloseAttempt,
     AwaitingTaskApproval,
     AwaitingContinuation,
     HandedOffWithoutContinuation,
@@ -167,7 +166,6 @@ pub enum ContinuationOpeningUpdateRead {
 pub struct ProductConversationSnapshotRead {
     pub aggregate: ProductConversationAggregate,
     pub latest_opening: ContinuationOpeningRead,
-    pub close: Option<CloseProjection>,
     pub messages: Vec<(i64, crate::Message)>,
     pub requested_transcript_row_id: String,
 }
@@ -344,11 +342,7 @@ fn list_projection_from_row(
         })?;
     let latest_state = serde_json::from_str(&row.try_get::<String, _>("latest_state")?)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
-    let close_availability = if row.try_get::<bool, _>("has_active_close_attempt")? {
-        ProductConversationCloseAvailability::Unavailable(
-            ProductConversationCloseUnavailableReason::ActiveCloseAttempt,
-        )
-    } else if row.try_get::<bool, _>("has_awaiting_task_approval")? {
+    let close_availability = if row.try_get::<bool, _>("has_awaiting_task_approval")? {
         ProductConversationCloseAvailability::Unavailable(
             ProductConversationCloseUnavailableReason::AwaitingTaskApproval,
         )
@@ -571,7 +565,7 @@ impl Database {
         let result = async {
             let resolved =
                 Self::resolve_ordinary_product_conversation_on(&mut transaction, reference).await?;
-            crate::close_foundation::require_product_conversation_admission_tx(
+            crate::product_admission::require_product_conversation_admission_tx(
                 &mut transaction,
                 &resolved.requested_transcript_row_id,
             )
@@ -702,12 +696,7 @@ impl Database {
                     latest.continued_in_conv_id AS latest_continued_in_conv_id,
                     latest.work_scope_id AS latest_work_scope_id,
                     activity.updated_at, activity.has_awaiting_task_approval,
-                    activity.has_awaiting_continuation,
-                    EXISTS (
-                        SELECT 1 FROM close_obligations obligation
-                        WHERE obligation.product_conversation_id = product.id
-                          AND (obligation.phase <> 'completed' OR obligation.close_outcome = 'close_incomplete')
-                    ) AS has_active_close_attempt
+                    activity.has_awaiting_continuation
              FROM product_conversations product
              JOIN ranked root_ranked ON root_ranked.product_conversation_id = product.id AND root_ranked.root_rank = 1
              JOIN ranked latest_ranked ON latest_ranked.product_conversation_id = product.id AND latest_ranked.latest_rank = 1
@@ -1036,12 +1025,6 @@ impl Database {
             let latest_opening =
                 Self::read_continuation_opening_on(&mut tx, &aggregate.latest_transcript_row_id)
                     .await?;
-            let close = Self::get_active_close_projection_for_product_on(
-                &mut tx,
-                aggregate.product_conversation.id(),
-            )
-            .instrument(tracing::info_span!("product_conversation.close"))
-            .await?;
             let messages = Self::get_product_conversation_messages_page_on(
                 &mut tx,
                 aggregate.product_conversation.id(),
@@ -1053,7 +1036,6 @@ impl Database {
             Ok(ProductConversationSnapshotRead {
                 aggregate,
                 latest_opening,
-                close,
                 messages,
                 requested_transcript_row_id: resolved.requested_transcript_row_id,
             })
@@ -1876,7 +1858,6 @@ mod tests {
         ContinuationContent, ContinueOutcome, ConvState, MessageContent,
         NewContinuationDispatchIntent,
     };
-    use phoenix_core::domain::close::TranscriptConversationId;
     use phoenix_workflow::ClientTurnKey;
     use std::time::Instant;
 
@@ -3493,37 +3474,6 @@ mod tests {
         assert_eq!(
             snapshot.aggregate.product_conversation.id(),
             &exact_id.product_conversation_id
-        );
-    }
-
-    #[tokio::test]
-    async fn snapshot_read_includes_active_close_projection() {
-        let db = Database::open_in_memory().await.unwrap();
-        let conversation = db
-            .create_conversation("snapshot-close", "snapshot-close", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        db.begin_close_foundation(
-            &conversation.product_conversation_id,
-            &TranscriptConversationId::parse(conversation.id.clone()).unwrap(),
-            "snapshot-close-attempt",
-        )
-        .await
-        .unwrap();
-
-        let snapshot = db
-            .read_ordinary_product_conversation_snapshot(&conversation.id, None, 1)
-            .await
-            .unwrap();
-
-        let close = snapshot.close.expect("active Close projection");
-        assert_eq!(
-            close.obligation.attempt_id().as_str(),
-            "snapshot-close-attempt"
-        );
-        assert_eq!(
-            close.obligation.product_conversation_id(),
-            &conversation.product_conversation_id
         );
     }
 

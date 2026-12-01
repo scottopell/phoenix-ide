@@ -221,7 +221,7 @@ impl Database {
         if input.due_at_us <= input.now_us {
             return Err(invalid("choose a reminder time in the future"));
         }
-        let owner = crate::close_foundation::require_product_conversation_admission_tx(
+        let owner = crate::product_admission::require_product_conversation_admission_tx(
             &mut tx,
             &input.source_transcript_id,
         )
@@ -300,7 +300,7 @@ impl Database {
         if input.due_at_us <= input.now_us {
             return Err(invalid("choose a reminder time in the future"));
         }
-        crate::close_foundation::require_product_conversation_admission_tx(
+        crate::product_admission::require_product_conversation_admission_tx(
             &mut tx,
             &input.source_transcript_id,
         )
@@ -337,7 +337,7 @@ impl Database {
         if let Some(outcome) = changed_state(current, expected_revision) {
             return Ok(outcome);
         }
-        crate::close_foundation::require_product_conversation_admission_tx(&mut tx, transcript_id)
+        crate::product_admission::require_product_conversation_admission_tx(&mut tx, transcript_id)
             .await?;
         let row = sqlx::query(
             "UPDATE reminders SET state = 'cancelled', cancelled_at_us = ?2

@@ -589,7 +589,6 @@ pub enum ProductConversationCloseActionView {
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = "../../../ui/src/generated/")]
 pub enum ProductConversationCloseUnavailableReasonView {
-    ActiveCloseAttempt,
     AwaitingTaskApproval,
     AwaitingContinuation,
     HandedOffWithoutContinuation,
@@ -677,7 +676,6 @@ impl From<crate::db::ContinuationOpeningRead> for ContinuationOpeningView {
 #[ts(export, export_to = "../../../ui/src/generated/")]
 pub struct ProductConversationSnapshotMetadataView {
     pub product_conversation_id: String,
-    pub close: Option<ProductConversationCloseView>,
     pub canonical_route: String,
     pub requested_transcript_row_id: String,
     pub canonical_root: ProductConversationTranscriptRowView,
@@ -758,144 +756,6 @@ pub struct CoordinatorConversationSnapshotView {
 pub enum OrdinaryProductConversationLifecycleView {
     Open,
     History,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct ProductConversationCloseView {
-    pub attempt_id: String,
-    pub phase: ProductConversationClosePhaseView,
-    pub outcome: Option<ProductConversationCloseOutcomeView>,
-    pub run_ordinal: String,
-    pub run_status: ProductConversationCloseRunStatusView,
-    pub failure: Option<ProductConversationCloseFailureView>,
-    pub confirmation_snapshot: Option<ProductConversationCloseInspectionView>,
-    pub inspections: Vec<ProductConversationCloseInspectionView>,
-    pub losses: Vec<ProductConversationCloseLossView>,
-    pub residuals: Vec<ProductConversationCloseResidualView>,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct ProductConversationCloseFailureView {
-    pub occurrence_id: String,
-    pub reason: ProductConversationCloseFailureReasonView,
-    pub detail: String,
-    pub stop_certainty: ProductConversationCloseStopCertaintyView,
-    pub remaining_resources: Vec<ProductConversationCloseRemainingResourceView>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ProductConversationCloseFailureReasonView {
-    RemovalFailed,
-    StillSharedByLiveOwner,
-    ResidualProcessAlive,
-    IdentityNotProven,
-    Interrupted,
-    ManualRepairRequired,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ProductConversationCloseStopCertaintyView {
-    ConversationAndProcessesStopped { confirmed_at_us: String },
-    ShutdownUncertain,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct ProductConversationCloseRemainingResourceView {
-    pub scope: String,
-    pub resource_kind: ProductConversationCloseResourceKindView,
-    pub identity: String,
-    pub disposition: ProductConversationCloseResourceDispositionView,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ProductConversationCloseResourceKindView {
-    Worktree,
-    WorkScope,
-    BashProcessGroup,
-    TmuxServer,
-    PtySession,
-    BrowserSession,
-    EquivalentLiveResource,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ProductConversationCloseResourceDispositionView {
-    Failed,
-    Residual,
-    Unattempted,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ProductConversationCloseOutcomeView {
-    Archived,
-    Cancelled,
-    ArchivedCleanupAttention,
-    CloseIncomplete,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ProductConversationCloseRunStatusView {
-    Running,
-    Stopped,
-    Completed,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct ProductConversationCloseInspectionView {
-    pub scope: String,
-    pub generation: String,
-    pub fingerprint: String,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct ProductConversationCloseLossView {
-    pub scope: String,
-    pub generation: String,
-    pub category: String,
-    pub identity: String,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub struct ProductConversationCloseResidualView {
-    pub scope: String,
-    pub resource_kind: String,
-    pub identity: String,
-    pub reason: String,
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../ui/src/generated/")]
-pub enum ProductConversationClosePhaseView {
-    AwaitingBlockerResolution,
-    AwaitingStopWorkConfirmation,
-    SettlingActiveWork,
-    CancelRequestedDuringSettlement,
-    AwaitingRetirementInspection,
-    AwaitingLossConfirmation,
-    RetirementRequested,
-    NeedsRepair,
-    Completed,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

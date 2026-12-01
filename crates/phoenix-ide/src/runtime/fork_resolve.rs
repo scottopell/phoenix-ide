@@ -1637,7 +1637,6 @@ fn map_db_resolve_error(e: DbError) -> ForkResolveError {
         | DbError::SubAgentLifecycleConflict(_)
         | DbError::ContinuationPrecondition(_)
         | DbError::CloseFoundationConflict(_)
-        | DbError::CloseAdmissionFenced(_)
         | DbError::ProductConversationUnavailable(_)
         | DbError::SteeringQueueFull
         | DbError::ProductCreationClaimLost

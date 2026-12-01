@@ -41,6 +41,16 @@ fn server_failure_disposition(
     }
 }
 
+/// A fatal stop leaves its record before it exits with the fixed status, which
+/// nothing in leaving it may prevent: unwinding from here would wait for the runtime.
+fn exit_after_fatal_record<T>(finish: impl FnOnce(), exit: impl FnOnce(i32) -> T) -> T {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finish)) {
+        // Dropping a payload can panic too.
+        std::mem::forget(panic);
+    }
+    exit(phoenix_ide::FATAL_LOCAL_AUTHORITY_EXIT)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This private exec protocol must run before browser shims, diagnostics,
     // configuration, or the application runtime are initialized.
@@ -93,7 +103,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = &result {
                 match server_failure_disposition(error.as_ref()) {
                     ServerFailureDisposition::ExitFatalLocalAuthority => {
-                        std::process::exit(phoenix_ide::FATAL_LOCAL_AUTHORITY_EXIT);
+                        exit_after_fatal_record(phoenix_ide::finish_fatal_record, |code| {
+                            std::process::exit(code)
+                        });
                     }
                     ServerFailureDisposition::RecordDiagnostic => {
                         phoenix_ide::record_fatal_diagnostic(error);
@@ -111,6 +123,29 @@ mod tests {
     use super::{
         parse_invocation, server_failure_disposition, Invocation, ServerFailureDisposition,
     };
+
+    #[test]
+    fn a_fatal_exit_finishes_its_record_first_and_keeps_its_status() {
+        let finished = std::cell::Cell::new(false);
+        let exit =
+            super::exit_after_fatal_record(|| finished.set(true), |code| (finished.get(), code));
+        assert_eq!(exit, (true, 70));
+    }
+
+    #[test]
+    fn a_panic_while_finishing_the_record_cannot_prevent_the_fatal_exit() {
+        struct PanicsWhenDropped;
+        impl Drop for PanicsWhenDropped {
+            fn drop(&mut self) {
+                panic!("payload drop");
+            }
+        }
+        let exit = super::exit_after_fatal_record(
+            || std::panic::panic_any(PanicsWhenDropped),
+            |code| code,
+        );
+        assert_eq!(exit, 70);
+    }
 
     #[test]
     fn parses_supported_invocations() {

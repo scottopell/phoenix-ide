@@ -10,7 +10,6 @@ function lifecycleSnapshot(
 ): ProductConversationSnapshotView {
   return {
     product_conversation_id: 'product-alpha',
-    close: null,
     latest_opening: { status: 'none' },
     canonical_route: '/c/product-alpha',
     requested_transcript_row_id: 'row-root',
@@ -76,11 +75,6 @@ function makeConv(
 describe('ConversationStore shared transcript authority', () => {
   it.each([
     { ordinary_lifecycle: 'history' as const },
-    { close: {
-      attempt_id: 'close-attempt', phase: 'needs_repair' as const,
-      outcome: 'close_incomplete' as const, run_ordinal: '1', run_status: 'stopped' as const,
-      failure: null, confirmation_snapshot: null, inspections: [], losses: [], residuals: [],
-    } },
   ])('retains revocation and retry across subscribers and subscription remounts: %j', (revoked) => {
     const store = new ConversationStore();
     const rowId = 'row-latest';

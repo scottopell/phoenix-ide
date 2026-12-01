@@ -371,18 +371,14 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
       question_resolution: staleMessage.question_resolution ?? null,
       display_data: staleMessage.display_data ?? null, usage_data: staleMessage.usage_data ?? null };
 
-    snapshot = { ...snapshot, ordinary_lifecycle: 'open', writable_transcript_row_id: null,
-      close: { attempt_id: 'incomplete-close', phase: 'completed', outcome: 'close_incomplete',
-        run_ordinal: '1', run_status: 'stopped', confirmation_snapshot: null,
-        inspections: [], losses: [], residuals: [], failure: null },
+    snapshot = { ...snapshot, ordinary_lifecycle: 'history', writable_transcript_row_id: null,
       segments: snapshot.segments.map((segment) => segment.transcript_row_id === latestRow
         ? { ...segment, messages: [{ ...snapshotMessage, content: { text: 'FRESH_SNAPSHOT_MARKER' } }] }
         : segment) };
     act(() => notifyProductConversationSnapshotChanged('pc-product-alpha'));
 
-    await screen.findByTestId('product-conversation-close-incomplete');
+    await screen.findByTestId('product-conversation-history');
     expect(screen.queryByText('composer owner')).not.toBeInTheDocument();
-    expect(screen.getByTestId('product-conversation-close-live-update-owner')).toBeInTheDocument();
     expect(screen.getByText('FRESH_SNAPSHOT_MARKER')).toBeInTheDocument();
     expect(screen.queryByText('Live question')).not.toBeInTheDocument();
     expect(store.getSnapshot(latestRow).messages[0]).toBe(staleMessage);
@@ -406,20 +402,18 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
     expect(screen.queryByText('RETIRED_ATOM_MARKER')).not.toBeInTheDocument();
     expect(screen.queryByText('FRESH_SNAPSHOT_MARKER')).not.toBeInTheDocument();
 
-    const retryClose = snapshot.close!;
     if (lifecycle === 'A→B→A') {
       const snapshotA = snapshot;
       snapshot = { ...snapshot, product_conversation_id: 'other', latest_transcript_row_id: 'row-B',
-        close: null, writable_transcript_row_id: 'row-B', segments: [] };
+        ordinary_lifecycle: 'open', writable_transcript_row_id: 'row-B', segments: [] };
       seed('row-B');
       fireEvent.click(screen.getByText('leave A'));
       await screen.findByText('Live question');
-      snapshot = { ...snapshotA, close: null };
+      snapshot = { ...snapshotA, ordinary_lifecycle: 'history' };
       fireEvent.click(screen.getByText('return A'));
       await screen.findByText('REFRESHED_SNAPSHOT_MARKER');
     } else if (lifecycle === 'remount') {
       view.unmount();
-      snapshot = { ...snapshot, close: null };
       view = await open('REFRESHED_SNAPSHOT_MARKER');
     }
     expect(screen.queryByText('Live question')).not.toBeInTheDocument();
@@ -427,15 +421,14 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
 
     const connectionCalls = vi.mocked(useConnection).mock.calls.length;
     commits.length = 0;
-    snapshot = { ...snapshot, close: { ...retryClose, phase: 'settling_active_work',
-      outcome: null, run_ordinal: '2', run_status: 'running' } };
+    snapshot = { ...snapshot, ordinary_lifecycle: 'open' };
     act(() => notifyProductConversationSnapshotChanged('pc-product-alpha'));
     await waitFor(() => expect(vi.mocked(useConnection).mock.calls.length).toBeGreaterThan(connectionCalls));
     const hydration = vi.mocked(useConnection).mock.calls.at(-1)![0];
     expect(hydration.conversationId).toBe(latestRow);
     expect(hydration.getLastAppliedEventSeq).toBeUndefined();
     expect(hydration.getTranscriptGeneration).toBeUndefined();
-    expect(screen.queryByTestId('product-conversation-close-incomplete')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('product-conversation-history')).not.toBeInTheDocument();
     expect(screen.queryByText('composer owner')).not.toBeInTheDocument();
     expect(commits.length).toBeGreaterThan(0);
     for (const commit of commits) {
@@ -488,7 +481,7 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
     for (const commit of commits) {
       expect(commit.find((row) => row.key === staleMessage.message_id)?.text).toBe('FRESH_INIT_MARKER');
     }
-    snapshot = { ...snapshot, close: null, writable_transcript_row_id: latestRow };
+    snapshot = { ...snapshot, writable_transcript_row_id: latestRow };
     await act(async () => notifyProductConversationSnapshotChanged('pc-product-alpha'));
     expect(store.getTranscriptAuthority(latestRow).kind).toBe('live');
     await startStream('restored-stream', 'RESTORED_STREAM_MARKER');

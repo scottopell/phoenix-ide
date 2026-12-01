@@ -282,8 +282,13 @@ AND present `<details>` and `<summary>` as a native disclosure according to
 REQ-CONV-025
 AND keep code and tables readable at any width by scrolling them horizontally
 without scrolling the transcript horizontally
-AND show the source text of unsupported, malformed or unterminated markup
-rather than omit it
+AND interpret Markdown as the web conversation renderer does, as
+`markdown_parity.md` states feature by feature, including footnotes, hidden
+reference definitions, dropped table cells beyond the header's columns, and an
+empty box for an empty fence
+AND show raw HTML, and content nested deeper than the renderer's limit, as source
+text
+AND open only absolute http, https and mailto links
 AND use the same block presentation for streaming and finalized text, so that
 finalizing a message does not change how its text is laid out
 AND SHALL NOT run scripts, load remote images, or render raw HTML
@@ -858,6 +863,33 @@ AND SHALL expose truthful accessible naming and disabled-state feedback.
 
 ---
 
+### REQ-IOS-027: TestFlight Distribution
+
+WHEN a TestFlight build is uploaded by the hosted workflow
+THE SYSTEM SHALL require the build commit to be the head of `main`, again at signing
+AND require the newest completed, uncancelled iOS CI run on `main` covering the same iOS sources to have passed
+
+WHEN the workflow signs or uploads
+THE SYSTEM SHALL expose signing credentials only in a protected environment, to a job that installs and builds nothing and that verifies the archive it received
+AND remove credential files when that step ends, including on failure
+
+WHEN an archive is about to be signed
+THE SYSTEM SHALL refuse it, before any credential reaches the signing tool, unless it holds exactly the one unsigned app, with no link, nested bundle, embedded entitlement or code besides the app's executable
+
+WHEN a build is prepared for upload
+THE SYSTEM SHALL give it the UTC minute of its archive as build number
+AND SHALL refuse it when its version, bundle identifier, SDK, export-compliance declaration or signature is not the intended one, when its binary contains Debug-only code, or when it uses a required-reason API that its privacy manifest does not declare
+
+THE SYSTEM SHALL offer a validate mode that archives, signs and exports without uploading
+
+Uploaded builds SHALL be restricted to internal testing.
+
+**Rationale:** The app holds the server password and messages that exist nowhere
+else until delivered, so a build must be traceable to reviewed sources and must
+install over the previous one.
+
+---
+
 ### REQ-IOS-023: Unread Conversations and Mark Unread
 
 WHEN the native conversation list refreshes
@@ -1004,9 +1036,19 @@ AND accept annotations without draft text as a non-empty message
 An annotation's anchor is its message, block index, UTF-16 range within that
 block's rendered text, and quotation. The block index counts the message's
 selectable text blocks from zero in reading order, across all of its agent text
-content. Each paragraph, heading, list item's own text, code block, table cell
-and disclosure summary is one block; a list item's nested blocks and a
-disclosure's contents follow it and count whether or not they are shown.
+content, and never restarts within a message. Each paragraph, heading, code block,
+table cell (header first, then row by row), disclosure summary and source block is
+one block when its rendered text is non-empty. A list item's nested blocks and a
+disclosure's contents follow it and count whether or not they are shown. A
+footnote's blocks count after the body, in footnote order. Quotes and lists are
+containers, not blocks, and their children count. Rules, list markers, task markers
+and empty text do not count.
+
+Rendered text is exactly the text view's string. Task boxes, bullets, ordinals,
+footnote numbers beside their notes, and code info strings are drawn outside it; a
+footnote reference is its number; a soft break is one space and a hard break one
+newline; a code block drops its one trailing newline; an image is its alt text, or
+"Image" when that is empty.
 
 **Rationale:** Reacting to specific passages of a reply is a core feedback
 journey, at a desk or on the move. The presentation follows the compact web
