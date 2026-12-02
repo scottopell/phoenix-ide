@@ -2820,4 +2820,20 @@ final class ServerManagerHelpersTests: XCTestCase {
         await runner.waitForTeardown()
         XCTAssertEqual(runner.status, .idle)
     }
+
+    func testUserConfigTomlPreservesTypographicQuotesInsideAlreadyValidTOMLStrings() throws {
+        let validToml = """
+        [llm]
+        api_key_helper = "ddtool auth token"
+
+        [llm.custom_headers]
+        X-Team = "Engineering’s “Tools”"
+        """
+        let parsed = try UserConfigTomlParser.parseSnippet(validToml)
+        XCTAssertEqual(parsed.llm.customHeaders["X-Team"], "Engineering’s “Tools”")
+
+        let serialized = UserConfigTomlParser.serializeLLMBlock(parsed.llm)
+        let reparsed = try UserConfigTomlParser.parseSnippet(serialized)
+        XCTAssertEqual(reparsed.llm.customHeaders["X-Team"], "Engineering’s “Tools”")
+    }
 }

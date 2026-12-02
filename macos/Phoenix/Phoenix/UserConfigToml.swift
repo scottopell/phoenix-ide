@@ -246,7 +246,7 @@ enum UserConfigTomlParser {
         "openai_chat_completions",
     ]
 
-    static func normalizePastedSnippet(_ raw: String) -> String {
+    static func stripPastedCodeFences(_ raw: String) -> String {
         var text = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -263,20 +263,114 @@ enum UserConfigTomlParser {
                 text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-
-        // Normalize smart quotes mangled by Slack / macOS editors
-        text = text
-            .replacingOccurrences(of: "\u{201C}", with: "\"")
-            .replacingOccurrences(of: "\u{201D}", with: "\"")
-            .replacingOccurrences(of: "\u{2018}", with: "'")
-            .replacingOccurrences(of: "\u{2019}", with: "'")
-
         return text
     }
 
+    static func repairSmartQuoteDelimiters(_ text: String) -> String {
+        var result = ""
+        var activeMultiline: TomlMultilineDelimiter?
+        var inDouble = false
+        var inSingle = false
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if let delimiter = activeMultiline {
+                if delimiter == .basic && ch == "\\" {
+                    result.append(ch)
+                    index = text.index(after: index)
+                    if index < text.endIndex {
+                        result.append(text[index])
+                        index = text.index(after: index)
+                    }
+                    continue
+                }
+                let quoteChar: Character = delimiter == .basic ? "\"" : "'"
+                if ch == quoteChar {
+                    var runEnd = index
+                    var runLength = 0
+                    while runEnd < text.endIndex && text[runEnd] == quoteChar {
+                        runEnd = text.index(after: runEnd)
+                        runLength += 1
+                    }
+                    result.append(contentsOf: text[index..<runEnd])
+                    if runLength >= 3 {
+                        activeMultiline = nil
+                    }
+                    index = runEnd
+                    continue
+                }
+                result.append(ch)
+                index = text.index(after: index)
+                continue
+            }
+            if inDouble {
+                if ch == "\\" {
+                    result.append(ch)
+                    index = text.index(after: index)
+                    if index < text.endIndex {
+                        result.append(text[index])
+                        index = text.index(after: index)
+                    }
+                    continue
+                }
+                if ch == "\"" { inDouble = false }
+                result.append(ch)
+                index = text.index(after: index)
+                continue
+            }
+            if inSingle {
+                if ch == "'" { inSingle = false }
+                result.append(ch)
+                index = text.index(after: index)
+                continue
+            }
+            if text[index...].hasPrefix("\"\"\"") {
+                activeMultiline = .basic
+                result.append("\"\"\"")
+                index = text.index(index, offsetBy: 3)
+                continue
+            }
+            if text[index...].hasPrefix("'''") {
+                activeMultiline = .literal
+                result.append("'''")
+                index = text.index(index, offsetBy: 3)
+                continue
+            }
+            switch ch {
+            case "\"":
+                inDouble = true
+                result.append("\"")
+            case "'":
+                inSingle = true
+                result.append("'")
+            case "\u{201C}", "\u{201D}":
+                result.append("\"")
+            case "\u{2018}", "\u{2019}":
+                result.append("'")
+            default:
+                result.append(ch)
+            }
+            index = text.index(after: index)
+        }
+        return result
+    }
+
+    static func normalizePastedSnippet(_ raw: String) -> String {
+        repairSmartQuoteDelimiters(stripPastedCodeFences(raw))
+    }
+
     static func parseSnippet(_ raw: String) throws -> ParsedPastedConfig {
-        let normalized = normalizePastedSnippet(raw)
-        let llm = try parseLLM(normalized, allowSharedConfigSections: false)
+        let unfenced = stripPastedCodeFences(raw)
+        let llm: UserLLMConfig
+        do {
+            llm = try parseLLM(unfenced, allowSharedConfigSections: false)
+        } catch let initialError {
+            let repaired = repairSmartQuoteDelimiters(unfenced)
+            guard repaired != unfenced else {
+                throw initialError
+            }
+            llm = try parseLLM(repaired, allowSharedConfigSections: false)
+        }
         guard !llm.isEmpty else {
             throw UserConfigTomlError.noLLMConfiguration
         }
