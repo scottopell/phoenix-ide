@@ -138,6 +138,11 @@ async fn reconcile_startup_continuations(
 }
 
 impl AppState {
+    /// Federation is available only when an owner password is configured.
+    pub fn federation(&self) -> Option<federation::FederationEnabled> {
+        federation::FederationEnabled::from_configured(self.password.as_ref())
+    }
+
     /// Create new application state and start the sub-agent handler
     // Each argument is a distinct startup-resolved dependency (db, registry,
     // platform, mcp, credentials, password, deployment facts, runtime env);
@@ -202,6 +207,10 @@ impl AppState {
             credential_helper.clone(),
             &runtime_env,
         ));
+        if let Some(federation) = federation::FederationEnabled::from_configured(password.as_ref())
+        {
+            runtime.enable_federation(federation);
+        }
         startup.enter("reconcile_continuations");
         reconcile_startup_continuations(&runtime).await?;
         runtime.require_startup_local_authority()?;

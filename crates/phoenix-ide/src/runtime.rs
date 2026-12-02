@@ -700,6 +700,9 @@ enum SteeringAppendAuthority<'a> {
 
 pub struct RuntimeManager {
     db: Database,
+    /// Set once at startup when an owner password is configured; outbound
+    /// federation refuses while it is empty.
+    federation: std::sync::OnceLock<crate::api::federation::FederationEnabled>,
     llm_registry: Arc<ModelRegistry>,
     message_retriever: Arc<dyn crate::db::MessageRetriever>,
     platform: PlatformCapability,
@@ -2561,6 +2564,14 @@ async fn accepts_browser_scope_event(
 }
 
 impl RuntimeManager {
+    pub(crate) fn enable_federation(&self, federation: crate::api::federation::FederationEnabled) {
+        let _ = self.federation.set(federation);
+    }
+
+    pub(crate) fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation.get().copied()
+    }
+
     pub(crate) fn live_materialized_handle_count(&self) -> Option<u64> {
         self.runtimes
             .try_read()
@@ -2651,6 +2662,7 @@ impl RuntimeManager {
         );
         Self {
             db,
+            federation: std::sync::OnceLock::new(),
             llm_registry,
             message_retriever,
             platform,
@@ -5192,6 +5204,7 @@ impl RuntimeManager {
             send_chat,
             self.work_scope_load.clone(),
             &self.db,
+            self.federation(),
         );
         coordinator_tools.extend(
             crate::conversation_action_tools::tools(self.clone(), conversation_id)
@@ -6094,6 +6107,7 @@ impl RuntimeManager {
                             self.message_retriever.clone(),
                         ),
                         self.db.clone(),
+                        self.federation(),
                     )),
                     agent_catalog.clone(),
                 )

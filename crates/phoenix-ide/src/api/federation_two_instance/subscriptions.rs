@@ -146,10 +146,16 @@ fn coordinator_tool(
         crate::api::resource_monitor::ResourceMonitor::new(),
         phoenix_terminal::ActiveTerminals::new(),
     );
-    crate::coordinator_tools::tools(global_read, send_chat, load, &db)
-        .into_iter()
-        .find(|tool| tool.name() == name)
-        .unwrap_or_else(|| panic!("Coordinator registry must expose {name}"))
+    crate::coordinator_tools::tools(
+        global_read,
+        send_chat,
+        load,
+        &db,
+        Some(crate::api::federation::gate::test_federation()),
+    )
+    .into_iter()
+    .find(|tool| tool.name() == name)
+    .unwrap_or_else(|| panic!("Coordinator registry must expose {name}"))
 }
 
 fn tool_context() -> phoenix_tools::ToolContext {
@@ -373,9 +379,15 @@ async fn https_subscription_future_only_nonempty_idle_and_busy_admission_ack_and
     );
     let remote = remote.subscription;
     commit_terminal(&b, &source, TerminalFactOutcome::Completed).await;
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    assert_eq!(
+        sync_once(None, &a.state.db, &a.state.runtime, &remote).await,
+        Err(
+            crate::api::federation::FederationClientError::FederationRequiresOwnerPassword
+                .to_string()
+        )
+    );
+    assert_eq!(refreshed(&a, &remote).await.admitted_cursor.get(), 0);
+    sync(&a, &remote).await.unwrap();
     let remote = refreshed(&a, &remote).await;
     assert_eq!(remote.admitted_cursor.get(), 1);
     let history = a
@@ -394,9 +406,7 @@ async fn https_subscription_future_only_nonempty_idle_and_busy_admission_ack_and
             .unwrap(),
         1
     );
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    sync(&a, &remote).await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM federation_terminal_payloads")
             .fetch_one(b.state.db.pool())
@@ -413,15 +423,11 @@ async fn https_subscription_future_only_nonempty_idle_and_busy_admission_ack_and
         .unwrap();
     super::materialize_received(&a, &coordinator).await;
     commit_terminal(&b, &source, TerminalFactOutcome::Failed).await;
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    sync(&a, &remote).await.unwrap();
     let remote = refreshed(&a, &remote).await;
     assert_eq!(remote.admitted_cursor.get(), 2);
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM steering_messages WHERE conversation_id = ?1 AND origin_kind = 'subscription_event'").bind(&coordinator).fetch_one(a.state.db.pool()).await.unwrap(), 1);
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    sync(&a, &remote).await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM federation_terminal_payloads")
             .fetch_one(b.state.db.pool())
@@ -727,9 +733,7 @@ async fn actual_close_before_authorization_suppresses_a_staged_nonempty_replay()
     commit_terminal(&b, &source, TerminalFactOutcome::Completed).await;
     let pending = stage_one(&a, &b, &peer, &remote).await;
     close_source(&b, &source).await;
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    sync(&a, &remote).await.unwrap();
     let row = refreshed(&a, &remote).await;
     assert_eq!(row.state, SubscriptionState::SourceClosed);
     assert_eq!(row.admitted_cursor, SubscriptionCursor::START);
@@ -827,15 +831,11 @@ async fn actual_close_after_source_authorization_suppresses_unadmitted_fact() {
         .unwrap();
     // Leave the confirmed receipt unadmitted to exercise the crash/restart recovery window.
     close_source(&b, &source).await;
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    sync(&a, &remote).await.unwrap();
     let row = refreshed(&a, &remote).await;
     assert_eq!(row.admitted_cursor, SubscriptionCursor::START);
     assert_eq!(row.state, SubscriptionState::SourceClosed);
-    sync_once(&a.state.db, &a.state.runtime, &row)
-        .await
-        .unwrap();
+    sync(&a, &row).await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM durable_turns WHERE origin_subscription_event_id = ?1"
@@ -919,11 +919,11 @@ async fn unsubscribe_before_create_reaches_source_confirms_exact_retry_and_fence
     let mut retry = request.clone();
     retry.operation = SubscriptionOperation::Unsubscribe;
     assert!(matches!(
-        request_peer(&peer, &retry).await.unwrap().result,
+        request_peer(&resolved(&peer), &retry).await.unwrap().result,
         SubscriptionResult::Unsubscribed
     ));
     assert!(matches!(
-        request_peer(&peer, &request).await,
+        request_peer(&resolved(&peer), &request).await,
         Err(crate::api::federation::FederationClientError::RemoteRejected(_))
     ));
     let reopened =
@@ -1033,9 +1033,7 @@ async fn offline_unsubscribe_is_locally_stopped_and_retries_the_exact_remote_ide
     .await
     .is_err());
     a.save_connection(&b, &peer.bearer_credential).await;
-    sync_once(&a.state.db, &a.state.runtime, &stopped)
-        .await
-        .unwrap();
+    sync(&a, &stopped).await.unwrap();
     assert!(!refreshed(&a, &remote).await.pending_unsubscribe);
     let state: String =
         sqlx::query_scalar("SELECT state FROM federation_subscriptions WHERE id = ?1")
@@ -1097,7 +1095,7 @@ async fn subscription_https_transport_rejects_malformed_oversized_redirect_and_t
             Uuid::new_v4(),
         );
         let error = request_peer_with_timeout(
-            &peer,
+            &resolved(&peer),
             &request,
             std::time::Duration::from_millis(if mode == "timeout" { 50 } else { 2000 }),
         )
@@ -1353,9 +1351,7 @@ async fn source_and_coordinator_continuation_preserve_exact_fact_and_follow_curr
         .unwrap()
         .unwrap();
     let current_coordinator = continue_member(&a, &original_coordinator).await;
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    sync(&a, &remote).await.unwrap();
     let row = refreshed(&a, &remote).await;
     assert_eq!(row.admitted_cursor.get(), 1);
     let history = a
@@ -1424,9 +1420,7 @@ async fn source_and_coordinator_continuation_preserve_exact_fact_and_follow_curr
             .to_string()
     );
     commit_terminal(&b, &successor, TerminalFactOutcome::Failed).await;
-    sync_once(&a.state.db, &a.state.runtime, &row)
-        .await
-        .unwrap();
+    sync(&a, &row).await.unwrap();
     let row = refreshed(&a, &row).await;
     assert_eq!(row.admitted_cursor.get(), 2);
     let history = a
@@ -1595,9 +1589,7 @@ async fn source_revocation_without_pending_notifications_ends_create_or_replay_l
             .unwrap()
             .subscription;
             commit_terminal(&b, &source, TerminalFactOutcome::Completed).await;
-            sync_once(&a.state.db, &a.state.runtime, &remote)
-                .await
-                .unwrap();
+            sync(&a, &remote).await.unwrap();
         }
         let remote = a
             .state
@@ -1638,7 +1630,7 @@ async fn source_revocation_without_pending_notifications_ends_create_or_replay_l
             .fetch_all(b.state.db.pool())
             .await
             .unwrap();
-        let sync_result = sync_once(&a.state.db, &a.state.runtime, &remote).await;
+        let sync_result = sync(&a, &remote).await;
         if enrolled {
             sync_result.unwrap();
         } else {
@@ -1788,7 +1780,7 @@ async fn revoked_bearer_cannot_recover_an_already_authorized_delivery_receipt_ov
             delivery: pending.content,
         },
     };
-    let authorized = request_peer(&peer, &request).await.unwrap();
+    let authorized = request_peer(&resolved(&peer), &request).await.unwrap();
     assert!(matches!(
         authorized.result,
         SubscriptionResult::Authorization {
@@ -1811,7 +1803,7 @@ async fn revoked_bearer_cannot_recover_an_already_authorized_delivery_receipt_ov
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert!(matches!(
-        request_peer(&peer, &request).await,
+        request_peer(&resolved(&peer), &request).await,
         Err(crate::api::federation::FederationClientError::SubscriptionAuthenticationRejected)
     ));
     assert_eq!(
@@ -1825,7 +1817,7 @@ async fn revoked_bearer_cannot_recover_an_already_authorized_delivery_receipt_ov
         refreshed(&a, &remote).await.admitted_cursor,
         SubscriptionCursor::START
     );
-    let receipt = unsubscribe_remote(&a.state.db, &peer, &remote)
+    let receipt = unsubscribe_remote(&a.state.db, &resolved(&peer), &remote)
         .await
         .unwrap();
     assert!(receipt.local_stopped);
@@ -1889,11 +1881,9 @@ async fn source_unsubscribe_or_revoke_before_authorization_suppresses_staged_adm
                 subscription_id: remote.subscription_id,
                 operation: SubscriptionOperation::Unsubscribe,
             };
-            assert!(request_peer(&peer, &request).await.is_ok());
+            assert!(request_peer(&resolved(&peer), &request).await.is_ok());
         }
-        sync_once(&a.state.db, &a.state.runtime, &remote)
-            .await
-            .unwrap();
+        sync(&a, &remote).await.unwrap();
         let ended = refreshed(&a, &remote).await;
         assert_eq!(ended.state, state);
         assert_eq!(ended.admitted_cursor, SubscriptionCursor::START);
@@ -1994,9 +1984,7 @@ async fn disconnected_age_gap_retains_terminal_evidence_and_has_remote_presentat
             .unwrap(),
         1
     );
-    sync_once(&a.state.db, &a.state.runtime, &remote)
-        .await
-        .unwrap();
+    sync(&a, &remote).await.unwrap();
     let remote = refreshed(&a, &remote).await;
     assert_eq!(remote.admitted_cursor, SubscriptionCursor::START);
     let history = a
@@ -2036,4 +2024,31 @@ async fn disconnected_age_gap_retains_terminal_evidence_and_has_remote_presentat
     ));
     a.stop().await;
     b.stop().await;
+}
+
+async fn sync(
+    instance: &TestInstance,
+    remote: &phoenix_db::federation_subscriptions::RemoteSubscription,
+) -> Result<(), String> {
+    sync_once(
+        instance.state.runtime.federation(),
+        &instance.state.db,
+        &instance.state.runtime,
+        remote,
+    )
+    .await
+}
+
+fn resolved(peer: &phoenix_db::FederationPeerConnection) -> crate::api::federation::ResolvedPeer {
+    crate::api::federation::ResolvedPeer::new(
+        phoenix_db::FederationPeerConnection {
+            peer_instance_id: peer.peer_instance_id,
+            peer_display_name: peer.peer_display_name.clone(),
+            base_url: peer.base_url.clone(),
+            bearer_credential: peer.bearer_credential.clone(),
+            tls_trust: peer.tls_trust.clone(),
+            created_at: peer.created_at,
+        },
+        crate::api::federation::gate::test_federation(),
+    )
 }

@@ -81,6 +81,7 @@ impl TestInstance {
             None,
         ));
         state.terminals = state.runtime.terminals.clone();
+        crate::api::federation::gate::enable_test_federation(&mut state);
         state.sessions = super::auth::SessionStore::new(state.db.clone(), String::new());
         state.message_retriever = Arc::new(state.db.fts_retriever());
         if search_ready {

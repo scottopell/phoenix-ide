@@ -3,7 +3,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Json,
 };
 use phoenix_core::domain::{
     conversation_goal::{GoalDisposition, GoalHistoryEntry, GoalId, GoalText, GoalVersion},
@@ -22,8 +22,8 @@ mod service;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::api::handlers::RecordedRouter<AppState> {
+    crate::api::handlers::RecordedRouter::new()
         .route(
             "/api/product-conversations/{reference}/goal",
             get(current).post(create),

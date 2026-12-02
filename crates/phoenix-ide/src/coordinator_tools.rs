@@ -321,20 +321,24 @@ use phoenix_core::domain::bash_types::{BashInvocation, BashSpawnTarget};
 pub(crate) fn research_tools(
     service: GlobalReadService,
     db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 ) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SearchConversations(service.clone())),
         instance::RouteTool::boxed(FederatedReadConversation {
+            federation,
             service: service.clone(),
             remote_db: db.clone(),
         }),
         instance::RouteTool::boxed(FederatedQueryDatabase {
+            federation,
             service: service.clone(),
             remote_db: db.clone(),
         }),
         Arc::new(WorkScopeResearchReadFile(service.clone())),
         Arc::new(WorkScopeCoordinatorBash(service.clone())),
         instance::RouteTool::boxed(ResolveReference {
+            federation,
             service,
             remote_db: db,
         }),
@@ -406,20 +410,24 @@ pub(crate) fn tools(
     send_chat: Arc<SendChatApplicationService>,
     load: Arc<crate::api::work_scope_load::WorkScopeLoadService>,
     db: &crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 ) -> Vec<Arc<dyn Tool>> {
     let watch_db = send_chat.db().clone();
     let close_retry = send_chat.clone();
     let mut tools = WritingConversationTools::new(
         Arc::new(SearchConversations(service.clone())),
         instance::RouteTool::boxed(FederatedReadConversation {
+            federation,
             service: service.clone(),
             remote_db: db.clone(),
         }),
         instance::RouteTool::boxed(FederatedQueryDatabase {
+            federation,
             service: service.clone(),
             remote_db: db.clone(),
         }),
         instance::RouteTool::boxed(FederatedSendConversationMessage {
+            federation,
             local: SendConversationMessage {
                 service: service.clone(),
                 send_chat,
@@ -433,6 +441,7 @@ pub(crate) fn tools(
     tools.insert(
         3,
         instance::RouteTool::boxed(ResolveReference {
+            federation,
             service: service.clone(),
             remote_db: db.clone(),
         }),
@@ -447,14 +456,17 @@ pub(crate) fn tools(
         GlobalCoordinatorSvgSourceResolver(service),
     ))));
     tools.push(instance::RouteTool::boxed(WatchConversation {
+        federation,
         db: watch_db.clone(),
         peer_db: db.clone(),
     }));
     tools.push(instance::RouteTool::boxed(UnwatchConversation {
+        federation,
         db: watch_db.clone(),
         peer_db: db.clone(),
     }));
     tools.push(Arc::new(ListWatchedConversations {
+        federation,
         db: watch_db,
         peer_db: db.clone(),
     }));
@@ -538,14 +550,17 @@ impl Tool for WorkScopeLoadTool {
 struct WatchConversation {
     db: crate::db::Database,
     peer_db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 }
 struct UnwatchConversation {
     db: crate::db::Database,
     peer_db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 }
 struct ListWatchedConversations {
     db: crate::db::Database,
     peer_db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 }
 
 #[derive(Deserialize)]
@@ -674,6 +689,9 @@ impl instance::RoutedTool for WatchConversation {
     fn resolution_db(&self) -> &crate::db::Database {
         &self.peer_db
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation
+    }
     fn self_peer_policy(&self) -> instance::SelfPeerPolicy {
         instance::SelfPeerPolicy::Allow
     }
@@ -736,6 +754,9 @@ impl instance::RoutedTool for UnwatchConversation {
     }
     fn resolution_db(&self) -> &crate::db::Database {
         &self.peer_db
+    }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation
     }
     fn self_peer_policy(&self) -> instance::SelfPeerPolicy {
         instance::SelfPeerPolicy::Allow
@@ -807,6 +828,7 @@ impl Tool for ListWatchedConversations {
             },
             ListWatchRequest::Remote { instance, after } => {
                 let peer = match crate::api::federation::resolve_tool_peer_allow_self(
+                    self.federation,
                     &self.peer_db,
                     &instance,
                     instance::PeerResolution::WatchUuidIdentity,
@@ -1043,6 +1065,7 @@ impl Tool for ReadEventEvidence {
 struct FederatedReadConversation {
     service: GlobalReadService,
     remote_db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1066,6 +1089,7 @@ enum QueryDatabase {
 struct FederatedQueryDatabase {
     service: GlobalReadService,
     remote_db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1084,6 +1108,7 @@ fn required_query_sql(input: &Value) -> Result<(), String> {
 struct ResolveReference {
     service: GlobalReadService,
     remote_db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1107,6 +1132,7 @@ struct SendConversationMessageInput {
 struct FederatedSendConversationMessage {
     local: SendConversationMessage,
     db: crate::db::Database,
+    federation: Option<crate::api::federation::FederationEnabled>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1219,6 +1245,9 @@ impl instance::RoutedTool for FederatedReadConversation {
     fn resolution_db(&self) -> &crate::db::Database {
         &self.remote_db
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation
+    }
     fn self_peer_policy(&self) -> instance::SelfPeerPolicy {
         instance::SelfPeerPolicy::Allow
     }
@@ -1327,6 +1356,9 @@ impl instance::RoutedTool for FederatedQueryDatabase {
     fn resolution_db(&self) -> &crate::db::Database {
         &self.remote_db
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation
+    }
     fn self_peer_policy(&self) -> instance::SelfPeerPolicy {
         instance::SelfPeerPolicy::Allow
     }
@@ -1403,6 +1435,9 @@ impl instance::RoutedTool for ResolveReference {
     }
     fn resolution_db(&self) -> &crate::db::Database {
         &self.remote_db
+    }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation
     }
     fn self_peer_policy(&self) -> instance::SelfPeerPolicy {
         instance::SelfPeerPolicy::Allow
@@ -1648,6 +1683,9 @@ impl instance::RoutedTool for FederatedSendConversationMessage {
     fn resolution_db(&self) -> &crate::db::Database {
         &self.db
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation
+    }
     fn self_peer_policy(&self) -> instance::SelfPeerPolicy {
         instance::SelfPeerPolicy::Allow
     }
@@ -1850,6 +1888,14 @@ fn result(value: Result<String, String>) -> ToolOutput {
 mod tests {
     use super::*;
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the optional federation field of the tools under test"
+    )]
+    fn test_federation() -> Option<crate::api::federation::FederationEnabled> {
+        Some(crate::api::federation::gate::test_federation())
+    }
+
     /// `@self` names the caller's own transcript, which a peer cannot see.
     #[test]
     fn remote_read_rejects_self_relative_reference() {
@@ -1956,6 +2002,7 @@ mod tests {
         let registry = crate::tools::ToolRegistry::coordinator_research(research_tools(
             GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever())),
             db,
+            test_federation(),
         ));
         let names: std::collections::BTreeSet<_> = registry
             .definitions()
@@ -2044,6 +2091,7 @@ mod tests {
         let query = crate::tools::ToolRegistry::coordinator_research(research_tools(
             GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever())),
             db,
+            test_federation(),
         ))
         .find_tool("query_database")
         .unwrap();
@@ -2119,6 +2167,7 @@ mod tests {
         let tools = research_tools(
             GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever())),
             db,
+            test_federation(),
         );
         let bash = tools.iter().find(|tool| tool.name() == "bash").unwrap();
         let ctx = ToolContext::new_without_filesystem(
@@ -2182,6 +2231,7 @@ mod tests {
             .unwrap();
         let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
         let tool = instance::RouteTool::boxed(ResolveReference {
+            federation: test_federation(),
             service,
             remote_db: db,
         });
@@ -2205,6 +2255,7 @@ mod tests {
         let db = crate::db::Database::open_in_memory().await.unwrap();
         let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
         let tool = instance::RouteTool::boxed(FederatedQueryDatabase {
+            federation: test_federation(),
             service,
             remote_db: db,
         });
@@ -2229,6 +2280,7 @@ mod tests {
         let db = crate::db::Database::open_in_memory().await.unwrap();
         let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
         let tool = instance::RouteTool::boxed(FederatedQueryDatabase {
+            federation: test_federation(),
             service,
             remote_db: db,
         });
@@ -2267,6 +2319,7 @@ mod tests {
         let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
         let local = QueryDatabase::Local(service.clone());
         let federated = instance::RouteTool::boxed(FederatedQueryDatabase {
+            federation: test_federation(),
             service,
             remote_db: db,
         });
@@ -2440,6 +2493,7 @@ mod tests {
                 phoenix_terminal::ActiveTerminals::new(),
             ),
             &db,
+            test_federation(),
         );
         let tool = registered
             .iter()
@@ -2626,6 +2680,7 @@ mod tests {
         let tools: Vec<(Arc<dyn Tool>, Value)> = vec![
             (
                 instance::RouteTool::boxed(ResolveReference {
+                    federation: test_federation(),
                     service: service.clone(),
                     remote_db: db.clone(),
                 }),
@@ -2633,6 +2688,7 @@ mod tests {
             ),
             (
                 instance::RouteTool::boxed(FederatedReadConversation {
+                    federation: test_federation(),
                     service: service.clone(),
                     remote_db: db.clone(),
                 }),
@@ -2640,6 +2696,7 @@ mod tests {
             ),
             (
                 instance::RouteTool::boxed(FederatedQueryDatabase {
+                    federation: test_federation(),
                     service: service.clone(),
                     remote_db: db.clone(),
                 }),
@@ -2647,6 +2704,7 @@ mod tests {
             ),
             (
                 instance::RouteTool::boxed(FederatedReadConversation {
+                    federation: test_federation(),
                     service,
                     remote_db: db,
                 }),
@@ -2716,6 +2774,7 @@ mod tests {
                     phoenix_terminal::ActiveTerminals::new(),
                 ),
                 &db,
+                test_federation(),
             ),
         )
     }
@@ -3740,6 +3799,7 @@ mod tests {
             .await;
 
         let tool = instance::RouteTool::boxed(FederatedSendConversationMessage {
+            federation: test_federation(),
             local: SendConversationMessage {
                 service: GlobalReadService::new(state.db.clone(), state.message_retriever.clone()),
                 send_chat: Arc::new(crate::send_chat_service::SendChatApplicationService::new(
@@ -3824,6 +3884,7 @@ mod tests {
             .await
             .unwrap();
         let tool = instance::RouteTool::boxed(FederatedSendConversationMessage {
+            federation: test_federation(),
             local: SendConversationMessage {
                 service: GlobalReadService::new(db.clone(), state.message_retriever.clone()),
                 send_chat: Arc::new(SendChatApplicationService::new(db.clone(), state.runtime)),
@@ -3894,6 +3955,7 @@ mod tests {
             .await
             .unwrap();
         let tool = instance::RouteTool::boxed(FederatedSendConversationMessage {
+            federation: test_federation(),
             local: SendConversationMessage {
                 service: GlobalReadService::new(state.db.clone(), state.message_retriever.clone()),
                 send_chat: Arc::new(SendChatApplicationService::new(
@@ -3993,6 +4055,7 @@ mod tests {
                 .unwrap();
         }
         let tool = instance::RouteTool::boxed(FederatedSendConversationMessage {
+            federation: test_federation(),
             local: SendConversationMessage {
                 service: GlobalReadService::new(state.db.clone(), state.message_retriever.clone()),
                 send_chat: Arc::new(SendChatApplicationService::new(
@@ -4237,6 +4300,7 @@ mod tests {
         ));
 
         let tool = instance::RouteTool::boxed(FederatedSendConversationMessage {
+            federation: test_federation(),
             local: SendConversationMessage {
                 service: GlobalReadService::new(state.db.clone(), state.message_retriever.clone()),
                 send_chat: Arc::new(SendChatApplicationService::new(
@@ -4293,6 +4357,7 @@ mod tests {
             None,
         ));
         let tool = instance::RouteTool::boxed(FederatedSendConversationMessage {
+            federation: test_federation(),
             local: SendConversationMessage {
                 service: GlobalReadService::new(db.clone(), retriever),
                 send_chat: Arc::new(SendChatApplicationService::new(db.clone(), runtime)),
@@ -4471,5 +4536,100 @@ mod tests {
                 .unwrap();
         assert!(missing.is_none());
         assert!(registry.snapshot_live_pgids().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn passwordless_remote_dispatch_refuses_without_peer_contact_or_local_execution() {
+        use phoenix_core::domain::instance_identity::{
+            InstanceId, PeerBearerCredential, PeerTlsTrust,
+        };
+
+        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        assert!(state.password.is_none());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let connections = tokio::spawn(async move {
+            let mut accepted = 0;
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => return accepted,
+                    connection = listener.accept() => {
+                        drop(connection.unwrap());
+                        accepted += 1;
+                    }
+                }
+            }
+        });
+        state
+            .db
+            .save_federation_peer_connection(
+                InstanceId::new(),
+                &"remote".parse().unwrap(),
+                &format!("https://{address}").parse().unwrap(),
+                &PeerBearerCredential::parse(format!("phx_peer_{}", "r".repeat(43))).unwrap(),
+                &PeerTlsTrust::PlatformRoots,
+            )
+            .await
+            .unwrap();
+        let coordinator = state
+            .db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap()
+            .id;
+        let target = state
+            .db
+            .create_conversation("target", "target", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let registry = state
+            .runtime
+            .coordinator_tool_registry(&coordinator, None)
+            .await
+            .unwrap();
+        let refusal =
+            crate::api::federation::FederationClientError::FederationRequiresOwnerPassword
+                .to_string();
+
+        let query = registry.find_tool("query_database").unwrap();
+        let output = query
+            .run(
+                json!({"sql": "SELECT 'local-sentinel' AS source", "instance": "remote"}),
+                context(&coordinator),
+            )
+            .await;
+        assert!(!output.is_success(), "{}", output.output());
+        assert_eq!(output.output(), refusal);
+
+        let send = registry.find_tool("send_conversation_message").unwrap();
+        let output = send
+            .run(
+                json!({
+                    "target": format!("@transcript:{}", target.id),
+                    "message": "must not be delivered",
+                    "message_id": uuid::Uuid::new_v4().to_string(),
+                    "instance": "remote",
+                }),
+                context(&coordinator)
+                    .with_svg_assistant_message_id("assistant-source")
+                    .with_tool_use_id("send-source"),
+            )
+            .await;
+        assert!(!output.is_success(), "{}", output.output());
+        assert_eq!(output.output(), refusal);
+        assert!(state
+            .db
+            .get_steering_queue(&target.id)
+            .await
+            .unwrap()
+            .is_empty());
+
+        stop.send(()).unwrap();
+        assert_eq!(
+            connections.await.unwrap(),
+            0,
+            "passwordless dispatch reached the peer"
+        );
     }
 }
