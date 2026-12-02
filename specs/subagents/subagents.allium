@@ -760,13 +760,22 @@ rule ParentAdmitsOneContinuation {
         -- before extending the child transcript.
 }
 
-rule ParentContinuationActivationRequestsInitialWork {
+rule CommittedContinuationWaitAuthorizesRelease {
     when: bedrock/ContinuedChildWaitEstablished(parent, assistant_message_id, tool_use_id, run_id)
     let admission = SubAgentAdmission{run_id: run_id}
     requires: continuation_call_matches(admission, parent, assistant_message_id, tool_use_id)
     requires: not admission.cancellation_requested
+    ensures: ContinuationActivationReleaseAuthorized(admission)
+}
+
+rule ParentContinuationActivationRequestsInitialWork {
+    when: ContinuationActivationReleaseObserved(admission)
     requires: continuation_activation_owner_released(admission)
+    requires: not admission.cancellation_requested
     ensures: SubAgentInitialWorkRequested(admission)
+    @guidance
+        -- The live owner releases activation only after observing established
+        -- parent ownership. Withhold release if Stop won before that point.
 }
 
 rule ContinuationAdmissionCancellationRetainsExactOwner {
