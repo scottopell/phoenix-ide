@@ -254,6 +254,8 @@ struct ConversationTranscriptView: View {
                 .padding(.vertical, 8)
                 .background(TranscriptScrollFinder(bridge: seen.bridge))
             }
+            // On the scroll view only: on the reader, it would name the control over it too.
+            .accessibilityIdentifier("conversation.transcript")
             .defaultScrollAnchor(.bottom)
             .overlay(alignment: .bottom) {
                 if newBelow {
@@ -323,7 +325,6 @@ struct ConversationTranscriptView: View {
                 arrived(animated: false)
             }
         }
-        .accessibilityIdentifier("conversation.transcript")
     }
 
     /// A reply or a message arrived: a follower is shown it, a reader is told of it.
