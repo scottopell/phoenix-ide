@@ -22,3 +22,11 @@ The design above was tried and does not work as written:
 - Without any fix, in that hosted test (reply's start above the view, one message inserted above), the reply ended 210 pt *up* from where it was, not one row down. The lazy stack's own corrections dominate, so a manual offset shift cannot be computed from the inserted row's height.
 
 Next approach: SwiftUI's own position keeping (`scrollTargetLayout` plus `scrollPosition(id:anchor:)`), not manual offsets. The UI test now reads until the reply's start is above the view, so the done-criterion matches the design's case.
+
+## Findings from the SwiftUI position-keeping spike (branch claude/ios-scroll-position-spike, not merged)
+
+- **The move comes from `.defaultScrollAnchor(.bottom)`,** which also applies to content-size changes. It keeps the distance to the content's end, so a row added above shifts the reader by that row plus the 52 pt margin under the "New messages" control. The same anchor does part of the following: limited to the initial offset (`for: .initialOffset`), 17 of 18 `TranscriptFollowTests` failed.
+- **Dropping the size-change anchor only while something waits below (`newBelow`):** follow tests still pass, but the hosted insert test moves the reply 388 pt *down*. On the simulator, a reply that finishes in place now moves the reader (`testWhatArrivesByItselfIsFollowedOrOffered` failed 2/2), and the Steer test still fails.
+- **`scrollTargetLayout` plus `scrollPosition(id:anchor:)`** changed nothing measurable.
+
+Stopped by the time box's rule: the spike destabilized following. A fix likely needs the follow logic to stop relying on the size-change anchor first: following done wholly by this transcript's own scrolls, and the anchor kept only for the initial offset. That is a larger change than this task.
