@@ -736,8 +736,7 @@ final class AuthHelperTestRunner: ObservableObject {
                     recordDisplayLine(previous)
                     heldStdoutLine = nil
                 }
-                let urls = Self.extractHTTPSURLs(from: trimmed)
-                if !urls.isEmpty {
+                if Self.isSafeInteractivePromptLine(trimmed) {
                     recordDisplayLine(trimmed)
                 } else {
                     heldStdoutLine = trimmed
@@ -750,6 +749,24 @@ final class AuthHelperTestRunner: ObservableObject {
                 detectedURLs: detectedURLs
             )
         }
+    }
+
+    static func isSafeInteractivePromptLine(_ line: String) -> Bool {
+        if !extractHTTPSURLs(from: line).isEmpty { return true }
+        if line.contains(" ") { return true }
+        // Short uppercase/digit/hyphen OAuth device user-codes (e.g. ABCD-EFGH, 1234-5678).
+        let scalars = line.unicodeScalars
+        let count = scalars.count
+        if (4...16).contains(count),
+           line.contains("-"),
+           scalars.allSatisfy({
+               ($0.value >= 0x30 && $0.value <= 0x39)
+                   || ($0.value >= 0x41 && $0.value <= 0x5A)
+                   || ($0.value == 0x2D)
+           }) {
+            return true
+        }
+        return false
     }
 
     private func recordDisplayLine(_ line: String) {

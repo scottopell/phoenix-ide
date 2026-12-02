@@ -2836,4 +2836,38 @@ final class ServerManagerHelpersTests: XCTestCase {
         let reparsed = try UserConfigTomlParser.parseSnippet(serialized)
         XCTAssertEqual(reparsed.llm.customHeaders["X-Team"], "Engineering’s “Tools”")
     }
+
+    func testAuthHelperTestRunnerSurfacesStdoutDeviceCodeWhileRunningWithoutExposingFinalCredential() async throws {
+        let runner = AuthHelperTestRunner()
+        runner.run(command: "printf 'https://sso.example.test/device\\nABCD-EFGH\\n'; sleep 0.25; printf 'opaque-final-credential-999\\n'")
+
+        var sawCodeWhileRunning = false
+        var sawURLWhileRunning = false
+        var leakedCredentialWhileRunning = false
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            switch runner.status {
+            case .running(let lines, let urls):
+                if lines.contains("ABCD-EFGH") { sawCodeWhileRunning = true }
+                if urls.contains(URL(string: "https://sso.example.test/device")!) { sawURLWhileRunning = true }
+                if lines.joined(separator: "\n").contains("opaque-final-credential-999") {
+                    leakedCredentialWhileRunning = true
+                }
+            case .succeeded(let length, _, let lines):
+                XCTAssertEqual(length, "opaque-final-credential-999".count)
+                XCTAssertTrue(sawCodeWhileRunning, "Stdout device code must be shown while waiting for browser auth")
+                XCTAssertTrue(sawURLWhileRunning, "Stdout sign-in URL must be detected while running")
+                XCTAssertFalse(leakedCredentialWhileRunning)
+                XCTAssertFalse(lines.joined(separator: "\n").contains("opaque-final-credential-999"))
+                return
+            case .failed(let message, _):
+                XCTFail("Expected helper test to succeed, got failure: \(message)")
+                return
+            case .idle:
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("Timed out waiting for stdout device-code helper; final status: \(runner.status)")
+    }
 }
