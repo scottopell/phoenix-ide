@@ -632,6 +632,9 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let again = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", name)).firstMatch
         XCTAssertTrue(again.exists && again.isHittable, "still on screen")
         XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not pulled back to the reply")
+        // Reading, not following: what arrives is offered, not shown.
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
     }
 
     /// A message that does not end the reply lands above it. A reader inside the reply,
