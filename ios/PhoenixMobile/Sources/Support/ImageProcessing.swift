@@ -1,3 +1,5 @@
+import PhotosUI
+import SwiftUI
 import UIKit
 
 /// Converts picked photos into wire-ready payloads. One deliberate path:
@@ -37,5 +39,45 @@ enum ImageProcessing {
         return UIGraphicsImageRenderer(size: newSize, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: newSize))
         }
+    }
+}
+
+extension ImageProcessing {
+    static let maxAttachments = 4
+
+    /// Picked photos made into payloads that fit after `existing`, and what did not,
+    /// in words. Nothing that was picked goes without saying so.
+    @MainActor
+    static func load(
+        _ items: [PhotosPickerItem], after existing: [ImagePayload]
+    ) async -> (loaded: [ImagePayload], problem: String?) {
+        var loaded: [ImagePayload] = []
+        var failed = 0
+        var oversized = 0
+        for item in items {
+            if Task.isCancelled { break }
+            guard existing.count + loaded.count < maxAttachments else { break }
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let payload = await Task.detached(priority: .userInitiated, operation: {
+                   payload(fromPickedData: data)
+               }).value {
+                if encodedSize(of: existing + loaded + [payload]) <= maxTotalEncodedBytes {
+                    loaded.append(payload)
+                } else {
+                    oversized += 1
+                }
+            } else {
+                failed += 1
+            }
+        }
+        var problems: [String] = []
+        if oversized > 0 {
+            problems.append(
+                "\(oversized) image\(oversized == 1 ? " was" : "s were") too large for one message")
+        }
+        if failed > 0 {
+            problems.append("\(failed) image\(failed == 1 ? "" : "s") couldn't be loaded")
+        }
+        return (loaded, problems.isEmpty ? nil : problems.joined(separator: "; ") + ".")
     }
 }

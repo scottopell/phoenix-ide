@@ -766,6 +766,15 @@ struct ModelsResponse: Codable {
     var `default`: String?
     var llm_configured: Bool?
 
+    /// The effort levels a model takes, when the server knows them.
+    func effortLevels(of id: String) -> [String] {
+        guard let entry = models.first(where: { $0["id"]?.stringValue == id }),
+              entry["effort_capabilities"]?["support"]?.stringValue == "supported",
+              case .array(let levels)? = entry["effort_capabilities"]?["levels"]
+        else { return [] }
+        return levels.compactMap(\.stringValue)
+    }
+
     /// Model IDs, tolerant of the entry shape (string or object with `id`).
     var modelIDs: [String] {
         models.compactMap { $0.stringValue ?? $0["id"]?.stringValue }
