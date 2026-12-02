@@ -768,6 +768,8 @@ elif tool == 'segedit' and args[1:4] == ['-extract', '__TEXT', '__text']:
     pathlib.Path(args[4]).write_text('' if fault == 'text empty' else
                                      'other' if (fault, kind(args[0])) == ('text differs', 'binary') else 'code')
 elif tool == 'nm' and args[0] == '-ap':
+    if fault == 'symbols unreadable':
+        sys.exit(1)
     if fault == 'debug map':
         print('0000000000000000 - 00 0000   OSO /tmp/phoenix_ide.o')
 elif tool == 'nm' and args[0] == '-p':
@@ -787,7 +789,7 @@ else:
 for fault, message in [
     ('', None), ('no uuid', 'has no UUID'), ('binary uuid differs', 'UUIDs differ'),
     ('symbols uuid differs', 'UUIDs differ'), ('text differs', 'changed the code'), ('text empty', 'changed the code'),
-    ('debug map', 'debug map'), ('few functions', 'do not resolve'), ('few lines', 'do not resolve'),
+    ('debug map', 'debug map'), ('symbols unreadable', "cannot read the shipped server's symbols"), ('few functions', 'do not resolve'), ('few lines', 'do not resolve'),
     ('no lines', 'do not resolve'), ('two DWARF files', 'single DWARF file'), ('server does not run', ''),
 ]:
     with tempfile.TemporaryDirectory() as temporary:

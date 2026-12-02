@@ -679,7 +679,8 @@ jobs:
           built_text=$(text_sha "$built" || true)
           shipped_text=$(text_sha "$binary" || true)
           [[ "$built_text" =~ ^[0-9a-f]{64} && "$shipped_text" == "$built_text" ]] || { echo "stripping changed the code"; exit 1; }
-          if nm -ap "$binary" | grep -E ' (OSO|SO|FUN) '; then echo "shipped server has a debug map"; exit 1; fi
+          shipped_symbols=$(nm -ap "$binary") || { echo "cannot read the shipped server's symbols"; exit 1; }
+          if grep -E ' (OSO|SO|FUN) ' <<< "$shipped_symbols"; then echo "shipped server has a debug map"; exit 1; fi
           # Some functions, such as merged ones, have no line of their own, so resolve many.
           nm -p "$built" > "$RUNNER_TEMP/symbols.nm"
           awk '$2 ~ /^[tT]$/ && /phoenix_ide/ && n++ < 200 {print "0x" $1}' "$RUNNER_TEMP/symbols.nm" > "$RUNNER_TEMP/addresses"

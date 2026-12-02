@@ -161,27 +161,67 @@ struct ConversationTranscriptView: View {
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
 
+    /// Both heights, so that what is decided from one never pairs it with an old other.
+    struct Measured: Equatable {
+        var queue: CGFloat = 0
+        var viewport: CGFloat = 0
+    }
+
+    @State private var queueHeight: CGFloat = 0
+    /// The view's height as the bubble last drew it. Not state: writing state from the
+    /// geometry of the scroll view, as it shrinks for the keyboard, left the next growth
+    /// unfollowed on iOS 26.2 built with the iOS 18.5 SDK.
+    @State private var seen = Seen()
+
+    final class Seen { var viewport: CGFloat = 0 }
+
+    /// Set for the rest of a reply once its queue is too tall to be kept in view.
+    @State private var followsReplyEnd = false
+
     private var queuedIds: [String] {
         outboxSession?.outbox.visibleEntries.map(\.localId) ?? []
     }
 
+    /// The end of the transcript is followed while what is queued takes at most half
+    /// the view; past that, only the reply's end, so that a tall queue is not scrolled
+    /// past it.
+    /// Before the view is measured, the end.
+    static func followsEnd(_ measured: Measured) -> Bool {
+        measured.viewport <= 0 || measured.queue <= measured.viewport / 2
+    }
+
+    /// Only a queue that grows sets it: a view that becomes smaller, by rotation or
+    /// the keyboard, may become larger again.
+    static func latches(from old: Measured, to new: Measured) -> Bool {
+        new.queue > old.queue && !followsEnd(new)
+    }
+
+    private static let spacing: CGFloat = 10
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: Self.spacing) {
                     ForEach(messages) { message in
                         MessageView(message: message, toolIndex: toolIndex)
                             .id(message.message_id)
                     }
                     if !streamingText.isEmpty {
-                        StreamingBubble(text: streamingText, requestID: streamingRequestId) {
-                            // Not past the reply to what is queued below it.
-                            proxy.scrollTo(queuedIds.isEmpty ? "bottom" : "streaming", anchor: .bottom)
-                        }
+                        StreamingBubble(
+                            text: streamingText, requestID: streamingRequestId,
+                            queued: queuedIds.isEmpty ? 0 : queueHeight + Self.spacing,
+                            followsReplyEnd: followsReplyEnd,
+                            follow: { toEnd in proxy.scrollTo(toEnd ? "bottom" : "streaming", anchor: .bottom) },
+                            drawn: { [seen] viewport in seen.viewport = viewport })
                         .id("streaming")
                     }
-                    if let outboxSession {
-                        OutboxSection(session: outboxSession)
+                    if let outboxSession, !queuedIds.isEmpty {
+                        VStack(alignment: .leading, spacing: Self.spacing) {
+                            OutboxSection(session: outboxSession)
+                        }
+                        .background(GeometryReader { geometry in
+                            Color.clear.onChange(of: geometry.size.height, initial: true) { queueHeight = $1 }
+                        })
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -189,6 +229,14 @@ struct ConversationTranscriptView: View {
                 .padding(.vertical, 8)
             }
             .defaultScrollAnchor(.bottom)
+            .onChange(of: queueHeight) { old, new in
+                let viewport = seen.viewport
+                if !streamingText.isEmpty, Self.latches(
+                    from: Measured(queue: old, viewport: viewport), to: Measured(queue: new, viewport: viewport))
+                {
+                    followsReplyEnd = true
+                }
+            }
             .onChange(of: messages.count) {
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo("bottom", anchor: .bottom)
@@ -196,12 +244,15 @@ struct ConversationTranscriptView: View {
             }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in
+                // Off the screen it keeps the height it was drawn with; empty, it has none.
+                if new.isEmpty { queueHeight = 0 }
                 if let sent = new.last, !old.contains(sent) {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
+                followsReplyEnd = false
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
