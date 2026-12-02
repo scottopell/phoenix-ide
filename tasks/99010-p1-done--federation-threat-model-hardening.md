@@ -81,7 +81,7 @@ Threat model revised and merged with spec/ADR amendments; items 1-6 implemented 
 
 ## Verification
 
-`./dev.py check --lanes rust,clippy`: 6480/6483 tests pass. The three failures are `phoenix-browser` lifecycle-hook tests; that crate is untouched, and the tests pass in isolation. The clippy lane fails only on `phoenix-tools` files this branch does not modify (`native_retirement.rs`, `operations.rs`). Every other lane in the full `./dev.py check` passed. The branch is not merged, so the task stays in-progress.
+PR #1362: two independent adversarial reviews approved after one round of fixes. All CI checks on the final head passed, including clippy, the four rust test lanes, e2e, and ui/specs.
 
 ## Review round 1 (PR #1362)
 
