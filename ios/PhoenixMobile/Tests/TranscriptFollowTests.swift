@@ -190,6 +190,28 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertLessThan(below(view), 0)
     }
 
+    /// What is left below the viewport, past everything drawn: none at the very end.
+    private func belowEnd(_ view: UIScrollView) -> CGFloat {
+        view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height - view.contentOffset.y
+    }
+
+    /// With one or two queued, the end of the reply and what was sent both fit: the
+    /// end of the transcript is kept in view, not only the reply's.
+    func testAtTheEndOneOrTwoQueuedStayInViewAsTheReplyGrows() async throws {
+        for count in [1, 2] {
+            let session = session()
+            await queue(session, count)
+            let model = Model("Start.")
+            let view = try transcript(model, session)
+            XCTAssertLessThan(belowEnd(view), 2, "\(count) queued, at first")
+            for round in 0..<10 {
+                model.text += " more words that arrive, number \(round), and wrap onto another line"
+                settle(0.25)
+                XCTAssertLessThan(belowEnd(view), 2, "\(count) queued, round \(round)")
+            }
+        }
+    }
+
     func testNothingMovesWhenAQueuedMessageLeavesOrIsRetried() async throws {
         let session = session()
         await queue(session, 6)
