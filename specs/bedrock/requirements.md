@@ -1058,7 +1058,7 @@ WHEN a sub-agent run reaches its turn limit without submitting a result
 THE SYSTEM SHALL grant one final "grace turn"
 AND SHALL inject a user-role meta message visible to the LLM with mode-specific terminal guidance
 AND SHALL expose the grace tools defined by REQ-SA-010
-AND SHALL report budget exhaustion with any partial report if the grace turn ends without an explicit result or unrecoverable error
+AND SHALL report budget exhaustion with any partial report when the grace response has no explicit result or error and no independent failure or cancellation governs the outcome
 
 WHEN sub-agent timeout or turn limit fires
 THE SYSTEM SHALL NOT wait for the sub-agent to finish its current operation

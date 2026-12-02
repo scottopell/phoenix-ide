@@ -126,9 +126,9 @@ total trigger catches slow grinding across a long session.
 Some LLM tool calls are handled by named internal operations with their own typed
 validation, in the reducer or its owning runtime, and never reach the generic
 runtime tool-executor boundary (`ToolExecutor::execute`) or arbitrary tool `run`.
-This class is: subagent delegation (`spawn_agents`), task proposal
+This class is: subagent delegation (`spawn_agents`, `continue_subagent`), task proposal
 (`propose_task`), user questioning (`ask_user_question`), and subagent terminal
-submission (`submit_result` / `submit_error`).
+submission (`submit_result`, `submit_partial`, `submit_error`).
 
 THE SYSTEM SHALL treat these as a structural exception to REQ-PERM-001 — they are
 not gate-cleared by Layer 0 — AND each SHALL carry its own typed enforcement contract

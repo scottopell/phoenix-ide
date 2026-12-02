@@ -123,6 +123,7 @@ THE SYSTEM SHALL remove that exact run from pending and add exactly one complete
 WHEN every run admitted by a spawn call has a parent-accepted terminal outcome
 THE SYSTEM SHALL aggregate the spawn results
 AND return them to the parent conversation for the LLM to process
+AND expose both the child and run identities for each eligible continuation in the LLM-visible results
 AND SHALL NOT settle or resume the parent while any admitted child remains pending
 
 WHEN a sub-agent result arrives before the parent is ready to receive it
@@ -325,9 +326,11 @@ AND SHALL preserve completed ordinary-tool history as context for the answer
 AND SHALL instruct the child to submit a result for completed work, a partial report for unfinished work, or an error for an unrecoverable blocker
 AND SHALL include Work guidance to report edits, validation, and remaining work and Explore guidance to report findings and remaining questions
 
-WHEN the grace request yields a partial report, fresh text alone, or no admitted terminal submission
+WHEN the grace request returns a response without an explicit success or failure
+AND no independent failure or cancellation governs the outcome
 THE SYSTEM SHALL settle the run as budget-exhausted
-AND SHALL return any admitted report with the child and run identities
+AND SHALL return the child and run identities even when no report is available
+AND SHALL preserve any admitted report
 AND SHALL answer an accepted `submit_partial` call in the same transaction as the budget-exhausted outcome
 
 WHEN a retryable provider failure occurs during the grace request
@@ -365,9 +368,9 @@ that differ between schema construction and admission.
 
 ### REQ-SA-012: Parent Continues a Child
 
-WHEN the owning parent calls `continue_subagent` with a child, its latest
-parent-accepted run, and a positive additional turn budget
-AND that run ended by explicit result submission or budget exhaustion
+WHEN the owning parent calls `continue_subagent` with a child, the identity of
+its latest run, and a positive additional turn budget
+AND that exact run has been parent-accepted after explicit result submission or budget exhaustion
 AND the child's original execution environment and authority remain valid
 THE SYSTEM SHALL admit exactly one new run on the same child transcript
 AND SHALL apply the Work admission rules in REQ-PROJ-008
@@ -392,8 +395,12 @@ THE SYSTEM SHALL return a rejection without admitting work or appending an instr
 
 WHEN the parent has an admitted continuation call
 THE SYSTEM SHALL keep the call pending until the exact run has an established outcome
-AND SHALL deliver that single outcome as the tool result under the original call identity
+AND SHALL deliver that single outcome and its child and run identities as the tool result under the original call identity
 AND SHALL cancel and settle the exact run if the parent cancels
+
+WHEN the system fails to dispatch an already admitted run
+THE SYSTEM SHALL establish the exact run's known failure unless it already has an outcome
+AND SHALL make that result available to the waiting parent
 
 WHEN Phoenix restarts after a child's eligible outcome was accepted
 THE SYSTEM SHALL retain that continuation eligibility while authority is valid
@@ -401,6 +408,10 @@ THE SYSTEM SHALL retain that continuation eligibility while authority is valid
 WHEN Phoenix restarts with a continuation in flight
 THE SYSTEM SHALL preserve committed outcomes and their exact tool results
 AND SHALL settle interrupted work without replaying child tool effects or silently granting a new budget
+AND SHALL resolve an admitted continuation before generic interrupted-tool repair or parent turn recovery can settle its call
+
+WHEN cancellation, timeout, or delivery arrives for an earlier run
+THE SYSTEM SHALL address only that run and preserve the successor's state and ownership
 
 **Rationale:** The parent can send new evidence to the child that already knows
 the work. A run remains a bounded delegation with durable completion and ownership.

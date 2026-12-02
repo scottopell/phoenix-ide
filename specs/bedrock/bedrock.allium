@@ -820,6 +820,7 @@ rule LlmRespondsWithTools {
     requires: conversation.core_status = llm_requesting
     requires: tool_calls.count > 0
     requires: not is_sole_intercepted_tool(tool_calls)
+    requires: conversation.kind = Parent or not conversation.grace_turn_granted
     requires: not conversation.context_at_threshold
     ensures: conversation.core_status = executing_tools
     ensures: conversation.current_tool = tool_calls.first
@@ -1420,9 +1421,8 @@ rule ContinuedChildOutcomeAnswersExactCall {
     when: ContinuedChildResultArrived(conversation, assistant_message_id, tool_use_id, result)
     requires: continued_child_call_owns_run(conversation, assistant_message_id, tool_use_id, result.run_id)
     requires: not continued_child_call_answered(conversation, assistant_message_id, tool_use_id)
-    ensures: ContinuedChildResultAndParentAcceptanceCommitted(conversation,
+    ensures: ContinuedChildResultAndParentAcceptanceRequested(conversation,
         assistant_message_id, tool_use_id, result)
-    ensures: SubAgentParentAcceptanceCommitted(conversation, result)
 
     @guidance
         -- Commit the result and acceptance together under the same exact
@@ -1431,12 +1431,24 @@ rule ContinuedChildOutcomeAnswersExactCall {
         -- other unresolved round members.
 }
 
+rule CancellationTargetsContinuedChildRun {
+    when: UserCancels(conversation)
+    let waits = unresolved_child_continuations(conversation)
+    ensures:
+        for wait in waits:
+            ContinuedChildCancelRequested(wait.run_id)
+}
+
 rule RestartSettlesInterruptedChildContinuation {
     when: ChildContinuationRecovered(conversation, assistant_message_id, tool_use_id, run_id)
     requires: continued_child_call_owns_run(conversation, assistant_message_id, tool_use_id, run_id)
     ensures: ContinuedChildResultArrived(conversation, assistant_message_id,
         tool_use_id, established_or_interrupted_run_outcome(run_id))
     ensures: NoChildToolReplay(run_id)
+    @guidance
+        -- Resolve the exact admission before generic interrupted-tool repair
+        -- can fabricate a result for this call, and before interrupted parent
+        -- turn recovery can use the round. Use the committed outcome if present.
 }
 
 ------------------------------------------------------------
@@ -3678,6 +3690,18 @@ rule SubAgentTurnLimitGraceTurn {
         -- rules. The executor rejects an ordinary tool at this boundary.
 }
 
+rule SubAgentGraceResponseReportsPartialOrExhausts {
+    when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
+    requires: conversation.kind = SubAgent
+    requires: conversation.core_status = llm_requesting
+    requires: conversation.grace_turn_granted
+    requires: valid_tool_identities(content, tool_calls)
+    requires: not conversation.context_at_threshold
+    requires: not GraceResponseIsExplicitSuccessOrError(tool_calls)
+    ensures: GraceTurnExhausted(conversation, conversation.sub_agent_run_id,
+        grace_partial_report(content, tool_calls))
+}
+
 rule SubAgentTurnLimitSettlesBudgetExhaustion {
     when: GraceTurnExhausted(conversation, run_id, partial_result)
     requires: conversation.sub_agent_run_id = run_id
@@ -3905,14 +3929,28 @@ rule ModeChangeNotification {
 --   run_ids(children: Set<Conversation>) -> Set<String>
 --       The exact run IDs admitted by this spawn invocation.
 --   no_duplicate_run_ids(results: List<SubAgentResult>) -> Boolean
+--       True exactly when each run identity occurs at most once.
+--   GraceResponseIsExplicitSuccessOrError(tool_calls) -> Boolean
+--       Exactly one valid submit_result or submit_error.
+--   grace_partial_report(content, tool_calls) -> String?
+--       The report supplied by a sole valid submit_partial, or fresh text in a
+--       text-only response. Every other response supplies no report.
+--   exact_child_initial_dispatch_claimed(conversation, run_id) -> Boolean
+--       Live ownership of the exact successor's committed dispatch claim.
+--   exact_interrupted_continuation_found(conversation, assistant_message_id, tool_use_id, run_id)
+--       Startup has located this durable obligation and retired its previous owner.
 --   continued_child_call_owns_run(conversation, assistant_message_id, tool_use_id, run_id)
 --       The exact durable parent invocation is bound to that one run.
 --   continued_child_call_answered(conversation, assistant_message_id, tool_use_id)
 --       The exact invocation has an established result and acceptance.
+--   unresolved_child_continuations(conversation)
+--       Exact run identities durably owned by calls in the cancelled turn.
 --   established_or_interrupted_run_outcome(run_id) -> SubAgentResult
 --       Preserve any established terminal outcome. Otherwise establish the
 --       interruption only after old execution ownership is retired.
---       True exactly when each child identity occurs at most once.
+--   provider_owns_outstanding_response(provider, conversation) -> Boolean
+--       The response belongs to the exact current request, including the
+--       child run identity where applicable.
 --
 --   SubAgentFanInSettled(conversation: Conversation) -> Boolean
 --       True exactly when the parent leaves sub-agent awaiting or cancellation
@@ -4761,6 +4799,12 @@ surface RuntimeChildResultObservations {
         SubAgentParentAcceptanceCommitted(conversation, result)
             when executor_owns_conversation(runtime, conversation)
                  and exact_parent_child_commit_established(conversation, result)
+        SubAgentContinuationActivated(conversation, run_id)
+            when executor_owns_conversation(runtime, conversation)
+                 and exact_child_initial_dispatch_claimed(conversation, run_id)
+        ChildContinuationRecovered(conversation, assistant_message_id, tool_use_id, run_id)
+            when exact_interrupted_continuation_found(conversation, assistant_message_id,
+                tool_use_id, run_id)
 
     @guarantee DurableParentAndChildCorrelation
         -- The delivered result retains the admitted child's exact identity and
@@ -4786,6 +4830,19 @@ surface RuntimeChildResultObservations {
         -- guards then move each child pending -> completed once. Results from
         -- another round are not reattributed to this round. The process-local
         -- buffer is not independent durable delivery or restart authority.
+}
+
+surface ProviderResponses {
+    facing provider: LlmProvider
+    context conversation: Conversation
+
+    provides:
+        LlmResponds(conversation, content, tool_calls, end_turn, usage)
+            when provider_owns_outstanding_response(provider, conversation)
+
+    @guarantee RequestIdentity
+        -- Each response belongs to the still-owned request. A response from
+        -- an earlier child run cannot act on the latest run.
 }
 
 surface RuntimeCancellationBackstopObservations {

@@ -267,8 +267,9 @@ surface AgentToolGate {
         -- primitive is not itself sealed, but the registry exposes no ungated
         -- name+input execute shortcut, so the runtime reaches run only through
         -- the gated executor. The named internal calls never reach this boundary
-        -- or arbitrary Tool::run: spawn_agents uses owned runtime admission,
-        -- while propose_task, ask_user_question, submit_result and submit_error
+        -- or arbitrary Tool::run: spawn_agents and continue_subagent use owned
+        -- runtime admission, while propose_task, ask_user_question,
+        -- submit_result, submit_partial and submit_error
         -- are reducer-intercepted. Each has its own typed validation contract.
 
     @guarantee DenyAndContinue
