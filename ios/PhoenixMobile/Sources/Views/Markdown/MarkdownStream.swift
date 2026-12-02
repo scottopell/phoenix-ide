@@ -112,8 +112,15 @@ final class MarkdownStream {
 struct StreamingBubble: View {
     let text: String
     var requestID: String?
-    /// Called when the end of the bubble has left the view downwards.
-    var follow: () -> Void = {}
+    /// The height of what is queued below it, with the space before it.
+    var queued: CGFloat = 0
+    var followsReplyEnd = false
+    /// Called when the end of the bubble, or of the queue when that is followed with it,
+    /// has left the view downwards; with whether the transcript's end is to be shown,
+    /// decided from the view's height as it is then.
+    var follow: (_ toEnd: Bool) -> Void = { _ in }
+    /// The view's height, at each layout.
+    var drawn: (CGFloat) -> Void = { _ in }
     @State private var stream = MarkdownStream()
 
     /// What decides whether to follow, as of one layout.
@@ -150,11 +157,14 @@ struct StreamingBubble: View {
         .onAppear { stream.update(text, request: requestID) }
         .background(GeometryReader { geometry in
             let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
+            let toEnd = !followsReplyEnd && ConversationTranscriptView.followsEnd(
+                .init(queue: queued, viewport: bounds.height))
             let drawn = Drawn(
                 parses: stream.parseCount, height: geometry.size.height,
-                viewport: bounds.height, below: geometry.size.height - bounds.maxY)
-            Color.clear.onChange(of: drawn) { old, new in
-                if old.leaves(in: new) { follow() }
+                viewport: bounds.height, below: geometry.size.height + (toEnd ? queued : 0) - bounds.maxY)
+            Color.clear.onChange(of: drawn, initial: true) { old, new in
+                self.drawn(new.viewport)
+                if old.leaves(in: new) { follow(toEnd) }
             }
         })
         .accessibilityElement(children: .contain)
