@@ -138,9 +138,9 @@ async fn reconcile_startup_continuations(
 }
 
 impl AppState {
-    /// Federation is available only when an owner password is configured.
+    /// Federation is available only when startup found an owner password.
     pub fn federation(&self) -> Option<federation::FederationEnabled> {
-        federation::FederationEnabled::from_configured(self.password.as_ref())
+        self.runtime.federation()
     }
 
     /// Create new application state and start the sub-agent handler

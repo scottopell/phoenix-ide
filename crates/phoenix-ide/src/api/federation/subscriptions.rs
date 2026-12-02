@@ -890,6 +890,9 @@ impl Drop for SubscriptionSync {
 }
 
 async fn sync_pass_inner(runtime: &Arc<RuntimeManager>) {
+    if runtime.federation().is_none() {
+        return;
+    }
     let db = runtime.db();
     match db.next_remote_subscription_sync_batch(4).await {
         Ok(rows) => {

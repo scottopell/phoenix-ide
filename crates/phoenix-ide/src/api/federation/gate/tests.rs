@@ -96,7 +96,10 @@ async fn is_federation_refusal(response: Response) -> bool {
     }
     let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
     serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-        == Some(serde_json::json!({ "error": FEDERATION_REQUIRES_OWNER_PASSWORD }))
+        == Some(serde_json::json!({
+            "error_type": "forbidden",
+            "error": FEDERATION_REQUIRES_OWNER_PASSWORD,
+        }))
 }
 
 #[tokio::test]
@@ -205,4 +208,95 @@ async fn passwordless_peer_route_refuses_active_peer_before_credential_lookup() 
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Owner-layer federation route templates, matched against the router's own
+/// inventory so a new owner federation route must be added to
+/// [`owner_requests`] and exercised by the passwordless refusal test.
+const OWNER_FEDERATION_ROUTES: &[&str] = &[
+    "/api/federation/enrollments",
+    "/api/federation/enrollments/{caller_instance_id}/revoke",
+    "/api/federation/peers/import",
+    "/api/federation/subscriptions",
+    "/api/federation/subscriptions/notifications",
+    "/api/federation/subscriptions/create",
+    "/api/federation/subscriptions/sync-once",
+    "/api/federation/subscriptions/unsubscribe",
+];
+
+fn template_matches(template: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or_default();
+    let template: Vec<&str> = template.split('/').collect();
+    let path: Vec<&str> = path.split('/').collect();
+    template.len() == path.len()
+        && template
+            .iter()
+            .zip(&path)
+            .all(|(expected, actual)| expected.starts_with('{') || expected == actual)
+}
+
+#[tokio::test]
+async fn every_owner_federation_route_is_exercised_by_the_refusal_tests() {
+    let state = make_test_state().await;
+    let (_, inventory) = crate::api::handlers::create_router_with_inventory(state);
+    let registered: std::collections::BTreeSet<&str> = inventory
+        .owner_layer
+        .iter()
+        .copied()
+        .filter(|path| path.starts_with("/api/federation/"))
+        .collect();
+    let expected: std::collections::BTreeSet<&str> =
+        OWNER_FEDERATION_ROUTES.iter().copied().collect();
+    assert_eq!(registered, expected);
+    let requests = owner_requests();
+    for template in OWNER_FEDERATION_ROUTES {
+        assert!(
+            requests
+                .iter()
+                .any(|(_, uri, _)| template_matches(template, uri)),
+            "{template} has no request in owner_requests"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_peer_route_refuses_an_active_peer_when_passwordless() {
+    let state = make_test_state().await;
+    let bearer = format!("phx_peer_{}", "p".repeat(43));
+    state
+        .db
+        .replace_federation_enrollment(
+            InstanceId::new(),
+            &"caller".parse().unwrap(),
+            &FederationCredentialVerifier::from_bearer(bearer.as_bytes()),
+        )
+        .await
+        .unwrap();
+    let (app, inventory) = crate::api::handlers::create_router_with_inventory(state);
+    assert!(!inventory.peer_layer.is_empty());
+    for template in &inventory.peer_layer {
+        let uri = template
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    "sample"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let response = send(
+            &app,
+            "POST",
+            &uri,
+            Some(&bearer),
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert!(
+            is_federation_refusal(response).await,
+            "{template} served a peer on a passwordless instance"
+        );
+    }
 }

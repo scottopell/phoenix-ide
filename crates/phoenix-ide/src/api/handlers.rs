@@ -17688,6 +17688,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let local = state.db.instance_id().await.unwrap();
         let body = serde_json::json!({
             "peer_display_name": "peer",
@@ -17743,6 +17746,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let local = state.db.instance_id().await.unwrap();
         for content in [
             vec![0x30, 0x03, 0x21, 0x01, 0xff],
@@ -17814,6 +17820,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let destination = state.db.instance_id().await.unwrap();
         let caller = phoenix_core::domain::instance_identity::InstanceId::new();
         let token = format!("phx_peer_{}", "a".repeat(43));
@@ -17920,6 +17929,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let destination = state.db.instance_id().await.unwrap();
         let caller = InstanceId::new();
         let token = format!("phx_peer_{}", "a".repeat(43));
@@ -17971,6 +17983,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let caller = phoenix_core::domain::instance_identity::InstanceId::new();
         let token = format!("phx_peer_{}", "a".repeat(43));
         state
@@ -18084,6 +18099,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let caller = phoenix_core::domain::instance_identity::InstanceId::new();
         let request_body = serde_json::json!({
             "caller_instance_id": caller,

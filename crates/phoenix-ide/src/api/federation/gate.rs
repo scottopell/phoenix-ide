@@ -17,12 +17,12 @@ pub struct FederationEnabled(());
 
 impl FederationEnabled {
     #[must_use]
-    pub fn for_owner_password(_password: &OwnerPassword) -> Self {
+    fn for_owner_password(_password: &OwnerPassword) -> Self {
         Self(())
     }
 
     #[must_use]
-    pub fn from_configured(password: Option<&OwnerPassword>) -> Option<Self> {
+    pub(in crate::api) fn from_configured(password: Option<&OwnerPassword>) -> Option<Self> {
         password.map(Self::for_owner_password)
     }
 }
@@ -32,7 +32,10 @@ impl FederationEnabled {
 pub(crate) fn refusal_response() -> Response {
     (
         StatusCode::FORBIDDEN,
-        Json(serde_json::json!({ "error": FEDERATION_REQUIRES_OWNER_PASSWORD })),
+        Json(serde_json::json!({
+            "error_type": "forbidden",
+            "error": FEDERATION_REQUIRES_OWNER_PASSWORD,
+        })),
     )
         .into_response()
 }

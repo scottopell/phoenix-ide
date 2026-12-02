@@ -344,28 +344,34 @@ fn is_peer_bearer_byte(byte: u8) -> bool {
 /// detected.
 #[must_use]
 pub fn redact_peer_bearer_credentials(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut redacted = String::new();
-    let mut changed = false;
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once(PEER_BEARER_PREFIX) {
-        redacted.push_str(before);
-        let encoded = after
-            .as_bytes()
-            .get(..PEER_BEARER_ENCODED_LEN)
-            .filter(|encoded| encoded.iter().copied().all(is_peer_bearer_byte));
-        if encoded.is_some() {
-            redacted.push_str(PEER_BEARER_REDACTION);
-            rest = after.get(PEER_BEARER_ENCODED_LEN..).unwrap_or_default();
-            changed = true;
-        } else {
-            redacted.push_str(PEER_BEARER_PREFIX);
-            rest = after;
+    let shape_len = PEER_BEARER_PREFIX.len() + PEER_BEARER_ENCODED_LEN;
+    let bytes = text.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, _) in text.match_indices(PEER_BEARER_PREFIX) {
+        let encoded = start + PEER_BEARER_PREFIX.len();
+        let complete = bytes
+            .get(encoded..start + shape_len)
+            .is_some_and(|encoded| encoded.iter().copied().all(is_peer_bearer_byte));
+        if !complete {
+            continue;
+        }
+        let end = start + shape_len;
+        match ranges.last_mut() {
+            Some((_, last_end)) if start < *last_end => *last_end = (*last_end).max(end),
+            _ => ranges.push((start, end)),
         }
     }
-    if !changed {
+    if ranges.is_empty() {
         return std::borrow::Cow::Borrowed(text);
     }
-    redacted.push_str(rest);
+    let mut redacted = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end) in ranges {
+        redacted.push_str(text.get(copied..start).unwrap_or_default());
+        redacted.push_str(PEER_BEARER_REDACTION);
+        copied = end;
+    }
+    redacted.push_str(text.get(copied..).unwrap_or_default());
     std::borrow::Cow::Owned(redacted)
 }
 
@@ -790,6 +796,21 @@ mod tests {
             redact_peer_bearer_credentials(untouched),
             std::borrow::Cow::Borrowed(_)
         ));
+        let overlapping = format!("é phx_{token} é");
+        assert_eq!(
+            redact_peer_bearer_credentials(&overlapping),
+            format!("é phx_{PEER_BEARER_REDACTION} é")
+        );
+        let prefixed = format!("phx_peer_{token}");
+        assert_eq!(
+            redact_peer_bearer_credentials(&prefixed),
+            PEER_BEARER_REDACTION
+        );
+        let adjacent = format!("{token}{token}");
+        assert_eq!(
+            redact_peer_bearer_credentials(&adjacent),
+            format!("{PEER_BEARER_REDACTION}{PEER_BEARER_REDACTION}")
+        );
         let split = format!("phx_peer_{} {}", "a".repeat(20), "a".repeat(23));
         assert_eq!(redact_peer_bearer_credentials(&split), split);
     }

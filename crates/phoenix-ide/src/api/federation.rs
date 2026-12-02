@@ -961,7 +961,12 @@ pub enum FederationClientError {
     },
     #[error("remote query rejected: {0}")]
     RemoteRejected(String),
-    #[error("invalid federation response: {0}")]
+    #[error(
+        "invalid federation response: {} error at line {} column {}",
+        invalid_response_category(.0),
+        .0.line(),
+        .0.column()
+    )]
     InvalidResponse(#[from] serde_json::Error),
     #[error("destination identity mismatch")]
     DestinationMismatch,
@@ -969,6 +974,17 @@ pub enum FederationClientError {
     CallerMismatch,
     #[error("reference provenance mismatch: {0}")]
     ProvenanceMismatch(String),
+}
+
+/// Peer bodies are untrusted, so a decode failure reports only its location,
+/// never serde's message, which can quote peer input.
+fn invalid_response_category(error: &serde_json::Error) -> &'static str {
+    match error.classify() {
+        serde_json::error::Category::Io => "I/O",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "shape",
+        serde_json::error::Category::Eof => "truncation",
+    }
 }
 
 pub async fn query_remote_database(
@@ -1827,9 +1843,11 @@ fn verify_remote_continue(
             "continuation boundary changed".into(),
         ));
     }
-    Ok(response
-        .result
-        .into_response(response.successor_transcript_id))
+    let mut result = response.result;
+    result.error = result
+        .error
+        .map(|error| peer_text::PeerSuppliedText::from_peer(&error).to_string());
+    Ok(result.into_response(response.successor_transcript_id))
 }
 
 pub async fn remote_continue_conversation(

@@ -988,10 +988,10 @@ fn remote_create_status_adapter_preserves_tool_shape_and_identity() {
             "request_id":request_id, "product_conversation_id":product_id,
             "status":"delivery_failed", "provisioning_stage":"bootstrap_initial_turn",
             "provisioning_stage_updated_at":"2023-11-14T22:13:20.123456Z",
-            "retry_at":"2023-11-14T22:13:21.234567Z", "error":"retryable",
+            "retry_at":"2023-11-14T22:13:21.234567Z", "error":"[peer-supplied text] retryable",
             "publication":{"kind":"available", "conversation_id":"transcript",
                            "canonical_route":"/conversations/canonical"},
-            "initial_objective_execution":{"status":"failed", "reason":"objective failed"},
+            "initial_objective_execution":{"status":"failed", "reason":"[peer-supplied text] objective failed"},
             "execution_interpretation":"Publication means initial input accepted, not objective completed. Unavailable means no attributable outcome is retained; never infer success from later turns.",
             "allowed_actions":["read"],
         })
@@ -1096,7 +1096,7 @@ fn remote_create_status_adapter_covers_all_initial_execution_and_creation_states
             assert_eq!(result["initial_objective_execution"]["status"], *kind);
             assert_eq!(
                 result["initial_objective_execution"].get("reason").cloned(),
-                (*kind == "failed").then(|| json!("failure"))
+                (*kind == "failed").then(|| json!("[peer-supplied text] failure"))
             );
             assert!(result["retry_at"].is_null());
             assert!(result["error"].is_null());
