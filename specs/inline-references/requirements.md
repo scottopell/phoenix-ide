@@ -41,11 +41,8 @@ THE SYSTEM SHALL show an inline autocomplete dropdown of files in the composer's
 WHEN the user continues typing after the trigger
 THE SYSTEM SHALL filter suggestions by fuzzy match on file path
 
-WHEN the composer is the new-conversation composer, with a directory and workflow chosen but no conversation created yet
-THE SYSTEM SHALL resolve suggestions against the root the conversation will work in — the chosen directory for a Direct workflow, or the chosen branch's committed tree for a branch/managed workflow
-
-WHEN a branch/managed workflow's conversation will work in a fresh worktree of the chosen branch
-THE SYSTEM SHALL discover candidates from that branch's committed tree (not the current checkout), so a working-directory file that is uncommitted or untracked — and therefore absent from the worktree — is not offered
+WHEN the composer is the new-conversation composer, with a directory chosen but no conversation created yet
+THE SYSTEM SHALL resolve suggestions against that chosen directory, identically to an in-conversation composer
 
 WHEN the user selects a suggestion
 THE SYSTEM SHALL insert the completed `./path/to/file` path at the cursor and dismiss the dropdown
@@ -65,7 +62,7 @@ THE SYSTEM SHALL show an inline autocomplete dropdown listing skills available i
 WHEN the user continues typing after `/`
 THE SYSTEM SHALL filter suggestions by fuzzy match on skill name
 
-WHEN the composer is the new-conversation composer, with a directory chosen but no conversation created yet, AND the first message will be expanded against that directory (per REQ-IR-004's workflow restriction)
+WHEN the composer is the new-conversation composer, with a directory chosen but no conversation created yet
 THE SYSTEM SHALL discover skills from that chosen directory, identically to an in-conversation composer
 
 WHEN a skill has an argument hint defined

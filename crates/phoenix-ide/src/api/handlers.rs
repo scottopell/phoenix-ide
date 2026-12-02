@@ -7663,14 +7663,9 @@ async fn search_project_files(
     if !cwd.exists() || !cwd.is_dir() {
         return Err(AppError::BadRequest("Directory does not exist".to_string()));
     }
-    let root = crate::resolution_root::ResolutionRoot::for_create(
-        &query.cwd,
-        query.mode.as_deref().unwrap_or("direct"),
-        query.base_branch.as_deref(),
-    );
     let limit = query.limit.unwrap_or(50);
     Ok(Json(FileSearchResponse {
-        items: root.list_files(&query.q, limit),
+        items: search_files_in_root(&cwd, &query.q, limit),
     }))
 }
 
@@ -7963,7 +7958,7 @@ async fn list_conversation_skills(
 
     let cwd = std::path::PathBuf::from(&conversation.cwd);
     Ok(Json(SkillsResponse {
-        skills: skill_entries_from_dir(&cwd, None),
+        skills: skill_entries_from_dir(&cwd),
     }))
 }
 
@@ -7979,21 +7974,8 @@ async fn list_project_skills(
     if !cwd.exists() || !cwd.is_dir() {
         return Err(AppError::BadRequest("Directory does not exist".to_string()));
     }
-    let root = crate::resolution_root::ResolutionRoot::for_create(
-        &query.cwd,
-        query.mode.as_deref().unwrap_or("direct"),
-        query.base_branch.as_deref(),
-    );
-    // The view owns a temp materialization for a GitTree root; it must outlive
-    // the discovery walk below. `strip` rewrites the temp paths back to
-    // ref-relative so we never hand the frontend an ephemeral filesystem path.
-    let view = root.skills_view();
-    let strip = match &root {
-        crate::resolution_root::ResolutionRoot::GitTree { .. } => Some(view.dir.as_path()),
-        crate::resolution_root::ResolutionRoot::WorkingDir(_) => None,
-    };
     Ok(Json(SkillsResponse {
-        skills: skill_entries_from_dir(&view.dir, strip),
+        skills: skill_entries_from_dir(&cwd),
     }))
 }
 
@@ -8001,19 +7983,13 @@ async fn list_project_skills(
 ///
 /// Walks the user's skill catalog (`discover_skills`) and flattens each
 /// [`crate::system_prompt::SkillSource`] into a `(source, path)` pair for the
-/// frontend. When `strip_prefix` is set (a `GitTree` materialization root),
-/// filesystem skill paths are rewritten relative to it so the frontend sees the
-/// ref-relative `SKILL.md` location instead of an ephemeral temp path; built-in
-/// skill paths (outside the prefix) are left absolute. Shared by the
+/// frontend. Shared by the
 /// conversation-scoped and directory-scoped handlers.
-fn skill_entries_from_dir(
-    dir: &std::path::Path,
-    strip_prefix: Option<&std::path::Path>,
-) -> Vec<SkillEntry> {
+fn skill_entries_from_dir(dir: &std::path::Path) -> Vec<SkillEntry> {
     crate::system_prompt::discover_skills(dir)
         .into_iter()
         .map(|s| {
-            let (source, mut path) = match &s.source {
+            let (source, path) = match &s.source {
                 crate::system_prompt::SkillSource::Filesystem { path, source_dir } => {
                     (source_dir.clone(), path.to_string_lossy().to_string())
                 }
@@ -8021,11 +7997,6 @@ fn skill_entries_from_dir(
                     ("builtin".to_string(), path.to_string_lossy().to_string())
                 }
             };
-            if let Some(prefix) = strip_prefix {
-                if let Ok(rel) = std::path::Path::new(&path).strip_prefix(prefix) {
-                    path = rel.to_string_lossy().to_string();
-                }
-            }
             SkillEntry {
                 name: s.name,
                 description: s.description,
@@ -13978,8 +13949,6 @@ pub(crate) mod hard_delete_cascade_tests {
             cwd: cwd.to_string_lossy().to_string(),
             q: "project".to_string(),
             limit: Some(10),
-            mode: None,
-            base_branch: None,
         }))
         .await
         .expect("search");
@@ -13994,8 +13963,6 @@ pub(crate) mod hard_delete_cascade_tests {
             cwd: "/nonexistent/phoenix/test/dir".to_string(),
             q: String::new(),
             limit: None,
-            mode: None,
-            base_branch: None,
         }))
         .await
         .expect_err("missing dir rejected");

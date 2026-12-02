@@ -293,11 +293,13 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use sqlite_native_statement::install_native_statement_baseline;
 use sqlite_telemetry::{SqliteOperation, SqliteTelemetry};
+#[cfg(any(test, feature = "test-support"))]
 use sqlx::sqlite::SqliteTransactionManager;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
 use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction};
+#[cfg(any(test, feature = "test-support"))]
 use sqlx_core::transaction::TransactionManager;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
@@ -5428,6 +5430,7 @@ impl Database {
         observation.complete(result)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Insert a durable async conversation-creation job.
     ///
     /// # Errors
@@ -5646,39 +5649,6 @@ impl Database {
         .fetch_one(&self.pool)
         .await
         .map_err(DbError::Sqlx)
-    }
-
-    /// Persists the authoritative checkout pin selected while the generation owns provisioning.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError`] if the fenced database update fails.
-    pub async fn persist_conversation_creation_checkout_pin(
-        &self,
-        conversation_id: &str,
-        claim: &CreationClaim,
-        oid: &str,
-        logical_base: &str,
-    ) -> DbResult<bool> {
-        let updated = sqlx::query(
-            "UPDATE conversation_creation_jobs
-             SET exact_checkout_oid = ?1, exact_checkout_logical_base = ?2, updated_at = ?3
-             WHERE conversation_id = ?4 AND generation = ?5
-               AND status = 'claimed' AND claim_worker_id = ?6 AND claim_token = ?7
-               AND lease_until > ?3
-               AND ((exact_checkout_oid IS NULL AND exact_checkout_logical_base IS NULL)
-                    OR (exact_checkout_oid = ?1 AND exact_checkout_logical_base = ?2))",
-        )
-        .bind(oid)
-        .bind(logical_base)
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(conversation_id)
-        .bind(claim_generation_i64(claim)?)
-        .bind(&claim.worker_id.0)
-        .bind(&claim.token.0)
-        .execute(&self.pool)
-        .await?;
-        Ok(updated.rows_affected() == 1)
     }
 
     /// Loads the creation job for a conversation, if one exists.
@@ -6370,6 +6340,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Reserve an external creation resource under the current claim.
     ///
     /// # Errors
@@ -6428,6 +6399,7 @@ impl Database {
         Ok(CreationCasOutcome::Applied)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Mark a reservation present while its generation remains current.
     ///
     /// # Errors
@@ -8690,6 +8662,7 @@ impl Database {
         Ok(queue)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Update conversation mode (e.g., Explore -> Work on task approval)
     ///
     /// # Errors
@@ -8703,6 +8676,7 @@ impl Database {
         self.update_conversation_mode_inner(id, mode, None).await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Atomically update a conversation's mode, cwd, and normalized environment.
     ///
     /// # Errors
@@ -8717,6 +8691,7 @@ impl Database {
             .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn update_conversation_mode_inner(
         &self,
         id: &str,
@@ -9306,204 +9281,6 @@ impl Database {
             })
         })
         .transpose()
-    }
-
-    /// Create a fresh Work conversation and `ProductConversation` for an approved task.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DbError`] if the underlying database operation fails.
-    ///
-    /// Atomically creates an approved-task successor shell and its durable provisioning job.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the fixed provisioning state cannot be serialized.
-    #[allow(clippy::too_many_lines)]
-    pub async fn create_task_approval_handoff_creation_job(
-        &self,
-        parent_id: &str,
-        approval: &phoenix_core::task_handoff::TaskApprovalHandoffData,
-    ) -> DbResult<Conversation> {
-        let _telemetry = self.sqlite_telemetry(
-            SqliteOperation::CreateTaskApprovalHandoff,
-            SqliteWorkloadCategory::MessagePersistence,
-            SqliteAccessKind::Write,
-        );
-        let parent = self.get_conversation(parent_id).await?;
-        let snapshot = phoenix_core::task_handoff::ApprovedTaskSnapshot::from(approval);
-        let new_id = uuid::Uuid::new_v4().to_string();
-        let job_id = uuid::Uuid::new_v4().to_string();
-        let message_id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let state = ConvState::Provisioning {
-            job_id: job_id.clone(),
-            phase: ConversationCreationPhase::Accepted,
-        };
-        let state_json = serde_json::to_string(&state).unwrap();
-        let intent = ConversationCreationIntent {
-            cwd: parent.cwd.clone(),
-            model: parent.model.clone(),
-            effort: parent.effort,
-            text: snapshot.seed_message(),
-            expansion_preflighted: true,
-            llm_text: None,
-            skill_invocation: None,
-            message_id: message_id.clone(),
-            images: Vec::new(),
-            files: Vec::new(),
-            mode: Some("approved_task".to_string()),
-            base_branch: None,
-            checkout_ref: None,
-            seed_parent_id: None,
-            seed_label: Some(snapshot.title.clone()),
-            approved_task: Some(snapshot.clone()),
-        };
-        let intent_json = serde_json::to_string(&intent)
-            .map_err(|error| DbError::Serialization(error.to_string()))?;
-        let root_name = snapshot.task_title.trim().to_string();
-        if root_name.is_empty() {
-            return Err(DbError::ContinuationPrecondition(
-                "approved task title must not be empty".to_string(),
-            ));
-        }
-        let (scope_id, authority_kind, environment) =
-            Self::new_scope_for_conversation(&parent.cwd, &conv_mode_columns(&ConvMode::Direct));
-
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing: Option<(String, String, String, String, String, String, String)> =
-            sqlx::query_as(
-                "SELECT target.id, binding.approved_title, binding.approved_priority,
-                    binding.approved_artifact_body, binding.task_title,
-                    binding.approved_plan, binding.approved_task_file
-             FROM approved_task_creation_bindings binding
-             JOIN conversation_creation_jobs job ON job.id = binding.job_id
-             JOIN conversations target ON target.id = job.conversation_id
-             WHERE binding.source_product_conversation_id = ?1
-               AND binding.task_id = ?2
-             LIMIT 1",
-            )
-            .bind(parent.product_conversation_id.as_str())
-            .bind(&snapshot.task_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some((existing, title, priority, artifact_body, task_title, plan, task_file)) =
-            existing
-        {
-            let existing_snapshot = phoenix_core::task_handoff::ApprovedTaskSnapshot {
-                task_id: snapshot.task_id.clone(),
-                task_title,
-                title,
-                priority: serde_json::from_str(&priority)
-                    .map_err(|error| DbError::Serialization(error.to_string()))?,
-                plan,
-                task_file,
-                artifact_body,
-            };
-            if existing_snapshot != snapshot {
-                return Err(DbError::ContinuationPrecondition(format!(
-                    "approved task handoff conflicts with committed reviewed snapshot {}",
-                    snapshot.task_id
-                )));
-            }
-            tx.commit().await?;
-            return self.get_conversation(&existing).await;
-        }
-        if parent.continued_in_conv_id.is_some() {
-            return Err(DbError::ContinuationPrecondition(
-                "approved-task source already has a continuation".to_string(),
-            ));
-        }
-
-        let product_id = phoenix_core::domain::product_conversation::ProductConversationId::new();
-        sqlx::query("INSERT INTO product_conversations (id, kind, ordinary_lifecycle, auto_continue_on_context_exhaustion) VALUES (?1, 'ordinary', 'open', 1)")
-            .bind(product_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        Self::insert_work_scope_tx(&mut tx, &scope_id, authority_kind, environment, &now_str)
-            .await?;
-        let slug = conversation_name::allocate_slug_tx(&mut tx, &root_name, &new_id).await?;
-        sqlx::query(
-            "INSERT INTO conversations (
-                     id, product_conversation_id, slug, title, parent_conversation_id,
-                     user_initiated, state, state_kind, state_updated_at, created_at, updated_at,
-                     archived, model, effort, project_id, desired_base_branch, seed_parent_id,
-                     seed_label, llm_language, cm_kind, runtime_role, work_scope_id, service_tier
-                 ) VALUES (?1, ?2, ?3, ?4, NULL, 1, ?5, ?6, ?7, ?7, ?7, 1, ?8, ?9, ?10, ?11,
-                           NULL, ?12, ?13, 'direct', 'user', ?14, ?15)",
-        )
-        .bind(&new_id)
-        .bind(product_id.as_str())
-        .bind(&slug)
-        .bind(&root_name)
-        .bind(&state_json)
-        .bind(conv_state_kind(&state))
-        .bind(&now_str)
-        .bind(parent.model.as_deref())
-        .bind(parent.effort.map(ModelEffort::as_wire_name))
-        .bind(parent.project_id.as_deref())
-        .bind(None::<&str>)
-        .bind(&snapshot.title)
-        .bind(parent.llm_language.as_str())
-        .bind(scope_id.as_str())
-        .bind(parent.service_tier.as_wire_name())
-        .execute(&mut *tx)
-        .await?;
-        let source_state = ConvState::Idle;
-        sqlx::query(
-            "UPDATE conversations
-             SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
-             WHERE id = ?4",
-        )
-        .bind(serde_json::to_string(&source_state).unwrap())
-        .bind(conv_state_kind(&source_state))
-        .bind(&now_str)
-        .bind(parent_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO conversation_creation_jobs (
-                 id, conversation_id, message_id, status, stage, attempt, generation, intent_json,
-                 exact_checkout_oid, exact_checkout_logical_base, error, accepted_at,
-                 provisioning_started_at, completed_at,
-                 failed_at, cancelled_at, deletion_requested_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, 'accepted', 'validate_intent', 0, 0, ?4, ?5, ?6, NULL, ?7,
-                       NULL, NULL, NULL, NULL, NULL, ?7, ?7)",
-        )
-        .bind(&job_id)
-        .bind(&new_id)
-        .bind(&message_id)
-        .bind(intent_json)
-        .bind(&intent.checkout_ref)
-        .bind(None::<&str>)
-        .bind(&now_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO approved_task_creation_bindings (
-                 job_id, source_product_conversation_id, source_conversation_id, task_id,
-                 task_title, approved_title, approved_priority, approved_plan,
-                 approved_task_file, approved_artifact_body
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )
-        .bind(&job_id)
-        .bind(parent.product_conversation_id.as_str())
-        .bind(parent_id)
-        .bind(&snapshot.task_id)
-        .bind(&snapshot.task_title)
-        .bind(&snapshot.title)
-        .bind(
-            serde_json::to_string(&snapshot.priority)
-                .map_err(|error| DbError::Serialization(error.to_string()))?,
-        )
-        .bind(&snapshot.plan)
-        .bind(&snapshot.task_file)
-        .bind(&snapshot.artifact_body)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        self.get_conversation(&new_id).await
     }
 
     /// Create a continuation conversation for a context-exhausted parent, atomically.
@@ -10959,6 +10736,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Update creation-time conversation metadata after async provisioning.
     ///
     /// Fields left as `None` are untouched; `Some(None)` clears a nullable
@@ -11620,6 +11398,7 @@ impl Database {
         Ok((true, aggregate_deleted))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_lines)]
     async fn delete_conversations_in_transaction(
         &self,
@@ -11733,6 +11512,7 @@ impl Database {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Delete one conversation and report whether its `ProductConversation` row was also removed.
     ///
     /// # Errors
@@ -11746,6 +11526,7 @@ impl Database {
             .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Delete conversations and all their dependent rows in one transaction.
     ///
     /// The caller supplies deletion order. Any missing row or database failure
@@ -11769,6 +11550,7 @@ impl Database {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Delete conversations while collapsing an unclassifiable commit outcome
     /// into a database error for legacy callers without authority fencing.
     ///
@@ -11788,6 +11570,7 @@ impl Database {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Delete a conversation and all its messages
     ///
     /// # Errors
@@ -29538,243 +29321,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn task_handoff_creation_job_owns_detached_scope_and_immutable_snapshot() {
-        let db = Database::open_in_memory().await.unwrap();
-        db.create_conversation("handoff-parent", "handoff-parent", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        let parent = db.get_conversation("handoff-parent").await.unwrap();
-        let parent_scope = parent.attached_work_scope_id.clone().unwrap();
-        sqlx::query("INSERT INTO git_repositories (id) VALUES ('handoff-repository')")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO work_scope_git_repositories (work_scope_id, repository_id)
-             VALUES (?1, 'handoff-repository')",
-        )
-        .bind(parent_scope.as_str())
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        let approval = phoenix_core::task_handoff::TaskApprovalHandoffData {
-            task_id: "27002".to_string(),
-            task_title: "Approve Fresh".to_string(),
-            title: "Approve Fresh".to_string(),
-            priority: phoenix_core::task_source::Priority::P1,
-            plan: "immutable approved plan".to_string(),
-            task_file: "tasks/27002-p1-ready--approve-fresh.md".to_string(),
-            artifact_body: "# Approve Fresh\n\nimmutable approved plan\n".to_string(),
-        };
-        let successor = db
-            .create_task_approval_handoff_creation_job("handoff-parent", &approval)
-            .await
-            .unwrap();
-        let successor_scope = successor.attached_work_scope_id.clone().unwrap();
-        assert_ne!(successor_scope, parent_scope);
-        let successor_repository: Option<String> = sqlx::query_scalar(
-            "SELECT repository_id FROM work_scope_git_repositories WHERE work_scope_id = ?1",
-        )
-        .bind(successor_scope.as_str())
-        .fetch_optional(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(successor_repository, None);
-        let source_relation_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM product_conversation_sources WHERE target_product_conversation_id = ?1",
-        )
-        .bind(successor.product_conversation_id.as_str())
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(source_relation_count, 0);
-        assert!(matches!(successor.state, ConvState::Provisioning { .. }));
-        assert_eq!(successor.conv_mode, ConvMode::Direct);
-        let job = db
-            .get_conversation_creation_job_for_conversation(&successor.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let snapshot = job.intent.approved_task.expect("durable approved snapshot");
-        assert_eq!(snapshot.task_id, approval.task_id);
-        assert_eq!(snapshot.plan, approval.plan);
-        assert_eq!(snapshot.task_file, approval.task_file);
-        assert!(!job
-            .intent
-            .text
-            .contains("/source-worktree-must-not-transfer"));
-        let replayed = db
-            .create_task_approval_handoff_creation_job("handoff-parent", &approval)
-            .await
-            .unwrap();
-        assert_eq!(replayed.id, successor.id);
-        let mut divergent_retry = approval.clone();
-        divergent_retry.plan = "unreviewed replacement plan".to_string();
-        assert!(matches!(
-            db.create_task_approval_handoff_creation_job("handoff-parent", &divergent_retry)
-                .await,
-            Err(DbError::ContinuationPrecondition(message))
-                if message.contains("conflicts with committed reviewed snapshot")
-        ));
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM conversation_creation_jobs WHERE conversation_id = ?1",
-        )
-        .bind(&successor.id)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 1);
-        assert!(matches!(
-            db.get_conversation("handoff-parent").await.unwrap().state,
-            ConvState::Idle
-        ));
-    }
-
-    #[tokio::test]
-    async fn task_handoff_shell_allocates_identity_safe_slug_before_worker() {
-        let db = Database::open_in_memory().await.unwrap();
-        db.create_conversation("handoff-parent", "handoff-parent", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        // The title-derived route is unavailable both as a product UUID and as
-        // an accepted conversation ID, before the provisioning worker runs.
-        sqlx::query(
-            "INSERT INTO product_conversations (id, kind, ordinary_lifecycle)
-             VALUES ('approve-fresh', 'ordinary', 'open')",
-        )
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        db.create_conversation(
-            "approve-fresh-2",
-            "unrelated human name",
-            "/tmp",
-            true,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        let approval = phoenix_core::task_handoff::TaskApprovalHandoffData {
-            task_id: "27009".to_string(),
-            task_title: "  Approve Fresh  ".to_string(),
-            title: "Approval display title".to_string(),
-            priority: phoenix_core::task_source::Priority::P1,
-            plan: "reviewed plan".to_string(),
-            task_file: "tasks/27009-p1-ready--approve-fresh.md".to_string(),
-            artifact_body: "# Approve Fresh\n\nreviewed plan\n".to_string(),
-        };
-
-        let shell = db
-            .create_task_approval_handoff_creation_job("handoff-parent", &approval)
-            .await
-            .unwrap();
-
-        assert_eq!(shell.title.as_deref(), Some("Approve Fresh"));
-        assert_eq!(shell.slug.as_deref(), Some("approve-fresh-3"));
-        let resolved = db
-            .resolve_ordinary_product_conversation("approve-fresh-3")
-            .await
-            .unwrap();
-        assert_eq!(
-            resolved.product_conversation_id,
-            shell.product_conversation_id
-        );
-        let aggregate = db
-            .get_ordinary_product_conversation(&shell.product_conversation_id)
-            .await
-            .unwrap();
-        assert_eq!(aggregate.root.conversation.id, shell.id);
-        assert!(matches!(shell.state, ConvState::Provisioning { .. }));
-        let job = db
-            .get_conversation_creation_job_for_conversation(&shell.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(job.protocol.status, CreationStatus::Accepted));
-    }
-
-    #[tokio::test]
-    async fn task_handoff_creation_failure_rolls_back_source_settlement_and_target() {
-        let db = Database::open_in_memory().await.unwrap();
-        db.create_conversation("handoff-parent", "handoff-parent", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        let awaiting = ConvState::AwaitingTaskApproval {
-            task_file: "tasks/27004-p1-ready--rollback.md".to_string(),
-            title: "Rollback".to_string(),
-            priority: phoenix_core::task_source::Priority::P1,
-            plan: "reviewed".to_string(),
-            reviewed_proposal: None,
-        };
-        sqlx::query(
-            "UPDATE conversations SET state = ?1, state_kind = ?2 WHERE id = 'handoff-parent'",
-        )
-        .bind(serde_json::to_string(&awaiting).unwrap())
-        .bind(conv_state_kind(&awaiting))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        let approval = phoenix_core::task_handoff::TaskApprovalHandoffData {
-            task_id: "27004".to_string(),
-            task_title: "Rollback".to_string(),
-            title: "Rollback".to_string(),
-            priority: phoenix_core::task_source::Priority::P1,
-            plan: "reviewed".to_string(),
-            task_file: "tasks/27004-p1-ready--rollback.md".to_string(),
-            artifact_body: "# Rollback\n\nreviewed\n".to_string(),
-        };
-        sqlx::query("DROP TABLE conversation_creation_jobs")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        assert!(db
-            .create_task_approval_handoff_creation_job("handoff-parent", &approval)
-            .await
-            .is_err());
-        assert!(matches!(
-            db.get_conversation("handoff-parent").await.unwrap().state,
-            ConvState::AwaitingTaskApproval { .. }
-        ));
-        let successors: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM conversations WHERE id <> 'handoff-parent'")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(successors, 0);
-    }
-
-    #[tokio::test]
-    async fn concurrent_task_handoff_creation_jobs_converge_on_one_snapshot() {
-        let db = Database::open_in_memory().await.unwrap();
-        db.create_conversation("handoff-parent", "handoff-parent", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        let approval = phoenix_core::task_handoff::TaskApprovalHandoffData {
-            task_id: "27003".to_string(),
-            task_title: "Concurrent".to_string(),
-            title: "Concurrent".to_string(),
-            priority: phoenix_core::task_source::Priority::P1,
-            plan: "reviewed immutable plan".to_string(),
-            task_file: "tasks/27003-p1-ready--concurrent.md".to_string(),
-            artifact_body: "# Concurrent\n\nreviewed immutable plan\n".to_string(),
-        };
-        let (first, second) = tokio::join!(
-            db.create_task_approval_handoff_creation_job("handoff-parent", &approval),
-            db.create_task_approval_handoff_creation_job("handoff-parent", &approval),
-        );
-        let first = first.unwrap();
-        let second = second.unwrap();
-        assert_eq!(first.id, second.id);
-        let job = db
-            .get_conversation_creation_job_for_conversation(&first.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(job.intent.approved_task.unwrap().plan, approval.plan);
-    }
-
     /// The legacy naming entry point uses the sole title authority in all readers.
     #[tokio::test]
     async fn test_chain_name_round_trips() {
@@ -30442,74 +29988,6 @@ mod tests {
             db.conversation_delete_member_ids(&solo.id).await.unwrap(),
             vec![solo_child.id, solo.id]
         );
-    }
-
-    #[tokio::test]
-    async fn delete_source_aggregate_removes_creation_binding_and_preserves_target_provenance() {
-        let db = Database::open_in_memory().await.unwrap();
-        let source = db
-            .create_conversation("binding-source", "binding-source", "/tmp", true, None, None)
-            .await
-            .unwrap();
-        let source_scope = source.attached_work_scope_id.clone().unwrap();
-        sqlx::query("INSERT INTO git_repositories (id) VALUES ('binding-repository')")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO work_scope_git_repositories (work_scope_id, repository_id)
-             VALUES (?1, 'binding-repository')",
-        )
-        .bind(source_scope.as_str())
-        .execute(db.pool())
-        .await
-        .unwrap();
-        let approval = phoenix_core::task_handoff::TaskApprovalHandoffData {
-            task_id: "4056841909".to_string(),
-            task_title: "Preserve provenance".to_string(),
-            title: "Preserve provenance".to_string(),
-            priority: phoenix_core::task_source::Priority::P1,
-            plan: "delete only source-owned admission binding".to_string(),
-            task_file: "tasks/4056841909-p1-ready--preserve-provenance.md".to_string(),
-            artifact_body: "# Preserve provenance\n".to_string(),
-        };
-        let target = db
-            .create_task_approval_handoff_creation_job(&source.id, &approval)
-            .await
-            .unwrap();
-        db.delete_conversation(&source.id).await.unwrap();
-
-        let binding_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM approved_task_creation_bindings
-             WHERE source_product_conversation_id = ?1",
-        )
-        .bind(source.product_conversation_id.as_str())
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        let provenance_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM product_conversation_sources
-             WHERE target_product_conversation_id = ?1",
-        )
-        .bind(target.product_conversation_id.as_str())
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        let target_repository: Option<String> = sqlx::query_scalar(
-            "SELECT repository.repository_id
-             FROM conversations target
-             JOIN work_scope_git_repositories repository
-               ON repository.work_scope_id = target.work_scope_id
-             WHERE target.id = ?1",
-        )
-        .bind(&target.id)
-        .fetch_optional(db.pool())
-        .await
-        .unwrap();
-        assert_eq!(binding_count, 0);
-        assert_eq!(provenance_count, 1);
-        assert_eq!(target_repository.as_deref(), Some("binding-repository"));
-        assert!(db.get_conversation(&target.id).await.is_ok());
     }
 
     #[tokio::test]

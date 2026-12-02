@@ -15737,8 +15737,8 @@ mod dispatch_context_budget_tests {
 /// Shared git fixture helpers for the executor's worktree-aware test
 /// modules. Lives next to those modules (rather than in
 /// `runtime::testing`) because every consumer is in this file and the
-/// helpers are deliberately tied to the on-disk layout
-/// `create_managed_explore_worktree_blocking` produces.
+/// helpers are deliberately tied to the on-disk layout old Explore
+/// conversations left behind.
 #[cfg(test)]
 mod test_git_helpers {
     use std::path::{Path, PathBuf};
@@ -15791,8 +15791,8 @@ mod test_git_helpers {
     }
 
     /// Add an Explore worktree at the canonical Phoenix path
-    /// `{repo}/.phoenix/worktrees/{conv_id}` on a temp branch, exactly
-    /// as `create_managed_explore_worktree_blocking` does in production.
+    /// `{repo}/.phoenix/worktrees/{conv_id}` on a temp branch, the layout
+    /// old Explore conversations left behind.
     /// Used by tests that exercise the Explore->Work promotion path.
     pub fn add_explore_worktree(repo: &Path, conv_id: &str, base_branch: &str) -> PathBuf {
         let id_prefix: String = conv_id.chars().take(8).collect();
