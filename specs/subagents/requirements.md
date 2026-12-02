@@ -326,6 +326,9 @@ AND SHALL preserve completed ordinary-tool history as context for the answer
 AND SHALL instruct the child to submit a result for completed work, a partial report for unfinished work, or an error for an unrecoverable blocker
 AND SHALL include Work guidance to report edits, validation, and remaining work and Explore guidance to report findings and remaining questions
 
+IF the child calls `submit_partial` outside its owning grace request
+THEN THE SYSTEM SHALL reject the call without settling its run
+
 WHEN the grace request returns a response without an explicit success or failure
 AND no independent failure or cancellation governs the outcome
 THE SYSTEM SHALL settle the run as budget-exhausted
