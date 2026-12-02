@@ -619,7 +619,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertNotNil(read, "a queued message is on screen")
         let name = read?.label ?? ""
         let place = read?.frame.minY ?? 0
-        for _ in 0..<3 {
+        // Enough that a transcript still following would bring the reply's end back.
+        for _ in 0..<10 {
             grow.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.4))
         }

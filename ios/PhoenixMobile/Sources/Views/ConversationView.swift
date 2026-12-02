@@ -290,9 +290,13 @@ struct ConversationTranscriptView: View {
                 let newBelow = $newBelow
                 seen.bridge.reader = { [weak seen] event in
                     guard let seen else { return }
+                    let wasFollowing = seen.scroll.mode == .following
                     seen.scroll.apply(event)
                     guard seen.scroll.mode == .following else { return }
                     if newBelow.wrappedValue { newBelow.wrappedValue = false }
+                    // A gesture that never left the tail: what grew meanwhile is shown at
+                    // once, though the reply may not grow again for a while.
+                    if case .readerLetGo = event, wasFollowing { seen.keepTail() }
                 }
                 seen.bridge.targetBelow = { [weak seen] in seen?.targetBelow ?? 0 }
                 // Rows are laid out again at another width: rotation, or a window that
