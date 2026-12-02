@@ -23,7 +23,7 @@ Phoenix has saved-peer enrollment, authenticated peer reads, optional-instance c
 
 ## Threat model
 
-[`threat-model.md`](threat-model.md) states trust boundaries and residual risks. Federation requires an owner password (REQ-AUTH-010); a peer credential grants the broad operational surface and a compromised peer can obtain its receiver's outbound tokens through agent turns (accepted, ADR-349). Peer sends to the receiver's Coordinator chain or sub-agents are rejected (`peer_sends_to_coordinator_chain_or_sub_agent_are_rejected_for_every_sender_kind`).
+[`threat-model.md`](threat-model.md) states trust boundaries and residual risks. Federation requires an owner password (REQ-AUTH-010); a peer credential grants the broad operational surface and a compromised peer can obtain its receiver's outbound tokens through agent turns (accepted, ADR-352). Peer sends to the receiver's Coordinator chain or sub-agents are rejected (`peer_sends_to_coordinator_chain_or_sub_agent_are_rejected_for_every_sender_kind`).
 
 ## Existing foundations
 

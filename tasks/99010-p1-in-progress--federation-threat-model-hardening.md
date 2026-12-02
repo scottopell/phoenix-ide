@@ -71,7 +71,7 @@ Threat model revised and merged with spec/ADR amendments; items 1-6 implemented 
 
 ## Progress
 
-- Docs/specs: threat model revised; REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028; ADR-349; executives updated.
+- Docs/specs: threat model revised; REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028; ADR-352; executives updated.
 - Item 1 + inventory test: `FederationEnabled` proof gates owner, peer and outbound federation (`b581c485d`).
 - Item 3: migration 198 moves suggest token and fingerprint to denied `suggest_capability` (`006ad82d4`).
 - Item 4: bundle carries receiver origin (`9b4636c03`).
