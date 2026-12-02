@@ -464,34 +464,26 @@ fn build_disk_locations(
 
 /// Resolve the suggest capability token, persisting it across restarts.
 ///
-/// The token is stored in `app_settings` alongside the password fingerprint it
-/// was minted under (mirroring [`api::auth`]'s session binding). A persisted
-/// token is reused only when that fingerprint still matches the current
-/// password, so a normal restart keeps the same token — existing terminals
-/// stay authorized — while rotating `PHOENIX_PASSWORD` re-mints it. Persistence
-/// failures degrade to a fresh per-process token (logged), never fatal.
+/// The token is stored with the password fingerprint it was minted under
+/// (mirroring [`api::auth`]'s session binding). A persisted token is reused
+/// only when that fingerprint still matches the current password, so a normal
+/// restart keeps the same token — existing terminals stay authorized — while
+/// rotating `PHOENIX_PASSWORD` re-mints it. Persistence failures degrade to a
+/// fresh per-process token (logged), never fatal.
 async fn resolve_suggest_token(db: &crate::db::Database, password: Option<&str>) -> String {
-    const TOKEN_KEY: &str = "suggest_token";
-    const FINGERPRINT_KEY: &str = "suggest_token_password_fingerprint";
-
     let current_fp = password
         .map(api::auth::password_fingerprint)
         .unwrap_or_default();
 
-    if let (Ok(Some(token)), Ok(Some(fp))) = (
-        db.get_app_setting(TOKEN_KEY).await,
-        db.get_app_setting(FINGERPRINT_KEY).await,
-    ) {
+    if let Ok(Some((token, fp))) = db.suggest_capability().await {
         if !token.is_empty() && fp == current_fp {
             return token;
         }
     }
 
     let token = mint_suggest_token();
-    if let Err(e) = db.set_app_setting(TOKEN_KEY, &token).await {
+    if let Err(e) = db.set_suggest_capability(&token, &current_fp).await {
         tracing::warn!(error = %e, "failed to persist suggest token; phx will need a fresh token after restart");
-    } else if let Err(e) = db.set_app_setting(FINGERPRINT_KEY, &current_fp).await {
-        tracing::warn!(error = %e, "failed to persist suggest-token fingerprint");
     }
     token
 }

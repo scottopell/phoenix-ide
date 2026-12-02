@@ -3779,6 +3779,43 @@ impl Database {
         Ok(row.map(|(v,)| v))
     }
 
+    /// Read the persisted suggest capability token and the password
+    /// fingerprint it was minted under.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn suggest_capability(&self) -> DbResult<Option<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT token, password_fingerprint FROM suggest_capability WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Replace the persisted suggest capability token and its password
+    /// fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn set_suggest_capability(
+        &self,
+        token: &str,
+        password_fingerprint: &str,
+    ) -> DbResult<()> {
+        sqlx::query(
+            "INSERT INTO suggest_capability (id, token, password_fingerprint) VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET token = excluded.token, \
+             password_fingerprint = excluded.password_fingerprint",
+        )
+        .bind(token)
+        .bind(password_fingerprint)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Write a single global app setting (upsert).
     ///
     /// # Errors
@@ -19082,8 +19119,14 @@ mod tests {
         )
         .await
         .unwrap();
+        db.set_suggest_capability("suggest-secret", "suggest-password-fingerprint")
+            .await
+            .unwrap();
 
         for sql in [
+            "SELECT token FROM suggest_capability",
+            "SELECT password_fingerprint FROM suggest_capability",
+            "SELECT * FROM suggest_capability",
             "SELECT token FROM auth_sessions",
             "SELECT password_fingerprint FROM auth_sessions",
             "SELECT a.token AS aliased_token FROM auth_sessions AS a",
