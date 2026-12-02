@@ -7,6 +7,10 @@ tasks to parallel sub-agents so that complex operations complete faster and
 the agent can synthesize multiple perspectives without exhausting its own
 context window.
 
+As a developer, I need the parent to return unfinished work or targeted
+follow-up to the same child so it can use its prior reasoning, tool history,
+and edits.
+
 > Detailed behaviour (states, transitions, authority rules, qualified Work
 > admission, and cwd scoping) lives in [`subagents.allium`](./subagents.allium)
 > and [`bedrock.allium`](../bedrock/bedrock.allium).
@@ -98,8 +102,8 @@ AND the persisted call exactly agrees with the durable child terminal cause and 
 THE SYSTEM SHALL acknowledge that submission using the original assistant and tool call identity
 AND SHALL preserve the child outcome and any existing parent acceptance without replaying the submission.
 
-WHEN the parent accepts a terminal outcome for an admitted child
-THE SYSTEM SHALL treat repeated delivery of that child's terminal outcome as idempotent success
+WHEN the parent accepts a terminal outcome for an admitted run
+THE SYSTEM SHALL treat repeated delivery of that run's terminal outcome as idempotent success
 AND SHALL NOT append a second result or resume the parent more than once
 
 **Rationale:** Explicit result submission provides clean completion
@@ -110,14 +114,14 @@ about whether other tools in the same response should execute.
 
 ### REQ-SA-004: Parent Fan-In
 
-WHEN sub-agents are admitted
-THE SYSTEM SHALL track each admitted child by durable identity as exactly one of pending or parent-accepted
+WHEN sub-agent runs are admitted
+THE SYSTEM SHALL track each admitted run by durable identity as exactly one of pending or parent-accepted
 
-WHEN an admitted child's terminal outcome is accepted
-THE SYSTEM SHALL remove that exact child from pending and add exactly one completed result
+WHEN an admitted run's terminal outcome is accepted
+THE SYSTEM SHALL remove that exact run from pending and add exactly one completed result
 
-WHEN every admitted child has a parent-accepted terminal outcome
-THE SYSTEM SHALL aggregate all results
+WHEN every run admitted by a spawn call has a parent-accepted terminal outcome
+THE SYSTEM SHALL aggregate the spawn results
 AND return them to the parent conversation for the LLM to process
 AND SHALL NOT settle or resume the parent while any admitted child remains pending
 
@@ -315,33 +319,22 @@ REQ-SA-003, REQ-SA-004, and `specs/bedrock/requirements.md`.
 
 ### REQ-SA-010: Turn-Limit Grace Prompt Integrity
 
-WHEN a Work sub-agent reaches its turn limit and receives its grace turn
-THE SYSTEM SHALL instruct it not to report incomplete implementation as successful
-completion
-
-WHEN the assigned Work task required code changes and the sub-agent has not made
-them
-THE SYSTEM SHALL instruct it to call `submit_error` while preserving useful
-analysis, plan details, blockers, and partial progress for the parent
-
-WHEN an Explore sub-agent reaches its turn limit
-THE SYSTEM MAY continue to use analysis-oriented grace guidance because Explore
-work commonly completes by reporting findings rather than edits
-
-**Rationale:** The grace turn exists to force a terminal answer, not to relabel
-unfinished Work as success. Parent synthesis is safer when incomplete
-implementation is structurally visible in the terminal payload.
-
 WHEN any sub-agent receives its turn-limit grace request
-THE SYSTEM SHALL expose only `submit_result` and `submit_error` as callable tools
-AND SHALL preserve completed ordinary-tool history as context for the terminal answer
+THE SYSTEM SHALL expose only `submit_result`, `submit_partial`, and `submit_error` as callable tools
+AND SHALL preserve completed ordinary-tool history as context for the answer
+AND SHALL instruct the child to submit a result for completed work, a partial report for unfinished work, or an error for an unrecoverable blocker
+AND SHALL include Work guidance to report edits, validation, and remaining work and Explore guidance to report findings and remaining questions
+
+WHEN the grace request yields a partial report, fresh text alone, or no admitted terminal submission
+THE SYSTEM SHALL settle the run as budget-exhausted
+AND SHALL return any admitted report with the child and run identities
+AND SHALL answer an accepted `submit_partial` call in the same transaction as the budget-exhausted outcome
 
 WHEN a retryable provider failure occurs during the grace request
 THE SYSTEM SHALL retain the terminal-only tool surface on the retry
 
-**Rationale:** A prose instruction cannot make an advertised ordinary tool
-uncallable. The request capability and reducer admission rule must agree so a
-model cannot spend its only grace response on an action Phoenix must reject.
+**Rationale:** The grace request allows the child to preserve useful work at
+the budget boundary. The parent receives a distinct outcome for unfinished work.
 
 ---
 
@@ -367,3 +360,50 @@ AND SHALL reject an invalid selection before spawning any task in the batch
 placeholders and server-process-relative paths must not move a child outside the
 parent's working context. A callable selection must not depend on hidden defaults
 that differ between schema construction and admission.
+
+---
+
+### REQ-SA-012: Parent Continues a Child
+
+WHEN the owning parent calls `continue_subagent` with a child, its latest
+parent-accepted run, and a positive additional turn budget
+AND that run ended by explicit result submission or budget exhaustion
+AND the child's original execution environment and authority remain valid
+THE SYSTEM SHALL admit exactly one new run on the same child transcript
+AND SHALL apply the Work admission rules in REQ-PROJ-008
+AND SHALL retain the child's execution selection, persona, and tool authority
+AND SHALL apply the requested turn budget and an independent wall-clock timeout
+AND SHALL persist the parent's instruction with the admitted run before requesting its first model response
+AND SHALL preserve every earlier result, receipt, and transcript message
+
+WHEN the predecessor explicitly completed
+THE SYSTEM SHALL require a nonblank follow-up instruction
+
+WHEN the predecessor exhausted its budget and the parent omits an instruction
+THE SYSTEM SHALL ask the child to continue the prior assignment
+
+WHEN the exact originating assistant message and tool call are retried
+THE SYSTEM SHALL resolve the established invocation and its run
+AND SHALL NOT append a second instruction, dispatch a second run, or reinterpret changed arguments as the original call
+
+WHEN a fresh call targets a foreign child, stale predecessor, active child,
+ineligible outcome, invalid budget, or unavailable authority
+THE SYSTEM SHALL return a rejection without admitting work or appending an instruction
+
+WHEN the parent has an admitted continuation call
+THE SYSTEM SHALL keep the call pending until the exact run has an established outcome
+AND SHALL deliver that single outcome as the tool result under the original call identity
+AND SHALL cancel and settle the exact run if the parent cancels
+
+WHEN Phoenix restarts after a child's eligible outcome was accepted
+THE SYSTEM SHALL retain that continuation eligibility while authority is valid
+
+WHEN Phoenix restarts with a continuation in flight
+THE SYSTEM SHALL preserve committed outcomes and their exact tool results
+AND SHALL settle interrupted work without replaying child tool effects or silently granting a new budget
+
+**Rationale:** The parent can send new evidence to the child that already knows
+the work. A run remains a bounded delegation with durable completion and ownership.
+
+**Dependencies:** REQ-SA-003, REQ-SA-004, REQ-SA-005, REQ-SA-006, REQ-SA-010,
+REQ-PROJ-008, REQ-BED-008, REQ-BED-026, REQ-BED-033

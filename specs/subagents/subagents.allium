@@ -9,7 +9,7 @@
 -- Includes:
 --   - SubAgentExecutionAuthority (read_only/write_capable) and parent-mode rules
 --   - Fail-closed parent-model qualification and atomic Work admission
---   - Durable cancellation, joined materialization, and result delivery
+--   - Durable run admission, continuation, cancellation, and result delivery
 --   - cwd-scoping invariant for Work sub-agents (incl. task.cwd overrides)
 --   - system-root cwd rejection for every sub-agent mode
 --   - Explore-sub-agent working_dir derivation
@@ -26,7 +26,7 @@
 --   - Worktree creation / repository lifecycle (see git-repository.allium).
 --   - Tool implementations (bash, patch, etc.).
 --
--- Requirement traceability: REQ-SA-001 .. REQ-SA-008, REQ-SA-011,
+-- Requirement traceability: REQ-SA-001 .. REQ-SA-008, REQ-SA-010 .. REQ-SA-012,
 -- REQ-PROJ-008, REQ-GR-007. REQ-SA-008
 -- read_first injection is outside this spawn-resolution model.
 
@@ -50,6 +50,20 @@ value SpawnInvocation {
     assistant_message_id: String
     tool_use_id: String
     batch_id: String
+}
+
+-- One parent tool invocation may sponsor one successor run.
+value ContinueInvocation {
+    parent: bedrock/Conversation
+    assistant_message_id: String
+    tool_use_id: String
+}
+
+value ContinueChild {
+    child: bedrock/Conversation
+    after_run_id: String
+    additional_turns: Integer
+    instruction: String?
 }
 
 -- Per-task input from the `spawn_agents` tool. All fields except `task`
@@ -101,8 +115,8 @@ value SubAgentSpec {
     parent_work_scope_id: String when parent_work_scope_kind = attached
 }
 
--- One durable row exists for every child admitted by a spawn call. These fields
--- model durable facts and disjoint delivery dispositions, not construction phases.
+-- One admission per run, including the initial one created through spawn.
+-- A child retains its identity when its current run changes.
 entity SubAgentAdmission {
     child: bedrock.Conversation
     parent: bedrock.Conversation
@@ -463,9 +477,9 @@ rule SubAgentSpecsResolved {
     ensures: AtomicSubAgentBatchAdmitted(parent, pending_sub_agents_from(tasks))
     ensures:
         for child in pending_sub_agents_from(tasks):
-            SubAgentAdmission{child: child}.parent = parent
-            SubAgentAdmission{child: child}.batch_id = invocation.batch_id
-            SubAgentAdmission{child: child}.parent_terminal_disposition = owed
+            SubAgentAdmission{run_id: child.sub_agent_run_id}.parent = parent
+            SubAgentAdmission{run_id: child.sub_agent_run_id}.batch_id = invocation.batch_id
+            SubAgentAdmission{run_id: child.sub_agent_run_id}.parent_terminal_disposition = owed
             child.spec.parent_conversation_id = parent.id
             child.spec.environment_kind = filesystem
     ensures: SpawnAgentsCompletes(invocation,
@@ -554,9 +568,9 @@ rule CoordinatorResearchSpecsResolved {
             child.attached_work_scope_id = absent
             child.execution_authority = read_only
             child.spec.parent_conversation_id = parent.id
-            SubAgentAdmission{child: child}.parent = parent
-            SubAgentAdmission{child: child}.batch_id = invocation.batch_id
-            SubAgentAdmission{child: child}.parent_terminal_disposition = owed
+            SubAgentAdmission{run_id: child.sub_agent_run_id}.parent = parent
+            SubAgentAdmission{run_id: child.sub_agent_run_id}.batch_id = invocation.batch_id
+            SubAgentAdmission{run_id: child.sub_agent_run_id}.parent_terminal_disposition = owed
     ensures: SpawnAgentsCompletes(invocation,
         spawned_agents: pending_sub_agents_from(tasks))
 
@@ -576,9 +590,9 @@ rule CoordinatorResearchSpecsResolved {
 
 rule CancelAdmittedChildBeforeInitialWork {
     when: SubAgentCancellationRequested(child)
-    requires: SubAgentAdmission{child: child}.initial_work_dispatched = false
-    ensures: SubAgentAdmission{child: child}.cancellation_requested = true
-    ensures: SubAgentAdmission{child: child}.initial_work_dispatched = false
+    requires: SubAgentAdmission{run_id: child.sub_agent_run_id}.initial_work_dispatched = false
+    ensures: SubAgentAdmission{run_id: child.sub_agent_run_id}.cancellation_requested = true
+    ensures: SubAgentAdmission{run_id: child.sub_agent_run_id}.initial_work_dispatched = false
     ensures: CancelledTerminalEvidencePersisted(child)
 }
 
@@ -597,7 +611,7 @@ rule ReconciledUnactivatedBatchRetainsEveryAdmittedChild {
     when: UnactivatedSpawnBatchReconciled(invocation)
     let members = SubAgentAdmissions where batch_id = invocation.batch_id
     let parent = invocation.parent
-    let pending_children = parent.sub_agents_pending + children_of(members)
+    let pending_children = parent.sub_agents_pending + run_ids_of(members)
     requires: parent_owns_cancelled_spawn(invocation)
     ensures: parent.sub_agents_pending = pending_children
     ensures:
@@ -606,7 +620,7 @@ rule ReconciledUnactivatedBatchRetainsEveryAdmittedChild {
             admission.initial_work_dispatched = false
             admission.terminal_evidence_persisted = true
             admission.parent_terminal_disposition = owed
-            ParentDeliveryOwed(parent.id, admission.child.id,
+            ParentDeliveryOwed(parent.id, admission.run_id,
                 cancellation_terminal_result(admission.child))
 
     @guidance
@@ -618,13 +632,17 @@ rule ReconciledUnactivatedBatchRetainsEveryAdmittedChild {
 }
 
 rule InitialWorkStartsIfNotCancelled {
-    when: SubAgentInitialWorkRequested(child)
-    requires: SubAgentAdmission{child: child}.cancellation_requested = false
-    requires: SubAgentAdmission{child: child}.initial_work_dispatched = false
-    requires: not SubAgentAdmission{child: child}.terminal_evidence_persisted
-    requires: activation_released_after_exact_parent_membership(child)
-    ensures: SubAgentAdmission{child: child}.initial_work_dispatched = true
-    ensures: InitialWorkDispatched(child)
+    when: SubAgentInitialWorkRequested(admission)
+    requires: admission.cancellation_requested = false
+    requires: admission.initial_work_dispatched = false
+    requires: not admission.terminal_evidence_persisted
+    requires: activation_released_after_exact_parent_membership(admission)
+    ensures: admission.initial_work_dispatched = true
+    ensures:
+        if admission.continuation_call != null:
+            bedrock/SubAgentContinuationActivated(admission.child, admission.run_id)
+        else:
+            InitialWorkDispatched(admission.child)
 }
 
 rule ReleasedBatchRequestsItsExactChildrenInitialWork {
@@ -632,7 +650,7 @@ rule ReleasedBatchRequestsItsExactChildrenInitialWork {
     let members = SubAgentAdmissions where batch_id = invocation.batch_id
     ensures:
         for admission in members:
-            SubAgentInitialWorkRequested(admission.child)
+            SubAgentInitialWorkRequested(admission)
 
     @guidance
         -- The owning manager observed the one-shot release after committed exact
@@ -648,15 +666,17 @@ rule ConcurrentMaterializationJoinsByChildIdentity {
 }
 
 rule TerminalEvidencePrecedesParentDelivery {
-    when: SubAgentReachesTerminal(child, result)
+    when: bedrock/SubAgentRunEnded(child, run_id)
+    let admission = SubAgentAdmission{run_id: run_id}
+    requires: admission.child = child
     requires: held_foreground_round_settled(child)
-    ensures: SubAgentAdmission{child: child}.terminal_evidence_persisted = true
-    ensures: ParentDeliveryOwed(
-        SubAgentAdmission{child: child}.parent.id, child.id, result)
+    ensures: admission.terminal_evidence_persisted = true
+    ensures: admission.outcome = outcome_of_run_end(child, run_id)
+    ensures: ParentDeliveryOwed(admission.parent.id, run_id, admission.outcome)
 }
 
 rule CoordinatorInlineChildTerminalClosesBashController {
-    when: SubAgentReachesTerminal(child, result)
+    when: bedrock/SubAgentRunEnded(child, run_id)
     requires: filesystem_free_coordinator_child(child)
     ensures: bash/CloseInlineChildBashController(child)
 }
@@ -668,14 +688,19 @@ rule CoordinatorInlineChildCancellationBackstopClosesBashController {
 }
 
 rule DurableParentIdentityDeliversTerminal {
-    when: ParentDeliveryAttempted(child, result)
-    requires: SubAgentAdmission{child: child}.terminal_evidence_persisted
-    requires: SubAgentAdmission{child: child}.parent_terminal_disposition = owed
-    requires: inline_child_bash_cleanup_observed(child)
-    requires: held_foreground_round_settled(child)
-    ensures: CurrentParentRuntimeResolved(SubAgentAdmission{child: child}.parent.id)
-    ensures: bedrock/ParentTerminalTransportArrived(
-        SubAgentAdmission{child: child}.parent, parent_terminal_result(child, result))
+    when: ParentDeliveryAttempted(admission)
+    requires: admission.terminal_evidence_persisted
+    requires: admission.parent_terminal_disposition = owed
+    requires: inline_child_bash_cleanup_observed(admission.child)
+    requires: held_foreground_round_settled(admission.child)
+    ensures: CurrentParentRuntimeResolved(admission.parent.id)
+    ensures:
+        if admission.continuation_call != null:
+            bedrock/ContinuedChildResultArrived(admission.parent,
+                admission.continuation_call.assistant_message_id,
+                admission.continuation_call.tool_use_id, parent_terminal_result(admission))
+        else:
+            bedrock/ParentTerminalTransportArrived(admission.parent, parent_terminal_result(admission))
 }
 
 rule ActualParentAcceptanceAcknowledgesTerminal {
@@ -684,20 +709,60 @@ rule ActualParentAcceptanceAcknowledgesTerminal {
     requires: admission.terminal_evidence_persisted
     requires: inline_child_bash_cleanup_observed(admission.child)
     ensures: admission.parent_terminal_disposition = fan_in_accepted
-
-    @guidance
-        -- This observes the same established SQLite transaction as Bedrock's
-        -- exact pending -> completed adoption, not a second acknowledgement write.
-        -- Transport dispatch, buffering, and a pure reducer proposal cannot set it.
 }
 
-
 rule DuplicateParentDeliveryIsIdempotent {
-    when: ParentDeliveryAttempted(child, result)
-    requires: SubAgentAdmission{child: child}.parent_terminal_disposition = fan_in_accepted
-    ensures: ParentDeliveryAcceptedAsDuplicate(child)
-    ensures: ParentResultCount(child) = previous(ParentResultCount(child))
-    ensures: ParentResumeCountForChild(child) = previous(ParentResumeCountForChild(child))
+    when: ParentDeliveryAttempted(admission)
+    requires: admission.parent_terminal_disposition = fan_in_accepted
+    ensures: ParentDeliveryAcceptedAsDuplicate(admission.run_id)
+    ensures: ParentResultCount(admission.run_id) = previous(ParentResultCount(admission.run_id))
+    ensures: ParentResumeCountForRun(admission.run_id) = previous(ParentResumeCountForRun(admission.run_id))
+}
+
+-- REQ-SA-012: the exact parent call owns a single successor.
+rule ParentAdmitsOneContinuation {
+    when: ParentRequestsChildContinuation(call, request)
+    let predecessor = SubAgentAdmission{run_id: request.after_run_id}
+    requires: not exists SubAgentAdmission{continuation_call: call}
+    requires: child_continuation_eligible(call, request, predecessor)
+    let next_id = fresh_run_id()
+    ensures: SubAgentAdmission.created(
+        run_id: next_id, child: predecessor.child, parent: predecessor.parent,
+        predecessor_run_id: predecessor.run_id, continuation_call: call,
+        execution_authority: predecessor.execution_authority,
+        max_turns: request.additional_turns)
+    ensures: ParentInstructionAppendedOnce(request.child, next_id, resolved_instruction(request))
+    ensures: bedrock/ContinuedChildWaitEstablished(call.parent, call.assistant_message_id,
+        call.tool_use_id, next_id)
+
+    @guidance
+        -- Admission, instruction, and the exact parent delivery obligation are
+        -- established together before activation. An invocation key is the
+        -- durable parent transcript and exact assistant message/tool identity.
+        -- Compare a replay against the established input before evaluating
+        -- freshness. Validate original authority and an intact tool history
+        -- before extending the child transcript.
+}
+
+rule ParentContinuationActivationRequestsInitialWork {
+    when: ContinuedChildActivationReleased(admission)
+    requires: admission.continuation_call != null
+    ensures: SubAgentInitialWorkRequested(admission)
+}
+
+rule ReplayedContinuationResolvesExistingRun {
+    when: ParentRequestsChildContinuation(call, request)
+    let admission = SubAgentAdmission{continuation_call: call}
+    requires: exists admission
+    requires: established_continuation_input_matches(admission, request)
+    ensures: ExistingContinuationReturned(call, admission.run_id)
+}
+
+rule InvalidContinuationDoesNotAdmitWork {
+    when: ParentRequestsChildContinuation(call, request)
+    requires: continuation_refused(call, request)
+    ensures: ContinuationRejected(call)
+    ensures: not NewContinuationAdmitted(call)
 }
 
 ------------------------------------------------------------
@@ -736,11 +801,9 @@ rule SubAgentRegistryOnFreshSpawn {
     ensures: sub_agent.execution_authority = write_capable implies sub_agent.bash_sandboxed = false
 }
 
--- Resume path (`RuntimeManager::get_or_create` for a sub-agent
--- conversation): the registry is recovered from the persisted `conv_mode`
--- so the sub-agent retains its capability across runtime eviction.
--- Active sub-agents do not survive server restart; this path handles in-process re-creation
--- (e.g. model upgrade).
+-- Materialization restores the persisted child execution authority for both
+-- an in-process recreation and a newly admitted continuation. A previously
+-- active run is not automatically restarted.
 rule SubAgentRegistryOnResume {
     when: SubAgentRuntimeResumed(sub_agent)
     ensures:
@@ -786,30 +849,40 @@ invariant QualificationIsExplicitAndFailClosed {
                 "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol" })
 }
 
-invariant AdmittedChildStartsAtMostOnce {
+invariant AdmittedRunStartsAtMostOnce {
     for admission in SubAgentAdmission:
-        InitialWorkDispatchCount(admission.child) <= 1
+        InitialWorkDispatchCount(admission.run_id) <= 1
 }
 
-invariant ParentAcceptsChildTerminalAtMostOnce {
+invariant ParentAcceptsRunTerminalAtMostOnce {
     for admission in SubAgentAdmission:
-        ParentResultCount(admission.child) <= 1
-        and ParentResumeCountForChild(admission.child) <= 1
+        ParentResultCount(admission.run_id) <= 1
+        and ParentResumeCountForRun(admission.run_id) <= 1
+}
+
+invariant OneUnsettledRunPerChild {
+    for admission in SubAgentAdmissions:
+        (SubAgentAdmissions where child = admission.child and not terminal_evidence_persisted).count <= 1
+}
+
+invariant OneContinuationPerPredecessor {
+    for admission in SubAgentAdmissions:
+        (SubAgentAdmissions where predecessor_run_id = admission.run_id).count <= 1
 }
 
 invariant ParentAcceptanceFollowsInlineChildBashCleanup {
     for admission in SubAgentAdmissions:
-        ParentResultCount(admission.child) > 0
+        ParentResultCount(admission.run_id) > 0
             implies inline_child_bash_cleanup_observed(admission.child)
 }
 
 invariant EveryAdmissionRemainsPendingOrParentAccepted {
     for admission in SubAgentAdmissions:
-        ParentPendingCount(admission.child) + ParentResultCount(admission.child) = 1
+        ParentPendingCount(admission.run_id) + ParentResultCount(admission.run_id) = 1
         and (admission.parent_terminal_disposition = owed
-            implies ParentPendingCount(admission.child) = 1)
+            implies ParentPendingCount(admission.run_id) = 1)
         and (admission.parent_terminal_disposition = fan_in_accepted
-            implies ParentResultCount(admission.child) = 1)
+            implies ParentResultCount(admission.run_id) = 1)
 }
 
 -- Work children start within the parent's worktree when it has one.
@@ -923,21 +996,34 @@ surface NativeSpawnAdoptionBoundary {
 --   its complete source-ordered round checkpoint is established. A representative
 --   completion alone cannot establish this. This is the existing child terminal
 --   boundary, not another delivery owner, durable queue or recovery mechanism.
--- children_of(admissions) -> Set<bedrock/Conversation>: the exact durable children.
+-- run_ids_of(admissions) -> Set<String>: the exact durable run identities.
 -- cancellation_terminal_result(child): the authoritative pre-start cancellation
 --   payload preserving that child's identity and cancellation cause, not success.
--- ParentPendingCount(child) -> Integer: one exactly while the durable admission
+-- ParentPendingCount(run_id) -> Integer: one exactly while the durable admission
 --   still owes this parent its terminal outcome, including before the parent's
 --   ready fan-in projection is established; zero after exact parent acceptance.
 --   Pending ownership cannot be dropped merely by suppressing transport delivery.
--- activation_released_after_exact_parent_membership(child) -> Boolean: the native
---   activation receiver was released only after the parent state committed the
---   complete exact admitted batch membership. Admission alone is false; an
---   unadopted cancelled batch never receives this activation release.
--- parent_terminal_result(child, result) -> bedrock/SubAgentResult: preserve the
---   exact child identity and complete terminal payload for parent transport.
--- admission_for_parent_result(parent, result) -> SubAgentAdmission: the admission
---   whose exact child identity is result.agent_id and durable parent is parent.
+-- activation_released_after_exact_parent_membership(admission) -> Boolean:
+--   activation follows establishment of the exact parent obligation for the
+--   admitted run. Cancellation before release prevents initial dispatch.
+-- parent_terminal_result(admission) -> bedrock/SubAgentResult: preserves the
+--   exact run, child, and full outcome payload.
+-- admission_for_parent_result(parent, result) -> SubAgentAdmission: match both
+--   result.run_id and the durable parent.
+-- outcome_of_run_end(child, run_id) -> bedrock/SubAgentOutcome: the outcome of
+--   the exact ended run, with its explicit/implicit/budget/failure distinction.
+-- child_continuation_eligible(call, request, predecessor) -> Boolean: requires
+--   the exact owning parent and selected call, latest parent-accepted predecessor,
+--   no active run, explicit success or budget exhaustion, valid bounded budget
+--   and nonblank instruction for success, live original execution authority,
+--   and the ordinary Work admission policy.
+-- established_continuation_input_matches(admission, request) -> Boolean:
+--   compares the complete validated invocation input.
+-- continuation_refused(call, request) -> Boolean: changed replay input, or an
+--   inadmissible fresh request. An exact replay is not a new admission.
+-- resolved_instruction(request) -> String: parent's nonblank instruction or
+--   the standard continuation instruction for budget exhaustion.
+-- fresh_run_id() -> String: unique across every sub-agent admission.
 -- parallel_work_qualified(model_id: String) -> Boolean
 --   True exactly for gpt-5.6-sol, gpt-5.6-terra, gpt-6-astra, gpt-6-sol, and gpt-6.1-sol.
 --   False for gpt-5.6-luna, gpt-6-luna, every Anthropic identifier in the supported catalog, custom
