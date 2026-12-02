@@ -520,6 +520,66 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
     }
 
+    /// REQ-IOS-028: a message that arrives while the reader reads moves nothing and is
+    /// offered; the offer shows it, and coming back to the tail by hand clears it.
+    func testAMessageThatArrivesWhileReadingIsOffered() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let arrive = element("fixture.follow.arrive")
+        let offer = element("transcript.newMessages")
+        let transcript = app.scrollViews.firstMatch
+        XCTAssertTrue(transcript.waitForExistence(timeout: 5))
+
+        var read = readUp(transcript)
+        arrive.tap()
+        XCTAssertTrue(offer.waitForExistence(timeout: 3), "offered")
+        XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
+        offer.tap()
+        let arrived = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Arrived 1,'")).firstMatch
+        XCTAssertTrue(arrived.waitForExistence(timeout: 3))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(arrived.isHittable, "shown")
+        XCTAssertFalse(offer.exists, "the offer goes once taken")
+
+        read = readUp(transcript)
+        arrive.tap()
+        XCTAssertTrue(offer.waitForExistence(timeout: 3))
+        for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertFalse(offer.exists, "back at the tail by hand, the offer goes")
+    }
+
+    /// With the reply and messages arriving by themselves: followed at the tail, and
+    /// a reader is offered what arrives without being moved.
+    func testWhatArrivesByItselfIsFollowedOrOffered() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(2.5))
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed")
+
+        let read = readUp(transcript)
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 8), "offered")
+        XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
+    }
+
+    /// Drags the transcript back 250 points, slowly, and returns a message then on screen.
+    private func readUp(_ transcript: XCUIElement) -> (element: () -> XCUIElement, place: CGFloat) {
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
+        let read = messages.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "a message is on screen")
+        let name = read?.value as? String ?? ""
+        let element = { self.app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch }
+        return (element, read?.frame.minY ?? 0)
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {

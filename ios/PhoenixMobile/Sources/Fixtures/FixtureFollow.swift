@@ -1,23 +1,31 @@
 #if DEBUG
 import SwiftUI
 
-/// A transcript whose reply grows each time Grow is tapped, for following with real
-/// gestures. Nothing grows by itself.
+/// A transcript whose reply grows each time Grow is tapped and whose messages arrive
+/// each time Arrive is tapped, for following with real gestures. With
+/// `-fixture-follow-timer`, the reply also grows by itself, and a message arrives
+/// every few growths.
 struct FixtureFollowScreen: View {
+    static let timerFlag = "-fixture-follow-timer"
+
     @State private var reply = "The reply starts here."
     @State private var grown = 0
+    @State private var messages = (0..<30).map { Self.message($0, "Message \($0), long enough that it takes up more than a single line of the screen.") }
+
+    private let timed = ProcessInfo.processInfo.arguments.contains(Self.timerFlag)
 
     var body: some View {
         VStack(spacing: 0) {
-            Button("Grow") {
-                grown += 1
-                reply += " Line \(grown) of the reply, long enough that it wraps onto another line."
+            HStack {
+                Button("Grow", action: grow)
+                    .accessibilityIdentifier("fixture.follow.grow")
+                Button("Arrive", action: arrive)
+                    .accessibilityIdentifier("fixture.follow.arrive")
             }
             .buttonStyle(.bordered)
             .padding(6)
-            .accessibilityIdentifier("fixture.follow.grow")
             ConversationTranscriptView(
-                messages: Self.messages, toolIndex: [:], streamingText: reply,
+                messages: messages, toolIndex: [:], streamingText: reply,
                 streamingRequestId: "fixture-follow", outboxSession: nil)
         }
         .navigationTitle("Follow")
@@ -28,11 +36,29 @@ struct FixtureFollowScreen: View {
                 .accessibilityLabel("Fixture ready: follow")
                 .accessibilityIdentifier("fixture.ready.follow")
         }
+        .task {
+            guard timed else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(600))
+                grow()
+                if grown % 6 == 0 { arrive() }
+            }
+        }
     }
 
-    private static let messages: [Message] = (0..<30).compactMap { index in
-        try? JSONDecoder().decode(Message.self, from: Data(
-            #"{"message_id":"follow-\#(index)","sequence_id":\#(index + 1),"message_type":"agent","content":[{"type":"text","text":"Message \#(index), long enough that it takes up more than a single line of the screen."}]}"#.utf8))
+    private func grow() {
+        grown += 1
+        reply += " Line \(grown) of the reply, long enough that it wraps onto another line."
+    }
+
+    private func arrive() {
+        let index = messages.count
+        messages.append(Self.message(index, "Arrived \(index - 29), a message that came while the reply grew."))
+    }
+
+    private static func message(_ index: Int, _ text: String) -> Message {
+        try! JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"follow-\#(index)","sequence_id":\#(index + 1),"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#.utf8))
     }
 }
 #endif

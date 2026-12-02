@@ -1381,6 +1381,21 @@ THE SYSTEM SHALL follow the tail again
 WHEN a message is sent from this device
 THE SYSTEM SHALL show it and follow the tail again
 
+WHEN a reply starts or ends, or a message arrives, while the transcript follows its
+tail
+THE SYSTEM SHALL show it
+
+WHEN a reply starts or ends, or a message arrives, while the reader reads
+THE SYSTEM SHALL offer a "New messages" control over the transcript's bottom edge
+AND announce it once to assistive technology when it appears
+AND remove it when the reader comes back to the tail
+
+WHEN the reader takes the "New messages" control
+THE SYSTEM SHALL show the transcript's end and follow the tail again
+
+WHERE the reader asks for reduced motion
+THE SYSTEM SHALL show the end, and the control, without animation
+
 Whether the transcript follows is changed only by what the reader does and by
 sending, never worked out from where the view is when content arrives: growing
 content moves the tail away, and a position test at that moment would take a
