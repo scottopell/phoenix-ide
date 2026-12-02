@@ -610,10 +610,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let grow = element("fixture.follow.grow")
         let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
         XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        // Opened at the queue's end: back to the reply's end, which is then followed.
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        dragBack(transcript, by: transcript.frame.maxY - reply.frame.maxY - 20)
         for _ in 0..<3 {
             grow.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.4))
         }
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "the reply's end is followed")
         dragBack(transcript, by: -250)
         let read = queued.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "a queued message is on screen")
