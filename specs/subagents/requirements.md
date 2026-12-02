@@ -398,6 +398,11 @@ THE SYSTEM SHALL keep the call pending until the exact run has an established ou
 AND SHALL deliver that single outcome and its child and run identities as the tool result under the original call identity
 AND SHALL cancel and settle the exact run if the parent cancels
 
+WHEN cancellation races an in-flight continuation admission
+THE SYSTEM SHALL retain the owning call until that admission is classified
+AND SHALL withhold activation once cancellation wins
+AND SHALL settle any late-admitted run as cancelled before it can request a model response
+
 WHEN the system fails to dispatch an already admitted run
 THE SYSTEM SHALL establish the exact run's known failure unless it already has an outcome
 AND SHALL make that result available to the waiting parent

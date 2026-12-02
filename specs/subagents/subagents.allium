@@ -765,7 +765,28 @@ rule ParentContinuationActivationRequestsInitialWork {
     let admission = SubAgentAdmission{run_id: run_id}
     requires: continuation_call_matches(admission, parent, assistant_message_id, tool_use_id)
     requires: not admission.cancellation_requested
+    requires: continuation_activation_owner_released(admission)
     ensures: SubAgentInitialWorkRequested(admission)
+}
+
+rule ContinuationAdmissionCancellationRetainsExactOwner {
+    when: bedrock/ChildContinuationAdmissionCancelRequested(parent, assistant_message_id, tool_use_id)
+    ensures: ContinuationActivationWithheld(parent, assistant_message_id, tool_use_id)
+    ensures: ContinuationAdmissionCancellationJoinsClassification(parent, assistant_message_id, tool_use_id)
+
+    @guidance
+        -- Retain the selected call before issuing its admission command.
+        -- The owner cannot release normal activation after accepting Stop.
+        -- If classification establishes a late admission, its cancellation
+        -- still owes the exact result. Missing process-local state cannot
+        -- establish rejection, grant activation, or authorize settlement.
+}
+
+rule CancelledContinuationAdmissionSettlesLateRun {
+    when: CancelledContinuationAdmissionClassified(admission)
+    requires: admission.continuation_call != null
+    requires: not admission.initial_work_dispatched
+    ensures: SubAgentCancellationRequested(admission.run_id)
 }
 
 rule ParentCancellationAddressesAdmittedRun {
@@ -774,6 +795,19 @@ rule ParentCancellationAddressesAdmittedRun {
     requires: admission.continuation_call != null
     requires: not admission.terminal_evidence_persisted
     ensures: SubAgentCancellationRequested(run_id)
+}
+
+rule RunningCancellationAddressesExactRuntime {
+    when: SubAgentCancellationRequested(run_id)
+    let admission = SubAgentAdmission{run_id: run_id}
+    requires: admission.initial_work_dispatched
+    requires: not admission.terminal_evidence_persisted
+    ensures: admission.cancellation_requested = true
+    ensures: CancelExactRunningChild(admission.child, run_id)
+    @guidance
+        -- Preserve the requesting cancellation or timeout cause. A running
+        -- child uses the existing foreground drain before terminal settlement.
+        -- Match the runtime's captured run identity as well as its transcript.
 }
 
 rule KnownDispatchRefusalSettlesRun {
@@ -1060,6 +1094,9 @@ surface NativeSpawnAdoptionBoundary {
 --   the standard continuation instruction for budget exhaustion.
 -- continuation_call_matches(admission, parent, assistant_message_id, tool_use_id)
 --   Matches the exact originating parent invocation, including its assistant message.
+-- continuation_activation_owner_released(admission) -> Boolean:
+--   The original call's live admission owner released activation after parent
+--   ownership was established and before cancellation won.
 -- fresh_run_id() -> String: unique across every sub-agent admission.
 -- parallel_work_qualified(model_id: String) -> Boolean
 --   True exactly for gpt-5.6-sol, gpt-5.6-terra, gpt-6-astra, gpt-6-sol, and gpt-6.1-sol.

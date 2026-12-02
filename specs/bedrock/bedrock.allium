@@ -1433,8 +1433,12 @@ rule ContinuedChildOutcomeAnswersExactCall {
 
 rule CancellationTargetsContinuedChildRun {
     when: UserCancels(conversation)
+    let admissions = exact_continuation_admissions_in_flight(conversation)
     let waits = unresolved_child_continuations(conversation)
     ensures:
+        for call in admissions:
+            ChildContinuationAdmissionCancelRequested(conversation,
+                call.assistant_message_id, call.tool_use_id)
         for wait in waits:
             ContinuedChildCancelRequested(wait.run_id)
 }
@@ -3945,6 +3949,9 @@ rule ModeChangeNotification {
 --       The exact invocation has an established result and acceptance.
 --   unresolved_child_continuations(conversation)
 --       Exact run identities durably owned by calls in the cancelled turn.
+--   exact_continuation_admissions_in_flight(conversation)
+--       The selected native call owners, including ones whose writes have not
+--       returned. Their admission classification still owes cancellation settlement.
 --   established_or_interrupted_run_outcome(run_id) -> SubAgentResult
 --       Preserve any established terminal outcome. Otherwise establish the
 --       interruption only after old execution ownership is retired.
