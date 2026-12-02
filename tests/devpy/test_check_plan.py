@@ -2,6 +2,7 @@ import io
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -1152,6 +1153,46 @@ esac
                 # A failed lookup must fail the job rather than open a duplicate or skip closing.
                 self.assertEqual(expected is None, completed.returncode != 0, completed.stderr)
                 self.assertEqual(expected or [], calls.read_text().splitlines())
+
+    def test_ci_compiles_without_sccache_when_its_server_cannot_start(self):
+        workflows = {path.name: path.read_text() for path in (ROOT / ".github" / "workflows").glob("*.yml")}
+        for name, workflow in workflows.items():
+            self.assertNotRegex(workflow, r"RUSTC_WRAPPER: *['\"]?sccache", name)
+            self.assertNotIn("mozilla-actions/sccache-action", workflow, name)
+        ci = workflows["ci.yml"]
+        for job in re.split(r"\n  (?=[a-z][a-z0-9_-]*:\n)", ci.split("\njobs:\n", 1)[1]):
+            with self.subTest(job=job.split(":", 1)[0]):
+                self.assertEqual("SCCACHE_GHA_ENABLED" in job, "/.github/actions/setup-sccache" in job)
+                # Download, a 45-second start and a 15-second stop, with margin.
+                if "/.github/actions/setup-sccache" in job:
+                    self.assertRegex(job, r"uses: \./(harness/)?\.github/actions/setup-sccache\n        timeout-minutes: 5\n")
+
+        action = (ROOT / ".github" / "actions" / "setup-sccache" / "action.yml").read_text()
+        step = action.split("    - name: Start sccache or compile without it\n", 1)[1]
+        script = textwrap.dedent(step.split("      run: |\n", 1)[1])
+        self.assertIn("timeout 45 sccache --start-server", script)
+        self.assertIn("timeout 15 sccache --stop-server", script)
+        for starts, expected in [
+                (True, "RUSTC_WRAPPER=sccache\nSCCACHE_IGNORE_SERVER_IO_ERROR=1\n"), (False, "RUSTC_WRAPPER=\n")]:
+            with self.subTest(starts=starts), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+                (root / "sccache").write_text(
+                    '#!/bin/sh\necho "$1" >> "$CALLS"\n'
+                    'if [ "$1" = --start-server ] && [ "$STARTS" != 1 ]; then\n'
+                    '  echo "sccache: error: Server startup failed: cache storage failed to read"; exit 2\nfi\n')
+                for tool in ("timeout", "sccache"):
+                    (root / tool).chmod(0o755)
+                output, calls = root / "env", root / "calls"
+                completed = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=dict(
+                    os.environ, PATH=f"{root}:{os.environ['PATH']}", GITHUB_ENV=str(output), CALLS=str(calls),
+                    STARTS="1" if starts else "0"))
+                self.assertEqual(0, completed.returncode, completed.stderr)
+                self.assertEqual(expected, output.read_text())
+                self.assertEqual(["--start-server"] + ([] if starts else ["--stop-server"]),
+                                 calls.read_text().split())
+                warned = "::warning title=sccache unavailable::Compiling without sccache: sccache: error: Server startup failed"
+                self.assertEqual(not starts, warned in completed.stdout)
 
     def test_devpy_ci_job_installs_ast_grep_before_running_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()

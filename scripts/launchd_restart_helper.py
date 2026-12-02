@@ -60,8 +60,8 @@ class Manifest:
     lock_path: str
     claim_lock_path: str
     created_at: str
-    shutdown_timeout_secs: float = 35.0
-    transition_timeout_secs: float = 30.0
+    shutdown_timeout_secs: float = 60.0
+    transition_timeout_secs: float = 60.0
     health_timeout_secs: float = 120.0
 
     @classmethod

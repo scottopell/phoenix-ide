@@ -1,9 +1,20 @@
 .draft-annotations {
+  --draft-annotations-inset-start: 0px;
+  --draft-annotations-inset-end: 0px;
+
   box-sizing: border-box;
   width: 100%;
-  max-width: calc(var(--transcript-column-width) + 16px);
+  max-width: calc(var(--transcript-column-width) + 16px + var(--draft-annotations-inset-start) + var(--draft-annotations-inset-end));
   margin-inline: auto;
-  padding: 4px 12px 0;
+  padding: 4px calc(12px + var(--draft-annotations-inset-end)) 0 calc(12px + var(--draft-annotations-inset-start));
+}
+
+/* The composer spans the pane; its pending annotations stay on the reading column. */
+@media (width > 1024px) {
+  [data-conversation-layout-root] .draft-annotations {
+    --draft-annotations-inset-start: var(--conversation-inset-start, 0px);
+    --draft-annotations-inset-end: var(--conversation-inset-end, 0px);
+  }
 }
 
 .annotation-source-markers {

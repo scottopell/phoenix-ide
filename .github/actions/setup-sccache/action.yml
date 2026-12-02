@@ -1,5 +1,7 @@
 name: Set up verified sccache
-description: Fetch the qualified Mozilla release through gh before upstream tool-cache setup.
+description: >-
+  Fetch the qualified Mozilla release through gh before upstream tool-cache setup, then
+  select it as RUSTC_WRAPPER only if its server starts; otherwise compile without it.
 runs:
   using: composite
   steps:
@@ -41,3 +43,18 @@ runs:
       run: |
         set -euo pipefail
         test "$(sccache --version)" = 'sccache 0.19.0'
+    # The server reads the GitHub cache when it starts. When that storage fails, the
+    # job compiles without the cache: slower, but not red. A server that fails later
+    # makes each compile fall back to rustc.
+    - name: Start sccache or compile without it
+      shell: bash
+      run: |
+        set -uo pipefail
+        if output=$(timeout 45 sccache --start-server 2>&1); then
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1" >> "$GITHUB_ENV"
+        else
+          timeout 15 sccache --stop-server > /dev/null 2>&1 || true
+          echo "::warning title=sccache unavailable::Compiling without sccache: $(tr '\n' ' ' <<< "$output" | cut -c1-400)"
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+        fi

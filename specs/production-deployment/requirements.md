@@ -194,6 +194,10 @@ The privileged helper SHALL re-parse the same closed receipt, reject prepared so
 
 This exact prepared source SHALL reuse the protected systemd lifecycle in REQ-PD-024 and recovery in REQ-PD-025 without weakening them: persistent verified service/socket inhibits, both-unit stop, exclusive offline ownership, pristine backup, isolated exact-candidate rehearsal, durable live `migration_started` boundary, exact-target verification, candidate-only post-marker recovery, and retained backup/evidence SHALL all remain required. It SHALL admit only the complete ordered source ledger equal to the exact candidate-registry prefix through migration 65 and the exact target128. No other prepared candidate, architecture, source baseline, target, backend, same-schema replacement, downgrade or generic rollback guarantee follows from this qualification.
 
+### REQ-PD-032 — Graceful systemd stop window
+
+The installed systemd service shall let Phoenix exit for 45 seconds after systemd asks it to stop, before systemd kills it, and the deployment helper shall wait at least 60 seconds for both units to stop, so a stop that uses the whole window is not reported as a failure.
+
 ### REQ-PD-030 — Withdrawn macOS deployment route
 
 Withdrawn; this ID is reserved and grants no deployment or recovery guarantee. See ADR-230.
