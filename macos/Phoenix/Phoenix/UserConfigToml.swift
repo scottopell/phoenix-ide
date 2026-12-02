@@ -272,7 +272,8 @@ enum UserConfigTomlParser {
     }
 
     static func parseSnippet(_ raw: String) throws -> ParsedPastedConfig {
-        let llm = try parseLLM(raw, allowSharedConfigSections: false)
+        let normalized = normalizePastedSnippet(raw)
+        let llm = try parseLLM(normalized, allowSharedConfigSections: false)
         guard !llm.isEmpty else {
             throw UserConfigTomlError.noLLMConfiguration
         }
@@ -283,15 +284,19 @@ enum UserConfigTomlParser {
     }
 
     static func extractLLMConfig(fromSharedDocument content: String) throws -> UserLLMConfig? {
-        let normalized = normalizePastedSnippet(content)
-        guard !normalized.isEmpty else { return nil }
-        let llm = try parseLLM(content, allowSharedConfigSections: true)
+        let normalizedLineEndings = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard !normalizedLineEndings.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let llm = try parseLLM(normalizedLineEndings, allowSharedConfigSections: true)
         return llm.isEmpty ? nil : llm
     }
 
-    private static func parseLLM(_ raw: String, allowSharedConfigSections: Bool) throws -> UserLLMConfig {
-        let normalized = normalizePastedSnippet(raw)
-        guard !normalized.isEmpty else {
+    private static func parseLLM(_ input: String, allowSharedConfigSections: Bool) throws -> UserLLMConfig {
+        let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInput.isEmpty else {
             throw UserConfigTomlError.emptyInput
         }
 
@@ -302,7 +307,7 @@ enum UserConfigTomlParser {
         var bufferedStatementLines: [String]?
         var bufferedStatementStartLine = 1
 
-        let lines = normalized.components(separatedBy: "\n")
+        let lines = input.components(separatedBy: "\n")
 
         func processStatement(_ statement: String, lineNumber: Int) throws {
             let cleaned = stripComment(statement).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -329,6 +334,13 @@ enum UserConfigTomlParser {
                     }
                     throw UserConfigTomlError.unsupportedSectionInSnippet(first)
                 }
+                if keySegments == ["llm"] {
+                    let entries = try parseInlineTableEntries(rawValue, field: "llm", line: lineNumber)
+                    for entry in entries {
+                        try applyLLMKeyPath(entry.segments, rawValue: entry.rawValue, into: &llm, line: lineNumber)
+                    }
+                    return
+                }
                 // Allow bare [llm] snippets without an explicit [llm] header
                 if !sawExplicitSection, let first = keySegments.first,
                    allowedLLMScalarKeys.contains(first) || first == "custom_headers" || first == "request_tags" || first == "request_models" || first == "anthropic_api_key" || first == "openai_api_key" {
@@ -349,44 +361,19 @@ enum UserConfigTomlParser {
                 guard keySegments.count == 1 else {
                     throw UserConfigTomlError.invalidSyntax(line: lineNumber, detail: "header name must be a single key")
                 }
-                let key = keySegments[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else {
-                    throw UserConfigTomlError.invalidValue(field: "llm.custom_headers", detail: "header name must not be blank")
-                }
-                let value = try parseString(rawValue, field: "llm.custom_headers.\(key)", line: lineNumber)
-                llm.customHeaders[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                try insertCustomHeader(rawKey: keySegments[0], rawValue: rawValue, into: &llm, line: lineNumber)
             case .llmRequestTags:
                 guard keySegments.count == 1 else {
                     throw UserConfigTomlError.invalidSyntax(line: lineNumber, detail: "tag key must be a single key")
                 }
-                let key = keySegments[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else {
-                    throw UserConfigTomlError.invalidValue(field: "llm.request_tags", detail: "tag key must not be blank")
-                }
-                let value = try parseString(rawValue, field: "llm.request_tags.\(key)", line: lineNumber)
-                llm.requestTags[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                try insertRequestTag(rawKey: keySegments[0], rawValue: rawValue, into: &llm, line: lineNumber)
             case .llmRequestModels(let route):
                 guard keySegments.count == 1 else {
                     throw UserConfigTomlError.invalidSyntax(line: lineNumber, detail: "model ID must be a single key (quote IDs containing '/' or '.')")
                 }
-                let modelID = keySegments[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                let target = try parseNonBlankString(rawValue, field: "llm.request_models.\(route).\(modelID)", line: lineNumber)
-                var routeMap = llm.requestModels[route] ?? [:]
-                routeMap[modelID] = target
-                llm.requestModels[route] = routeMap
+                try insertRequestModel(route: route, rawModelID: keySegments[0], rawValue: rawValue, into: &llm, line: lineNumber)
             case .llmRequestModelsRoot:
-                guard keySegments.count == 2 else {
-                    throw UserConfigTomlError.invalidSyntax(line: lineNumber, detail: "use [llm.request_models.<route>] for route overrides")
-                }
-                let route = keySegments[0]
-                guard allowedRequestModelRoutes.contains(route) else {
-                    throw UserConfigTomlError.invalidValue(field: "llm.request_models", detail: "unknown route '\(route)'")
-                }
-                let modelID = keySegments[1]
-                let target = try parseNonBlankString(rawValue, field: "llm.request_models.\(route).\(modelID)", line: lineNumber)
-                var routeMap = llm.requestModels[route] ?? [:]
-                routeMap[modelID] = target
-                llm.requestModels[route] = routeMap
+                try applyLLMKeyPath(["request_models"] + keySegments, rawValue: rawValue, into: &llm, line: lineNumber)
             case .root, .other:
                 return
             }
@@ -556,6 +543,54 @@ enum UserConfigTomlParser {
         }
     }
 
+    private static func insertCustomHeader(
+        rawKey: String,
+        rawValue: String,
+        into llm: inout UserLLMConfig,
+        line: Int
+    ) throws {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            throw UserConfigTomlError.invalidValue(field: "llm.custom_headers", detail: "header name must not be blank")
+        }
+        let value = try parseString(rawValue, field: "llm.custom_headers.\(key)", line: line)
+        llm.customHeaders[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func insertRequestTag(
+        rawKey: String,
+        rawValue: String,
+        into llm: inout UserLLMConfig,
+        line: Int
+    ) throws {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            throw UserConfigTomlError.invalidValue(field: "llm.request_tags", detail: "tag key must not be blank")
+        }
+        let value = try parseString(rawValue, field: "llm.request_tags.\(key)", line: line)
+        llm.requestTags[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func insertRequestModel(
+        route: String,
+        rawModelID: String,
+        rawValue: String,
+        into llm: inout UserLLMConfig,
+        line: Int
+    ) throws {
+        guard allowedRequestModelRoutes.contains(route) else {
+            throw UserConfigTomlError.invalidValue(field: "llm.request_models", detail: "unknown route '\(route)'")
+        }
+        let modelID = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !modelID.isEmpty else {
+            throw UserConfigTomlError.invalidValue(field: "llm.request_models.\(route)", detail: "model ID must not be blank")
+        }
+        let target = try parseNonBlankString(rawValue, field: "llm.request_models.\(route).\(modelID)", line: line)
+        var routeMap = llm.requestModels[route] ?? [:]
+        routeMap[modelID] = target
+        llm.requestModels[route] = routeMap
+    }
+
     private static func applyLLMKeyPath(
         _ keySegments: [String],
         rawValue: String,
@@ -576,8 +611,7 @@ enum UserConfigTomlParser {
             guard keySegments.count == 2 else {
                 throw UserConfigTomlError.invalidSyntax(line: line, detail: "invalid custom_headers key")
             }
-            let value = try parseString(rawValue, field: "llm.custom_headers.\(keySegments[1])", line: line)
-            llm.customHeaders[keySegments[1]] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            try insertCustomHeader(rawKey: keySegments[1], rawValue: rawValue, into: &llm, line: line)
             return
         }
 
@@ -590,12 +624,18 @@ enum UserConfigTomlParser {
             guard keySegments.count == 2 else {
                 throw UserConfigTomlError.invalidSyntax(line: line, detail: "invalid request_tags key")
             }
-            let value = try parseString(rawValue, field: "llm.request_tags.\(keySegments[1])", line: line)
-            llm.requestTags[keySegments[1]] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            try insertRequestTag(rawKey: keySegments[1], rawValue: rawValue, into: &llm, line: line)
             return
         }
 
         if first == "request_models" {
+            if keySegments.count == 1 {
+                let entries = try parseInlineTableEntries(rawValue, field: "llm.request_models", line: line)
+                for entry in entries {
+                    try applyLLMKeyPath(["request_models"] + entry.segments, rawValue: entry.rawValue, into: &llm, line: line)
+                }
+                return
+            }
             if keySegments.count == 2 {
                 let route = keySegments[1]
                 guard allowedRequestModelRoutes.contains(route) else {
@@ -614,14 +654,7 @@ enum UserConfigTomlParser {
                 return
             }
             if keySegments.count == 3 {
-                let route = keySegments[1]
-                guard allowedRequestModelRoutes.contains(route) else {
-                    throw UserConfigTomlError.invalidValue(field: "llm.request_models", detail: "unknown route '\(route)'")
-                }
-                let target = try parseNonBlankString(rawValue, field: "llm.request_models.\(route).\(keySegments[2])", line: line)
-                var routeMap = llm.requestModels[route] ?? [:]
-                routeMap[keySegments[2]] = target
-                llm.requestModels[route] = routeMap
+                try insertRequestModel(route: keySegments[1], rawModelID: keySegments[2], rawValue: rawValue, into: &llm, line: line)
                 return
             }
             throw UserConfigTomlError.invalidSyntax(line: line, detail: "invalid request_models key")
@@ -766,9 +799,26 @@ enum UserConfigTomlParser {
                 switch escaped {
                 case "\"": result.append("\"")
                 case "\\": result.append("\\")
+                case "b": result.append("\u{0008}")
+                case "f": result.append("\u{000C}")
                 case "n": result.append("\n")
                 case "r": result.append("\r")
                 case "t": result.append("\t")
+                case "u", "U":
+                    let hexCount = (escaped == "u") ? 4 : 8
+                    let hexStart = inner.index(after: next)
+                    guard let hexEnd = inner.index(hexStart, offsetBy: hexCount, limitedBy: inner.endIndex) else {
+                        throw UserConfigTomlError.invalidSyntax(line: line, detail: "incomplete unicode escape in \(field)")
+                    }
+                    let hexSlice = String(inner[hexStart..<hexEnd])
+                    guard hexSlice.count == hexCount,
+                          let scalarValue = UInt32(hexSlice, radix: 16),
+                          let scalar = UnicodeScalar(scalarValue) else {
+                        throw UserConfigTomlError.invalidSyntax(line: line, detail: "invalid unicode escape \\\(escaped)\(hexSlice) in \(field)")
+                    }
+                    result.append(Character(scalar))
+                    index = hexEnd
+                    continue
                 default:
                     throw UserConfigTomlError.invalidSyntax(line: line, detail: "unsupported escape \\\(escaped) in \(field)")
                 }
@@ -781,29 +831,45 @@ enum UserConfigTomlParser {
         return result
     }
 
-    private static func parseInlineStringTable(_ rawValue: String, field: String, line: Int) throws -> [String: String] {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespaces)
+    private static func parseInlineTableEntries(
+        _ rawValue: String,
+        field: String,
+        line: Int
+    ) throws -> [(segments: [String], rawValue: String)] {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}") else {
             throw UserConfigTomlError.invalidSyntax(line: line, detail: "expected inline table '{ ... }' for \(field)")
         }
-        let body = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-        if body.isEmpty { return [:] }
-        var result: [String: String] = [:]
+        let body = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        if body.isEmpty { return [] }
+        var entries: [(segments: [String], rawValue: String)] = []
         for entry in splitTopLevel(body, delimiter: ",") {
-            let trimmedEntry = entry.trimmingCharacters(in: .whitespaces)
+            let trimmedEntry = entry.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedEntry.isEmpty { continue }
             guard let (rawKey, rawVal) = splitKeyValue(trimmedEntry) else {
                 throw UserConfigTomlError.invalidSyntax(line: line, detail: "expected 'key = value' inside \(field)")
             }
             let segments = try parseKeyPath(rawKey, line: line)
-            guard segments.count == 1 else {
+            guard !segments.isEmpty else {
+                throw UserConfigTomlError.invalidSyntax(line: line, detail: "empty key inside \(field)")
+            }
+            entries.append((segments: segments, rawValue: rawVal))
+        }
+        return entries
+    }
+
+    private static func parseInlineStringTable(_ rawValue: String, field: String, line: Int) throws -> [String: String] {
+        let entries = try parseInlineTableEntries(rawValue, field: field, line: line)
+        var result: [String: String] = [:]
+        for entry in entries {
+            guard entry.segments.count == 1 else {
                 throw UserConfigTomlError.invalidSyntax(line: line, detail: "nested keys unsupported inside \(field)")
             }
-            let key = segments[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = entry.segments[0].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else {
                 throw UserConfigTomlError.invalidValue(field: field, detail: "key must not be blank")
             }
-            let val = try parseString(rawVal, field: "\(field).\(key)", line: line)
+            let val = try parseString(entry.rawValue, field: "\(field).\(key)", line: line)
             result[key] = val.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return result
@@ -917,8 +983,8 @@ enum UserConfigTomlParser {
                 if ch == "\"" { inDouble = true }
                 else if ch == "'" { inSingle = true }
                 else if ch == "=" {
-                    let key = String(line[..<index]).trimmingCharacters(in: .whitespaces)
-                    let value = String(line[line.index(after: index)...]).trimmingCharacters(in: .whitespaces)
+                    let key = String(line[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let value = String(line[line.index(after: index)...]).trimmingCharacters(in: .whitespacesAndNewlines)
                     return (key, value)
                 }
             }
@@ -929,43 +995,101 @@ enum UserConfigTomlParser {
     private static func splitTopLevel(_ text: String, delimiter: Character) -> [String] {
         var parts: [String] = []
         var current = ""
+        var activeMultiline: TomlMultilineDelimiter?
         var inDouble = false
         var inSingle = false
-        var escaping = false
         var braceDepth = 0
-        for ch in text {
-            if escaping {
+        var bracketDepth = 0
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if let multiline = activeMultiline {
+                if multiline == .basic && ch == "\\" {
+                    current.append(ch)
+                    index = text.index(after: index)
+                    if index < text.endIndex {
+                        current.append(text[index])
+                        index = text.index(after: index)
+                    }
+                    continue
+                }
+                let quoteChar: Character = multiline == .basic ? "\"" : "'"
+                if ch == quoteChar {
+                    var runEnd = index
+                    var runLength = 0
+                    while runEnd < text.endIndex && text[runEnd] == quoteChar {
+                        runEnd = text.index(after: runEnd)
+                        runLength += 1
+                    }
+                    current.append(contentsOf: text[index..<runEnd])
+                    if runLength >= 3 {
+                        activeMultiline = nil
+                    }
+                    index = runEnd
+                    continue
+                }
                 current.append(ch)
-                escaping = false
+                index = text.index(after: index)
                 continue
             }
             if inDouble {
-                current.append(ch)
-                if ch == "\\" { escaping = true }
-                else if ch == "\"" { inDouble = false }
-            } else if inSingle {
-                current.append(ch)
-                if ch == "'" { inSingle = false }
-            } else {
-                if ch == "\"" {
-                    inDouble = true
+                if ch == "\\" {
                     current.append(ch)
-                } else if ch == "'" {
-                    inSingle = true
-                    current.append(ch)
-                } else if ch == "{" {
-                    braceDepth += 1
-                    current.append(ch)
-                } else if ch == "}" {
-                    braceDepth = max(0, braceDepth - 1)
-                    current.append(ch)
-                } else if ch == delimiter && braceDepth == 0 {
-                    parts.append(current)
-                    current = ""
-                } else {
-                    current.append(ch)
+                    index = text.index(after: index)
+                    if index < text.endIndex {
+                        current.append(text[index])
+                        index = text.index(after: index)
+                    }
+                    continue
                 }
+                if ch == "\"" { inDouble = false }
+                current.append(ch)
+                index = text.index(after: index)
+                continue
             }
+            if inSingle {
+                if ch == "'" { inSingle = false }
+                current.append(ch)
+                index = text.index(after: index)
+                continue
+            }
+            if text[index...].hasPrefix("\"\"\"") {
+                activeMultiline = .basic
+                current.append("\"\"\"")
+                index = text.index(index, offsetBy: 3)
+                continue
+            }
+            if text[index...].hasPrefix("'''") {
+                activeMultiline = .literal
+                current.append("'''")
+                index = text.index(index, offsetBy: 3)
+                continue
+            }
+            if ch == "\"" {
+                inDouble = true
+                current.append(ch)
+            } else if ch == "'" {
+                inSingle = true
+                current.append(ch)
+            } else if ch == "{" {
+                braceDepth += 1
+                current.append(ch)
+            } else if ch == "}" {
+                braceDepth = max(0, braceDepth - 1)
+                current.append(ch)
+            } else if ch == "[" {
+                bracketDepth += 1
+                current.append(ch)
+            } else if ch == "]" {
+                bracketDepth = max(0, bracketDepth - 1)
+                current.append(ch)
+            } else if ch == delimiter && braceDepth == 0 && bracketDepth == 0 {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+            index = text.index(after: index)
         }
         parts.append(current)
         return parts
@@ -975,7 +1099,7 @@ enum UserConfigTomlParser {
         let parts = splitTopLevel(raw, delimiter: ".")
         var result: [String] = []
         for part in parts {
-            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 throw UserConfigTomlError.invalidSyntax(line: line, detail: "empty key segment")
             }
@@ -1032,13 +1156,31 @@ enum UserConfigStore {
         return try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: content)
     }
 
+    static func resolvedWriteURL(for url: URL, maxDepth: Int = 16) -> URL {
+        let standardized = url.standardizedFileURL
+        guard maxDepth > 0,
+              let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: standardized.path) else {
+            return standardized
+        }
+        let target: URL
+        if destination.hasPrefix("/") {
+            target = URL(fileURLWithPath: destination)
+        } else {
+            target = standardized.deletingLastPathComponent().appendingPathComponent(destination)
+        }
+        return resolvedWriteURL(for: target, maxDepth: maxDepth - 1)
+    }
+
     static func mergeAndWrite(
         llm: UserLLMConfig?,
         to url: URL = configURL()
     ) throws {
+        // Resolve symlinked config.toml paths so atomic write updates the target
+        // rather than replacing a dotfile-managed symlink inode.
+        let targetURL = resolvedWriteURL(for: url)
         let existing: String
         do {
-            existing = try String(contentsOf: url, encoding: .utf8)
+            existing = try String(contentsOf: targetURL, encoding: .utf8)
         } catch let error as NSError where
             (error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError)
             || (error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT))
@@ -1046,10 +1188,10 @@ enum UserConfigStore {
             existing = ""
         }
         let merged = mergeDocument(existing: existing, llm: llm)
-        let directory = url.deletingLastPathComponent()
+        let directory = targetURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try Data(merged.utf8).write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try Data(merged.utf8).write(to: targetURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
     }
 
     static func mergeDocument(

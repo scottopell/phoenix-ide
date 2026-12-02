@@ -28,8 +28,9 @@ execution = [
 
 Use model identifiers from your installation's catalog. Connection names identify
 configured backend slots: `codex`, `anthropic`, `openai_responses`,
-`openai_chat_completions`, or `mock`. The file selects connections; it does not
-configure credentials or create provider connections.
+`openai_chat_completions`, or `mock`. Worker and tier entries select connections
+without storing static API keys; provider endpoints and auth helpers can be
+configured in the optional `[llm]` section below.
 
 ## Provider and gateway settings (`[llm]`)
 

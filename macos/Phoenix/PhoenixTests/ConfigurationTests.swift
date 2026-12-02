@@ -2573,5 +2573,154 @@ final class ServerManagerHelpersTests: XCTestCase {
 
         let extractedAfterMerge = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: merged))
         XCTAssertEqual(extractedAfterMerge.apiKeyHelper, "new-helper")
+
+        // Also verify extractLLMConfig parses the original root inline `llm = { ... }` directly BEFORE merge.
+        let extractedBeforeMerge = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: existingWithMultilineModels))
+        XCTAssertEqual(extractedBeforeMerge.apiKeyHelper, "old-inline-helper")
+    }
+
+    func testUserConfigTomlParsesRustValidInlineTablesUnicodeEscapesAndPreservesOnDiskCurlyQuotes() throws {
+        let onDiskRootInline = """
+        version = 1
+
+        llm = {
+          api_key_helper = "ddtool \\u0061uth token",
+          auth_header = "bearer",
+          custom_headers = {
+            "X-Org" = "eng",
+          },
+          request_models = {
+            anthropic = {
+              "claude-sonnet-5" = "claude-sonnet-5",
+            },
+          },
+        }
+
+        [agents.reviewer]
+        description = 'Don’t emit \""" inside prompts'
+        instructions = "Keep curly quotes “intact”"
+        """
+        let extracted = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: onDiskRootInline))
+        XCTAssertEqual(extracted.apiKeyHelper, "ddtool auth token")
+        XCTAssertEqual(extracted.authHeader, .bearer)
+        XCTAssertEqual(extracted.customHeaders, ["X-Org": "eng"])
+        XCTAssertEqual(extracted.requestModels["anthropic"]?["claude-sonnet-5"], "claude-sonnet-5")
+
+        let onDiskCurlyBeforeLLM = """
+        version = 1
+
+        [agents.reviewer]
+        description = 'Don’t emit \""" inside prompts'
+
+        [llm]
+        api_key_helper = "ddtool auth token"
+        """
+        let extractedAfterCurly = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: onDiskCurlyBeforeLLM))
+        XCTAssertEqual(extractedAfterCurly.apiKeyHelper, "ddtool auth token")
+
+        let nestedRootModels = """
+        [llm.request_models]
+        openai_chat_completions = {
+          "google/gemini-4-neon" = "google/gemini-4-neon",
+        }
+        """
+        let parsedNested = try UserConfigTomlParser.parseSnippet(nestedRootModels)
+        XCTAssertEqual(
+            parsedNested.llm.requestModels["openai_chat_completions"]?["google/gemini-4-neon"],
+            "google/gemini-4-neon"
+        )
+    }
+
+    func testUserConfigTomlRejectsBlankDottedHeaderTagAndRequestModelKeys() {
+        let invalidSnippets = [
+            "[llm]\ncustom_headers.\"\" = \"v\"",
+            "[llm]\ncustom_headers.\"   \" = \"v\"",
+            "[llm]\nrequest_tags.\"\" = \"v\"",
+            "[llm]\nrequest_tags.\"  \" = \"v\"",
+            "[llm.request_models.anthropic]\n\"\" = \"x\"",
+            "[llm.request_models.anthropic]\n\"   \" = \"x\"",
+            "[llm]\nrequest_models.anthropic.\"\" = \"x\"",
+            "[llm]\nrequest_models.anthropic.\"  \" = \"x\"",
+        ]
+        for invalid in invalidSnippets {
+            XCTAssertThrowsError(try UserConfigTomlParser.parseSnippet(invalid), "Expected rejection for: \(invalid)")
+        }
+    }
+
+    func testSidecarLaunchEnvironmentOmitsRelativeXDGConfigHome() {
+        let env = SidecarLaunchEnvironment.build(
+            inherited: ["XDG_CONFIG_HOME": ".config", "PATH": "/usr/bin"],
+            userHome: URL(fileURLWithPath: "/Users/example"),
+            instanceID: UUID(),
+            publicEnvironment: [:],
+            sidecarSecrets: [:]
+        )
+        XCTAssertNil(env["XDG_CONFIG_HOME"])
+
+        let absEnv = SidecarLaunchEnvironment.build(
+            inherited: ["XDG_CONFIG_HOME": "/Users/example/.xdg", "PATH": "/usr/bin"],
+            userHome: URL(fileURLWithPath: "/Users/example"),
+            instanceID: UUID(),
+            publicEnvironment: [:],
+            sidecarSecrets: [:]
+        )
+        XCTAssertEqual(absEnv["XDG_CONFIG_HOME"], "/Users/example/.xdg")
+    }
+
+    func testUserConfigStoreMergeAndWritePreservesSymlinkAndUpdatesTarget() throws {
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dotfilesDir = tempDir.appendingPathComponent("dotfiles", isDirectory: true)
+        let configDir = tempDir.appendingPathComponent("config/phoenix-ide", isDirectory: true)
+        try FileManager.default.createDirectory(at: dotfilesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+
+        let targetURL = dotfilesDir.appendingPathComponent("phoenix-config.toml")
+        let symlinkURL = configDir.appendingPathComponent("config.toml")
+        try Data("version = 1\n\n[agents.reviewer]\ndescription = \"Keep\"\ninstructions = \"Check\"\n".utf8).write(to: targetURL)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+
+        try UserConfigStore.mergeAndWrite(llm: UserLLMConfig(apiKeyHelper: "ddtool auth token"), to: symlinkURL)
+
+        let linkAttrs = try FileManager.default.attributesOfItem(atPath: symlinkURL.path)
+        XCTAssertEqual(linkAttrs[.type] as? FileAttributeType, .typeSymbolicLink)
+        let targetContent = try String(contentsOf: targetURL, encoding: .utf8)
+        XCTAssertTrue(targetContent.contains("api_key_helper = \"ddtool auth token\""))
+        XCTAssertTrue(targetContent.contains("[agents.reviewer]"))
+    }
+
+    func testAuthHelperTestRunnerFastExitAndRapidCancellationDoNotDropCredentialsOrCrash() async throws {
+        let runner = AuthHelperTestRunner()
+
+        // 1. Rapid cancel/re-run cycles must never raise NSFileHandleOperationException.
+        for _ in 0..<10 {
+            runner.run(command: "printf 'prompt line\\n'; sleep 0.5; printf 'tok\\n'")
+            try await Task.sleep(for: .milliseconds(15))
+            runner.cancel()
+        }
+        await runner.waitForTeardown()
+
+        // 2. Repeated instant-exit helpers must always deliver their credential without racing EOF.
+        for iteration in 0..<15 {
+            let expected = "fast-secret-token-\(iteration)"
+            runner.run(command: "printf '\(expected)\\n'")
+            let deadline = ContinuousClock.now + .seconds(5)
+            var matched = false
+            while ContinuousClock.now < deadline {
+                if case .succeeded(let length, _, _) = runner.status {
+                    XCTAssertEqual(length, expected.count)
+                    matched = true
+                    break
+                }
+                if case .failed(let message, _) = runner.status {
+                    XCTFail("Fast helper iteration \(iteration) failed unexpectedly: \(message)")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(matched, "Timed out on fast helper iteration \(iteration)")
+        }
     }
 }

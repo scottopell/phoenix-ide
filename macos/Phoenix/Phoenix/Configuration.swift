@@ -252,6 +252,9 @@ struct SidecarLaunchEnvironment {
         ]
         for key in safeInheritedKeys + llmConfigurationInheritedKeys {
             if let value = inherited[key], !value.isEmpty {
+                if key == "XDG_CONFIG_HOME", !value.hasPrefix("/") {
+                    continue
+                }
                 environment[key] = value
             }
         }

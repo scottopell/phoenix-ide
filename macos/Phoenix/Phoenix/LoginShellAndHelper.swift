@@ -117,15 +117,6 @@ enum LoginShellPathResolver {
             }
         }
 
-        let box = OutputBox()
-        let readGroup = DispatchGroup()
-        readGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            box.append(data)
-            readGroup.leave()
-        }
-
         let exitSemaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
             exitSemaphore.signal()
@@ -134,20 +125,47 @@ enum LoginShellPathResolver {
         do {
             try process.run()
         } catch {
-            stdoutPipe.fileHandleForReading.closeFile()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
             return nil
+        }
+
+        // Close the parent's write end immediately so EOF is delivered as soon as the child exits.
+        try? stdoutPipe.fileHandleForWriting.close()
+
+        let box = OutputBox()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        let readHandle = stdoutPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                try? readHandle.close()
+                readGroup.leave()
+            }
+            if let data = try? readHandle.readToEnd() {
+                box.append(data)
+            }
         }
 
         let timedOut = exitSemaphore.wait(timeout: .now() + max(0.2, timeoutSeconds)) == .timedOut
         if timedOut {
-            if process.isRunning {
+            let rootPID = process.processIdentifier
+            var trackedPIDs = Set<Int32>()
+            if process.isRunning, rootPID > 0 {
+                trackedPIDs.formUnion(ProcessTreeTerminator.signalTree(rootPID: rootPID, signal: SIGTERM))
                 process.terminate()
-                if exitSemaphore.wait(timeout: .now() + 0.3) == .timedOut, process.isRunning {
-                    kill(process.processIdentifier, SIGKILL)
+                if exitSemaphore.wait(timeout: .now() + 0.3) == .timedOut {
+                    if process.isRunning {
+                        trackedPIDs.formUnion(ProcessTreeTerminator.signalTree(rootPID: rootPID, signal: SIGKILL))
+                    }
+                    for pid in trackedPIDs where ProcessTreeTerminator.isProcessAlive(pid) {
+                        _ = kill(pid, SIGKILL)
+                    }
                     _ = exitSemaphore.wait(timeout: .now() + 0.3)
                 }
             }
-            stdoutPipe.fileHandleForReading.closeFile()
+            // Wait briefly for the single-owner reader to observe EOF and close readHandle itself.
+            _ = readGroup.wait(timeout: .now() + 0.5)
             return nil
         }
 
@@ -304,7 +322,7 @@ enum ProcessTreeTerminator {
 
     static func terminateAndWait(process: Process, graceSeconds: TimeInterval = 0.5) async {
         let rootPID = process.processIdentifier
-        guard rootPID > 0 else { return }
+        guard rootPID > 0, process.isRunning else { return }
         var trackedPIDs = Set(signalTree(rootPID: rootPID, signal: SIGTERM))
         if process.isRunning {
             process.terminate()
@@ -313,23 +331,25 @@ enum ProcessTreeTerminator {
         let deadline = Date().addingTimeInterval(max(0.05, graceSeconds))
         while Date() < deadline {
             let anyAlive = process.isRunning || trackedPIDs.contains(where: isProcessAlive)
-            if !anyAlive { break }
+            if !anyAlive { return }
             try? await Task.sleep(for: .milliseconds(25))
         }
 
-        let freshDescendants = signalTree(rootPID: rootPID, signal: SIGKILL)
-        trackedPIDs.formUnion(freshDescendants)
+        if process.isRunning {
+            let freshDescendants = signalTree(rootPID: rootPID, signal: SIGKILL)
+            trackedPIDs.formUnion(freshDescendants)
+            if process.isRunning {
+                _ = kill(rootPID, SIGKILL)
+            }
+        }
         for pid in trackedPIDs where isProcessAlive(pid) {
             _ = kill(pid, SIGKILL)
-        }
-        if process.isRunning {
-            _ = kill(rootPID, SIGKILL)
         }
 
         let killDeadline = Date().addingTimeInterval(0.5)
         while Date() < killDeadline {
             let anyAlive = process.isRunning || trackedPIDs.contains(where: isProcessAlive)
-            if !anyAlive { break }
+            if !anyAlive { return }
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -364,7 +384,6 @@ final class AuthHelperTestRunner: ObservableObject {
     @Published private(set) var status: Status = .idle
 
     private var activeProcess: Process?
-    private var activePipes: (stdout: Pipe, stderr: Pipe)?
     private var activeCancellation: CancellationFlag?
     private var pendingTeardown: Task<Void, Never>?
     private var runToken = UUID()
@@ -389,13 +408,6 @@ final class AuthHelperTestRunner: ObservableObject {
         runToken = UUID()
         activeCancellation?.markCancelled()
         activeCancellation = nil
-        if let pipes = activePipes {
-            pipes.stdout.fileHandleForReading.readabilityHandler = nil
-            pipes.stderr.fileHandleForReading.readabilityHandler = nil
-            try? pipes.stdout.fileHandleForReading.close()
-            try? pipes.stderr.fileHandleForReading.close()
-            activePipes = nil
-        }
         if let process = activeProcess {
             activeProcess = nil
             let priorTeardown = pendingTeardown
@@ -558,108 +570,129 @@ final class AuthHelperTestRunner: ObservableObject {
 
         let collector = StreamCollector()
         let cancellation = CancellationFlag()
+        let readGroup = DispatchGroup()
         activeCancellation = cancellation
-        activePipes = (stdout: stdoutPipe, stderr: stderrPipe)
         liveDisplayLines = []
         detectedURLs = []
         heldStdoutLine = nil
         status = .running(lines: ["Running auth helper…"], detectedURLs: [])
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard !cancellation.isCancelled else {
-                handle.readabilityHandler = nil
-                return
-            }
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            let emitted = collector.appendStdout(data)
-            guard !emitted.isEmpty else { return }
-            Task { @MainActor in
-                guard let self, self.runToken == token else { return }
-                self.ingestLiveLines(emitted, stream: .stdout)
-            }
-        }
-
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard !cancellation.isCancelled else {
-                handle.readabilityHandler = nil
-                return
-            }
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            let emitted = collector.appendStderr(data)
-            guard !emitted.isEmpty else { return }
-            Task { @MainActor in
-                guard let self, self.runToken == token else { return }
-                self.ingestLiveLines(emitted, stream: .stderr)
-            }
-        }
-
+        // Register terminationHandler before run(); it waits for both dedicated single-owner
+        // stream readers to drain to EOF before finalizing so fast helpers never race reads.
         process.terminationHandler = { [weak self] terminated in
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            if cancellation.isCancelled {
-                return
-            }
-            let remainingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            if !remainingOut.isEmpty { _ = collector.appendStdout(remainingOut) }
-            let remainingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            if !remainingErr.isEmpty { _ = collector.appendStderr(remainingErr) }
-            let (stdoutLines, stderrLines) = collector.finalize()
-            let duration = Date().timeIntervalSince(start)
             let exitCode = terminated.terminationStatus
+            readGroup.notify(queue: DispatchQueue.global(qos: .utility)) {
+                guard !cancellation.isCancelled else { return }
+                let (stdoutLines, stderrLines) = collector.finalize()
+                let duration = Date().timeIntervalSince(start)
 
-            Task { @MainActor in
-                guard let self, self.runToken == token else { return }
-                self.activeProcess = nil
-                self.activePipes = nil
-                self.activeCancellation = nil
-                let nonEmptyOut = stdoutLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                let nonEmptyErr = stderrLines.map { SidecarLogRecorder.defaultRedact($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.isEmpty }
+                Task { @MainActor in
+                    guard let self, self.runToken == token else { return }
+                    self.activeProcess = nil
+                    self.activeCancellation = nil
+                    let nonEmptyOut = stdoutLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    let nonEmptyErr = stderrLines.map { SidecarLogRecorder.defaultRedact($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.isEmpty }
 
-                guard exitCode == 0 else {
-                    let detail = nonEmptyErr.last ?? "Helper exited with status \(exitCode)."
-                    self.status = .failed(
-                        message: "Auth helper failed (exit \(exitCode)): \(detail)",
-                        lines: Array(nonEmptyErr.suffix(8))
+                    guard exitCode == 0 else {
+                        let detail = nonEmptyErr.last ?? "Helper exited with status \(exitCode)."
+                        self.status = .failed(
+                            message: "Auth helper failed (exit \(exitCode)): \(detail)",
+                            lines: Array(nonEmptyErr.suffix(8))
+                        )
+                        return
+                    }
+
+                    guard let credential = nonEmptyOut.last, !credential.isEmpty else {
+                        self.status = .failed(
+                            message: "Auth helper exited 0 but emitted no credential on stdout.",
+                            lines: Array(nonEmptyErr.suffix(8))
+                        )
+                        return
+                    }
+
+                    // Per REQ-CREDHELPER-001, lines before the final credential line are instructions;
+                    // never display the final credential line itself.
+                    let instructionLines = nonEmptyOut.dropLast().map { SidecarLogRecorder.defaultRedact($0) }
+                    self.status = .succeeded(
+                        credentialLength: credential.count,
+                        durationSeconds: duration,
+                        lines: Array(instructionLines.suffix(6))
                     )
-                    return
                 }
-
-                guard let credential = nonEmptyOut.last, !credential.isEmpty else {
-                    self.status = .failed(
-                        message: "Auth helper exited 0 but emitted no credential on stdout.",
-                        lines: Array(nonEmptyErr.suffix(8))
-                    )
-                    return
-                }
-
-                // Per REQ-CREDHELPER-001, lines before the final credential line are instructions;
-                // never display the final credential line itself.
-                let instructionLines = nonEmptyOut.dropLast().map { SidecarLogRecorder.defaultRedact($0) }
-                self.status = .succeeded(
-                    credentialLength: credential.count,
-                    durationSeconds: duration,
-                    lines: Array(instructionLines.suffix(6))
-                )
             }
         }
+
+        // Enter readGroup for both streams BEFORE process.run() so even an instant exit
+        // cannot fire readGroup.notify before both dedicated readers finish draining EOF.
+        readGroup.enter()
+        readGroup.enter()
 
         do {
             try process.run()
             activeProcess = process
         } catch {
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            activePipes = nil
+            readGroup.leave()
+            readGroup.leave()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForReading.close()
             activeCancellation = nil
             status = .failed(message: "Could not start auth helper: \(error.localizedDescription)", lines: [])
+            return
+        }
+
+        // Close parent write ends so EOF arrives promptly when the child (and descendants) exit.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                try? stdoutHandle.close()
+                readGroup.leave()
+            }
+            Self.streamPipe(handle: stdoutHandle) { data in
+                let emitted = collector.appendStdout(data)
+                guard !cancellation.isCancelled, !emitted.isEmpty else { return }
+                Task { @MainActor in
+                    guard let self, self.runToken == token else { return }
+                    self.ingestLiveLines(emitted, stream: .stdout)
+                }
+            }
+        }
+
+        let stderrHandle = stderrPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                try? stderrHandle.close()
+                readGroup.leave()
+            }
+            Self.streamPipe(handle: stderrHandle) { data in
+                let emitted = collector.appendStderr(data)
+                guard !cancellation.isCancelled, !emitted.isEmpty else { return }
+                Task { @MainActor in
+                    guard let self, self.runToken == token else { return }
+                    self.ingestLiveLines(emitted, stream: .stderr)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func streamPipe(handle: FileHandle, onChunk: (Data) -> Void) {
+        let fd = handle.fileDescriptor
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count > 0 {
+                onChunk(Data(buffer[0..<count]))
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                break
+            }
         }
     }
 

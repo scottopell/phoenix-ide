@@ -428,12 +428,16 @@ struct OnboardingView: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            if let existing = try? UserConfigStore.loadExistingLLMConfig(at: configURL) {
-                existingLLMConfig = existing
-                if tomlText.isEmpty {
-                    tomlText = UserConfigTomlParser.serializeLLMBlock(existing)
-                    loadedExistingToml = true
+            do {
+                if let existing = try UserConfigStore.loadExistingLLMConfig(at: configURL) {
+                    existingLLMConfig = existing
+                    if tomlText.isEmpty {
+                        tomlText = UserConfigTomlParser.serializeLLMBlock(existing)
+                        loadedExistingToml = true
+                    }
                 }
+            } catch {
+                errorMessage = "Could not read \(configPathDisplay): \(error.localizedDescription)"
             }
         }
         .task {
@@ -668,7 +672,7 @@ struct OnboardingView: View {
                 parsedAuthHelper = nil
                 draft.anthropicKey = anthropicKey
                 draft.openAIKey = openAIKey
-                let currentExisting = (try? UserConfigStore.loadExistingLLMConfig(at: configURL)) ?? existingLLMConfig
+                let currentExisting = try UserConfigStore.loadExistingLLMConfig(at: configURL) ?? existingLLMConfig
                 apiKeyConflictResolution = OnboardingAuthHelperConflict.configAfterChoosingAPIKeys(existing: currentExisting)
             }
 

@@ -147,7 +147,7 @@ struct SettingsView: View {
                 if !hasSavedModeSelection {
                     modeMessage = "Choose a mode before Phoenix.app can connect."
                 }
-                if let existing = try? UserConfigStore.loadExistingLLMConfig(at: configURL) {
+                if let existing = try UserConfigStore.loadExistingLLMConfig(at: configURL) {
                     let serialized = UserConfigTomlParser.serializeLLMBlock(existing)
                     llmTomlText = serialized
                     savedLlmTomlText = serialized

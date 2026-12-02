@@ -427,6 +427,7 @@ impl LlmConfig {
 
         let helper_command = std::env::var("LLM_API_KEY_HELPER")
             .ok()
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or(toml_llm.api_key_helper);
         let credential_helper = helper_command.map(|command| {
@@ -496,33 +497,32 @@ impl LlmConfig {
             None => (None, None),
         };
         let use_codex_auth = active_auth_path.is_some();
+        let all_specs = merge_model_specs(all_models(), &external_models);
+        // Validate [llm.request_models] eagerly on initialization even when overridden by env (REQ-LLM-003d).
+        let toml_request_models = toml_llm
+            .request_models
+            .map(|routes| {
+                RequestModelOverrides::from_entries(
+                    routes
+                        .into_iter()
+                        .map(|(route, names)| (route, names.into_iter().collect())),
+                    &all_specs,
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{}: llm.request_models: {error}",
+                        user_config_path.display()
+                    )
+                })
+            })
+            .unwrap_or_default();
         let request_models = match std::env::var("PHOENIX_LLM_REQUEST_MODELS")
             .ok()
             .filter(|raw| !raw.trim().is_empty())
         {
-            Some(raw) => {
-                let specs = merge_model_specs(all_models(), &external_models);
-                RequestModelOverrides::parse(&raw, &specs)
-                    .unwrap_or_else(|error| panic!("PHOENIX_LLM_REQUEST_MODELS: {error}"))
-            }
-            None => match toml_llm.request_models {
-                Some(routes) => {
-                    let specs = merge_model_specs(all_models(), &external_models);
-                    RequestModelOverrides::from_entries(
-                        routes
-                            .into_iter()
-                            .map(|(route, names)| (route, names.into_iter().collect())),
-                        &specs,
-                    )
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "{}: llm.request_models: {error}",
-                            user_config_path.display()
-                        )
-                    })
-                }
-                None => RequestModelOverrides::default(),
-            },
+            Some(raw) => RequestModelOverrides::parse(&raw, &all_specs)
+                .unwrap_or_else(|error| panic!("PHOENIX_LLM_REQUEST_MODELS: {error}")),
+            None => toml_request_models,
         };
         if request_models.len() > 0 {
             tracing::info!(
@@ -533,7 +533,8 @@ impl LlmConfig {
 
         let auth_style = match std::env::var("LLM_AUTH_HEADER")
             .ok()
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
         {
             Some(v) if v.eq_ignore_ascii_case("bearer") => AuthStyle::PlainBearer,
             Some(_) => AuthStyle::ApiKey,
@@ -545,7 +546,8 @@ impl LlmConfig {
             openai_api_key: std::env::var("OPENAI_API_KEY").ok(),
             default_model: std::env::var("DEFAULT_MODEL")
                 .ok()
-                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
                 .or(toml_llm.default_model),
             credential_helper,
             anthropic_base_url,
@@ -594,6 +596,7 @@ fn discovery_auth_headers(
 fn endpoint_env_or_toml(name: &str, toml_value: Option<String>) -> Option<String> {
     let url = std::env::var(name)
         .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or(toml_value);
     if let Some(value) = url.as_deref() {

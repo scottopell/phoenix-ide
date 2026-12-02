@@ -145,14 +145,18 @@ team = "ide"
         String::from_utf8_lossy(&toml_only.stderr)
     );
 
-    // Env overrides DEFAULT_MODEL while inheriting helper, URL, headers, tags from TOML
+    // Env overrides DEFAULT_MODEL while inheriting helper, URL, headers, tags from TOML;
+    // whitespace-only helper/URL env vars fall back to TOML and padded bearer is trimmed.
     let env_override = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "startup_llm_toml_probe", "--nocapture"])
         .env_clear()
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path())
         .env("PHOENIX_TEST_LLM_TOML_PROBE", "1")
-        .env("DEFAULT_MODEL", "claude-sonnet-4-6")
+        .env("LLM_API_KEY_HELPER", "   ")
+        .env("OPENAI_CHAT_COMPLETIONS_BASE_URL", "  ")
+        .env("LLM_AUTH_HEADER", " bearer ")
+        .env("DEFAULT_MODEL", " claude-sonnet-4-6 ")
         .env("EXPECTED_DEFAULT_MODEL", "claude-sonnet-4-6")
         .output()
         .unwrap();
@@ -160,5 +164,46 @@ team = "ide"
         env_override.status.success(),
         "{}",
         String::from_utf8_lossy(&env_override.stderr)
+    );
+}
+
+#[test]
+fn invalid_toml_request_models_fails_even_when_env_override_is_set() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("phoenix-ide");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+version = 1
+
+[llm]
+api_key_helper = "echo test-token"
+
+[llm.request_models.codex]
+"gpt-5.6-sol" = ""
+"#,
+    )
+    .unwrap();
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "startup_llm_toml_probe", "--nocapture"])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", root.path())
+        .env("PHOENIX_TEST_LLM_TOML_PROBE", "1")
+        .env("PHOENIX_LLM_REQUEST_MODELS", "{}")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("llm.request_models"),
+        "expected path-specific llm.request_models error, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(path.to_str().unwrap()),
+        "expected config path in error, got: {stderr}"
     );
 }
