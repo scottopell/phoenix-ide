@@ -132,11 +132,14 @@ final class MarkdownStreamTests: XCTestCase {
             stream.update(text, request: "r")
             var spent: TimeInterval = 0
             for _ in 0..<1_000 {
-                // Appending copies what the stream holds; only the check is timed.
+                // Appending copies what the stream holds, and the stream letting go of
+                // its old text frees it; only the check is timed.
+                let previous = text
                 text += "tok "
                 let start = Date()
                 stream.update(text, request: "r")
                 spent -= start.timeIntervalSinceNow
+                withExtendedLifetime(previous) {}
             }
             stream.cancel()
             return spent
