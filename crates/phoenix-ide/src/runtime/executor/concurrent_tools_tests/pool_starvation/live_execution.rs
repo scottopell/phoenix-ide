@@ -87,7 +87,7 @@ impl Fixture {
             .collect();
         let state = sqlite_batch_state(content);
         let (starts, started) = mpsc::unbounded_channel();
-        let (finishes, finished) = mpsc::unbounded_channel();
+        let (finishes, retired_calls) = mpsc::unbounded_channel();
         let tools = Arc::new(LiveTools {
             starts,
             finishes,
@@ -132,7 +132,7 @@ impl Fixture {
             runtime,
             db,
             starts: started,
-            finishes: finished,
+            finishes: retired_calls,
             _directory: directory,
         }
     }
@@ -143,6 +143,21 @@ impl Fixture {
         };
         let first = current_tool.clone();
         self.runtime.begin_tool_preparation(&first).unwrap();
+    }
+
+    async fn begin_finished_preparations(&mut self) {
+        self.begin();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !self
+                .runtime
+                .foreground_dispatch
+                .every_preparation_finished_or_unissued()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the independent preparation tasks finish before their outcomes are selected");
     }
 
     async fn observe(&mut self) -> Option<Event> {
@@ -178,9 +193,13 @@ impl Fixture {
 
     async fn result(&mut self, ordinal: usize) -> Event {
         self.runtime.tool_executor.releases[ordinal].add_permits(1);
-        self.runtime
-            .join_batch_call_for_test(&format!("call-{ordinal}"))
-            .await;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.runtime
+                .join_batch_call_for_test(&format!("call-{ordinal}")),
+        )
+        .await
+        .expect("the released execution produces its typed receipt");
         let event = self
             .observe()
             .await
@@ -290,7 +309,7 @@ async fn ten_executed_calls_refill_and_commit_on_one_free_connection() {
     } else {
         panic!("the complete batch dispatches its one model request");
     }
-    assert_eq!(fixture.runtime.llm_client.recorded_requests().len(), 1);
+    assert_model_round(&fixture.runtime.llm_client.recorded_requests());
     drop(held);
     fixture.runtime.abort_external_effects_in_memory();
     fixture.assert_clean_pool().await;
@@ -302,7 +321,7 @@ async fn stop_retires_live_siblings_while_sqlite_save_and_preparation_are_blocke
     let started = fixture.launch_eight().await;
     let admission = fixture.db.tool_preparation_admission();
     let closed = Arc::clone(&admission)
-        .acquire_many_owned(phoenix_db::TOOL_PREPARATION_READS as u32)
+        .acquire_many_owned(u32::try_from(phoenix_db::TOOL_PREPARATION_READS).unwrap())
         .await
         .unwrap();
     let event = fixture.result(0).await;
@@ -347,12 +366,9 @@ async fn stop_retires_live_siblings_while_sqlite_save_and_preparation_are_blocke
     fixture.drain_cancelled().await;
     let results = fixture.results().await;
     assert_eq!(results.len(), 10);
-    for ordinal in 0..2 {
-        assert_eq!(
-            results[ordinal].content(),
-            format!("authentic output {ordinal}")
-        );
-        assert!(!results[ordinal].is_error);
+    for (ordinal, result) in results.iter().enumerate().take(2) {
+        assert_eq!(result.content(), format!("authentic output {ordinal}"));
+        assert!(!result.is_error);
     }
     assert_eq!(results[8].content(), "Cancelled by user");
     assert_eq!(results[9].content(), "Skipped due to cancellation");
@@ -362,22 +378,16 @@ async fn stop_retires_live_siblings_while_sqlite_save_and_preparation_are_blocke
 
 async fn finished_results_and_rejected_stop(reject: bool) {
     let mut fixture = Fixture::new(true).await;
-    fixture.begin();
+    fixture.begin_finished_preparations().await;
     assert!(fixture.observe().await.is_none());
     assert_eq!(fixture.next_start().await.ordinal, 0);
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while !fixture
-            .runtime
-            .foreground_dispatch
-            .all_preparations_finished()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     fixture.runtime.tool_executor.releases[0].add_permits(1);
-    fixture.runtime.join_batch_call_for_test("call-0").await;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        fixture.runtime.join_batch_call_for_test("call-0"),
+    )
+    .await
+    .expect("the released call completes before cancellation");
     let initial = fixture.runtime.state.clone();
     if reject {
         sqlx::query("CREATE TRIGGER reject_cancel BEFORE UPDATE OF state ON conversations BEGIN SELECT RAISE(ABORT, 'cancellation checkpoint rejected'); END")
@@ -465,4 +475,38 @@ async fn rejected_sqlite_stop_parks_finished_execution_and_preparation_results()
 #[tokio::test]
 async fn successful_sqlite_stop_keeps_the_same_finished_results() {
     finished_results_and_rejected_stop(false).await;
+}
+
+fn assert_model_round(requests: &[phoenix_llm::LlmRequest]) {
+    assert_eq!(requests.len(), 1);
+    let source = requests[0]
+        .messages
+        .iter()
+        .find(|message| message.source_message_id.as_deref() == Some("sqlite-batch-owner"))
+        .expect("the model sees the owning assistant source");
+    assert_eq!(source.content.len(), 10);
+    let results: Vec<_> = requests[0]
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } => Some((tool_use_id.clone(), content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        (0..10)
+            .map(|ordinal| (
+                format!("call-{ordinal}"),
+                format!("authentic output {ordinal}"),
+                false
+            ))
+            .collect::<Vec<_>>()
+    );
 }
