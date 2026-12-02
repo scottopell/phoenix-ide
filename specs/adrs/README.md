@@ -71,7 +71,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [342](342_only-close-removes-worktrees.md) | Only Close removes an existing conversation's worktree | Accepted | REQ-BED-032 |
 | [343](343_permanent-delete-is-removed.md) | Permanent delete is removed | Accepted | REQ-BED-031B, REQ-BED-032, REQ-API-006 |
 | [348](348_new-conversations-have-one-shape.md) | New conversations have one shape | Accepted | REQ-SEED-002, REQ-TASKS-UI-005, REQ-PROJ-002 |
-| [349](349_the-composer-spans-the-conversation-pane.md) | The composer spans the conversation pane | Accepted; partially supersedes 304 | REQ-CONV-014, REQ-CONV-023 |
+| [349](349_the-composer-spans-the-conversation-pane.md) | The composer spans the conversation pane | Accepted; partially supersedes 304 | REQ-CONV-014 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |

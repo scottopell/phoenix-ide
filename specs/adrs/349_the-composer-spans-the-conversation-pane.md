@@ -2,7 +2,7 @@
 
 - **Status:** Accepted; partially supersedes ADR-304
 - **Date:** 2026-12-01
-- **Affects:** REQ-CONV-014, REQ-CONV-023
+- **Affects:** REQ-CONV-014
 
 ## Context
 
@@ -18,7 +18,7 @@ ADR-304 put a navigation rail to the left of the transcript and a margin to its 
 
 Option 2. The composer row spans the conversation pane at every desktop tier, with the same 12px padding it has without a rail. The rail and the margin end above the composer row and reserve no width there. This is the composer's width before the rail was introduced, and the only form with no empty strip beside the input.
 
-The composer's pending-annotation chip and the jump-to-newest control stay on the reading column: they refer to transcript content, and REQ-PF-019 places annotation UI with the passage column. The chip's container applies the rail and margin widths as its own padding inside the full-width composer. The autocomplete popover follows the input's width.
+The composer's pending-annotation chip and the jump-to-newest control stay on the reading column: they refer to transcript content, and REQ-PF-019 places annotation UI with the passage column. The chip's container applies the rail and margin widths as its own padding inside the full-width composer. The autocomplete popover starts at the input's left edge and is no wider than the reading column.
 
 ## Consequences
 
