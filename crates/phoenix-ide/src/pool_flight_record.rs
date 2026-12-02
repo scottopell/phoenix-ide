@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 mod policy;
 use policy::{Policy, Thresholds, Trigger};
 
-const DIRECTORY: &str = "pool-flight-record";
+pub(crate) const DIRECTORY: &str = "pool-flight-record";
 const FILES: u64 = 8;
 const TICK: Duration = Duration::from_millis(250);
 const PROBE_EVERY: Duration = Duration::from_secs(1);
@@ -300,6 +300,7 @@ fn watch(
         }
         if let Some(window) = policy.take_window(now) {
             report(db, pulse, &window, &db.pool_observer().take_window());
+            crate::run_marker::touch();
         }
     }
 }

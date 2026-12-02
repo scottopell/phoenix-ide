@@ -24,6 +24,15 @@ pub mod screencast;
 pub mod session;
 pub mod snapshot;
 
+/// Which boot of the host this is, or `None` when the host does not say.
+#[must_use]
+pub fn boot_identity() -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return owner_guard::boot_identity();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 pub use screencast::{ScreencastBroker, ScreencastEvent};
 pub use session::{
     cascade_browser_on_delete, fetcher_cache_dir, truncate_unicode_safe, user_data_dir_glob,

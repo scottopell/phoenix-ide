@@ -35,7 +35,9 @@ mod reminder_service;
 mod resolution_root;
 mod resource_authority;
 pub use pool_flight_record::finish_fatal_record;
+pub use run_marker::failed as mark_run_failed;
 mod resource_flight_recorder;
+mod run_marker;
 mod runtime;
 mod send_chat_service;
 mod slack_gateway;
@@ -111,7 +113,7 @@ pub fn install_fatal_diagnostic_hook() {
 
 /// Preserve a fatal server error even when structured logging failed to start.
 pub fn record_fatal_diagnostic(error: &(impl std::fmt::Display + ?Sized)) {
-    logging::record_fatal_diagnostic(error);
+    let _ = logging::record_fatal_diagnostic(error);
 }
 
 /// Assemble the static deployment facts reported by `GET /api/deployment`.
@@ -721,6 +723,11 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // subsystem that needs an on-disk location reads it from here.
     let runtime_env = Arc::new(PhoenixRuntimeEnvironment::detect());
     let resource_recorder = resource_flight_recorder::initialize(&runtime_env);
+    run_marker::begin(
+        runtime_env.data_dir(),
+        logging::process_log_config().fatal_file.as_deref(),
+        hot_restart::started_at().unwrap_or_else(chrono::Utc::now),
+    );
 
     // REQ-BASH-007: install the child subreaper so descendants whose
     // parent dies (double-forks, setsid daemons) reparent to Phoenix
@@ -1156,6 +1163,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             return Err(error);
         }
     } else {
+        let stop_signals = hot_restart::stop_signals();
         tracing::info!(
             addr = %listener.local_addr()?,
             socket_activated,
@@ -1189,7 +1197,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             // The server task ends on its own only via a fatal accept error.
             joined = &mut server => joined??,
-            () = hot_restart::shutdown_signal() => {
+            () = stop_signals.received() => {
                 runtime_for_fatal.begin_process_shutdown();
                 let _ = drain_tx.send(());
                 let deadline = runtime_for_fatal
@@ -1269,6 +1277,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     pool_flight_record::stop();
+    run_marker::finish();
     hot_restart::maybe_perform_hot_restart();
 
     Ok(())

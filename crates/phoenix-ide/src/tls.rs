@@ -316,6 +316,7 @@ pub async fn serve_https(
     bash_handles: &crate::tools::bash::BashHandleRegistry,
 ) -> Result<(), Box<dyn Error>> {
     let local_addr = listener.local_addr()?;
+    let stop_signals = crate::hot_restart::stop_signals();
     tracing::info!(
         addr = %local_addr,
         socket_activated,
@@ -326,7 +327,7 @@ pub async fn serve_https(
     let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
     let server = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let graceful = GracefulShutdown::new();
-    let shutdown = crate::hot_restart::shutdown_signal();
+    let shutdown = stop_signals.received();
     let mut shutdown = pin!(shutdown);
 
     loop {
