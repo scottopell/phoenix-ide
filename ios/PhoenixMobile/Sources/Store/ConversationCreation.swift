@@ -68,13 +68,19 @@ final class ConversationCreation {
     }
 
     static let storeName = "conversation-creation"
-    static let schemaVersion = 1
+    /// 2: images and effort. A version that cannot send them must not replay the record.
+    static let schemaVersion = 2
+
+    private struct Envelope: Decodable { var payload: CreationRecord }
 
     /// Whether opening New has something to show.
     static var isSaved: Bool { saved != nil }
 
     private static var saved: CreationRecord? {
-        DiskStore.loadVersioned(CreationRecord.self, name: storeName, version: schemaVersion)
+        DiskStore.loadVersioned(CreationRecord.self, name: storeName, version: schemaVersion) { stored, data in
+            // A record without images and effort reads as one.
+            stored == 1 ? (try? JSONDecoder().decode(Envelope.self, from: data))?.payload : nil
+        }
     }
 
     private static func save(_ record: CreationRecord) -> Bool {

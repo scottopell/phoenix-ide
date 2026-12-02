@@ -531,6 +531,24 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertEqual(record.request.body, request.body)
     }
 
+    /// A version 1 record, which part A wrote, goes on; part A refuses a version 2 one.
+    func testARecordOfVersionOneIsReadAndVersionTwoIsWritten() throws {
+        let partA = try JSONDecoder().decode(JSONValue.self, from: Data(
+            #"{"server":"https://s","request":{"request_id":"r-1","cwd":"/repo","objective":"Do it","model":"m"},"sent":true}"#.utf8))
+        XCTAssertTrue(DiskStore.saveVersioned(partA, name: ConversationCreation.storeName, version: 1))
+        let creation = make()
+        XCTAssertEqual(creation.record?.request, request)
+        XCTAssertEqual(creation.record?.sent, true)
+        DiskStore.remove(name: ConversationCreation.storeName)
+        XCTAssertTrue(make().start(request))
+        let written = try Data(contentsOf: DiskStore.baseDirectory
+            .appendingPathComponent("PhoenixMobile/\(ConversationCreation.storeName).json"))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: written) as? [String: Any])
+        XCTAssertEqual(json["schema_version"] as? Int, 2)
+        XCTAssertNil(DiskStore.loadVersioned(CreationRecord.self, name: ConversationCreation.storeName, version: 1),
+                     "a version that knows only 1 does not read it")
+    }
+
     func testEffortLevelsComeFromTheModelList() throws {
         let models = try JSONDecoder().decode(ModelsResponse.self, from: Data(#"""
             {"models":[

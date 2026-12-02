@@ -129,7 +129,8 @@ struct NewConversationView: View {
                         Picker("Effort", selection: $effort) {
                             Text("Default").tag(String?.none)
                             ForEach(levels, id: \.self) { level in
-                                Text(level.capitalized).tag(String?.some(level))
+                                Text(level == "none" ? "No reasoning" : level.capitalized)
+                                    .tag(String?.some(level))
                             }
                         }
                         .disabled(isPending)
@@ -147,6 +148,7 @@ struct NewConversationView: View {
                             HStack(spacing: 6) {
                                 ForEach(Array(images.enumerated()), id: \.offset) { index, image in
                                     Base64ImageView(base64: image.data)
+                                        .accessibilityLabel("Image \(index + 1)")
                                         .frame(height: 56)
                                         .clipShape(RoundedRectangle(cornerRadius: 8))
                                         .overlay(alignment: .topTrailing) {

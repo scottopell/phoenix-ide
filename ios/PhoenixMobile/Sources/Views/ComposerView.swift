@@ -145,10 +145,6 @@ struct ComposerView: View {
         }
     }
 
-    /// Load picked photos off the picker items, downscale/recompress, and
-    /// stage them. Failures are surfaced, not swallowed — a photo that
-    /// silently vanished from the send would be omission-as-data-loss in
-    /// the other direction.
     /// Failures are surfaced, not swallowed: a photo that silently vanished from the
     /// send would be omission-as-data-loss in the other direction.
     private func loadPickedItems(_ items: [PhotosPickerItem], generation: UUID) async {
