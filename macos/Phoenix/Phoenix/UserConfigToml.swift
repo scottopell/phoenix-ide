@@ -107,6 +107,7 @@ enum UserConfigTomlError: LocalizedError, Equatable {
     case unknownField(section: String, key: String, line: Int)
     case invalidSyntax(line: Int, detail: String)
     case invalidValue(field: String, detail: String)
+    case validationFailed(String)
     case noLLMConfiguration
 
     var errorDescription: String? {
@@ -125,6 +126,8 @@ enum UserConfigTomlError: LocalizedError, Equatable {
             "TOML syntax error on line \(line): \(detail)"
         case .invalidValue(let field, let detail):
             "Invalid value for \(field): \(detail)"
+        case .validationFailed(let detail):
+            "Phoenix rejected the resulting config.toml: \(detail)"
         case .noLLMConfiguration:
             "No [llm] settings were found. Include an [llm] section with at least api_key_helper or an endpoint URL."
         }
@@ -1176,9 +1179,109 @@ enum UserConfigStore {
         return resolvedWriteURL(for: target, maxDepth: maxDepth - 1)
     }
 
+    static func validateCandidateDocument(
+        _ content: String,
+        using executableURL: URL,
+        inherited: [String: String] = ProcessInfo.processInfo.environment,
+        timeoutSeconds: TimeInterval = 5.0
+    ) throws {
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("phoenix-config-validate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempFile = tempDir.appendingPathComponent("config.toml")
+        try Data(content.utf8).write(to: tempFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempFile.path)
+
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = ["--validate-user-config", tempFile.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        let stderrPipe = Pipe()
+        process.standardError = stderrPipe
+        var env: [String: String] = [
+            "PATH": inherited["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+            "TMPDIR": inherited["TMPDIR"] ?? NSTemporaryDirectory(),
+        ]
+        if let envModels = inherited["PHOENIX_LLM_MODELS"], !envModels.isEmpty {
+            env["PHOENIX_LLM_MODELS"] = envModels
+        }
+        process.environment = env
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exitSemaphore.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            try? stderrPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForReading.close()
+            throw UserConfigTomlError.validationFailed("could not run config validator: \(error.localizedDescription)")
+        }
+
+        try? stderrPipe.fileHandleForWriting.close()
+
+        final class ErrorBox: @unchecked Sendable {
+            let lock = NSLock()
+            var data = Data()
+            func set(_ value: Data) {
+                lock.lock()
+                data = value
+                lock.unlock()
+            }
+            func get() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return data
+            }
+        }
+
+        let box = ErrorBox()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        let readHandle = stderrPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                try? readHandle.close()
+                readGroup.leave()
+            }
+            if let data = try? readHandle.readToEnd() {
+                box.set(data)
+            }
+        }
+
+        let timedOut = exitSemaphore.wait(timeout: .now() + max(0.5, timeoutSeconds)) == .timedOut
+        if timedOut {
+            if process.isRunning {
+                process.terminate()
+                if exitSemaphore.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                    _ = kill(process.processIdentifier, SIGKILL)
+                    _ = exitSemaphore.wait(timeout: .now() + 0.5)
+                }
+            }
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            throw UserConfigTomlError.validationFailed("config validation timed out.")
+        }
+
+        _ = readGroup.wait(timeout: .now() + 1.0)
+        guard process.terminationStatus == 0 else {
+            let rawErr = String(decoding: box.get(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedErr = rawErr
+                .replacingOccurrences(of: "\(tempFile.path): ", with: "")
+                .replacingOccurrences(of: tempFile.path, with: "config.toml")
+            throw UserConfigTomlError.validationFailed(
+                cleanedErr.isEmpty ? "validator exited with status \(process.terminationStatus)." : cleanedErr
+            )
+        }
+    }
+
     static func mergeAndWrite(
         llm: UserLLMConfig?,
-        to url: URL = configURL()
+        to url: URL = configURL(),
+        validatorExecutableURL: URL? = nil
     ) throws {
         // Resolve symlinked config.toml paths so atomic write updates the target
         // rather than replacing a dotfile-managed symlink inode.
@@ -1193,6 +1296,9 @@ enum UserConfigStore {
             existing = ""
         }
         let merged = mergeDocument(existing: existing, llm: llm)
+        if let validatorExecutableURL {
+            try validateCandidateDocument(merged, using: validatorExecutableURL)
+        }
         let directory = targetURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try Data(merged.utf8).write(to: targetURL, options: .atomic)

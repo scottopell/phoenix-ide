@@ -605,6 +605,40 @@ fn endpoint_env_or_toml(name: &str, toml_value: Option<String>) -> Option<String
     url
 }
 
+/// Validate a shared Phoenix user `config.toml` file (agents, tiers, external
+/// models, `[llm]`, and `[llm.request_models]` against the effective model
+/// catalog) without starting the server.
+///
+/// # Errors
+/// Returns a path-specific diagnostic when the file cannot be read, fails TOML
+/// schema validation, or contains unknown/mismatched `[llm.request_models]`.
+pub fn validate_user_config_file(
+    path: &std::path::Path,
+    environment_models: Option<&str>,
+) -> Result<(), String> {
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "{}: Cannot read Phoenix config: {}",
+            path.display(),
+            error.kind()
+        )
+    })?;
+    phoenix_agents::parse_config(&content)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let user_config = super::model_config::load_user_config(path, environment_models)?;
+    if let Some(routes) = user_config.llm.and_then(|llm| llm.request_models) {
+        let all_specs = merge_model_specs(all_models(), &user_config.external_models);
+        RequestModelOverrides::from_entries(
+            routes
+                .into_iter()
+                .map(|(route, names)| (route, names.into_iter().collect())),
+            &all_specs,
+        )
+        .map_err(|error| format!("{}: llm.request_models: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn legacy_openai_base_url_for_responses(url: Option<&str>) -> Option<String> {
     let url = url?;
     if url.contains("/chat/completions") {

@@ -35,6 +35,15 @@ struct AuthHelperConfigEditor: View {
         }
     }
 
+    private var currentHelperCommand: String? {
+        guard case .success(let parsed) = parseResult else { return nil }
+        return parsed.llm.apiKeyHelper
+    }
+
+    private func displayedStatus(for helper: String) -> AuthHelperTestRunner.Status {
+        testRunner.matches(command: helper) ? testRunner.status : .idle
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
@@ -86,11 +95,7 @@ struct AuthHelperConfigEditor: View {
                             .stroke(borderColor, lineWidth: 1)
                     )
                     .onChange(of: tomlText) { _, _ in
-                        if case .succeeded = testRunner.status {
-                            testRunner.reset()
-                        } else if case .failed = testRunner.status {
-                            testRunner.reset()
-                        }
+                        testRunner.invalidateIfCommandChanged(currentHelperCommand)
                     }
 
                 if tomlText.isEmpty {
@@ -149,7 +154,8 @@ struct AuthHelperConfigEditor: View {
                     .fontWeight(.semibold)
                 Spacer()
                 if let helper = parsed.llm.apiKeyHelper {
-                    if case .running = testRunner.status {
+                    let helperStatus = displayedStatus(for: helper)
+                    if case .running = helperStatus {
                         Button("Cancel Test") {
                             testRunner.cancel()
                         }
@@ -159,8 +165,8 @@ struct AuthHelperConfigEditor: View {
                             testRunner.run(command: helper)
                         } label: {
                             Label(
-                                testButtonLabel,
-                                systemImage: testButtonIcon
+                                testButtonLabel(for: helperStatus),
+                                systemImage: testButtonIcon(for: helperStatus)
                             )
                         }
                         .controlSize(.small)
@@ -196,7 +202,9 @@ struct AuthHelperConfigEditor: View {
                 }
             }
 
-            helperTestFeedbackView
+            if let helper = parsed.llm.apiKeyHelper {
+                helperTestFeedbackView(for: displayedStatus(for: helper))
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -208,16 +216,16 @@ struct AuthHelperConfigEditor: View {
         )
     }
 
-    private var testButtonLabel: String {
-        switch testRunner.status {
+    private func testButtonLabel(for status: AuthHelperTestRunner.Status) -> String {
+        switch status {
         case .succeeded: "Re-test Helper"
         case .failed: "Retry Helper"
         default: "Test Helper"
         }
     }
 
-    private var testButtonIcon: String {
-        switch testRunner.status {
+    private func testButtonIcon(for status: AuthHelperTestRunner.Status) -> String {
+        switch status {
         case .succeeded: "checkmark.seal.fill"
         case .failed: "arrow.clockwise"
         default: "play.fill"
@@ -225,8 +233,8 @@ struct AuthHelperConfigEditor: View {
     }
 
     @ViewBuilder
-    private var helperTestFeedbackView: some View {
-        switch testRunner.status {
+    private func helperTestFeedbackView(for status: AuthHelperTestRunner.Status) -> some View {
+        switch status {
         case .idle:
             EmptyView()
 
@@ -712,23 +720,31 @@ struct OnboardingView: View {
             }
 
             // Validate bundled candidate (e.g. sidecar executable present) before writing config.toml.
-            _ = try ConfigurationStore.loadCandidate(
+            let candidate = try ConfigurationStore.loadCandidate(
                 kind: .bundled,
                 attachedOrigin: draft.attachedOrigin,
                 bundledPort: draft.bundledPort,
                 developmentBinaryOverride: draft.developmentBinaryOverride,
                 rustLogLevel: draft.rustLogLevel
             )
+            let validatorURL: URL?
+            if case .bundled(let bundledConfig) = candidate {
+                validatorURL = bundledConfig.executableURL
+            } else {
+                validatorURL = nil
+            }
 
             if let parsed = parsedAuthHelper {
                 try UserConfigStore.mergeAndWrite(
                     llm: parsed.llm,
-                    to: configURL
+                    to: configURL,
+                    validatorExecutableURL: validatorURL
                 )
             } else if nonHelperConflictResolution.shouldWrite {
                 try UserConfigStore.mergeAndWrite(
                     llm: nonHelperConflictResolution.updated,
-                    to: configURL
+                    to: configURL,
+                    validatorExecutableURL: validatorURL
                 )
             }
 

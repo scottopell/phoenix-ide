@@ -2773,4 +2773,51 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertNil(OnboardingCompletion.forLocalProvider(.authHelper, mode: mode).initialPath)
         XCTAssertNil(OnboardingCompletion.forLocalProvider(.apiKeys, mode: mode).initialPath)
     }
+
+    func testUserConfigStoreMergeAndWriteRejectsWhenValidatorFailsAndPreservesOriginalFile() throws {
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configURL = tempDir.appendingPathComponent("config.toml")
+        let original = "version = 1\n\n[llm]\napi_key_helper = \"working-helper\"\n"
+        try Data(original.utf8).write(to: configURL)
+
+        let rejectingValidator = tempDir.appendingPathComponent("reject-validator.sh")
+        try Data("#!/bin/sh\necho \"$2: llm.request_models: unknown model ID 'bad-model' on route 'anthropic'\" >&2\nexit 1\n".utf8).write(to: rejectingValidator)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: rejectingValidator.path)
+
+        let badLLM = UserLLMConfig(
+            apiKeyHelper: "new-helper",
+            requestModels: ["anthropic": ["bad-model": "gateway-model"]]
+        )
+        XCTAssertThrowsError(try UserConfigStore.mergeAndWrite(llm: badLLM, to: configURL, validatorExecutableURL: rejectingValidator)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("unknown model ID 'bad-model'"))
+        }
+        XCTAssertEqual(try String(contentsOf: configURL, encoding: .utf8), original)
+
+        let acceptingValidator = tempDir.appendingPathComponent("accept-validator.sh")
+        try Data("#!/bin/sh\ntest \"$1\" = \"--validate-user-config\" && test -f \"$2\"\n".utf8).write(to: acceptingValidator)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: acceptingValidator.path)
+
+        let goodLLM = UserLLMConfig(apiKeyHelper: "verified-helper")
+        try UserConfigStore.mergeAndWrite(llm: goodLLM, to: configURL, validatorExecutableURL: acceptingValidator)
+        XCTAssertTrue(try String(contentsOf: configURL, encoding: .utf8).contains("verified-helper"))
+    }
+
+    func testAuthHelperTestRunnerInvalidatesInProgressRunWhenCommandChanges() async throws {
+        let runner = AuthHelperTestRunner()
+        runner.run(command: "sleep 0.25; printf 'old-token\\n'")
+        XCTAssertTrue(runner.matches(command: "sleep 0.25; printf 'old-token\\n'"))
+
+        // Editing the command while the test is still running must cancel and invalidate it
+        // so the original command's eventual completion never verifies the new command.
+        runner.invalidateIfCommandChanged("broken-replacement-helper")
+        XCTAssertEqual(runner.status, .idle)
+        XCTAssertFalse(runner.matches(command: "broken-replacement-helper"))
+
+        try await Task.sleep(for: .milliseconds(350))
+        await runner.waitForTeardown()
+        XCTAssertEqual(runner.status, .idle)
+    }
 }

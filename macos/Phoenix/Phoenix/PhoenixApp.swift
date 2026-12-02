@@ -186,22 +186,33 @@ struct SettingsView: View {
                 pendingTomlEdit = nil
             }
 
-            _ = try ConfigurationStore.loadCandidate(
+            let candidate = try ConfigurationStore.loadCandidate(
                 kind: mode.persistedKind,
                 attachedOrigin: draft.attachedOrigin,
                 bundledPort: draft.bundledPort,
                 developmentBinaryOverride: draft.developmentBinaryOverride,
                 rustLogLevel: draft.rustLogLevel
             )
+            let validatorURL: URL?
+            if case .bundled(let bundledConfig) = candidate {
+                validatorURL = bundledConfig.executableURL
+            } else {
+                validatorURL = nil
+            }
 
             if let pendingTomlEdit {
                 if let parsed = pendingTomlEdit.parsed {
                     try UserConfigStore.mergeAndWrite(
                         llm: parsed.llm,
-                        to: configURL
+                        to: configURL,
+                        validatorExecutableURL: validatorURL
                     )
                 } else {
-                    try UserConfigStore.mergeAndWrite(llm: nil, to: configURL)
+                    try UserConfigStore.mergeAndWrite(
+                        llm: nil,
+                        to: configURL,
+                        validatorExecutableURL: validatorURL
+                    )
                 }
                 llmTomlText = pendingTomlEdit.canonical
                 savedLlmTomlText = pendingTomlEdit.canonical

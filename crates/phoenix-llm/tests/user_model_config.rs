@@ -207,3 +207,48 @@ api_key_helper = "echo test-token"
         "expected config path in error, got: {stderr}"
     );
 }
+
+#[test]
+fn validate_user_config_file_rejects_unknown_request_model_alias_and_accepts_valid() {
+    let root = tempfile::tempdir().unwrap();
+    let bad_path = root.path().join("bad.toml");
+    std::fs::write(
+        &bad_path,
+        r#"
+version = 1
+
+[llm]
+api_key_helper = "echo tok"
+
+[llm.request_models.anthropic]
+"definitely-not-a-configured-model" = "gateway-model"
+"#,
+    )
+    .unwrap();
+
+    let err = phoenix_llm::validate_user_config_file(&bad_path, None).unwrap_err();
+    assert!(
+        err.contains("llm.request_models"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.contains("definitely-not-a-configured-model"),
+        "unexpected error: {err}"
+    );
+
+    let good_path = root.path().join("good.toml");
+    std::fs::write(
+        &good_path,
+        r#"
+version = 1
+
+[llm]
+api_key_helper = "echo tok"
+
+[llm.request_models.openai_chat_completions]
+"google/gemini-4-neon" = "google/gemini-4-neon"
+"#,
+    )
+    .unwrap();
+    phoenix_llm::validate_user_config_file(&good_path, None).unwrap();
+}

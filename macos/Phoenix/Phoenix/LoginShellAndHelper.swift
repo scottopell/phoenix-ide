@@ -382,6 +382,7 @@ final class AuthHelperTestRunner: ObservableObject {
     }
 
     @Published private(set) var status: Status = .idle
+    @Published private(set) var testedCommand: String?
 
     private var activeProcess: Process?
     private var activeCancellation: CancellationFlag?
@@ -396,8 +397,25 @@ final class AuthHelperTestRunner: ObservableObject {
         case stderr
     }
 
+    func matches(command: String?) -> Bool {
+        guard let testedCommand,
+              let normalized = command?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !normalized.isEmpty else {
+            return false
+        }
+        return testedCommand == normalized
+    }
+
+    func invalidateIfCommandChanged(_ currentCommand: String?) {
+        guard testedCommand != nil else { return }
+        if !matches(command: currentCommand) {
+            reset()
+        }
+    }
+
     func reset() {
         cancel()
+        testedCommand = nil
         liveDisplayLines = []
         detectedURLs = []
         heldStdoutLine = nil
@@ -420,6 +438,7 @@ final class AuthHelperTestRunner: ObservableObject {
         detectedURLs = []
         heldStdoutLine = nil
         if case .running = status {
+            testedCommand = nil
             status = .idle
         }
     }
@@ -431,6 +450,7 @@ final class AuthHelperTestRunner: ObservableObject {
     func run(command: String) {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            testedCommand = nil
             status = .failed(message: "Enter an api_key_helper command before testing.", lines: [])
             return
         }
@@ -438,6 +458,7 @@ final class AuthHelperTestRunner: ObservableObject {
         cancel()
         let token = UUID()
         runToken = token
+        testedCommand = trimmed
         let priorTeardown = pendingTeardown
         status = .running(lines: ["Resolving login-shell PATH…"], detectedURLs: [])
 
