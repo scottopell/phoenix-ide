@@ -823,6 +823,7 @@ rule LlmRespondsWithTools {
     requires: tool_calls.count > 0
     requires: not is_sole_intercepted_tool(tool_calls)
     requires: conversation.kind = Parent or not conversation.grace_turn_granted
+    requires: not tool_calls.any(t => t.name = "submit_partial")
     requires: not conversation.context_at_threshold
     ensures: conversation.core_status = executing_tools
     ensures: conversation.current_tool = tool_calls.first
@@ -833,12 +834,25 @@ rule LlmRespondsWithTools {
     ensures: ToolExecutionStarted(conversation, tool_calls.first)
 }
 
+rule RejectPartialSubmissionOutsideGrace {
+    when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
+    requires: conversation.kind = SubAgent
+    requires: conversation.core_status = llm_requesting
+    requires: valid_tool_identities(content, tool_calls)
+    requires: not conversation.context_at_threshold
+    requires: not conversation.grace_turn_granted
+    requires: tool_calls.any(t => t.name = "submit_partial")
+    ensures: ToolRoundRejected(conversation, tool_calls, "submit_partial requires the grace request")
+    ensures: LlmRequestDispatched(conversation)
+}
+
 -- Intercepted tool mixed with other tools -> error results fed back to LLM
 rule InterceptedToolNotSole {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
     requires: conversation.core_status = llm_requesting
     requires: conversation.kind = Parent or not conversation.grace_turn_granted
+    requires: not tool_calls.any(t => t.name = "submit_partial")
     requires: tool_calls.count > 1
     requires: tool_calls.any(t => is_intercepted_tool(t.name))
     let msg = intercepted_tool_name(tool_calls) + " must be the only tool in response"

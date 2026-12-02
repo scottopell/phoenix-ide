@@ -731,6 +731,23 @@ rule RouteContinuationToItsAdmissionBoundary {
     ensures: not OrdinaryGenerationOpened(runtime, call)
 }
 
+rule SemanticContinuationRefusalAnswersSelectedCall {
+    when: subagents/ContinuationRejected(invocation)
+    requires: process_authority.open
+    requires: continuation_invocation_is_current(invocation)
+    ensures: bedrock/ToolCompletes(invocation.parent, continuation_refusal_result(invocation))
+}
+
+rule ExactContinuationReplayUsesEstablishedResultOrWait {
+    when: subagents/ExistingContinuationReturned(invocation, run_id)
+    requires: process_authority.open
+    requires: continuation_invocation_is_current(invocation)
+    ensures: ExistingContinuationObserved(invocation, run_id)
+    @guidance
+        -- Reuse the established result if one exists. Otherwise join the
+        -- exact run's outstanding result without initiating another activation.
+}
+
 rule RequestOrdinaryPermissionBeforeResources {
     when: bedrock/ToolExecutionStarted(conversation, call)
     let runtime = runtime_for(conversation)
@@ -1331,6 +1348,9 @@ surface RuntimeAuthorityObservations {
 --   predecessor, budget and optional instruction fields.
 -- decoded_continuation(call) -> subagents/ContinueChild: validated input shape.
 -- invalid_continuation_result(call) -> bedrock/ToolResult: paired input error.
+-- continuation_invocation_is_current(invocation) -> Boolean: the exact parent,
+--   assistant message and tool identity still own the selected call.
+-- continuation_refusal_result(invocation) -> bedrock/ToolResult: paired refusal.
 -- ordinary_batch_needed(conversation) -> Boolean: at least two ordinary calls
 --   from that same source require dispatch; singleton calls may remain Serial.
 -- no_serial_resources_owned(runtime) -> Boolean: no serial preparation/task owns
