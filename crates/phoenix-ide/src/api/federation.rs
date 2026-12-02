@@ -7532,6 +7532,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "one issuance-to-import journey")]
     async fn issued_bundle_defines_imported_peer_origin_without_separate_input() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt as _;

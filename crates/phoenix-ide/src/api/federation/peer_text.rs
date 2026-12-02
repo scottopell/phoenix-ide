@@ -9,13 +9,13 @@ pub(crate) struct PeerSuppliedText(String);
 
 impl PeerSuppliedText {
     pub(crate) fn from_peer(raw: &str) -> Self {
-        let mut end = raw.len().min(MAX_PEER_TEXT_BYTES);
-        while !raw.is_char_boundary(end) {
-            end -= 1;
-        }
-        let mut text = raw[..end].to_owned();
-        if end < raw.len() {
-            text.push('…');
+        let mut text = String::with_capacity(raw.len().min(MAX_PEER_TEXT_BYTES + 3));
+        for character in raw.chars() {
+            if text.len() + character.len_utf8() > MAX_PEER_TEXT_BYTES {
+                text.push('…');
+                return Self(text);
+            }
+            text.push(character);
         }
         Self(text)
     }

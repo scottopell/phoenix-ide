@@ -288,7 +288,10 @@ pub fn execute_coordinator_query_for(
                         CoordinatorCell::Text(text) => {
                             CoordinatorCell::Text(audience.present(text))
                         }
-                        cell => cell,
+                        cell @ (CoordinatorCell::Null
+                        | CoordinatorCell::Integer(_)
+                        | CoordinatorCell::Real(_)
+                        | CoordinatorCell::Blob { .. }) => cell,
                     };
                     bytes = bytes.saturating_add(cell_size(&cell));
                     if bytes > MAX_BYTES {
@@ -411,13 +414,14 @@ fn read_allowed(table: &str, column: &str) -> bool {
         && table != "message_fts"
         && !matches!(
             (table.as_str(), column.as_str()),
-            ("auth_sessions", "token" | "password_fingerprint")
-                | ("share_tokens", "token")
+            (
+                "auth_sessions" | "suggest_capability",
+                "token" | "password_fingerprint"
+            ) | ("share_tokens", "token")
                 | ("mcp_oauth_registrations", "client_secret")
                 | ("mcp_oauth_tokens", "access_token" | "refresh_token")
                 | ("federation_enrollments", "credential_verifier")
                 | ("federation_peer_connections", "bearer_credential")
-                | ("suggest_capability", "token" | "password_fingerprint")
         )
 }
 
