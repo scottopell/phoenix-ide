@@ -17,7 +17,14 @@ final class TranscriptFollowTests: XCTestCase {
     final class Model {
         var text: String
         var height: CGFloat = 500
+        /// Messages that arrived after the first 30.
+        var arrived = 0
         init(_ text: String) { self.text = text }
+    }
+
+    private static func message(_ index: Int) -> Message {
+        try! JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"f\#(index)","sequence_id":\#(index + 1),"message_type":"agent","content":[{"type":"text","text":"Message \#(index), long enough that it takes up more than a single line of the screen."}]}"#.utf8))
     }
 
     private struct Screen: View {
@@ -26,7 +33,8 @@ final class TranscriptFollowTests: XCTestCase {
         let session: ConversationSession?
         var body: some View {
             ConversationTranscriptView(
-                messages: messages, toolIndex: [:], streamingText: model.text,
+                messages: messages + (0..<model.arrived).map { TranscriptFollowTests.message(30 + $0) },
+                toolIndex: [:], streamingText: model.text,
                 streamingRequestId: "follow", outboxSession: session)
                 .frame(width: 390, height: model.height)
                 .frame(height: 600, alignment: .top)
@@ -362,6 +370,37 @@ final class TranscriptFollowTests: XCTestCase {
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
         return try XCTUnwrap(image.pngData())
+    }
+
+    func testAMessageThatArrivesLeavesAReaderInPlace() throws {
+        let model = Model("Start.")
+        let view = try transcript(model)
+        view.contentOffset.y -= 600
+        settle()
+        let place = view.contentOffset.y
+        model.arrived += 1
+        settle()
+        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
+        model.text = ""
+        settle()
+        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "a reply that finishes")
+        model.text = "A new reply."
+        settle()
+        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "a reply that starts")
+    }
+
+    func testAMessageThatArrivesAtTheTailIsShown() throws {
+        let model = Model("Start.")
+        let view = try transcript(model)
+        model.text = ""
+        model.arrived += 2
+        settle()
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let last = all(view).compactMap { $0 as? UITextView }.first {
+            $0.window != nil && $0.text.hasPrefix("Message 31")
+        }
+        let end = try XCTUnwrap(last, "the last message is drawn").convert(last!.bounds, to: view).maxY
+        XCTAssertEqual(end, view.bounds.maxY, accuracy: 30, "its end is at the bottom edge")
     }
 
     func testTheBottomStaysInViewWhenTheKeyboardTakesSpace() throws {

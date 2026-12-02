@@ -162,7 +162,10 @@ struct ConversationTranscriptView: View {
     var outboxSession: ConversationSession?
 
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var queueHeight: CGFloat = 0
+    /// Something arrived below while the reader reads (REQ-IOS-028).
+    @State private var newBelow = false
     /// Set for the rest of a reply once its queue is too tall to be kept in view. State,
     /// passed to the bubble, and outside `TranscriptScroll` on purpose (ADR-351): the
     /// bubble drawn again when it is set keeps the lazy stack's height estimate in step,
@@ -250,9 +253,36 @@ struct ConversationTranscriptView: View {
                 .background(TranscriptScrollFinder(bridge: seen.bridge))
             }
             .defaultScrollAnchor(.bottom)
+            .overlay(alignment: .bottom) {
+                if newBelow {
+                    Button {
+                        newBelow = false
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { seen.showEnd() }
+                    } label: {
+                        Label("New messages", systemImage: "arrow.down")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 8)
+                    .transition(reduceMotion ? .identity : .opacity)
+                    .accessibilityIdentifier("transcript.newMessages")
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: newBelow)
+            .onChange(of: newBelow) { _, shown in
+                if shown { AccessibilityNotification.Announcement("New messages below").post() }
+            }
             .onAppear {
                 seen.proxy = proxy
-                seen.bridge.reader = { [weak seen] event in seen?.scroll.apply(event) }
+                let newBelow = $newBelow
+                seen.bridge.reader = { [weak seen] event in
+                    guard let seen else { return }
+                    seen.scroll.apply(event)
+                    if seen.scroll.mode == .following, newBelow.wrappedValue { newBelow.wrappedValue = false }
+                }
                 seen.bridge.targetBelow = { [weak seen] in seen?.targetBelow ?? 0 }
                 // Rows are laid out again at another width: rotation, or a window that
                 // changed size. What the follower saw is kept after it.
@@ -268,24 +298,37 @@ struct ConversationTranscriptView: View {
                     followsReplyEnd = true
                 }
             }
-            .onChange(of: messages.count) {
-                withAnimation(.easeOut(duration: 0.2)) { seen.showEnd() }
+            .onChange(of: messages.count) { old, new in
+                guard new > old else { return }
+                arrived(animated: true)
             }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in
                 // Off the screen it keeps the height it was drawn with; empty, it has none.
                 if new.isEmpty { queueHeight = 0 }
-                if let sent = new.last, !old.contains(sent) { seen.showEnd() }
+                if let sent = new.last, !old.contains(sent) {
+                    newBelow = false
+                    seen.showEnd()
+                }
             }
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
                 followsReplyEnd = false
                 seen.replyEnd = nil
                 seen.withQueue = true
-                seen.showEnd()
+                arrived(animated: false)
             }
         }
         .accessibilityIdentifier("conversation.transcript")
+    }
+
+    /// A reply or a message arrived: a follower is shown it, a reader is told of it.
+    private func arrived(animated: Bool) {
+        if seen.scroll.mode == .following {
+            withAnimation(animated && !reduceMotion ? .easeOut(duration: 0.2) : nil) { seen.showEnd() }
+        } else {
+            newBelow = true
+        }
     }
 }
 
