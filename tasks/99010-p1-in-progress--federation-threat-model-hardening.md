@@ -68,3 +68,13 @@ Off-disk bearer storage; database clone/restore identity duplication (covered by
 ## Done when
 
 Threat model revised and merged with spec/ADR amendments; items 1-6 implemented with tests; route inventory test in place; `./dev.py check` green.
+
+## Progress
+
+- Docs/specs: threat model revised; REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028; ADR-349; executives updated.
+- Item 1 + inventory test: `FederationEnabled` proof gates owner, peer and outbound federation (`b581c485d`).
+- Item 3: migration 198 moves suggest token and fingerprint to denied `suggest_capability` (`006ad82d4`).
+- Item 4: bundle carries receiver origin (`9b4636c03`).
+- Items 2 + 5: peer query audience denies notes and redacts bearer shapes; peer reads redact (`fd8de587e`).
+- Item 6: `PeerSuppliedText` bounds/labels peer error text; attribution marks asserted IDs (`8e4dbdf4f`).
+- Peer send to Coordinator chain / sub-agent rejection test (`a7eb946a5`).
