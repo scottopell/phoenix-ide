@@ -167,7 +167,7 @@ jobs:
           prefix-key: v1-rust
       - name: Set up sccache
         uses: ./.github/actions/setup-sccache
-        timeout-minutes: 3
+        timeout-minutes: 5
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
       - name: Install cargo-nextest
@@ -461,7 +461,7 @@ jobs:
           prefix-key: v1-rust
       - name: Set up sccache
         uses: ./.github/actions/setup-sccache
-        timeout-minutes: 3
+        timeout-minutes: 5
       - name: Install musl compiler
         timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -514,7 +514,7 @@ jobs:
           prefix-key: v1-rust
       - name: Set up sccache
         uses: ./.github/actions/setup-sccache
-        timeout-minutes: 3
+        timeout-minutes: 5
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
       - name: Configure git identity
@@ -566,7 +566,7 @@ jobs:
           prefix-key: v1-rust
       - name: Set up sccache
         uses: ./.github/actions/setup-sccache
-        timeout-minutes: 3
+        timeout-minutes: 5
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
       - name: Install cargo-nextest
@@ -620,7 +620,7 @@ jobs:
           prefix-key: v1-rust
           save-if: false
       - uses: ./harness/.github/actions/setup-sccache
-        timeout-minutes: 3
+        timeout-minutes: 5
       - uses: astral-sh/setup-uv@v7
       - uses: pnpm/action-setup@v5
         with:
@@ -961,6 +961,7 @@ jobs:
           prefix-key: v1-rust
       - name: Set up sccache
         uses: ./.github/actions/setup-sccache
+        timeout-minutes: 5
       - name: Set up pnpm
         uses: pnpm/action-setup@v5
         with:
@@ -1018,7 +1019,7 @@ jobs:
           prefix-key: v1-rust
       - name: Set up sccache
         uses: ./.github/actions/setup-sccache
-        timeout-minutes: 3
+        timeout-minutes: 5
       - name: Set up pnpm
         uses: pnpm/action-setup@v5
         with:
