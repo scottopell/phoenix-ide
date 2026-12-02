@@ -24,7 +24,7 @@ final class MarkdownStream {
     func update(_ text: String) {
         guard !text.isEmpty else { return cancel() }
         // A text that does not continue the one shown is another request's.
-        let continues = text.utf8.starts(with: latest.utf8)
+        let continues = Self.continues(text, latest)
         latest = text
         let wait = due.timeIntervalSinceNow
         guard continues, wait > 0 else { return parse() }
@@ -50,6 +50,18 @@ final class MarkdownStream {
 
     /// Keeps what is drawn. `update` goes on from it.
     func pause() { stop() }
+
+    /// Whether `text` goes on from `earlier`, judged by its ends: comparing all of it
+    /// at each token makes a reply cost the square of its length. A wrong yes only
+    /// lets another request's text wait for the next parse.
+    nonisolated static func continues(_ text: String, _ earlier: String) -> Bool {
+        let new = text.utf8, old = earlier.utf8
+        guard new.count >= old.count else { return false }
+        let edge = min(64, old.count)
+        guard new.prefix(edge).elementsEqual(old.prefix(edge)) else { return false }
+        let tail = new.index(new.startIndex, offsetBy: old.count - edge)
+        return new[tail...].prefix(edge).elementsEqual(old.suffix(edge))
+    }
 
     static func parsed(_ text: String) -> MarkdownContent? {
         guard !text.isEmpty else { return nil }

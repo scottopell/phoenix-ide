@@ -123,6 +123,43 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(stream.parseCount, 1)
     }
 
+    /// Each token is checked against what came before; that must not cost more as the
+    /// reply grows, or a long reply costs the square of its length.
+    func testATokenCostsTheSameAtAnyLength() {
+        func cost(at length: Int) -> TimeInterval {
+            let stream = MarkdownStream(interval: 3_600)
+            var text = String(repeating: "word ", count: length / 5)
+            stream.update(text)
+            // Made first, so that only the check is timed.
+            let texts = (0..<300).map { _ in
+                text += "tok "
+                return text
+            }
+            let start = Date()
+            for text in texts { stream.update(text) }
+            stream.cancel()
+            return -start.timeIntervalSinceNow
+        }
+        let short = cost(at: 1_000), long = cost(at: 300_000)
+        print("STREAM token cost, short", short, "long", long)
+        XCTAssertLessThan(long, max(short * 4, 0.05))
+    }
+
+    func testWhatContinuesIsJudgedByItsEnds() {
+        let earlier = String(repeating: "a", count: 100) + "middle" + String(repeating: "z", count: 100)
+        XCTAssertTrue(MarkdownStream.continues(earlier, earlier))
+        XCTAssertTrue(MarkdownStream.continues(earlier + " more", earlier))
+        XCTAssertTrue(MarkdownStream.continues("ab", ""))
+        XCTAssertFalse(MarkdownStream.continues(String(earlier.dropLast()), earlier), "shorter")
+        XCTAssertFalse(MarkdownStream.continues(String(earlier.prefix(70)), earlier), "much shorter, same start")
+        XCTAssertFalse(MarkdownStream.continues("b" + earlier.dropFirst() + "!", earlier), "another start")
+        XCTAssertFalse(MarkdownStream.continues(earlier.dropLast() + "y!", earlier), "another end")
+        XCTAssertFalse(MarkdownStream.continues("second", "first"))
+        XCTAssertFalse(MarkdownStream.continues("éa", "ea"), "bytes, not characters")
+        // The one thing it cannot see: a change in the middle.
+        XCTAssertTrue(MarkdownStream.continues(earlier.replacingOccurrences(of: "middle", with: "MIDDLE") + "!", earlier))
+    }
+
     func testAnotherRequestsTextReplacesTheWaitingOne() {
         let stream = MarkdownStream(interval: 0.05)
         stream.update("first")
