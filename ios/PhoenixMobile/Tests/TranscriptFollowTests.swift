@@ -42,8 +42,7 @@ final class TranscriptFollowTests: XCTestCase {
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
         window.rootViewController = UIHostingController(rootView: Screen(model: model, messages: messages, session: session))
-        // Key, as the app's window is: the first test in a process otherwise draws no rows.
-        window.makeKeyAndVisible()
+        window.isHidden = false
         self.window = window
         settle(0.8)
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
