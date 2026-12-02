@@ -611,15 +611,20 @@ linux_job = job_sections['build-linux']
 mac_profile = ('    env:\n      CARGO_PROFILE_RELEASE_MIN_LTO: thin\n'
                '      CARGO_PROFILE_RELEASE_MIN_CODEGEN_UNITS: "16"\n    runs-on: ')
 assert mac_profile in build_macos_job
-assert build_macos_job.count('CARGO_PROFILE_') == 2
+assert build_macos_job.count('CARGO_PROFILE_') == 5
 # The Linux server alone is linked with debug information, then split: one link yields
 # both assets. The browser CLI step must not inherit those settings.
 server_step = linux_job.split('      - name: Build Linux server\n', 1)[1].split('      - name: ', 1)[0]
 assert '          CARGO_PROFILE_RELEASE_MIN_DEBUG: limited\n          CARGO_PROFILE_RELEASE_MIN_STRIP: none\n' in server_step
-assert workflow.count('CARGO_PROFILE_') == 4
+assert workflow.count('CARGO_PROFILE_') == 7
+# The macOS server is linked once with debug information; its dSYM is split off.
+mac_server_step = build_macos_job.split('      - name: Build native macOS binary\n', 1)[1].split('      - name: ', 1)[0]
+assert ('          CARGO_PROFILE_RELEASE_MIN_DEBUG: limited\n          CARGO_PROFILE_RELEASE_MIN_STRIP: none\n'
+        '          CARGO_PROFILE_RELEASE_MIN_SPLIT_DEBUGINFO: packed\n') in mac_server_step
 # Each extra workspace binary repeats the LTO link, so server builds name the only one shipped.
 for section, command, suffix in [
-        (linux_job, 'rustc "${c_without_debug[@]}"', ' -- -C link-arg=-Wl,--build-id=sha1'), (build_macos_job, 'build', '')]:
+        (linux_job, 'rustc "${c_without_debug[@]}"', ' -- -C link-arg=-Wl,--build-id=sha1'),
+        (build_macos_job, 'rustc "${c_without_debug[@]}"', '')]:
     builds = [line.strip() for line in section.splitlines()
               if line.strip().startswith('cargo ') and 'phoenix-browser' not in line]
     assert builds == [f'cargo {command} -p phoenix_ide --bin phoenix_ide --profile release-min '
@@ -629,7 +634,9 @@ for section, command, suffix in [
 c_packages = sorted(name for name, dependencies in re.findall(
     r'\[\[package\]\]\nname = "([^"]+)"\n(?:[a-z].*\n)*?dependencies = \[\n((?: .*\n)*)\]', Path('Cargo.lock').read_text())
     if re.search(r'^ "(cc|cmake)( [^"]*)?",$', dependencies, re.M) and name not in ('cmake', 'iana-time-zone-haiku'))
-assert f"for package in {' '.join(c_packages)}; do" in server_step, c_packages
+for step in (server_step, mac_server_step):
+    assert f"for package in {' '.join(c_packages)}; do" in step, c_packages
+    assert '"profile.release-min.package.$package.debug=false"' in step
 build_shell = '\n'.join(line[10:] for line in server_step.split('        run: |\n', 1)[1].split('\n        env:', 1)[0].splitlines())
 with tempfile.TemporaryDirectory() as temporary:
     cargo = Path(temporary) / 'cargo'
@@ -731,6 +738,87 @@ assert "if: needs.gate.outputs.release == 'true' && needs.gate.outputs.browser_c
 assert 'if [[ "${{ needs.gate.outputs.release }}" == true && "${{ needs.gate.outputs.browser_cli }}" == true ]]; then\n            bash scripts/sign-notarize-browser-cli.sh' in build_macos_job
 assert 'rm -rf "$RUNNER_TEMP"/phoenix-browser-notary.* || cleanup_failed=1' in build_macos_job
 assert '${{ runner.temp }}/release-assets/phoenix-browser-${{ matrix.target }}' in release_upload
+assert '${{ runner.temp }}/release-assets/${{ matrix.asset }}-dSYM.zip' in release_upload
+# The dSYM joins the release only after signing, and only if the signed bytes still match it.
+add_symbols = build_macos_job.split("      - name: Add the server's symbols to the release assets\n", 1)[1].split('      - ', 1)[0]
+assert add_symbols.startswith("        if: needs.gate.outputs.release == 'true'\n")
+assert 'echo "signed server does not match its symbols"; exit 1;' in add_symbols
+assert (build_macos_job.index('      - name: Sign, verify, notarize, and package protected macOS assets')
+        < build_macos_job.index("      - name: Add the server's symbols to the release assets")
+        < build_macos_job.index('          name: macos-${{ matrix.target }}'))
+assert 'dSYM' not in build_macos_job.split('          name: desktop-preparation-', 1)[1]
+mac_split = build_macos_job.split('      - name: Split and verify macOS server symbols\n', 1)[1].split('      - name: ', 1)[0]
+for step in (mac_server_step, mac_split):
+    assert not re.search(r'^        (if|continue-on-error|shell):', step, re.M), step
+assert 'scripts/' not in mac_split, 'a retried tag has only its own scripts'
+mac_split_shell = '\n'.join(line[10:] for line in mac_split.split('        run: |\n', 1)[1].splitlines())
+mac_tool = r'''#!/usr/bin/env python3
+import os, pathlib, sys
+tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+fault = os.environ['FAULT']
+def kind(path):
+    return 'symbols' if '.dSYM/' in path else 'built' if path.startswith('target/') else 'binary'
+if tool == 'strip' and args[0] == '-o':
+    pathlib.Path(args[1]).write_text('#!/bin/sh\necho ran > ran\n' + ('exit 1\n' if fault == 'server does not run' else ''))
+    os.chmod(args[1], 0o755)
+elif tool == 'dwarfdump' and args[:3] == ['--uuid', '--arch', 'arm64']:
+    if fault != 'no uuid':
+        print(f"UUID: {'B' if fault == kind(args[3]) + ' uuid differs' else 'A'}0E3D1F2-0000-1111-2222-333344445555 (arm64) {args[3]}")
+elif tool == 'segedit' and args[1:4] == ['-extract', '__TEXT', '__text']:
+    pathlib.Path(args[4]).write_text('' if fault == 'text empty' else
+                                     'other' if (fault, kind(args[0])) == ('text differs', 'binary') else 'code')
+elif tool == 'nm' and args[0] == '-ap':
+    if fault == 'symbols unreadable':
+        sys.exit(1)
+    if fault == 'debug map':
+        print('0000000000000000 - 00 0000   OSO /tmp/phoenix_ide.o')
+elif tool == 'nm' and args[0] == '-p':
+    for index in range(99 if fault == 'few functions' else 300):
+        print(f'{0x100000000 + index:016x} t __ZN11phoenix_ide{index}E')
+elif tool == 'atos' and args[:3] == ['-arch', 'arm64', '-o'] and kind(args[3]) == 'symbols':
+    for index, _ in enumerate(args[4:]):
+        print('f (in phoenix_ide) (a.rs:7)' if fault != 'no lines' and (fault != 'few lines' or index < 99) else 'f (in phoenix_ide) + 4')
+elif tool == 'ditto' and args[:3] == ['-c', '-k', '--keepParent']:
+    pathlib.Path(args[4]).write_text('zip of ' + args[3])
+elif tool == 'shasum' and args == ['-a', '256']:
+    import hashlib
+    print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest() + '  -')
+else:
+    sys.exit(f'unexpected {tool} {args}')
+'''
+for fault, message in [
+    ('', None), ('no uuid', 'has no UUID'), ('binary uuid differs', 'UUIDs differ'),
+    ('symbols uuid differs', 'UUIDs differ'), ('text differs', 'changed the code'), ('text empty', 'changed the code'),
+    ('debug map', 'debug map'), ('symbols unreadable', "cannot read the shipped server's symbols"), ('few functions', 'do not resolve'), ('few lines', 'do not resolve'),
+    ('no lines', 'do not resolve'), ('two DWARF files', 'single DWARF file'), ('server does not run', ''),
+]:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        (root / 'bin').mkdir()
+        for tool in ['strip', 'dwarfdump', 'segedit', 'nm', 'atos', 'ditto', 'shasum']:
+            (root / 'bin' / tool).write_text(mac_tool)
+            (root / 'bin' / tool).chmod(0o755)
+        built = root / 'target/aarch64-apple-darwin/release-min/phoenix_ide'
+        dwarf = built.parent / 'phoenix_ide.dSYM/Contents/Resources/DWARF/phoenix_ide-0123456789abcdef'
+        dwarf.parent.mkdir(parents=True)
+        built.write_text('built')
+        dwarf.write_text('dwarf')
+        if fault == 'two DWARF files':
+            (dwarf.parent / 'other').write_text('dwarf')
+        result = subprocess.run(['bash', '-e', '-c', mac_split_shell], cwd=root, capture_output=True, text=True, env=dict(
+            os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", TARGET='aarch64-apple-darwin',
+            ASSET='phoenix_ide-aarch64-apple-darwin', RUNNER_TEMP=str(root), FAULT=fault))
+        assert (result.returncode == 0) == (message is None), (fault, result.stdout, result.stderr)
+        # A refusal stops at its own message.
+        assert message is None or message in result.stdout.rstrip().splitlines()[-1] or (
+            message == '' and 'Phoenix functions' in result.stdout), (fault, result.stdout, result.stderr)
+        if message is None:
+            assert (root / 'ran').exists(), result.stdout
+            assert '200 of 200 Phoenix functions' in result.stdout, result.stdout
+            assert (root / 'release-symbols/phoenix_ide-aarch64-apple-darwin-dSYM.zip').read_text() == (
+                'zip of target/aarch64-apple-darwin/release-min/phoenix_ide.dSYM')
+            assert (root / 'release-symbols/phoenix_ide-aarch64-apple-darwin.uuid').read_text() == (
+                'A0E3D1F2-0000-1111-2222-333344445555\n')
 assert 'phoenix-browser-${{ matrix.target }}' in linux_job
 assert 'phoenix-browser-' not in build_macos_job.split('          name: desktop-preparation-', 1)[1]
 required_shell = publish_job.split('          required=(\n', 1)[1].split('          for asset in', 1)[0]
@@ -739,8 +827,8 @@ for target in ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
                'x86_64-apple-darwin', 'aarch64-apple-darwin']:
     assert re.search(rf'phoenix-browser-{target}\b', required_shell)
 assert required_shell.count('phoenix-browser-') == 4
-for intel_mac, capability, expected_count in [('false', 'false', 6), ('false', 'true', 9),
-                                              ('true', 'false', 8), ('true', 'true', 12)]:
+for intel_mac, capability, expected_count in [('false', 'false', 7), ('false', 'true', 10),
+                                              ('true', 'false', 10), ('true', 'true', 14)]:
     shell = 'required=(\n' + required_shell
     shell = shell.replace('${{ needs.gate.outputs.browser_cli }}', capability)
     shell = shell.replace('${{ needs.gate.outputs.intel_mac }}', intel_mac)
@@ -751,7 +839,9 @@ for intel_mac, capability, expected_count in [('false', 'false', 6), ('false', '
     browsers = {name for name in payloads if name.startswith('phoenix-browser-')}
     intel = {name for name in payloads if 'x86_64-apple-darwin' in name}
     assert len(browsers) == ((4 if intel_mac == 'true' else 3) if capability == 'true' else 0)
-    assert len(intel) == ((3 if capability == 'true' else 2) if intel_mac == 'true' else 0)
+    assert len(intel) == ((4 if capability == 'true' else 3) if intel_mac == 'true' else 0)
+    targets = ['aarch64-apple-darwin'] + (['x86_64-apple-darwin'] if intel_mac == 'true' else [])
+    assert {name for name in payloads if name.endswith('-dSYM.zip')} == {f'phoenix_ide-{t}-dSYM.zip' for t in targets}
     assert not any(name.startswith('phoenix-browser-') and name.endswith('-debug') for name in payloads)
 
 # The source selects the macOS architectures: sources that package Intel keep their

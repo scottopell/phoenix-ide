@@ -73,6 +73,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [347](347_a-run-marks-itself-until-it-stops.md) | A run marks itself until it stops, and a panic keeps its addresses | Proposed | REQ-DEPLOY-006B, REQ-DEPLOY-006C |
 | [348](348_new-conversations-have-one-shape.md) | New conversations have one shape | Accepted | REQ-SEED-002, REQ-TASKS-UI-005, REQ-PROJ-002 |
 | [349](349_the-composer-spans-the-conversation-pane.md) | The composer spans the conversation pane | Accepted; partially supersedes 304 | REQ-CONV-014 |
+| [350](350_macos-symbols-come-from-the-shipped-link.md) | macOS symbols come from the shipped link | Accepted | REQ-DESKTOP-REL-002 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |

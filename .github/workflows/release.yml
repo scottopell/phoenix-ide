@@ -639,9 +639,60 @@ jobs:
           test -z "$(git status --porcelain)"
       - name: Build native macOS binary
         run: |
-          mkdir -p "$RUNNER_TEMP/release-assets"
-          cargo build -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release-min/phoenix_ide" "$RUNNER_TEMP/release-assets/${{ matrix.asset }}"
+          # Cargo would tell these build scripts about the debug information, and they
+          # would then compile C with frame pointers.
+          c_without_debug=()
+          for package in aws-lc-sys libsqlite3-sys ring sys-info zstd-sys; do
+            c_without_debug+=(--config "profile.release-min.package.$package.debug=false")
+          done
+          cargo rustc "${c_without_debug[@]}" -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"
+        env:
+          CARGO_PROFILE_RELEASE_MIN_DEBUG: limited
+          CARGO_PROFILE_RELEASE_MIN_STRIP: none
+          CARGO_PROFILE_RELEASE_MIN_SPLIT_DEBUGINFO: packed
+      # Inline because a retried tag's source has no script for it.
+      - name: Split and verify macOS server symbols
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          built="target/$TARGET/release-min/phoenix_ide"
+          dsym="$built.dSYM"
+          # dsymutil names the DWARF file after the linked file, which Cargo then renamed.
+          dwarfs=("$dsym"/Contents/Resources/DWARF/*)
+          [[ ${#dwarfs[@]} -eq 1 && -f "${dwarfs[0]}" ]] || { echo "symbol bundle has no single DWARF file"; exit 1; }
+          dwarf=${dwarfs[0]}
+          binary="$RUNNER_TEMP/release-assets/$ASSET"
+          case "$TARGET" in aarch64-*) arch=arm64 ;; x86_64-*) arch=x86_64 ;; *) echo "unknown architecture"; exit 1 ;; esac
+          mkdir -p "$RUNNER_TEMP/release-assets" "$RUNNER_TEMP/release-symbols"
+          strip -o "$binary" "$built"
+
+          uuid() { dwarfdump --uuid --arch "$arch" "$1" | awk '{print $2}'; }
+          id=$(uuid "$built" || true)
+          [[ "$id" =~ ^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$ ]] || { echo "linked server has no UUID"; exit 1; }
+          shipped_id=$(uuid "$binary" || true)
+          symbols_id=$(uuid "$dwarf" || true)
+          [[ "$shipped_id" == "$id" && "$symbols_id" == "$id" ]] ||
+            { echo "server and symbol UUIDs differ: built $id, shipped $shipped_id, symbols $symbols_id"; exit 1; }
+          text_sha() { rm -f "$RUNNER_TEMP/text" && segedit "$1" -extract __TEXT __text "$RUNNER_TEMP/text" && test -s "$RUNNER_TEMP/text" && shasum -a 256 < "$RUNNER_TEMP/text"; }
+          built_text=$(text_sha "$built" || true)
+          shipped_text=$(text_sha "$binary" || true)
+          [[ "$built_text" =~ ^[0-9a-f]{64} && "$shipped_text" == "$built_text" ]] || { echo "stripping changed the code"; exit 1; }
+          shipped_symbols=$(nm -ap "$binary") || { echo "cannot read the shipped server's symbols"; exit 1; }
+          if grep -E ' (OSO|SO|FUN) ' <<< "$shipped_symbols"; then echo "shipped server has a debug map"; exit 1; fi
+          # Some functions, such as merged ones, have no line of their own, so resolve many.
+          nm -p "$built" > "$RUNNER_TEMP/symbols.nm"
+          awk '$2 ~ /^[tT]$/ && /phoenix_ide/ && n++ < 200 {print "0x" $1}' "$RUNNER_TEMP/symbols.nm" > "$RUNNER_TEMP/addresses"
+          xargs atos -arch "$arch" -o "$dwarf" < "$RUNNER_TEMP/addresses" > "$RUNNER_TEMP/resolved"
+          tried=$(wc -l < "$RUNNER_TEMP/addresses" | tr -d ' ')
+          resolved=$(grep -cE '\.rs:[1-9]' "$RUNNER_TEMP/resolved" || true)
+          echo "$resolved of $tried Phoenix functions resolve to a source line"
+          [[ "$tried" -ge 100 && $((resolved * 2)) -ge "$tried" ]] || { echo "symbols do not resolve to source lines"; exit 1; }
+          "$binary" --build-identity
+          ditto -c -k --keepParent "$dsym" "$RUNNER_TEMP/release-symbols/$ASSET-dSYM.zip"
+          echo "$id" > "$RUNNER_TEMP/release-symbols/$ASSET.uuid"
+          ls -l "$binary" "$RUNNER_TEMP/release-symbols/$ASSET-dSYM.zip"
       - name: Build native macOS browser CLI
         if: needs.gate.outputs.release == 'true' && needs.gate.outputs.browser_cli == 'true'
         run: |
@@ -848,12 +899,25 @@ jobs:
           path: qa-artifacts/release-qa/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.target }}/runtime/acceptance-receipt.json
           if-no-files-found: ignore
           retention-days: 14
+      - name: Add the server's symbols to the release assets
+        if: needs.gate.outputs.release == 'true'
+        env:
+          ASSET: ${{ matrix.asset }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in aarch64-*) arch=arm64 ;; x86_64-*) arch=x86_64 ;; *) echo "unknown architecture"; exit 1 ;; esac
+          signed=$(dwarfdump --uuid --arch "$arch" "$RUNNER_TEMP/release-assets/$ASSET" | awk '{print $2}')
+          [[ "$signed" == "$(cat "$RUNNER_TEMP/release-symbols/$ASSET.uuid")" ]] ||
+            { echo "signed server does not match its symbols"; exit 1; }
+          cp "$RUNNER_TEMP/release-symbols/$ASSET-dSYM.zip" "$RUNNER_TEMP/release-assets/"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: needs.gate.outputs.release == 'true'
         with:
           name: macos-${{ matrix.target }}
           path: |
             ${{ runner.temp }}/release-assets/${{ matrix.asset }}
+            ${{ runner.temp }}/release-assets/${{ matrix.asset }}-dSYM.zip
             ${{ runner.temp }}/release-assets/phoenix-browser-${{ matrix.target }}
             ${{ runner.temp }}/release-assets/Phoenix-macos-${{ matrix.target }}-${{ needs.gate.outputs.tag }}.zip
           if-no-files-found: error
@@ -895,6 +959,7 @@ jobs:
             phoenix_ide-x86_64-unknown-linux-musl-debug
             phoenix_ide-aarch64-unknown-linux-musl-debug
             phoenix_ide-aarch64-apple-darwin
+            phoenix_ide-aarch64-apple-darwin-dSYM.zip
             Phoenix-macos-aarch64-apple-darwin-${{ needs.gate.outputs.tag }}.zip
           )
           if [[ "${{ needs.gate.outputs.browser_cli }}" == true ]]; then
@@ -907,6 +972,7 @@ jobs:
           if [[ "${{ needs.gate.outputs.intel_mac }}" == true ]]; then
             required+=(
               phoenix_ide-x86_64-apple-darwin
+              phoenix_ide-x86_64-apple-darwin-dSYM.zip
               Phoenix-macos-x86_64-apple-darwin-${{ needs.gate.outputs.tag }}.zip
             )
             if [[ "${{ needs.gate.outputs.browser_cli }}" == true ]]; then
