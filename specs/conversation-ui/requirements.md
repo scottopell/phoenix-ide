@@ -422,14 +422,15 @@ THE SYSTEM SHALL spend the additional width on the rail and the right margin rat
 AND place the right margin inside the transcript's scroll container, so it scrolls with message rows
 AND size the margin as a 36px icon gutter in the desktop-narrow arrangement and as a 240px card column in the desktop-wide arrangement
 AND reserve the margin by insetting row content horizontally, so the margin adds no height to the transcript and an empty margin receives no pointer input
-AND align the composer, its annotation chip and the jump-to-newest control with the message column's center
+AND span the composer row across the full conversation pane, from its left edge beneath the rail to its right edge beneath the margin, so neither takes width from the message input
+AND align the composer's annotation chip and the jump-to-newest control with the message column's center
 AND omit the margin whenever the navigation strip is shown
 AND keep the StateBar at full pane width, outside the rail, message column and margin
 
 WHEN code blocks or wide content appear
 THE SYSTEM SHALL allow horizontal scroll within the block rather than expanding the container
 
-**Rationale:** Unconstrained line lengths on wide displays harm readability, so spare width serves navigation and margin content ([ADR-304](../adrs/304_three-slot-desktop-conversation-layout.md)). Centering in the remaining column keeps the text equidistant from its neighbors when the rail and margin differ in width. Comfortable reading width (60-80 characters for prose) reduces eye strain during long sessions.
+**Rationale:** Unconstrained line lengths on wide displays harm readability, so spare width serves navigation and margin content ([ADR-304](../adrs/304_three-slot-desktop-conversation-layout.md)). The rail and margin end above the composer, whose input keeps the full pane width ([ADR-349](../adrs/349_the-composer-spans-the-conversation-pane.md)). Centering in the remaining column keeps the text equidistant from its neighbors when the rail and margin differ in width. Comfortable reading width (60-80 characters for prose) reduces eye strain during long sessions.
 
 ---
 

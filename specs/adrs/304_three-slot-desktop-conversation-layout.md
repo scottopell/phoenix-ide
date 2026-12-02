@@ -1,6 +1,6 @@
 # ADR-304: Three-slot desktop conversation layout
 
-- **Status:** Accepted; 1140px threshold and empty-margin consequence superseded by ADR-311
+- **Status:** Accepted; 1140px threshold and empty-margin consequence superseded by ADR-311; composer alignment superseded by ADR-349
 - **Date:** 2026-11-29
 - **Affects:** REQ-PF-019, REQ-CONV-007, REQ-CONV-014, REQ-CONV-023, REQ-CVT-002
 

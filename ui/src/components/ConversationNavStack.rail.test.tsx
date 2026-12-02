@@ -1,3 +1,4 @@
+import { readFileSync, readdirSync } from 'node:fs';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -111,6 +112,18 @@ describe('page insets', () => {
     env.width = 700;
     rerender(page());
     expect(insets()).toEqual(['', '']);
+  });
+
+  it('leaves the composer spanning the pane, under the rail and margin', () => {
+    const root = `${process.cwd()}/src`;
+    const css = readdirSync(root, { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.endsWith('.css'))
+      .map((file) => readFileSync(`${root}/${file}`, 'utf8'))
+      .join('\n');
+    const insetRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, selector, body]) => /#input-area\b/.test(selector ?? '') && /--conversation-inset-/.test(body ?? ''))
+      .map(([, selector]) => selector?.trim());
+    expect(insetRules).toEqual([]);
   });
 });
 
