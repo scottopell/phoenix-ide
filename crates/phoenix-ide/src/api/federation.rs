@@ -12,7 +12,7 @@ use axum::{
 use base64::Engine;
 use futures::StreamExt as _;
 use phoenix_core::domain::instance_identity::{
-    FederationCredentialVerifier, InstanceId, PeerDisplayName, PeerTlsTrust,
+    FederationCredentialVerifier, InstanceId, PeerBaseUrl, PeerDisplayName, PeerTlsTrust,
 };
 use phoenix_core::domain::{
     close::TranscriptConversationId,
@@ -53,15 +53,20 @@ where
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueEnrollmentRequest {
     pub caller_instance_id: InstanceId,
     pub caller_display_name: PeerDisplayName,
+    /// HTTPS origin at which the caller reaches this receiver.
+    pub receiver_base_url: String,
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentTransferBundle {
     pub receiver_instance_id: InstanceId,
     pub caller_instance_id: InstanceId,
+    pub receiver_base_url: String,
     pub token: String,
     pub tls_trust: PeerTlsTrust,
 }
@@ -72,9 +77,9 @@ pub struct RevokeEnrollmentResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportPeerConnectionRequest {
     pub peer_display_name: PeerDisplayName,
-    pub base_url: String,
     pub enrollment: EnrollmentTransferBundle,
 }
 
@@ -3265,6 +3270,9 @@ pub async fn issue_enrollment(
     if request.caller_instance_id == local_id {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
+    let Ok(receiver_base_url) = request.receiver_base_url.parse::<PeerBaseUrl>() else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
 
     let token = random_peer_token();
     let verifier = FederationCredentialVerifier::from_bearer(token.as_bytes());
@@ -3286,6 +3294,7 @@ pub async fn issue_enrollment(
         Json(EnrollmentTransferBundle {
             receiver_instance_id: local_id,
             caller_instance_id: request.caller_instance_id,
+            receiver_base_url: receiver_base_url.to_string(),
             token,
             tls_trust: state.federation_tls_trust.clone(),
         }),
@@ -3310,7 +3319,7 @@ pub async fn import_peer_connection(
     {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
-    let Ok(base_url) = request.base_url.parse() else {
+    let Ok(base_url) = request.enrollment.receiver_base_url.parse::<PeerBaseUrl>() else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
     let Ok(bearer_credential) =
@@ -7347,7 +7356,7 @@ mod tests {
     #[tokio::test]
     async fn reserved_local_peer_names_reject_enrollment_and_import_without_replacement() {
         use axum::{body::Body, http::Request};
-        use phoenix_core::domain::instance_identity::{PeerBaseUrl, PeerBearerCredential};
+        use phoenix_core::domain::instance_identity::PeerBearerCredential;
         use tower::ServiceExt as _;
 
         let mut state =
@@ -7382,13 +7391,13 @@ mod tests {
             for (path, body) in [
                 (
                     "/api/federation/enrollments",
-                    serde_json::json!({"caller_instance_id":peer,"caller_display_name":name}),
+                    serde_json::json!({"caller_instance_id":peer,"caller_display_name":name,"receiver_base_url":"https://receiver.example"}),
                 ),
                 (
                     "/api/federation/peers/import",
                     serde_json::json!({
-                        "peer_display_name":name,"base_url":"https://replacement.example",
-                        "enrollment":{"receiver_instance_id":peer,"caller_instance_id":local,"token":bearer.expose(),"tls_trust":PeerTlsTrust::PlatformRoots}
+                        "peer_display_name":name,
+                        "enrollment":{"receiver_instance_id":peer,"caller_instance_id":local,"receiver_base_url":"https://replacement.example","token":bearer.expose(),"tls_trust":PeerTlsTrust::PlatformRoots}
                     }),
                 ),
             ] {
@@ -7443,10 +7452,10 @@ mod tests {
             State(state),
             Json(ImportPeerConnectionRequest {
                 peer_display_name: "peer".parse().unwrap(),
-                base_url: "https://peer.example".to_string(),
                 enrollment: EnrollmentTransferBundle {
                     receiver_instance_id: InstanceId::new(),
                     caller_instance_id: InstanceId::new(),
+                    receiver_base_url: "https://peer.example".to_string(),
                     token: format!("phx_peer_{}", "a".repeat(43)),
                     tls_trust: PeerTlsTrust::PlatformRoots,
                 },
@@ -7455,6 +7464,119 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn issued_bundle_defines_imported_peer_origin_without_separate_input() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+
+        let receiver =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let caller =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let caller_id = caller.db.instance_id().await.unwrap();
+        let receiver_id = receiver.db.instance_id().await.unwrap();
+        let owner = |path: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", gate::TEST_OWNER_PASSWORD),
+                )
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let receiver_app = crate::api::handlers::create_router(receiver);
+        for invalid in ["http://receiver.example", "https://receiver.example/path"] {
+            let rejected = receiver_app
+                .clone()
+                .oneshot(owner(
+                    "/api/federation/enrollments",
+                    serde_json::json!({
+                        "caller_instance_id": caller_id,
+                        "caller_display_name": "caller",
+                        "receiver_base_url": invalid,
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                rejected.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{invalid}"
+            );
+        }
+        let issued = receiver_app
+            .oneshot(owner(
+                "/api/federation/enrollments",
+                serde_json::json!({
+                    "caller_instance_id": caller_id,
+                    "caller_display_name": "caller",
+                    "receiver_base_url": "https://receiver.example:8443",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(issued.status(), StatusCode::CREATED);
+        let bundle: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(issued.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bundle["receiver_base_url"],
+            "https://receiver.example:8443/"
+        );
+
+        let caller_app = crate::api::handlers::create_router(caller.clone());
+        let with_separate_origin = caller_app
+            .clone()
+            .oneshot(owner(
+                "/api/federation/peers/import",
+                serde_json::json!({
+                    "peer_display_name": "receiver",
+                    "base_url": "https://typo.example",
+                    "enrollment": bundle,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            with_separate_origin.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(caller
+            .db
+            .federation_peer_connection(receiver_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let imported = caller_app
+            .oneshot(owner(
+                "/api/federation/peers/import",
+                serde_json::json!({ "peer_display_name": "receiver", "enrollment": bundle }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::OK);
+        let saved = caller
+            .db
+            .federation_peer_connection(receiver_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.base_url,
+            "https://receiver.example:8443"
+                .parse::<PeerBaseUrl>()
+                .unwrap()
+        );
     }
 
     #[tokio::test]

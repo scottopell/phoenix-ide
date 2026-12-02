@@ -17691,10 +17691,10 @@ mod lifecycle_handler_tests {
         let local = state.db.instance_id().await.unwrap();
         let body = serde_json::json!({
             "peer_display_name": "peer",
-            "base_url": "https://peer.example",
             "enrollment": {
                 "receiver_instance_id": InstanceId::new(),
                 "caller_instance_id": local,
+                "receiver_base_url": "https://peer.example",
                 "token": format!("phx_peer_{}", "a".repeat(43)),
                 "tls_trust": { "kind": "platform_roots" },
             }
@@ -17766,10 +17766,10 @@ mod lifecycle_handler_tests {
             );
             let body = serde_json::json!({
                 "peer_display_name": "peer",
-                "base_url": "https://peer.example",
                 "enrollment": {
                     "receiver_instance_id": peer,
                     "caller_instance_id": local,
+                    "receiver_base_url": "https://peer.example",
                     "token": format!("phx_peer_{}", "a".repeat(43)),
                     "tls_trust": {
                         "kind": "private_ca",
@@ -18032,7 +18032,8 @@ mod lifecycle_handler_tests {
         let caller = phoenix_core::domain::instance_identity::InstanceId::new();
         let request_body = serde_json::json!({
             "caller_instance_id": caller,
-            "caller_display_name": "peer"
+            "caller_display_name": "peer",
+            "receiver_base_url": "https://receiver.example"
         })
         .to_string();
 

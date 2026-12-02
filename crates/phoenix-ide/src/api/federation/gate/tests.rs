@@ -26,6 +26,7 @@ fn owner_requests() -> Vec<(&'static str, String, Option<serde_json::Value>)> {
             Some(serde_json::json!({
                 "caller_instance_id": instance,
                 "caller_display_name": "caller",
+                "receiver_base_url": "https://receiver.example",
             })),
         ),
         (
@@ -139,6 +140,7 @@ async fn owner_federation_routes_require_owner_auth_and_serve_with_password() {
         Some(&serde_json::json!({
             "caller_instance_id": InstanceId::new(),
             "caller_display_name": "caller",
+            "receiver_base_url": "https://receiver.example",
         })),
     )
     .await;
