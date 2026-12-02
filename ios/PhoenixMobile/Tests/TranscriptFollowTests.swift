@@ -245,6 +245,25 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertLessThan(below(view), -30, "the next reply keeps the short queue in view")
     }
 
+    /// A smaller view, by rotation or the keyboard, follows the reply's end while the
+    /// queue takes more than half of it, and the end again once the view is larger.
+    func testAViewThatBecomesSmallerAndLargerAgainSwitchesBack() async throws {
+        let session = session()
+        await queue(session, 3)
+        let model = Model("Start.")
+        let view = try transcript(model, session)
+        grow(model, 2)
+        XCTAssertLessThan(below(view), -30, "the queue in view")
+        model.height = 260
+        settle()
+        grow(model, 3)
+        XCTAssertEqual(below(view), 0, accuracy: 25, "too small for the queue: the reply's end")
+        model.height = 500
+        settle()
+        grow(model, 3)
+        XCTAssertLessThan(below(view), -30, "large again: the queue in view")
+    }
+
     func testFollowingTheEndIsUpToHalfTheView() {
         typealias View = ConversationTranscriptView
         XCTAssertTrue(View.followsEnd(.init(queue: 0, viewport: 500)))
