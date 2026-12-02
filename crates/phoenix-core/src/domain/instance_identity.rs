@@ -344,32 +344,29 @@ fn is_peer_bearer_byte(byte: u8) -> bool {
 /// detected.
 #[must_use]
 pub fn redact_peer_bearer_credentials(text: &str) -> std::borrow::Cow<'_, str> {
-    let shape_len = PEER_BEARER_PREFIX.len() + PEER_BEARER_ENCODED_LEN;
-    let bytes = text.as_bytes();
-    let mut redacted: Option<String> = None;
-    let mut copied = 0;
-    let mut search = 0;
-    while let Some(offset) = text[search..].find(PEER_BEARER_PREFIX) {
-        let start = search + offset;
-        let encoded = start + PEER_BEARER_PREFIX.len();
-        let end = start + shape_len;
-        if end <= bytes.len() && bytes[encoded..end].iter().copied().all(is_peer_bearer_byte) {
-            let out = redacted.get_or_insert_with(|| String::with_capacity(text.len()));
-            out.push_str(&text[copied..start]);
-            out.push_str(PEER_BEARER_REDACTION);
-            copied = end;
-            search = end;
+    let mut redacted = String::new();
+    let mut changed = false;
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(PEER_BEARER_PREFIX) {
+        redacted.push_str(before);
+        let encoded = after
+            .as_bytes()
+            .get(..PEER_BEARER_ENCODED_LEN)
+            .filter(|encoded| encoded.iter().copied().all(is_peer_bearer_byte));
+        if encoded.is_some() {
+            redacted.push_str(PEER_BEARER_REDACTION);
+            rest = after.get(PEER_BEARER_ENCODED_LEN..).unwrap_or_default();
+            changed = true;
         } else {
-            search = encoded;
+            redacted.push_str(PEER_BEARER_PREFIX);
+            rest = after;
         }
     }
-    match redacted {
-        Some(mut out) => {
-            out.push_str(&text[copied..]);
-            std::borrow::Cow::Owned(out)
-        }
-        None => std::borrow::Cow::Borrowed(text),
+    if !changed {
+        return std::borrow::Cow::Borrowed(text);
     }
+    redacted.push_str(rest);
+    std::borrow::Cow::Owned(redacted)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -777,7 +774,10 @@ mod tests {
     #[test]
     fn peer_bearer_redaction_replaces_every_complete_shape() {
         let token = format!("phx_peer_{}", "a".repeat(43));
-        let other = format!("phx_peer_{}", "Z9-_".repeat(11)[..43].to_owned());
+        let other = format!(
+            "phx_peer_{}",
+            "Z9-_".repeat(11).chars().take(43).collect::<String>()
+        );
         let text = format!("a {token} b{other}c phx_peer_short {token}x");
         assert_eq!(
             redact_peer_bearer_credentials(&text),
