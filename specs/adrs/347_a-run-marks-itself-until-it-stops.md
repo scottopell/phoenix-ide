@@ -35,8 +35,8 @@ ends. Addresses are read from the unwinder into a fixed array; names come from
   to run while dying.
 - **Neutral:** a stop that a service manager ends by force is common, because a shutdown may
   take longer than it allows. The signal handler records that a stop was requested, so such
-  an end is shown as a stop that did not finish, not as an unclean one. A run that crashes
-  while it stops is shown the same way.
+  an end is shown as a stop that did not finish, not as an unclean one. A panic, an abort
+  or a fatal exit marks the run as failed, which a stop request does not soften.
 - **Negative:** in a released macOS executable the addresses can be named only with a symbol
   file of the same link, which is not kept.
 - **Negative:** the stop signals keep a handler of this process below the runtime's own.

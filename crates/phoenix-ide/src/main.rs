@@ -103,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = &result {
                 match server_failure_disposition(error.as_ref()) {
                     ServerFailureDisposition::ExitFatalLocalAuthority => {
+                        phoenix_ide::mark_run_failed();
                         exit_after_fatal_record(phoenix_ide::finish_fatal_record, |code| {
                             std::process::exit(code)
                         });

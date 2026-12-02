@@ -309,6 +309,42 @@ fn a_requested_stop_that_overruns_is_told_apart_from_an_unclean_end() {
 }
 
 #[test]
+fn a_server_that_aborts_while_it_stops_is_an_unclean_end() {
+    let home = Home::new();
+    let port = free_port();
+    let first = Server::spawn(home.command(port)).listening();
+    let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    held.set_read_timeout(Some(BOUND)).unwrap();
+    held.write_all(
+        b"POST /api/conversations/new HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+          Content-Type: application/json\r\nContent-Length: 100\r\n\
+          Expect: 100-continue\r\n\r\n",
+    )
+    .unwrap();
+    let mut reply = [0_u8; 12];
+    held.read_exact(&mut reply).unwrap();
+    first.signal(Signal::SIGTERM);
+    let deadline = Instant::now() + BOUND;
+    while !home.marker_text().starts_with('S') {
+        assert!(Instant::now() < deadline, "the stop was not recorded");
+        std::thread::yield_now();
+    }
+    let (status, _) = {
+        first.signal(Signal::SIGABRT);
+        first.ended()
+    };
+    assert_eq!(status.signal(), Some(Signal::SIGABRT as i32));
+    assert!(
+        home.marker_text().starts_with('F'),
+        "{}",
+        home.marker_text()
+    );
+    let second = home.start().listening();
+    assert!(second.said(UNCLEAN));
+    assert!(!second.said("did not finish in time"));
+}
+
+#[test]
 fn a_server_that_fails_to_start_is_an_unclean_end() {
     let home = Home::new();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

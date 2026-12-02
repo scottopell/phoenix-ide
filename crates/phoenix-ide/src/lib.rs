@@ -35,6 +35,7 @@ mod reminder_service;
 mod resolution_root;
 mod resource_authority;
 pub use pool_flight_record::finish_fatal_record;
+pub use run_marker::failed as mark_run_failed;
 mod resource_flight_recorder;
 mod run_marker;
 mod runtime;

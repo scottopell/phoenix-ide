@@ -538,7 +538,7 @@ AND SHALL empty that mark only when a shutdown has finished, or when a stop sign
 
 WHEN a server starts and finds the mark of a run that is no longer running
 THE SYSTEM SHALL, before it changes the mark, log one line and show, with the deployment observations until Phoenix starts after a clean end, the version, commit, process and start time of that run, its last recorded sign of life, whether the host restarted since, and the paths of diagnostics dated between that run's start and this one
-AND SHALL tell a run that was asked to stop and ended before its shutdown finished from one that nothing asked to stop, and warn only of the second
+AND SHALL tell a run that was asked to stop and ended before its shutdown finished, without failing, from one that nothing asked to stop or that panicked, aborted or exited fatally, and warn only of the second
 AND SHALL report an unclean end without those details when the mark cannot be understood.
 
 WHEN a stop signal arrives

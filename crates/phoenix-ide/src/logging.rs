@@ -61,6 +61,7 @@ pub(crate) fn install_fatal_diagnostic_hook() {
     process_log_config();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        crate::run_marker::failed();
         let trace = TRACE
             .try_with(std::cell::Cell::take)
             .ok()

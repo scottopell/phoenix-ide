@@ -23,6 +23,8 @@ const MAX_BYTES: u64 = 4 * 1024;
 const MAX_EVIDENCE: usize = 8;
 const RUNNING: u8 = b'R';
 const STOPPING: u8 = b'S';
+/// It failed: a panic, an abort or a fatal exit, which a stop request does not soften.
+const FAILED: u8 = b'F';
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Marker {
@@ -80,6 +82,8 @@ static MARKER: Mutex<Option<File>> = Mutex::new(None);
 static PREVIOUS: OnceLock<UnfinishedPreviousRun> = OnceLock::new();
 /// The marker, for the signal handler. Its file is never closed.
 static DESCRIPTOR: AtomicI32 = AtomicI32::new(-1);
+/// Once set, a stop request no longer changes the marker's state.
+static HAS_FAILED: AtomicBool = AtomicBool::new(false);
 /// Whether stop signals now run the shutdown that clears the marker.
 static AWAITED: AtomicBool = AtomicBool::new(false);
 
@@ -138,7 +142,20 @@ pub(crate) fn touch() {
 /// A stop was requested. The signal handler has said so already, except for a
 /// signal whose handler was not ours to replace.
 pub(crate) fn stop_requested() {
-    mark(DESCRIPTOR.load(Ordering::SeqCst), STOPPING);
+    mark_stopping(DESCRIPTOR.load(Ordering::SeqCst));
+}
+
+fn mark_stopping(descriptor: libc::c_int) {
+    if !HAS_FAILED.load(Ordering::SeqCst) {
+        mark(descriptor, STOPPING);
+    }
+}
+
+/// This run failed. Called on a panic, before a fatal exit, and on an abort;
+/// async-signal-safe.
+pub fn failed() {
+    HAS_FAILED.store(true, Ordering::SeqCst);
+    mark(DESCRIPTOR.load(Ordering::SeqCst), FAILED);
 }
 
 fn mark(descriptor: libc::c_int, state: u8) {
@@ -319,21 +336,35 @@ const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHU
 /// process that is then killed could no longer do.
 fn catch_stop_signals() {
     for signal in STOP_SIGNALS {
-        // SAFETY: the handler only makes async-signal-safe calls. A signal that was
-        // ignored when this process began stays ignored.
-        unsafe {
-            let mut before: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(signal, std::ptr::null(), &raw mut before) != 0
-                || before.sa_sigaction != libc::SIG_DFL
-            {
-                continue;
-            }
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_stop as extern "C" fn(libc::c_int) as usize;
-            action.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&raw mut action.sa_mask);
-            libc::sigaction(signal, &raw const action, std::ptr::null_mut());
+        install(signal, on_stop);
+    }
+    install(libc::SIGABRT, on_abort);
+}
+
+fn install(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+    // SAFETY: the handlers only make async-signal-safe calls. A signal that was
+    // ignored when this process began stays ignored.
+    unsafe {
+        let mut before: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(signal, std::ptr::null(), &raw mut before) != 0
+            || before.sa_sigaction != libc::SIG_DFL
+        {
+            return;
         }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaction(signal, &raw const action, std::ptr::null_mut());
+    }
+}
+
+extern "C" fn on_abort(signal: libc::c_int) {
+    failed();
+    // SAFETY: async-signal-safe. The default action ends the process as an abort.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
     }
 }
 
@@ -344,7 +375,7 @@ extern "C" fn on_stop(signal: libc::c_int) {
         let errno = errno_location();
         let before = *errno;
         if AWAITED.load(Ordering::SeqCst) {
-            mark(DESCRIPTOR.load(Ordering::SeqCst), STOPPING);
+            mark_stopping(DESCRIPTOR.load(Ordering::SeqCst));
         } else {
             let descriptor = DESCRIPTOR.swap(-1, Ordering::SeqCst);
             if descriptor >= 0 {

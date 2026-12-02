@@ -219,6 +219,24 @@ fn ending_child() {
             stop_requested();
             std::process::exit(70);
         }
+        "asked then failed" => {
+            stop_requested();
+            failed();
+            stop_requested();
+            std::process::exit(70);
+        }
+        "asked then panicked" => {
+            crate::logging::install_fatal_diagnostic_hook();
+            stop_requested();
+            let _ = std::thread::spawn(|| panic!("while stopping")).join();
+            stop_requested();
+            std::process::exit(70);
+        }
+        "asked then aborted" => {
+            stop_signals_are_awaited();
+            stop_requested();
+            std::process::abort();
+        }
         "signalled" => {
             stop_signals_are_awaited();
             nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
@@ -252,6 +270,9 @@ fn only_a_finished_shutdown_empties_the_marker() {
         ("touched", false),
         ("asked", false),
         ("signalled", false),
+        ("asked then failed", false),
+        ("asked then panicked", false),
+        ("asked then aborted", false),
         ("asked again", true),
         ("finished", true),
         ("finished and touched", true),
@@ -268,6 +289,8 @@ fn only_a_finished_shutdown_empties_the_marker() {
         assert_eq!(metadata.len() <= 1, clean, "{end}");
         let asked = std::fs::read(dir.path().join(NAME)).unwrap().first() == Some(&STOPPING);
         assert_eq!(asked, matches!(end, "asked" | "signalled"), "{end}");
+        let failed = std::fs::read(dir.path().join(NAME)).unwrap().first() == Some(&FAILED);
+        assert_eq!(failed, end.contains("then"), "{end}");
         assert!(metadata.modified().unwrap() > before, "{end}");
     }
 }
@@ -373,4 +396,15 @@ fn a_previous_run_is_reported_and_kept_when_this_one_cannot_write() {
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("PREVIOUS Some(7)"), "{said}");
     assert_eq!(std::fs::read(dir.path().join(NAME)).unwrap(), left);
+}
+
+#[test]
+fn a_run_that_failed_while_it_stopped_is_an_unclean_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = marker("2026-01-01T00:00:00Z", Some("boot"));
+    let (file, _) = start(dir.path(), None, &now).unwrap();
+    mark(file.as_raw_fd(), FAILED);
+    drop(file);
+    let previous = start(dir.path(), None, &now).unwrap().1.unwrap();
+    assert_eq!(previous.end, UnfinishedRunEnd::Unclean);
 }
