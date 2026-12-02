@@ -291,7 +291,10 @@ struct ConversationTranscriptView: View {
                 seen.bridge.reader = { [weak seen] event in
                     guard let seen else { return }
                     seen.scroll.apply(event)
-                    if seen.scroll.mode == .following, newBelow.wrappedValue { newBelow.wrappedValue = false }
+                    guard seen.scroll.mode == .following else { return }
+                    if newBelow.wrappedValue { newBelow.wrappedValue = false }
+                    // What grew while the reader held the transcript is caught up at once.
+                    if case .readerLetGo = event { seen.keepTail() }
                 }
                 seen.bridge.targetBelow = { [weak seen] in seen?.targetBelow ?? 0 }
                 // Rows are laid out again at another width: rotation, or a window that

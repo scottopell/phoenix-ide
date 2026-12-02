@@ -21,9 +21,12 @@ struct TranscriptScroll: Equatable {
     }
 
     enum Event: Equatable {
-        /// The reader moved the transcript and let go of it, or moved it without a
-        /// gesture. `atTail`: the end of what is followed is near the bottom edge.
+        /// The reader moved the transcript without a gesture. `atTail`: the end of
+        /// what is followed is near the bottom edge.
         case readerSettled(atTail: Bool)
+        /// The reader let go of the transcript and it stopped. A gesture that never
+        /// left the tail keeps following, however far the content grew meanwhile.
+        case readerLetGo(atTail: Bool)
         /// During a gesture, the reader moved the transcript toward earlier content
         /// and the end of what is followed is no longer near the bottom edge.
         case readerLeftTail
@@ -36,10 +39,12 @@ struct TranscriptScroll: Equatable {
 
     mutating func apply(_ event: Event) {
         switch event {
-        case .readerSettled(atTail: true), .shownEnd:
+        case .readerSettled(atTail: true), .readerLetGo(atTail: true), .shownEnd:
             mode = .following
         case .readerSettled(atTail: false), .readerLeftTail:
             mode = .reading
+        case .readerLetGo(atTail: false):
+            break
         }
     }
 
@@ -163,7 +168,7 @@ final class TranscriptScrollBridge: NSObject {
             if view.isDecelerating, !view.isTracking { return self.settle(after: 0.05) }
             self.settling = false
             if view.isTracking { return }
-            self.reader(.readerSettled(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
+            self.reader(.readerLetGo(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
         }
     }
 
