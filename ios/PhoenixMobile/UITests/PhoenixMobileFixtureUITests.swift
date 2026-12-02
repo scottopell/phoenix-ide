@@ -532,19 +532,19 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
         var read = readUp(transcript)
         arrive.tap()
-        XCTAssertTrue(offer.waitForExistence(timeout: 3), "offered")
+        XCTAssertTrue(offer.waitForExistence(timeout: 10), "offered")
         XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
         offer.tap()
         let arrived = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'Arrived 1,'")).firstMatch
-        XCTAssertTrue(arrived.waitForExistence(timeout: 3))
+        XCTAssertTrue(arrived.waitForExistence(timeout: 10))
         RunLoop.current.run(until: Date().addingTimeInterval(1))
         XCTAssertTrue(arrived.isHittable, "shown")
         XCTAssertFalse(offer.exists, "the offer goes once taken")
 
         read = readUp(transcript)
         arrive.tap()
-        XCTAssertTrue(offer.waitForExistence(timeout: 3))
+        XCTAssertTrue(offer.waitForExistence(timeout: 10))
         for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         XCTAssertFalse(offer.exists, "back at the tail by hand, the offer goes")

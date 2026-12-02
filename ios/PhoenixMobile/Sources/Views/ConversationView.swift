@@ -194,15 +194,15 @@ struct ConversationTranscriptView: View {
             if !withQueue, let replyEnd { bridge.below(contentY: replyEnd) } else { bridge.endBelow }
         }
 
-        func show(_ target: TranscriptScroll.Target) {
+        func show(_ target: TranscriptScroll.Target, animated: Bool = false) {
             guard let proxy else { return }
-            bridge.own { proxy.scrollTo(target == .end ? "bottom" : "streaming", anchor: .bottom) }
+            bridge.own(animated: animated) { proxy.scrollTo(target == .end ? "bottom" : "streaming", anchor: .bottom) }
         }
 
         /// The transcript's end, by this transcript: the reader follows it from here.
-        func showEnd() {
+        func showEnd(animated: Bool = false) {
             scroll.apply(.shownEnd)
-            show(.end)
+            show(.end, animated: animated)
         }
 
         func keepTail() {
@@ -215,6 +215,8 @@ struct ConversationTranscriptView: View {
     }
 
     private static let spacing: CGFloat = 10
+    /// The "New messages" control's height with the space below it.
+    private static let offerHeight: CGFloat = 52
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -257,12 +259,12 @@ struct ConversationTranscriptView: View {
                 if newBelow {
                     Button {
                         newBelow = false
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { seen.showEnd() }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { seen.showEnd(animated: !reduceMotion) }
                     } label: {
                         Label("New messages", systemImage: "arrow.down")
                             .font(.footnote.weight(.semibold))
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
+                            .frame(minHeight: Self.offerHeight - 8)
                             .background(.regularMaterial, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -271,6 +273,8 @@ struct ConversationTranscriptView: View {
                     .accessibilityIdentifier("transcript.newMessages")
                 }
             }
+            // Room for the control below the last entry, so that it covers nothing.
+            .contentMargins(.bottom, newBelow ? Self.offerHeight : 0, for: .scrollContent)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: newBelow)
             .onChange(of: newBelow) { _, shown in
                 if shown { AccessibilityNotification.Announcement("New messages below").post() }
@@ -325,7 +329,9 @@ struct ConversationTranscriptView: View {
     /// A reply or a message arrived: a follower is shown it, a reader is told of it.
     private func arrived(animated: Bool) {
         if seen.scroll.mode == .following {
-            withAnimation(animated && !reduceMotion ? .easeOut(duration: 0.2) : nil) { seen.showEnd() }
+            // Not animated under the reader's finger.
+            let animates = animated && !reduceMotion && !seen.bridge.isTracking
+            withAnimation(animates ? .easeOut(duration: 0.2) : nil) { seen.showEnd(animated: animates) }
         } else {
             newBelow = true
         }
