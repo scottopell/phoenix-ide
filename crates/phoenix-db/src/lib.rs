@@ -133,7 +133,8 @@ use phoenix_core::work_scope::{
 };
 
 pub use coordinator_query::{
-    execute_coordinator_query, CoordinatorQueryError, CoordinatorQueryResult,
+    execute_coordinator_query, execute_coordinator_query_for, CoordinatorQueryAudience,
+    CoordinatorQueryError, CoordinatorQueryResult,
 };
 pub(crate) use git_repository_reconciliation::{
     DormantGitRepositoryCatchupOutcome, DormantGitRepositoryCatchupPermit,
@@ -3548,9 +3549,23 @@ impl Database {
         &self,
         sql: &str,
     ) -> Result<CoordinatorQueryResult, CoordinatorQueryError> {
+        self.coordinator_query_for(sql, CoordinatorQueryAudience::Local)
+            .await
+    }
+
+    /// Execute one bounded agent SQL read for `audience`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a policy, budget, path, or `SQLite` execution error.
+    pub async fn coordinator_query_for(
+        &self,
+        sql: &str,
+        audience: CoordinatorQueryAudience,
+    ) -> Result<CoordinatorQueryResult, CoordinatorQueryError> {
         let path = self.path.clone();
         let sql = sql.to_string();
-        tokio::task::spawn_blocking(move || execute_coordinator_query(&path, &sql))
+        tokio::task::spawn_blocking(move || execute_coordinator_query_for(&path, &sql, audience))
             .await
             .map_err(|_| CoordinatorQueryError::WorkerFailed)?
     }
@@ -19077,6 +19092,66 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(identities, vec![first_id.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn peer_coordinator_query_denies_peer_notes_that_local_queries_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("peer-notes-policy.sqlite");
+        let db = Database::open_migrated_for_test(db_path.to_str().unwrap())
+            .await
+            .unwrap();
+        db.save_federation_peer_connection(
+            InstanceId::new(),
+            &"third".parse().unwrap(),
+            &"https://third.example".parse().unwrap(),
+            &phoenix_core::domain::instance_identity::PeerBearerCredential::parse(format!(
+                "phx_peer_{}",
+                "t".repeat(43)
+            ))
+            .unwrap(),
+            &phoenix_core::domain::instance_identity::PeerTlsTrust::PlatformRoots,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE federation_peer_connections SET notes = 'private owner note'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let local = db
+            .coordinator_query("SELECT notes FROM federation_peer_connections")
+            .await
+            .unwrap();
+        assert!(matches!(
+            local.rows.as_slice(),
+            [row] if matches!(
+                row.as_slice(),
+                [coordinator_query::CoordinatorCell::Text(note)] if note == "private owner note"
+            )
+        ));
+        for sql in [
+            "SELECT notes FROM federation_peer_connections",
+            "SELECT * FROM federation_peer_connections",
+            "SELECT (SELECT notes FROM federation_peer_connections) AS nested",
+        ] {
+            assert!(
+                matches!(
+                    db.coordinator_query_for(sql, CoordinatorQueryAudience::Peer)
+                        .await,
+                    Err(CoordinatorQueryError::Denied(_))
+                ),
+                "{sql}"
+            );
+        }
+        let host = db
+            .coordinator_query_for(
+                "SELECT peer_display_name FROM federation_peer_connections",
+                CoordinatorQueryAudience::Peer,
+            )
+            .await
+            .unwrap();
+        assert_eq!(host.rows.len(), 1);
     }
 
     #[tokio::test]

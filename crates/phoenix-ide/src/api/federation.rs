@@ -3031,7 +3031,10 @@ async fn read_conversation_with_limits(
             requested: request.target,
             cursor: request.cursor,
             next_cursor: page.next_cursor,
-            content: page.content,
+            content: phoenix_core::domain::instance_identity::redact_peer_bearer_credentials(
+                &page.content,
+            )
+            .into_owned(),
         })
         .into_response(),
         Ok(Err(error)) => bounded_read_error_response(error),
@@ -3218,8 +3221,12 @@ async fn query_database_with_admission(
         state.message_retriever.clone(),
     );
     let sql = request.sql;
-    match spawn_with_admission_permit(permit, async move { service.query_database(&sql).await })
-        .await
+    match spawn_with_admission_permit(permit, async move {
+        service
+            .query_database(&sql, phoenix_db::CoordinatorQueryAudience::Peer)
+            .await
+    })
+    .await
     {
         Ok(Ok(result)) => Json(RemoteQueryDatabaseResponse {
             destination_instance_id,
@@ -6623,6 +6630,59 @@ mod tests {
         assert_eq!(pinned.requested, exact_t1());
         assert!(pinned.content.contains("transition T1 message"));
         assert!(!pinned.content.contains("successor-only-marker"));
+    }
+
+    #[tokio::test]
+    async fn remote_read_redacts_peer_bearer_shapes() {
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        state
+            .db
+            .create_conversation("redaction-source", "redaction", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let leaked = format!("phx_peer_{}", "L".repeat(43));
+        state
+            .db
+            .add_message(
+                "redaction-message",
+                "redaction-source",
+                &crate::db::MessageContent::user(format!("bearer is {leaked} ok")),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let caller = InstanceId::new();
+        let bearer = format!("phx_peer_{}", "c".repeat(43));
+        state
+            .db
+            .replace_federation_enrollment(
+                caller,
+                &"caller".parse().unwrap(),
+                &FederationCredentialVerifier::from_bearer(bearer.as_bytes()),
+            )
+            .await
+            .unwrap();
+        let destination = state.db.instance_id().await.unwrap();
+        let app = crate::api::handlers::create_router(state);
+        let read = peer_read_conversation(
+            &app,
+            &bearer,
+            destination,
+            RemoteConversationTarget::ExactTranscript {
+                transcript_id: "redaction-source".to_string(),
+                message_id: None,
+            },
+            0,
+        )
+        .await;
+        let read = decode_successful_remote_read(read).await;
+        assert!(!read.content.contains(&leaked), "{}", read.content);
+        assert!(read.content.contains(&format!(
+            "bearer is {} ok",
+            phoenix_core::domain::instance_identity::PEER_BEARER_REDACTION
+        )));
     }
 
     fn automatic_continuation_response(

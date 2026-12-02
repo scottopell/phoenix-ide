@@ -1102,9 +1102,10 @@ impl GlobalReadService {
     pub(crate) async fn query_database(
         &self,
         sql: &str,
+        audience: phoenix_db::CoordinatorQueryAudience,
     ) -> Result<phoenix_db::CoordinatorQueryResult, String> {
         self.db
-            .coordinator_query(sql)
+            .coordinator_query_for(sql, audience)
             .await
             .map_err(|error| error.to_string())
     }

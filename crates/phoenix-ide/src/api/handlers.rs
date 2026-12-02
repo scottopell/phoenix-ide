@@ -17906,6 +17906,61 @@ mod lifecycle_handler_tests {
     }
 
     #[tokio::test]
+    async fn peer_query_database_redacts_peer_bearers() {
+        use axum::body::to_bytes;
+        use phoenix_core::domain::instance_identity::{
+            FederationCredentialVerifier, InstanceId, PEER_BEARER_REDACTION,
+        };
+        use tower::ServiceExt as _;
+
+        let mut state = make_test_state().await;
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(
+                "owner-password".to_string(),
+            )
+            .unwrap(),
+        );
+        let destination = state.db.instance_id().await.unwrap();
+        let caller = InstanceId::new();
+        let token = format!("phx_peer_{}", "a".repeat(43));
+        state
+            .db
+            .replace_federation_enrollment(
+                caller,
+                &"peer".parse().unwrap(),
+                &FederationCredentialVerifier::from_bearer(token.as_bytes()),
+            )
+            .await
+            .unwrap();
+        let leaked = format!("phx_peer_{}", "L".repeat(43));
+        let query = |sql: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/federation/peer/query-database")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "destination_instance_id": destination, "sql": sql })
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+
+        let redacted = create_router(state)
+            .oneshot(query(format!("SELECT 'printed {leaked} here' AS output")))
+            .await
+            .unwrap();
+        assert_eq!(redacted.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(redacted.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            body["result"]["rows"][0][0]["value"],
+            format!("printed {PEER_BEARER_REDACTION} here")
+        );
+    }
+
+    #[tokio::test]
     async fn peer_query_database_bounds_body_before_json_extraction() {
         use tower::ServiceExt as _;
 

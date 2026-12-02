@@ -1399,7 +1399,10 @@ impl instance::RoutedTool for FederatedQueryDatabase {
 }
 
 async fn run_local_query(service: &GlobalReadService, sql: &str) -> ToolOutput {
-    match service.query_database(sql).await {
+    match service
+        .query_database(sql, phoenix_db::CoordinatorQueryAudience::Local)
+        .await
+    {
         Ok(value) => ToolOutput::success(value.model_view().to_string()),
         Err(error) => ToolOutput::error(error),
     }

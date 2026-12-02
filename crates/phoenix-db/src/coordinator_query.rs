@@ -157,7 +157,16 @@ impl From<f64> for CoordinatorReal {
     }
 }
 
+/// Who a query answers for. A peer audience additionally denies peer notes
+/// and redacts peer bearer credential shapes from returned text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorQueryAudience {
+    Local,
+    Peer,
+}
+
 struct AuthorizerState {
+    audience: CoordinatorQueryAudience,
     denied: Option<String>,
 }
 
@@ -170,10 +179,23 @@ struct ProgressState {
 /// # Errors
 ///
 /// Returns a policy, budget, path, or `SQLite` execution error.
-#[allow(clippy::too_many_lines)]
 pub fn execute_coordinator_query(
     path: &str,
     sql: &str,
+) -> Result<CoordinatorQueryResult, CoordinatorQueryError> {
+    execute_coordinator_query_for(path, sql, CoordinatorQueryAudience::Local)
+}
+
+/// Execute one engine-authorized, bounded read statement for `audience`.
+///
+/// # Errors
+///
+/// Returns a policy, budget, path, or `SQLite` execution error.
+#[allow(clippy::too_many_lines)]
+pub fn execute_coordinator_query_for(
+    path: &str,
+    sql: &str,
+    audience: CoordinatorQueryAudience,
 ) -> Result<CoordinatorQueryResult, CoordinatorQueryError> {
     if sql.len() > MAX_SQL_BYTES {
         return Err(CoordinatorQueryError::BudgetExceeded);
@@ -194,7 +216,10 @@ pub fn execute_coordinator_query(
         return Err(CoordinatorQueryError::Sqlite(diagnostic));
     }
     let mut connection = ConnectionGuard(db);
-    let mut authorizer = Box::new(AuthorizerState { denied: None });
+    let mut authorizer = Box::new(AuthorizerState {
+        audience,
+        denied: None,
+    });
     let mut progress = Box::new(ProgressState {
         deadline: started + MAX_DURATION,
     });
@@ -242,7 +267,9 @@ pub fn execute_coordinator_query(
 
     let column_count = unsafe { ffi::sqlite3_column_count(statement.0) };
     let columns = (0..column_count)
-        .map(|index| unsafe { c_string(ffi::sqlite3_column_name(statement.0, index)) })
+        .map(|index| {
+            audience.present(unsafe { c_string(ffi::sqlite3_column_name(statement.0, index)) })
+        })
         .collect::<Vec<_>>();
     let mut rows = Vec::new();
     let mut bytes = columns.iter().map(String::len).sum::<usize>();
@@ -257,7 +284,12 @@ pub fn execute_coordinator_query(
                 }
                 let mut row = Vec::with_capacity(usize::try_from(column_count).unwrap_or_default());
                 for index in 0..column_count {
-                    let cell = read_cell(statement.0, index);
+                    let cell = match read_cell(statement.0, index) {
+                        CoordinatorCell::Text(text) => {
+                            CoordinatorCell::Text(audience.present(text))
+                        }
+                        cell => cell,
+                    };
                     bytes = bytes.saturating_add(cell_size(&cell));
                     if bytes > MAX_BYTES {
                         truncated = true;
@@ -321,7 +353,7 @@ unsafe extern "C" fn authorize(
         ffi::SQLITE_READ => object
             .as_deref()
             .zip(detail.as_deref())
-            .is_some_and(|(table, column)| read_allowed(table, column)),
+            .is_some_and(|(table, column)| state.audience.read_allowed(table, column)),
         ffi::SQLITE_FUNCTION => detail.as_deref().is_some_and(function_allowed),
         _ => false,
     };
@@ -343,6 +375,32 @@ unsafe extern "C" fn authorize(
 unsafe extern "C" fn check_progress(user_data: *mut c_void) -> c_int {
     let state = unsafe { &*user_data.cast::<ProgressState>() };
     i32::from(Instant::now() >= state.deadline)
+}
+
+impl CoordinatorQueryAudience {
+    fn read_allowed(self, table: &str, column: &str) -> bool {
+        read_allowed(table, column)
+            && match self {
+                Self::Local => true,
+                Self::Peer => {
+                    !(table.eq_ignore_ascii_case("federation_peer_connections")
+                        && column.eq_ignore_ascii_case("notes"))
+                }
+            }
+    }
+
+    fn present(self, text: String) -> String {
+        match self {
+            Self::Local => text,
+            Self::Peer => {
+                match phoenix_core::domain::instance_identity::redact_peer_bearer_credentials(&text)
+                {
+                    std::borrow::Cow::Borrowed(_) => text,
+                    std::borrow::Cow::Owned(redacted) => redacted,
+                }
+            }
+        }
+    }
 }
 
 fn read_allowed(table: &str, column: &str) -> bool {
@@ -773,6 +831,36 @@ mod tests {
         assert!(read_allowed("unrelated", "token"));
         assert!(read_allowed("auth_sessions", "created_at"));
         assert!(read_allowed("future_secret_store", "secret"));
+    }
+
+    #[test]
+    fn peer_audience_denies_notes_and_redacts_bearer_shapes() {
+        use CoordinatorQueryAudience::{Local, Peer};
+        assert!(Local.read_allowed("federation_peer_connections", "notes"));
+        assert!(!Peer.read_allowed("federation_peer_connections", "notes"));
+        assert!(!Peer.read_allowed("FEDERATION_PEER_CONNECTIONS", "Notes"));
+        assert!(Peer.read_allowed("federation_peer_connections", "host"));
+        assert!(!Peer.read_allowed("federation_peer_connections", "bearer_credential"));
+
+        let (_dir, path) = fixture();
+        let token = format!("phx_peer_{}", "a".repeat(43));
+        let sql = format!("SELECT 'x {token} y' AS value");
+        let local = execute_coordinator_query_for(path.to_str().unwrap(), &sql, Local).unwrap();
+        let CoordinatorCell::Text(local) = &local.rows[0][0] else {
+            panic!("text cell expected");
+        };
+        assert!(local.contains(&token));
+        let peer = execute_coordinator_query_for(path.to_str().unwrap(), &sql, Peer).unwrap();
+        let CoordinatorCell::Text(peer) = &peer.rows[0][0] else {
+            panic!("text cell expected");
+        };
+        assert_eq!(
+            peer,
+            &format!(
+                "x {} y",
+                phoenix_core::domain::instance_identity::PEER_BEARER_REDACTION
+            )
+        );
     }
 
     #[test]
