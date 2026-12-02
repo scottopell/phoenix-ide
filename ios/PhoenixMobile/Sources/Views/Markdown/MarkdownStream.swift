@@ -6,6 +6,7 @@ import SwiftUI
 final class MarkdownStream {
     private(set) var content: MarkdownContent?
     @ObservationIgnored private var latest = ""
+    @ObservationIgnored private var latestRequest: String?
     @ObservationIgnored private var pending: Timer?
     /// When the next text may be parsed.
     @ObservationIgnored private var due = Date.distantPast
@@ -21,11 +22,12 @@ final class MarkdownStream {
         self.interval = interval
     }
 
-    func update(_ text: String) {
+    func update(_ text: String, request: String? = nil) {
         guard !text.isEmpty else { return cancel() }
-        // A text that does not continue the one shown is another request's.
-        let continues = Self.continues(text, latest)
+        // Another request's text is parsed at once.
+        let continues = Self.continues(text, of: request, latest, of: latestRequest)
         latest = text
+        latestRequest = request
         let wait = due.timeIntervalSinceNow
         guard continues, wait > 0 else { return parse() }
         guard pending == nil else { return }
@@ -51,16 +53,12 @@ final class MarkdownStream {
     /// Keeps what is drawn. `update` goes on from it.
     func pause() { stop() }
 
-    /// Whether `text` goes on from `earlier`, judged by its ends: comparing all of it
-    /// at each token makes a reply cost the square of its length. A wrong yes only
-    /// lets another request's text wait for the next parse.
-    nonisolated static func continues(_ text: String, _ earlier: String) -> Bool {
-        let new = text.utf8, old = earlier.utf8
-        guard new.count >= old.count else { return false }
-        let edge = min(64, old.count)
-        guard new.prefix(edge).elementsEqual(old.prefix(edge)) else { return false }
-        let tail = new.index(new.startIndex, offsetBy: old.count - edge)
-        return new[tail...].prefix(edge).elementsEqual(old.suffix(edge))
+    /// Whether `text` goes on from `earlier`: the same request's text only grows.
+    /// Comparing the texts at each token would make a reply cost the square of its length.
+    nonisolated static func continues(
+        _ text: String, of request: String?, _ earlier: String, of earlierRequest: String?
+    ) -> Bool {
+        request == earlierRequest && text.utf8.count >= earlier.utf8.count
     }
 
     static func parsed(_ text: String) -> MarkdownContent? {
@@ -145,9 +143,9 @@ struct StreamingBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.markdownMessageID, MarkdownExpansion.streamingID(requestID))
-        .onChange(of: text, initial: true) { stream.update(text) }
+        .onChange(of: text, initial: true) { stream.update(text, request: requestID) }
         .onDisappear { stream.pause() }
-        .onAppear { stream.update(text) }
+        .onAppear { stream.update(text, request: requestID) }
         .background(GeometryReader { geometry in
             let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
             let drawn = Drawn(
