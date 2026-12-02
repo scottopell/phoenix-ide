@@ -16,7 +16,6 @@ const SLOW_TRANSACTION: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SqliteOperation {
     ConversationDelete,
-    CreateTaskApprovalHandoff,
     DirectTurnTerminalSettlement,
     FtsReconcileUpsert,
     FtsUpsert,
@@ -27,7 +26,6 @@ impl SqliteOperation {
     const fn as_str(self) -> &'static str {
         match self {
             Self::ConversationDelete => "conversation.delete",
-            Self::CreateTaskApprovalHandoff => "conversation.task_approval_handoff",
             Self::DirectTurnTerminalSettlement => "direct_turn.terminal_settlement",
             Self::FtsReconcileUpsert => "fts.reconcile_upsert",
             Self::FtsUpsert => "fts.upsert",
@@ -923,10 +921,6 @@ mod tests {
             "direct_turn.terminal_settlement"
         );
         assert_eq!(SqliteOperation::FtsUpsert.as_str(), "fts.upsert");
-        assert_eq!(
-            SqliteOperation::CreateTaskApprovalHandoff.as_str(),
-            "conversation.task_approval_handoff"
-        );
         assert_eq!(
             SqliteOperation::UpdateMessageDisplayData.as_str(),
             "message.update_display_data"

@@ -282,24 +282,6 @@ pub(crate) fn run_git_test_command(
     })
 }
 
-/// Like [`run_git`], but returns raw stdout bytes — no trimming, no UTF-8
-/// lossy conversion. Required when the output is file content (e.g.
-/// `git cat-file -p <ref>:<path>`) where trailing whitespace is significant
-/// and binary detection needs the exact bytes.
-pub(crate) fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut cmd = git_command();
-    cmd.args(args).current_dir(cwd);
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to run git {}: {e}", args.join(" ")))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(format!("git {} failed: {stderr}", args.join(" ")))
-    }
-}
-
 /// Like [`run_git`], but layers `extra_env` on top of the signing-disabled
 /// defaults. Used by [`capture_branch_diff`] to redirect index writes via
 /// `GIT_INDEX_FILE` so a read-only diff capture doesn't mutate the worktree's
@@ -483,7 +465,25 @@ pub(crate) fn run_git_capped(
 ///
 /// A bare local `<base>` can be stale.
 pub(crate) fn effective_base_ref(cwd: &Path, base_branch: &str) -> String {
-    crate::git_start::effective_base_ref(cwd, base_branch)
+    if base_branch.starts_with("origin/") || base_branch.starts_with("refs/") {
+        return base_branch.to_string();
+    }
+    let remote = format!("origin/{base_branch}");
+    let remote_exists = run_git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{remote}^{{commit}}"),
+        ],
+    )
+    .is_ok();
+    if remote_exists {
+        remote
+    } else {
+        base_branch.to_string()
+    }
 }
 
 /// Capture of "what this branch has done relative to its base."

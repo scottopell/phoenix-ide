@@ -25,7 +25,6 @@ mod coordinator_watch_delivery;
 mod discovery;
 pub mod drive_turn;
 pub(crate) mod git_ops;
-pub(crate) mod git_start;
 mod mcp_oauth_store;
 mod message_expander;
 mod phx_cli;
@@ -43,7 +42,6 @@ mod send_chat_service;
 mod slack_gateway;
 mod suggest;
 mod system_prompt;
-mod task_listing;
 mod title_generator;
 mod tls;
 

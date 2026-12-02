@@ -207,11 +207,7 @@ pub fn expand(text: &str, root: &ResolutionRoot) -> Result<ExpandedMessage, Expa
     let refs = tokenize_references(text, &['/']);
 
     if let Some(skill_ref) = refs.first() {
-        // `skills_view` materializes a branch's committed `SKILL.md` files for a
-        // GitTree root; keep it alive through `invoke_skill`, which reads them
-        // back from the same paths.
-        let skills_view = root.skills_view();
-        let skills = discover_skills(&skills_view.dir);
+        let skills = discover_skills(root.dir());
         if skills.iter().any(|skill| {
             skill.name == skill_ref.token
                 && skill.audience == crate::skills::SkillAudience::Conversation
