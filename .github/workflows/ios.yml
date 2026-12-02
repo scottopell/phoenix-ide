@@ -45,8 +45,11 @@ concurrency:
 jobs:
   test:
     name: build + unit/fixture tests (simulator)
-    runs-on: macos-15
+    # The toolchain TestFlight builds ship from (ios-testflight.yml).
+    runs-on: macos-26
     timeout-minutes: 50
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     defaults:
       run:
         working-directory: ios/PhoenixMobile
@@ -69,18 +72,28 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Pick an available iPhone simulator
+      # The runtime of Xcode's own simulator SDK, chosen as `ios_release.py test` does.
+      - name: Create a simulator of the SDK's iOS version
         id: sim
+        working-directory: .
         run: |
-          DEVICE=$(xcrun simctl list devices available -j \
-            | jq -r '[.devices[] | .[] | .name | select(startswith("iPhone"))] | first // empty')
-          if [ -z "$DEVICE" ]; then
-            echo "No available iPhone simulator found" >&2
-            xcrun simctl list devices >&2
-            exit 1
-          fi
-          echo "Using simulator: $DEVICE"
-          echo "device=$DEVICE" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          xcodebuild -version
+          xcrun simctl list runtimes
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          read -r runtime phone < <(python3 - "$sdk" <<'PY'
+          import importlib.util, json, subprocess, sys
+          spec = importlib.util.spec_from_file_location("ios_release", "scripts/ios_release.py")
+          release = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(release)
+          listing = json.loads(subprocess.run(["xcrun", "simctl", "list", "-j", "runtimes"],
+                                              check=True, capture_output=True, text=True).stdout)
+          print(*release.simulator_runtime(listing, sys.argv[1]))
+          PY
+          )
+          device=$(xcrun simctl create phoenix-ci "$phone" "$runtime")
+          echo "Using $phone on $runtime (SDK $sdk): $device"
+          echo "device=$device" >> "$GITHUB_OUTPUT"
 
       - name: Build for a device
         run: |
@@ -98,7 +111,7 @@ jobs:
           xcodebuild test \
             -project PhoenixMobile.xcodeproj \
             -scheme PhoenixMobile \
-            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.device }}" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.device }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY=""
 
@@ -108,7 +121,7 @@ jobs:
           xcodebuild test \
             -project PhoenixMobile.xcodeproj \
             -scheme PhoenixMobileFixtures \
-            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.device }}" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.device }}" \
             -resultBundlePath PhoenixMobileFixtures.xcresult \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY=""
@@ -122,10 +135,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Last, so that a Release-only problem never hides a test result. Uploads need
-      # the iOS 26 SDK, which this image's default Xcode does not have.
+      # Last, so that a Release-only problem never hides a test result.
       - name: Archive Release unsigned and check that it can ship
         working-directory: .
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
         run: python3 scripts/ios_release.py archive "$RUNNER_TEMP/PhoenixMobile.xcarchive"

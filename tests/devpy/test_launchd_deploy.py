@@ -8,7 +8,9 @@ import io
 import json
 import os
 import plistlib
+import re
 import shutil
+import types
 import subprocess
 import sys
 import tempfile
@@ -975,7 +977,7 @@ class PreparationTests(unittest.TestCase):
             field.name: field.default
             for field in helper.dataclasses.fields(helper.Manifest)
         }
-        self.assertEqual(30.0, defaults["transition_timeout_secs"])
+        self.assertEqual(60.0, defaults["transition_timeout_secs"])
         self.assertEqual(120.0, defaults["health_timeout_secs"])
         self.assertEqual(
             defaults["transition_timeout_secs"],
@@ -986,7 +988,7 @@ class PreparationTests(unittest.TestCase):
             self.dev.LAUNCHD_HEALTH_TIMEOUT_SECS,
         )
         self.assertEqual(
-            390.0,
+            510.0,
             4 * self.dev.LAUNCHD_TRANSITION_TIMEOUT_SECS
             + 2 * self.dev.LAUNCHD_HEALTH_TIMEOUT_SECS
             + self.dev.LAUNCHD_STALE_HANDOFF_ALLOWANCE_SECS,
@@ -1173,6 +1175,57 @@ class PreparationTests(unittest.TestCase):
 
 
 
+
+    def test_service_managers_allow_shutdown_its_drain_and_helpers_outwait_them(self):
+        plist = plistlib.loads(self.dev.generate_launchd_plist("1.0.0", path_override="/usr/bin").encode())
+        self.assertEqual(45, plist["ExitTimeOut"])
+        self.assertEqual(45, self.dev.SERVICE_STOP_TIMEOUT_SECS)
+        unit = self.dev.generate_systemd_service(self.dev.SystemdConfig(user="phoenix", db_path="/db", install_dir="/opt/phoenix", port=8031), "1.0.0")
+        self.assertIn("\nTimeoutStopSec=45\n", unit)
+        systemd = load(ROOT / "scripts/systemd_deploy_helper.py", "systemd_helper_stop_window_test")
+        restart = load(ROOT / "scripts/launchd_restart_helper.py", "launchd_restart_stop_window_test")
+        defaults = lambda module: {field.name: field.default for field in module.dataclasses.fields(module.Manifest)}
+        for waits in (
+            self.dev.LAUNCHD_TRANSITION_TIMEOUT_SECS,
+            self.dev.LAUNCHD_RESTART_SHUTDOWN_TIMEOUT_SECS,
+            defaults(helper)["transition_timeout_secs"],
+            defaults(systemd)["transition_timeout_secs"],
+            defaults(restart)["shutdown_timeout_secs"],
+        ):
+            self.assertGreaterEqual(waits, self.dev.SERVICE_STOP_TIMEOUT_SECS + 15)
+
+    def test_shutdown_fits_in_the_stop_window(self):
+        def seconds(path, pattern):
+            found = re.findall(pattern, (ROOT / path).read_text())
+            self.assertEqual(1, len(found), (path, pattern))
+            return int(found[0])
+
+        budget = (
+            seconds("crates/phoenix-ide/src/tls.rs",
+                    r"const SHUTDOWN_GRACE: Duration = Duration::from_secs\((\d+)\);")
+            + seconds("crates/phoenix-tools/src/bash/reaper.rs",
+                      r"pub const SHUTDOWN_KILL_GRACE_SECONDS: u64 = (\d+);")
+            + seconds("crates/phoenix-ide/src/lib.rs",
+                      r"tokio::time::timeout\(\s*std::time::Duration::from_secs\((\d+)\),\s*"
+                      r"runtime_for_fatal\.browser_sessions\(\)\.shutdown_all\(\)")
+            + seconds("crates/phoenix-ide/src/logging.rs",
+                      r"provider\.shutdown_with_timeout\(Duration::from_secs\((\d+)\)\)")
+        )
+        self.assertEqual(38, budget)
+        self.assertLessEqual(budget, self.dev.SERVICE_STOP_TIMEOUT_SECS)
+
+    def test_bootout_may_take_the_whole_stop_window(self):
+        calls = []
+
+        def run(command, **options):
+            calls.append((command, options.get("timeout")))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        manifest = types.SimpleNamespace(uid=501, label="com.phoenix-ide.server", transition_timeout_secs=60.0)
+        launchctl = helper.Launchctl(manifest, run=run)
+        with mock.patch.object(launchctl, "inspect", side_effect=[("running", 7), ("not_loaded", None)]):
+            launchctl.stop()
+        self.assertEqual([(["launchctl", "bootout", launchctl.target], 60.0)], calls)
 
     def test_socket_activation_shape_is_preserved(self):
         plist = self.dev.generate_launchd_plist("1.0.0", path_override="/usr/bin")

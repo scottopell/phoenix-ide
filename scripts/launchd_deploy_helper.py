@@ -26,7 +26,7 @@ from typing import Callable
 
 HANDOFF_PROTOCOL_VERSION = 4
 DEPLOY_HELPER_LABEL_PREFIX = "com.phoenix-ide.deploy"
-DEFAULT_TRANSITION_TIMEOUT_SECS = 30.0
+DEFAULT_TRANSITION_TIMEOUT_SECS = 60.0
 DEFAULT_HEALTH_TIMEOUT_SECS = 120.0
 MIGRATION_TIMEOUT_SECS = 600
 FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -313,7 +313,8 @@ class Launchctl:
         if state != "not_loaded":
             if expected_pid is not None and old_pid != expected_pid:
                 raise ActivationError(f"recovery target changed before bootout: {state} pid={old_pid}")
-            result = self.run(["launchctl", "bootout", self.target], capture_output=True, text=True, timeout=10)
+            result = self.run(["launchctl", "bootout", self.target], capture_output=True, text=True,
+                              timeout=self.manifest.transition_timeout_secs)
             if result.returncode != 0:
                 raise ActivationError(f"launchctl bootout failed with exit {result.returncode}")
             self.wait(lambda state, pid: state == "not_loaded" and pid is None,
@@ -527,7 +528,8 @@ def stop_captured_predecessor(launchctl: "Launchctl", observed: tuple[str, int |
         raise ActivationError(f"service changed before stop: captured={observed}, observed={(state, pid)}")
     if state == "not_loaded":
         return False
-    result = launchctl.run(["launchctl", "bootout", launchctl.target], capture_output=True, text=True, timeout=10)
+    result = launchctl.run(["launchctl", "bootout", launchctl.target], capture_output=True, text=True,
+                            timeout=launchctl.manifest.transition_timeout_secs)
     if result.returncode != 0:
         raise ActivationError(f"launchctl bootout failed with exit {result.returncode}")
     launchctl.wait(lambda state, current: state == "not_loaded" and current is None,

@@ -124,6 +124,10 @@ pub(crate) struct HostScope {
     pid_namespace: String,
 }
 
+pub(crate) fn boot_identity() -> Option<String> {
+    host_scope().map(|scope| scope.boot)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn host_scope() -> Option<HostScope> {
     let line = |path: &str| {

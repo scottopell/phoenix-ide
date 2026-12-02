@@ -238,33 +238,51 @@ pub fn is_socket_activated() -> bool {
     activation() != Activation::None
 }
 
-/// Signal handler that triggers shutdown.
-/// Returns when the server should shut down.
-///
-/// Every signal returns through the caller's bounded drain and child-process cleanup path.
-pub async fn shutdown_signal() {
+/// The stop signals, registered with the runtime when this is created. The server
+/// creates it before it says it is listening: until then a stop signal ends the
+/// process at once.
+pub struct StopSignals {
+    hangup: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+/// # Panics
+/// Panics if a handler cannot be installed.
+pub fn stop_signals() -> StopSignals {
     use tokio::signal::unix::{signal, SignalKind};
-
-    let mut sighup = signal(SignalKind::hangup()).expect("Failed to install SIGHUP handler");
-    let mut sigterm = signal(SignalKind::terminate()).expect("Failed to install SIGTERM handler");
-    let mut sigint = signal(SignalKind::interrupt()).expect("Failed to install SIGINT handler");
-
-    let signals = async {
-        tokio::select! {
-            _ = sighup.recv() => ShutdownSignal::Hangup,
-            _ = sigterm.recv() => ShutdownSignal::Terminate,
-            _ = sigint.recv() => ShutdownSignal::Interrupt,
-        }
+    let signals = StopSignals {
+        hangup: signal(SignalKind::hangup()).expect("Failed to install SIGHUP handler"),
+        terminate: signal(SignalKind::terminate()).expect("Failed to install SIGTERM handler"),
+        interrupt: signal(SignalKind::interrupt()).expect("Failed to install SIGINT handler"),
     };
-    #[cfg(test)]
-    let received = tokio::select! {
-        () = crate::opening_qualifier::shutdown_requested() => return,
-        received = signals => received,
-    };
-    #[cfg(not(test))]
-    let received = signals.await;
+    crate::run_marker::stop_signals_are_awaited();
+    signals
+}
 
-    handle_shutdown_signal(received, activation());
+impl StopSignals {
+    /// Returns when the server should shut down.
+    ///
+    /// Every signal returns through the caller's bounded drain and child-process cleanup path.
+    pub async fn received(mut self) {
+        let signals = async {
+            tokio::select! {
+                _ = self.hangup.recv() => ShutdownSignal::Hangup,
+                _ = self.terminate.recv() => ShutdownSignal::Terminate,
+                _ = self.interrupt.recv() => ShutdownSignal::Interrupt,
+            }
+        };
+        #[cfg(test)]
+        let received = tokio::select! {
+            () = crate::opening_qualifier::shutdown_requested() => return,
+            received = signals => received,
+        };
+        #[cfg(not(test))]
+        let received = signals.await;
+
+        crate::run_marker::stop_requested();
+        handle_shutdown_signal(received, activation());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

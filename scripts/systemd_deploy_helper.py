@@ -164,7 +164,7 @@ class Manifest:
     claim_lock_path: str
     previous_deployed_sha: Optional[str]
     created_at: str
-    transition_timeout_secs: float = 30.0
+    transition_timeout_secs: float = 60.0
     health_timeout_secs: float = 30.0
     data_directory_preexisting: bool = True
     mode: str = "ordinary"
@@ -678,7 +678,7 @@ def release_claim(manifest: Manifest) -> bool:
 
 
 class SystemdUnitControl:
-    def __init__(self, unit_name: str, transition_timeout_secs: float = 30.0, run=subprocess.run):
+    def __init__(self, unit_name: str, transition_timeout_secs: float = 60.0, run=subprocess.run):
         self.run = run
         self.service = f"{unit_name}.service"
         self.socket = f"{unit_name}.socket"
