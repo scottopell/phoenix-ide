@@ -114,12 +114,16 @@ struct StreamingBubble: View {
     var requestID: String?
     /// The height of what is queued below it, with the space before it.
     var queued: CGFloat = 0
-    /// What is followed, given the view's height; nothing while the reader reads.
-    var target: (_ viewport: CGFloat) -> TranscriptScroll.Target? = { _ in nil }
+    /// Set once what is queued grew too tall to be kept in view with the reply.
+    var followsReplyEnd = false
+    /// What is followed, given whether the queue is kept in view with the reply;
+    /// nothing while the reader reads.
+    var target: (_ withQueue: Bool) -> TranscriptScroll.Target? = { _ in nil }
     /// Called when the end of what is followed has left the view downwards.
     var follow: (TranscriptScroll.Target) -> Void = { _ in }
-    /// The view's height, and how far the bubble's end is below the view, at each layout.
-    var drawn: (_ viewport: CGFloat, _ below: CGFloat) -> Void = { _, _ in }
+    /// At each layout: the view's height, how far the bubble's end is below the view,
+    /// and whether the queue is kept in view with it.
+    var drawn: (_ viewport: CGFloat, _ below: CGFloat, _ withQueue: Bool) -> Void = { _, _, _ in }
     @State private var stream = MarkdownStream()
 
     /// What decides whether to follow, as of one layout.
@@ -154,13 +158,14 @@ struct StreamingBubble: View {
         .onAppear { stream.update(text, request: requestID) }
         .background(GeometryReader { geometry in
             let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
-            let withQueue = target(bounds.height) == .end
+            let withQueue = !followsReplyEnd
+                && TranscriptScroll.queueFits(queue: queued, viewport: bounds.height)
             let current = Drawn(
                 parses: stream.parseCount, height: geometry.size.height,
                 viewport: bounds.height, below: geometry.size.height + (withQueue ? queued : 0) - bounds.maxY)
             Color.clear.onChange(of: current, initial: true) { old, new in
-                drawn(new.viewport, geometry.size.height - bounds.maxY)
-                if old.leaves(in: new), let target = target(new.viewport) { follow(target) }
+                drawn(new.viewport, new.height - bounds.maxY, withQueue)
+                if old.leaves(in: new), let target = target(withQueue) { follow(target) }
             }
         })
         .accessibilityElement(children: .contain)

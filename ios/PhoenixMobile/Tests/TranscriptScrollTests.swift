@@ -2,7 +2,7 @@ import XCTest
 
 @testable import PhoenixMobile
 
-/// REQ-IOS-027: following is changed by what the reader does.
+/// REQ-IOS-028: following is changed by what the reader does.
 final class TranscriptScrollTests: XCTestCase {
     private func after(_ events: [TranscriptScroll.Event]) -> TranscriptScroll {
         var scroll = TranscriptScroll()
@@ -18,14 +18,10 @@ final class TranscriptScrollTests: XCTestCase {
             ([], .readerMoved(towardEarlier: false, atTail: false), .following),
             ([], .readerMoved(towardEarlier: false, atTail: true), .following),
             ([], .shownEnd, .following),
-            ([], .queueGrewPastHalf, .following),
-            ([], .replyChanged, .following),
             ([.readerMoved(towardEarlier: true, atTail: false)], .readerMoved(towardEarlier: false, atTail: false), .reading),
             ([.readerMoved(towardEarlier: true, atTail: false)], .readerMoved(towardEarlier: false, atTail: true), .following),
             ([.readerMoved(towardEarlier: true, atTail: false)], .readerMoved(towardEarlier: true, atTail: true), .reading),
             ([.readerMoved(towardEarlier: true, atTail: false)], .shownEnd, .following),
-            ([.readerMoved(towardEarlier: true, atTail: false)], .queueGrewPastHalf, .reading),
-            ([.readerMoved(towardEarlier: true, atTail: false)], .replyChanged, .reading),
         ]
         for (start, event, mode) in cases {
             XCTAssertEqual(after(start + [event]).mode, mode, "\(start) then \(event)")
@@ -33,15 +29,11 @@ final class TranscriptScrollTests: XCTestCase {
     }
 
     func testWhatIsFollowed() {
-        XCTAssertEqual(after([]).target(queueFits: true), .end)
-        XCTAssertEqual(after([]).target(queueFits: false), .replyEnd)
-        XCTAssertNil(after([.readerMoved(towardEarlier: true, atTail: true)]).target(queueFits: true))
-        // A queue that grew past half keeps the reply's end for the rest of that reply.
-        let latched = after([.queueGrewPastHalf])
-        XCTAssertEqual(latched.target(queueFits: true), .replyEnd)
-        XCTAssertEqual(after([.queueGrewPastHalf, .readerMoved(towardEarlier: true, atTail: false), .shownEnd])
-            .target(queueFits: true), .replyEnd, "also after the reader moved")
-        XCTAssertEqual(after([.queueGrewPastHalf, .replyChanged]).target(queueFits: true), .end)
+        XCTAssertEqual(after([]).target(withQueue: true), .end)
+        XCTAssertEqual(after([]).target(withQueue: false), .replyEnd)
+        XCTAssertNil(after([.readerMoved(towardEarlier: true, atTail: true)]).target(withQueue: true))
+        XCTAssertNil(after([.readerMoved(towardEarlier: true, atTail: true)]).target(withQueue: false))
+        XCTAssertEqual(after([.readerMoved(towardEarlier: true, atTail: false), .shownEnd]).target(withQueue: true), .end)
     }
 
     func testTheQueueFitsInHalfTheView() {

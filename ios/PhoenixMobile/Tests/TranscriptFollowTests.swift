@@ -287,12 +287,16 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 14)
         let model = Model("Start.")
         let view = try transcript(model, session)
-        for _ in 0..<80 where !below(view).isFinite || below(view) < -250 {
+        // Up until the bubble's end is below the bottom edge, then down past it: a
+        // reader who comes back near the reply's end follows it.
+        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
             view.contentOffset.y -= 40
             settle(0.03)
         }
         settle()
-        XCTAssertEqual(below(view), -250, accuracy: 60)
+        view.contentOffset.y += below(view) + 80
+        settle()
+        XCTAssertEqual(below(view), -80, accuracy: 10)
         let place = view.contentOffset.y
         grow(model, 1)
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "it grows into free space")

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Whether the transcript keeps its tail in view (REQ-IOS-027). Following is changed
+/// Whether the transcript keeps its tail in view (REQ-IOS-028). Following is changed
 /// by what the reader does, never worked out from where the view is when content
 /// arrives: content that grows moves the tail away, and a position test at that
 /// moment would take a follower for a reader.
@@ -25,15 +25,9 @@ struct TranscriptScroll: Equatable {
         /// The transcript was taken to its end: a message was sent from here, or a
         /// reply or message arrived.
         case shownEnd
-        /// What is queued grew, and now takes more than half the view.
-        case queueGrewPastHalf
-        /// The reply finished, or a new one started.
-        case replyChanged
     }
 
     private(set) var mode = Mode.following
-    /// Set for the rest of a reply once its queue grew too tall to be kept in view.
-    private(set) var followsReplyEnd = false
 
     mutating func apply(_ event: Event) {
         switch event {
@@ -43,18 +37,14 @@ struct TranscriptScroll: Equatable {
             mode = .following
         case .readerMoved(towardEarlier: false, atTail: false):
             break
-        case .queueGrewPastHalf:
-            followsReplyEnd = true
-        case .replyChanged:
-            followsReplyEnd = false
         }
     }
 
     /// Where the view is kept as what is drawn grows or the view changes; nothing
-    /// while the reader reads.
-    func target(queueFits: Bool) -> Target? {
+    /// while the reader reads. `withQueue`: what is queued is kept in view with the reply.
+    func target(withQueue: Bool) -> Target? {
         guard mode == .following else { return nil }
-        return !followsReplyEnd && queueFits ? .end : .replyEnd
+        return withQueue ? .end : .replyEnd
     }
 
     /// The end of the transcript is kept in view with the reply while what is queued

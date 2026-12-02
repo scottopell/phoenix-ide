@@ -163,6 +163,11 @@ struct ConversationTranscriptView: View {
 
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var queueHeight: CGFloat = 0
+    /// Set for the rest of a reply once its queue is too tall to be kept in view. State,
+    /// passed to the bubble, and outside `TranscriptScroll` on purpose (ADR-350): the
+    /// bubble drawn again when it is set keeps the lazy stack's height estimate in step,
+    /// and without that redraw a later correction of the estimate moves a reader.
+    @State private var followsReplyEnd = false
     /// What follows the tail. Not state: nothing is drawn from it, and writing state
     /// from the scroll view's geometry, as the keyboard shrinks it, left the next growth
     /// unfollowed on iOS 26.2 built with the iOS 18.5 SDK.
@@ -173,19 +178,16 @@ struct ConversationTranscriptView: View {
         var scroll = TranscriptScroll()
         let bridge = TranscriptScrollBridge()
         var proxy: ScrollViewProxy?
-        /// As the bubble last drew: the view's height, and how far its end is below it.
+        /// As the bubble last drew: the view's height, how far its end is below it, and
+        /// whether what is queued is kept in view with it.
         var viewport: CGFloat = 0
         var replyBelow: CGFloat = 0
-        var queue: CGFloat = 0
+        var withQueue = true
 
-        var queueFits: Bool { TranscriptScroll.queueFits(queue: queue, viewport: viewport) }
-        var target: TranscriptScroll.Target? { scroll.target(queueFits: queueFits) }
+        var target: TranscriptScroll.Target? { scroll.target(withQueue: withQueue) }
 
         var atTail: Bool {
-            switch scroll.target(queueFits: queueFits) ?? (queueFits && !scroll.followsReplyEnd ? .end : .replyEnd) {
-            case .end: bridge.endBelow <= TranscriptScroll.tailDistance
-            case .replyEnd: replyBelow <= TranscriptScroll.tailDistance
-            }
+            (withQueue ? bridge.endBelow : replyBelow) <= TranscriptScroll.tailDistance
         }
 
         func show(_ target: TranscriptScroll.Target) {
@@ -222,14 +224,13 @@ struct ConversationTranscriptView: View {
                         StreamingBubble(
                             text: streamingText, requestID: streamingRequestId,
                             queued: queuedIds.isEmpty ? 0 : queueHeight + Self.spacing,
-                            target: { [seen] viewport in
-                                seen.viewport = viewport
-                                return seen.target
-                            },
+                            followsReplyEnd: followsReplyEnd,
+                            target: { [seen] withQueue in seen.scroll.target(withQueue: withQueue) },
                             follow: { [seen] target in seen.show(target) },
-                            drawn: { [seen] viewport, below in
+                            drawn: { [seen] viewport, below, withQueue in
                                 seen.viewport = viewport
                                 seen.replyBelow = below
+                                seen.withQueue = withQueue
                             })
                         .id("streaming")
                     }
@@ -258,9 +259,14 @@ struct ConversationTranscriptView: View {
                 seen.bridge.widthChanged = { [seen] in DispatchQueue.main.async { seen.keepTail() } }
             }
             .onChange(of: textSize) { DispatchQueue.main.async { [seen] in seen.keepTail() } }
+            // Only a queue that grows sets it: a view that becomes smaller, by rotation or
+            // the keyboard, may become larger again.
             .onChange(of: queueHeight) { old, new in
-                seen.queue = new
-                if !streamingText.isEmpty, new > old, !seen.queueFits { seen.scroll.apply(.queueGrewPastHalf) }
+                if !streamingText.isEmpty, new > old,
+                   !TranscriptScroll.queueFits(queue: new, viewport: seen.viewport)
+                {
+                    followsReplyEnd = true
+                }
             }
             .onChange(of: messages.count) {
                 withAnimation(.easeOut(duration: 0.2)) { seen.showEnd() }
@@ -273,7 +279,7 @@ struct ConversationTranscriptView: View {
             }
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
-                seen.scroll.apply(.replyChanged)
+                followsReplyEnd = false
                 seen.showEnd()
             }
         }
