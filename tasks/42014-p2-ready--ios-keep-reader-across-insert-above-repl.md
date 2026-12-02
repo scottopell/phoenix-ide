@@ -30,3 +30,7 @@ Next approach: SwiftUI's own position keeping (`scrollTargetLayout` plus `scroll
 - **`scrollTargetLayout` plus `scrollPosition(id:anchor:)`** changed nothing measurable.
 
 Stopped by the time box's rule: the spike destabilized following. A fix likely needs the follow logic to stop relying on the size-change anchor first: following done wholly by this transcript's own scrolls, and the anchor kept only for the initial offset. That is a larger change than this task.
+
+## Also: a reply growing above a reader in the queue
+
+`testDraggingIntoATallQueueReadsIt` (UI) first watched a queued message while the reply grew 10 times above it, with the reader inside a queue taller than half the view. The message left the screen: content growing above a reader moves them, the same family as the insert. With 3 growths the drift was too small to see. The test now checks only that the reader is not pulled back to the reply and is reading. A fix here should cover growth above the reader as well as inserts.
