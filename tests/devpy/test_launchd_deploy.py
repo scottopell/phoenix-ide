@@ -8,6 +8,7 @@ import io
 import json
 import os
 import plistlib
+import re
 import shutil
 import types
 import subprocess
@@ -1192,6 +1193,26 @@ class PreparationTests(unittest.TestCase):
             defaults(restart)["shutdown_timeout_secs"],
         ):
             self.assertGreaterEqual(waits, self.dev.SERVICE_STOP_TIMEOUT_SECS + 15)
+
+    def test_shutdown_fits_in_the_stop_window(self):
+        def seconds(path, pattern):
+            found = re.findall(pattern, (ROOT / path).read_text())
+            self.assertEqual(1, len(found), (path, pattern))
+            return int(found[0])
+
+        budget = (
+            seconds("crates/phoenix-ide/src/tls.rs",
+                    r"const SHUTDOWN_GRACE: Duration = Duration::from_secs\((\d+)\);")
+            + seconds("crates/phoenix-tools/src/bash/reaper.rs",
+                      r"pub const SHUTDOWN_KILL_GRACE_SECONDS: u64 = (\d+);")
+            + seconds("crates/phoenix-ide/src/lib.rs",
+                      r"tokio::time::timeout\(\s*std::time::Duration::from_secs\((\d+)\),\s*"
+                      r"runtime_for_fatal\.browser_sessions\(\)\.shutdown_all\(\)")
+            + seconds("crates/phoenix-ide/src/logging.rs",
+                      r"provider\.shutdown_with_timeout\(Duration::from_secs\((\d+)\)\)")
+        )
+        self.assertEqual(38, budget)
+        self.assertLessEqual(budget, self.dev.SERVICE_STOP_TIMEOUT_SECS)
 
     def test_bootout_may_take_the_whole_stop_window(self):
         calls = []
