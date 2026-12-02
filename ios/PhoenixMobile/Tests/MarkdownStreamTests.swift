@@ -131,7 +131,7 @@ final class MarkdownStreamTests: XCTestCase {
             var text = String(repeating: "word ", count: length / 5)
             stream.update(text, request: "r")
             var spent: TimeInterval = 0
-            for _ in 0..<2_000 {
+            for _ in 0..<1_000 {
                 // Appending copies what the stream holds; only the check is timed.
                 text += "tok "
                 let start = Date()
@@ -141,9 +141,11 @@ final class MarkdownStreamTests: XCTestCase {
             stream.cancel()
             return spent
         }
-        let short = cost(at: 1_000), long = cost(at: 300_000)
+        // A thousand times longer: comparing the texts would cost hundreds of times more,
+        // far above the noise of timing a few milliseconds.
+        let short = cost(at: 1_000), long = cost(at: 1_000_000)
         print("STREAM token cost, short", short, "long", long)
-        XCTAssertLessThan(long, short * 4)
+        XCTAssertLessThan(long, short * 10)
     }
 
     func testTheSameRequestsLongerTextContinues() {
