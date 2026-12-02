@@ -614,7 +614,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }
         RunLoop.current.run(until: Date().addingTimeInterval(1))
-        _ = readUp(transcript, by: 150)
+        dragBack(transcript, by: 150)
         let reply = app.descendants(matching: .any).matching(NSPredicate(
             format: "value BEGINSWITH 'The reply starts here.' OR label BEGINSWITH 'The reply starts here.'")).firstMatch
         XCTAssertTrue(reply.exists, "the reply is drawn")
@@ -630,14 +630,19 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
-    /// Drags the transcript back, slowly, and returns a message then on screen.
-    private func readUp(
-        _ transcript: XCUIElement, by distance: CGFloat = 250
-    ) -> (element: () -> XCUIElement, place: CGFloat) {
+    /// Drags the transcript back, slowly.
+    private func dragBack(_ transcript: XCUIElement, by distance: CGFloat) {
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
         from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
                    withVelocity: .slow, thenHoldForDuration: 0.3)
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+    }
+
+    /// Drags the transcript back, slowly, and returns a message then on screen.
+    private func readUp(
+        _ transcript: XCUIElement, by distance: CGFloat = 250
+    ) -> (element: () -> XCUIElement, place: CGFloat) {
+        dragBack(transcript, by: distance)
         let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
         let read = messages.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "a message is on screen")
