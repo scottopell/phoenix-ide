@@ -581,6 +581,32 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
     }
 
+    /// A message that does not end the reply lands above it. A reader inside the reply
+    /// should not be moved; today the reply moves down by that row on some machines.
+    func testASteerAboveTheReplyLeavesTheReaderInPlace() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let grow = element("fixture.follow.grow")
+        for _ in 0..<8 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        }
+        _ = readUp(transcript, by: 150)
+        let text = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
+        XCTAssertTrue(text.exists, "the reply is on screen")
+        let top = text.frame.minY
+        element("fixture.follow.steer").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
+        // Not strict: SwiftUI compensates on some machines.
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
+            XCTAssertEqual(text.frame.minY, top, accuracy: 2, "the reply did not move")
+        }
+    }
+
     /// Drags the transcript back, slowly, and returns a message then on screen.
     private func readUp(
         _ transcript: XCUIElement, by distance: CGFloat = 250

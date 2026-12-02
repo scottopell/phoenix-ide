@@ -1,8 +1,9 @@
 #if DEBUG
 import SwiftUI
 
-/// A transcript whose reply grows each time Grow is tapped and arrives as a message
-/// each time Arrive is tapped, for following with real gestures. With
+/// A transcript whose reply grows each time Grow is tapped, arrives as a message each
+/// time Arrive is tapped, and gets a message above it each time Steer is tapped, for
+/// following with real gestures. With
 /// `-fixture-follow-timer`, the reply also grows by itself.
 struct FixtureFollowScreen: View {
     static let timerFlag = "-fixture-follow-timer"
@@ -20,6 +21,8 @@ struct FixtureFollowScreen: View {
                     .accessibilityIdentifier("fixture.follow.grow")
                 Button("Arrive", action: arrive)
                     .accessibilityIdentifier("fixture.follow.arrive")
+                Button("Steer", action: steer)
+                    .accessibilityIdentifier("fixture.follow.steer")
             }
             .buttonStyle(.bordered)
             .padding(6)
@@ -56,6 +59,14 @@ struct FixtureFollowScreen: View {
         messages.append(Self.message(index, "Arrived \(index - 29), \(reply)"))
         grown = 0
         reply = "The next reply starts here."
+    }
+
+    /// A message that does not end the reply, such as one sent from another device: as
+    /// in the app, it is drawn above the reply that still streams (tasks/42014).
+    private func steer() {
+        let index = messages.count
+        messages.append(try! JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"follow-\#(index)","sequence_id":\#(index + 1),"message_type":"user","content":{"text":"Steered \#(index - 29), from another device."}}"#.utf8)))
     }
 
     private static func message(_ index: Int, _ text: String) -> Message {
