@@ -78,3 +78,7 @@ Threat model revised and merged with spec/ADR amendments; items 1-6 implemented 
 - Items 2 + 5: peer query audience denies notes and redacts bearer shapes; peer reads redact (`fd8de587e`).
 - Item 6: `PeerSuppliedText` bounds/labels peer error text; attribution marks asserted IDs (`8e4dbdf4f`).
 - Peer send to Coordinator chain / sub-agent rejection test (`a7eb946a5`).
+
+## Verification
+
+`./dev.py check --lanes rust,clippy`: 6480/6483 tests pass. The three failures are `phoenix-browser` lifecycle-hook tests; that crate is untouched, and the tests pass in isolation. The clippy lane fails only on `phoenix-tools` files this branch does not modify (`native_retirement.rs`, `operations.rs`). Every other lane in the full `./dev.py check` passed. The branch is not merged, so the task stays in-progress.
