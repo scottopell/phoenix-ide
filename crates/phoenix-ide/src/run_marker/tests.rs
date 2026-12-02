@@ -219,6 +219,11 @@ fn ending_child() {
             stop_requested();
             std::process::exit(70);
         }
+        "failed then asked" => {
+            failed();
+            stop_requested();
+            std::process::exit(70);
+        }
         "asked then failed" => {
             stop_requested();
             failed();
@@ -236,6 +241,33 @@ fn ending_child() {
             stop_signals_are_awaited();
             stop_requested();
             std::process::abort();
+        }
+        "forked" => {
+            // SAFETY: the child makes only async-signal-safe calls before it ends.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                failed();
+                stop_requested();
+                unsafe { libc::abort() };
+            }
+            let mut status = 0;
+            // SAFETY: waits for the child forked above.
+            assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+            assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGABRT);
+            std::process::exit(70);
+        }
+        "forked early" => {
+            // SAFETY: the child makes only async-signal-safe calls before it ends.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                unsafe { libc::raise(libc::SIGTERM) };
+                unsafe { libc::_exit(3) };
+            }
+            let mut status = 0;
+            // SAFETY: waits for the child forked above.
+            assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+            assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM);
+            std::process::exit(70);
         }
         "signalled" => {
             stop_signals_are_awaited();
@@ -269,7 +301,10 @@ fn only_a_finished_shutdown_empties_the_marker() {
         ("panic", false),
         ("touched", false),
         ("asked", false),
+        ("forked", false),
+        ("forked early", false),
         ("signalled", false),
+        ("failed then asked", false),
         ("asked then failed", false),
         ("asked then panicked", false),
         ("asked then aborted", false),
@@ -348,7 +383,7 @@ fn a_requested_stop_that_did_not_finish_is_not_an_unclean_end() {
         let dir = tempfile::tempdir().unwrap();
         let now = marker("2026-01-01T00:00:00Z", Some("boot"));
         let (file, _) = start(dir.path(), None, &now).unwrap();
-        mark(file.as_raw_fd(), state);
+        std::os::unix::fs::FileExt::write_all_at(&file, &[state], 0).unwrap();
         drop(file);
         let previous = start(dir.path(), None, &now).unwrap().1.unwrap();
         assert_eq!(previous.end, end);
@@ -362,7 +397,7 @@ fn a_stop_that_arrives_as_a_shutdown_finishes_is_still_a_clean_end() {
     let now = marker("2026-01-01T00:00:00Z", Some("boot"));
     let (file, _) = start(dir.path(), None, &now).unwrap();
     file.set_len(0).unwrap();
-    mark(file.as_raw_fd(), STOPPING);
+    std::os::unix::fs::FileExt::write_all_at(&file, &[STOPPING], 0).unwrap();
     drop(file);
     assert_eq!(start(dir.path(), None, &now).unwrap().1, None);
 }
@@ -403,7 +438,7 @@ fn a_run_that_failed_while_it_stopped_is_an_unclean_end() {
     let dir = tempfile::tempdir().unwrap();
     let now = marker("2026-01-01T00:00:00Z", Some("boot"));
     let (file, _) = start(dir.path(), None, &now).unwrap();
-    mark(file.as_raw_fd(), FAILED);
+    std::os::unix::fs::FileExt::write_all_at(&file, &[FAILED], 0).unwrap();
     drop(file);
     let previous = start(dir.path(), None, &now).unwrap().1.unwrap();
     assert_eq!(previous.end, UnfinishedRunEnd::Unclean);

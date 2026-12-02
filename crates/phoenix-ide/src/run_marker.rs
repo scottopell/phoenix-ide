@@ -14,7 +14,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -82,8 +82,11 @@ static MARKER: Mutex<Option<File>> = Mutex::new(None);
 static PREVIOUS: OnceLock<UnfinishedPreviousRun> = OnceLock::new();
 /// The marker, for the signal handler. Its file is never closed.
 static DESCRIPTOR: AtomicI32 = AtomicI32::new(-1);
-/// Once set, a stop request no longer changes the marker's state.
-static HAS_FAILED: AtomicBool = AtomicBool::new(false);
+/// The marker's state: running, then stopping, or failed, which is final.
+static STATE: AtomicU8 = AtomicU8::new(RUNNING);
+/// The process that owns the marker. A forked child inherits the handlers and the
+/// descriptor, and must not write to it.
+static OWNER: AtomicI32 = AtomicI32::new(-1);
 /// Whether stop signals now run the shutdown that clears the marker.
 static AWAITED: AtomicBool = AtomicBool::new(false);
 
@@ -114,6 +117,8 @@ pub(crate) fn begin(data_dir: &Path, fatal_log: Option<&Path>, started_at: DateT
         Err(error) => return unavailable(&error),
     }
     // Before the marker is written, so that a stop never leaves it behind.
+    // SAFETY: getpid has no preconditions.
+    OWNER.store(unsafe { libc::getpid() }, Ordering::SeqCst);
     DESCRIPTOR.store(file.as_raw_fd(), Ordering::SeqCst);
     catch_stop_signals();
     if let Err(error) = write(&mut file, &marker) {
@@ -146,20 +151,33 @@ pub(crate) fn stop_requested() {
 }
 
 fn mark_stopping(descriptor: libc::c_int) {
-    if !HAS_FAILED.load(Ordering::SeqCst) {
+    if STATE
+        .compare_exchange(RUNNING, STOPPING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
         mark(descriptor, STOPPING);
+        // A failure written meanwhile must stay the last word.
+        if STATE.load(Ordering::SeqCst) == FAILED {
+            mark(descriptor, FAILED);
+        }
     }
 }
 
 /// This run failed. Called on a panic, before a fatal exit, and on an abort;
 /// async-signal-safe.
 pub fn failed() {
-    HAS_FAILED.store(true, Ordering::SeqCst);
+    STATE.store(FAILED, Ordering::SeqCst);
     mark(DESCRIPTOR.load(Ordering::SeqCst), FAILED);
 }
 
+/// Whether this process wrote the marker, rather than a child forked from it.
+fn owned() -> bool {
+    // SAFETY: getpid is async-signal-safe and has no preconditions.
+    OWNER.load(Ordering::SeqCst) == unsafe { libc::getpid() }
+}
+
 fn mark(descriptor: libc::c_int, state: u8) {
-    if descriptor >= 0 {
+    if descriptor >= 0 && owned() {
         // SAFETY: async-signal-safe, writes one byte of a live local, and the
         // descriptor stays the marker's.
         unsafe { libc::pwrite(descriptor, (&raw const state).cast(), 1, 0) };
@@ -378,7 +396,7 @@ extern "C" fn on_stop(signal: libc::c_int) {
             mark_stopping(DESCRIPTOR.load(Ordering::SeqCst));
         } else {
             let descriptor = DESCRIPTOR.swap(-1, Ordering::SeqCst);
-            if descriptor >= 0 {
+            if descriptor >= 0 && owned() {
                 libc::ftruncate(descriptor, 0);
             }
             libc::signal(signal, libc::SIG_DFL);
