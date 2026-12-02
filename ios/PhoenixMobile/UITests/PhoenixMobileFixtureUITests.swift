@@ -497,15 +497,21 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let atTail = replyEndAbove() ?? .infinity
         XCTAssertLessThan(abs(atTail), 80, "followed at the start")
 
-        // Back 250 points, slowly: the reply stays drawn, its end below the edge.
+        // Back 250 points, slowly, to read: a message on screen stays where it is as
+        // the reply grows.
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
         from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
                    withVelocity: .slow, thenHoldForDuration: 0.3)
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
+        let read = messages.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "a message is on screen")
+        let name = read?.value as? String ?? ""
+        let place = read?.frame.minY ?? 0
         growAndWait(3)
-        let above = replyEndAbove()
-        XCTAssertNotNil(above, "the reply is still drawn")
-        XCTAssertLessThan(above ?? .infinity, atTail - 40, "not followed while reading: the end is below the edge")
+        let again = app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch
+        XCTAssertTrue(again.exists, "the message read is still drawn")
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not followed while reading")
 
         // Back down to the tail, fast enough to pass the end and bounce back.
         for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
