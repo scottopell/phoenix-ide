@@ -562,17 +562,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        RunLoop.current.run(until: Date().addingTimeInterval(2.5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed")
 
-        // Back 250 points within the reply, which then fills the view: its top stays put.
-        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
-        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
-                   withVelocity: .slow, thenHoldForDuration: 0.3)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
-        let top = reply.frame.minY
+        // Read while the reply is still short, so that messages above it are on screen;
+        // it arrives after its sixth growth.
+        let read = readUp(transcript)
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
-        XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "nothing moved")
+        XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
     }
 
     /// Drags the transcript back 250 points, slowly, and returns a message then on screen.

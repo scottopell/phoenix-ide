@@ -1,10 +1,10 @@
 #if DEBUG
 import SwiftUI
 
-/// A transcript whose reply grows each time Grow is tapped and whose messages arrive
+/// A transcript whose reply grows each time Grow is tapped and arrives as a message
 /// each time Arrive is tapped, for following with real gestures. With
-/// `-fixture-follow-timer`, the reply also grows by itself, and a message arrives
-/// every few growths.
+/// `-fixture-follow-timer`, the reply also grows by itself, and arrives after its
+/// sixth growth.
 struct FixtureFollowScreen: View {
     static let timerFlag = "-fixture-follow-timer"
 
@@ -41,7 +41,7 @@ struct FixtureFollowScreen: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(600))
                 grow()
-                if grown % 6 == 0 { arrive() }
+                if grown == 6 { arrive() }
             }
         }
     }
@@ -51,9 +51,13 @@ struct FixtureFollowScreen: View {
         reply += " Line \(grown) of the reply, long enough that it wraps onto another line."
     }
 
+    /// The reply finishes and arrives as a message, in its place, and the next one
+    /// starts below it: as in the app, nothing is added above a reply that streams.
     private func arrive() {
         let index = messages.count
-        messages.append(Self.message(index, "Arrived \(index - 29), a message that came while the reply grew."))
+        messages.append(Self.message(index, "Arrived \(index - 29), \(reply)"))
+        grown = 0
+        reply = "The next reply starts here."
     }
 
     private static func message(_ index: Int, _ text: String) -> Message {
