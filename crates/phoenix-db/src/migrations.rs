@@ -1037,6 +1037,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "retire_fork_proposals",
         sql: include_str!("migrations/retire_fork_proposals.sql"),
     },
+    Migration {
+        version: 198,
+        name: "suggest_capability_credentials",
+        sql: include_str!("migrations/suggest_capability_credentials.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17088,11 +17093,52 @@ mod tests {
         assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
     }
 
+    #[tokio::test]
+    async fn suggest_capability_moves_out_of_app_settings() {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|migration| migration.name == "suggest_capability_credentials")
+            .unwrap();
+        for persisted in [true, false] {
+            let db = crate::Database::open_in_memory().await.unwrap();
+            sqlx::raw_sql("DROP TABLE suggest_capability")
+                .execute(db.pool())
+                .await
+                .unwrap();
+            db.set_app_setting("unrelated", "kept").await.unwrap();
+            if persisted {
+                db.set_app_setting("suggest_token", "minted").await.unwrap();
+                db.set_app_setting("suggest_token_password_fingerprint", "fp")
+                    .await
+                    .unwrap();
+            }
+            sqlx::raw_sql(migration.sql)
+                .execute(db.pool())
+                .await
+                .unwrap();
+
+            let expected = persisted.then(|| ("minted".to_owned(), "fp".to_owned()));
+            assert_eq!(db.suggest_capability().await.unwrap(), expected);
+            assert_eq!(db.get_app_setting("suggest_token").await.unwrap(), None);
+            assert_eq!(
+                db.get_app_setting("suggest_token_password_fingerprint")
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                db.get_app_setting("unrelated").await.unwrap().as_deref(),
+                Some("kept")
+            );
+        }
+    }
+
     #[test]
     fn capability_migrations_are_forward_only_and_unique() {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (198, "suggest_capability_credentials"),
             (197, "retire_fork_proposals"),
             (196, "drop_close_attempts"),
             (195, "approval_continuation_requests"),

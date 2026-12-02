@@ -75,6 +75,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [349](349_the-composer-spans-the-conversation-pane.md) | The composer spans the conversation pane | Accepted; partially supersedes 304 | REQ-CONV-014 |
 | [350](350_macos-symbols-come-from-the-shipped-link.md) | macOS symbols come from the shipped link | Accepted | REQ-DESKTOP-REL-002 |
 | [351](351_ios-queue-latch-stays-view-state.md) | The iOS queue latch stays view state, outside the follow state | Accepted | REQ-IOS-028 |
+| [352](352_federation-threat-model-hardening.md) | Federation requires an owner password, bundles define the peer, and peer-facing output is narrowed | Accepted; partially supersedes 092 | REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -354,7 +355,7 @@ Consult the relevant ADRs before starting work of each kind.
 | Specifying parallel Work-child qualification, admission, shared WorkScope collaboration, cancellation/start, or parent-result delivery | 059, then 052 and 026 |
 | Implementing federation instance identity or bounded known-credential SQL exclusions | 083, within 034's compatibility scope |
 | Changing the public local/federated database-query surface or selector authority | 222, then 216, 083, and 034 |
-| Implementing federation peer TLS trust, enrollment transfer, or peer origins | 093, then 092, 083, and 034 |
+| Implementing federation peer TLS trust, enrollment transfer, or peer origins | 352, then 093, 092, 083, and 034 |
 | Changing owner-password or federation peer-credential domains | 094, then 083 and 034 |
 | Changing Codex route admission or private continuation account identity | 085, preserving 062's advisory discovery policy |
 | Changing MCP credential removal or restart recovery | 086, within 034's compatibility scope |
@@ -435,7 +436,8 @@ ADR-000 (adopt spEARS v2 for new work)
       ├── ADR-009 (Native process metrics use shared demand-driven observation generations)
       ├── ADR-083 (Federation establishes stable instance identity and excludes known credentials from agent SQL)
       │   └── ADR-092 (Federation pins imported private-CA trust per peer)
-      │       └── ADR-093 (Federation validates CA capability and types IPv6 persistence)
+      │       ├── ADR-093 (Federation validates CA capability and types IPv6 persistence)
+      │       └── ADR-352 (Federation requires an owner password, bundles define the peer, and peer-facing output is narrowed)
       ├── ADR-034 (Compatibility guarantees are explicit and data-aware)
       │   ├── ADR-116 (Protect exact 65-to-128 systemd published-release activation; independent exact-release exception)
       │   │   └── ADR-117 (Recover interrupted pre-marker systemd activation; retained predecessor only, no launchd impact)

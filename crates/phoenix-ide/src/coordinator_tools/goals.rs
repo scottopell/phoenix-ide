@@ -217,6 +217,9 @@ impl super::instance::RoutedTool for GoalTool {
     fn resolution_db(&self) -> &crate::db::Database {
         self.runtime.db()
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.runtime.federation()
+    }
     fn self_peer_policy(&self) -> super::instance::SelfPeerPolicy {
         super::instance::SelfPeerPolicy::Reject
     }
@@ -294,6 +297,9 @@ impl super::instance::RoutedTool for ReadGoalTool {
     }
     fn resolution_db(&self) -> &crate::db::Database {
         self.runtime.db()
+    }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.runtime.federation()
     }
     fn self_peer_policy(&self) -> super::instance::SelfPeerPolicy {
         super::instance::SelfPeerPolicy::Allow

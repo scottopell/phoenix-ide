@@ -139,6 +139,9 @@ impl RoutedTool for ContinueConversation {
     fn resolution_db(&self) -> &crate::db::Database {
         self.0.db()
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.0.federation()
+    }
 
     fn self_peer_policy(&self) -> SelfPeerPolicy {
         SelfPeerPolicy::Reject

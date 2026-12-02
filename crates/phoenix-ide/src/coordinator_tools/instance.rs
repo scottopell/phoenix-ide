@@ -94,6 +94,7 @@ pub(crate) trait RoutedTool: Send + Sync {
     }
     fn schema_without_instance(&self) -> Value;
     fn resolution_db(&self) -> &crate::db::Database;
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled>;
     fn peer_resolution(&self) -> PeerResolution {
         PeerResolution::SavedUuidOrName
     }
@@ -112,6 +113,7 @@ pub(crate) trait RoutedTool: Send + Sync {
         match self.self_peer_policy() {
             SelfPeerPolicy::Allow => {
                 crate::api::federation::resolve_tool_peer_allow_self(
+                    self.federation(),
                     self.resolution_db(),
                     selector,
                     self.peer_resolution(),
@@ -120,6 +122,7 @@ pub(crate) trait RoutedTool: Send + Sync {
             }
             SelfPeerPolicy::Reject => {
                 crate::api::federation::resolve_tool_peer_reject_self(
+                    self.federation(),
                     self.resolution_db(),
                     selector,
                     self.peer_resolution(),

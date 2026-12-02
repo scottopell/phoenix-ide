@@ -191,6 +191,7 @@ async fn remote_from_coordinator_inner(
     match operation {
         native::Operation::Read => {
             crate::api::federation::remote_read_automatic_continuation(
+                runtime.federation(),
                 runtime.db(),
                 &selector,
                 target.into(),
@@ -199,6 +200,7 @@ async fn remote_from_coordinator_inner(
         }
         native::Operation::Set(value) => {
             crate::api::federation::remote_set_automatic_continuation(
+                runtime.federation(),
                 runtime.db(),
                 &selector,
                 target.into(),

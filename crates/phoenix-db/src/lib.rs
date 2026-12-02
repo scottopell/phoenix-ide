@@ -133,7 +133,8 @@ use phoenix_core::work_scope::{
 };
 
 pub use coordinator_query::{
-    execute_coordinator_query, CoordinatorQueryError, CoordinatorQueryResult,
+    execute_coordinator_query, execute_coordinator_query_for, CoordinatorQueryAudience,
+    CoordinatorQueryError, CoordinatorQueryResult,
 };
 pub(crate) use git_repository_reconciliation::{
     DormantGitRepositoryCatchupOutcome, DormantGitRepositoryCatchupPermit,
@@ -3548,9 +3549,23 @@ impl Database {
         &self,
         sql: &str,
     ) -> Result<CoordinatorQueryResult, CoordinatorQueryError> {
+        self.coordinator_query_for(sql, CoordinatorQueryAudience::Local)
+            .await
+    }
+
+    /// Execute one bounded agent SQL read for `audience`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a policy, budget, path, or `SQLite` execution error.
+    pub async fn coordinator_query_for(
+        &self,
+        sql: &str,
+        audience: CoordinatorQueryAudience,
+    ) -> Result<CoordinatorQueryResult, CoordinatorQueryError> {
         let path = self.path.clone();
         let sql = sql.to_string();
-        tokio::task::spawn_blocking(move || execute_coordinator_query(&path, &sql))
+        tokio::task::spawn_blocking(move || execute_coordinator_query_for(&path, &sql, audience))
             .await
             .map_err(|_| CoordinatorQueryError::WorkerFailed)?
     }
@@ -3777,6 +3792,43 @@ impl Database {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|(v,)| v))
+    }
+
+    /// Read the persisted suggest capability token and the password
+    /// fingerprint it was minted under.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn suggest_capability(&self) -> DbResult<Option<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT token, password_fingerprint FROM suggest_capability WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Replace the persisted suggest capability token and its password
+    /// fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn set_suggest_capability(
+        &self,
+        token: &str,
+        password_fingerprint: &str,
+    ) -> DbResult<()> {
+        sqlx::query(
+            "INSERT INTO suggest_capability (id, token, password_fingerprint) VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET token = excluded.token, \
+             password_fingerprint = excluded.password_fingerprint",
+        )
+        .bind(token)
+        .bind(password_fingerprint)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Write a single global app setting (upsert).
@@ -19043,6 +19095,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_coordinator_query_denies_peer_notes_that_local_queries_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("peer-notes-policy.sqlite");
+        let db = Database::open_migrated_for_test(db_path.to_str().unwrap())
+            .await
+            .unwrap();
+        db.save_federation_peer_connection(
+            InstanceId::new(),
+            &"third".parse().unwrap(),
+            &"https://third.example".parse().unwrap(),
+            &phoenix_core::domain::instance_identity::PeerBearerCredential::parse(format!(
+                "phx_peer_{}",
+                "t".repeat(43)
+            ))
+            .unwrap(),
+            &phoenix_core::domain::instance_identity::PeerTlsTrust::PlatformRoots,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE federation_peer_connections SET notes = 'private owner note'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let local = db
+            .coordinator_query("SELECT notes FROM federation_peer_connections")
+            .await
+            .unwrap();
+        assert!(matches!(
+            local.rows.as_slice(),
+            [row] if matches!(
+                row.as_slice(),
+                [coordinator_query::CoordinatorCell::Text(note)] if note == "private owner note"
+            )
+        ));
+        for sql in [
+            "SELECT notes FROM federation_peer_connections",
+            "SELECT * FROM federation_peer_connections",
+            "SELECT (SELECT notes FROM federation_peer_connections) AS nested",
+        ] {
+            assert!(
+                matches!(
+                    db.coordinator_query_for(sql, CoordinatorQueryAudience::Peer)
+                        .await,
+                    Err(CoordinatorQueryError::Denied(_))
+                ),
+                "{sql}"
+            );
+        }
+        let host = db
+            .coordinator_query_for(
+                "SELECT peer_display_name FROM federation_peer_connections",
+                CoordinatorQueryAudience::Peer,
+            )
+            .await
+            .unwrap();
+        assert_eq!(host.rows.len(), 1);
+    }
+
+    #[tokio::test]
     async fn coordinator_query_denies_existing_credentials_before_returning_values() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("credential-query-policy.sqlite");
@@ -19082,8 +19194,14 @@ mod tests {
         )
         .await
         .unwrap();
+        db.set_suggest_capability("suggest-secret", "suggest-password-fingerprint")
+            .await
+            .unwrap();
 
         for sql in [
+            "SELECT token FROM suggest_capability",
+            "SELECT password_fingerprint FROM suggest_capability",
+            "SELECT * FROM suggest_capability",
             "SELECT token FROM auth_sessions",
             "SELECT password_fingerprint FROM auth_sessions",
             "SELECT a.token AS aliased_token FROM auth_sessions AS a",

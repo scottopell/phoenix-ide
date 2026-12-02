@@ -4,6 +4,8 @@
 //! REQ-API-001 through REQ-API-010
 
 mod exact_reads;
+mod recorded_router;
+pub(crate) use recorded_router::RecordedRouter;
 
 #[cfg(test)]
 mod unavailable_database_tests;
@@ -114,11 +116,18 @@ const MAX_REMOTE_QUERY_REQUEST_BODY_BYTES: usize = 100 * 1024;
 /// Create the API router
 #[allow(clippy::too_many_lines)] // one flat route table
 pub fn create_router(state: AppState) -> Router {
+    create_router_with_inventory(state).0
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn create_router_with_inventory(
+    state: AppState,
+) -> (Router, recorded_router::RouteInventory) {
     // The SPA client routes (`/`, `/new`, `/c/:slug`, …) are registered below
     // from `spa_routes::SPA_ROUTES` — the single source of truth shared with the
     // auth exemption (`auth::is_exempt_path`) so the two cannot drift. Adding a
     // React route means adding one entry there, not here.
-    let mut router = Router::new()
+    let mut router = recorded_router::RecordedRouter::new()
         .route("/service-worker.js", get(serve_service_worker))
         .route("/phoenix.svg", get(serve_favicon));
     for asset in PUBLIC_ROOT_ASSETS {
@@ -708,7 +717,7 @@ pub fn create_router(state: AppState) -> Router {
     // Register every SPA client route to serve the index.html shell, from the
     // single source of truth. These must be added before the auth layer below
     // so the middleware (which exempts them via the same SPA_ROUTES) wraps them.
-    let peer_router = Router::new()
+    let peer_router = recorded_router::RecordedRouter::new()
         .route(
             "/api/federation/peer/subscriptions/create",
             post(super::federation::subscriptions::create).layer(DefaultBodyLimit::max(
@@ -813,19 +822,26 @@ pub fn create_router(state: AppState) -> Router {
             "/api/federation/peer/resolve-reference",
             post(super::federation::resolve_reference)
                 .layer(DefaultBodyLimit::max(MAX_REMOTE_QUERY_REQUEST_BODY_BYTES)),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            super::auth::peer_auth_middleware,
-        ));
+        );
+    let (peer_router, peer_layer) = peer_router.into_parts();
+    let peer_router = peer_router.layer(middleware::from_fn_with_state(
+        state.clone(),
+        super::auth::peer_auth_middleware,
+    ));
 
-    let router = super::spa_routes::SPA_ROUTES
+    let (router, owner_layer) = super::spa_routes::SPA_ROUTES
         .iter()
-        .fold(router.merge(peer_router), |router, route| {
+        .fold(router, |router, route| {
             router.route(route.pattern(), get(serve_spa))
-        });
+        })
+        .into_parts();
+    let inventory = recorded_router::RouteInventory {
+        owner_layer,
+        peer_layer,
+    };
 
-    router
+    let router = router
+        .merge(peer_router)
         // Auth middleware — runs before all route handlers (REQ-AUTH-001)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -934,7 +950,8 @@ pub fn create_router(state: AppState) -> Router {
                     tower_http::trace::DefaultOnFailure::new().level(tracing::Level::ERROR),
                 ),
         )
-        .with_state(state)
+        .with_state(state);
+    (router, inventory)
 }
 
 // ============================================================
@@ -9918,6 +9935,20 @@ pub(crate) mod hard_delete_cascade_tests {
         make_test_state_with_db_and_llm(db, Arc::new(TestLlm))
     }
 
+    /// [`make_test_state`] with an owner password configured, so federation
+    /// surfaces are enabled.
+    pub(crate) async fn make_federated_test_state() -> AppState {
+        let mut state = make_test_state().await;
+        crate::api::federation::gate::enable_test_federation(&mut state);
+        state
+    }
+
+    pub(crate) fn make_federated_test_state_with_db(db: Database) -> AppState {
+        let mut state = make_test_state_with_db(db);
+        crate::api::federation::gate::enable_test_federation(&mut state);
+        state
+    }
+
     fn make_test_state_with_db_and_llm(
         db: Database,
         llm: Arc<dyn phoenix_llm::LlmService>,
@@ -17657,13 +17688,16 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let local = state.db.instance_id().await.unwrap();
         let body = serde_json::json!({
             "peer_display_name": "peer",
-            "base_url": "https://peer.example",
             "enrollment": {
                 "receiver_instance_id": InstanceId::new(),
                 "caller_instance_id": local,
+                "receiver_base_url": "https://peer.example",
                 "token": format!("phx_peer_{}", "a".repeat(43)),
                 "tls_trust": { "kind": "platform_roots" },
             }
@@ -17712,6 +17746,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let local = state.db.instance_id().await.unwrap();
         for content in [
             vec![0x30, 0x03, 0x21, 0x01, 0xff],
@@ -17735,10 +17772,10 @@ mod lifecycle_handler_tests {
             );
             let body = serde_json::json!({
                 "peer_display_name": "peer",
-                "base_url": "https://peer.example",
                 "enrollment": {
                     "receiver_instance_id": peer,
                     "caller_instance_id": local,
+                    "receiver_base_url": "https://peer.example",
                     "token": format!("phx_peer_{}", "a".repeat(43)),
                     "tls_trust": {
                         "kind": "private_ca",
@@ -17783,6 +17820,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let destination = state.db.instance_id().await.unwrap();
         let caller = phoenix_core::domain::instance_identity::InstanceId::new();
         let token = format!("phx_peer_{}", "a".repeat(43));
@@ -17875,6 +17915,64 @@ mod lifecycle_handler_tests {
     }
 
     #[tokio::test]
+    async fn peer_query_database_redacts_peer_bearers() {
+        use axum::body::to_bytes;
+        use phoenix_core::domain::instance_identity::{
+            FederationCredentialVerifier, InstanceId, PEER_BEARER_REDACTION,
+        };
+        use tower::ServiceExt as _;
+
+        let mut state = make_test_state().await;
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(
+                "owner-password".to_string(),
+            )
+            .unwrap(),
+        );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
+        let destination = state.db.instance_id().await.unwrap();
+        let caller = InstanceId::new();
+        let token = format!("phx_peer_{}", "a".repeat(43));
+        state
+            .db
+            .replace_federation_enrollment(
+                caller,
+                &"peer".parse().unwrap(),
+                &FederationCredentialVerifier::from_bearer(token.as_bytes()),
+            )
+            .await
+            .unwrap();
+        let leaked = format!("phx_peer_{}", "L".repeat(43));
+        let query = |sql: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/federation/peer/query-database")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "destination_instance_id": destination, "sql": sql })
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+
+        let redacted = create_router(state)
+            .oneshot(query(format!("SELECT 'printed {leaked} here' AS output")))
+            .await
+            .unwrap();
+        assert_eq!(redacted.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(redacted.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            body["result"]["rows"][0][0]["value"],
+            format!("printed {PEER_BEARER_REDACTION} here")
+        );
+    }
+
+    #[tokio::test]
     async fn peer_query_database_bounds_body_before_json_extraction() {
         use tower::ServiceExt as _;
 
@@ -17885,6 +17983,9 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let caller = phoenix_core::domain::instance_identity::InstanceId::new();
         let token = format!("phx_peer_{}", "a".repeat(43));
         state
@@ -17998,10 +18099,14 @@ mod lifecycle_handler_tests {
             )
             .unwrap(),
         );
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
         let caller = phoenix_core::domain::instance_identity::InstanceId::new();
         let request_body = serde_json::json!({
             "caller_instance_id": caller,
-            "caller_display_name": "peer"
+            "caller_display_name": "peer",
+            "receiver_base_url": "https://receiver.example"
         })
         .to_string();
 

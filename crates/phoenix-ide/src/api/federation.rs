@@ -1,4 +1,8 @@
+pub(crate) mod gate;
+pub(crate) mod peer_text;
 pub(crate) mod subscriptions;
+
+pub use gate::FederationEnabled;
 
 use axum::{
     extract::{Path, State},
@@ -9,7 +13,7 @@ use axum::{
 use base64::Engine;
 use futures::StreamExt as _;
 use phoenix_core::domain::instance_identity::{
-    FederationCredentialVerifier, InstanceId, PeerDisplayName, PeerTlsTrust,
+    FederationCredentialVerifier, InstanceId, PeerBaseUrl, PeerDisplayName, PeerTlsTrust,
 };
 use phoenix_core::domain::{
     close::TranscriptConversationId,
@@ -27,7 +31,9 @@ use crate::db::Database;
 use std::future::Future;
 use std::str::FromStr as _;
 
-use super::auth::{OwnerAuthenticated, PeerAuthenticated};
+#[cfg(test)]
+use super::auth::OwnerAuthenticated;
+use super::auth::{FederationOwnerAuthenticated, PeerAuthenticated};
 use super::AppState;
 
 static QUERY_ADMISSION: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -48,15 +54,20 @@ where
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueEnrollmentRequest {
     pub caller_instance_id: InstanceId,
     pub caller_display_name: PeerDisplayName,
+    /// HTTPS origin at which the caller reaches this receiver.
+    pub receiver_base_url: String,
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentTransferBundle {
     pub receiver_instance_id: InstanceId,
     pub caller_instance_id: InstanceId,
+    pub receiver_base_url: String,
     pub token: String,
     pub tls_trust: PeerTlsTrust,
 }
@@ -67,9 +78,9 @@ pub struct RevokeEnrollmentResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportPeerConnectionRequest {
     pub peer_display_name: PeerDisplayName,
-    pub base_url: String,
     pub enrollment: EnrollmentTransferBundle,
 }
 
@@ -648,9 +659,26 @@ fn bounded_send_diagnostic(message: &str) -> String {
 
 pub(crate) struct ResolvedPeer {
     connection: phoenix_db::FederationPeerConnection,
+    federation: FederationEnabled,
+}
+
+pub(crate) fn require_federation(
+    federation: Option<FederationEnabled>,
+) -> Result<FederationEnabled, FederationClientError> {
+    federation.ok_or(FederationClientError::FederationRequiresOwnerPassword)
 }
 
 impl ResolvedPeer {
+    pub(crate) fn new(
+        connection: phoenix_db::FederationPeerConnection,
+        federation: FederationEnabled,
+    ) -> Self {
+        Self {
+            connection,
+            federation,
+        }
+    }
+
     pub(crate) fn instance_id(&self) -> InstanceId {
         self.connection.peer_instance_id
     }
@@ -661,6 +689,7 @@ impl ResolvedPeer {
 }
 
 async fn resolve_saved_peer(
+    federation: FederationEnabled,
     db: &crate::db::Database,
     selector: &str,
 ) -> Result<ResolvedPeer, FederationClientError> {
@@ -669,14 +698,16 @@ async fn resolve_saved_peer(
         .federation_peer_connection(instance_id)
         .await?
         .ok_or(FederationClientError::PeerNotFound)?;
-    Ok(ResolvedPeer { connection })
+    Ok(ResolvedPeer::new(connection, federation))
 }
 
 pub(crate) async fn resolve_tool_peer_allow_self(
+    federation: Option<FederationEnabled>,
     db: &crate::db::Database,
     selector: &crate::coordinator_tools::instance::RemoteInstanceSelector,
     resolution: crate::coordinator_tools::instance::PeerResolution,
 ) -> Result<ResolvedPeer, FederationClientError> {
+    let federation = require_federation(federation)?;
     let peer = if matches!(
         resolution,
         crate::coordinator_tools::instance::PeerResolution::WatchUuidIdentity
@@ -687,30 +718,32 @@ pub(crate) async fn resolve_tool_peer_allow_self(
                     .federation_peer_connection(id)
                     .await?
                     .ok_or(FederationClientError::PeerNotFound)?;
-                ResolvedPeer { connection }
+                ResolvedPeer::new(connection, federation)
             } else {
-                resolve_saved_peer(db, selector.as_str()).await?
+                resolve_saved_peer(federation, db, selector.as_str()).await?
             }
         } else {
-            resolve_saved_peer(db, selector.as_str()).await?
+            resolve_saved_peer(federation, db, selector.as_str()).await?
         }
     } else {
-        resolve_saved_peer(db, selector.as_str()).await?
+        resolve_saved_peer(federation, db, selector.as_str()).await?
     };
     Ok(peer)
 }
 
 pub(crate) async fn resolve_tool_peer_reject_self(
+    federation: Option<FederationEnabled>,
     db: &crate::db::Database,
     selector: &crate::coordinator_tools::instance::RemoteInstanceSelector,
     resolution: crate::coordinator_tools::instance::PeerResolution,
 ) -> Result<ResolvedPeer, FederationClientError> {
+    let federation = require_federation(federation)?;
     if let Ok(id) = InstanceId::from_str(selector.as_str()) {
         if selector.as_str() == id.to_string() && id == db.instance_id().await? {
             return Err(FederationClientError::SelfPeerSelector);
         }
     }
-    let peer = resolve_tool_peer_allow_self(db, selector, resolution).await?;
+    let peer = resolve_tool_peer_allow_self(Some(federation), db, selector, resolution).await?;
     if peer.instance_id() == db.instance_id().await? {
         return Err(FederationClientError::SelfPeerSelector);
     }
@@ -722,7 +755,7 @@ pub(crate) async fn resolve_saved_peer_for_test(
     db: &crate::db::Database,
     selector: &str,
 ) -> Result<ResolvedPeer, FederationClientError> {
-    resolve_saved_peer(db, selector).await
+    resolve_saved_peer(gate::test_federation(), db, selector).await
 }
 
 pub async fn send_remote_conversation_message(
@@ -743,7 +776,7 @@ pub async fn send_remote_conversation_message(
         "{}api/federation/peer/send-conversation-message",
         peer.connection.base_url
     );
-    let response = remote_query_client(&peer.connection.tls_trust)?
+    let response = remote_query_client(peer.federation, &peer.connection.tls_trust)?
         .post(endpoint)
         .bearer_auth(peer.connection.bearer_credential.expose())
         .json(request)
@@ -789,7 +822,10 @@ fn decode_remote_send_response(
             "HTTP {status}"
         )));
     }
-    let response: RemoteSendMessageResponse = serde_json::from_slice(bytes)?;
+    let mut response: RemoteSendMessageResponse = serde_json::from_slice(bytes)?;
+    if let RemoteSendReceipt::Rejected { message, .. } = &mut response.receipt {
+        *message = peer_text::PeerSuppliedText::from_peer(message).to_string();
+    }
     if response.destination_instance_id != request.destination_instance_id {
         return Err(FederationClientError::DestinationMismatch);
     }
@@ -879,6 +915,8 @@ pub struct RemoteQueryDatabaseResponse {
 pub enum FederationClientError {
     #[error("remote send response provenance mismatch")]
     SendProvenanceMismatch,
+    #[error("federation requires an owner password (PHOENIX_PASSWORD) on this instance; no local fallback")]
+    FederationRequiresOwnerPassword,
     #[error("peer connection not found")]
     PeerNotFound,
     #[error("peer display name is ambiguous")]
@@ -923,7 +961,12 @@ pub enum FederationClientError {
     },
     #[error("remote query rejected: {0}")]
     RemoteRejected(String),
-    #[error("invalid federation response: {0}")]
+    #[error(
+        "invalid federation response: {} error at line {} column {}",
+        invalid_response_category(.0),
+        .0.line(),
+        .0.column()
+    )]
     InvalidResponse(#[from] serde_json::Error),
     #[error("destination identity mismatch")]
     DestinationMismatch,
@@ -933,16 +976,28 @@ pub enum FederationClientError {
     ProvenanceMismatch(String),
 }
 
+/// Peer bodies are untrusted, so a decode failure reports only its location,
+/// never serde's message, which can quote peer input.
+fn invalid_response_category(error: &serde_json::Error) -> &'static str {
+    match error.classify() {
+        serde_json::error::Category::Io => "I/O",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "shape",
+        serde_json::error::Category::Eof => "truncation",
+    }
+}
+
 pub async fn query_remote_database(
     db: &crate::db::Database,
     peer: &ResolvedPeer,
     sql: &str,
 ) -> Result<RemoteQueryDatabaseResponse, FederationClientError> {
     let peer_instance_id = peer.instance_id();
+    let federation = peer.federation;
     let peer = &peer.connection;
     let caller_instance_id = db.instance_id().await?;
     let endpoint = peer.base_url.query_database_endpoint();
-    let client = remote_query_client(&peer.tls_trust)?;
+    let client = remote_query_client(federation, &peer.tls_trust)?;
     let response = client
         .post(endpoint.as_url().clone())
         .bearer_auth(peer.bearer_credential.expose())
@@ -961,7 +1016,12 @@ pub async fn query_remote_database(
     decode_remote_query_response(status, &bytes, peer_instance_id, caller_instance_id)
 }
 
-fn remote_query_client(tls_trust: &PeerTlsTrust) -> Result<reqwest::Client, FederationClientError> {
+/// Every outbound peer request is built here; the [`FederationEnabled`] proof
+/// makes a passwordless instance unable to reach a peer.
+fn remote_query_client(
+    _federation: FederationEnabled,
+    tls_trust: &PeerTlsTrust,
+) -> Result<reqwest::Client, FederationClientError> {
     let builder = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -1001,7 +1061,7 @@ fn decode_remote_query_response(
             .and_then(|body| {
                 body.get("error")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
+                    .map(|error| peer_text::PeerSuppliedText::from_peer(error).to_string())
             })
             .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(FederationClientError::RemoteRejected(detail));
@@ -1783,9 +1843,11 @@ fn verify_remote_continue(
             "continuation boundary changed".into(),
         ));
     }
-    Ok(response
-        .result
-        .into_response(response.successor_transcript_id))
+    let mut result = response.result;
+    result.error = result
+        .error
+        .map(|error| peer_text::PeerSuppliedText::from_peer(&error).to_string());
+    Ok(result.into_response(response.successor_transcript_id))
 }
 
 pub async fn remote_continue_conversation(
@@ -1831,12 +1893,11 @@ pub async fn remote_continue_conversation(
         },
     };
     let response: RemoteContinueResponse = send_bounded_peer_request(
+        peer,
         format!(
             "{}api/federation/peer/continue-conversation",
             peer.connection.base_url
         ),
-        peer.connection.bearer_credential.expose(),
-        &peer.connection.tls_trust,
         &request,
     )
     .await?;
@@ -2052,9 +2113,11 @@ fn verify_automatic_continuation_response(
 }
 
 async fn automatic_continuation_peer(
+    federation: Option<FederationEnabled>,
     db: &crate::db::Database,
     selector: &str,
-) -> Result<(InstanceId, InstanceId, phoenix_db::FederationPeerConnection), FederationClientError> {
+) -> Result<(InstanceId, InstanceId, ResolvedPeer), FederationClientError> {
+    let federation = require_federation(federation)?;
     let peer_id = resolve_saved_peer_id(db, selector).await?;
     let caller = db.instance_id().await?;
     if peer_id == caller {
@@ -2064,7 +2127,7 @@ async fn automatic_continuation_peer(
         .federation_peer_connection(peer_id)
         .await?
         .ok_or(FederationClientError::PeerNotFound)?;
-    Ok((peer_id, caller, peer))
+    Ok((peer_id, caller, ResolvedPeer::new(peer, federation)))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2076,23 +2139,23 @@ pub struct RemoteAutomaticContinuationResponse {
 }
 
 pub async fn remote_read_automatic_continuation(
+    federation: Option<FederationEnabled>,
     db: &crate::db::Database,
     selector: &str,
     target: RemoteAutomaticContinuationTarget,
 ) -> Result<crate::automatic_continuation_settings::native::PreferenceView, FederationClientError> {
-    let (peer_id, caller, peer) = automatic_continuation_peer(db, selector).await?;
+    let (peer_id, caller, peer) = automatic_continuation_peer(federation, db, selector).await?;
     let request = RemoteAutomaticContinuationReadRequest {
         destination_instance_id: peer_id,
         caller_instance_id: caller,
         target,
     };
     let response: RemoteAutomaticContinuationResponse = send_bounded_peer_request(
+        &peer,
         format!(
             "{}api/federation/peer/read-automatic-continuation",
-            peer.base_url
+            peer.connection.base_url
         ),
-        peer.bearer_credential.expose(),
-        &peer.tls_trust,
         &request,
     )
     .await?;
@@ -2100,12 +2163,13 @@ pub async fn remote_read_automatic_continuation(
 }
 
 pub async fn remote_set_automatic_continuation(
+    federation: Option<FederationEnabled>,
     db: &crate::db::Database,
     selector: &str,
     target: RemoteAutomaticContinuationTarget,
     preference: bool,
 ) -> Result<crate::automatic_continuation_settings::native::PreferenceView, FederationClientError> {
-    let (peer_id, caller, peer) = automatic_continuation_peer(db, selector).await?;
+    let (peer_id, caller, peer) = automatic_continuation_peer(federation, db, selector).await?;
     let request = RemoteAutomaticContinuationSetRequest {
         destination_instance_id: peer_id,
         caller_instance_id: caller,
@@ -2113,12 +2177,11 @@ pub async fn remote_set_automatic_continuation(
         auto_continue_on_context_exhaustion: preference,
     };
     let response: RemoteAutomaticContinuationResponse = send_bounded_peer_request(
+        &peer,
         format!(
             "{}api/federation/peer/set-automatic-continuation",
-            peer.base_url
+            peer.connection.base_url
         ),
-        peer.bearer_credential.expose(),
-        &peer.tls_trust,
         &request,
     )
     .await?;
@@ -2315,14 +2378,13 @@ async fn resolve_saved_peer_id(
 }
 
 async fn send_bounded_peer_request<T: serde::de::DeserializeOwned>(
+    peer: &ResolvedPeer,
     endpoint: String,
-    bearer: &str,
-    tls_trust: &PeerTlsTrust,
     body: &impl Serialize,
 ) -> Result<T, FederationClientError> {
-    let response = remote_query_client(tls_trust)?
+    let response = remote_query_client(peer.federation, &peer.connection.tls_trust)?
         .post(endpoint)
-        .bearer_auth(bearer)
+        .bearer_auth(peer.connection.bearer_credential.expose())
         .json(body)
         .send()
         .await?;
@@ -2339,7 +2401,7 @@ async fn send_bounded_peer_request<T: serde::de::DeserializeOwned>(
                 value
                     .get("error")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
+                    .map(|error| peer_text::PeerSuppliedText::from_peer(error).to_string())
             })
             .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(FederationClientError::RemoteRejected(detail));
@@ -2382,12 +2444,11 @@ pub async fn resolve_remote_reference(
     let peer_id = peer.instance_id();
     let caller = db.instance_id().await?;
     let mut response: RemoteResolveReferenceResponse = send_bounded_peer_request(
+        peer,
         format!(
             "{}api/federation/peer/resolve-reference",
             peer.connection.base_url
         ),
-        peer.connection.bearer_credential.expose(),
-        &peer.connection.tls_trust,
         &RemoteResolveReferenceRequest {
             destination_instance_id: peer_id,
             target: requested.clone(),
@@ -2466,12 +2527,11 @@ pub async fn read_remote_conversation(
         cursor,
     };
     let response: RemoteReadConversationResponse = send_bounded_peer_request(
+        peer,
         format!(
             "{}api/federation/peer/read-conversation",
             peer.connection.base_url
         ),
-        peer.connection.bearer_credential.expose(),
-        &peer.connection.tls_trust,
         &request,
     )
     .await?;
@@ -2664,12 +2724,11 @@ pub(crate) async fn prepare_remote_goal(
         source,
     };
     let response: RemotePrepareGoalResponse = send_bounded_peer_request(
+        peer,
         format!(
             "{}api/federation/peer/prepare-goal",
             peer.connection.base_url
         ),
-        peer.connection.bearer_credential.expose(),
-        &peer.connection.tls_trust,
         &request,
     )
     .await?;
@@ -2690,9 +2749,8 @@ pub(crate) async fn apply_remote_goal(
         action_reference: reference,
     };
     let response: RemoteApplyGoalResponse = send_bounded_peer_request(
+        peer,
         format!("{}api/federation/peer/apply-goal", peer.connection.base_url),
-        peer.connection.bearer_credential.expose(),
-        &peer.connection.tls_trust,
         &request,
     )
     .await?;
@@ -2722,9 +2780,8 @@ pub async fn read_remote_goal(
         wait,
     };
     let response: RemoteReadGoalResponse = send_bounded_peer_request(
+        peer,
         format!("{}api/federation/peer/read-goal", peer.connection.base_url),
-        peer.connection.bearer_credential.expose(),
-        &peer.connection.tls_trust,
         &request,
     )
     .await?;
@@ -2996,7 +3053,10 @@ async fn read_conversation_with_limits(
             requested: request.target,
             cursor: request.cursor,
             next_cursor: page.next_cursor,
-            content: page.content,
+            content: phoenix_core::domain::instance_identity::redact_peer_bearer_credentials(
+                &page.content,
+            )
+            .into_owned(),
         })
         .into_response(),
         Ok(Err(error)) => bounded_read_error_response(error),
@@ -3183,8 +3243,12 @@ async fn query_database_with_admission(
         state.message_retriever.clone(),
     );
     let sql = request.sql;
-    match spawn_with_admission_permit(permit, async move { service.query_database(&sql).await })
-        .await
+    match spawn_with_admission_permit(permit, async move {
+        service
+            .query_database(&sql, phoenix_db::CoordinatorQueryAudience::Peer)
+            .await
+    })
+    .await
     {
         Ok(Ok(result)) => Json(RemoteQueryDatabaseResponse {
             destination_instance_id,
@@ -3221,7 +3285,7 @@ where
 }
 
 pub async fn issue_enrollment(
-    _owner: OwnerAuthenticated,
+    _owner: FederationOwnerAuthenticated,
     State(state): State<AppState>,
     Json(request): Json<IssueEnrollmentRequest>,
 ) -> Response {
@@ -3235,6 +3299,9 @@ pub async fn issue_enrollment(
     if request.caller_instance_id == local_id {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
+    let Ok(receiver_base_url) = request.receiver_base_url.parse::<PeerBaseUrl>() else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
 
     let token = random_peer_token();
     let verifier = FederationCredentialVerifier::from_bearer(token.as_bytes());
@@ -3256,6 +3323,7 @@ pub async fn issue_enrollment(
         Json(EnrollmentTransferBundle {
             receiver_instance_id: local_id,
             caller_instance_id: request.caller_instance_id,
+            receiver_base_url: receiver_base_url.to_string(),
             token,
             tls_trust: state.federation_tls_trust.clone(),
         }),
@@ -3264,7 +3332,7 @@ pub async fn issue_enrollment(
 }
 
 pub async fn import_peer_connection(
-    _owner: OwnerAuthenticated,
+    _owner: FederationOwnerAuthenticated,
     State(state): State<AppState>,
     Json(request): Json<ImportPeerConnectionRequest>,
 ) -> Response {
@@ -3280,7 +3348,7 @@ pub async fn import_peer_connection(
     {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
-    let Ok(base_url) = request.base_url.parse() else {
+    let Ok(base_url) = request.enrollment.receiver_base_url.parse::<PeerBaseUrl>() else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
     let Ok(bearer_credential) =
@@ -3313,7 +3381,7 @@ pub async fn import_peer_connection(
 }
 
 pub async fn revoke_enrollment(
-    _owner: OwnerAuthenticated,
+    _owner: FederationOwnerAuthenticated,
     State(state): State<AppState>,
     Path(caller_instance_id): Path<InstanceId>,
 ) -> Response {
@@ -4567,7 +4635,7 @@ fn native_prepare_post<Q: Serialize + DeserializeOwned>(
     // Constructed Rust requests must satisfy the same strict wire checks as ingress.
     serde_json::from_slice::<Q>(&bytes)
         .map_err(|_| native_protocol("request witnesses are malformed"))?;
-    let client = remote_query_client(&peer.connection.tls_trust)?;
+    let client = remote_query_client(peer.federation, &peer.connection.tls_trust)?;
     Ok(client
         .post(format!(
             "{}{}",
@@ -4623,21 +4691,22 @@ fn native_response_error(status: reqwest::StatusCode, body: &[u8]) -> Federation
         if !native_error_status_matches(status, error.error_type) || error.error.trim().is_empty() {
             return native_protocol("error classification disagrees with HTTP status");
         }
+        let detail = peer_text::PeerSuppliedText::from_peer(&error.error).to_string();
         return match error.error_type {
             NativeActionErrorCode::Unauthorized | NativeActionErrorCode::Forbidden => {
-                FederationClientError::NativeIdentityRejected(error.error)
+                FederationClientError::NativeIdentityRejected(detail)
             }
             NativeActionErrorCode::UnsupportedEndpoint => {
                 FederationClientError::NativeEndpointUnsupported
             }
             NativeActionErrorCode::Unavailable | NativeActionErrorCode::Internal => {
-                FederationClientError::NativeRemoteFailure(error.error)
+                FederationClientError::NativeRemoteFailure(detail)
             }
             NativeActionErrorCode::InvalidRequest
             | NativeActionErrorCode::NotFound
             | NativeActionErrorCode::Conflict
             | NativeActionErrorCode::TooLarge => {
-                FederationClientError::NativeDomainRejected(error.error)
+                FederationClientError::NativeDomainRejected(detail)
             }
         };
     }
@@ -5934,7 +6003,8 @@ mod tests {
         };
         use tower::ServiceExt as _;
 
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let peer = InstanceId::new();
         let bearer = format!("phx_peer_{}", "u".repeat(43));
         state
@@ -6045,7 +6115,8 @@ mod tests {
 
     #[tokio::test]
     async fn watch_uuid_selector_does_not_switch_to_another_peers_uuid_shaped_name() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let absent_id = InstanceId::new();
         let other_id = InstanceId::new();
         save_test_peer(
@@ -6063,6 +6134,7 @@ mod tests {
         };
         assert!(matches!(
             resolve_tool_peer_reject_self(
+                Some(crate::api::federation::gate::test_federation()),
                 &state.db,
                 &selector,
                 crate::coordinator_tools::instance::PeerResolution::WatchUuidIdentity,
@@ -6071,6 +6143,7 @@ mod tests {
             Err(FederationClientError::PeerNotFound)
         ));
         let peer = resolve_tool_peer_reject_self(
+            Some(crate::api::federation::gate::test_federation()),
             &state.db,
             &selector,
             crate::coordinator_tools::instance::PeerResolution::SavedUuidOrName,
@@ -6082,7 +6155,8 @@ mod tests {
 
     #[tokio::test]
     async fn saved_self_peer_resolution_obeys_explicit_policy() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let local_id = state.db.instance_id().await.unwrap();
         save_test_peer(&state, local_id, "self-alias", "https://self.example", "s").await;
 
@@ -6096,12 +6170,23 @@ mod tests {
                 crate::coordinator_tools::instance::PeerResolution::SavedUuidOrName,
                 crate::coordinator_tools::instance::PeerResolution::WatchUuidIdentity,
             ] {
-                let peer = resolve_tool_peer_allow_self(&state.db, &selector, resolution)
-                    .await
-                    .unwrap();
+                let peer = resolve_tool_peer_allow_self(
+                    Some(crate::api::federation::gate::test_federation()),
+                    &state.db,
+                    &selector,
+                    resolution,
+                )
+                .await
+                .unwrap();
                 assert_eq!(peer.instance_id(), local_id);
                 assert!(matches!(
-                    resolve_tool_peer_reject_self(&state.db, &selector, resolution).await,
+                    resolve_tool_peer_reject_self(
+                        Some(crate::api::federation::gate::test_federation()),
+                        &state.db,
+                        &selector,
+                        resolution
+                    )
+                    .await,
                     Err(FederationClientError::SelfPeerSelector)
                 ));
             }
@@ -6141,7 +6226,8 @@ mod tests {
 
     #[tokio::test]
     async fn saved_peer_selection_uses_exact_uuid_or_unique_name_and_refuses_ambiguity() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let first = InstanceId::from_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
         let second = InstanceId::new();
         let shadow = InstanceId::new();
@@ -6209,7 +6295,12 @@ mod tests {
         let local = state.db.instance_id().await.unwrap();
         save_test_peer(&state, local, "self", "https://self.example", "9").await;
         assert!(matches!(
-            automatic_continuation_peer(&state.db, "self").await,
+            automatic_continuation_peer(
+                Some(crate::api::federation::gate::test_federation()),
+                &state.db,
+                "self"
+            )
+            .await,
             Err(FederationClientError::SelfPeerSelector)
         ));
         for selector in [" unique", "unique ", " unique ", "Unique", "UNIQUE"] {
@@ -6338,7 +6429,8 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_reference_with_limits_enforces_admission_before_resolution() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let destination_instance_id = state.db.instance_id().await.unwrap();
         let peer = || {
             let caller = InstanceId::new();
@@ -6506,7 +6598,8 @@ mod tests {
 
     #[tokio::test]
     async fn remote_pages_require_exact_transcript_after_product_continuation() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let product_id = create_paginated_transition_source(&state).await;
         let caller = InstanceId::new();
         let bearer = format!("phx_peer_{}", "c".repeat(43));
@@ -6560,6 +6653,59 @@ mod tests {
         assert_eq!(pinned.requested, exact_t1());
         assert!(pinned.content.contains("transition T1 message"));
         assert!(!pinned.content.contains("successor-only-marker"));
+    }
+
+    #[tokio::test]
+    async fn remote_read_redacts_peer_bearer_shapes() {
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        state
+            .db
+            .create_conversation("redaction-source", "redaction", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let leaked = format!("phx_peer_{}", "L".repeat(43));
+        state
+            .db
+            .add_message(
+                "redaction-message",
+                "redaction-source",
+                &crate::db::MessageContent::user(format!("bearer is {leaked} ok")),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let caller = InstanceId::new();
+        let bearer = format!("phx_peer_{}", "c".repeat(43));
+        state
+            .db
+            .replace_federation_enrollment(
+                caller,
+                &"caller".parse().unwrap(),
+                &FederationCredentialVerifier::from_bearer(bearer.as_bytes()),
+            )
+            .await
+            .unwrap();
+        let destination = state.db.instance_id().await.unwrap();
+        let app = crate::api::handlers::create_router(state);
+        let read = peer_read_conversation(
+            &app,
+            &bearer,
+            destination,
+            RemoteConversationTarget::ExactTranscript {
+                transcript_id: "redaction-source".to_string(),
+                message_id: None,
+            },
+            0,
+        )
+        .await;
+        let read = decode_successful_remote_read(read).await;
+        assert!(!read.content.contains(&leaked), "{}", read.content);
+        assert!(read.content.contains(&format!(
+            "bearer is {} ok",
+            phoenix_core::domain::instance_identity::PEER_BEARER_REDACTION
+        )));
     }
 
     fn automatic_continuation_response(
@@ -6676,7 +6822,8 @@ mod tests {
     #[tokio::test]
     async fn peer_automatic_continuation_roundtrip_rejects_bad_identity_and_revocation() {
         use tower::ServiceExt as _;
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let ordinary = state
             .db
             .create_conversation("peer-settings", "peer-settings", "/tmp", true, None, None)
@@ -6860,7 +7007,8 @@ mod tests {
     async fn peer_routes_enforce_auth_destination_and_stable_exact_semantics() {
         use tower::ServiceExt as _;
 
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         state
             .db
             .create_conversation("remote-transcript", "remote", "/tmp", true, None, None)
@@ -7291,10 +7439,11 @@ mod tests {
     #[tokio::test]
     async fn reserved_local_peer_names_reject_enrollment_and_import_without_replacement() {
         use axum::{body::Body, http::Request};
-        use phoenix_core::domain::instance_identity::{PeerBaseUrl, PeerBearerCredential};
+        use phoenix_core::domain::instance_identity::PeerBearerCredential;
         use tower::ServiceExt as _;
 
-        let mut state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let mut state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         state.password = Some(
             phoenix_core::domain::instance_identity::OwnerPassword::parse("owner-password".into())
                 .unwrap(),
@@ -7325,13 +7474,13 @@ mod tests {
             for (path, body) in [
                 (
                     "/api/federation/enrollments",
-                    serde_json::json!({"caller_instance_id":peer,"caller_display_name":name}),
+                    serde_json::json!({"caller_instance_id":peer,"caller_display_name":name,"receiver_base_url":"https://receiver.example"}),
                 ),
                 (
                     "/api/federation/peers/import",
                     serde_json::json!({
-                        "peer_display_name":name,"base_url":"https://replacement.example",
-                        "enrollment":{"receiver_instance_id":peer,"caller_instance_id":local,"token":bearer.expose(),"tls_trust":PeerTlsTrust::PlatformRoots}
+                        "peer_display_name":name,
+                        "enrollment":{"receiver_instance_id":peer,"caller_instance_id":local,"receiver_base_url":"https://replacement.example","token":bearer.expose(),"tls_trust":PeerTlsTrust::PlatformRoots}
                     }),
                 ),
             ] {
@@ -7379,16 +7528,17 @@ mod tests {
 
     #[tokio::test]
     async fn peer_import_rejects_bundle_for_another_caller() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let response = import_peer_connection(
-            OwnerAuthenticated,
+            FederationOwnerAuthenticated::new(OwnerAuthenticated, gate::test_federation()),
             State(state),
             Json(ImportPeerConnectionRequest {
                 peer_display_name: "peer".parse().unwrap(),
-                base_url: "https://peer.example".to_string(),
                 enrollment: EnrollmentTransferBundle {
                     receiver_instance_id: InstanceId::new(),
                     caller_instance_id: InstanceId::new(),
+                    receiver_base_url: "https://peer.example".to_string(),
                     token: format!("phx_peer_{}", "a".repeat(43)),
                     tls_trust: PeerTlsTrust::PlatformRoots,
                 },
@@ -7400,10 +7550,125 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "one issuance-to-import journey")]
+    async fn issued_bundle_defines_imported_peer_origin_without_separate_input() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+
+        let receiver =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let caller =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let caller_id = caller.db.instance_id().await.unwrap();
+        let receiver_id = receiver.db.instance_id().await.unwrap();
+        let owner = |path: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", gate::TEST_OWNER_PASSWORD),
+                )
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let receiver_app = crate::api::handlers::create_router(receiver);
+        for invalid in ["http://receiver.example", "https://receiver.example/path"] {
+            let rejected = receiver_app
+                .clone()
+                .oneshot(owner(
+                    "/api/federation/enrollments",
+                    serde_json::json!({
+                        "caller_instance_id": caller_id,
+                        "caller_display_name": "caller",
+                        "receiver_base_url": invalid,
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                rejected.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{invalid}"
+            );
+        }
+        let issued = receiver_app
+            .oneshot(owner(
+                "/api/federation/enrollments",
+                serde_json::json!({
+                    "caller_instance_id": caller_id,
+                    "caller_display_name": "caller",
+                    "receiver_base_url": "https://receiver.example:8443",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(issued.status(), StatusCode::CREATED);
+        let bundle: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(issued.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bundle["receiver_base_url"],
+            "https://receiver.example:8443/"
+        );
+
+        let caller_app = crate::api::handlers::create_router(caller.clone());
+        let with_separate_origin = caller_app
+            .clone()
+            .oneshot(owner(
+                "/api/federation/peers/import",
+                serde_json::json!({
+                    "peer_display_name": "receiver",
+                    "base_url": "https://typo.example",
+                    "enrollment": bundle,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            with_separate_origin.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(caller
+            .db
+            .federation_peer_connection(receiver_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let imported = caller_app
+            .oneshot(owner(
+                "/api/federation/peers/import",
+                serde_json::json!({ "peer_display_name": "receiver", "enrollment": bundle }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::OK);
+        let saved = caller
+            .db
+            .federation_peer_connection(receiver_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.base_url,
+            "https://receiver.example:8443"
+                .parse::<PeerBaseUrl>()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn outbound_resolve_uses_authenticated_https_and_validates_provenance() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let caller = state.db.instance_id().await.unwrap();
         let destination = InstanceId::new();
         let bearer = phoenix_core::domain::instance_identity::PeerBearerCredential::parse(format!(
@@ -7504,7 +7769,11 @@ mod tests {
             std::fs::read_to_string(trusted.ca_cert_path.unwrap()).unwrap(),
         )
         .unwrap();
-        let client = remote_query_client(&PeerTlsTrust::PrivateCa { certificate_pem }).unwrap();
+        let client = remote_query_client(
+            crate::api::federation::gate::test_federation(),
+            &PeerTlsTrust::PrivateCa { certificate_pem },
+        )
+        .unwrap();
 
         let other = tempfile::tempdir().unwrap();
         let other = crate::tls::load_config(&crate::tls::ConfigSource::Auto {
@@ -7531,7 +7800,8 @@ mod tests {
     #[tokio::test]
     async fn authenticated_remote_query_does_not_follow_307_or_308() {
         use phoenix_core::domain::instance_identity::PeerBearerCredential;
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let peer = InstanceId::new();
         let token = PeerBearerCredential::parse(format!("phx_peer_{}", "a".repeat(43))).unwrap();
 
@@ -7698,8 +7968,23 @@ mod tests {
         assert!(matches!(
             result,
             Err(FederationClientError::RemoteRejected(detail))
-                if detail == "specific SQL diagnostic"
+                if detail == "[peer-supplied text] specific SQL diagnostic"
         ));
+
+        let oversized = format!(r#"{{"error":"{}"}}"#, "x".repeat(64 * 1024));
+        let Err(FederationClientError::RemoteRejected(detail)) = decode_remote_query_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            oversized.as_bytes(),
+            expected_destination,
+            InstanceId::new(),
+        ) else {
+            panic!("oversized peer error must stay a remote rejection");
+        };
+        assert!(
+            detail.len() <= peer_text::MAX_PEER_TEXT_BYTES + 32,
+            "{}",
+            detail.len()
+        );
     }
 
     #[test]
@@ -7762,7 +8047,8 @@ mod tests {
 
     #[tokio::test]
     async fn query_database_rejects_exhausted_admission_before_sql_execution() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let destination_instance_id = state.db.instance_id().await.unwrap();
         let admission = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let caller = InstanceId::new();
@@ -7794,7 +8080,8 @@ mod tests {
     #[tokio::test]
     async fn automatic_continuation_identity_refusals_remain_pending_after_authority_closes() {
         for mismatch in [StatusCode::CONFLICT, StatusCode::UNAUTHORIZED] {
-            let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+            let state =
+                crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
             let runtime = state.runtime.clone();
             let destination = state.db.instance_id().await.unwrap();
             let caller = InstanceId::new();
@@ -7902,7 +8189,8 @@ mod tests {
 
     #[tokio::test]
     async fn native_create_error_response_remains_pending_after_authority_closes() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let caller = InstanceId::new();
         let peer = test_native_create_peer(caller);
         let request = test_native_create_request(caller, InstanceId::new(), "/tmp".to_string());
@@ -7916,7 +8204,8 @@ mod tests {
 
     #[tokio::test]
     async fn native_create_success_response_remains_pending_after_authority_closes() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let caller = InstanceId::new();
         let local = state.db.instance_id().await.unwrap();
         let verifier =
@@ -7942,7 +8231,8 @@ mod tests {
 
     #[tokio::test]
     async fn peer_continue_conversation_never_starts_after_authority_closes() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let runtime = state.runtime.clone();
         runtime
             .acquire_local_authority_pass()
@@ -7967,7 +8257,8 @@ mod tests {
 
     #[tokio::test]
     async fn peer_continue_conversation_never_responds_when_authority_closes_mid_operation() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let runtime = state.runtime.clone();
         let owner = runtime.acquire_local_authority_pass().unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -7995,7 +8286,8 @@ mod tests {
 
     #[tokio::test]
     async fn peer_authority_closure_and_write_panic_remain_pending() {
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let runtime = state.runtime.clone();
         let owner = runtime.acquire_local_authority_pass().unwrap();
         let pass = crate::automatic_continuation_settings::native::PreferenceWritePass::new(owner);
@@ -8011,7 +8303,8 @@ mod tests {
             () = std::future::ready(()) => true,
         });
 
-        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let runtime = state.runtime.clone();
         let worker_runtime = runtime.clone();
         let join = tokio::spawn(async move {

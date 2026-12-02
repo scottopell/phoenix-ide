@@ -53,8 +53,10 @@ async fn fixture() -> (
     String,
     crate::db::Conversation,
 ) {
-    fixture_from_state(crate::api::handlers::hard_delete_cascade_tests::make_test_state().await)
-        .await
+    fixture_from_state(
+        crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await,
+    )
+    .await
 }
 
 async fn fixture_from_state(
@@ -550,7 +552,7 @@ async fn state_from_database_path(path: &std::path::Path) -> AppState {
     let db = crate::db::Database::open_migrated_for_test(path.to_str().unwrap())
         .await
         .unwrap();
-    crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db(db)
+    crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state_with_db(db)
 }
 
 async fn close_state(state: AppState, app: Router) {
@@ -900,4 +902,53 @@ async fn unchanged_stable_retry_after_continuation_keeps_original_exact_acceptan
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn peer_sends_to_coordinator_chain_or_sub_agent_are_rejected_for_every_sender_kind() {
+    let (state, app, _caller, bearer, parent) = fixture().await;
+    let destination = state.db.instance_id().await.unwrap();
+    let coordinator = state
+        .db
+        .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+        .await
+        .unwrap();
+    let child = state
+        .db
+        .create_conversation(
+            "sub-agent",
+            "sub-agent",
+            "/tmp",
+            false,
+            Some(&parent.id),
+            None,
+        )
+        .await
+        .unwrap();
+    let coordinator_sender: RemoteSenderAttestation = serde_json::from_value(json!({
+        "kind": "coordinator",
+        "product_conversation_id": "remote-coordinator",
+        "transcript_id": "remote-coordinator-transcript",
+        "source_call": {"message_id": "source-assistant", "tool_use_id": "source-send"}
+    }))
+    .unwrap();
+    for sender in [sender(), coordinator_sender] {
+        for target in [&coordinator.id, &child.id] {
+            let mut body = request(destination, exact(target));
+            body.sender = sender.clone();
+            let response = send(&app, &body, &bearer).await;
+            assert!(
+                matches!(
+                    response.receipt,
+                    RemoteSendReceipt::Rejected {
+                        code: RemoteSendRejectionCode::InvalidTarget,
+                        ..
+                    }
+                ),
+                "{target}: {:?}",
+                response.receipt
+            );
+        }
+    }
+    assert_eq!(effect_counts(&state).await, (0, 0, 0));
 }

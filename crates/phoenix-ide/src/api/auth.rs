@@ -4,8 +4,8 @@
 //! authenticate with an opaque random **session token** minted at login and
 //! held server-side in [`SessionStore`]; the password itself never travels in a
 //! cookie. API clients may still present the password directly via
-//! `Authorization: Bearer <password>`. When `PHOENIX_PASSWORD` is unset, auth is
-//! bypassed entirely (backward compatible).
+//! `Authorization: Bearer <password>`. When `PHOENIX_PASSWORD` is unset, owner
+//! auth is bypassed and every federation surface refuses.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -25,6 +25,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use super::assets::public_root_asset;
+use super::federation::FederationEnabled;
 use super::AppState;
 use phoenix_core::domain::instance_identity::{FederationCredentialVerifier, InstanceId};
 
@@ -70,6 +71,41 @@ where
             .get::<Self>()
             .copied()
             .ok_or(StatusCode::FORBIDDEN)
+    }
+}
+
+/// Owner authentication on an instance that has an owner password configured.
+///
+/// Federation owner-management handlers take this instead of
+/// [`OwnerAuthenticated`]: a passwordless instance treats every request as the
+/// owner, so plain owner authentication is not sufficient for federation.
+#[derive(Debug, Clone, Copy)]
+pub struct FederationOwnerAuthenticated {
+    pub federation: FederationEnabled,
+}
+
+impl FederationOwnerAuthenticated {
+    pub(crate) fn new(_owner: OwnerAuthenticated, federation: FederationEnabled) -> Self {
+        Self { federation }
+    }
+}
+
+impl FromRequestParts<AppState> for FederationOwnerAuthenticated {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(federation) = state.federation() else {
+            return Err(super::federation::gate::refusal_response());
+        };
+        let owner = parts
+            .extensions
+            .get::<OwnerAuthenticated>()
+            .copied()
+            .ok_or_else(|| StatusCode::FORBIDDEN.into_response())?;
+        Ok(Self::new(owner, federation))
     }
 }
 
@@ -500,6 +536,9 @@ pub async fn peer_auth_middleware(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    if state.federation().is_none() {
+        return super::federation::gate::refusal_response();
+    }
     let authenticated = bearer_token(&req)
         .filter(|token| token.starts_with("phx_peer_"))
         .map(|token| FederationCredentialVerifier::from_bearer(token.as_bytes()));
@@ -729,6 +768,96 @@ mod tests {
                 "SPA route {sample} is served by the router but not auth-exempt"
             );
         }
+    }
+
+    /// Concrete request path for an axum route template, with every `{param}`
+    /// segment filled by a sample value.
+    fn sample_path(template: &str) -> String {
+        template
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    "sample-param"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// Route auth inventory: every owner-layer route is owner-authenticated by
+    /// `auth_middleware` unless it is on this explicit allowlist, and the peer
+    /// namespace is served only by the peer layer.
+    #[tokio::test]
+    async fn route_auth_inventory_exempts_only_allowlisted_owner_routes() {
+        const EXEMPT_OWNER_ROUTES: &[&str] = &[
+            "/service-worker.js",
+            "/phoenix.svg",
+            "/version",
+            "/api/version",
+            "/api/auth/status",
+            "/api/auth/login",
+            "/s/{token}",
+            "/api/share/{token}/conversation",
+            "/api/share/{token}/events",
+            "/api/share/{token}/svg-artifacts/{artifact_id}",
+            "/api/share/{token}/svg-artifacts/{artifact_id}/source",
+            "/api/share/{token}/svg-artifacts/{artifact_id}/download",
+            "/assets/{*path}",
+            "/api/suggest",
+            "/api/mcp/oauth/callback",
+        ];
+        let allowed: std::collections::BTreeSet<&str> = EXEMPT_OWNER_ROUTES
+            .iter()
+            .copied()
+            .chain(
+                super::super::spa_routes::SPA_ROUTES
+                    .iter()
+                    .map(|route| route.pattern()),
+            )
+            .chain(
+                super::super::assets::PUBLIC_ROOT_ASSETS
+                    .iter()
+                    .map(|asset| asset.path),
+            )
+            .collect();
+
+        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let (_, inventory) = crate::api::handlers::create_router_with_inventory(state);
+        assert!(!inventory.owner_layer.is_empty());
+        assert!(!inventory.peer_layer.is_empty());
+
+        let unexpected: Vec<&str> = inventory
+            .owner_layer
+            .iter()
+            .copied()
+            .filter(|path| is_exempt_path(&sample_path(path)) && !allowed.contains(path))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "owner-layer routes bypass auth_middleware without an allowlist entry: {unexpected:?}"
+        );
+        let peer_namespace_on_owner_layer: Vec<&str> = inventory
+            .owner_layer
+            .iter()
+            .copied()
+            .filter(|path| path.starts_with("/api/federation/peer/"))
+            .collect();
+        assert!(
+            peer_namespace_on_owner_layer.is_empty(),
+            "peer-namespace routes registered on the owner layer: {peer_namespace_on_owner_layer:?}"
+        );
+        let outside_peer_namespace: Vec<&str> = inventory
+            .peer_layer
+            .iter()
+            .copied()
+            .filter(|path| !path.starts_with("/api/federation/peer/"))
+            .collect();
+        assert!(
+            outside_peer_namespace.is_empty(),
+            "peer-layer routes outside the peer namespace: {outside_peer_namespace:?}"
+        );
     }
 
     async fn test_store() -> SessionStore {

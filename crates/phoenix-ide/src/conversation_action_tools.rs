@@ -241,6 +241,9 @@ impl RoutedTool for RenameConversation {
     fn resolution_db(&self) -> &crate::db::Database {
         self.0.db()
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.0.federation()
+    }
     fn self_peer_policy(&self) -> SelfPeerPolicy {
         SelfPeerPolicy::Reject
     }
@@ -606,6 +609,9 @@ impl RoutedTool for CreateConversation {
     fn resolution_db(&self) -> &crate::db::Database {
         self.0.db()
     }
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.0.federation()
+    }
     fn self_peer_policy(&self) -> SelfPeerPolicy {
         SelfPeerPolicy::Reject
     }
@@ -779,7 +785,10 @@ fn remote_native_creation_status(
                 Execution::Running {} => phoenix_db::ProductCreationInitialExecution::Running,
                 Execution::Completed {} => phoenix_db::ProductCreationInitialExecution::Completed,
                 Execution::Failed { reason } => {
-                    phoenix_db::ProductCreationInitialExecution::Failed { reason }
+                    phoenix_db::ProductCreationInitialExecution::Failed {
+                        reason: federation::peer_text::PeerSuppliedText::from_peer(&reason)
+                            .to_string(),
+                    }
                 }
                 Execution::Cancelled {} => phoenix_db::ProductCreationInitialExecution::Cancelled,
                 Execution::AwaitingUserResponse {} => {
@@ -813,7 +822,9 @@ fn remote_native_creation_status(
                 provisioning_stage,
                 provisioning_stage_updated_at: stage_updated_at,
                 retry_at,
-                error,
+                error: error.map(|error| {
+                    federation::peer_text::PeerSuppliedText::from_peer(&error).to_string()
+                }),
                 publication,
                 initial_objective_execution,
                 execution_interpretation: CREATION_EXECUTION_INTERPRETATION,

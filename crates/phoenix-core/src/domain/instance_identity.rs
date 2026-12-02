@@ -331,6 +331,50 @@ fn is_peer_bearer_credential(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// Fixed text that replaces a redacted peer bearer credential.
+pub const PEER_BEARER_REDACTION: &str = "[redacted peer credential]";
+
+fn is_peer_bearer_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+/// Replace every substring with the complete peer bearer credential shape.
+///
+/// Best effort: encoded, split, or otherwise transformed credentials are not
+/// detected.
+#[must_use]
+pub fn redact_peer_bearer_credentials(text: &str) -> std::borrow::Cow<'_, str> {
+    let shape_len = PEER_BEARER_PREFIX.len() + PEER_BEARER_ENCODED_LEN;
+    let bytes = text.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, _) in text.match_indices(PEER_BEARER_PREFIX) {
+        let encoded = start + PEER_BEARER_PREFIX.len();
+        let complete = bytes
+            .get(encoded..start + shape_len)
+            .is_some_and(|encoded| encoded.iter().copied().all(is_peer_bearer_byte));
+        if !complete {
+            continue;
+        }
+        let end = start + shape_len;
+        match ranges.last_mut() {
+            Some((_, last_end)) if start < *last_end => *last_end = (*last_end).max(end),
+            _ => ranges.push((start, end)),
+        }
+    }
+    if ranges.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut redacted = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end) in ranges {
+        redacted.push_str(text.get(copied..start).unwrap_or_default());
+        redacted.push_str(PEER_BEARER_REDACTION);
+        copied = end;
+    }
+    redacted.push_str(text.get(copied..).unwrap_or_default());
+    std::borrow::Cow::Owned(redacted)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnerPassword(String);
 
@@ -731,6 +775,44 @@ mod tests {
         }
         assert!(OwnerPassword::parse(format!("phx_peer_{}", "a".repeat(43))).is_err());
         assert!(OwnerPassword::parse(String::new()).is_err());
+    }
+
+    #[test]
+    fn peer_bearer_redaction_replaces_every_complete_shape() {
+        let token = format!("phx_peer_{}", "a".repeat(43));
+        let other = format!(
+            "phx_peer_{}",
+            "Z9-_".repeat(11).chars().take(43).collect::<String>()
+        );
+        let text = format!("a {token} b{other}c phx_peer_short {token}x");
+        assert_eq!(
+            redact_peer_bearer_credentials(&text),
+            format!(
+                "a {PEER_BEARER_REDACTION} b{PEER_BEARER_REDACTION}c phx_peer_short {PEER_BEARER_REDACTION}x"
+            )
+        );
+        let untouched = "no credential, phx_peer_ alone, phx_peer_é";
+        assert!(matches!(
+            redact_peer_bearer_credentials(untouched),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let overlapping = format!("é phx_{token} é");
+        assert_eq!(
+            redact_peer_bearer_credentials(&overlapping),
+            format!("é phx_{PEER_BEARER_REDACTION} é")
+        );
+        let prefixed = format!("phx_peer_{token}");
+        assert_eq!(
+            redact_peer_bearer_credentials(&prefixed),
+            PEER_BEARER_REDACTION
+        );
+        let adjacent = format!("{token}{token}");
+        assert_eq!(
+            redact_peer_bearer_credentials(&adjacent),
+            format!("{PEER_BEARER_REDACTION}{PEER_BEARER_REDACTION}")
+        );
+        let split = format!("phx_peer_{} {}", "a".repeat(20), "a".repeat(23));
+        assert_eq!(redact_peer_bearer_credentials(&split), split);
     }
 
     #[test]

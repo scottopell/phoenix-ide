@@ -74,6 +74,7 @@ impl Fixture {
             Arc::new(crate::tools::mcp::McpClientManager::new()),
             None,
         ));
+        runtime.enable_federation(crate::api::federation::gate::test_federation());
         let registry = runtime
             .coordinator_tool_registry(&caller, None)
             .await

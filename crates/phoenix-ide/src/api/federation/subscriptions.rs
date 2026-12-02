@@ -1,7 +1,7 @@
 use super::{append_bounded_response_chunk, remote_query_client, FederationClientError};
 use crate::{
     api::{
-        auth::{OwnerAuthenticated, PeerAuthenticated},
+        auth::{FederationOwnerAuthenticated, PeerAuthenticated},
         AppState,
     },
     runtime::RuntimeManager,
@@ -27,9 +27,7 @@ use phoenix_db::federation_subscriptions::{
     RemoteAuthorizationRequest, RemoteNotification, RemoteNotificationDisposition,
     RemoteSuppressionReason,
 };
-use phoenix_db::{
-    federation_subscriptions::RemoteSubscription, Database, FederationPeerConnection,
-};
+use phoenix_db::{federation_subscriptions::RemoteSubscription, Database};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -369,17 +367,18 @@ fn validate_response(
     }
 }
 pub(crate) async fn request_peer(
-    peer: &FederationPeerConnection,
+    peer: &super::ResolvedPeer,
     request: &SubscriptionRequest,
 ) -> Result<SubscriptionResponse, FederationClientError> {
     request_peer_with_timeout(peer, request, std::time::Duration::from_secs(5)).await
 }
 
 pub(crate) async fn request_peer_with_timeout(
-    peer: &FederationPeerConnection,
+    resolved: &super::ResolvedPeer,
     request: &SubscriptionRequest,
     timeout: std::time::Duration,
 ) -> Result<SubscriptionResponse, FederationClientError> {
+    let peer = resolved.connection();
     if peer.peer_instance_id != request.reference.instance_id
         || request.reference.product_conversation_id.as_str().len() > 1024
     {
@@ -394,7 +393,7 @@ pub(crate) async fn request_peer_with_timeout(
     let endpoint = peer
         .base_url
         .navigation_url(&format!("/api/federation/peer/subscriptions/{suffix}"))?;
-    let response = remote_query_client(&peer.tls_trust)?
+    let response = remote_query_client(resolved.federation, &peer.tls_trust)?
         .post(endpoint.as_url().clone())
         .timeout(timeout)
         .bearer_auth(peer.bearer_credential.expose())
@@ -445,7 +444,7 @@ pub(crate) struct RemoteUnsubscribeReceipt {
 
 async fn request_active_peer_subscription(
     db: &Database,
-    peer: &FederationPeerConnection,
+    peer: &super::ResolvedPeer,
     request: &SubscriptionRequest,
 ) -> Result<SubscriptionResponse, FederationClientError> {
     let response = request_peer(peer, request).await;
@@ -499,7 +498,7 @@ pub(crate) async fn create_saved_peer_subscription(
         subscription_id: id,
         operation: SubscriptionOperation::Create,
     };
-    let response = request_active_peer_subscription(db, peer, &request)
+    let response = request_active_peer_subscription(db, resolved, &request)
         .await
         .map_err(|error| error.to_string())?;
     let SubscriptionResult::Created { snapshot } = response.result else {
@@ -534,12 +533,12 @@ pub(crate) async fn unsubscribe_saved_peer(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "active or pending remote subscription not found".to_string())?;
-    unsubscribe_remote(db, peer, &remote).await
+    unsubscribe_remote(db, resolved, &remote).await
 }
 
 pub(crate) async fn unsubscribe_remote(
     db: &Database,
-    peer: &FederationPeerConnection,
+    peer: &super::ResolvedPeer,
     remote: &RemoteSubscription,
 ) -> Result<RemoteUnsubscribeReceipt, String> {
     db.begin_remote_unsubscribe(&remote.reference, remote.subscription_id)
@@ -582,17 +581,20 @@ pub(crate) async fn unsubscribe_remote(
 }
 
 pub(crate) async fn sync_once(
+    federation: Option<super::FederationEnabled>,
     db: &Database,
     runtime: &Arc<RuntimeManager>,
     remote: &RemoteSubscription,
 ) -> Result<(), String> {
+    let federation = super::require_federation(federation).map_err(|error| error.to_string())?;
     db.touch_remote_subscription(remote)
         .await
         .map_err(|error| error.to_string())?;
     let peer = db
         .federation_peer_connection(remote.reference.instance_id)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .map(|connection| super::ResolvedPeer::new(connection, federation));
     let remote = db
         .remote_subscription_by_id(remote.reference.instance_id, remote.subscription_id)
         .await
@@ -697,7 +699,7 @@ async fn drain_notifications(
     db: &Database,
     runtime: &Arc<RuntimeManager>,
     remote: &RemoteSubscription,
-    peer: Option<&FederationPeerConnection>,
+    peer: Option<&super::ResolvedPeer>,
 ) -> Result<(), String> {
     let Some(target) = db
         .coordinator_watch_target()
@@ -888,11 +890,14 @@ impl Drop for SubscriptionSync {
 }
 
 async fn sync_pass_inner(runtime: &Arc<RuntimeManager>) {
+    if runtime.federation().is_none() {
+        return;
+    }
     let db = runtime.db();
     match db.next_remote_subscription_sync_batch(4).await {
         Ok(rows) => {
             for remote in rows {
-                if let Err(error) = sync_once(db, runtime, &remote).await {
+                if let Err(error) = sync_once(runtime.federation(), db, runtime, &remote).await {
                     tracing::debug!(%error, "bounded federated subscription sync deferred");
                 }
             }
@@ -910,7 +915,7 @@ pub struct OwnerSubscriptionRequest {
     pub subscription_id: Uuid,
 }
 pub async fn owner_create(
-    _: OwnerAuthenticated,
+    owner: FederationOwnerAuthenticated,
     State(state): State<AppState>,
     Json(request): Json<OwnerSubscriptionRequest>,
 ) -> Response {
@@ -922,7 +927,7 @@ pub async fn owner_create(
         }
     };
     let peer = match state.db.resolve_federation_peer(&selector).await {
-        Ok(connection) => super::ResolvedPeer { connection },
+        Ok(connection) => super::ResolvedPeer::new(connection, owner.federation),
         Err(error) => {
             tracing::debug!(%error, "owner subscription peer resolution failed");
             return rejected(StatusCode::CONFLICT);
@@ -943,7 +948,10 @@ pub async fn owner_create(
         }
     }
 }
-pub async fn owner_list(_: OwnerAuthenticated, State(state): State<AppState>) -> Response {
+pub async fn owner_list(
+    _: FederationOwnerAuthenticated,
+    State(state): State<AppState>,
+) -> Response {
     match state.db.remote_subscriptions(None, 1024).await {
         Ok(rows) => Json(rows).into_response(),
         Err(_) => rejected(StatusCode::INTERNAL_SERVER_ERROR),
@@ -955,28 +963,28 @@ struct OwnerSubscriptionSyncReceipt {
 }
 
 pub async fn owner_sync(
-    _: OwnerAuthenticated,
+    owner: FederationOwnerAuthenticated,
     State(state): State<AppState>,
     Json(request): Json<OwnerSubscriptionRequest>,
 ) -> Response {
     let peer = match InstanceSelector::parse(request.instance) {
         Ok(selector) => match state.db.resolve_federation_peer(&selector).await {
-            Ok(peer) => peer,
+            Ok(peer) => super::ResolvedPeer::new(peer, owner.federation),
             Err(error) => return rejected(peer_lookup_failure(&error)),
         },
         Err(_) => return rejected(StatusCode::UNPROCESSABLE_ENTITY),
     };
     let reference = SubscriptionReference {
-        instance_id: peer.peer_instance_id,
+        instance_id: peer.instance_id(),
         product_conversation_id: request.product_conversation_id,
     };
     match state
         .db
-        .remote_subscription_by_id(peer.peer_instance_id, request.subscription_id)
+        .remote_subscription_by_id(peer.instance_id(), request.subscription_id)
         .await
     {
         Ok(Some(remote)) if remote.reference == reference => {
-            match sync_once(&state.db, &state.runtime, &remote).await {
+            match sync_once(Some(owner.federation), &state.db, &state.runtime, &remote).await {
                 Ok(()) => Json(OwnerSubscriptionSyncReceipt { synced_once: true }).into_response(),
                 Err(error) => {
                     tracing::debug!(%error, "owner subscription sync failed");
@@ -1001,7 +1009,7 @@ fn peer_lookup_failure(error: &phoenix_db::DbError) -> StatusCode {
 }
 
 pub async fn owner_unsubscribe(
-    _: OwnerAuthenticated,
+    owner: FederationOwnerAuthenticated,
     State(state): State<AppState>,
     Json(request): Json<OwnerSubscriptionRequest>,
 ) -> Response {
@@ -1009,16 +1017,16 @@ pub async fn owner_unsubscribe(
         return rejected(StatusCode::UNPROCESSABLE_ENTITY);
     };
     let peer = match state.db.resolve_federation_peer(&selector).await {
-        Ok(peer) => peer,
+        Ok(peer) => super::ResolvedPeer::new(peer, owner.federation),
         Err(error) => return rejected(peer_lookup_failure(&error)),
     };
     let reference = SubscriptionReference {
-        instance_id: peer.peer_instance_id,
+        instance_id: peer.instance_id(),
         product_conversation_id: request.product_conversation_id.clone(),
     };
     let remote = match state
         .db
-        .remote_subscription_by_id(peer.peer_instance_id, request.subscription_id)
+        .remote_subscription_by_id(peer.instance_id(), request.subscription_id)
         .await
     {
         Ok(Some(remote)) => remote,
@@ -1049,7 +1057,7 @@ pub struct NotificationQuery {
     pub after: Option<SubscriptionCursor>,
 }
 pub async fn owner_notifications(
-    _: OwnerAuthenticated,
+    _: FederationOwnerAuthenticated,
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<NotificationQuery>,
 ) -> Response {

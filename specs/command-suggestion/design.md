@@ -43,8 +43,8 @@ caller over `LlmService::complete` (`specs/llm`).
 
 At startup the server resolves the token before constructing `AppState`:
 
-1. Read `app_settings` keys `suggest_token` and
-   `suggest_token_password_fingerprint`.
+1. Read the `suggest_capability` singleton's `token` and
+   `password_fingerprint`.
 2. Reuse the stored token when it is non-empty and its fingerprint equals the
    current password fingerprint (`api::auth::password_fingerprint`, empty when
    no password is set).

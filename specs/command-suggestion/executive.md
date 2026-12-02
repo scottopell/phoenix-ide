@@ -24,8 +24,9 @@ bound to the password fingerprint.
 **In:**
 - `POST /api/suggest`: stateless, tool-less, one-shot suggestion.
 - Capability-token auth (`X-Phoenix-Suggest-Token`), exempt from password.
-- Token lifecycle: mint → persist (`app_settings`) → reuse → rotate on
-  password change.
+- Token lifecycle: mint → persist (`suggest_capability`, denied to agent SQL;
+  migration 198 moved it from `app_settings`, `suggest_capability_moves_out_of_app_settings`)
+  → reuse → rotate on password change.
 - The `phx` PATH shim (symlink + argv dispatch) and PTY env injection (shell
   and tmux paths).
 - OSC 8 `phxrun:` click-to-run links.

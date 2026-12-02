@@ -71,8 +71,10 @@ WHEN a request reaches `POST /api/federation/peer/query-database`
 THE SYSTEM SHALL require an active receiver-issued peer bearer enrollment under REQ-AUTH-009
 AND SHALL derive caller identity from that enrollment rather than from request JSON, display names, owner passwords, or session cookies.
 
-THE SYSTEM SHALL enforce peer admission even when owner password authentication is disabled
-AND SHALL reject missing, invalid, replaced, or revoked peer credentials and credential-lookup failures before SQL execution.
+WHERE no owner password is configured
+THE SYSTEM SHALL refuse the request under REQ-AUTH-010 before credential lookup.
+
+THE SYSTEM SHALL reject missing, invalid, replaced, or revoked peer credentials and credential-lookup failures before SQL execution.
 
 THE SYSTEM SHALL keep issuance, replacement, and revocation on the owner-management channel
 AND SHALL NOT grant those operations through peer credentials.
@@ -104,8 +106,9 @@ THE owner-authorized enrollment transfer SHALL identify platform roots or carry 
 AND SHALL verify that a carried private CA terminates the configured server certificate chain before making that trust available for enrollment
 AND SHALL NOT carry a private key, infer trust on first use, or replace an enrolled trust anchor without an explicit owner-authorized import.
 
-THE owner SHALL supply the peer origin during import
-AND THE SYSTEM SHALL persist that owner assertion atomically with the transferred receiver identity, credential, and TLS trust.
+THE owner-authorized enrollment transfer SHALL carry the receiver's HTTPS origin, as configured by the receiver's owner at issuance
+AND import SHALL take the origin from the transfer rather than from separately supplied input
+AND THE SYSTEM SHALL persist that origin atomically with the transferred receiver identity, credential, and TLS trust.
 
 WHEN migration adds typed TLS trust to a persisted peer connection
 THE SYSTEM SHALL preserve a row without a private-CA certificate as platform-root trust
@@ -140,6 +143,7 @@ THE receiver SHALL enforce REQ-GR-011A at SQLite authorization time, including t
 AND SHALL deny writes, transactions, pragmas, database attachment, extension loading, filesystem functions, SQLite internals, and FTS shadow storage.
 
 THE receiver SHALL deny known credential-bearing columns, including owner sessions, share tokens, MCP OAuth secrets and tokens, receiver-side federation verifiers, and caller-side federation bearer credentials
+AND SHALL deny every other credential listed in REQ-AUTH-009
 AND SHALL NOT present the policy as a guarantee that all application data is nonsensitive.
 
 ### REQ-RQD-007: Bounded Values, Work, and Admission
@@ -203,3 +207,13 @@ THE model-visible result of local and remote queries SHALL be compact JSON that 
 AND SHALL render each cell as a native JSON value: `null`, an integer, a finite real, or a text string
 AND SHALL render a non-finite real as `{"real": "NaN" | "+Infinity" | "-Infinity"}` and a blob summary as `{"blob_bytes": N}`
 AND SHALL NOT change the tagged cell wire between instances (REQ-RQD-008).
+
+### REQ-RQD-011: Peer-Facing Query Restrictions
+
+WHEN the receiver executes a query admitted through peer authentication
+THE SYSTEM SHALL additionally deny saved peer-connection notes
+AND SHALL replace every substring with the complete receiver-issued peer bearer shape in returned text cells with a fixed redaction marker.
+
+THE SYSTEM SHALL apply neither restriction to local Coordinator or local research queries.
+
+THE SYSTEM SHALL NOT present either restriction as a guarantee: the peer authors the SQL, so encoded, split, or otherwise transformed credentials are not detected, and note text copied into other tables by local agents remains readable.

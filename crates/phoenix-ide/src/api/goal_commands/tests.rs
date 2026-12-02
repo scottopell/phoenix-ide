@@ -153,6 +153,8 @@ async fn goal_routes_require_owner_authentication_and_do_not_mount_peer_routes()
     }
     let caller_instance_id = phoenix_core::domain::instance_identity::InstanceId::new();
     let isolated = routes()
+        .into_parts()
+        .0
         .with_state(fixture.state.clone())
         .layer(axum::Extension(crate::api::auth::PeerAuthenticated {
             caller_instance_id,

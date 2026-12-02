@@ -1,7 +1,7 @@
 use axum::{
     extract::{Path, Query, State},
     routing::get,
-    Json, Router,
+    Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 #[cfg(test)]
@@ -306,8 +306,8 @@ struct AggregateCursor {
     before_message_id: String,
 }
 
-pub fn automatic_continuation_routes() -> Router<AppState> {
-    Router::new()
+pub fn automatic_continuation_routes() -> crate::api::handlers::RecordedRouter<AppState> {
+    crate::api::handlers::RecordedRouter::new()
         .route(
             "/api/global/coordinator/history/{reference}",
             get(get_coordinator_history),

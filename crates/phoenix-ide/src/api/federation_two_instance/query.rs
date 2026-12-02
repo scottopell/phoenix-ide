@@ -18,10 +18,16 @@ fn query_tool(instance: &TestInstance) -> Arc<dyn Tool> {
         phoenix_terminal::ActiveTerminals::new(),
     );
 
-    crate::coordinator_tools::tools(global_read, send_chat, load, &db)
-        .into_iter()
-        .find(|tool| tool.name() == "query_database")
-        .expect("Coordinator registry must expose query_database")
+    crate::coordinator_tools::tools(
+        global_read,
+        send_chat,
+        load,
+        &db,
+        Some(crate::api::federation::gate::test_federation()),
+    )
+    .into_iter()
+    .find(|tool| tool.name() == "query_database")
+    .expect("Coordinator registry must expose query_database")
 }
 
 fn test_context() -> ToolContext {
@@ -87,11 +93,14 @@ async fn coordinator_inline_research_queries_saved_peer_by_uuid_and_name() {
     let db = caller.state.db.clone();
     let service =
         crate::api::global_read::GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
-    let tool = crate::tools::ToolRegistry::coordinator_research(
-        crate::coordinator_tools::research_tools(service, db),
-    )
-    .find_tool("query_database")
-    .expect("inline research registry must expose query_database");
+    let tool =
+        crate::tools::ToolRegistry::coordinator_research(crate::coordinator_tools::research_tools(
+            service,
+            db,
+            Some(crate::api::federation::gate::test_federation()),
+        ))
+        .find_tool("query_database")
+        .expect("inline research registry must expose query_database");
 
     let receiver_selector = receiver_id.to_string();
     for selector in [receiver_selector.as_str(), "isolated receiver"] {

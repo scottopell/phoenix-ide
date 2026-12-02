@@ -23,7 +23,7 @@ use axum::{
     extract::{Path, Query, RawQuery, State},
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
+    Json,
 };
 use serde::Deserialize;
 
@@ -33,8 +33,8 @@ struct ExactReferenceRequest {
     reference: String,
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::api::handlers::RecordedRouter<AppState> {
+    crate::api::handlers::RecordedRouter::new()
         .route("/api/conversation-reads/route", post(route))
         .route("/api/conversation-reads/route/by-slug", post(route_by_slug))
         .route("/api/conversation-reads/stream", get(stream))

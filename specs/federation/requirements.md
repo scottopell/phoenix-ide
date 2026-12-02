@@ -199,6 +199,17 @@ The source shall derive the executing Coordinator transcript and tool-call ident
 The source shall derive a bounded retry identity from the authenticated caller instance and trusted source tool-call identity, not from agent input. For the same authenticated caller, retry identity, exact ProductConversation/predecessor/summary boundary, and payload, the destination shall reconcile the winning reservation without a second successor or opening identity, including when the first acknowledgement was lost. A pending opening shall be reviewed against the reserved successor's current capacity without replacing retained intent; a completed opening shall return its retained acceptance without capacity checks or another dispatch. Reuse of an identity with changed payload or boundary, or a changed identity for an already reserved boundary, shall fail without replacing the reservation or opening. Neither expiry nor restart shall permit a second opening for that already reserved boundary; retry retention may be bounded without weakening the boundary's single-successor protection. A fresh identity is not an escape from a conflicting reservation.
 
 The source shall accept only a response from the authenticated selected destination that binds the exact caller and destination identities, request retry identity, ordinary stable ProductConversation, exhausted predecessor, generated summary, reserved successor and winning source-derived, destination-retained opening identity. A successful `Accepted` dispatch receipt may coexist with a durable opening still `Pending`, provided its pending opening identity is the exact caller/source-derived request key; it does not claim that the opening has materialized. Once materialized, the durable opening is `Accepted` and its accepted opening identity is the request key or `successor:key` for the reserved successor. Receipt success and durable opening state shall be verified independently. Malformed, missing, conflicting, or mismatched provenance, receipt, or opening state shall fail without local execution, alternate-peer dispatch, or a fabricated acknowledgement. This operation shall not expand enrollment, settings, Goal mutation, or generic conversation mutation authority.
+
+### Peer-facing disclosure and peer-supplied text
+
+**REQ-FED-028 — Bounded, labelled peer text and best-effort credential redaction**
+
+When a remote conversation read is answered for an authenticated peer, the destination shall replace every substring with the complete receiver-issued peer bearer shape in returned message text with a fixed redaction marker, as REQ-RQD-011 requires for peer query results. Redaction is best effort and shall not be presented as a guarantee.
+
+When a source reports a peer-supplied rejection or error text in tool output, it shall bound that text to at most 1,024 bytes on a character boundary and label it as peer-supplied.
+
+When a remote message is presented to a destination agent, the presentation shall attribute the source instance as authenticated and shall present the source conversation and transcript identifiers as asserted by that instance, not as authenticated facts.
+
 ## Non-goals
 
 - A universal cross-domain idempotency framework.
@@ -208,3 +219,5 @@ The source shall accept only a response from the authenticated selected destinat
 - Remote Bash or general process control.
 - Silent remote-to-local fallback.
 - Treating peer notes as authorization or as a substitute for destination validation.
+- Federation on an instance without an owner password (REQ-AUTH-010).
+- Off-disk storage of outbound peer credentials.
