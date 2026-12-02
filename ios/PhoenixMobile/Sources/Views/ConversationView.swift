@@ -206,7 +206,7 @@ struct ConversationTranscriptView: View {
         }
 
         func keepTail() {
-            if let target { show(target) }
+            if let target, !bridge.isMovedByReader { show(target) }
         }
     }
 
@@ -232,7 +232,11 @@ struct ConversationTranscriptView: View {
                             queued: queuedIds.isEmpty ? 0 : queueHeight + Self.spacing,
                             followsReplyEnd: followsReplyEnd,
                             target: { [seen] withQueue in seen.scroll.target(withQueue: withQueue) },
-                            follow: { [seen] target in seen.show(target) },
+                            // Not under the reader's finger, nor while a flick coasts: where
+                            // it ends decides.
+                            follow: { [seen] target in
+                                if !seen.bridge.isMovedByReader { seen.show(target) }
+                            },
                             drawn: { [seen] viewport, below, withQueue in
                                 seen.viewport = viewport
                                 seen.replyEnd = seen.bridge.contentY(below: below)

@@ -185,6 +185,12 @@ final class TranscriptScrollBridge: NSObject {
     /// The reader's finger is on the transcript.
     var isTracking: Bool { scrollView?.isTracking ?? false }
 
+    /// The reader's finger is on the transcript, or it still coasts after a flick.
+    var isMovedByReader: Bool {
+        guard let view = scrollView else { return false }
+        return view.isTracking || view.isDragging || view.isDecelerating
+    }
+
     /// How far the transcript's end is below the view's bottom edge.
     var endBelow: CGFloat {
         guard let view = scrollView else { return 0 }
