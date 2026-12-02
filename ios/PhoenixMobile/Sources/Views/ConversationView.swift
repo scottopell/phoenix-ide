@@ -161,27 +161,50 @@ struct ConversationTranscriptView: View {
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
 
+    @State private var queueHeight: CGFloat = 0
+    @State private var viewport: CGFloat = 0
+    /// Set for the rest of a reply once its queue is too tall to be kept in view.
+    @State private var followsReplyEnd = false
+
     private var queuedIds: [String] {
         outboxSession?.outbox.visibleEntries.map(\.localId) ?? []
     }
 
+    /// The end of the transcript is followed while what is queued takes at most half
+    /// the view; past that, only the reply's end, so that a tall queue is not scrolled
+    /// past it.
+    static func followsEnd(queue: CGFloat, viewport: CGFloat) -> Bool {
+        queue <= viewport / 2
+    }
+
+    private var followsEnd: Bool {
+        !followsReplyEnd && Self.followsEnd(queue: queueHeight, viewport: viewport)
+    }
+
+    private static let spacing: CGFloat = 10
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: Self.spacing) {
                     ForEach(messages) { message in
                         MessageView(message: message, toolIndex: toolIndex)
                             .id(message.message_id)
                     }
                     if !streamingText.isEmpty {
-                        StreamingBubble(text: streamingText, requestID: streamingRequestId) {
-                            // Not past the reply to what is queued below it.
-                            proxy.scrollTo(queuedIds.isEmpty ? "bottom" : "streaming", anchor: .bottom)
-                        }
+                        StreamingBubble(
+                            text: streamingText, requestID: streamingRequestId,
+                            follow: { proxy.scrollTo(followsEnd ? "bottom" : "streaming", anchor: .bottom) },
+                            trailing: followsEnd && !queuedIds.isEmpty ? queueHeight + Self.spacing : 0)
                         .id("streaming")
                     }
                     if let outboxSession {
-                        OutboxSection(session: outboxSession)
+                        VStack(alignment: .leading, spacing: Self.spacing) {
+                            OutboxSection(session: outboxSession)
+                        }
+                        .background(GeometryReader { geometry in
+                            Color.clear.onChange(of: geometry.size.height, initial: true) { queueHeight = $1 }
+                        })
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -189,6 +212,14 @@ struct ConversationTranscriptView: View {
                 .padding(.vertical, 8)
             }
             .defaultScrollAnchor(.bottom)
+            .background(GeometryReader { geometry in
+                Color.clear.onChange(of: geometry.size.height, initial: true) { viewport = $1 }
+            })
+            .onChange(of: queueHeight) {
+                if !streamingText.isEmpty, !Self.followsEnd(queue: queueHeight, viewport: viewport) {
+                    followsReplyEnd = true
+                }
+            }
             .onChange(of: messages.count) {
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo("bottom", anchor: .bottom)
@@ -202,6 +233,7 @@ struct ConversationTranscriptView: View {
             }
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
+                followsReplyEnd = false
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }

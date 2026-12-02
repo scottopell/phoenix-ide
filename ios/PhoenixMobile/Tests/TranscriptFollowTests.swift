@@ -190,26 +190,65 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertLessThan(below(view), 0)
     }
 
-    /// What is left below the viewport, past everything drawn: none at the very end.
-    private func belowEnd(_ view: UIScrollView) -> CGFloat {
-        view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height - view.contentOffset.y
-    }
-
     /// With one or two queued, the end of the reply and what was sent both fit: the
-    /// end of the transcript is kept in view, not only the reply's.
+    /// reply's end is kept the queue's height above the edge, so that the queue stays
+    /// in view. (The content's height is an estimate in a lazy stack, and says nothing.)
     func testAtTheEndOneOrTwoQueuedStayInViewAsTheReplyGrows() async throws {
         for count in [1, 2] {
             let session = session()
             await queue(session, count)
             let model = Model("Start.")
             let view = try transcript(model, session)
-            XCTAssertLessThan(belowEnd(view), 2, "\(count) queued, at first")
             for round in 0..<10 {
                 model.text += " more words that arrive, number \(round), and wrap onto another line"
                 settle(0.25)
-                XCTAssertLessThan(belowEnd(view), 2, "\(count) queued, round \(round)")
+                XCTAssertLessThan(below(view), -30, "\(count) queued, round \(round): the queue is below the edge")
+                XCTAssertGreaterThan(below(view), -200, "\(count) queued, round \(round): not left behind")
             }
         }
+    }
+
+    /// A queue that grows past half the view while a reply streams: from then on the
+    /// reply's end is followed for the rest of that reply, also when it shrinks again.
+    func testAQueueThatGrowsPastHalfIsNotFollowedAgainInThatReply() async throws {
+        let session = session()
+        await queue(session, 1)
+        let model = Model("Start.")
+        let view = try transcript(model, session)
+        grow(model, 3)
+        XCTAssertLessThan(below(view), -30)
+        await queue(session, 12, "more")
+        settle()
+        // What was sent is shown; the reader goes back to where the reply ends.
+        for _ in 0..<80 where !below(view).isFinite || below(view) < -10 {
+            view.contentOffset.y -= 40
+            settle(0.03)
+        }
+        settle()
+        grow(model, 3)
+        XCTAssertEqual(below(view), 0, accuracy: 25, "the reply's end, not the queue's")
+        for id in session.outbox.visibleEntries.map(\.localId).dropFirst() { await session.outbox.dismiss(id) }
+        settle()
+        // In view, so that its height is known to be small again.
+        view.contentOffset.y += 80
+        settle()
+        XCTAssertLessThan(below(view), -30)
+        grow(model, 4)
+        XCTAssertEqual(below(view), 0, accuracy: 25, "still the reply's end")
+
+        // The next reply starts over.
+        model.text = ""
+        settle()
+        model.text = "Start."
+        settle()
+        grow(model, 6)
+        XCTAssertLessThan(below(view), -30, "the next reply keeps the short queue in view")
+    }
+
+    func testFollowingTheEndIsUpToHalfTheView() {
+        XCTAssertTrue(ConversationTranscriptView.followsEnd(queue: 0, viewport: 500))
+        XCTAssertTrue(ConversationTranscriptView.followsEnd(queue: 250, viewport: 500))
+        XCTAssertFalse(ConversationTranscriptView.followsEnd(queue: 250.5, viewport: 500))
     }
 
     func testNothingMovesWhenAQueuedMessageLeavesOrIsRetried() async throws {

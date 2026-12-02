@@ -100,8 +100,11 @@ final class MarkdownStream {
 struct StreamingBubble: View {
     let text: String
     var requestID: String?
-    /// Called when the end of the bubble has left the view downwards.
+    /// Called when the end of the bubble, and of what is kept below it, has left the
+    /// view downwards.
     var follow: () -> Void = {}
+    /// The height below the bubble that is followed with it.
+    var trailing: CGFloat = 0
     @State private var stream = MarkdownStream()
 
     /// What decides whether to follow, as of one layout.
@@ -140,7 +143,7 @@ struct StreamingBubble: View {
             let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
             let drawn = Drawn(
                 parses: stream.parseCount, height: geometry.size.height,
-                viewport: bounds.height, below: geometry.size.height - bounds.maxY)
+                viewport: bounds.height, below: geometry.size.height + trailing - bounds.maxY)
             Color.clear.onChange(of: drawn) { old, new in
                 if old.leaves(in: new) { follow() }
             }
