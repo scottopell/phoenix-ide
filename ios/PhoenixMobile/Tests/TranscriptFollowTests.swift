@@ -389,6 +389,29 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "a reply that starts")
     }
 
+    /// tasks/42014: a message that does not end the reply is drawn above it, and a
+    /// reader inside the reply is moved.
+    func testAMessageAboveTheReplyLeavesAReaderInsideItInPlace() throws {
+        let model = Model("Start.")
+        let view = try transcript(model)
+        grow(model, 30)
+        view.contentOffset.y -= 150
+        settle()
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let reply = try XCTUnwrap(all(view).compactMap { $0 as? UITextView }.first {
+            $0.window != nil && $0.text.hasPrefix("Start.")
+        })
+        XCTAssertLessThan(reply.convert(reply.bounds, to: view).minY, view.bounds.minY, "the reply's start is above the view")
+        let place = below(view)
+        model.arrived += 1
+        settle()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
+            XCTAssertEqual(below(view), place, accuracy: 2, "the reply did not move")
+        }
+    }
+
     func testAMessageThatArrivesAtTheTailIsShown() throws {
         let model = Model("Start.")
         let view = try transcript(model)

@@ -581,6 +581,26 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
     }
 
+    /// A finger held still at the tail while the reply grows is not reading: let go,
+    /// the reply is followed again at once.
+    func testAFingerHeldAtTheTailKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        XCTAssertLessThan(abs(atTail), 80, "followed")
+        // A short push past the end, then held while the reply grows by several lines.
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -20)),
+                   withVelocity: .slow, thenHoldForDuration: 3)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(transcript.frame.maxY - reply.frame.maxY, atTail, accuracy: 40, "caught up once let go")
+        XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
     /// A message that does not end the reply lands above it. A reader inside the reply,
     /// its start above the view, should not be moved; today the reply moves.
     func testASteerAboveTheReplyLeavesTheReaderInPlace() {
