@@ -183,16 +183,6 @@ struct AuthHelperConfigEditor: View {
                             .textSelection(.enabled)
                     }
                 }
-                if !parsed.rawModelsBlocks.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("Extra models:")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 96, alignment: .trailing)
-                        Text("\(parsed.rawModelsBlocks.count) [[models]] definition\(parsed.rawModelsBlocks.count == 1 ? "" : "s")")
-                            .font(.system(.caption2, design: .monospaced))
-                    }
-                }
             }
 
             ForEach(parsed.warnings, id: \.self) { warning in
@@ -694,7 +684,6 @@ struct OnboardingView: View {
             if let parsed = parsedAuthHelper {
                 try UserConfigStore.mergeAndWrite(
                     llm: parsed.llm,
-                    rawModelsBlocks: parsed.rawModelsBlocks.isEmpty ? nil : parsed.rawModelsBlocks,
                     to: configURL
                 )
             } else if apiKeyConflictResolution.shouldWrite {

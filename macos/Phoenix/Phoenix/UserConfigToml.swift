@@ -96,7 +96,6 @@ struct UserLLMConfig: Equatable, Sendable {
 
 struct ParsedPastedConfig: Equatable, Sendable {
     let llm: UserLLMConfig
-    let rawModelsBlocks: [String]
     let warnings: [String]
 }
 
@@ -104,6 +103,7 @@ enum UserConfigTomlError: LocalizedError, Equatable {
     case emptyInput
     case unsupportedVersion(Int)
     case staticAPIKeyNotAllowed(String)
+    case unsupportedSectionInSnippet(String)
     case unknownField(section: String, key: String, line: Int)
     case invalidSyntax(line: Int, detail: String)
     case invalidValue(field: String, detail: String)
@@ -117,6 +117,8 @@ enum UserConfigTomlError: LocalizedError, Equatable {
             "Unsupported Phoenix config version \(v); expected version = 1."
         case .staticAPIKeyNotAllowed(let key):
             "'\(key)' is not stored in config.toml. Enter static API keys in the API Keys tab so they stay in macOS Keychain."
+        case .unsupportedSectionInSnippet(let section):
+            "'\(section)' is not edited here — paste only the [llm] section. Any existing models, agents, and tiers in config.toml are preserved automatically."
         case .unknownField(let section, let key, let line):
             "Unknown field '\(key)' in [\(section)] on line \(line)."
         case .invalidSyntax(let line, let detail):
@@ -270,6 +272,24 @@ enum UserConfigTomlParser {
     }
 
     static func parseSnippet(_ raw: String) throws -> ParsedPastedConfig {
+        let llm = try parseLLM(raw, allowSharedConfigSections: false)
+        guard !llm.isEmpty else {
+            throw UserConfigTomlError.noLLMConfiguration
+        }
+        return ParsedPastedConfig(
+            llm: llm,
+            warnings: llm.endpointWarnings
+        )
+    }
+
+    static func extractLLMConfig(fromSharedDocument content: String) throws -> UserLLMConfig? {
+        let normalized = normalizePastedSnippet(content)
+        guard !normalized.isEmpty else { return nil }
+        let llm = try parseLLM(content, allowSharedConfigSections: true)
+        return llm.isEmpty ? nil : llm
+    }
+
+    private static func parseLLM(_ raw: String, allowSharedConfigSections: Bool) throws -> UserLLMConfig {
         let normalized = normalizePastedSnippet(raw)
         guard !normalized.isEmpty else {
             throw UserConfigTomlError.emptyInput
@@ -278,23 +298,11 @@ enum UserConfigTomlParser {
         var llm = UserLLMConfig()
         var currentSection: Section = .root
         var sawExplicitSection = false
-        var rawModelsBlocks: [String] = []
-        var activeModelsBlock: [String]?
         var multiline = TomlMultilineTracker()
         var bufferedStatementLines: [String]?
         var bufferedStatementStartLine = 1
 
         let lines = normalized.components(separatedBy: "\n")
-
-        func flushModelsBlock() {
-            if let block = activeModelsBlock {
-                let text = block.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty {
-                    rawModelsBlocks.append(text)
-                }
-                activeModelsBlock = nil
-            }
-        }
 
         func processStatement(_ statement: String, lineNumber: Int) throws {
             let cleaned = stripComment(statement).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -315,9 +323,11 @@ enum UserConfigTomlParser {
                     }
                     return
                 }
-                // Ignore other valid top-level shared config.toml fields (models, agents, tiers).
                 if let first = keySegments.first, ["models", "agents", "tiers"].contains(first) {
-                    return
+                    if allowSharedConfigSections {
+                        return
+                    }
+                    throw UserConfigTomlError.unsupportedSectionInSnippet(first)
                 }
                 // Allow bare [llm] snippets without an explicit [llm] header
                 if !sawExplicitSection, let first = keySegments.first,
@@ -377,7 +387,7 @@ enum UserConfigTomlParser {
                 var routeMap = llm.requestModels[route] ?? [:]
                 routeMap[modelID] = target
                 llm.requestModels[route] = routeMap
-            case .root, .models, .other:
+            case .root, .other:
                 return
             }
         }
@@ -387,9 +397,7 @@ enum UserConfigTomlParser {
 
             if multiline.isInsideMultilineValue {
                 multiline.consume(line: rawLine)
-                if activeModelsBlock != nil {
-                    activeModelsBlock?.append(rawLine)
-                } else if bufferedStatementLines != nil {
+                if bufferedStatementLines != nil {
                     bufferedStatementLines?.append(rawLine)
                     if !multiline.isInsideMultilineValue, let buffered = bufferedStatementLines {
                         bufferedStatementLines = nil
@@ -400,31 +408,6 @@ enum UserConfigTomlParser {
             }
 
             let cleaned = stripComment(rawLine).trimmingCharacters(in: .whitespaces)
-
-            if activeModelsBlock != nil {
-                if cleaned.hasPrefix("[[") && cleaned.hasSuffix("]]") {
-                    let inner = String(cleaned.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-                    let segments = (try? parseKeyPath(inner, line: lineNumber)) ?? [inner]
-                    flushModelsBlock()
-                    if segments == ["models"] {
-                        activeModelsBlock = [rawLine]
-                        continue
-                    }
-                } else if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
-                    let inner = String(cleaned.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-                    let segments = (try? parseKeyPath(inner, line: lineNumber)) ?? [inner]
-                    if segments.first == "models" {
-                        activeModelsBlock?.append(rawLine)
-                        continue
-                    }
-                    flushModelsBlock()
-                } else {
-                    multiline.consume(line: rawLine)
-                    activeModelsBlock?.append(rawLine)
-                    continue
-                }
-            }
-
             if cleaned.isEmpty { continue }
 
             if cleaned.hasPrefix("[[") {
@@ -432,12 +415,10 @@ enum UserConfigTomlParser {
                     throw UserConfigTomlError.invalidSyntax(line: lineNumber, detail: "unterminated array table header")
                 }
                 let header = String(cleaned.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-                let segments = (try? parseKeyPath(header, line: lineNumber)) ?? [header]
+                let segments = try parseKeyPath(header, line: lineNumber)
                 sawExplicitSection = true
-                if segments == ["models"] {
-                    currentSection = .models
-                    activeModelsBlock = [rawLine]
-                    continue
+                if !allowSharedConfigSections {
+                    throw UserConfigTomlError.unsupportedSectionInSnippet(segments.first ?? header)
                 }
                 currentSection = .other(header)
                 continue
@@ -449,12 +430,17 @@ enum UserConfigTomlParser {
                 }
                 let header = String(cleaned.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
                 sawExplicitSection = true
-                currentSection = try parseSectionHeader(header, line: lineNumber)
+                let parsedSection = try parseSectionHeader(header, line: lineNumber)
+                if case .other(let name) = parsedSection, !allowSharedConfigSections {
+                    let segments = (try? parseKeyPath(name, line: lineNumber)) ?? [name]
+                    throw UserConfigTomlError.unsupportedSectionInSnippet(segments.first ?? name)
+                }
+                currentSection = parsedSection
                 continue
             }
 
-            // Skip unrelated sections (e.g. [agents.*], [tiers.*]) without rejecting
-            // multiline arrays, inline tables, or multiline strings inside them.
+            // Skip unrelated shared-config sections (e.g. [agents.*], [tiers.*], [[models]])
+            // without rejecting multiline arrays, inline tables, or multiline strings inside them.
             if case .other = currentSection {
                 multiline.consume(line: rawLine)
                 continue
@@ -474,17 +460,7 @@ enum UserConfigTomlParser {
             throw UserConfigTomlError.invalidSyntax(line: bufferedStatementStartLine, detail: "unterminated multiline value")
         }
 
-        flushModelsBlock()
-
-        guard !llm.isEmpty || !rawModelsBlocks.isEmpty else {
-            throw UserConfigTomlError.noLLMConfiguration
-        }
-
-        return ParsedPastedConfig(
-            llm: llm,
-            rawModelsBlocks: rawModelsBlocks,
-            warnings: llm.endpointWarnings
-        )
+        return llm
     }
 
     static func serializeLLMBlock(_ llm: UserLLMConfig) -> String {
@@ -547,7 +523,6 @@ enum UserConfigTomlParser {
         case llmRequestTags
         case llmRequestModelsRoot
         case llmRequestModels(String)
-        case models
         case other(String)
     }
 
@@ -1054,17 +1029,11 @@ enum UserConfigStore {
     static func loadExistingLLMConfig(at url: URL = configURL()) throws -> UserLLMConfig? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let content = try String(contentsOf: url, encoding: .utf8)
-        do {
-            let parsed = try UserConfigTomlParser.parseSnippet(content)
-            return parsed.llm.isEmpty ? nil : parsed.llm
-        } catch UserConfigTomlError.noLLMConfiguration {
-            return nil
-        }
+        return try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: content)
     }
 
     static func mergeAndWrite(
         llm: UserLLMConfig?,
-        rawModelsBlocks: [String]? = nil,
         to url: URL = configURL()
     ) throws {
         let existing: String
@@ -1076,7 +1045,7 @@ enum UserConfigStore {
         {
             existing = ""
         }
-        let merged = mergeDocument(existing: existing, llm: llm, rawModelsBlocks: rawModelsBlocks)
+        let merged = mergeDocument(existing: existing, llm: llm)
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try Data(merged.utf8).write(to: url, options: .atomic)
@@ -1085,10 +1054,8 @@ enum UserConfigStore {
 
     static func mergeDocument(
         existing: String,
-        llm: UserLLMConfig?,
-        rawModelsBlocks: [String]? = nil
+        llm: UserLLMConfig?
     ) -> String {
-        let replaceModels = rawModelsBlocks.map { !$0.isEmpty } ?? false
         let lines = existing
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -1129,22 +1096,14 @@ enum UserConfigStore {
 
             let cleaned = UserConfigTomlParser.stripComment(line).trimmingCharacters(in: .whitespaces)
             if cleaned.hasPrefix("[[") && cleaned.hasSuffix("]]") {
-                let inner = String(cleaned.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-                let segments = (try? UserConfigTomlParser.parseKeyPath(inner, line: lineNumber)) ?? [inner]
-                if replaceModels && segments == ["models"] {
-                    mode = .drop
-                } else {
-                    mode = .keep
-                    preservedOtherSections.append(line)
-                }
+                mode = .keep
+                preservedOtherSections.append(line)
                 continue
             }
             if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
                 let inner = String(cleaned.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
                 let segments = (try? UserConfigTomlParser.parseKeyPath(inner, line: lineNumber)) ?? [inner]
                 if segments.first == "llm" {
-                    mode = .drop
-                } else if replaceModels && segments.first == "models" {
                     mode = .drop
                 } else {
                     mode = .keep
@@ -1161,7 +1120,7 @@ enum UserConfigStore {
                    let segments = try? UserConfigTomlParser.parseKeyPath(rawKey, line: lineNumber) {
                     if segments == ["version"] {
                         hasVersionLine = true
-                    } else if segments.first == "llm" || (replaceModels && segments.first == "models") {
+                    } else if segments.first == "llm" {
                         if multiline.isInsideMultilineValue {
                             droppingRootAssignment = true
                         }
@@ -1188,10 +1147,6 @@ enum UserConfigStore {
 
         if let llm, !llm.isEmpty {
             chunks.append(UserConfigTomlParser.serializeLLMBlock(llm).trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-
-        if let blocks = rawModelsBlocks, !blocks.isEmpty {
-            chunks.append(blocks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
         let otherText = preservedOtherSections.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)

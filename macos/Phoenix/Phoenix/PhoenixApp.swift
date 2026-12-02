@@ -198,7 +198,6 @@ struct SettingsView: View {
                 if let parsed = pendingTomlEdit.parsed {
                     try UserConfigStore.mergeAndWrite(
                         llm: parsed.llm,
-                        rawModelsBlocks: parsed.rawModelsBlocks.isEmpty ? nil : parsed.rawModelsBlocks,
                         to: configURL
                     )
                 } else {

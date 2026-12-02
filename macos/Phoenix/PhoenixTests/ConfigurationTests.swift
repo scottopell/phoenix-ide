@@ -2495,7 +2495,47 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertFalse(ProcessTreeTerminator.isProcessAlive(spawnedPID), "Cancelling helper test must terminate descendant processes too")
     }
 
-    func testUserConfigTomlLoadsLLMWhenSharedRootModelsArrayExistsAndReplacesMultilineModelsCompletely() throws {
+    func testUserConfigTomlSeparatesSharedFileExtractionFromStrictLLMSnippetPaste() throws {
+        // 1. Pasted snippets with models/agents/tiers (either root assignments or table headers)
+        // must be rejected explicitly rather than silently dropped or written unvalidated.
+        let pastedRootModels = """
+        version = 1
+        models = [
+          { id = "custom-model", backend = "openai_chat_completions" },
+        ]
+
+        [llm]
+        api_key_helper = "ddtool auth token"
+        """
+        XCTAssertThrowsError(try UserConfigTomlParser.parseSnippet(pastedRootModels)) { error in
+            XCTAssertEqual(error as? UserConfigTomlError, .unsupportedSectionInSnippet("models"))
+        }
+
+        let pastedMalformedModelsBlock = """
+        [llm]
+        api_key_helper = "ddtool auth token"
+
+        [[models]]
+        id = "new-model"
+        this is not TOML
+        """
+        XCTAssertThrowsError(try UserConfigTomlParser.parseSnippet(pastedMalformedModelsBlock)) { error in
+            XCTAssertEqual(error as? UserConfigTomlError, .unsupportedSectionInSnippet("models"))
+        }
+
+        let pastedAgentsSection = """
+        [llm]
+        api_key_helper = "ddtool auth token"
+
+        [agents.reviewer]
+        description = "Review"
+        """
+        XCTAssertThrowsError(try UserConfigTomlParser.parseSnippet(pastedAgentsSection)) { error in
+            XCTAssertEqual(error as? UserConfigTomlError, .unsupportedSectionInSnippet("agents"))
+        }
+
+        // 2. Shared config.toml extraction succeeds on files with models = [], multiline models = [...],
+        // [[models]], and [agents.*], while mergeDocument preserves all non-LLM sections untouched.
         let existingWithEmptyModels = """
         version = 1
         models = []
@@ -2504,51 +2544,34 @@ final class ServerManagerHelpersTests: XCTestCase {
         api_key_helper = "ddtool auth token"
         auth_header = "bearer"
         """
-        let parsedEmpty = try UserConfigTomlParser.parseSnippet(existingWithEmptyModels)
-        XCTAssertEqual(parsedEmpty.llm.apiKeyHelper, "ddtool auth token")
-        XCTAssertEqual(parsedEmpty.llm.authHeader, .bearer)
+        let extractedEmpty = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: existingWithEmptyModels))
+        XCTAssertEqual(extractedEmpty.apiKeyHelper, "ddtool auth token")
+        XCTAssertEqual(extractedEmpty.authHeader, .bearer)
 
         let existingWithMultilineModels = """
         version = 1
         models = [ # existing models array
-          { id = "old-model", backend = "openai_chat_completions", description = "Old", context_window = 1000, max_output_tokens = 100, recommended = false, supports_tool_search = false },
+          { id = "existing-model", backend = "openai_chat_completions", description = "Keep", context_window = 1000, max_output_tokens = 100, recommended = false, supports_tool_search = false },
         ]
-
-        [llm]
-        api_key_helper = "old-helper"
+        llm = {
+          api_key_helper = "old-inline-helper"
+        }
 
         [agents.reviewer]
         description = "Review"
         instructions = "Keep"
         """
-        let parsedMultiline = try UserConfigTomlParser.parseSnippet(existingWithMultilineModels)
-        XCTAssertEqual(parsedMultiline.llm.apiKeyHelper, "old-helper")
-
-        let replacementBlock = """
-        [[models]]
-        id = "new-model"
-        backend = "openai_chat_completions"
-        description = "New"
-        context_window = 1000
-        max_output_tokens = 100
-        recommended = false
-        supports_tool_search = false
-        """
         let merged = UserConfigStore.mergeDocument(
             existing: existingWithMultilineModels,
-            llm: UserLLMConfig(apiKeyHelper: "new-helper"),
-            rawModelsBlocks: [replacementBlock]
+            llm: UserLLMConfig(apiKeyHelper: "new-helper")
         )
-        XCTAssertFalse(merged.contains("old-model"))
-        XCTAssertFalse(merged.contains("models = ["))
-        XCTAssertFalse(merged.contains("old-helper"))
-        XCTAssertTrue(merged.contains("id = \"new-model\""))
-        XCTAssertTrue(merged.contains("api_key_helper = \"new-helper\""))
+        XCTAssertTrue(merged.contains("existing-model"))
+        XCTAssertTrue(merged.contains("models = ["))
+        XCTAssertFalse(merged.contains("old-inline-helper"))
+        XCTAssertTrue(merged.contains("[llm]\napi_key_helper = \"new-helper\""))
         XCTAssertTrue(merged.contains("[agents.reviewer]"))
 
-        // Verify the merged document itself parses cleanly without leftover brackets or duplicate keys.
-        let reparsed = try UserConfigTomlParser.parseSnippet(merged)
-        XCTAssertEqual(reparsed.llm.apiKeyHelper, "new-helper")
-        XCTAssertEqual(reparsed.rawModelsBlocks.count, 1)
+        let extractedAfterMerge = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: merged))
+        XCTAssertEqual(extractedAfterMerge.apiKeyHelper, "new-helper")
     }
 }
