@@ -907,8 +907,12 @@ LAUNCHD_RESTART_TRANSACTIONS_DIR = LAUNCHD_RESTART_DIR / "transactions"
 LAUNCHD_RESTART_ACTIVE_PATH = LAUNCHD_RESTART_DIR / "active"
 LAUNCHD_RESTART_HELPER_PREFIX = "com.phoenix-ide.restart"
 LAUNCHD_RESTART_HELPER_SOURCE = ROOT / "scripts" / "launchd_restart_helper.py"
-LAUNCHD_TRANSITION_TIMEOUT_SECS = 30.0
-LAUNCHD_RESTART_SHUTDOWN_TIMEOUT_SECS = 35.0
+# How long launchd or systemd lets Phoenix exit after a stop request before killing it.
+# Shutdown drains for up to 30 s, then stops child process trees and browsers.
+SERVICE_STOP_TIMEOUT_SECS = 45
+# Helpers wait longer than the service manager, or a slow clean stop reads as a failure.
+LAUNCHD_TRANSITION_TIMEOUT_SECS = 60.0
+LAUNCHD_RESTART_SHUTDOWN_TIMEOUT_SECS = 60.0
 LAUNCHD_HEALTH_TIMEOUT_SECS = 120.0
 LAUNCHD_STALE_HANDOFF_ALLOWANCE_SECS = 30.0
 LAUNCHD_HANDOFF_PROTOCOL_VERSION = 4
@@ -9713,7 +9717,7 @@ ExecReload=+/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=1
 # Give connections time to drain during graceful shutdown
-TimeoutStopSec=30
+TimeoutStopSec={SERVICE_STOP_TIMEOUT_SECS}
 
 [Install]
 WantedBy=multi-user.target
@@ -11301,6 +11305,9 @@ def generate_launchd_plist(
 
   <key>KeepAlive</key>
   <true/>
+
+  <key>ExitTimeOut</key>
+  <integer>{SERVICE_STOP_TIMEOUT_SECS}</integer>
 
   <key>ProcessType</key>
   <string>Interactive</string>

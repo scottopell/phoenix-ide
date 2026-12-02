@@ -31,6 +31,7 @@ startup digest matching, direct-child identity, stop semantics and reboot guidan
 | REQ-PD-010 | Ordinary Linux runtime-artifact rollback; no database compatibility claim |
 | REQ-PD-021,023–027,029 | Existing exact protected Linux contracts preserved; systemd focused suite 32 tests passes |
 | REQ-PD-018–020,022,028,030 | Withdrawn macOS routes; ADR-230 |
+| REQ-PD-032 | `TimeoutStopSec` from `SERVICE_STOP_TIMEOUT_SECS` (45) in the generated unit; systemd helper transition default 60 s; `test_service_managers_allow_shutdown_its_drain_and_helpers_outwait_them`. Applies from the next deploy. |
 | REQ-PD-031 | Protocol-2 launchd helper, 21 helper and 60 installer tests; explicit manual recovery and 32 UI tests |
 
 Reported focused Linux results are systemd 32 and bare 21 tests passing. macOS
