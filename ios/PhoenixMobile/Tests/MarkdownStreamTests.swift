@@ -123,41 +123,36 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(stream.parseCount, 1)
     }
 
-    /// Each token is checked against what came before; that must not cost more as the
-    /// reply grows, or a long reply costs the square of its length.
-    func testATokenCostsTheSameAtAnyLength() {
-        func cost(at length: Int) -> TimeInterval {
-            let stream = MarkdownStream(interval: 3_600)
-            var text = String(repeating: "word ", count: length / 5)
+    /// Only a guard against the cost coming back: comparing the texts took seconds here,
+    /// and a shared machine's timing of milliseconds says nothing finer.
+    func testATokenAtALongTextTakesNoSeconds() {
+        let stream = MarkdownStream(interval: 3_600)
+        var text = String(repeating: "word ", count: 200_000)
+        stream.update(text, request: "r")
+        var spent: TimeInterval = 0
+        for _ in 0..<1_000 {
+            let previous = text
+            text += "tok "
+            let start = Date()
             stream.update(text, request: "r")
-            var spent: TimeInterval = 0
-            for _ in 0..<1_000 {
-                // Appending copies what the stream holds, and the stream letting go of
-                // its old text frees it; only the check is timed.
-                let previous = text
-                text += "tok "
-                let start = Date()
-                stream.update(text, request: "r")
-                spent -= start.timeIntervalSinceNow
-                withExtendedLifetime(previous) {}
-            }
-            stream.cancel()
-            return spent
+            spent -= start.timeIntervalSinceNow
+            withExtendedLifetime(previous) {}
         }
-        // A thousand times longer: comparing the texts would cost hundreds of times more,
-        // far above the noise of timing a few milliseconds.
-        let short = cost(at: 1_000), long = cost(at: 1_000_000)
-        print("STREAM token cost, short", short, "long", long)
-        XCTAssertLessThan(long, short * 10)
+        stream.cancel()
+        print("STREAM 1,000 tokens at 1 MB", spent)
+        XCTAssertLessThan(spent, 2)
     }
 
     func testTheSameRequestsLongerTextContinues() {
-        XCTAssertTrue(MarkdownStream.continues("ab", of: "r", "a", of: "r"))
-        XCTAssertTrue(MarkdownStream.continues("a", of: "r", "a", of: "r"))
-        XCTAssertTrue(MarkdownStream.continues("ab", of: nil, "a", of: nil))
-        XCTAssertFalse(MarkdownStream.continues("ab", of: "s", "a", of: "r"), "another request")
-        XCTAssertFalse(MarkdownStream.continues("ab", of: "r", "a", of: nil))
-        XCTAssertFalse(MarkdownStream.continues("a", of: "r", "ab", of: "r"), "shorter")
+        func continues(_ length: Int, _ request: String?, after earlier: Int, _ earlierRequest: String?) -> Bool {
+            MarkdownStream.continues(length: length, of: request, earlierLength: earlier, of: earlierRequest)
+        }
+        XCTAssertTrue(continues(2, "r", after: 1, "r"))
+        XCTAssertTrue(continues(1, "r", after: 1, "r"))
+        XCTAssertTrue(continues(2, nil, after: 1, nil))
+        XCTAssertFalse(continues(2, "s", after: 1, "r"), "another request")
+        XCTAssertFalse(continues(2, "r", after: 1, nil))
+        XCTAssertFalse(continues(1, "r", after: 2, "r"), "shorter")
     }
 
     /// Without being told, a new request's longer text would wait for the next parse.

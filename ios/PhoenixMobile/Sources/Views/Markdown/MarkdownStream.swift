@@ -25,7 +25,8 @@ final class MarkdownStream {
     func update(_ text: String, request: String? = nil) {
         guard !text.isEmpty else { return cancel() }
         // Another request's text is parsed at once.
-        let continues = Self.continues(text, of: request, latest, of: latestRequest)
+        let continues = Self.continues(
+            length: text.utf8.count, of: request, earlierLength: latest.utf8.count, of: latestRequest)
         latest = text
         latestRequest = request
         let wait = due.timeIntervalSinceNow
@@ -53,12 +54,13 @@ final class MarkdownStream {
     /// Keeps what is drawn. `update` goes on from it.
     func pause() { stop() }
 
-    /// Whether `text` goes on from `earlier`: the same request's text only grows.
-    /// Comparing the texts at each token would make a reply cost the square of its length.
+    /// Whether a text goes on from the earlier one: the same request's text only grows.
+    /// It takes lengths, not texts: comparing them at each token would make a reply cost
+    /// the square of its length.
     nonisolated static func continues(
-        _ text: String, of request: String?, _ earlier: String, of earlierRequest: String?
+        length: Int, of request: String?, earlierLength: Int, of earlierRequest: String?
     ) -> Bool {
-        request == earlierRequest && text.utf8.count >= earlier.utf8.count
+        request == earlierRequest && length >= earlierLength
     }
 
     static func parsed(_ text: String) -> MarkdownContent? {
