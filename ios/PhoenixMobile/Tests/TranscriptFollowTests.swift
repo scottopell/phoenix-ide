@@ -309,9 +309,25 @@ final class TranscriptFollowTests: XCTestCase {
         // The bubble's end is above the top edge, and this is not the very bottom.
         view.contentOffset.y -= 300
         settle()
-        let place = view.contentOffset.y
+        let before = try picture(of: view)
         grow(model, 4)
-        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
+        // What the reader sees. The offset itself can change as the lazy stack corrects
+        // its estimate of rows that are not drawn.
+        XCTAssertEqual(try picture(of: view), before, "the queue on screen moved")
+    }
+
+    /// What the view shows, as pixels.
+    private func picture(of view: UIScrollView) throws -> Data {
+        let window = try XCTUnwrap(view.window)
+        // Without the scroll indicator, which moves as the content grows.
+        var frame = view.convert(view.bounds, to: window)
+        frame.size.width -= 16
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: frame, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        return try XCTUnwrap(image.pngData())
     }
 
     func testTheBottomStaysInViewWhenTheKeyboardTakesSpace() throws {
