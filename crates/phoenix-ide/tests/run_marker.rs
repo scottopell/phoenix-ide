@@ -158,6 +158,22 @@ fn every_requested_stop_is_a_clean_end() {
 }
 
 #[test]
+fn a_stop_sent_as_soon_as_the_server_listens_is_a_graceful_shutdown() {
+    let home = Home::new();
+    for round in 0..8 {
+        for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+            let said = home.start().listening().end_with(signal);
+            assert!(
+                said.iter()
+                    .any(|line| line.contains("Graceful shutdown complete")),
+                "{signal}, round {round}"
+            );
+            assert_eq!(home.marker_text(), "", "{signal}, round {round}");
+        }
+    }
+}
+
+#[test]
 fn a_stop_requested_while_starting_is_a_clean_end() {
     for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
         let home = Home::new();
@@ -222,10 +238,32 @@ fn observations(port: u16) -> serde_json::Value {
 
 #[test]
 fn a_requested_stop_that_overruns_is_told_apart_from_an_unclean_end() {
-    for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+    // As under `nohup`: a signal ignored at start keeps no handler of its own.
+    let ignored = |mut command: Command| {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        command
+    };
+    for (signal, ignored_at_start) in [
+        (Signal::SIGTERM, false),
+        (Signal::SIGINT, false),
+        (Signal::SIGHUP, false),
+        (Signal::SIGHUP, true),
+    ] {
         let home = Home::new();
         let port = free_port();
-        let first = Server::spawn(home.command(port)).listening();
+        let command = if ignored_at_start {
+            ignored(home.command(port))
+        } else {
+            home.command(port)
+        };
+        let first = Server::spawn(command).listening();
         // A request that never finishes keeps the shutdown waiting. The server asks
         // for the rest of it once it is in flight.
         let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

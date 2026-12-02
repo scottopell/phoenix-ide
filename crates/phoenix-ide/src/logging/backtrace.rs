@@ -357,11 +357,43 @@ mod tests {
 
     /// Holds the named child where names would be resolved.
     pub(super) fn before_names() {
-        if std::env::var_os("PHOENIX_TEST_PANICKING_CHILD").is_some_and(|kind| kind == "stuck") {
+        let kind = std::env::var_os("PHOENIX_TEST_PANICKING_CHILD");
+        if kind.as_deref() == Some(std::ffi::OsStr::new("stuck")) {
             loop {
                 std::thread::park();
             }
         }
+        // Another failure is recorded while this panic's names are resolved.
+        if kind.as_deref() == Some(std::ffi::OsStr::new("overtaken")) {
+            let _ = crate::logging::record_fatal_diagnostic("a newer failure");
+        }
+    }
+
+    #[test]
+    fn names_do_not_replace_a_newer_fatal_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, fatal) = (dir.path().join("a.log"), dir.path().join("fatal"));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "logging::backtrace::tests::panicking_child",
+            ])
+            .env("PHOENIX_TEST_PANICKING_CHILD", "overtaken")
+            .env("PHOENIX_LOG_FILE", &log)
+            .env("PHOENIX_FATAL_LOG_FILE", &fatal)
+            .env("PHOENIX_LOG_STDOUT", "false")
+            .env("PHOENIX_TRACE_EXPORTER", "none")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(&fatal).unwrap(),
+            "fatal: a newer failure\n"
+        );
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("panic.names"));
     }
 
     #[test]

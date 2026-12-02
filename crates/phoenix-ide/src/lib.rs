@@ -1162,6 +1162,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             return Err(error);
         }
     } else {
+        let stop_signals = hot_restart::stop_signals();
         tracing::info!(
             addr = %listener.local_addr()?,
             socket_activated,
@@ -1195,7 +1196,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             // The server task ends on its own only via a fatal accept error.
             joined = &mut server => joined??,
-            () = hot_restart::shutdown_signal() => {
+            () = stop_signals.received() => {
                 runtime_for_fatal.begin_process_shutdown();
                 let _ = drain_tx.send(());
                 let deadline = runtime_for_fatal
