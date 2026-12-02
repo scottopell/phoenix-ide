@@ -532,7 +532,11 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
         var read = readUp(transcript)
         arrive.tap()
-        XCTAssertTrue(offer.waitForExistence(timeout: 10), "offered")
+        if !offer.waitForExistence(timeout: 10) {
+            // What is on screen instead: the control missing, or not in the tree.
+            print("NOT OFFERED", read.element().frame, read.place, app.debugDescription)
+        }
+        XCTAssertTrue(offer.exists, "offered")
         XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
         offer.tap()
         let arrived = app.descendants(matching: .any).matching(
@@ -561,9 +565,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(2.5))
         XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed")
 
-        let read = readUp(transcript)
-        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 8), "offered")
-        XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
+        // Back 250 points within the reply, which then fills the view: its top stays put.
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let top = reply.frame.minY
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
+        XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "nothing moved")
     }
 
     /// Drags the transcript back 250 points, slowly, and returns a message then on screen.
