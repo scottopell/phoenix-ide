@@ -161,8 +161,13 @@ struct ConversationTranscriptView: View {
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
 
-    @State private var queueHeight: CGFloat = 0
-    @State private var viewport: CGFloat = 0
+    /// Both heights, so that what is decided from one never pairs it with an old other.
+    struct Measured: Equatable {
+        var queue: CGFloat = 0
+        var viewport: CGFloat = 0
+    }
+
+    @State private var measured = Measured()
     /// Set for the rest of a reply once its queue is too tall to be kept in view.
     @State private var followsReplyEnd = false
 
@@ -173,13 +178,18 @@ struct ConversationTranscriptView: View {
     /// The end of the transcript is followed while what is queued takes at most half
     /// the view; past that, only the reply's end, so that a tall queue is not scrolled
     /// past it.
-    static func followsEnd(queue: CGFloat, viewport: CGFloat) -> Bool {
-        queue <= viewport / 2
+    /// Before the view is measured, the end.
+    static func followsEnd(_ measured: Measured) -> Bool {
+        measured.viewport <= 0 || measured.queue <= measured.viewport / 2
     }
 
-    private var followsEnd: Bool {
-        !followsReplyEnd && Self.followsEnd(queue: queueHeight, viewport: viewport)
+    /// Only a queue that grows sets it: a view that becomes smaller, by rotation or
+    /// the keyboard, may become larger again.
+    static func latches(from old: Measured, to new: Measured) -> Bool {
+        new.queue > old.queue && !followsEnd(new)
     }
+
+    private var followsEnd: Bool { !followsReplyEnd && Self.followsEnd(measured) }
 
     private static let spacing: CGFloat = 10
 
@@ -195,16 +205,17 @@ struct ConversationTranscriptView: View {
                         StreamingBubble(
                             text: streamingText, requestID: streamingRequestId,
                             follow: { proxy.scrollTo(followsEnd ? "bottom" : "streaming", anchor: .bottom) },
-                            trailing: followsEnd && !queuedIds.isEmpty ? queueHeight + Self.spacing : 0)
+                            trailing: followsEnd && !queuedIds.isEmpty ? measured.queue + Self.spacing : 0)
                         .id("streaming")
                     }
-                    if let outboxSession {
+                    if let outboxSession, !queuedIds.isEmpty {
                         VStack(alignment: .leading, spacing: Self.spacing) {
                             OutboxSection(session: outboxSession)
                         }
                         .background(GeometryReader { geometry in
-                            Color.clear.onChange(of: geometry.size.height, initial: true) { queueHeight = $1 }
+                            Color.clear.onChange(of: geometry.size.height, initial: true) { measured.queue = $1 }
                         })
+                        .onDisappear { measured.queue = 0 }
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -213,12 +224,10 @@ struct ConversationTranscriptView: View {
             }
             .defaultScrollAnchor(.bottom)
             .background(GeometryReader { geometry in
-                Color.clear.onChange(of: geometry.size.height, initial: true) { viewport = $1 }
+                Color.clear.onChange(of: geometry.size.height, initial: true) { measured.viewport = $1 }
             })
-            .onChange(of: queueHeight) {
-                if !streamingText.isEmpty, !Self.followsEnd(queue: queueHeight, viewport: viewport) {
-                    followsReplyEnd = true
-                }
+            .onChange(of: measured) { old, new in
+                if !streamingText.isEmpty, Self.latches(from: old, to: new) { followsReplyEnd = true }
             }
             .onChange(of: messages.count) {
                 withAnimation(.easeOut(duration: 0.2)) {

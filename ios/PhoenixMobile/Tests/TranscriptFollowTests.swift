@@ -246,9 +246,16 @@ final class TranscriptFollowTests: XCTestCase {
     }
 
     func testFollowingTheEndIsUpToHalfTheView() {
-        XCTAssertTrue(ConversationTranscriptView.followsEnd(queue: 0, viewport: 500))
-        XCTAssertTrue(ConversationTranscriptView.followsEnd(queue: 250, viewport: 500))
-        XCTAssertFalse(ConversationTranscriptView.followsEnd(queue: 250.5, viewport: 500))
+        typealias View = ConversationTranscriptView
+        XCTAssertTrue(View.followsEnd(.init(queue: 0, viewport: 500)))
+        XCTAssertTrue(View.followsEnd(.init(queue: 250, viewport: 500)))
+        XCTAssertFalse(View.followsEnd(.init(queue: 250.5, viewport: 500)))
+        XCTAssertTrue(View.followsEnd(.init(queue: 80, viewport: 0)), "not measured yet")
+        // Set by a queue that grows past half, not by a view that becomes smaller.
+        XCTAssertTrue(View.latches(from: .init(queue: 200, viewport: 500), to: .init(queue: 300, viewport: 500)))
+        XCTAssertFalse(View.latches(from: .init(queue: 200, viewport: 500), to: .init(queue: 200, viewport: 300)))
+        XCTAssertFalse(View.latches(from: .init(queue: 100, viewport: 500), to: .init(queue: 200, viewport: 500)))
+        XCTAssertFalse(View.latches(from: .init(queue: 0, viewport: 0), to: .init(queue: 300, viewport: 0)))
     }
 
     func testNothingMovesWhenAQueuedMessageLeavesOrIsRetried() async throws {
