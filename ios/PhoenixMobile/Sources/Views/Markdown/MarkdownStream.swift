@@ -6,6 +6,7 @@ import SwiftUI
 final class MarkdownStream {
     private(set) var content: MarkdownContent?
     @ObservationIgnored private var latest = ""
+    @ObservationIgnored private var latestRequest: String?
     @ObservationIgnored private var pending: Timer?
     /// When the next text may be parsed.
     @ObservationIgnored private var due = Date.distantPast
@@ -21,11 +22,13 @@ final class MarkdownStream {
         self.interval = interval
     }
 
-    func update(_ text: String) {
+    func update(_ text: String, request: String? = nil) {
         guard !text.isEmpty else { return cancel() }
-        // A text that does not continue the one shown is another request's.
-        let continues = text.utf8.starts(with: latest.utf8)
+        // Another request's text is parsed at once.
+        let continues = Self.continues(
+            length: text.utf8.count, of: request, earlierLength: latest.utf8.count, of: latestRequest)
         latest = text
+        latestRequest = request
         let wait = due.timeIntervalSinceNow
         guard continues, wait > 0 else { return parse() }
         guard pending == nil else { return }
@@ -50,6 +53,15 @@ final class MarkdownStream {
 
     /// Keeps what is drawn. `update` goes on from it.
     func pause() { stop() }
+
+    /// Whether a text goes on from the earlier one: the same request's text only grows.
+    /// It takes lengths, not texts: comparing them at each token would make a reply cost
+    /// the square of its length.
+    nonisolated static func continues(
+        length: Int, of request: String?, earlierLength: Int, of earlierRequest: String?
+    ) -> Bool {
+        request == earlierRequest && length >= earlierLength
+    }
 
     static func parsed(_ text: String) -> MarkdownContent? {
         guard !text.isEmpty else { return nil }
@@ -133,9 +145,9 @@ struct StreamingBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.markdownMessageID, MarkdownExpansion.streamingID(requestID))
-        .onChange(of: text, initial: true) { stream.update(text) }
+        .onChange(of: text, initial: true) { stream.update(text, request: requestID) }
         .onDisappear { stream.pause() }
-        .onAppear { stream.update(text) }
+        .onAppear { stream.update(text, request: requestID) }
         .background(GeometryReader { geometry in
             let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
             let drawn = Drawn(
