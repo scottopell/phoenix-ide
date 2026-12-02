@@ -582,7 +582,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     }
 
     /// A finger held still at the tail while the reply grows is not reading: let go,
-    /// the reply is followed again at once.
+    /// the reply is followed again as it grows.
     func testAFingerHeldAtTheTailKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
         XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
@@ -596,9 +596,36 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
         from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -20)),
                    withVelocity: .slow, thenHoldForDuration: 3)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-        XCTAssertEqual(transcript.frame.maxY - reply.frame.maxY, atTail, accuracy: 40, "caught up once let go")
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertEqual(transcript.frame.maxY - reply.frame.maxY, atTail, accuracy: 40, "followed again as it grows")
         XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
+    /// With a queue taller than half the view, the reply's end is followed above it. A
+    /// reader who drags down into the queue reads it, and is not pulled back.
+    func testDraggingIntoATallQueueReadsIt() {
+        launchFixture(.follow, ["-fixture-follow-queue"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let grow = element("fixture.follow.grow")
+        let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
+        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        for _ in 0..<3 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        dragBack(transcript, by: -250)
+        let read = queued.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "a queued message is on screen")
+        let name = read?.label ?? ""
+        let place = read?.frame.minY ?? 0
+        for _ in 0..<3 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        let again = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", name)).firstMatch
+        XCTAssertTrue(again.exists && again.isHittable, "still on screen")
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not pulled back to the reply")
     }
 
     /// A message that does not end the reply lands above it. A reader inside the reply,

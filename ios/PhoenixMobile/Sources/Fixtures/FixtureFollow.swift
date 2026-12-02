@@ -7,9 +7,12 @@ import SwiftUI
 /// `-fixture-follow-timer`, the reply also grows by itself.
 struct FixtureFollowScreen: View {
     static let timerFlag = "-fixture-follow-timer"
+    /// Twelve messages queued below the reply, taller than half the view.
+    static let queueFlag = "-fixture-follow-queue"
 
     @State private var reply = "The reply starts here."
     @State private var grown = 0
+    @State private var session: ConversationSession?
     @State private var messages = (0..<30).map { Self.message($0, "Message \($0), long enough that it takes up more than a single line of the screen.") }
 
     private let timed = ProcessInfo.processInfo.arguments.contains(Self.timerFlag)
@@ -28,7 +31,7 @@ struct FixtureFollowScreen: View {
             .padding(6)
             ConversationTranscriptView(
                 messages: messages, toolIndex: [:], streamingText: reply,
-                streamingRequestId: "fixture-follow", outboxSession: nil)
+                streamingRequestId: "fixture-follow", outboxSession: session)
         }
         .navigationTitle("Follow")
         .navigationBarTitleDisplayMode(.inline)
@@ -37,6 +40,18 @@ struct FixtureFollowScreen: View {
                 .accessibilityElement()
                 .accessibilityLabel("Fixture ready: follow")
                 .accessibilityIdentifier("fixture.ready.follow")
+        }
+        .task {
+            guard ProcessInfo.processInfo.arguments.contains(Self.queueFlag) else { return }
+            // Never sent: the server does not exist.
+            DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("phoenix-follow-\(UUID().uuidString)")
+            let session = ConversationSession(
+                conversationId: "c-follow",
+                api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+                connectivity: ConnectivityMonitor())
+            for index in 0..<12 { _ = await session.outbox.enqueue(text: "queued \(index)") }
+            self.session = session
         }
         .task {
             guard timed else { return }
