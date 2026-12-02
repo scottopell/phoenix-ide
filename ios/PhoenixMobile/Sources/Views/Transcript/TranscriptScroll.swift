@@ -168,13 +168,27 @@ final class TranscriptScrollBridge: NSObject {
     }
 
     /// Runs `move` as this transcript's own: offset changes until the layouts after it
-    /// are done are not the reader's.
-    func own(_ move: () -> Void) {
+    /// are done are not the reader's, nor, for an animated move, those until 0.3 s
+    /// later, as it reaches its end.
+    func own(animated: Bool = false, _ move: () -> Void) {
         ownMoves += 1
         move()
-        DispatchQueue.main.async {
-            DispatchQueue.main.async { self.ownMoves -= 1 }
+        if animated {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.ownMoves -= 1 }
+        } else {
+            DispatchQueue.main.async {
+                DispatchQueue.main.async { self.ownMoves -= 1 }
+            }
         }
+    }
+
+    /// The reader's finger is on the transcript.
+    var isTracking: Bool { scrollView?.isTracking ?? false }
+
+    /// The reader's finger is on the transcript, or it still coasts after a flick.
+    var isMovedByReader: Bool {
+        guard let view = scrollView else { return false }
+        return view.isTracking || view.isDragging || view.isDecelerating
     }
 
     /// How far the transcript's end is below the view's bottom edge.

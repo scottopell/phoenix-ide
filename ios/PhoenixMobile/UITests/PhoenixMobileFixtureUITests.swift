@@ -520,6 +520,109 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
     }
 
+    /// REQ-IOS-028: a message that arrives while the reader reads moves nothing and is
+    /// offered; the offer shows it, and coming back to the tail by hand clears it.
+    func testAMessageThatArrivesWhileReadingIsOffered() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let arrive = element("fixture.follow.arrive")
+        let offer = element("transcript.newMessages")
+        let transcript = app.scrollViews.firstMatch
+        XCTAssertTrue(transcript.waitForExistence(timeout: 5))
+
+        var read = readUp(transcript)
+        arrive.tap()
+        if !offer.waitForExistence(timeout: 10) {
+            // What is on screen instead: the control missing, or not in the tree.
+            print("NOT OFFERED", read.element().frame, read.place, app.debugDescription)
+        }
+        XCTAssertTrue(offer.exists, "offered")
+        XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
+        offer.tap()
+        let arrived = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Arrived 1,'")).firstMatch
+        XCTAssertTrue(arrived.waitForExistence(timeout: 10))
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(arrived.isHittable, "shown")
+        XCTAssertFalse(offer.exists, "the offer goes once taken")
+
+        read = readUp(transcript)
+        arrive.tap()
+        XCTAssertTrue(offer.waitForExistence(timeout: 10))
+        for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertFalse(offer.exists, "back at the tail by hand, the offer goes")
+    }
+
+    /// With the reply growing by itself: followed at the tail; a reader is offered the
+    /// reply that arrives, and the reply finished in its place does not move.
+    func testWhatArrivesByItselfIsFollowedOrOffered() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        let offer = element("transcript.newMessages")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(4))
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed")
+
+        // Less than the reply's height, so that its start stays on screen.
+        _ = readUp(transcript, by: 150)
+        let text = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
+        XCTAssertTrue(text.exists, "the reply is on screen")
+        let top = text.frame.minY
+        XCTAssertFalse(offer.exists, "nothing has arrived yet")
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(offer.waitForExistence(timeout: 10), "offered")
+        let finished = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Arrived 1,'")).firstMatch
+        XCTAssertTrue(finished.exists, "the reply arrived as a message")
+        XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
+    }
+
+    /// A message that does not end the reply lands above it. A reader inside the reply
+    /// should not be moved; today the reply moves down by that row on some machines.
+    func testASteerAboveTheReplyLeavesTheReaderInPlace() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let grow = element("fixture.follow.grow")
+        for _ in 0..<8 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        }
+        _ = readUp(transcript, by: 150)
+        let text = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
+        XCTAssertTrue(text.exists, "the reply is on screen")
+        let top = text.frame.minY
+        element("fixture.follow.steer").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
+        // Not strict: SwiftUI compensates on some machines.
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
+            XCTAssertEqual(text.frame.minY, top, accuracy: 2, "the reply did not move")
+        }
+    }
+
+    /// Drags the transcript back, slowly, and returns a message then on screen.
+    private func readUp(
+        _ transcript: XCUIElement, by distance: CGFloat = 250
+    ) -> (element: () -> XCUIElement, place: CGFloat) {
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
+        let read = messages.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "a message is on screen")
+        let name = read?.value as? String ?? ""
+        let element = { self.app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch }
+        return (element, read?.frame.minY ?? 0)
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
