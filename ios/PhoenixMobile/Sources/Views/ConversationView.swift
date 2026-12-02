@@ -167,7 +167,15 @@ struct ConversationTranscriptView: View {
         var viewport: CGFloat = 0
     }
 
-    @State private var measured = Measured()
+    @State private var queueHeight: CGFloat = 0
+    /// The view's height as the bubble last drew it. Not state: writing state from the
+    /// geometry of the scroll view, as it shrinks for the keyboard, left the next growth
+    /// unfollowed on iOS 26.2 built with the iOS 18.5 SDK.
+    @State private var seen = Seen()
+
+    final class Seen { var viewport: CGFloat = 0 }
+
+    private var measured: Measured { Measured(queue: queueHeight, viewport: seen.viewport) }
     /// Set for the rest of a reply once its queue is too tall to be kept in view.
     @State private var followsReplyEnd = false
 
@@ -205,7 +213,8 @@ struct ConversationTranscriptView: View {
                         StreamingBubble(
                             text: streamingText, requestID: streamingRequestId,
                             follow: { proxy.scrollTo(followsEnd ? "bottom" : "streaming", anchor: .bottom) },
-                            trailing: followsEnd && !queuedIds.isEmpty ? measured.queue + Self.spacing : 0)
+                            trailing: followsEnd && !queuedIds.isEmpty ? queueHeight + Self.spacing : 0,
+                            drawn: { [seen] viewport in seen.viewport = viewport })
                         .id("streaming")
                     }
                     if let outboxSession, !queuedIds.isEmpty {
@@ -213,9 +222,8 @@ struct ConversationTranscriptView: View {
                             OutboxSection(session: outboxSession)
                         }
                         .background(GeometryReader { geometry in
-                            Color.clear.onChange(of: geometry.size.height, initial: true) { measured.queue = $1 }
+                            Color.clear.onChange(of: geometry.size.height, initial: true) { queueHeight = $1 }
                         })
-                        .onDisappear { measured.queue = 0 }
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -223,11 +231,13 @@ struct ConversationTranscriptView: View {
                 .padding(.vertical, 8)
             }
             .defaultScrollAnchor(.bottom)
-            .background(GeometryReader { geometry in
-                Color.clear.onChange(of: geometry.size.height, initial: true) { measured.viewport = $1 }
-            })
-            .onChange(of: measured) { old, new in
-                if !streamingText.isEmpty, Self.latches(from: old, to: new) { followsReplyEnd = true }
+            .onChange(of: queueHeight) { old, new in
+                let viewport = seen.viewport
+                if !streamingText.isEmpty, Self.latches(
+                    from: Measured(queue: old, viewport: viewport), to: Measured(queue: new, viewport: viewport))
+                {
+                    followsReplyEnd = true
+                }
             }
             .onChange(of: messages.count) {
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -236,6 +246,8 @@ struct ConversationTranscriptView: View {
             }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in
+                // Off the screen it keeps the height it was drawn with; empty, it has none.
+                if new.isEmpty { queueHeight = 0 }
                 if let sent = new.last, !old.contains(sent) {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }

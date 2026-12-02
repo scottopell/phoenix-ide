@@ -105,6 +105,8 @@ struct StreamingBubble: View {
     var follow: () -> Void = {}
     /// The height below the bubble that is followed with it.
     var trailing: CGFloat = 0
+    /// The view's height, at each layout.
+    var drawn: (CGFloat) -> Void = { _ in }
     @State private var stream = MarkdownStream()
 
     /// What decides whether to follow, as of one layout.
@@ -144,7 +146,8 @@ struct StreamingBubble: View {
             let drawn = Drawn(
                 parses: stream.parseCount, height: geometry.size.height,
                 viewport: bounds.height, below: geometry.size.height + trailing - bounds.maxY)
-            Color.clear.onChange(of: drawn) { old, new in
+            Color.clear.onChange(of: drawn, initial: true) { old, new in
+                self.drawn(new.viewport)
                 if old.leaves(in: new) { follow() }
             }
         })
