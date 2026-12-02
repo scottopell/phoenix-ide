@@ -311,11 +311,8 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 40)
         let model = Model("Start.")
         let view = try transcript(model, session)
-        // The bubble's end is above the top edge, and this is not the very bottom. Told
-        // to the scroll view's delegate as a scroll is: SwiftUI draws the rows for
-        // where it last placed the view otherwise.
+        // The bubble's end is above the top edge, and this is not the very bottom.
         view.contentOffset.y -= 300
-        view.delegate?.scrollViewDidScroll?(view)
         settle()
         var before = try picture(of: view)
         // The first test in a process can draw late.
