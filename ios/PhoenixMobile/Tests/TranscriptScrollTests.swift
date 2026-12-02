@@ -12,16 +12,16 @@ final class TranscriptScrollTests: XCTestCase {
 
     func testEachEventFromEachMode() {
         typealias E = TranscriptScroll.Event
+        let reading: [E] = [.readerLeftTail]
         let cases: [(start: [E], event: E, mode: TranscriptScroll.Mode)] = [
-            ([], .readerMoved(towardEarlier: true, atTail: true), .reading),
-            ([], .readerMoved(towardEarlier: true, atTail: false), .reading),
-            ([], .readerMoved(towardEarlier: false, atTail: false), .following),
-            ([], .readerMoved(towardEarlier: false, atTail: true), .following),
+            ([], .readerSettled(atTail: true), .following),
+            ([], .readerSettled(atTail: false), .reading),
+            ([], .readerLeftTail, .reading),
             ([], .shownEnd, .following),
-            ([.readerMoved(towardEarlier: true, atTail: false)], .readerMoved(towardEarlier: false, atTail: false), .reading),
-            ([.readerMoved(towardEarlier: true, atTail: false)], .readerMoved(towardEarlier: false, atTail: true), .following),
-            ([.readerMoved(towardEarlier: true, atTail: false)], .readerMoved(towardEarlier: true, atTail: true), .reading),
-            ([.readerMoved(towardEarlier: true, atTail: false)], .shownEnd, .following),
+            (reading, .readerSettled(atTail: true), .following),
+            (reading, .readerSettled(atTail: false), .reading),
+            (reading, .readerLeftTail, .reading),
+            (reading, .shownEnd, .following),
         ]
         for (start, event, mode) in cases {
             XCTAssertEqual(after(start + [event]).mode, mode, "\(start) then \(event)")
@@ -31,9 +31,17 @@ final class TranscriptScrollTests: XCTestCase {
     func testWhatIsFollowed() {
         XCTAssertEqual(after([]).target(withQueue: true), .end)
         XCTAssertEqual(after([]).target(withQueue: false), .replyEnd)
-        XCTAssertNil(after([.readerMoved(towardEarlier: true, atTail: true)]).target(withQueue: true))
-        XCTAssertNil(after([.readerMoved(towardEarlier: true, atTail: true)]).target(withQueue: false))
-        XCTAssertEqual(after([.readerMoved(towardEarlier: true, atTail: false), .shownEnd]).target(withQueue: true), .end)
+        XCTAssertNil(after([.readerLeftTail]).target(withQueue: true))
+        XCTAssertNil(after([.readerSettled(atTail: false)]).target(withQueue: false))
+        XCTAssertEqual(after([.readerLeftTail, .shownEnd]).target(withQueue: true), .end)
+    }
+
+    func testTheTailIsNearTheBottomEdgeEitherSide() {
+        XCTAssertTrue(TranscriptScroll.atTail(below: 0))
+        XCTAssertTrue(TranscriptScroll.atTail(below: 100))
+        XCTAssertTrue(TranscriptScroll.atTail(below: -100))
+        XCTAssertFalse(TranscriptScroll.atTail(below: 100.5))
+        XCTAssertFalse(TranscriptScroll.atTail(below: -250))
     }
 
     func testTheQueueFitsInHalfTheView() {

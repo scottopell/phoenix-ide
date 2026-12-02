@@ -219,14 +219,11 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertLessThan(below(view), -30)
         await queue(session, 12, "more")
         settle()
-        // What was sent is shown; the reader goes back up past where the reply ends,
-        // and down to it: near the reply's end, it follows.
-        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
+        // What was sent is shown; the reader goes back to where the reply ends.
+        for _ in 0..<80 where !below(view).isFinite || below(view) < -10 {
             view.contentOffset.y -= 40
             settle(0.03)
         }
-        settle()
-        view.contentOffset.y += below(view) + 10
         settle()
         grow(model, 3)
         XCTAssertEqual(below(view), 0, accuracy: 25, "the reply's end, not the queue's")
@@ -317,10 +314,29 @@ final class TranscriptFollowTests: XCTestCase {
         view.contentOffset.y -= 300
         settle()
         let before = try picture(of: view)
+        XCTAssertFalse(try isBlank(before), "something is drawn to compare")
         grow(model, 4)
         // What the reader sees. The offset itself can change as the lazy stack corrects
         // its estimate of rows that are not drawn.
         XCTAssertEqual(try picture(of: view), before, "the queue on screen moved")
+    }
+
+    /// Whether every pixel of a picture is the same.
+    private func isBlank(_ picture: Data) throws -> Bool {
+        let image = try XCTUnwrap(UIImage(data: picture)?.cgImage)
+        let width = image.width, height = image.height
+        var pixels = [UInt32](repeating: 0, count: width * height)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        XCTAssertTrue(drawn)
+        return pixels.allSatisfy { $0 == pixels[0] }
     }
 
     /// What the view shows, as pixels.

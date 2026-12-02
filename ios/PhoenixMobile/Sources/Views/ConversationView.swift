@@ -178,16 +178,17 @@ struct ConversationTranscriptView: View {
         var scroll = TranscriptScroll()
         let bridge = TranscriptScrollBridge()
         var proxy: ScrollViewProxy?
-        /// As the bubble last drew: the view's height, how far its end is below it, and
-        /// whether what is queued is kept in view with it.
+        /// As the bubble last drew: the view's height, where its end is in the content,
+        /// and whether what is queued is kept in view with it.
         var viewport: CGFloat = 0
-        var replyBelow: CGFloat = 0
+        var replyEnd: CGFloat?
         var withQueue = true
 
         var target: TranscriptScroll.Target? { scroll.target(withQueue: withQueue) }
 
-        var atTail: Bool {
-            (withQueue ? bridge.endBelow : replyBelow) <= TranscriptScroll.tailDistance
+        /// How far the end of what is followed, or would be, is below the view's bottom edge.
+        var targetBelow: CGFloat {
+            if !withQueue, let replyEnd { bridge.below(contentY: replyEnd) } else { bridge.endBelow }
         }
 
         func show(_ target: TranscriptScroll.Target) {
@@ -229,7 +230,7 @@ struct ConversationTranscriptView: View {
                             follow: { [seen] target in seen.show(target) },
                             drawn: { [seen] viewport, below, withQueue in
                                 seen.viewport = viewport
-                                seen.replyBelow = below
+                                seen.replyEnd = seen.bridge.contentY(below: below)
                                 seen.withQueue = withQueue
                             })
                         .id("streaming")
@@ -251,14 +252,13 @@ struct ConversationTranscriptView: View {
             .defaultScrollAnchor(.bottom)
             .onAppear {
                 seen.proxy = proxy
-                seen.bridge.readerMoved = { [seen] towardEarlier in
-                    seen.scroll.apply(.readerMoved(towardEarlier: towardEarlier, atTail: seen.atTail))
-                }
+                seen.bridge.reader = { [weak seen] event in seen?.scroll.apply(event) }
+                seen.bridge.targetBelow = { [weak seen] in seen?.targetBelow ?? 0 }
                 // Rows are laid out again at another width: rotation, or a window that
                 // changed size. What the follower saw is kept after it.
-                seen.bridge.widthChanged = { [seen] in DispatchQueue.main.async { seen.keepTail() } }
+                seen.bridge.widthChanged = { [weak seen] in DispatchQueue.main.async { seen?.keepTail() } }
             }
-            .onChange(of: textSize) { DispatchQueue.main.async { [seen] in seen.keepTail() } }
+            .onChange(of: textSize) { DispatchQueue.main.async { [weak seen] in seen?.keepTail() } }
             // Only a queue that grows sets it: a view that becomes smaller, by rotation or
             // the keyboard, may become larger again.
             .onChange(of: queueHeight) { old, new in
@@ -280,6 +280,8 @@ struct ConversationTranscriptView: View {
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
                 followsReplyEnd = false
+                seen.replyEnd = nil
+                seen.withQueue = true
                 seen.showEnd()
             }
         }

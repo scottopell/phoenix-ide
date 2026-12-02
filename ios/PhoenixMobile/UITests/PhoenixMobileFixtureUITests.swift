@@ -472,6 +472,43 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(body.waitForNonExistence(timeout: 5))
     }
 
+    /// REQ-IOS-028 with real gestures: a reader who swipes up reads, and one who
+    /// swipes back down to the tail, past it and bouncing back, follows again.
+    func testASwipeBackToTheTailFollowsAgain() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let grow = element("fixture.follow.grow")
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        /// How far the reply's end is above the transcript's bottom edge, if drawn.
+        func replyEndAbove() -> CGFloat? {
+            reply.exists ? transcript.frame.maxY - reply.frame.maxY : nil
+        }
+        func growAndWait(_ times: Int) {
+            for _ in 0..<times {
+                grow.tap()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            }
+        }
+
+        growAndWait(3)
+        XCTAssertEqual(replyEndAbove() ?? .infinity, 0, accuracy: 40, "followed at the start")
+
+        transcript.swipeDown()
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        growAndWait(3)
+        if let above = replyEndAbove() {
+            XCTAssertLessThan(above, -40, "not followed while reading: the end is below the edge")
+        }
+
+        // Back down to the tail, fast enough to pass the end and bounce back.
+        for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        growAndWait(3)
+        XCTAssertEqual(replyEndAbove() ?? .infinity, 0, accuracy: 40, "followed again")
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
@@ -542,5 +579,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case boundedCard = "bounded-card"
         case list
         case markdown
+        case follow
     }
 }

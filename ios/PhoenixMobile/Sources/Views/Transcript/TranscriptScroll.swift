@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import os
 
 /// Whether the transcript keeps its tail in view (REQ-IOS-028). Following is changed
 /// by what the reader does, never worked out from where the view is when content
@@ -20,8 +21,12 @@ struct TranscriptScroll: Equatable {
     }
 
     enum Event: Equatable {
-        /// The reader moved the transcript. `atTail`: its tail is in view now.
-        case readerMoved(towardEarlier: Bool, atTail: Bool)
+        /// The reader moved the transcript and let go of it, or moved it without a
+        /// gesture. `atTail`: the end of what is followed is near the bottom edge.
+        case readerSettled(atTail: Bool)
+        /// During a gesture, the reader moved the transcript toward earlier content
+        /// and the end of what is followed is no longer near the bottom edge.
+        case readerLeftTail
         /// The transcript was taken to its end: a message was sent from here, or a
         /// reply or message arrived.
         case shownEnd
@@ -31,12 +36,10 @@ struct TranscriptScroll: Equatable {
 
     mutating func apply(_ event: Event) {
         switch event {
-        case .readerMoved(towardEarlier: true, _):
-            mode = .reading
-        case .readerMoved(towardEarlier: false, atTail: true), .shownEnd:
+        case .readerSettled(atTail: true), .shownEnd:
             mode = .following
-        case .readerMoved(towardEarlier: false, atTail: false):
-            break
+        case .readerSettled(atTail: false), .readerLeftTail:
+            mode = .reading
         }
     }
 
@@ -53,22 +56,34 @@ struct TranscriptScroll: Equatable {
         viewport <= 0 || queue <= viewport / 2
     }
 
-    /// How close to the tail counts as at it.
+    /// Whether an end this far below the view's bottom edge (negative: above it) is
+    /// at the tail.
+    static func atTail(below: CGFloat) -> Bool {
+        abs(below) <= tailDistance
+    }
+
+    /// How close to the bottom edge the end of what is followed counts as at the tail.
     static let tailDistance: CGFloat = 100
 }
 
-/// Watches the transcript's scroll view and tells what the reader moved from what
+/// Watches the transcript's scroll view and tells what the reader did from what
 /// moved by itself. Read only: the transcript scrolls, and says when it does.
 @MainActor
-final class TranscriptScrollBridge {
+final class TranscriptScrollBridge: NSObject {
+    private static let log = Logger(subsystem: "PhoenixMobile", category: "transcript")
+
     private weak var scrollView: UIScrollView?
     private var observations: [NSKeyValueObservation] = []
     private var lastContentSize = CGSize.zero
     private var lastViewSize = CGSize.zero
+    private var lastWidth: CGFloat = 0
     private var ownMoves = 0
+    private var settling = false
 
-    /// The reader moved the transcript; whether toward earlier content.
-    var readerMoved: (_ towardEarlier: Bool) -> Void = { _ in }
+    /// What the reader did.
+    var reader: (TranscriptScroll.Event) -> Void = { _ in }
+    /// How far the end of what is followed is below the view's bottom edge.
+    var targetBelow: () -> CGFloat = { 0 }
     /// The view's width changed: rows were laid out again.
     var widthChanged: () -> Void = {}
 
@@ -76,29 +91,79 @@ final class TranscriptScrollBridge {
 
     func attach(_ view: UIScrollView) {
         guard view !== scrollView else { return }
+        scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(panned(_:)))
         scrollView = view
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
+        lastWidth = view.bounds.width
         observations = [
             view.observe(\.contentOffset, options: [.old, .new]) { [weak self] view, change in
                 guard let old = change.oldValue?.y, let new = change.newValue?.y, old != new else { return }
                 MainActor.assumeIsolated { self?.offsetChanged(view, from: old, to: new) }
             },
         ]
+        view.panGestureRecognizer.addTarget(self, action: #selector(panned(_:)))
+    }
+
+    /// No scroll view to watch: the transcript follows and never sees a reader.
+    func notFound() {
+        Self.log.error("No scroll view around the transcript: reader moves are not seen")
+    }
+
+    /// Rows are laid out again at another width: rotation, or a window that changed size.
+    func laidOut() {
+        guard let view = scrollView, view.bounds.width != lastWidth else { return }
+        lastWidth = view.bounds.width
+        if lastWidth > 0 { widthChanged() }
     }
 
     /// A change of the offset is the reader's unless this transcript made it, or the
     /// content or the view changed size with it: a lazy stack corrects the offset as it
-    /// measures rows, and the keyboard and rotation resize the view. A drag always is.
+    /// measures rows, and the keyboard and rotation resize the view. During a gesture
+    /// only leaving the tail counts; where the reader lets go decides the rest.
     private func offsetChanged(_ view: UIScrollView, from old: CGFloat, to new: CGFloat) {
         let resized = view.contentSize != lastContentSize || view.bounds.size != lastViewSize
-        let widthChanged = view.bounds.width != lastViewSize.width
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
-        if widthChanged { self.widthChanged() }
-        let dragged = view.isTracking || view.isDragging || view.isDecelerating
-        guard dragged || (ownMoves == 0 && !resized) else { return }
-        readerMoved(new < old)
+        laidOut()
+        guard !beyondContent(view) else { return }
+        if view.isTracking || view.isDragging || view.isDecelerating {
+            if new < old, !TranscriptScroll.atTail(below: targetBelow()) { reader(.readerLeftTail) }
+        } else if ownMoves == 0, !resized, !settling {
+            reader(.readerSettled(atTail: TranscriptScroll.atTail(below: targetBelow())))
+        }
+    }
+
+    /// Pulled past either end: the bounce back is not the reader's.
+    private func beyondContent(_ view: UIScrollView) -> Bool {
+        let top = -view.adjustedContentInset.top
+        let bottom = view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height
+        return view.contentOffset.y < top - 0.5 || view.contentOffset.y > max(top, bottom) + 0.5
+    }
+
+    @objc private func panned(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .ended, .cancelled, .failed:
+            settling = true
+            settle()
+        default:
+            break
+        }
+    }
+
+    /// Decides from where the view is once it has stopped after the reader let go.
+    private func settle() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard let view = self.scrollView else {
+                self.settling = false
+                return
+            }
+            if view.isDecelerating, !view.isTracking { return self.settle() }
+            self.settling = false
+            if view.isTracking { return }
+            self.reader(.readerSettled(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
+        }
     }
 
     /// Runs `move` as this transcript's own: offset changes until the layouts after it
@@ -117,6 +182,18 @@ final class TranscriptScrollBridge {
         return view.contentSize.height + view.adjustedContentInset.bottom
             - view.contentOffset.y - view.bounds.height
     }
+
+    /// The content's coordinate of a point drawn `below` the view's bottom edge now.
+    func contentY(below: CGFloat) -> CGFloat {
+        guard let view = scrollView else { return 0 }
+        return view.contentOffset.y + view.bounds.height + below
+    }
+
+    /// How far a point of the content is below the view's bottom edge.
+    func below(contentY: CGFloat) -> CGFloat {
+        guard let view = scrollView else { return 0 }
+        return contentY - view.contentOffset.y - view.bounds.height
+    }
 }
 
 /// Puts the bridge on the scroll view it is drawn in.
@@ -124,20 +201,30 @@ struct TranscriptScrollFinder: UIViewRepresentable {
     let bridge: TranscriptScrollBridge
 
     final class Finder: UIView {
-        var found: (UIScrollView) -> Void = { _ in }
+        var found: (UIScrollView?) -> Void = { _ in }
+        var laidOut: () -> Void = {}
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            guard window != nil else { return }
             var view = superview
             while let current = view, !(current is UIScrollView) { view = current.superview }
-            if let scrollView = view as? UIScrollView { found(scrollView) }
+            found(view as? UIScrollView)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            laidOut()
         }
     }
 
     func makeUIView(context: Context) -> Finder {
         let finder = Finder()
         finder.isUserInteractionEnabled = false
-        finder.found = { [bridge] in bridge.attach($0) }
+        finder.found = { [weak bridge] in
+            if let view = $0 { bridge?.attach(view) } else { bridge?.notFound() }
+        }
+        finder.laidOut = { [weak bridge] in bridge?.laidOut() }
         return finder
     }
 
