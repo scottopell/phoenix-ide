@@ -241,9 +241,12 @@ final class ReadCursorTests: XCTestCase {
         server.products = [(id: "product-X", row: "X", root: "X")]
         try makeModel()
         server.holdsList = true
-        try await open("X")
+        let session = try await open("X")
         await eventually("the list was asked for") { self.server.heldLists > 0 }
         screen.path = []
+        // Left once the view has closed: a pop's onDisappear comes after its transition,
+        // and until then the conversation is on screen and sending is correct.
+        await eventually("the view closed") { !session.showsLatest }
         await settle()
         server.holdsList = false
         await settle()

@@ -152,14 +152,15 @@ final class TranscriptScrollBridge: NSObject {
     }
 
     /// Decides from where the view is once it has stopped after the reader let go.
-    private func settle() {
-        DispatchQueue.main.async { [weak self] in
+    /// Looks again every 50 ms while it coasts.
+    private func settle(after delay: TimeInterval = 0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             guard let view = self.scrollView else {
                 self.settling = false
                 return
             }
-            if view.isDecelerating, !view.isTracking { return self.settle() }
+            if view.isDecelerating, !view.isTracking { return self.settle(after: 0.05) }
             self.settling = false
             if view.isTracking { return }
             self.reader(.readerSettled(atTail: TranscriptScroll.atTail(below: self.targetBelow())))

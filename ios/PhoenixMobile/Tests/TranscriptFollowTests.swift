@@ -6,6 +6,13 @@ import XCTest
 /// Where the transcript is while a reply arrives.
 @MainActor
 final class TranscriptFollowTests: XCTestCase {
+    /// Tests of this class run so far in this process.
+    private static var started = 0
+
+    override func setUp() async throws {
+        Self.started += 1
+    }
+
     @Observable
     final class Model {
         var text: String
@@ -311,7 +318,7 @@ final class TranscriptFollowTests: XCTestCase {
         let model = Model("Start.")
         let view = try transcript(model, session)
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
-        if !all(view).contains(where: { $0 is UITextView && $0.window != nil }) {
+        if Self.started == 1, !all(view).contains(where: { $0 is UITextView && $0.window != nil }) {
             throw XCTSkip("No rows drawn at load, first in the process: tasks/42013")
         }
         // The bubble's end is above the top edge, and this is not the very bottom.

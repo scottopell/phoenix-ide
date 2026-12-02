@@ -497,12 +497,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let atTail = replyEndAbove() ?? .infinity
         XCTAssertLessThan(abs(atTail), 80, "followed at the start")
 
-        transcript.swipeDown()
+        // Back 250 points, slowly: the reply stays drawn, its end below the edge.
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         growAndWait(3)
-        if let above = replyEndAbove() {
-            XCTAssertLessThan(above, atTail - 40, "not followed while reading: the end is below the edge")
-        }
+        let above = replyEndAbove()
+        XCTAssertNotNil(above, "the reply is still drawn")
+        XCTAssertLessThan(above ?? .infinity, atTail - 40, "not followed while reading: the end is below the edge")
 
         // Back down to the tail, fast enough to pass the end and bounce back.
         for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
