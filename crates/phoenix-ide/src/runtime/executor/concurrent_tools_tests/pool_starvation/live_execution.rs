@@ -343,7 +343,12 @@ async fn stop_retires_live_siblings_while_sqlite_save_and_preparation_are_blocke
         }
         let mut finished = std::collections::HashSet::new();
         while finished.len() != 8 {
-            finished.insert(fixture.finishes.recv().await.unwrap());
+            finished.insert(
+                tokio::time::timeout(Duration::from_secs(60), fixture.finishes.recv())
+                    .await
+                    .expect("every held execution retires before database connections are released")
+                    .unwrap(),
+            );
         }
         assert!(fixture.starts.try_recv().is_err());
         assert!(llm.recorded_requests().is_empty());
