@@ -58,7 +58,7 @@ struct ComposerView: View {
     @State private var isSubmitting = false
     @FocusState private var focused: Bool
 
-    private static let maxAttachments = 4
+    private static let maxAttachments = ImageProcessing.maxAttachments
 
     var body: some View {
         VStack(spacing: 0) {
@@ -149,40 +149,14 @@ struct ComposerView: View {
     /// stage them. Failures are surfaced, not swallowed — a photo that
     /// silently vanished from the send would be omission-as-data-loss in
     /// the other direction.
+    /// Failures are surfaced, not swallowed: a photo that silently vanished from the
+    /// send would be omission-as-data-loss in the other direction.
     private func loadPickedItems(_ items: [PhotosPickerItem], generation: UUID) async {
         attachmentError = nil
-        var loaded: [ImagePayload] = []
-        var failed = 0
-        var oversized = 0
-        for item in items {
-            guard !Task.isCancelled, generation == attachmentLoadGeneration else { return }
-            guard attachments.count + loaded.count < Self.maxAttachments else { break }
-            if let data = try? await item.loadTransferable(type: Data.self),
-               let payload = await Task.detached(priority: .userInitiated, operation: {
-                   ImageProcessing.payload(fromPickedData: data)
-               }).value {
-                let proposed = attachments + loaded + [payload]
-                if ImageProcessing.encodedSize(of: proposed)
-                    <= ImageProcessing.maxTotalEncodedBytes {
-                    loaded.append(payload)
-                } else {
-                    oversized += 1
-                }
-            } else {
-                failed += 1
-            }
-        }
+        let (loaded, problem) = await ImageProcessing.load(items, after: attachments)
         guard !Task.isCancelled, generation == attachmentLoadGeneration else { return }
         attachments.append(contentsOf: loaded)
-        var errors: [String] = []
-        if oversized > 0 {
-            errors.append(
-                "\(oversized) image\(oversized == 1 ? " was" : "s were") too large for one message")
-        }
-        if failed > 0 {
-            errors.append("\(failed) image\(failed == 1 ? "" : "s") couldn't be loaded")
-        }
-        attachmentError = errors.isEmpty ? nil : errors.joined(separator: "; ") + "."
+        attachmentError = problem
         pickerItems = []
         isLoadingAttachments = false
         attachmentLoadTask = nil

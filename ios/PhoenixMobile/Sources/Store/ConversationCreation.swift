@@ -7,6 +7,10 @@ struct CreationRequest: Codable, Equatable, Sendable {
     var cwd: String
     var objective: String
     var model: String
+    /// One of the model's levels; none is the server's default.
+    var effort: String?
+    // owned: records saved before images had none; nil is correct, no migration owed.
+    var images: [ImagePayload]?
 
     var body: Data? {
         let encoder = JSONEncoder()

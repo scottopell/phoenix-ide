@@ -44,7 +44,7 @@ final class ForegroundReconnectTests: XCTestCase {
         while !condition(), ContinuousClock.now < start + .seconds(seconds) {
             try? await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertTrue(condition(), "never: \(what); \(server.log)", file: file, line: line)
+        XCTAssertTrue(condition(), "never: \(what); \(server.timeline)", file: file, line: line)
         let taken = ContinuousClock.now - start
         return Double(taken.components.seconds) + Double(taken.components.attoseconds) / 1e18
     }
@@ -90,7 +90,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.foregrounded()
         await eventually("live") { session.showsLatest }
         await settle(1)
-        XCTAssertFalse(server.log.contains { $0.contains("/chat") }, "\(server.log)")
+        XCTAssertFalse(server.log.contains { $0.contains("/chat") }, "\(server.timeline)")
         server.holdsList = false
         await eventually("sent") { self.server.log.contains { $0.contains("/chat") } }
     }
@@ -120,13 +120,13 @@ final class ForegroundReconnectTests: XCTestCase {
         server.holdsList = true
         model.foregrounded()
         await eventually("retries") { self.server.count("/events") >= 3 }
-        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.log)")
+        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.timeline)")
         XCTAssertEqual(server.count("/chat"), 0)
         server.holdsList = false
         await eventually("sent") { self.server.count("/chat") > 0 }
         let retries = server.count("/events")
         await eventually("more retries") { self.server.count("/events") > retries }
-        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.log)")
+        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.timeline)")
         // Nor does it suspend delivery again.
         server.forget()
         _ = await session.outbox.enqueue(text: "later")
@@ -153,7 +153,7 @@ final class ForegroundReconnectTests: XCTestCase {
         server.holdsList = false
         await eventually("another") { lists() == 2 }
         await settle(2)
-        XCTAssertEqual(lists(), 2, "\(server.log)")
+        XCTAssertEqual(lists(), 2, "\(server.timeline)")
     }
 
     /// The task that waited there is cancelled, and must not end its successor's list.
@@ -179,10 +179,10 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("the move's list", within: 20) { lists() == 2 }
         await settle()
         XCTAssertEqual(model.aggregateReconciliationStartsForTesting, starts + 1)
-        XCTAssertEqual(lists(), 2, "\(server.log)")
+        XCTAssertEqual(lists(), 2, "\(server.timeline)")
         server.holdsList = false
         await eventually("sent, by that list") { self.server.count("/chat") > 0 }
-        XCTAssertEqual(lists(), 2, "\(server.log)")
+        XCTAssertEqual(lists(), 2, "\(server.timeline)")
     }
 
     func testAReturnAndAMoveStartAListOver() async throws {
@@ -276,7 +276,7 @@ final class ForegroundReconnectTests: XCTestCase {
         _ = await session.outbox.enqueue(text: "held")
         session.drainOutbox()
         await settle(1)
-        XCTAssertEqual(server.count("/chat"), 0, "\(server.log)")
+        XCTAssertEqual(server.count("/chat"), 0, "\(server.timeline)")
         XCTAssertEqual(session.outbox.entries.map(\.attemptCount), [0, 0])
         server.holdsList = false
         await eventually("sent") { self.server.count("/chat") > 0 }
@@ -370,6 +370,8 @@ private final class StreamServer: @unchecked Sendable {
     private let lock = NSLock()
     private var connections: [NWConnection] = []
     private var storedLog: [String] = []
+    private var storedTimes: [TimeInterval] = []
+    private let started = Date()
     private var storedHoldsList = false
     private var heldLists: [NWConnection] = []
     private var storedStalls = 0
@@ -380,7 +382,11 @@ private final class StreamServer: @unchecked Sendable {
 
     var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
     var log: [String] { lock.withLock { storedLog } }
-    func forget() { lock.withLock { storedLog = [] } }
+    /// The log with each request's time since the server started, for failure messages.
+    var timeline: [String] {
+        lock.withLock { zip(storedTimes, storedLog).map { String(format: "%.2f ", $0) + $1 } }
+    }
+    func forget() { lock.withLock { storedLog = []; storedTimes = [] } }
     func count(_ part: String) -> Int { log.filter { $0.contains(part) }.count }
 
     /// How many conversation streams are to be accepted and never answered.
@@ -464,7 +470,10 @@ private final class StreamServer: @unchecked Sendable {
     }
 
     private func route(_ connection: NWConnection, _ request: String) {
-        lock.withLock { storedLog.append(request) }
+        lock.withLock {
+            storedLog.append(request)
+            storedTimes.append(Date().timeIntervalSince(started))
+        }
         if request.hasSuffix("/api/product-conversations/events") {
             if eventsFail { return answer(connection, "{}", "503 Service Unavailable") }
             // Open, and silent unless asked.

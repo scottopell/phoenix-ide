@@ -307,6 +307,12 @@ AND offer Discard when the server allows cancelling or deleting it
 AND offer to stop showing it only once the server has answered for it, or when it
 was saved for another server
 
+WHEN the user creates a conversation
+THE SYSTEM SHALL let them attach images as the composer does, and send them with
+the request, also without text
+AND offer the model's effort levels when the server lists them, with the server's
+default first, and drop a level the chosen model does not take
+
 WHEN a creation is published and the creation form is open
 THE SYSTEM SHALL open the conversation by the transcript row the server names
 

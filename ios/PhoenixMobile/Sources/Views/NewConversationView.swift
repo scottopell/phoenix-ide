@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 /// Creates a conversation on the server (requires connectivity — the server
@@ -19,6 +20,12 @@ struct NewConversationView: View {
     @State private var errorText: String?
     @State private var validationTask: Task<Void, Never>?
     @State private var creation: ConversationCreation?
+    @State private var effortLevels: [String: [String]] = [:]
+    @State private var effort: String?
+    @State private var images: [ImagePayload] = []
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var imageProblem: String?
+    @State private var isLoadingImages = false
     /// The old attempt's text while it is in the form as it was.
     @State private var oldText: String?
 
@@ -117,11 +124,56 @@ struct NewConversationView: View {
                     }
                 }
 
+                if let selectedModel, let levels = effortLevels[selectedModel], !levels.isEmpty {
+                    Section("Effort") {
+                        Picker("Effort", selection: $effort) {
+                            Text("Default").tag(String?.none)
+                            ForEach(levels, id: \.self) { level in
+                                Text(level.capitalized).tag(String?.some(level))
+                            }
+                        }
+                        .disabled(isPending)
+                        .accessibilityIdentifier("newConversation.effort")
+                    }
+                }
+
                 Section("First message") {
                     TextField("What should the agent do?", text: $firstMessage, axis: .vertical)
                         .lineLimit(3...10)
                         .disabled(isPending)
                         .accessibilityIdentifier("newConversation.message")
+                    if !images.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(images.enumerated()), id: \.offset) { index, image in
+                                    Base64ImageView(base64: image.data)
+                                        .frame(height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .overlay(alignment: .topTrailing) {
+                                            if !isPending {
+                                                Button { images.remove(at: index) } label: {
+                                                    Image(systemName: "xmark.circle.fill")
+                                                        .foregroundStyle(.white, .black.opacity(0.6))
+                                                }
+                                                .accessibilityLabel("Remove image \(index + 1)")
+                                            }
+                                        }
+                                }
+                            }
+                        }
+                    }
+                    PhotosPicker(
+                        selection: $pickerItems,
+                        maxSelectionCount: max(1, ImageProcessing.maxAttachments - images.count),
+                        matching: .images
+                    ) {
+                        Label(isLoadingImages ? "Adding images…" : "Add images", systemImage: "photo.badge.plus")
+                    }
+                    .disabled(isPending || isLoadingImages || images.count >= ImageProcessing.maxAttachments)
+                    .accessibilityIdentifier("newConversation.images")
+                    if let imageProblem {
+                        Text(imageProblem).font(.caption).foregroundStyle(.red)
+                    }
                 }
 
                 if let errorText {
@@ -150,6 +202,20 @@ struct NewConversationView: View {
             .onChange(of: firstMessage) { _, text in
                 if let oldText, text != oldText { forgetOldAttempt() }
             }
+            .onChange(of: selectedModel) { _, id in
+                effort = Self.keptEffort(effort, levels: id.flatMap { effortLevels[$0] } ?? [])
+            }
+            .onChange(of: pickerItems) { _, items in
+                guard !items.isEmpty else { return }
+                isLoadingImages = true
+                Task {
+                    let (loaded, problem) = await ImageProcessing.load(items, after: images)
+                    images += loaded
+                    imageProblem = problem
+                    pickerItems = []
+                    isLoadingImages = false
+                }
+            }
             .onChange(of: cwd) { _, newValue in
                 scheduleValidation(newValue)
             }
@@ -167,7 +233,8 @@ struct NewConversationView: View {
     private var canCreate: Bool {
         if isPending { return false }
         if !model.connectivity.isOnline { return false }
-        if firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        if isLoadingImages { return false }
+        if firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, images.isEmpty { return false }
         guard !loadingModels, modelsError == nil,
               modelsAvailable, let selectedModel, modelIDs.contains(selectedModel) else {
             return false
@@ -219,11 +286,8 @@ struct NewConversationView: View {
 
     private func create() {
         guard let creation, let selectedModel else { return }
-        let request = CreationRequest(
-            request_id: UUID().uuidString.lowercased(),
-            cwd: cwd.trimmingCharacters(in: .whitespaces),
-            objective: firstMessage.trimmingCharacters(in: .whitespacesAndNewlines),
-            model: selectedModel)
+        let request = Self.request(
+            cwd: cwd, message: firstMessage, model: selectedModel, effort: effort, images: images)
         guard creation.start(request) else {
             errorText = "This chat could not be saved on this device. Free storage and try again."
             return
@@ -263,6 +327,25 @@ struct NewConversationView: View {
         cwd = request.cwd
         firstMessage = request.objective
         if modelIDs.contains(request.model) { selectedModel = request.model }
+        effort = Self.keptEffort(request.effort, levels: effortLevels[request.model] ?? [])
+        images = request.images ?? []
+    }
+
+    static func request(
+        cwd: String, message: String, model: String, effort: String?, images: [ImagePayload]
+    ) -> CreationRequest {
+        CreationRequest(
+            request_id: UUID().uuidString.lowercased(),
+            cwd: cwd.trimmingCharacters(in: .whitespaces),
+            objective: message.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: model,
+            effort: effort,
+            images: images.isEmpty ? nil : images)
+    }
+
+    /// A level the model does not take is not kept: the server would refuse it.
+    static func keptEffort(_ effort: String?, levels: [String]) -> String? {
+        effort.flatMap { levels.contains($0) ? $0 : nil }
     }
 
     private func restore() {
@@ -272,6 +355,8 @@ struct NewConversationView: View {
         if let request = restored.record?.request {
             cwd = request.cwd
             firstMessage = request.objective
+            effort = request.effort
+            images = request.images ?? []
         } else if let old = DiskStore.load(OldAttempt.self, name: Self.oldAttemptStoreName) {
             // It may have arrived, so sending it again is for the user to decide.
             oldText = old.text
@@ -289,6 +374,7 @@ struct NewConversationView: View {
         do {
             let models = try await api.models()
             modelIDs = models.modelIDs
+            effortLevels = Dictionary(uniqueKeysWithValues: models.modelIDs.map { ($0, models.effortLevels(of: $0)) })
             modelsAvailable = models.llm_configured ?? !models.modelIDs.isEmpty
             serverDefaultModel = models.default.flatMap {
                 models.modelIDs.contains($0) ? $0 : nil

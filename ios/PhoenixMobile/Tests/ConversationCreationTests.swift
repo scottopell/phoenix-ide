@@ -496,6 +496,59 @@ final class ConversationCreationTests: XCTestCase {
         ])
     }
 
+    /// The server's own names, and nothing for what was not chosen.
+    func testEffortAndImagesAreSentOnlyWhenChosen() throws {
+        func keys(_ request: CreationRequest) throws -> Set<String> {
+            let body = try XCTUnwrap(request.body)
+            return Set(try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any]).keys)
+        }
+        XCTAssertEqual(try keys(request), ["request_id", "cwd", "objective", "model"])
+        var chosen = request
+        chosen.effort = "high"
+        chosen.images = [ImagePayload(data: "AAAA", media_type: "image/jpeg")]
+        XCTAssertEqual(try keys(chosen), ["request_id", "cwd", "objective", "model", "effort", "images"])
+        let body = try XCTUnwrap(chosen.body)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["effort"] as? String, "high")
+        XCTAssertEqual((json["images"] as? [[String: String]])?.first, ["data": "AAAA", "media_type": "image/jpeg"])
+        XCTAssertEqual(chosen.body, chosen.body, "the same bytes every time")
+
+        let plain = NewConversationView.request(cwd: " /repo ", message: " Do it\n", model: "m", effort: nil, images: [])
+        XCTAssertEqual(try keys(plain), ["request_id", "cwd", "objective", "model"])
+        XCTAssertEqual([plain.cwd, plain.objective], ["/repo", "Do it"])
+        let imageOnly = NewConversationView.request(
+            cwd: "/repo", message: "", model: "m", effort: "low", images: chosen.images ?? [])
+        XCTAssertEqual(imageOnly.images, chosen.images)
+        XCTAssertEqual(imageOnly.effort, "low")
+        XCTAssertNotEqual(imageOnly.request_id, plain.request_id)
+    }
+
+    /// What the previous version saved goes on as it was.
+    func testARecordSavedBeforeImagesAndEffortIsRead() throws {
+        let old = #"{"server":"https://s","request":{"request_id":"r-1","cwd":"/repo","objective":"Do it","model":"m"},"sent":true}"#
+        let record = try JSONDecoder().decode(CreationRecord.self, from: Data(old.utf8))
+        XCTAssertEqual(record.request, request)
+        XCTAssertEqual(record.request.body, request.body)
+    }
+
+    func testEffortLevelsComeFromTheModelList() throws {
+        let models = try JSONDecoder().decode(ModelsResponse.self, from: Data(#"""
+            {"models":[
+              {"id":"a","effort_capabilities":{"support":"supported","levels":["low","medium","high"],"native_default":{"known":"medium"}}},
+              {"id":"b","effort_capabilities":{"support":"unknown","levels":["low"]}},
+              {"id":"c","effort_capabilities":{"support":"unsupported"}},
+              {"id":"d"}, "e"],
+             "default":"a"}
+            """#.utf8))
+        XCTAssertEqual(models.effortLevels(of: "a"), ["low", "medium", "high"])
+        for id in ["b", "c", "d", "e", "missing"] { XCTAssertEqual(models.effortLevels(of: id), [], id) }
+        // Another model keeps a level it takes, and drops one it does not.
+        XCTAssertEqual(NewConversationView.keptEffort("high", levels: ["low", "high"]), "high")
+        XCTAssertNil(NewConversationView.keptEffort("xhigh", levels: ["low", "high"]))
+        XCTAssertNil(NewConversationView.keptEffort("high", levels: []))
+        XCTAssertNil(NewConversationView.keptEffort(nil, levels: ["low"]))
+    }
+
     func testTheRequestSaysNothingTheServerDoesNotKnow() throws {
         let body = try XCTUnwrap(request.body)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
