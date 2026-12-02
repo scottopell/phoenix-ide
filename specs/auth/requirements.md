@@ -32,7 +32,7 @@ THE SYSTEM SHALL require a matching password for all API endpoints
 AND reject requests without a valid password with HTTP 401
 
 WHERE `PHOENIX_PASSWORD` is not set
-THE SYSTEM SHALL allow all requests without authentication (current behavior)
+THE SYSTEM SHALL allow all requests without authentication, except federation surfaces governed by REQ-AUTH-010
 
 **Rationale:** Developers in shared workspaces need a simple way to lock
 their instance. When not in a shared environment, auth adds no value and
@@ -185,3 +185,19 @@ THE SYSTEM SHALL keep valid owner passwords structurally disjoint from receiver-
 SO THAT one raw bearer cannot inhabit both owner and peer authority domains
 
 THE SYSTEM SHALL persist only a nonrecoverable verifier of the peer credential and SHALL deny that verifier through bounded agent SQL reads
+
+THE SYSTEM SHALL deny bounded agent SQL reads of every credential Phoenix itself writes, including owner session tokens and their password fingerprints, the suggest capability token and its password fingerprint, share tokens, MCP OAuth secrets and tokens, federation credential verifiers, and outbound peer bearer credentials
+
+---
+
+### REQ-AUTH-010: Federation Requires an Owner Password
+
+WHERE `PHOENIX_PASSWORD` is not set
+THE SYSTEM SHALL refuse federation enrollment issuance, replacement, and revocation, peer-connection import, and owner federation subscription operations with an explicit federation-requires-password error
+AND SHALL refuse every peer-authenticated federation route before credential lookup or handler work
+AND SHALL fail every outbound peer operation explicitly, without executing it locally or against another peer
+
+WHERE `PHOENIX_PASSWORD` is set
+THE SYSTEM SHALL apply the owner and peer authentication rules of REQ-AUTH-001 and REQ-AUTH-009 to those surfaces
+
+**Rationale:** Without a password every request reaching the server is treated as the owner, so enrollment administration would be open to the network that peers must be able to reach. See ADR-352.

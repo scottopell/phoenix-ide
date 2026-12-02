@@ -1,6 +1,6 @@
 # ADR-092: Federation pins imported private-CA trust per peer
 
-- **Status:** Accepted
+- **Status:** Accepted; import origin partially superseded by ADR-352
 - **Date:** 2026-10-07
 - **Affects:** REQ-RQD-003, REQ-RQD-004; federation enrollment transfer and caller-side peer persistence
 
