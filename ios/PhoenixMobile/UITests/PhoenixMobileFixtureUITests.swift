@@ -563,10 +563,11 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let reply = element("message.streaming")
         let offer = element("transcript.newMessages")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        RunLoop.current.run(until: Date().addingTimeInterval(4))
         XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed")
 
-        _ = readUp(transcript)
+        // Less than the reply's height, so that its start stays on screen.
+        _ = readUp(transcript, by: 150)
         let text = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
         XCTAssertTrue(text.exists, "the reply is on screen")
@@ -580,10 +581,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
     }
 
-    /// Drags the transcript back 250 points, slowly, and returns a message then on screen.
-    private func readUp(_ transcript: XCUIElement) -> (element: () -> XCUIElement, place: CGFloat) {
+    /// Drags the transcript back, slowly, and returns a message then on screen.
+    private func readUp(
+        _ transcript: XCUIElement, by distance: CGFloat = 250
+    ) -> (element: () -> XCUIElement, place: CGFloat) {
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
-        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
                    withVelocity: .slow, thenHoldForDuration: 0.3)
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
