@@ -942,6 +942,16 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
 
 #[cfg(test)]
 impl ForegroundDispatch {
+    pub(in super::super) fn all_preparations_finished(&self) -> bool {
+        let Self::OrdinaryBatch(batch) = self else {
+            return false;
+        };
+        batch.calls.iter().all(|call| match &call.phase {
+            CallPhase::Preparing(preparation) => preparation.is_finished(),
+            _ => true,
+        })
+    }
+
     pub(in super::super) fn every_preparation_finished_or_unissued(&self) -> bool {
         let Self::OrdinaryBatch(batch) = self else {
             return false;
