@@ -452,33 +452,16 @@ final class AuthHelperTestRunner: ObservableObject {
                 inheritedPath: inherited["PATH"],
                 userHome: userHome
             )
-            let resolution = LoginShellPathResolver.resolveCommandExecutable(
-                trimmed,
-                searchPath: searchPath,
-                userHome: userHome
-            )
 
             await MainActor.run {
                 guard let self, self.runToken == token else { return }
-                switch resolution {
-                case .empty:
-                    self.status = .failed(message: "Enter an api_key_helper command before testing.", lines: [])
-                    return
-                case .notFound(let executable):
-                    self.status = .failed(
-                        message: "Command '\(executable)' was not found on your shell PATH. Make sure it is installed and available in a login shell.",
-                        lines: ["Searched PATH: \(searchPath)"]
-                    )
-                    return
-                case .shellBuiltin, .found:
-                    self.launchHelperProcess(
-                        command: trimmed,
-                        searchPath: searchPath,
-                        inherited: inherited,
-                        userHome: userHome,
-                        token: token
-                    )
-                }
+                self.launchHelperProcess(
+                    command: trimmed,
+                    searchPath: searchPath,
+                    inherited: inherited,
+                    userHome: userHome,
+                    token: token
+                )
             }
         }
     }
@@ -594,6 +577,23 @@ final class AuthHelperTestRunner: ObservableObject {
                     let nonEmptyErr = stderrLines.map { SidecarLogRecorder.defaultRedact($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.isEmpty }
 
                     guard exitCode == 0 else {
+                        if exitCode == 127 {
+                            let detail = nonEmptyErr.last ?? "Command not found on your shell PATH."
+                            let message: String
+                            if case .notFound(let executable) = LoginShellPathResolver.resolveCommandExecutable(
+                                command,
+                                searchPath: searchPath,
+                                userHome: userHome
+                            ) {
+                                message = "Command '\(executable)' was not found on your shell PATH. Make sure it is installed and available in a login shell."
+                            } else {
+                                message = "Auth helper failed (command not found): \(detail)"
+                            }
+                            var diagnosticLines = Array(nonEmptyErr.suffix(6))
+                            diagnosticLines.append("Searched PATH: \(searchPath)")
+                            self.status = .failed(message: message, lines: diagnosticLines)
+                            return
+                        }
                         let detail = nonEmptyErr.last ?? "Helper exited with status \(exitCode)."
                         self.status = .failed(
                             message: "Auth helper failed (exit \(exitCode)): \(detail)",

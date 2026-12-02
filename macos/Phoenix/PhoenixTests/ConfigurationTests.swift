@@ -2108,6 +2108,25 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTFail("Timed out waiting for missing-command failure; final status: \(runner.status)")
     }
 
+    func testAuthHelperTestRunnerAllowsShellBuiltinsAndCompoundCommands() async throws {
+        let runner = AuthHelperTestRunner()
+        runner.run(command: "cd \"$HOME\" && printf 'compound-shell-token\\n'")
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if case .succeeded(let length, _, _) = runner.status {
+                XCTAssertEqual(length, "compound-shell-token".count)
+                return
+            }
+            if case .failed(let message, _) = runner.status {
+                XCTFail("Expected compound shell command to succeed, got failure: \(message)")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("Timed out waiting for compound shell helper; final status: \(runner.status)")
+    }
+
     func testServerReconnectRequestForcesRestartWhenUserConfigChangesInBundledMode() throws {
         let bundled = ServerMode.bundled(BundledServerConfiguration(
             origin: try PhoenixOrigin("http://127.0.0.1:8420"),
