@@ -97,8 +97,8 @@ WHEN the system accepts a sub-agent's submission
 THE SYSTEM SHALL record a result for the submitting call, under the identity derived from that assistant message and tool call, in the same transaction as the child's terminal state and cause
 AND the result SHALL read "Sub-agent result recorded." for `submit_result` and "Sub-agent error report recorded." for `submit_error`, and SHALL NOT be an error
 
-WHEN startup repairs a missing receipt for the terminal tool call of a sub-agent
-AND the persisted call exactly agrees with the durable child terminal cause and outcome
+WHEN startup repairs a missing receipt for the terminal tool call of a sub-agent run
+AND the persisted call belongs to that run and agrees exactly with its durable terminal cause and outcome
 THE SYSTEM SHALL acknowledge that submission using the original assistant and tool call identity
 AND SHALL preserve the child outcome and any existing parent acceptance without replaying the submission.
 

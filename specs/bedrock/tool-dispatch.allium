@@ -8,7 +8,7 @@
 -- not another conversation state or durable schedule. Layer 0 precedes call-resource admission. Cleared preparation then
 -- includes the start-time broadcast, context and metrics setup; it is not pure.
 --
--- spawn_agents uses the sub-agent admission/materialization rules instead of
+-- spawn_agents and continue_subagent use sub-agent admission rules instead of
 -- this ordinary invocation lifecycle. Reducer-intercepted approval, question,
 -- and child-terminal calls do not enter the ordinary batch. Tool internals,
 -- permission escalation, and restarting unknown-effect tools are outside scope.
@@ -502,7 +502,7 @@ rule PreparationScopeReadFails {
     requires: process_authority.open
     requires: selection_is_current(selection)
     requires: originating_policy_allows(runtime, call)
-    requires: call.name != "spawn_agents"
+    requires: not is_native_child_or_submission_call(call)
     ensures: ExecutorErrorReturned(runtime, call)
     ensures: not OrdinaryGenerationOpened(runtime, call)
     ensures: not ToolTaskLaunched(runtime, call)
@@ -707,6 +707,30 @@ rule UnclassifiedSpawnAuthorityClosesTheProcessFence {
     ensures: FatalLocalAuthorityLost()
 }
 
+rule RouteContinuationToItsAdmissionBoundary {
+    when: bedrock/ToolExecutionStarted(conversation, call)
+    let runtime = runtime_for(conversation)
+    requires: conversation.core_status = executing_tools
+    requires: call = conversation.current_tool
+    requires: not has_active_ordinary_invocation(conversation)
+    requires: serial_dispatch(runtime)
+    requires: serial_response(conversation)
+    requires: process_authority.open
+    requires: originating_policy_allows(runtime, call)
+    requires: call.name = "continue_subagent"
+    let invocation = subagents/ContinueInvocation{
+        parent: conversation,
+        assistant_message_id: held_assistant_message_id(conversation),
+        tool_use_id: call.tool_use_id
+    }
+    ensures:
+        if continuation_input_decodes(call):
+            subagents/ParentRequestsChildContinuation(invocation, decoded_continuation(call))
+        else:
+            bedrock/ToolCompletes(conversation, invalid_continuation_result(call))
+    ensures: not OrdinaryGenerationOpened(runtime, call)
+}
+
 rule RequestOrdinaryPermissionBeforeResources {
     when: bedrock/ToolExecutionStarted(conversation, call)
     let runtime = runtime_for(conversation)
@@ -717,7 +741,7 @@ rule RequestOrdinaryPermissionBeforeResources {
     requires: serial_response(conversation)
     requires: process_authority.open
     requires: originating_policy_allows(runtime, call)
-    requires: call.name != "spawn_agents"
+    requires: not is_native_child_or_submission_call(call)
     requires: preparation_scope_read_succeeded(runtime, call)
     let selection = DispatchSelection{
         runtime: runtime,
@@ -1298,9 +1322,15 @@ surface RuntimeAuthorityObservations {
 --   full AssistantMessage retained by this round, including raw provider content.
 -- whole_source_is_ordinary(conversation) -> Boolean: every call anywhere in that
 --   original source, including accepted calls, is foreground-concurrent ordinary.
---   spawn_agents, create_goal, enable_auto_continuation, propose_task,
---   ask_user_question, submit_result, submit_error and lifecycle-serial registry
+--   spawn_agents, continue_subagent, create_goal, enable_auto_continuation,
+--   propose_task, ask_user_question, submit_result, submit_partial, submit_error and lifecycle-serial registry
 --   entries make this false. No completed special call permits a tail upgrade.
+-- is_native_child_or_submission_call(call) -> Boolean: spawn and continuation
+--   admission or one of the three typed child submission tools.
+-- continuation_input_decodes(call) -> Boolean: the input has the typed child,
+--   predecessor, budget and optional instruction fields.
+-- decoded_continuation(call) -> subagents/ContinueChild: validated input shape.
+-- invalid_continuation_result(call) -> bedrock/ToolResult: paired input error.
 -- ordinary_batch_needed(conversation) -> Boolean: at least two ordinary calls
 --   from that same source require dispatch; singleton calls may remain Serial.
 -- no_serial_resources_owned(runtime) -> Boolean: no serial preparation/task owns

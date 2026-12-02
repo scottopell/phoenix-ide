@@ -199,9 +199,11 @@ contract ToolRoundAdmission {
 
 contract ParentTerminalAcceptance {
     @invariant AcceptanceIsOneEstablishedCommit
-        -- REQ-BED-008 / REQ-SA-004: adopting the exact pending child into
-        -- completed and its normal parent-acceptance marker is one established
-        -- native transaction. SubAgentParentAcceptanceCommitted observes that
+        -- REQ-BED-008 / REQ-SA-004 / REQ-SA-012: adopting the exact pending
+        -- run and recording its parent acceptance is one established native
+        -- transaction. For a continuation this commit establishes the
+        -- result under its exact held tool call for the containing round.
+        -- SubAgentParentAcceptanceCommitted observes that
         -- transaction; it is not emitted by raw transport, buffering, or merely
         -- evaluating a pure reducer proposal. Failed establishment leaves
         -- delivery owed; unclassified local authority follows REQ-BED-033.
@@ -836,6 +838,7 @@ rule InterceptedToolNotSole {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
     requires: conversation.core_status = llm_requesting
+    requires: conversation.kind = Parent or not conversation.grace_turn_granted
     requires: tool_calls.count > 1
     requires: tool_calls.any(t => is_intercepted_tool(t.name))
     let msg = intercepted_tool_name(tool_calls) + " must be the only tool in response"
@@ -1415,7 +1418,7 @@ rule DuplicateSubAgentResultIsIdempotent {
         = previous(LlmDispatchCountForSubAgent(conversation, result.run_id))
 }
 
--- REQ-SA-012: continuation owns a single ordinary tool result, even when the
+-- REQ-SA-012: continuation owns a single tool result, even when the
 -- parent assistant message contains other calls.
 rule ContinuedChildOutcomeAnswersExactCall {
     when: ContinuedChildResultArrived(conversation, assistant_message_id, tool_use_id, result)
@@ -3545,7 +3548,9 @@ rule UnsafeRetryRequiresConcreteProposal {
 rule SubAgentImplicitCompletion {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 0
     requires: not conversation.grace_turn_granted
     requires: content = null
@@ -3558,7 +3563,9 @@ rule SubAgentImplicitCompletion {
 rule SubAgentTextOnlyCompletion {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 0
     requires: not conversation.grace_turn_granted
     requires: content != null
@@ -3574,9 +3581,11 @@ rule SubAgentTextOnlyCompletion {
 rule SubAgentSubmitsResult {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 1
-    requires: tool_calls.first.name = "submit_result"
+    requires: is_valid_child_submission(tool_calls.first, "submit_result")
     ensures: conversation.sub_agent_status = completed
     ensures: conversation.completion_result = parse_result(tool_calls.first)
     ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
@@ -3585,9 +3594,11 @@ rule SubAgentSubmitsResult {
 rule SubAgentSubmitsError {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 1
-    requires: tool_calls.first.name = "submit_error"
+    requires: is_valid_child_submission(tool_calls.first, "submit_error")
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = parse_error(tool_calls.first)
     ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
@@ -4814,15 +4825,15 @@ surface RuntimeChildResultObservations {
                 tool_use_id, run_id)
 
     @guarantee DurableParentAndChildCorrelation
-        -- The delivered result retains the admitted child's exact identity and
+        -- The delivered result retains the admitted run and child identities and
         -- durable parent destination, under the sub-agent terminal-evidence and
         -- delivery contracts. Bedrock's pending/completed membership guards own
         -- acceptance and duplicate handling; delivery alone is not acceptance.
 
     @guarantee NativeCommitIsTheOnlyAcceptanceReceiptProducer
-        -- The ready event evaluates a fan-in transition, but does not itself
+        -- The ready event evaluates the appropriate result transition but does not itself
         -- acknowledge delivery. Only the established native transaction adopting
-        -- that exact parent state together with the child's acceptance marker
+        -- that exact parent state or call result together with the run's acceptance marker
         -- provides SubAgentParentAcceptanceCommitted. A failed write keeps the
         -- raw result owed/buffered; an unclassified write follows REQ-BED-033.
         -- A pure transition proposal remains private until this establishment.
