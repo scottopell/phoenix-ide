@@ -206,7 +206,7 @@ The source shall accept only a response from the authenticated selected destinat
 
 When a remote conversation read is answered for an authenticated peer, the destination shall replace every substring with the complete receiver-issued peer bearer shape in returned message text with a fixed redaction marker, as REQ-RQD-011 requires for peer query results. Redaction is best effort and shall not be presented as a guarantee.
 
-When a source reports a peer-supplied rejection or error text in tool output, it shall bound that text to at most 1,024 bytes on a character boundary and label it as text supplied by the named peer instance.
+When a source reports a peer-supplied rejection or error text in tool output, it shall bound that text to at most 1,024 bytes on a character boundary and label it as peer-supplied.
 
 When a remote message is presented to a destination agent, the presentation shall attribute the source instance as authenticated and shall present the source conversation and transcript identifiers as asserted by that instance, not as authenticated facts.
 

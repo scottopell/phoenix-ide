@@ -2028,10 +2028,10 @@ pub(crate) fn attributed_sender(origin: &phoenix_core::domain::db_schema::InputO
         ),
         InputOrigin::RemoteApi { instance_id } => format!(" from authenticated instance {instance_id} (API channel)"),
         InputOrigin::RemoteConversation { instance_id, product_conversation_id, transcript_id, .. } => format!(
-            " from recorded remote product conversation {product_conversation_id}, authenticated instance {instance_id}, transcript {transcript_id}"
+            " from authenticated instance {instance_id}, which asserts remote product conversation {product_conversation_id}, transcript {transcript_id}"
         ),
         InputOrigin::RemoteCoordinator { instance_id, product_conversation_id, transcript_id, .. } => format!(
-            " from remote Coordinator {product_conversation_id}, authenticated instance {instance_id}, transcript {transcript_id}"
+            " from authenticated instance {instance_id}, which asserts remote Coordinator {product_conversation_id}, transcript {transcript_id}"
         ),
         InputOrigin::UnknownHistorical
         | InputOrigin::UserApi

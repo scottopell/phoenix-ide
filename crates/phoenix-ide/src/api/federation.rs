@@ -1,4 +1,5 @@
 pub(crate) mod gate;
+pub(crate) mod peer_text;
 pub(crate) mod subscriptions;
 
 pub use gate::FederationEnabled;
@@ -821,7 +822,10 @@ fn decode_remote_send_response(
             "HTTP {status}"
         )));
     }
-    let response: RemoteSendMessageResponse = serde_json::from_slice(bytes)?;
+    let mut response: RemoteSendMessageResponse = serde_json::from_slice(bytes)?;
+    if let RemoteSendReceipt::Rejected { message, .. } = &mut response.receipt {
+        *message = peer_text::PeerSuppliedText::from_peer(message).to_string();
+    }
     if response.destination_instance_id != request.destination_instance_id {
         return Err(FederationClientError::DestinationMismatch);
     }
@@ -1041,7 +1045,7 @@ fn decode_remote_query_response(
             .and_then(|body| {
                 body.get("error")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
+                    .map(|error| peer_text::PeerSuppliedText::from_peer(error).to_string())
             })
             .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(FederationClientError::RemoteRejected(detail));
@@ -2379,7 +2383,7 @@ async fn send_bounded_peer_request<T: serde::de::DeserializeOwned>(
                 value
                     .get("error")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
+                    .map(|error| peer_text::PeerSuppliedText::from_peer(error).to_string())
             })
             .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(FederationClientError::RemoteRejected(detail));
@@ -4669,21 +4673,22 @@ fn native_response_error(status: reqwest::StatusCode, body: &[u8]) -> Federation
         if !native_error_status_matches(status, error.error_type) || error.error.trim().is_empty() {
             return native_protocol("error classification disagrees with HTTP status");
         }
+        let detail = peer_text::PeerSuppliedText::from_peer(&error.error).to_string();
         return match error.error_type {
             NativeActionErrorCode::Unauthorized | NativeActionErrorCode::Forbidden => {
-                FederationClientError::NativeIdentityRejected(error.error)
+                FederationClientError::NativeIdentityRejected(detail)
             }
             NativeActionErrorCode::UnsupportedEndpoint => {
                 FederationClientError::NativeEndpointUnsupported
             }
             NativeActionErrorCode::Unavailable | NativeActionErrorCode::Internal => {
-                FederationClientError::NativeRemoteFailure(error.error)
+                FederationClientError::NativeRemoteFailure(detail)
             }
             NativeActionErrorCode::InvalidRequest
             | NativeActionErrorCode::NotFound
             | NativeActionErrorCode::Conflict
             | NativeActionErrorCode::TooLarge => {
-                FederationClientError::NativeDomainRejected(error.error)
+                FederationClientError::NativeDomainRejected(detail)
             }
         };
     }
@@ -7944,8 +7949,23 @@ mod tests {
         assert!(matches!(
             result,
             Err(FederationClientError::RemoteRejected(detail))
-                if detail == "specific SQL diagnostic"
+                if detail == "[peer-supplied text] specific SQL diagnostic"
         ));
+
+        let oversized = format!(r#"{{"error":"{}"}}"#, "x".repeat(64 * 1024));
+        let Err(FederationClientError::RemoteRejected(detail)) = decode_remote_query_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            oversized.as_bytes(),
+            expected_destination,
+            InstanceId::new(),
+        ) else {
+            panic!("oversized peer error must stay a remote rejection");
+        };
+        assert!(
+            detail.len() <= peer_text::MAX_PEER_TEXT_BYTES + 32,
+            "{}",
+            detail.len()
+        );
     }
 
     #[test]
