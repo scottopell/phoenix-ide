@@ -216,4 +216,4 @@ AND SHALL replace every substring with the complete receiver-issued peer bearer 
 
 THE SYSTEM SHALL apply neither restriction to local Coordinator or local research queries.
 
-THE SYSTEM SHALL NOT present redaction as a guarantee: encoded, split, or otherwise transformed credentials are not detected.
+THE SYSTEM SHALL NOT present either restriction as a guarantee: the peer authors the SQL, so encoded, split, or otherwise transformed credentials are not detected, and note text copied into other tables by local agents remains readable.

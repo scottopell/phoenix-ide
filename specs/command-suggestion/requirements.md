@@ -69,9 +69,10 @@ have it.
 
 WHEN the server starts
 THE SYSTEM SHALL resolve a suggest token that is stable across restarts: it
-reuses the token persisted in `app_settings` when that token was minted under
-the current password fingerprint, and otherwise mints a fresh token and
-persists it together with the current fingerprint.
+reuses the token persisted in the `suggest_capability` singleton when that token
+was minted under the current password fingerprint, and otherwise mints a fresh
+token and persists it together with the current fingerprint. Both values are
+denied to bounded agent SQL (REQ-AUTH-009).
 
 WHEN `PHOENIX_PASSWORD` changes (a different fingerprint)
 THE SYSTEM SHALL mint a new token, invalidating the prior one.

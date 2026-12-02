@@ -72,13 +72,29 @@ Threat model revised and merged with spec/ADR amendments; items 1-6 implemented 
 ## Progress
 
 - Docs/specs: threat model revised; REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028; ADR-352; executives updated.
-- Item 1 + inventory test: `FederationEnabled` proof gates owner, peer and outbound federation (`b581c485d`).
-- Item 3: migration 198 moves suggest token and fingerprint to denied `suggest_capability` (`006ad82d4`).
-- Item 4: bundle carries receiver origin (`9b4636c03`).
-- Items 2 + 5: peer query audience denies notes and redacts bearer shapes; peer reads redact (`fd8de587e`).
-- Item 6: `PeerSuppliedText` bounds/labels peer error text; attribution marks asserted IDs (`8e4dbdf4f`).
-- Peer send to Coordinator chain / sub-agent rejection test (`a7eb946a5`).
+- Item 1 + inventory test: `FederationEnabled` proof gates owner, peer and outbound federation.
+- Item 3: migration 198 moves suggest token and fingerprint to denied `suggest_capability`.
+- Item 4: bundle carries receiver origin.
+- Items 2 + 5: peer query audience denies notes and redacts bearer shapes; peer reads redact.
+- Item 6: `PeerSuppliedText` bounds/labels peer error text; attribution marks asserted IDs.
+- Peer send to Coordinator chain / sub-agent rejection test.
 
 ## Verification
 
 `./dev.py check --lanes rust,clippy`: 6480/6483 tests pass. The three failures are `phoenix-browser` lifecycle-hook tests; that crate is untouched, and the tests pass in isolation. The clippy lane fails only on `phoenix-tools` files this branch does not modify (`native_retirement.rs`, `operations.rs`). Every other lane in the full `./dev.py check` passed. The branch is not merged, so the task stays in-progress.
+
+## Review round 1 (PR #1362)
+
+Two independent adversarial reviews found no blockers. Addressed:
+- the command-suggestion specs still named `app_settings`;
+- every peer-supplied failure path in tool output is now bounded and labelled (Continue `DispatchFailed`, native create-status error and reason), and peer decode errors report only their location;
+- redaction now merges overlapping matches;
+- the peer-text cap includes the truncation marker, and control characters are escaped;
+- peer-asserted IDs are quoted in attribution headers;
+- `RuntimeManager` is the single source of the federation proof, and its constructor is narrowed;
+- the inventory checks that owner federation routes are covered and that every peer route refuses when passwordless;
+- the refusal body is native-classified;
+- the subscription sync pass returns early when federation is disabled;
+- the threat model and REQ-RQD-011 state that a peer authors its own SQL.
+
+Deferred as nits: `PeerBaseUrl` serde on the bundle fields; recording routes added after `into_parts`.
