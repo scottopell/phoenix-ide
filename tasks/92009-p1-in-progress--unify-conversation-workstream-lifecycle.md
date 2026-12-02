@@ -8,7 +8,7 @@ Replace Phoenix's overlapping conversation modes, cleanup verbs, archive behavio
 - An **Open** conversation is interactive. When project-backed, it owns one disposable worktree and its work-scope resources.
 - **Close conversation** explicitly ends the interactive work, removes the owned environment, and moves the complete conversation into read-only **History**.
 - A conversation owns its worktree, never branches or PRs. Branches and PRs are repository artifacts Phoenix observes.
-- **Delete permanently** is a History-only retention action.
+- History is retained. Phoenix has no permanent deletion.
 - Later work starts a new conversation with a fresh worktree and a typed link to its source; History is never reopened.
 
 This task is the durable completion owner for the whole migration. The decisions below are settled product scope, not prompts to rediscover the taxonomy during implementation.
@@ -36,11 +36,10 @@ Use these product terms consistently:
 - **History** — the conversation is closed, read-only reference material and owns no live resources.
 - **Close conversation** — explicitly transition the whole conversation from Open to History.
 - **Start follow-up** — create new Open work from a History conversation.
-- **Delete permanently** — remove a History conversation and its retained transcripts.
 
 Do not expose Archive, Clean up, Abandon, Mark as merged, Work mode, Branch mode, or Chain as lifecycle concepts after migration.
 
-Open/History applies to ordinary project and non-project conversations. A non-project conversation follows the same explicit Close/read-only History lifecycle but skips worktree-specific inspection and teardown when it owns no worktree. The durable `/global` Coordinator is a special singleton surface: preserve its existing availability and exclude it from ordinary conversation Close/Delete controls unless its own global-recall specification is deliberately changed in separate scope.
+Open/History applies to ordinary project and non-project conversations. A non-project conversation follows the same explicit Close/read-only History lifecycle but skips worktree-specific inspection and teardown when it owns no worktree. The durable `/global` Coordinator is a special singleton surface: preserve its existing availability and exclude it from ordinary conversation Close controls unless its own global-recall specification is deliberately changed in separate scope.
 
 “Workstream” may be used internally in implementation prose to mean the complete user-facing conversation, but **conversation** is the product noun. “Current” is not a lifecycle label.
 
@@ -50,15 +49,15 @@ Open and History are the only user-facing lifecycle states. Working, cancelling,
 
 The permitted user actions are fixed:
 
-| Condition | Ordinary message | Continuation/task decision | Close | Delete permanently |
-|---|---|---|---|---|
-| Open and idle/resumable | Per existing durable-turn rules | When offered | Yes | No |
-| Open and actively working | Per existing steering/queue rules | No competing decision | Yes, through stop-and-close confirmation | No |
-| Open and cancelling/recovering | Blocked until typed settlement | No | Continue the one durable Close obligation after settlement; do not start another | No |
-| Open and awaiting continuation | No ordinary message | Continue or explicitly decline according to bedrock | Close only after that blocking decision is resolved | No |
-| Open and awaiting task approval | No ordinary message | Request changes, Reject, Continue here, or Start in new conversation | Not offered until the blocking decision resolves | No |
-| History | No | Start follow-up only | Already closed | Yes |
-| `/global` | Existing global-recall policy | Not applicable | Not offered | Not offered |
+| Condition | Ordinary message | Continuation/task decision | Close |
+|---|---|---|---|
+| Open and idle/resumable | Per existing durable-turn rules | When offered | Yes |
+| Open and actively working | Per existing steering/queue rules | No competing decision | Yes, through stop-and-close confirmation |
+| Open and cancelling/recovering | Blocked until typed settlement | No | Continue the one durable Close obligation after settlement; do not start another |
+| Open and awaiting continuation | No ordinary message | Continue or explicitly decline according to bedrock | Close only after that blocking decision is resolved |
+| Open and awaiting task approval | No ordinary message | Request changes, Reject, Continue here, or Start in new conversation | Not offered until the blocking decision resolves |
+| History | No | Start follow-up only | Already closed |
+| `/global` | Existing global-recall policy | Not applicable | Not offered |
 
 Only the latest row is a live execution target. If a continuation already exists, another continuation request resolves/navigates to that same winner; it never creates a branch in the linear topology.
 
@@ -119,7 +118,7 @@ It does not own:
 
 Preserve ADR-008's model: observe settled Git state at supported reconciliation boundaries, retain plural WorkScope-keyed PR associations, and target one explicit active PR for PR-specific actions without turning that PR into an owner.
 
-Conversation lifecycle code must never create, move, fast-forward, delete, merge, close, push, or retarget a branch or PR as a consequence of Close or Delete. Removing a worktree is authoritative; branch and PR mutation is outside the lifecycle.
+Conversation lifecycle code must never create, move, fast-forward, delete, merge, close, push, or retarget a branch or PR as a consequence of Close. Removing a worktree is authoritative; branch and PR mutation is outside the lifecycle.
 
 A named Git ref is independent repository state, not conversation-owned state. For Close loss detection, commits reachable from `refs/heads/*`, `refs/remotes/*`, `refs/tags/*`, or `refs/stash` survive worktree removal and are not reported as lost. Reflog-only reachability is not durable enough: detached commits reachable only from reflogs are reported as at risk. This classification changes warnings only; Close never moves or deletes any ref, including stashes.
 
@@ -201,7 +200,7 @@ A crash must not leave contradictory authority such as History owning a live wor
 
 `propose_task` approval is a blocking conversation interaction. While that interaction is active, the user resolves it through Approve, Request changes, or Reject before ordinary Close is offered; there is no independent background “pending plan” lifecycle.
 
-### 6. History and permanent deletion
+### 6. History
 
 History is a hard boundary:
 
@@ -210,11 +209,7 @@ History is a hard boundary:
 - it cannot be reopened or made writable in place;
 - later work uses Start follow-up.
 
-Delete permanently is available only from History. An Open conversation must first complete Close, including busy-work and loss confirmations.
-
-Delete removes the entire retained conversation—all durable transcript rows, messages, task-approval history owned by those rows, retrieval-index projections, attachments, and other solely owned records—without affecting branches, PRs, derived conversations, follow-ups, or siblings. Related conversations survive. If a surviving provenance link points to deleted History, degrade honestly to unavailable/deleted source metadata rather than cascading deletion or silently retargeting it.
-
-Deletion is idempotent and non-cascading across provenance. Preserve a tombstone-grade source identity sufficient for surviving typed links to render **Deleted source** without retaining transcript content; do not use nullable omission that makes “never had a source” indistinguishable from “source was deleted.” Repeated Delete either finishes remaining solely-owned cleanup or reports already deleted. FTS rows are derived sinks and must be pruned/rebuilt consistently with message deletion.
+There is no permanent deletion. History conversations are retained, and no route, chain action or compatibility UI deletes a conversation.
 
 ### 7. One `propose_task` flow with approval placement
 
@@ -265,7 +260,7 @@ Model these relationships separately:
 - **Follow-up** — new work prompted from History, with a fresh worktree at current repository reality and a typed source link.
 - **Reference** — contextual linkage with no lifecycle, ownership, or automatic search implication.
 
-Continuation chains remain linear. Derived-task and follow-up links may form a provenance tree for navigation, but that tree is not a chain, does not merge transcripts, and is never the scope of Close or Delete.
+Continuation chains remain linear. Derived-task and follow-up links may form a provenance tree for navigation, but that tree is not a chain, does not merge transcripts, and is never the scope of Close.
 
 Start follow-up does not synthesize context from the old transcript. It creates a new conversation linked to History and lets the user provide the new objective (for example, later feedback on a merged feature). The prior conversation is reference material, not a stale execution environment.
 
@@ -361,7 +356,7 @@ retains whole-conversation/source recall, provenance, and UI navigation.
 1. User explicitly chooses Close conversation.
 2. Phoenix settles any active durable turn through the same typed cancellation rules.
 3. Because no project worktree is owned, Phoenix skips Git-loss inspection and worktree removal.
-4. The complete conversation moves to read-only History and remains available for follow-up or permanent deletion.
+4. The complete conversation moves to read-only History and remains available for follow-up.
 
 ### Follow up on historical work
 
@@ -371,13 +366,10 @@ retains whole-conversation/source recall, provenance, and UI navigation.
 4. The new conversation shows its source link and can explicitly search the source when useful.
 5. It does not search source or sibling work by default.
 
-### Permanent deletion
+### No permanent deletion
 
-1. Open offers Close but not Delete permanently.
-2. History offers Start follow-up and Delete permanently.
-3. Delete removes the complete retained conversation and retrieval projections.
-4. Related conversations, branches, and PRs survive; source links degrade honestly if their target is gone.
-5. No chain route or hidden compatibility UI remains as another deletion path.
+1. Neither Open nor History offers permanent deletion.
+2. No chain route or hidden compatibility UI remains as a deletion path.
 
 ## Legacy-data mapping and compatibility decisions
 
@@ -408,7 +400,7 @@ Legacy API and offline-queue behavior is a migration concern, not a second produ
 
 - do not repurpose one old endpoint so the same verb means different lifecycle actions by row shape;
 - during dependency-ordered cutover, temporary deprecated adapters may map old Archive/mark-merged/abandon callers into the single Close command only after preserving the new confirmation and loss-safety contract; unsafe callers must receive a typed conflict requiring the new flow;
-- old hard-delete callers must not bypass History-only deletion;
+- no hard-delete route remains;
 - compatibility adapters must log their use, have one-way authority, and be removed before this parent task completes;
 - migrate or safely drain persisted offline operations so stale Archive/unarchive operations cannot resurrect the old taxonomy.
 
@@ -472,11 +464,11 @@ The implementing agent must first create dependency-ordered child tasks from the
 
 **Exit:** agents can switch/create/stack branches; lifecycle tests prove no branch/ref/PR mutation; legacy workspaces and parallel conversations are safe.
 
-### Gate 3 — Durable Close, lifecycle backfill, and History-only deletion
+### Gate 3 — Durable Close and lifecycle backfill
 
 - Backfill the normalized aggregate lifecycle.
 - Implement idempotent close obligation, typed busy cancellation, fingerprinted loss confirmation, restart reconciliation, resource retirement, Closing-needs-repair, and whole-chain History finalization.
-- Implement non-project Close and History-only idempotent deletion/tombstones.
+- Implement non-project Close.
 - Keep temporary old-API adapters only where they cannot bypass safety.
 
 **Exit:** deterministic failpoints cover every durable/external boundary; restart tests converge from every phase; no History aggregate owns resources; legacy and new rows list correctly through backend APIs.
@@ -538,15 +530,13 @@ Completion requires evidence that:
 - clean and risky Close both produce one read-only History item for the complete conversation;
 - non-project conversations use the same Close/History taxonomy without fabricating worktree or Git ownership, while `/global` remains outside ordinary lifecycle controls;
 - local/unpushed branches and all PRs survive unchanged;
-- History alone offers Start follow-up and Delete permanently;
-- permanent deletion removes all solely owned records and search projections without cascading to related conversations or repository artifacts;
-- surviving provenance links to deleted History render typed Deleted source metadata and cannot be mistaken for absent provenance or silently retargeted;
-- legacy API/offline operations cannot bypass Close safety or History-only deletion, and every temporary adapter is removed before completion;
+- History alone offers Start follow-up, and no surface offers permanent deletion;
+- legacy API/offline operations cannot bypass Close safety, and every temporary adapter is removed before completion;
 - existing active, terminal, archived, continued, task-derived, and fork-derived data migrate without transcript, task, PR-association, or provenance loss;
 - every row in the legacy mapping table has migration coverage, existing live worktrees are not rewritten, and no user-facing conversation has mixed Open/History transcript rows;
 - no user-facing Archive, Clean up, Abandon, Mark merged, Work mode, Branch mode, chain block, chain page, or alternate member lifecycle remains;
 - no parallel authority remains for lifecycle, turn identity, transcript content, worktree ownership, provenance, or retrieval scope;
-- deterministic failpoints and restart tests cover Close before/after each durable write and external teardown step, continuation persist/broadcast cuts, task-spawn cuts, and delete/FTS cleanup cuts;
+- deterministic failpoints and restart tests cover Close before/after each durable write and external teardown step, continuation persist/broadcast cuts, and task-spawn cuts;
 - SSE init/replay always prefers durable content/generation, never duplicates the exact handoff boundary, and exact message links remain stable through pagination;
 - all affected Allium specs validate, codegen is current, focused migration/state-machine/property/restart/browser tests pass, and full `./dev.py check --all` passes.
 
