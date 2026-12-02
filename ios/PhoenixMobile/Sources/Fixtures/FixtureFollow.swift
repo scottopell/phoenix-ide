@@ -3,8 +3,7 @@ import SwiftUI
 
 /// A transcript whose reply grows each time Grow is tapped and arrives as a message
 /// each time Arrive is tapped, for following with real gestures. With
-/// `-fixture-follow-timer`, the reply also grows by itself, and arrives after its
-/// sixth growth.
+/// `-fixture-follow-timer`, the reply also grows by itself.
 struct FixtureFollowScreen: View {
     static let timerFlag = "-fixture-follow-timer"
 
@@ -41,7 +40,6 @@ struct FixtureFollowScreen: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(600))
                 grow()
-                if grown == 6 { arrive() }
             }
         }
     }

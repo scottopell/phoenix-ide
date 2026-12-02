@@ -554,22 +554,30 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertFalse(offer.exists, "back at the tail by hand, the offer goes")
     }
 
-    /// With the reply and messages arriving by themselves: followed at the tail, and
-    /// a reader is offered what arrives without being moved.
+    /// With the reply growing by itself: followed at the tail; a reader is offered the
+    /// reply that arrives, and the reply finished in its place does not move.
     func testWhatArrivesByItselfIsFollowedOrOffered() {
         launchFixture(.follow, ["-fixture-follow-timer"])
         XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
+        let offer = element("transcript.newMessages")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed")
 
-        // Read while the reply is still short, so that messages above it are on screen;
-        // it arrives after its sixth growth.
-        let read = readUp(transcript)
-        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
-        XCTAssertEqual(read.element().frame.minY, read.place, accuracy: 2, "nothing moved")
+        _ = readUp(transcript)
+        let text = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
+        XCTAssertTrue(text.exists, "the reply is on screen")
+        let top = text.frame.minY
+        XCTAssertFalse(offer.exists, "nothing has arrived yet")
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(offer.waitForExistence(timeout: 10), "offered")
+        let finished = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value BEGINSWITH 'Arrived 1,'")).firstMatch
+        XCTAssertTrue(finished.exists, "the reply arrived as a message")
+        XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
     }
 
     /// Drags the transcript back 250 points, slowly, and returns a message then on screen.
