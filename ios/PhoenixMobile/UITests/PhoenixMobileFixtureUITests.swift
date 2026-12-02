@@ -581,29 +581,32 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
     }
 
-    /// A message that does not end the reply lands above it. A reader inside the reply
-    /// should not be moved; today the reply moves down by that row on some machines.
+    /// A message that does not end the reply lands above it. A reader inside the reply,
+    /// its start above the view, should not be moved; today the reply moves.
     func testASteerAboveTheReplyLeavesTheReaderInPlace() {
         launchFixture(.follow)
         XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
         let transcript = app.scrollViews.firstMatch
         let grow = element("fixture.follow.grow")
-        for _ in 0..<8 {
+        // Taller than the view, so that the reader can be inside it.
+        for _ in 0..<25 {
             grow.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
         _ = readUp(transcript, by: 150)
-        let text = app.descendants(matching: .any).matching(
-            NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
-        XCTAssertTrue(text.exists, "the reply is on screen")
-        let top = text.frame.minY
+        let reply = app.descendants(matching: .any).matching(NSPredicate(
+            format: "value BEGINSWITH 'The reply starts here.' OR label BEGINSWITH 'The reply starts here.'")).firstMatch
+        XCTAssertTrue(reply.exists, "the reply is drawn")
+        XCTAssertLessThan(reply.frame.minY, transcript.frame.minY, "the reader is inside the reply: its start is above the view")
+        let top = reply.frame.minY
         element("fixture.follow.steer").tap()
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
         // Not strict: SwiftUI compensates on some machines.
         let options = XCTExpectedFailure.Options()
         options.isStrict = false
         XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
-            XCTAssertEqual(text.frame.minY, top, accuracy: 2, "the reply did not move")
+            XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "the reply did not move")
         }
     }
 
