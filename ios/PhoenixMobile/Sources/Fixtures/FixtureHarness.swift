@@ -86,6 +86,7 @@ struct FixtureScenario: Identifiable {
         case boundedCard = "bounded-card"
         case list
         case markdown
+        case follow
     }
 
     enum Payload {
@@ -93,6 +94,7 @@ struct FixtureScenario: Identifiable {
         case boundedCard
         case list
         case markdown
+        case follow
     }
 
     var id: ID
@@ -142,6 +144,11 @@ struct FixtureScenario: Identifiable {
             title: "Markdown",
             summary: "Every Markdown structure, as the transcript draws it.",
             payload: .markdown),
+        .init(
+            id: .follow,
+            title: "Follow",
+            summary: "A reply that grows on each tap, to follow with real gestures.",
+            payload: .follow),
     ]
 
     static func scenario(for id: ID) -> FixtureScenario {
@@ -260,6 +267,8 @@ struct FixtureScenarioView: View {
             FixtureListScreen()
         case .markdown:
             FixtureMarkdownScreen()
+        case .follow:
+            FixtureFollowScreen()
         }
     }
 }

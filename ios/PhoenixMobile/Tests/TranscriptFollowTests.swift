@@ -6,6 +6,13 @@ import XCTest
 /// Where the transcript is while a reply arrives.
 @MainActor
 final class TranscriptFollowTests: XCTestCase {
+    /// Tests of this class run so far in this process.
+    private static var started = 0
+
+    override func setUp() async throws {
+        Self.started += 1
+    }
+
     @Observable
     final class Model {
         var text: String
@@ -264,19 +271,6 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertLessThan(below(view), -30, "large again: the queue in view")
     }
 
-    func testFollowingTheEndIsUpToHalfTheView() {
-        typealias View = ConversationTranscriptView
-        XCTAssertTrue(View.followsEnd(.init(queue: 0, viewport: 500)))
-        XCTAssertTrue(View.followsEnd(.init(queue: 250, viewport: 500)))
-        XCTAssertFalse(View.followsEnd(.init(queue: 250.5, viewport: 500)))
-        XCTAssertTrue(View.followsEnd(.init(queue: 80, viewport: 0)), "not measured yet")
-        // Set by a queue that grows past half, not by a view that becomes smaller.
-        XCTAssertTrue(View.latches(from: .init(queue: 200, viewport: 500), to: .init(queue: 300, viewport: 500)))
-        XCTAssertFalse(View.latches(from: .init(queue: 200, viewport: 500), to: .init(queue: 200, viewport: 300)))
-        XCTAssertFalse(View.latches(from: .init(queue: 100, viewport: 500), to: .init(queue: 200, viewport: 500)))
-        XCTAssertFalse(View.latches(from: .init(queue: 0, viewport: 0), to: .init(queue: 300, viewport: 0)))
-    }
-
     func testNothingMovesWhenAQueuedMessageLeavesOrIsRetried() async throws {
         let session = session()
         await queue(session, 6)
@@ -300,12 +294,16 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 14)
         let model = Model("Start.")
         let view = try transcript(model, session)
-        for _ in 0..<80 where !below(view).isFinite || below(view) < -250 {
+        // Up until the bubble's end is below the bottom edge, then down past it: a
+        // reader who comes back near the reply's end follows it.
+        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
             view.contentOffset.y -= 40
             settle(0.03)
         }
         settle()
-        XCTAssertEqual(below(view), -250, accuracy: 60)
+        view.contentOffset.y += below(view) + 80
+        settle()
+        XCTAssertEqual(below(view), -80, accuracy: 10)
         let place = view.contentOffset.y
         grow(model, 1)
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "it grows into free space")
@@ -319,12 +317,51 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 40)
         let model = Model("Start.")
         let view = try transcript(model, session)
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        if Self.started == 1, !all(view).contains(where: { $0 is UITextView && $0.window != nil }) {
+            throw XCTSkip("No rows drawn at load, first in the process: tasks/42013")
+        }
         // The bubble's end is above the top edge, and this is not the very bottom.
         view.contentOffset.y -= 300
         settle()
-        let place = view.contentOffset.y
+        let before = try picture(of: view)
+        XCTAssertFalse(try isBlank(before), "something is drawn to compare")
         grow(model, 4)
-        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
+        // What the reader sees. The offset itself can change as the lazy stack corrects
+        // its estimate of rows that are not drawn.
+        XCTAssertEqual(try picture(of: view), before, "the queue on screen moved")
+    }
+
+    /// Whether every pixel of a picture is the same.
+    private func isBlank(_ picture: Data) throws -> Bool {
+        let image = try XCTUnwrap(UIImage(data: picture)?.cgImage)
+        let width = image.width, height = image.height
+        var pixels = [UInt32](repeating: 0, count: width * height)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        XCTAssertTrue(drawn)
+        return pixels.allSatisfy { $0 == pixels[0] }
+    }
+
+    /// What the view shows, as pixels.
+    private func picture(of view: UIScrollView) throws -> Data {
+        let window = try XCTUnwrap(view.window)
+        // Without the scroll indicator, which moves as the content grows.
+        var frame = view.convert(view.bounds, to: window)
+        frame.size.width -= 16
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: frame, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        return try XCTUnwrap(image.pngData())
     }
 
     func testTheBottomStaysInViewWhenTheKeyboardTakesSpace() throws {

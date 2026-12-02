@@ -161,39 +161,54 @@ struct ConversationTranscriptView: View {
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
 
-    /// Both heights, so that what is decided from one never pairs it with an old other.
-    struct Measured: Equatable {
-        var queue: CGFloat = 0
-        var viewport: CGFloat = 0
-    }
-
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var queueHeight: CGFloat = 0
-    /// The view's height as the bubble last drew it. Not state: writing state from the
-    /// geometry of the scroll view, as it shrinks for the keyboard, left the next growth
+    /// Set for the rest of a reply once its queue is too tall to be kept in view. State,
+    /// passed to the bubble, and outside `TranscriptScroll` on purpose (ADR-351): the
+    /// bubble drawn again when it is set keeps the lazy stack's height estimate in step,
+    /// and without that redraw a later correction of the estimate moves a reader.
+    @State private var followsReplyEnd = false
+    /// What follows the tail. Not state: nothing is drawn from it, and writing state
+    /// from the scroll view's geometry, as the keyboard shrinks it, left the next growth
     /// unfollowed on iOS 26.2 built with the iOS 18.5 SDK.
     @State private var seen = Seen()
 
-    final class Seen { var viewport: CGFloat = 0 }
+    @MainActor
+    final class Seen {
+        var scroll = TranscriptScroll()
+        let bridge = TranscriptScrollBridge()
+        var proxy: ScrollViewProxy?
+        /// As the bubble last drew: the view's height, where its end is in the content,
+        /// and whether what is queued is kept in view with it.
+        var viewport: CGFloat = 0
+        var replyEnd: CGFloat?
+        var withQueue = true
 
-    /// Set for the rest of a reply once its queue is too tall to be kept in view.
-    @State private var followsReplyEnd = false
+        var target: TranscriptScroll.Target? { scroll.target(withQueue: withQueue) }
+
+        /// How far the end of what is followed, or would be, is below the view's bottom edge.
+        var targetBelow: CGFloat {
+            if !withQueue, let replyEnd { bridge.below(contentY: replyEnd) } else { bridge.endBelow }
+        }
+
+        func show(_ target: TranscriptScroll.Target) {
+            guard let proxy else { return }
+            bridge.own { proxy.scrollTo(target == .end ? "bottom" : "streaming", anchor: .bottom) }
+        }
+
+        /// The transcript's end, by this transcript: the reader follows it from here.
+        func showEnd() {
+            scroll.apply(.shownEnd)
+            show(.end)
+        }
+
+        func keepTail() {
+            if let target { show(target) }
+        }
+    }
 
     private var queuedIds: [String] {
         outboxSession?.outbox.visibleEntries.map(\.localId) ?? []
-    }
-
-    /// The end of the transcript is followed while what is queued takes at most half
-    /// the view; past that, only the reply's end, so that a tall queue is not scrolled
-    /// past it.
-    /// Before the view is measured, the end.
-    static func followsEnd(_ measured: Measured) -> Bool {
-        measured.viewport <= 0 || measured.queue <= measured.viewport / 2
-    }
-
-    /// Only a queue that grows sets it: a view that becomes smaller, by rotation or
-    /// the keyboard, may become larger again.
-    static func latches(from old: Measured, to new: Measured) -> Bool {
-        new.queue > old.queue && !followsEnd(new)
     }
 
     private static let spacing: CGFloat = 10
@@ -211,8 +226,13 @@ struct ConversationTranscriptView: View {
                             text: streamingText, requestID: streamingRequestId,
                             queued: queuedIds.isEmpty ? 0 : queueHeight + Self.spacing,
                             followsReplyEnd: followsReplyEnd,
-                            follow: { toEnd in proxy.scrollTo(toEnd ? "bottom" : "streaming", anchor: .bottom) },
-                            drawn: { [seen] viewport in seen.viewport = viewport })
+                            target: { [seen] withQueue in seen.scroll.target(withQueue: withQueue) },
+                            follow: { [seen] target in seen.show(target) },
+                            drawn: { [seen] viewport, below, withQueue in
+                                seen.viewport = viewport
+                                seen.replyEnd = seen.bridge.contentY(below: below)
+                                seen.withQueue = withQueue
+                            })
                         .id("streaming")
                     }
                     if let outboxSession, !queuedIds.isEmpty {
@@ -227,33 +247,42 @@ struct ConversationTranscriptView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                .background(TranscriptScrollFinder(bridge: seen.bridge))
             }
             .defaultScrollAnchor(.bottom)
+            .onAppear {
+                seen.proxy = proxy
+                seen.bridge.reader = { [weak seen] event in seen?.scroll.apply(event) }
+                seen.bridge.targetBelow = { [weak seen] in seen?.targetBelow ?? 0 }
+                // Rows are laid out again at another width: rotation, or a window that
+                // changed size. What the follower saw is kept after it.
+                seen.bridge.widthChanged = { [weak seen] in DispatchQueue.main.async { seen?.keepTail() } }
+            }
+            .onChange(of: textSize) { DispatchQueue.main.async { [weak seen] in seen?.keepTail() } }
+            // Only a queue that grows sets it: a view that becomes smaller, by rotation or
+            // the keyboard, may become larger again.
             .onChange(of: queueHeight) { old, new in
-                let viewport = seen.viewport
-                if !streamingText.isEmpty, Self.latches(
-                    from: Measured(queue: old, viewport: viewport), to: Measured(queue: new, viewport: viewport))
+                if !streamingText.isEmpty, new > old,
+                   !TranscriptScroll.queueFits(queue: new, viewport: seen.viewport)
                 {
                     followsReplyEnd = true
                 }
             }
             .onChange(of: messages.count) {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
+                withAnimation(.easeOut(duration: 0.2)) { seen.showEnd() }
             }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in
                 // Off the screen it keeps the height it was drawn with; empty, it has none.
                 if new.isEmpty { queueHeight = 0 }
-                if let sent = new.last, !old.contains(sent) {
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
+                if let sent = new.last, !old.contains(sent) { seen.showEnd() }
             }
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
                 followsReplyEnd = false
-                proxy.scrollTo("bottom", anchor: .bottom)
+                seen.replyEnd = nil
+                seen.withQueue = true
+                seen.showEnd()
             }
         }
         .accessibilityIdentifier("conversation.transcript")

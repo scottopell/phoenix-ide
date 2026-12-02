@@ -1358,3 +1358,31 @@ the outbox recoverable at every point: the same contents are never both editable
 and queued after a relaunch, and never neither. The precise lifecycle is
 specified in `ios_draft.allium`. Review contributions from the prose reader keep
 their own binding and persistence rules in REQ-IOS-021.
+
+### REQ-IOS-028: Transcript Follows Its Tail
+
+WHILE the transcript follows its tail and a reply grows
+THE SYSTEM SHALL keep the reply's end in view, with what is queued below it
+while that takes at most half the view
+AND keep it in view when the view's width or the text size changes
+
+WHEN what is queued grows past half the view during a reply
+THE SYSTEM SHALL keep only the reply's end in view for the rest of that reply
+
+WHEN the reader moves the transcript so that the end of what is followed is
+more than 100 points from the bottom edge
+THE SYSTEM SHALL stop following
+AND move nothing the reader sees as the reply grows or a message arrives
+
+WHEN the reader lets go of the transcript, or moves it without a gesture, with the
+end of what is followed within 100 points of the bottom edge
+THE SYSTEM SHALL follow the tail again
+
+WHEN a message is sent from this device
+THE SYSTEM SHALL show it and follow the tail again
+
+Whether the transcript follows is changed only by what the reader does and by
+sending, never worked out from where the view is when content arrives: growing
+content moves the tail away, and a position test at that moment would take a
+follower for a reader. Where a gesture ends decides, not each movement during it:
+a flick and the bounce back from past the end move the view both ways.

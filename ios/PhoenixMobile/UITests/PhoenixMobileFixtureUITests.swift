@@ -472,6 +472,54 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(body.waitForNonExistence(timeout: 5))
     }
 
+    /// REQ-IOS-028 with real gestures: a reader who swipes up reads, and one who
+    /// swipes back down to the tail, past it and bouncing back, follows again.
+    func testASwipeBackToTheTailFollowsAgain() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let grow = element("fixture.follow.grow")
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        /// How far the reply's end is above the transcript's bottom edge, if drawn.
+        func replyEndAbove() -> CGFloat? {
+            reply.exists ? transcript.frame.maxY - reply.frame.maxY : nil
+        }
+        func growAndWait(_ times: Int) {
+            for _ in 0..<times {
+                grow.tap()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            }
+        }
+
+        growAndWait(3)
+        // Above the frame's bottom by the transcript's padding and the safe area.
+        let atTail = replyEndAbove() ?? .infinity
+        XCTAssertLessThan(abs(atTail), 80, "followed at the start")
+
+        // Back 250 points, slowly, to read: a message on screen stays where it is as
+        // the reply grows.
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
+        let read = messages.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "a message is on screen")
+        let name = read?.value as? String ?? ""
+        let place = read?.frame.minY ?? 0
+        growAndWait(3)
+        let again = app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch
+        XCTAssertTrue(again.exists, "the message read is still drawn")
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not followed while reading")
+
+        // Back down to the tail, fast enough to pass the end and bounce back.
+        for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        growAndWait(3)
+        XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
@@ -542,5 +590,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case boundedCard = "bounded-card"
         case list
         case markdown
+        case follow
     }
 }

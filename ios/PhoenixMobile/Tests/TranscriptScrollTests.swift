@@ -1,0 +1,53 @@
+import XCTest
+
+@testable import PhoenixMobile
+
+/// REQ-IOS-028: following is changed by what the reader does.
+final class TranscriptScrollTests: XCTestCase {
+    private func after(_ events: [TranscriptScroll.Event]) -> TranscriptScroll {
+        var scroll = TranscriptScroll()
+        for event in events { scroll.apply(event) }
+        return scroll
+    }
+
+    func testEachEventFromEachMode() {
+        typealias E = TranscriptScroll.Event
+        let reading: [E] = [.readerLeftTail]
+        let cases: [(start: [E], event: E, mode: TranscriptScroll.Mode)] = [
+            ([], .readerSettled(atTail: true), .following),
+            ([], .readerSettled(atTail: false), .reading),
+            ([], .readerLeftTail, .reading),
+            ([], .shownEnd, .following),
+            (reading, .readerSettled(atTail: true), .following),
+            (reading, .readerSettled(atTail: false), .reading),
+            (reading, .readerLeftTail, .reading),
+            (reading, .shownEnd, .following),
+        ]
+        for (start, event, mode) in cases {
+            XCTAssertEqual(after(start + [event]).mode, mode, "\(start) then \(event)")
+        }
+    }
+
+    func testWhatIsFollowed() {
+        XCTAssertEqual(after([]).target(withQueue: true), .end)
+        XCTAssertEqual(after([]).target(withQueue: false), .replyEnd)
+        XCTAssertNil(after([.readerLeftTail]).target(withQueue: true))
+        XCTAssertNil(after([.readerSettled(atTail: false)]).target(withQueue: false))
+        XCTAssertEqual(after([.readerLeftTail, .shownEnd]).target(withQueue: true), .end)
+    }
+
+    func testTheTailIsNearTheBottomEdgeEitherSide() {
+        XCTAssertTrue(TranscriptScroll.atTail(below: 0))
+        XCTAssertTrue(TranscriptScroll.atTail(below: 100))
+        XCTAssertTrue(TranscriptScroll.atTail(below: -100))
+        XCTAssertFalse(TranscriptScroll.atTail(below: 100.5))
+        XCTAssertFalse(TranscriptScroll.atTail(below: -250))
+    }
+
+    func testTheQueueFitsInHalfTheView() {
+        XCTAssertTrue(TranscriptScroll.queueFits(queue: 0, viewport: 500))
+        XCTAssertTrue(TranscriptScroll.queueFits(queue: 250, viewport: 500))
+        XCTAssertFalse(TranscriptScroll.queueFits(queue: 250.5, viewport: 500))
+        XCTAssertTrue(TranscriptScroll.queueFits(queue: 80, viewport: 0), "not measured yet")
+    }
+}

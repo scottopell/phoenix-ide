@@ -74,6 +74,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`, `ConversationListState` (shape, color and words; tested) |
 | REQ-IOS-025 message annotations | Not started (`tasks/42005-p1-blocked--ios-message-annotations.md`) |
 | REQ-IOS-026 durable draft | Not started; the composer draft is `ConversationView` view state (`tasks/42003-p1-ready--ios-durable-composer-draft.md`). Lifecycle: `ios_draft.allium` |
+| REQ-IOS-028 tail follow | `TranscriptScroll` (follow mode, table tested), `TranscriptScrollBridge` (reader moves, decided where a gesture ends), `ConversationTranscriptView` and `StreamingBubble` (latch, ADR-351); hosted `TranscriptFollowTests`, real swipes in `testASwipeBackToTheTailFollowsAgain`. Deviation: a reply that starts or a message that arrives still takes a reader to the end; the "New messages" control replaces that. |
 
 ## Planned iOS vNext Program
 

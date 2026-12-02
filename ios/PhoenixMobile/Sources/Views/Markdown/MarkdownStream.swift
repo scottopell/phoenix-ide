@@ -114,13 +114,16 @@ struct StreamingBubble: View {
     var requestID: String?
     /// The height of what is queued below it, with the space before it.
     var queued: CGFloat = 0
+    /// Set once what is queued grew too tall to be kept in view with the reply.
     var followsReplyEnd = false
-    /// Called when the end of the bubble, or of the queue when that is followed with it,
-    /// has left the view downwards; with whether the transcript's end is to be shown,
-    /// decided from the view's height as it is then.
-    var follow: (_ toEnd: Bool) -> Void = { _ in }
-    /// The view's height, at each layout.
-    var drawn: (CGFloat) -> Void = { _ in }
+    /// What is followed, given whether the queue is kept in view with the reply;
+    /// nothing while the reader reads.
+    var target: (_ withQueue: Bool) -> TranscriptScroll.Target? = { _ in nil }
+    /// Called when the end of what is followed has left the view downwards.
+    var follow: (TranscriptScroll.Target) -> Void = { _ in }
+    /// At each layout: the view's height, how far the bubble's end is below the view,
+    /// and whether the queue is kept in view with it.
+    var drawn: (_ viewport: CGFloat, _ below: CGFloat, _ withQueue: Bool) -> Void = { _, _, _ in }
     @State private var stream = MarkdownStream()
 
     /// What decides whether to follow, as of one layout.
@@ -131,12 +134,10 @@ struct StreamingBubble: View {
         /// How far the bubble's end is below the transcript's bottom edge.
         var below: CGFloat
 
-        static let threshold: CGFloat = 100
-
         /// Not for a disclosure the user opens, nor for a bubble that comes into view.
         func leaves(in next: Drawn) -> Bool {
             let grew = next.parses != parses && next.height > height
-            return below <= Self.threshold && (grew || next.viewport < viewport) && next.below > 0
+            return (grew || next.viewport < viewport) && next.below > 0
         }
     }
 
@@ -157,14 +158,14 @@ struct StreamingBubble: View {
         .onAppear { stream.update(text, request: requestID) }
         .background(GeometryReader { geometry in
             let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
-            let toEnd = !followsReplyEnd && ConversationTranscriptView.followsEnd(
-                .init(queue: queued, viewport: bounds.height))
-            let drawn = Drawn(
+            let withQueue = !followsReplyEnd
+                && TranscriptScroll.queueFits(queue: queued, viewport: bounds.height)
+            let current = Drawn(
                 parses: stream.parseCount, height: geometry.size.height,
-                viewport: bounds.height, below: geometry.size.height + (toEnd ? queued : 0) - bounds.maxY)
-            Color.clear.onChange(of: drawn, initial: true) { old, new in
-                self.drawn(new.viewport)
-                if old.leaves(in: new) { follow(toEnd) }
+                viewport: bounds.height, below: geometry.size.height + (withQueue ? queued : 0) - bounds.maxY)
+            Color.clear.onChange(of: current, initial: true) { old, new in
+                drawn(new.viewport, new.height - bounds.maxY, withQueue)
+                if old.leaves(in: new), let target = target(withQueue) { follow(target) }
             }
         })
         .accessibilityElement(children: .contain)
