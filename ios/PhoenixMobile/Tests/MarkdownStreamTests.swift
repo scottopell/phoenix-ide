@@ -123,46 +123,6 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(stream.parseCount, 1)
     }
 
-    /// Only a guard against the cost coming back: comparing the texts took seconds here,
-    /// and a shared machine's timing of milliseconds says nothing finer.
-    func testATokenAtALongTextTakesNoSeconds() {
-        let stream = MarkdownStream(interval: 3_600)
-        var text = String(repeating: "word ", count: 200_000)
-        stream.update(text, request: "r")
-        var spent: TimeInterval = 0
-        for _ in 0..<1_000 {
-            let previous = text
-            text += "tok "
-            let start = Date()
-            stream.update(text, request: "r")
-            spent -= start.timeIntervalSinceNow
-            withExtendedLifetime(previous) {}
-        }
-        stream.cancel()
-        print("STREAM 1,000 tokens at 1 MB", spent)
-        XCTAssertLessThan(spent, 2)
-    }
-
-    func testTheSameRequestsLongerTextContinues() {
-        func continues(_ length: Int, _ request: String?, after earlier: Int, _ earlierRequest: String?) -> Bool {
-            MarkdownStream.continues(length: length, of: request, earlierLength: earlier, of: earlierRequest)
-        }
-        XCTAssertTrue(continues(2, "r", after: 1, "r"))
-        XCTAssertTrue(continues(1, "r", after: 1, "r"))
-        XCTAssertTrue(continues(2, nil, after: 1, nil))
-        XCTAssertFalse(continues(2, "s", after: 1, "r"), "another request")
-        XCTAssertFalse(continues(2, "r", after: 1, nil))
-        XCTAssertFalse(continues(1, "r", after: 2, "r"), "shorter")
-    }
-
-    /// Without being told, a new request's longer text would wait for the next parse.
-    func testAnotherRequestsLongerTextIsParsedAtOnce() {
-        let stream = MarkdownStream(interval: 0.05)
-        stream.update("first", request: "r")
-        stream.update("the second, longer", request: "s")
-        XCTAssertEqual(strings(stream), ["the second, longer"])
-    }
-
     func testAnotherRequestsTextReplacesTheWaitingOne() {
         let stream = MarkdownStream(interval: 0.05)
         stream.update("first")

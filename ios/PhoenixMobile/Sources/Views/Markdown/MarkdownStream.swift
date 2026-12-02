@@ -6,7 +6,6 @@ import SwiftUI
 final class MarkdownStream {
     private(set) var content: MarkdownContent?
     @ObservationIgnored private var latest = ""
-    @ObservationIgnored private var latestRequest: String?
     @ObservationIgnored private var pending: Timer?
     /// When the next text may be parsed.
     @ObservationIgnored private var due = Date.distantPast
@@ -22,13 +21,11 @@ final class MarkdownStream {
         self.interval = interval
     }
 
-    func update(_ text: String, request: String? = nil) {
+    func update(_ text: String) {
         guard !text.isEmpty else { return cancel() }
-        // Another request's text is parsed at once.
-        let continues = Self.continues(
-            length: text.utf8.count, of: request, earlierLength: latest.utf8.count, of: latestRequest)
+        // A text that does not continue the one shown is another request's.
+        let continues = text.utf8.starts(with: latest.utf8)
         latest = text
-        latestRequest = request
         let wait = due.timeIntervalSinceNow
         guard continues, wait > 0 else { return parse() }
         guard pending == nil else { return }
@@ -53,15 +50,6 @@ final class MarkdownStream {
 
     /// Keeps what is drawn. `update` goes on from it.
     func pause() { stop() }
-
-    /// Whether a text goes on from the earlier one: the same request's text only grows.
-    /// It takes lengths, not texts: comparing them at each token would make a reply cost
-    /// the square of its length.
-    nonisolated static func continues(
-        length: Int, of request: String?, earlierLength: Int, of earlierRequest: String?
-    ) -> Bool {
-        request == earlierRequest && length >= earlierLength
-    }
 
     static func parsed(_ text: String) -> MarkdownContent? {
         guard !text.isEmpty else { return nil }
@@ -112,15 +100,8 @@ final class MarkdownStream {
 struct StreamingBubble: View {
     let text: String
     var requestID: String?
-    /// The height of what is queued below it, with the space before it.
-    var queued: CGFloat = 0
-    var followsReplyEnd = false
-    /// Called when the end of the bubble, or of the queue when that is followed with it,
-    /// has left the view downwards; with whether the transcript's end is to be shown,
-    /// decided from the view's height as it is then.
-    var follow: (_ toEnd: Bool) -> Void = { _ in }
-    /// The view's height, at each layout.
-    var drawn: (CGFloat) -> Void = { _ in }
+    /// Called when the end of the bubble has left the view downwards.
+    var follow: () -> Void = {}
     @State private var stream = MarkdownStream()
 
     /// What decides whether to follow, as of one layout.
@@ -152,19 +133,16 @@ struct StreamingBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.markdownMessageID, MarkdownExpansion.streamingID(requestID))
-        .onChange(of: text, initial: true) { stream.update(text, request: requestID) }
+        .onChange(of: text, initial: true) { stream.update(text) }
         .onDisappear { stream.pause() }
-        .onAppear { stream.update(text, request: requestID) }
+        .onAppear { stream.update(text) }
         .background(GeometryReader { geometry in
             let bounds = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
-            let toEnd = !followsReplyEnd && ConversationTranscriptView.followsEnd(
-                .init(queue: queued, viewport: bounds.height))
             let drawn = Drawn(
                 parses: stream.parseCount, height: geometry.size.height,
-                viewport: bounds.height, below: geometry.size.height + (toEnd ? queued : 0) - bounds.maxY)
-            Color.clear.onChange(of: drawn, initial: true) { old, new in
-                self.drawn(new.viewport)
-                if old.leaves(in: new) { follow(toEnd) }
+                viewport: bounds.height, below: geometry.size.height - bounds.maxY)
+            Color.clear.onChange(of: drawn) { old, new in
+                if old.leaves(in: new) { follow() }
             }
         })
         .accessibilityElement(children: .contain)
