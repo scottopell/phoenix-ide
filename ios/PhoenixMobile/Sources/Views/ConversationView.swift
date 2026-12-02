@@ -175,7 +175,6 @@ struct ConversationTranscriptView: View {
 
     final class Seen { var viewport: CGFloat = 0 }
 
-    private var measured: Measured { Measured(queue: queueHeight, viewport: seen.viewport) }
     /// Set for the rest of a reply once its queue is too tall to be kept in view.
     @State private var followsReplyEnd = false
 
@@ -197,8 +196,6 @@ struct ConversationTranscriptView: View {
         new.queue > old.queue && !followsEnd(new)
     }
 
-    private var followsEnd: Bool { !followsReplyEnd && Self.followsEnd(measured) }
-
     private static let spacing: CGFloat = 10
 
     var body: some View {
@@ -212,8 +209,9 @@ struct ConversationTranscriptView: View {
                     if !streamingText.isEmpty {
                         StreamingBubble(
                             text: streamingText, requestID: streamingRequestId,
-                            follow: { proxy.scrollTo(followsEnd ? "bottom" : "streaming", anchor: .bottom) },
-                            trailing: followsEnd && !queuedIds.isEmpty ? queueHeight + Self.spacing : 0,
+                            queued: queuedIds.isEmpty ? 0 : queueHeight + Self.spacing,
+                            followsReplyEnd: followsReplyEnd,
+                            follow: { toEnd in proxy.scrollTo(toEnd ? "bottom" : "streaming", anchor: .bottom) },
                             drawn: { [seen] viewport in seen.viewport = viewport })
                         .id("streaming")
                     }
