@@ -313,7 +313,12 @@ final class TranscriptFollowTests: XCTestCase {
         // The bubble's end is above the top edge, and this is not the very bottom.
         view.contentOffset.y -= 300
         settle()
-        let before = try picture(of: view)
+        var before = try picture(of: view)
+        // The first test in a process can draw late.
+        for _ in 0..<20 where try isBlank(before) {
+            settle(0.2)
+            before = try picture(of: view)
+        }
         XCTAssertFalse(try isBlank(before), "something is drawn to compare")
         grow(model, 4)
         // What the reader sees. The offset itself can change as the lazy stack corrects

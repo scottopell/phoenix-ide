@@ -493,20 +493,22 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
 
         growAndWait(3)
-        XCTAssertEqual(replyEndAbove() ?? .infinity, 0, accuracy: 40, "followed at the start")
+        // Above the frame's bottom by the transcript's padding and the safe area.
+        let atTail = replyEndAbove() ?? .infinity
+        XCTAssertLessThan(abs(atTail), 80, "followed at the start")
 
         transcript.swipeDown()
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         growAndWait(3)
         if let above = replyEndAbove() {
-            XCTAssertLessThan(above, -40, "not followed while reading: the end is below the edge")
+            XCTAssertLessThan(above, atTail - 40, "not followed while reading: the end is below the edge")
         }
 
         // Back down to the tail, fast enough to pass the end and bounce back.
         for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         growAndWait(3)
-        XCTAssertEqual(replyEndAbove() ?? .infinity, 0, accuracy: 40, "followed again")
+        XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
     }
 
     private func launchFixture(
