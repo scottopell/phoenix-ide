@@ -102,10 +102,3 @@
 .conversation-panes[data-press="transcript"] .conversation-margin-slot > * {
   pointer-events: none;
 }
-
-@media (width > 1024px) {
-  [data-conversation-layout-root] #input-area {
-    padding-right: calc(12px + var(--conversation-inset-end, 0px));
-    padding-left: calc(12px + var(--conversation-inset-start, 0px));
-  }
-}

@@ -62,7 +62,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [301](301_deliver-direct-google-tool-images-in-a-user-message.md) | Deliver direct Google tool-result images in a user message | Accepted; amends ADR-277 | REQ-LLM-004, REQ-BT-003, REQ-BT-006 |
 | [302](302_machine-generated-inputs-are-not-navigation-stops.md) | Machine-generated inputs are not navigation stops | Accepted | REQ-CONV-022, REQ-CONV-023, REQ-CONV-023a, REQ-TRACK-005, REQ-GR-014, REQ-BED-020, REQ-SA-001 |
 | [303](303_compact-system-input-summary-may-wrap.md) | A collapsed system input's summary may wrap to two lines on narrow screens | Accepted; amends ADR-302 | REQ-CONV-023a |
-| [304](304_three-slot-desktop-conversation-layout.md) | Three-slot desktop conversation layout | Accepted; partially superseded by 311 | REQ-PF-019, REQ-CONV-007, REQ-CONV-014, REQ-CONV-023, REQ-CVT-002 |
+| [304](304_three-slot-desktop-conversation-layout.md) | Three-slot desktop conversation layout | Accepted; partially superseded by 311 and 349 | REQ-PF-019, REQ-CONV-007, REQ-CONV-014, REQ-CONV-023, REQ-CVT-002 |
 | [305](305_compact-annotations-use-a-chip-and-sheet.md) | Compact annotations use a chip and sheet | Accepted; partially supersedes 255; partially superseded by 311 | REQ-PF-019 |
 | [306](306_question-resolutions-are-a-persisted-relation.md) | Question resolutions are a persisted relation | Accepted | REQ-AUQ-014, REQ-CONV-023, REQ-CONV-026, REQ-CONV-007; `question_resolutions`, `AwaitingUserResponse` |
 | [308](308_browser-launches-are-bound-to-their-owner.md) | Browser launches are bound to their owner | Accepted | REQ-BROWSER-000–001 |
@@ -71,6 +71,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [342](342_only-close-removes-worktrees.md) | Only Close removes an existing conversation's worktree | Accepted | REQ-BED-032 |
 | [343](343_permanent-delete-is-removed.md) | Permanent delete is removed | Accepted | REQ-BED-031B, REQ-BED-032, REQ-API-006 |
 | [348](348_new-conversations-have-one-shape.md) | New conversations have one shape | Accepted | REQ-SEED-002, REQ-TASKS-UI-005, REQ-PROJ-002 |
+| [349](349_the-composer-spans-the-conversation-pane.md) | The composer spans the conversation pane | Accepted; partially supersedes 304 | REQ-CONV-014, REQ-CONV-023 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
