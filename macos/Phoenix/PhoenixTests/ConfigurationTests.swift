@@ -2742,4 +2742,35 @@ final class ServerManagerHelpersTests: XCTestCase {
             XCTAssertTrue(matched, "Timed out on fast helper iteration \(iteration)")
         }
     }
+
+    func testUserConfigTomlSerializesCRLFAndControlCharactersAsValidTOML() throws {
+        let snippet = """
+        [llm]
+        api_key_helper = "ddtool auth token"
+
+        [llm.custom_headers]
+        X-CRLF = "line1\\r\\nline2"
+        X-Controls = "a\\bb\\fc\\u001Bd\\u007Fe"
+        """
+        let parsed = try UserConfigTomlParser.parseSnippet(snippet)
+        let serialized = UserConfigTomlParser.serializeLLMBlock(parsed.llm)
+        XCTAssertTrue(serialized.contains("\\r\\n"), "CRLF pair must be escaped as \\r\\n, got: \(serialized)")
+        XCTAssertTrue(serialized.contains("\\b"), "Backspace must be escaped as \\b")
+        XCTAssertTrue(serialized.contains("\\f"), "Form feed must be escaped as \\f")
+        XCTAssertTrue(serialized.contains("\\u001B"), "ESC control char must be escaped as \\u001B")
+        XCTAssertTrue(serialized.contains("\\u007F"), "DEL control char must be escaped as \\u007F")
+        XCTAssertFalse(serialized.unicodeScalars.contains { scalar in
+            (scalar.value <= 0x1F && scalar.value != 0x0A) || scalar.value == 0x7F
+        }, "Serialized TOML must not contain raw prohibited control characters")
+
+        let roundTripped = try UserConfigTomlParser.parseSnippet(serialized)
+        XCTAssertEqual(roundTripped.llm, parsed.llm)
+    }
+
+    func testOnboardingCompletionRoutesCodexChoiceToCodexLogin() throws {
+        let mode = ServerMode.attached(AttachedServerConfiguration(origin: try PhoenixOrigin("http://localhost:8031")))
+        XCTAssertEqual(OnboardingCompletion.forLocalProvider(.codex, mode: mode).initialPath, "/codex/login")
+        XCTAssertNil(OnboardingCompletion.forLocalProvider(.authHelper, mode: mode).initialPath)
+        XCTAssertNil(OnboardingCompletion.forLocalProvider(.apiKeys, mode: mode).initialPath)
+    }
 }

@@ -324,18 +324,36 @@ struct AuthHelperConfigEditor: View {
     """
 }
 
+struct OnboardingCompletion: Equatable {
+    let mode: ServerMode
+    let initialPath: String?
+
+    init(mode: ServerMode, initialPath: String? = nil) {
+        self.mode = mode
+        self.initialPath = initialPath
+    }
+
+    static func forLocalProvider(_ choice: OnboardingProviderChoice, mode: ServerMode) -> OnboardingCompletion {
+        OnboardingCompletion(mode: mode, initialPath: choice == .codex ? "/codex/login" : nil)
+    }
+}
+
 enum OnboardingAuthHelperConflict {
-    static func configAfterChoosingAPIKeys(existing: UserLLMConfig?) -> (shouldWrite: Bool, updated: UserLLMConfig?) {
+    static func configAfterChoosingNonHelperProvider(existing: UserLLMConfig?) -> (shouldWrite: Bool, updated: UserLLMConfig?) {
         guard var current = existing, current.apiKeyHelper != nil else {
             return (false, nil)
         }
         current.apiKeyHelper = nil
         return (true, current.isEmpty ? nil : current)
     }
+
+    static func configAfterChoosingAPIKeys(existing: UserLLMConfig?) -> (shouldWrite: Bool, updated: UserLLMConfig?) {
+        configAfterChoosingNonHelperProvider(existing: existing)
+    }
 }
 
 struct OnboardingView: View {
-    let onComplete: (ServerMode) -> Void
+    let onComplete: (OnboardingCompletion) -> Void
 
     @State private var showExistingServer = false
     @State private var providerChoice: OnboardingProviderChoice = .authHelper
@@ -539,19 +557,35 @@ struct OnboardingView: View {
                 )
 
             case .codex:
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Sign in with your ChatGPT / Codex account", systemImage: "person.badge.key.fill")
-                        .font(.subheadline)
-                        .fontWeight(.medium)
-                    Text("No upfront configuration needed. Phoenix will start locally and open the built-in Codex sign-in flow in your browser.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 10) {
+                    if existingLLMConfig?.apiKeyHelper != nil {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.orange)
+                            Text("\(configPathDisplay) currently sets api_key_helper, which takes priority over Codex sign-in. Starting with Codex / ChatGPT will clear api_key_helper from \(configPathDisplay) so Codex sign-in takes effect.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Sign in with your ChatGPT / Codex account", systemImage: "person.badge.key.fill")
+                            .font(.subheadline)
+                            .fontWeight(.medium)
+                        Text("No upfront configuration needed. Phoenix will start locally and open the built-in Codex sign-in flow.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
 
             case .apiKeys:
                 VStack(alignment: .leading, spacing: 10) {
@@ -660,20 +694,21 @@ struct OnboardingView: View {
             draft.mode = .bundled
 
             let parsedAuthHelper: ParsedPastedConfig?
-            let apiKeyConflictResolution: (shouldWrite: Bool, updated: UserLLMConfig?)
+            let nonHelperConflictResolution: (shouldWrite: Bool, updated: UserLLMConfig?)
             switch providerChoice {
             case .authHelper:
                 parsedAuthHelper = try UserConfigTomlParser.parseSnippet(tomlText)
-                apiKeyConflictResolution = (false, nil)
+                nonHelperConflictResolution = (false, nil)
             case .codex:
                 parsedAuthHelper = nil
-                apiKeyConflictResolution = (false, nil)
+                let currentExisting = try UserConfigStore.loadExistingLLMConfig(at: configURL) ?? existingLLMConfig
+                nonHelperConflictResolution = OnboardingAuthHelperConflict.configAfterChoosingNonHelperProvider(existing: currentExisting)
             case .apiKeys:
                 parsedAuthHelper = nil
                 draft.anthropicKey = anthropicKey
                 draft.openAIKey = openAIKey
                 let currentExisting = try UserConfigStore.loadExistingLLMConfig(at: configURL) ?? existingLLMConfig
-                apiKeyConflictResolution = OnboardingAuthHelperConflict.configAfterChoosingAPIKeys(existing: currentExisting)
+                nonHelperConflictResolution = OnboardingAuthHelperConflict.configAfterChoosingNonHelperProvider(existing: currentExisting)
             }
 
             // Validate bundled candidate (e.g. sidecar executable present) before writing config.toml.
@@ -690,15 +725,15 @@ struct OnboardingView: View {
                     llm: parsed.llm,
                     to: configURL
                 )
-            } else if apiKeyConflictResolution.shouldWrite {
+            } else if nonHelperConflictResolution.shouldWrite {
                 try UserConfigStore.mergeAndWrite(
-                    llm: apiKeyConflictResolution.updated,
+                    llm: nonHelperConflictResolution.updated,
                     to: configURL
                 )
             }
 
             let persisted = try persistence.persist(draft: draft)
-            onComplete(persisted.candidate)
+            onComplete(OnboardingCompletion.forLocalProvider(providerChoice, mode: persisted.candidate))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -711,7 +746,7 @@ struct OnboardingView: View {
             draft.mode = .attached
             draft.attachedOrigin = attachedOrigin
             let persisted = try persistence.persist(draft: draft)
-            onComplete(persisted.candidate)
+            onComplete(OnboardingCompletion(mode: persisted.candidate))
         } catch {
             errorMessage = error.localizedDescription
         }

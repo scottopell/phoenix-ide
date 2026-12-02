@@ -39,12 +39,33 @@ enum WebKitStoragePartition: Equatable {
 
 struct WebViewWrapper: NSViewRepresentable {
     let origin: PhoenixOrigin
+    let initialPath: String?
     let storagePartition: WebKitStoragePartition
     let operation: ServerManager.ConnectionOperationToken
     let browserEnvironment: BrowserEnvironment
     let onWebViewReady: (WKWebView, ServerManager.ConnectionOperationToken) -> Void
     let onDeployment: (Result<DeploymentInfo, Error>, ServerManager.ConnectionOperationToken) -> Void
     let onAuthenticationRequired: (ServerManager.ConnectionOperationToken) -> Void
+
+    init(
+        origin: PhoenixOrigin,
+        initialPath: String? = nil,
+        storagePartition: WebKitStoragePartition,
+        operation: ServerManager.ConnectionOperationToken,
+        browserEnvironment: BrowserEnvironment,
+        onWebViewReady: @escaping (WKWebView, ServerManager.ConnectionOperationToken) -> Void,
+        onDeployment: @escaping (Result<DeploymentInfo, Error>, ServerManager.ConnectionOperationToken) -> Void,
+        onAuthenticationRequired: @escaping (ServerManager.ConnectionOperationToken) -> Void
+    ) {
+        self.origin = origin
+        self.initialPath = initialPath
+        self.storagePartition = storagePartition
+        self.operation = operation
+        self.browserEnvironment = browserEnvironment
+        self.onWebViewReady = onWebViewReady
+        self.onDeployment = onDeployment
+        self.onAuthenticationRequired = onAuthenticationRequired
+    }
 
     private static let authenticationBridgeScript = """
     (() => {
@@ -90,7 +111,8 @@ struct WebViewWrapper: NSViewRepresentable {
         context.coordinator.webView = webView
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.load(URLRequest(url: origin.url))
+        let initialURL = initialPath.map { origin.url(path: $0) } ?? origin.url
+        webView.load(URLRequest(url: initialURL))
         return webView
     }
 

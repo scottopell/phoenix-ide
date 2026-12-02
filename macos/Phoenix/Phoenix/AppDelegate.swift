@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isPrimaryWebViewAuthenticated = false
     private var hotkeyError: HotkeyError?
     private var needsOnboarding = false
+    private var pendingInitialPath: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if case .failure(let error) = hotkey.register(action: { [weak self] in self?.showWindow() }) {
@@ -38,8 +39,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func finishOnboardingAndConnect() {
+    func finishOnboardingAndConnect(_ completion: OnboardingCompletion) {
         needsOnboarding = false
+        pendingInitialPath = completion.initialPath
         serverManager.connect()
         showWindow()
     }
@@ -195,8 +197,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if webView != nil { return }
             isPrimaryWebViewAuthenticated = false
             browserOperation = operation
+            let initialPath = pendingInitialPath
+            pendingInitialPath = nil
             let wrapper = WebViewWrapper(
                 origin: origin,
+                initialPath: initialPath,
                 storagePartition: WebKitStoragePartition(serverMode: mode.kind, origin: origin),
                 operation: operation,
                 browserEnvironment: browserEnvironment,
@@ -249,8 +254,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         webView = nil
         isPrimaryWebViewAuthenticated = false
         if needsOnboarding {
-            window.contentView = NSHostingView(rootView: OnboardingView { [weak self] _ in
-                self?.finishOnboardingAndConnect()
+            window.contentView = NSHostingView(rootView: OnboardingView { [weak self] completion in
+                self?.finishOnboardingAndConnect(completion)
             })
             return
         }
