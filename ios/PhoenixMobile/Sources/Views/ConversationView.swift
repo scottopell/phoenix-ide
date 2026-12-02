@@ -164,7 +164,7 @@ struct ConversationTranscriptView: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var queueHeight: CGFloat = 0
     /// Set for the rest of a reply once its queue is too tall to be kept in view. State,
-    /// passed to the bubble, and outside `TranscriptScroll` on purpose (ADR-350): the
+    /// passed to the bubble, and outside `TranscriptScroll` on purpose (ADR-351): the
     /// bubble drawn again when it is set keeps the lazy stack's height estimate in step,
     /// and without that redraw a later correction of the estimate moves a reader.
     @State private var followsReplyEnd = false

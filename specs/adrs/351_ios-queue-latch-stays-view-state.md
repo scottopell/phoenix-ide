@@ -1,4 +1,4 @@
-# ADR-350: The iOS queue latch stays view state, outside the follow state
+# ADR-351: The iOS queue latch stays view state, outside the follow state
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
