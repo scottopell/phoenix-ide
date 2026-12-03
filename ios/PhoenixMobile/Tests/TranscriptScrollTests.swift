@@ -48,16 +48,18 @@ final class TranscriptScrollTests: XCTestCase {
         XCTAssertFalse(TranscriptScroll.atTail(below: -250))
     }
 
-    func testAMoveAwayFromTheEndLeavesTheTail() {
+    func testAMoveOutsideTheTailLeavesIt() {
         // Up, from an end below the edge.
         XCTAssertTrue(TranscriptScroll.leavesTail(from: 500, to: 480, targetBelow: 120))
-        XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 480, targetBelow: 80))
         // Down, into a tall queue: the reply's end is above the edge.
         XCTAssertTrue(TranscriptScroll.leavesTail(from: 500, to: 520, targetBelow: -120))
+        // Up inside a tall queue, the reply's end still far above the edge.
+        XCTAssertTrue(TranscriptScroll.leavesTail(from: 500, to: 480, targetBelow: -300))
+        // Within the tail, either way.
+        XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 480, targetBelow: 80))
         XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 520, targetBelow: -80))
-        // Toward the end, from either side.
-        XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 520, targetBelow: 300))
-        XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 480, targetBelow: -300))
+        // No move.
+        XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 500, targetBelow: 300))
     }
 
     func testTheQueueFitsInHalfTheView() {

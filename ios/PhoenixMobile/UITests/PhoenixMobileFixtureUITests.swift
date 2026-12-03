@@ -633,6 +633,25 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
     }
 
+    /// Opened at the end of a queue taller than half the view, the reply's end above the
+    /// view: a short drag up inside the queue reads it, and is not taken to the reply.
+    func testAShortDragInsideATallQueueStaysThere() {
+        launchFixture(.follow, ["-fixture-follow-queue"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
+        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertFalse(reply.exists && reply.isHittable, "the reply's end is above the view")
+        dragBack(transcript, by: 150)
+        let read = queued.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "still in the queue")
+        XCTAssertFalse(reply.exists && reply.isHittable, "not taken to the reply")
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
+    }
+
     /// A message that does not end the reply lands above it. A reader inside the reply,
     /// its start above the view, should not be moved; today the reply moves.
     func testASteerAboveTheReplyLeavesTheReaderInPlace() {

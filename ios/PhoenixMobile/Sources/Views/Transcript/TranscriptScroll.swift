@@ -67,11 +67,12 @@ struct TranscriptScroll: Equatable {
         abs(below) <= tailDistance
     }
 
-    /// Whether a move during a gesture takes the view away from the end of what is
-    /// followed, past the tail: up from an end below the edge, or down from one above
-    /// it, as into a tall queue below the reply.
+    /// Whether a move during a gesture leaves the tail: any move while the end of what
+    /// is followed is more than the tail's distance from the bottom edge, on either
+    /// side. That covers a move away from the end, and one that starts away from it, as
+    /// inside a tall queue below the reply. A still finger moves nothing.
     static func leavesTail(from old: CGFloat, to new: CGFloat, targetBelow: CGFloat) -> Bool {
-        (new < old && targetBelow > tailDistance) || (new > old && targetBelow < -tailDistance)
+        new != old && !atTail(below: targetBelow)
     }
 
     /// How close to the bottom edge the end of what is followed counts as at the tail.
