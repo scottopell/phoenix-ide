@@ -596,9 +596,23 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
         from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -20)),
                    withVelocity: .slow, thenHoldForDuration: 3)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
-        XCTAssertEqual(transcript.frame.maxY - reply.frame.maxY, atTail, accuracy: 40, "followed again as it grows")
+        // Looked at until it is followed, not once: a hosted runner can be slow to show
+        // the next growth. A reader would never come back to the tail, as the reply keeps
+        // growing away from it.
+        let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
+        if !followed { attachScreenshot(named: "held-finger-not-followed") }
+        XCTAssertTrue(followed, "followed again as it grows: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
         XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
+    /// Whether `condition` holds within `seconds`, looked at every quarter second.
+    private func eventually(within seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        } while Date() < deadline
+        return condition()
     }
 
     /// With a queue taller than half the view, the reply's end is followed above it. A

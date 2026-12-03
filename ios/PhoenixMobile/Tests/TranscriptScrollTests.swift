@@ -60,6 +60,9 @@ final class TranscriptScrollTests: XCTestCase {
         XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 520, targetBelow: -80))
         // No move.
         XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 500, targetBelow: 300))
+        // Down toward an end below the edge, as when the reply grew just as a finger
+        // came down at the tail: toward the tail, not away from it.
+        XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 504, targetBelow: 118))
     }
 
     func testTheQueueFitsInHalfTheView() {

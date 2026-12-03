@@ -69,10 +69,11 @@ struct TranscriptScroll: Equatable {
 
     /// Whether a move during a gesture leaves the tail: any move while the end of what
     /// is followed is more than the tail's distance from the bottom edge, on either
-    /// side. That covers a move away from the end, and one that starts away from it, as
+    /// side, except one down toward an end below the edge, which goes toward the tail.
+    /// That covers a move away from the end, and one that starts away from it, as
     /// inside a tall queue below the reply. A still finger moves nothing.
     static func leavesTail(from old: CGFloat, to new: CGFloat, targetBelow: CGFloat) -> Bool {
-        new != old && !atTail(below: targetBelow)
+        new != old && !atTail(below: targetBelow) && !(targetBelow > 0 && new > old)
     }
 
     /// How close to the bottom edge the end of what is followed counts as at the tail.
@@ -141,7 +142,11 @@ final class TranscriptScrollBridge: NSObject {
         laidOut()
         guard !beyondContent(view) else { return }
         if view.isTracking || view.isDragging || view.isDecelerating {
-            if TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) { reader(.readerLeftTail) }
+            // A finger held still while the reply grows moves nothing itself: the offset
+            // the content's growth corrects is not the reader's.
+            if !resized, TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) {
+                reader(.readerLeftTail)
+            }
         } else if ownMoves == 0, !resized, !settling {
             reader(.readerSettled(atTail: TranscriptScroll.atTail(below: targetBelow())))
         }
