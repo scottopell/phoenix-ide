@@ -113,9 +113,13 @@ Change typed Rust wire structures first, run `./dev.py codegen`, update valibot 
 
 If SQL must address a value, give it a column or child row. A migration using `json_extract`/`json_set` is evidence the value wanted schema. Test old-row loading, migration, write/read round trips, and crash/restart behavior where applicable.
 
+For a view or trigger change, open a disposable database through Phoenix's complete migration chain. Exercise the read or write that reaches the changed SQL and assert its result. Include an existing operation when it shares the trigger. SQLite can accept a view definition with a missing dependency and surface the error when the first operation reaches the view.
+
 ### Tools/providers
 
 Read the tool/provider spec before editing. Preserve all typed data to the next capable layer. If a backend cannot represent a capability, make the gap structural where possible and log any drop at `debug` or above.
+
+When a tool surface changes, audit exact tool-list assertions at the registry, provider request, and execution boundaries. At the request boundary, assert retained declarations and current callability separately. A grace-only tool can have a retained schema on an ordinary request and become callable only during grace. Exercise the affected phases through the real request path, and verify that the relevant fixture reached its assertions on a host with the required platform capabilities.
 
 For a new tool, start at `crates/phoenix-tools/src/think.rs`, implement `Tool`, register it in `crates/phoenix-tools/src/lib.rs`, and add the appropriate spec. Do not use the stale pre-workspace `src/tools.rs` paths.
 
