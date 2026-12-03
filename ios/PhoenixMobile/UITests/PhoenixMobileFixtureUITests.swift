@@ -817,7 +817,10 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
             let remove = element("annotations.remove.2")
             XCTAssertTrue(remove.exists)
-            let point = remove.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            XCTAssertGreaterThanOrEqual(min(remove.frame.width, remove.frame.height), 44)
+            // Where the button was, not the button: a repeated tap lands on what replaced it.
+            let point = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: remove.frame.midX, dy: remove.frame.midY))
             point.tap()
             XCTAssertTrue(element("annotations.placeholder.2").waitForExistence(timeout: 5))
             point.tap()

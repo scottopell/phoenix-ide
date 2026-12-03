@@ -166,7 +166,7 @@ struct AnnotationSheet: View {
             Text(row.state == .removed ? "Note \(row.number) removed" : "Note \(row.number) sent")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                 .accessibilityFocused($focus, equals: .row(row.number))
                 .accessibilityIdentifier("annotations.placeholder.\(row.number)")
         case .editable, .sending:
@@ -198,7 +198,7 @@ struct AnnotationSheet: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    .frame(minHeight: 44)
+                    .frame(minHeight: 48)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -227,7 +227,8 @@ struct AnnotationSheet: View {
         Button(role: role, action: action) {
             Image(systemName: symbol)
                 .font(.body)
-                .frame(width: 44, height: 44)
+                // 44 pt on screen where the sheet draws its content smaller.
+                .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
