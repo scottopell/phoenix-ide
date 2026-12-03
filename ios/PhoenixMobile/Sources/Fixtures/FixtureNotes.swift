@@ -1,0 +1,42 @@
+#if DEBUG
+import SwiftUI
+
+/// The conversation screen with an agent's reply, for adding notes with real
+/// gestures. The session never reaches a server: its address does not exist.
+struct FixtureNotesScreen: View {
+    @State private var model = AppModel()
+    @State private var session: ConversationSession = Self.makeSession()
+
+    var body: some View {
+        ConversationView(session: session)
+            .environment(model)
+            .overlay(alignment: .topLeading) {
+                Color.clear.frame(width: 1, height: 1)
+                    .accessibilityElement()
+                    .accessibilityLabel("Fixture ready: notes")
+                    .accessibilityIdentifier("fixture.ready.notes")
+            }
+    }
+
+    private static func makeSession() -> ConversationSession {
+        // A fresh draft each launch: nothing typed before is shown.
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-notes-\(UUID().uuidString)")
+        let session = ConversationSession(
+            conversationId: "fixture-notes",
+            api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+            connectivity: ConnectivityMonitor())
+        let conversation = try! JSONDecoder().decode(Conversation.self, from: Data(
+            #"{"id":"fixture-notes","slug":"release-plan","state":{"type":"idle"}}"#.utf8))
+        let messages = try! JSONDecoder().decode([Message].self, from: Data(#"""
+            [{"message_id":"fixture-notes-user","sequence_id":1,"message_type":"user","content":{"text":"How should we roll out the new release?"}},
+             {"message_id":"fixture-notes-agent","sequence_id":2,"message_type":"agent","content":[{"type":"text","text":"Ship the release on Friday at noon, after the migration has run on staging.\n\nKeep the old build available for a day, so that anyone who hits a problem can go back while we look into it."}]}]
+            """#.utf8))
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: messages, agentWorking: false,
+            presentationMode: "idle", lastSequenceId: 2,
+            pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
+        return session
+    }
+}
+#endif
