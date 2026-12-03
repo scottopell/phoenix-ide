@@ -113,12 +113,12 @@ sequence.
 
 ## Tool availability
 
-The two sub-agent tool registries live in
-`crates/phoenix-ide/src/tools.rs` (`ToolRegistry::for_subagent_explore` /
-`for_subagent_work`). Both include `submit_result` / `submit_error`;
-neither includes `spawn_agents`, `ask_user_question`, `skill`, or
-`propose_task` (REQ-SA-002 + REQ-AUQ-006). The Work variant adds `patch`
-on top of the Explore set.
+The Explore and Work child registries live in `crates/phoenix-tools/src/lib.rs`
+(`ToolRegistry::for_subagent_explore` and `for_subagent_work`). Both register
+`submit_result`, `submit_partial`, and `submit_error`. Only the grace request
+exposes `submit_partial` to the provider. Both exclude recursive delegation,
+`ask_user_question`, `skill`, and `propose_task` (REQ-SA-002 and REQ-AUQ-006).
+The Work variant adds `patch` to the Explore set.
 
 MCP tools are wrapped at runtime via `ToolRegistryExecutor::with_mcp` —
 sub-agents share the parent's MCP manager. An

@@ -75,7 +75,7 @@ external entity InlineChildBashCleanupObservation {}
 
 -- The owner key for bash handles. Work carries a durable WorkScope id;
 -- Coordinator is the singleton scope shared by Coordinator continuations;
--- Unattached carries the inline child's own controller identity;
+-- Unattached carries the inline child's exact run identity as its controller;
 -- GlobalTerminal is reserved for host terminal resources. The namespaces are
 -- disjoint, so ordinary conversations cannot address Coordinator handles.
 value ResourceScope {
@@ -154,20 +154,21 @@ value ExitInformation {
 ------------------------------------------------------------
 
 contract InlineChildBashLifecycle {
-    CloseInlineChildBashController: (child: bedrock/Conversation) -> InlineChildBashCleanupObservation
+    CloseInlineChildBashController: (child: bedrock/Conversation, run_id: String) -> InlineChildBashCleanupObservation
 
     @invariant FilesystemFreeCoordinatorChildrenOnly
         -- REQ-BASH-018 / REQ-GR-007. This lifecycle applies only to inline
         -- Coordinator children with no filesystem environment or WorkScope
-        -- attachment. The child's own Unattached identity remains its controller;
+        -- attachment. The exact run's Unattached identity is its controller;
         -- explicit target WorkScopes remain the sole owners of its handles.
         -- Ordinary filesystem-backed Work children keep their existing lifecycle.
 
     @invariant ClosedControllerCannotAdmitAnotherLaunch
-        -- Close atomically fences new runs before selecting handles for cleanup.
+        -- Close atomically fences new Bash launches before selecting handles for cleanup.
         -- Every launch requires both owner-WorkScope and controller admission.
         -- Keep the closed controller gate for this Phoenix process lifetime,
-        -- across target changes and in-process child-runtime recreation.
+        -- across target changes and in-process recreation of that run. A newly
+        -- admitted continuation on the same transcript has a distinct controller.
 
     @invariant AdmittedLaunchCustodyPrecedesHandleSelection
         -- Controller admission remains pending through registration AND gated
@@ -178,7 +179,7 @@ contract InlineChildBashLifecycle {
     @invariant OneCancellationResistantCleanupPerController
         -- Terminal result/error, child cancellation/timeout, and the parent's
         -- cancellation backstop atomically start or join one operation for the
-        -- exact child identity. Repeated joins neither replay cleanup nor reopen
+        -- exact child run. Repeated joins neither replay cleanup nor reopen
         -- admission. Cancelling a requester cannot cancel the owned operation.
         -- Use existing launch-settlement bounds, then one shared registered-
         -- handle shutdown deadline; joins and handles do not restart its budget.
@@ -201,7 +202,7 @@ contract InlineChildBashLifecycle {
 
     @invariant ParentDeliveryAndAcceptanceJoinCleanup
         -- Both live terminal transport and durable-result reconciliation join
-        -- this operation before delivering or parent-accepting the child outcome.
+        -- this operation before delivering or parent-accepting the exact run's outcome.
         -- An incomplete bounded observation permits fan-in without claiming
         -- successful cleanup; it does not discard handles or outstanding custody.
         -- Terminal evidence may already be persisted while this join is pending.
@@ -460,9 +461,14 @@ config {
 --       and changes no command, path, scope, operation, handle, or wait value.
 --   inline_controller_admission_open(conversation) -> Boolean
 --       True for conversations outside InlineChildBashLifecycle. For a
---       filesystem-free Coordinator child, true only while its process-local
---       controller gate admits launches. Admission and closure are atomic;
---       no target change or child-runtime recreation can reopen a closed gate.
+--       filesystem-free Coordinator child, true only while the controller
+--       for conversation.sub_agent_run_id admits launches. Admission and
+--       closure are atomic. A target change or runtime recreation of the same
+--       run cannot reopen its gate.
+--   resolve_resource_scope(conversation) -> ResourceScope
+--       For a filesystem-free Coordinator child, the controller scope is
+--       Unattached with conversation.sub_agent_run_id as its identity. Other
+--       conversations use their ordinary scope.
 --
 
 deferred BashPostLaunchSettlement
@@ -1380,7 +1386,7 @@ surface InlineChildBashRetirement {
     @guarantee NativeLifecycleOnly
         -- The runtime's child-terminal and parent-cancellation paths own this
         -- boundary. It is not an agent tool or a grant of handle control to the
-        -- Coordinator; it selects only the exact filesystem-free child's
+        -- Coordinator; it selects only the exact filesystem-free child run's
         -- controller. Closed controller gates do not close owner WorkScopes.
 }
 

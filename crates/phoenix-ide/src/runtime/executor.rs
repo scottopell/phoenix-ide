@@ -4584,6 +4584,12 @@ where
                 self.terminal_transition_retry = None;
             }
             self.classify_active_direct_turn_terminal(&terminal_event, &result.new_state);
+            if let Some(run_id) = accepted_sub_agent.as_deref().filter(|run_id| {
+                self.context.is_coordinator
+                    && self.selected_continued_run().as_deref() == Some(*run_id)
+            }) {
+                super::retire_inline_child_bash_controller(&self.bash_handles, run_id).await;
+            }
             self.pending_sub_agent_acceptance
                 .clone_from(&accepted_sub_agent);
             let ordinary_input_id = match &terminal_event {

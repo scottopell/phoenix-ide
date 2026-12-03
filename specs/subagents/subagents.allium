@@ -20,8 +20,8 @@
 --   - Core conversation state machine (see bedrock.allium):
 --       awaiting_sub_agents, cancelling_sub_agents, completed, failed,
 --       fan-in, cancellation propagation, settlement conservation,
---       sub-agent terminal-tool semantics
---       (submit_result/submit_error must be sole tool in response),
+--       sub-agent terminal-tool semantics (including the sole-tool rule and
+--       grace-only partial submission),
 --       SpawnLimit, NoRecursiveSubAgents.
 --   - Worktree creation / repository lifecycle (see git-repository.allium).
 --   - Tool implementations (bash, patch, etc.).
@@ -689,7 +689,7 @@ rule TerminalEvidencePrecedesParentDelivery {
 rule CoordinatorInlineChildTerminalClosesBashController {
     when: bedrock/SubAgentRunEnded(child, run_id)
     requires: filesystem_free_coordinator_child(child)
-    ensures: bash/CloseInlineChildBashController(child)
+    ensures: bash/CloseInlineChildBashController(child, run_id)
 }
 
 rule CoordinatorInlineChildCancellationBackstopClosesBashController {
@@ -697,14 +697,14 @@ rule CoordinatorInlineChildCancellationBackstopClosesBashController {
     let admission = SubAgentAdmission{run_id: run_id}
     requires: not admission.terminal_evidence_persisted
     requires: filesystem_free_coordinator_child(admission.child)
-    ensures: bash/CloseInlineChildBashController(admission.child)
+    ensures: bash/CloseInlineChildBashController(admission.child, run_id)
 }
 
 rule DurableParentIdentityDeliversTerminal {
     when: ParentDeliveryAttempted(admission)
     requires: admission.terminal_evidence_persisted
     requires: admission.parent_terminal_disposition = owed
-    requires: inline_child_bash_cleanup_observed(admission.child)
+    requires: inline_child_bash_cleanup_observed(admission.child, admission.run_id)
     requires: held_foreground_round_settled(admission.child)
     ensures: CurrentParentRuntimeResolved(admission.parent.id)
     ensures:
@@ -720,7 +720,7 @@ rule ActualParentAcceptanceAcknowledgesTerminal {
     when: bedrock/SubAgentParentAcceptanceCommitted(parent, result)
     let admission = admission_for_parent_result(parent, result)
     requires: admission.terminal_evidence_persisted
-    requires: inline_child_bash_cleanup_observed(admission.child)
+    requires: inline_child_bash_cleanup_observed(admission.child, admission.run_id)
     ensures: admission.parent_terminal_disposition = fan_in_accepted
 }
 
@@ -854,8 +854,9 @@ rule InvalidContinuationDoesNotAdmitWork {
 -- Ordinary fresh spawn: the registry is determined by the sub-agent's mode.
 -- Explore => `subagent_read_only` (read-only information tools + browser +
 -- sandboxed bash when the platform capability is available +
--- submit_result/submit_error). Work => `subagent_write_capable`
+-- submit_result/submit_partial/submit_error). Work => `subagent_write_capable`
 -- (Explore set + Work bash + patch). Both modes get the parent's MCP tool set.
+-- The provider sees submit_partial only on the owning grace request.
 --
 -- Top-level Explore delegation is independent of sandbox support: the parent may
 -- call `spawn_agents` even when platform capability omits bash. The spawned
@@ -951,7 +952,7 @@ invariant OneContinuationPerPredecessor {
 invariant ParentAcceptanceFollowsInlineChildBashCleanup {
     for admission in SubAgentAdmissions:
         ParentResultCount(admission.run_id) > 0
-            implies inline_child_bash_cleanup_observed(admission.child)
+            implies inline_child_bash_cleanup_observed(admission.child, admission.run_id)
 }
 
 invariant EveryAdmissionRemainsPendingOrParentAccepted {
@@ -1128,10 +1129,11 @@ surface NativeSpawnAdoptionBoundary {
 -- filesystem_free_coordinator_child(child: Conversation) -> Boolean
 --   True exactly for an inline Coordinator child whose resolved execution
 --   environment is no_filesystem and which has no WorkScope attachment.
--- inline_child_bash_cleanup_observed(child: Conversation) -> Boolean
+-- inline_child_bash_cleanup_observed(child: Conversation, run_id: String) -> Boolean
 --   True for other children. For filesystem-free Coordinator children, requires
---   joining bash/InlineChildBashLifecycle through its bounded observation before
---   live transport OR parent acceptance, including durable-result reconciliation.
+--   joining bash/InlineChildBashLifecycle for run_id through its bounded
+--   observation before live transport or parent acceptance, including
+--   durable-result reconciliation.
 --   An incomplete observation satisfies this ordering prerequisite without
 --   certifying cleanup success or discarding outstanding custody/handle evidence.
 --   A persisted terminal row alone does not satisfy the prerequisite.
@@ -1140,7 +1142,8 @@ surface NativeSpawnAdoptionBoundary {
 -- coordinator_research registry:
 --   query_database, search_conversations, read_conversation, resolve_reference,
 --   read_file and unsandboxed write-capable bash with explicit active WorkScope
---   targets, think, submit_result, submit_error. The Coordinator home is a valid
+--   targets, think, submit_result, submit_partial, submit_error. Provider requests
+--   expose submit_partial only during grace. The Coordinator home is a valid
 --   target for general shell work; project work selects its ordinary scope.
 --   Explore spawn mode does not sandbox this Bash path. No ambient directory,
 --   browser, MCP,

@@ -5979,7 +5979,11 @@ impl RuntimeManager {
             _ => return Ok(()),
         };
         for pending_child in pending {
-            let child = match self.db.get_conversation(&pending_child.agent_id).await {
+            let child_id = pending_child
+                .child_id
+                .as_deref()
+                .unwrap_or(&pending_child.agent_id);
+            let child = match self.db.get_conversation(child_id).await {
                 Ok(child) => child,
                 Err(crate::db::DbError::ConversationNotFound(_)) => continue,
                 Err(error) => {
@@ -5990,7 +5994,8 @@ impl RuntimeManager {
                 && child.parent_conversation_id.as_deref() == Some(conversation_id)
                 && child.attached_work_scope_id.is_none()
             {
-                retire_inline_child_bash_controller(&self.bash_handles, &child.id).await;
+                retire_inline_child_bash_controller(&self.bash_handles, &pending_child.agent_id)
+                    .await;
             }
         }
         Ok(())

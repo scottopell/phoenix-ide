@@ -1133,9 +1133,17 @@ fn spawn_request_specs(
 
 const LEGACY_NO_REPORT_TEXT: &str = "Sub-agent exceeded turn limit with no terminal output";
 
+#[derive(Clone, Copy)]
+enum ContinuationTestEnding {
+    Completed,
+    BudgetReport,
+    CancellationCutoff,
+}
+
 struct ContinuationLlm {
     requests: std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>,
-    finish_with_partial: bool,
+    ending: ContinuationTestEnding,
+    cutoff_model_started: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -1144,9 +1152,13 @@ impl phoenix_llm::LlmService for ContinuationLlm {
         &self,
         request: &phoenix_llm::LlmRequest,
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        if matches!(self.ending, ContinuationTestEnding::CancellationCutoff) {
+            self.cutoff_model_started.notify_one();
+            return std::future::pending().await;
+        }
         let mut requests = self.requests.lock().unwrap();
         requests.push(request.clone());
-        let tool = if self.finish_with_partial {
+        let tool = if matches!(self.ending, ContinuationTestEnding::BudgetReport) {
             if requests.len() == 1 {
                 ContentBlock::tool_use(
                     "child-think",
@@ -1184,18 +1196,25 @@ impl phoenix_llm::LlmService for ContinuationLlm {
 
 #[tokio::test]
 async fn continued_child_uses_original_transcript_and_answers_the_exact_call() {
-    check_child_continuation(false).await;
-    check_child_continuation(true).await;
+    check_child_continuation(ContinuationTestEnding::Completed).await;
+    check_child_continuation(ContinuationTestEnding::BudgetReport).await;
+}
+
+#[tokio::test]
+async fn continued_coordinator_child_cutoff_joins_run_controller_before_acceptance() {
+    check_child_continuation(ContinuationTestEnding::CancellationCutoff).await;
 }
 
 #[allow(clippy::too_many_lines)]
-async fn check_child_continuation(explicit_completion: bool) {
+async fn check_child_continuation(ending: ContinuationTestEnding) {
     use crate::runtime::SubAgentAdmissionKind;
     use phoenix_core::domain::sm_state::{ContinueSubagentInput, SubAgentSpec};
 
+    let explicit_completion = matches!(ending, ContinuationTestEnding::BudgetReport);
     let llm = Arc::new(ContinuationLlm {
         requests: std::sync::Mutex::new(Vec::new()),
-        finish_with_partial: explicit_completion,
+        ending,
+        cutoff_model_started: tokio::sync::Notify::new(),
     });
     let registry = Arc::new(ModelRegistry::for_test_with_sonnet(llm.clone()));
     let db = crate::db::Database::open_in_memory().await.unwrap();
@@ -1332,7 +1351,7 @@ async fn check_child_continuation(explicit_completion: bool) {
         Arc::new(MockLlmClient::new("claude-sonnet-5")),
         Arc::new(MockToolExecutor::new()),
         Arc::new(BrowserSessionManager::default()),
-        Arc::new(crate::tools::BashHandleRegistry::new()),
+        Arc::clone(&manager.bash_handles),
         Arc::new(crate::tools::TmuxRegistry::new()),
         registry,
         crate::terminal::ActiveTerminals::new(),
@@ -1366,6 +1385,13 @@ async fn check_child_continuation(explicit_completion: bool) {
         .unwrap();
     parent_runtime.process_event(admitted).await.unwrap();
     manager_task.await.unwrap();
+    if matches!(ending, ContinuationTestEnding::CancellationCutoff) {
+        tokio::time::timeout(Duration::from_secs(20), llm.cutoff_model_started.notified())
+            .await
+            .unwrap();
+        assert_continuation_cutoff_joins_controller(&mut parent_runtime, &db, &run_id).await;
+        return;
+    }
     let terminal = tokio::time::timeout(Duration::from_secs(20), outcomes.recv())
         .await
         .unwrap()
@@ -1421,4 +1447,52 @@ async fn check_child_continuation(explicit_completion: bool) {
         .iter()
         .any(|message| message.message_id == answer_id
             && format!("{:?}", message.content).contains(expected_text)));
+}
+
+async fn assert_continuation_cutoff_joins_controller(
+    parent: &mut TestRuntime,
+    db: &crate::db::Database,
+    run_id: &str,
+) {
+    use phoenix_core::work_scope::{ResourceScopeKey, WorkScopeId};
+
+    let registry = Arc::clone(&parent.bash_handles);
+    let owner = ResourceScopeKey::Work(WorkScopeId::new());
+    let controller = ResourceScopeKey::Unattached(run_id.to_owned());
+    let lease = registry
+        .reserve_spawn_for_controller(&owner, &controller)
+        .await
+        .unwrap();
+    parent
+        .process_event(Event::UserCancel {
+            reason: None,
+            cause: crate::state_machine::event::CancelCause::UserRequested,
+        })
+        .await
+        .unwrap();
+
+    let observe_closed_controller = async {
+        loop {
+            match registry
+                .reserve_spawn_for_controller(&owner, &controller)
+                .await
+            {
+                Ok(_) => tokio::task::yield_now().await,
+                Err(crate::tools::BashHandleError::SpawnFenced) => break,
+                Err(error) => panic!("unexpected controller admission error: {error}"),
+            }
+        }
+        assert!(!db.sub_agent_terminal_is_accepted(run_id).await.unwrap());
+        drop(lease);
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            parent.settle_continuation_cancellation_cutoff(run_id.to_owned()),
+            observe_closed_controller
+        );
+    })
+    .await
+    .expect("parent cutoff must close and join the exact run controller");
+    assert!(db.sub_agent_terminal_is_accepted(run_id).await.unwrap());
+    assert!(registry.reserve_spawn(&owner).await.is_ok());
 }
