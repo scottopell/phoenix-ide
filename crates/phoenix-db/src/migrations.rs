@@ -1047,6 +1047,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "subagent_continuation",
         sql: include_str!("migrations/subagent_continuation.sql"),
     },
+    Migration {
+        version: 200,
+        name: "subagent_successor_parent_access",
+        sql: include_str!("migrations/subagent_successor_parent_access.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17143,6 +17148,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (200, "subagent_successor_parent_access"),
             (199, "subagent_continuation"),
             (198, "suggest_capability_credentials"),
             (197, "retire_fork_proposals"),

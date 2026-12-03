@@ -120,7 +120,7 @@ value SubAgentSpec {
 entity SubAgentAdmission {
     run_id: String
     child: bedrock.Conversation
-    parent: bedrock.Conversation
+    parent: bedrock.Conversation -- exact receiving transcript for this run
     batch_id: String?
     predecessor_run_id: String?
     continuation_call: ContinueInvocation?
@@ -743,7 +743,7 @@ rule ParentAdmitsOneContinuation {
     requires: child_continuation_eligible(call, request, predecessor)
     let next_id = fresh_run_id()
     ensures: SubAgentAdmission.created(
-        run_id: next_id, child: predecessor.child, parent: predecessor.parent,
+        run_id: next_id, child: predecessor.child, parent: call.parent,
         predecessor_run_id: predecessor.run_id, continuation_call: call,
         execution_authority: predecessor.execution_authority,
         max_turns: request.additional_turns)
@@ -757,7 +757,8 @@ rule ParentAdmitsOneContinuation {
         -- durable parent transcript and exact assistant message/tool identity.
         -- Compare a replay against the established input before evaluating
         -- freshness. Validate original authority and an intact tool history
-        -- before extending the child transcript.
+        -- before extending the child transcript. The spawning transcript stays
+        -- part of the child's provenance across later admissions.
 }
 
 rule CommittedContinuationWaitAuthorizesRelease {
@@ -1093,10 +1094,15 @@ surface NativeSpawnAdoptionBoundary {
 -- outcome_of_run_end(child, run_id) -> bedrock/SubAgentOutcome: the outcome of
 --   the exact ended run, with its explicit/implicit/budget/failure distinction.
 -- child_continuation_eligible(call, request, predecessor) -> Boolean: requires
---   the exact owning parent and selected call, exact latest run as predecessor,
---   no active run, explicit success or budget exhaustion, valid bounded budget
---   and nonblank instruction for success, live original execution authority,
---   and the ordinary Work admission policy.
+--   the current parent transcript of the child's delegating ProductConversation
+--   and its exact selected call, exact latest run as predecessor, no active run,
+--   explicit success or budget exhaustion, valid bounded budget and nonblank
+--   instruction for success, live original execution authority, and the ordinary
+--   Work admission policy. An attached child and the calling parent must share
+--   the exact active WorkScope owned by that aggregate. An ordinary successor
+--   requires this attachment to inherit access. An inline Coordinator
+--   child uses the same Coordinator aggregate and keeps its filesystem-free
+--   environment and explicit tool targets.
 -- established_continuation_input_matches(admission, request) -> Boolean:
 --   compares the complete validated invocation input.
 -- continuation_refused(call, request) -> Boolean: changed replay input, or an
