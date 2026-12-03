@@ -1,0 +1,5 @@
+Evaluate routing Ember (gpt-6-astra on the Codex route) off Responses Lite to the platform-shaped Codex request so it can emit several tool calls per response.
+
+The spike in task 06023 / ADR-354 found that Responses Lite requires `parallel_tool_calls: false` (HTTP 400 otherwise). With the Lite selector header omitted, the Codex bridge accepted `parallel_tool_calls: true` on 2026-12-03, and gpt-6-astra and gpt-6.2-astra emitted all 9 independent lookups in one response (2 rounds instead of 9+).
+
+Before adopting it, quantify the trade against Lite: Phoenix uses the Codex WebSocket transport (incremental `previous_response_id` continuation, about 520 B instead of about 24 KB per follow-up) only for Lite; prompt-cache hit rate on the platform shape over HTTP/SSE looked inconsistent in a handful of trials; upstream openai/codex sends Lite for these models, so the off-Lite shape may not be stable. Compare against the code-mode batching path (read-only run_script tool) on cost per Ember turn using prod-shaped context (median ~134k tokens). Any adoption needs an ADR superseding the Lite choice for that model.
