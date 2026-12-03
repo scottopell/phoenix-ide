@@ -2086,6 +2086,7 @@ final class AppModel {
         // Streams die in the background anyway; stop them cleanly and
         // persist snapshots. Outboxes are already disk-backed.
         for session in sessions.values { session.pauseForBackground() }
+        Task { await ComposerDraft.savePending() }
         if backgroundNudgesEnabled {
             BackgroundRefresh.scheduleNext()
         }

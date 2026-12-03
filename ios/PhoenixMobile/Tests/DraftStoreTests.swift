@@ -231,4 +231,17 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(a.relation, DraftRelation(product_conversation_id: "pc-new", source: .list))
         XCTAssertEqual(b.relation, DraftRelation(product_conversation_id: "pc-cached", source: .productHistory))
     }
+
+    /// Leaving the foreground saves at once a relation given to a draft no conversation
+    /// shows.
+    func testPendingSavesAreMadeAtOnce() async throws {
+        let a = ComposerDraft.shared(rowId: "a")
+        a.text = "x"
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        ComposerDraft.supply(["a": "pc-1"], source: .list)
+        await ComposerDraft.savePending()
+        let stored = try String(contentsOf: file("a"))
+        XCTAssertTrue(stored.contains("pc-1"), "written before the second the save waits")
+    }
 }
