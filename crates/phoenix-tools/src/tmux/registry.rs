@@ -1188,7 +1188,6 @@ impl TmuxRegistry {
                 source,
             })?;
 
-        let mut reused_live = false;
         match probe_result {
             ProbeResult::Live => {
                 match self.read_server_token(&server.socket_path).await {
@@ -1204,7 +1203,6 @@ impl TmuxRegistry {
                     }
                 }
                 server.status = ServerStatus::Live;
-                reused_live = true;
             }
             ProbeResult::NoSocket => {
                 self.backend
@@ -1261,18 +1259,8 @@ impl TmuxRegistry {
             ProbeResult::DeadSocket => return Err(ambiguous_socket_probe(&server.socket_path)),
         }
         let status_changed = server.status != prev_status;
-        let socket_path = server.socket_path.clone();
         drop(server);
 
-        // A reused live server may predate the current companion setup (a
-        // Phoenix upgrade, or a server created before `phx` existed). Bring it
-        // up to date non-destructively — restore OSC-8 forwarding and inject the
-        // `phx` env for new windows. Gated on the version stamp, so a current
-        // server costs only one `show-environment` probe. Freshly spawned
-        // servers (NoSocket / DeadSocket) already carry the current setup.
-        if reused_live {
-            self.backend.refresh_companion_if_stale(&socket_path).await;
-        }
         // Emit on the work-scope inventory edge once the status has
         // SETTLED. Two cases collapse to the same rule:
         //   - First materialization (`created`): the freshly inserted entry

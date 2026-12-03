@@ -41,7 +41,6 @@ not establish concurrent-round acceptance or production behavior.
 | **REQ-API-008:** Directory Browser | validate-cwd and list-directory | Implemented |
 | **REQ-API-009:** Model Information | GET /api/models with default | Implemented |
 | **REQ-API-010:** Static Assets | UI assets served from the binary (embedded), with a filesystem fallback | Implemented |
-| **REQ-API-013:** One-Shot Command Suggestion | POST /api/suggest | Implemented |
 
 ## Public literal chat
 

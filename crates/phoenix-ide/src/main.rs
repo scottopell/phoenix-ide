@@ -11,11 +11,7 @@ fn parse_invocation(args: impl IntoIterator<Item = String>) -> Result<Invocation
         [] => Ok(Invocation::Server),
         [arg] if arg == "--migrate-only" => Ok(Invocation::MigrateOnly),
         [arg] if arg == "--build-identity" => Ok(Invocation::ServerCommand),
-        [subcommand, rest @ ..]
-            if subcommand == "suggest"
-                || (subcommand == "--sandbox-exec"
-                    && matches!(rest, [separator, _] if separator == "--")) =>
-        {
+        [subcommand, separator, _] if subcommand == "--sandbox-exec" && separator == "--" => {
             Ok(Invocation::ServerCommand)
         }
         _ => Err("usage: phoenix_ide [--migrate-only]".to_string()),
@@ -157,7 +153,6 @@ mod tests {
         );
         for args in [
             vec!["--build-identity".to_string()],
-            vec!["suggest".to_string(), "show status".to_string()],
             vec![
                 "--sandbox-exec".to_string(),
                 "--".to_string(),
@@ -184,6 +179,7 @@ mod tests {
     fn rejects_unknown_and_extra_arguments() {
         for args in [
             vec!["--unknown".to_string()],
+            vec!["suggest".to_string(), "show status".to_string()],
             vec!["--migrate-only".to_string(), "extra".to_string()],
         ] {
             assert_eq!(

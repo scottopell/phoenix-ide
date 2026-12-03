@@ -1,3 +1,5 @@
+Superseded by task 20007 and ADR-354, which retire command suggestion.
+
 Pre-merge gate for the `phx` command-suggestion feature.
 
 Problem: on startup Phoenix mints a fresh PHOENIX_SUGGEST_TOKEN and injects it

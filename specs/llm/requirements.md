@@ -342,7 +342,7 @@ WHEN the input plus the preferred reserved output budget does not fit the contex
 THE SYSTEM SHALL first trim or compact available input to recover room for the preferred output budget rather than silently shrinking the request to a tiny output budget
 AND SHALL, when a fixed prompt plus the reserved output budget still cannot fit, surface the condition through the context-management policy rather than dispatching a request whose output budget exceeds the model or context limit
 
-Bounded utility requests such as titles, command suggestions, search interpretation, and structured QA MAY declare a smaller output limit for their specific contract. They SHALL use that same explicit limit for their own request accounting and SHALL NOT change the ordinary or continuation agent-turn default.
+Bounded utility requests such as titles, search interpretation, and structured QA MAY declare a smaller output limit for their specific contract. They SHALL use that same explicit limit for their own request accounting and SHALL NOT change the ordinary or continuation agent-turn default.
 
 WHEN fitting an ordinary request before dispatch
 THE SYSTEM SHALL account for its system prompt, finalized retained tool declarations and restrictions, rendered history including nested images, matching provider-private replay, and output reservation

@@ -106,11 +106,6 @@ pub struct AppState {
     /// authority handlers read on-disk locations from. See
     /// [`PhoenixRuntimeEnvironment`].
     pub runtime_env: Arc<PhoenixRuntimeEnvironment>,
-    /// Scoped capability token authorizing `POST /api/suggest`. Minted at
-    /// startup and injected into every PTY's env as `PHOENIX_SUGGEST_TOKEN` so
-    /// the in-terminal `phx` can call the endpoint without the master password.
-    /// Not the password: possessing it grants only command suggestions.
-    pub suggest_token: String,
     /// In-memory snapshot of loopback services that explicitly advertise an API catalog.
     pub discovery: Arc<DiscoveryRegistry>,
     /// Demand-driven shared process observation generation.
@@ -158,7 +153,6 @@ impl AppState {
         password: Option<OwnerPassword>,
         deployment: Arc<DeploymentConfig>,
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
-        suggest_token: String,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
         startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -172,7 +166,6 @@ impl AppState {
             password,
             deployment,
             runtime_env,
-            suggest_token,
             federation_tls_trust,
             startup,
         ))
@@ -189,7 +182,6 @@ impl AppState {
         password: Option<OwnerPassword>,
         deployment: Arc<DeploymentConfig>,
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
-        suggest_token: String,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
         startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -306,7 +298,6 @@ impl AppState {
             codex_login,
             deployment,
             runtime_env,
-            suggest_token,
             discovery,
             resource_monitor,
         })

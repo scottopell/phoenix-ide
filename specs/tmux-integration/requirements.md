@@ -476,28 +476,3 @@ Phoenix MUST key tmux server ownership by the conversation's opaque persisted `w
 Ordinary continuations MUST retain their selected parent's exact persisted `work_scope_id` and share the same tmux socket/session, including Direct/non-Git continuations. Distinct historical scopes remain distinct even when their environments point at the same filesystem path; they are not coalesced by cwd.
 
 The cleanup cascade MUST decide preservation by whether a DISTINCT still-open ProductConversation other than the one being torn down resolves to the same persisted `work_scope_id`: skip the kill/unlink iff Phoenix can prove such a distinct open product aggregate exists, or iff conflicting identity evidence prevents Phoenix from proving whether such a distinct aggregate exists. Same-aggregate continuation rows and subordinate execution conversations that belong to the very same ProductConversation MUST NOT count as separate preservers even when they also resolve to that scope. A distinct still-open ProductConversation here is one whose product-lifecycle state remains Open; runtime handles are irrelevant. A non-terminal aggregate with no runtime handle (after a server restart or runtime eviction) is still a preserving owner when it is distinct and Open. Archival or predecessor-row status inside the same product aggregate does not create an independent preserving owner. Distinct historical persisted scope identities remain separate; preservation is determined by identity equality without mode- or path-specific case analysis.
-
-### REQ-TMUX-015: Companion Refresh on Reuse
-
-THE SYSTEM SHALL stamp every spawned tmux server's global environment with a
-companion version (`PHOENIX_COMPANION_VERSION`).
-
-WHEN `ensure_live` reuses a live server whose stamp is missing or older than the
-current version
-THE SYSTEM SHALL bring it up to date once, non-destructively, by:
-- advertising the `hyperlinks` terminal feature (`set -ag terminal-features`),
-- prepending the `phx` bin directory to new panes' `PATH` via `default-command`
-  (a `set-environment -g PATH` is ignored by tmux for new panes),
-- setting `PHOENIX_API_URL` / `PHOENIX_SUGGEST_TOKEN` in the global environment,
-- updating the stamp, and
-- emitting a one-time hint that a new window picks up `phx`.
-
-THE SYSTEM SHALL NOT recreate a live server to remediate staleness, since that
-would destroy the user's running panes and jobs; the already-open pane's frozen
-environment is handled by the hint, not by force.
-
-**Rationale:** The companion setup is applied at spawn, but a server created
-before the feature (or before an upgrade) is reused, not re-spawned. The stamp
-distinguishes a current server (no-op) from a stale one, and the refresh
-restores `phx` + OSC-8 for new windows without disrupting running work. See
-`specs/command-suggestion` and `design.md` §"Companion refresh on reuse".

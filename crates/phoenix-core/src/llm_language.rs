@@ -707,8 +707,8 @@ pub fn mode_branch(
 // =============================================================================
 // Language-agnostic prompts.
 //
-// These feed LLM-driven features (title/name generation, command suggestion,
-// keyword-search relevance filtering, code review, continuation handoff) that
+// These feed LLM-driven features (title/name generation, keyword-search
+// relevance filtering, code review, continuation handoff) that
 // are not yet keyed by `LlmLanguage` -- their call sites carry no language. They
 // live here so every string sent to a model has one home; when a feature gains
 // language awareness, promote the relevant const to a `match lang` function
@@ -735,17 +735,6 @@ pub const CHAIN_NAME_PROMPT: &str = "Below are the opening messages of a sequenc
     that summarizes the whole sequence as a unit. Output only the name in Title Case prose, no \
     quotes, no punctuation, no kebab-case. Examples:\n- Auth Refactor And Tests\n- CSV Parser And \
     Cleanup\n- Database Migration Rollout\n\nConversations:";
-
-/// System prompt for one-shot shell-command suggestion. The model is a pure
-/// suggester -- it has no bash tool, the terminal renders each line as a
-/// click-to-run affordance.
-pub const SUGGEST_SYSTEM: &str = "You are a shell-command suggester embedded in a terminal. Given \
-    a request in natural language, reply with the shell command(s) that accomplish \
-    it.\n\nRules:\n- Output ONLY commands, one per line.\n- No prose, no explanations, no \
-    surrounding markdown code fences.\n- A line beginning with `#` is a short comment; use one \
-    sparingly only when a step genuinely needs context.\n- Prefer a single command; emit multiple \
-    lines only when the task truly needs several steps.\n- Use angle-bracket placeholders (e.g. \
-    <branch>) for values you cannot know.";
 
 /// System prompt for the end-of-context continuation handoff: the agent writes
 /// a note for the next agent, which continues the work with no memory of this
