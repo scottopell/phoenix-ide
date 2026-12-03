@@ -10,9 +10,28 @@ import XCTest
 final class MarkdownAddNoteTests: XCTestCase {
     private var window: UIWindow?
 
+    /// SwiftUI builds no accessibility elements in a process that nothing inspects:
+    /// on, as for an assistive client, while each test runs.
+    private static let automation: (get: @convention(c) () -> Int32, set: @convention(c) (Int32) -> Void)? = {
+        guard let library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+              let get = dlsym(library, "_AXSAutomationEnabled"),
+              let set = dlsym(library, "_AXSSetAutomationEnabled")
+        else { return nil }
+        return (
+            unsafeBitCast(get, to: (@convention(c) () -> Int32).self),
+            unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self))
+    }()
+    private var previousAutomation: Int32 = 0
+
+    override func setUp() async throws {
+        previousAutomation = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+    }
+
     override func tearDown() async throws {
         window?.isHidden = true
         window = nil
+        Self.automation?.set(previousAutomation)
     }
 
     private func textViews(
@@ -39,6 +58,25 @@ final class MarkdownAddNoteTests: XCTestCase {
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
         return all(window).compactMap { $0 as? MarkdownTextView }
             .sorted { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
+    }
+
+    /// The accessibility element that matches. SwiftUI makes its elements when they are
+    /// first asked for, on a later pass of the run loop on a simulator, so it asks again.
+    private func accessible(_ matches: (NSObject) -> Bool) -> NSObject? {
+        func elements(_ object: NSObject) -> [NSObject] {
+            let children = (object as? UIView)?.subviews ?? []
+            var own = (object.accessibilityElements as? [NSObject]) ?? []
+            let count = object.accessibilityElementCount()
+            if own.isEmpty, count != NSNotFound, count > 0 {
+                own = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            return [object] + (own + children).flatMap { elements($0) }
+        }
+        for _ in 0..<20 {
+            if let window, let found = elements(window).first(where: { $0.isAccessibilityElement && matches($0) }) { return found }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        return nil
     }
 
     func testEachBlockOffersAddNoteForItsWholeText() throws {
@@ -94,14 +132,7 @@ final class MarkdownAddNoteTests: XCTestCase {
     func testADisclosureSummarySpokenByItsButtonOffersItsNote() throws {
         var chosen: [MarkdownSelection] = []
         _ = try textViews("<details><summary>Release steps</summary>\n\nbody\n\n</details>") { chosen.append($0) }
-        func elements(_ object: NSObject) -> [NSObject] {
-            let children = (object as? UIView)?.subviews ?? []
-            let own = (object.accessibilityElements as? [NSObject]) ?? []
-            return [object] + (own + children).flatMap { elements($0) }
-        }
-        let button = try XCTUnwrap(elements(try XCTUnwrap(window)).first {
-            $0.isAccessibilityElement && $0.accessibilityLabel == "Release steps"
-        })
+        let button = try XCTUnwrap(accessible { $0.accessibilityLabel == "Release steps" })
         let action = try XCTUnwrap(button.accessibilityCustomActions?.first { $0.name == "Add note" })
         if let handler = action.actionHandler { _ = handler(action) } else {
             _ = (action.target as? NSObject)?.perform(action.selector, with: action)
@@ -260,14 +291,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         _ = try drawn(AgentMessageView(
             messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("<details><summary>Release steps</summary>\n\nbody\n\n</details>")])])),
             nil, marks: marks)
-        func elements(_ object: NSObject) -> [NSObject] {
-            let children = (object as? UIView)?.subviews ?? []
-            let own = (object.accessibilityElements as? [NSObject]) ?? []
-            return [object] + (own + children).flatMap { elements($0) }
-        }
-        let button = try XCTUnwrap(elements(try XCTUnwrap(window)).first {
-            $0.isAccessibilityElement && $0.accessibilityLabel == "Release steps"
-        })
+        let button = try XCTUnwrap(accessible { $0.accessibilityLabel == "Release steps" })
         // SwiftUI's element answers the selector without the Swift protocol.
         let notes = button.value(forKey: "accessibilityCustomContent") as? [AXCustomContent] ?? []
         XCTAssertEqual(notes.map { "\($0.label): \($0.value)" }, ["Note 5: Which steps?"])
@@ -307,13 +331,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         let views = try drawn(AgentMessageView(
             messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("<details><summary>\(summary)</summary>\n\nbody\n\n</details>")])])),
             nil, marks: marks)
-        func elements(_ object: NSObject) -> [NSObject] {
-            let children = (object as? UIView)?.subviews ?? []
-            let own = (object.accessibilityElements as? [NSObject]) ?? []
-            return [object] + (own + children).flatMap { elements($0) }
-        }
-        let all = elements(try XCTUnwrap(window))
-        let button = try XCTUnwrap(all.first { $0.isAccessibilityElement && $0.accessibilityLabel == "c d e" })
+        let button = try XCTUnwrap(accessible { $0.accessibilityLabel == "c d e" })
         let notes = button.value(forKey: "accessibilityCustomContent") as? [AXCustomContent] ?? []
         XCTAssertEqual(notes.map { "\($0.label): \($0.value)" }, ["Note 1: on e"])
         let text = try XCTUnwrap(views.first { $0.text == "c d e" })
@@ -347,15 +365,27 @@ final class MarkdownAddNoteTests: XCTestCase {
         let view = try XCTUnwrap(views.first)
         view.layoutIfNeeded()
         XCTAssertEqual(view.badges.count, 2)
-        let glyphs = glyphRects(view)
+        // Hebrew glyphs' bounding rects are wider than what they draw and overlap their
+        // neighbours, so the room is measured from where the glyphs are placed: in a
+        // right-to-left run, a character's advance ends where the one before it begins,
+        // and the room made after it is the last part of that advance.
+        let layout = view.layoutManager
+        func x(_ character: Int) -> CGFloat {
+            let glyph = layout.glyphIndexForCharacter(at: character)
+            return layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minX
+                + layout.location(forGlyphAt: glyph).x + view.textContainerInset.left
+        }
+        let used = layout.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: nil)
+        for (first, second) in zip(view.badgeFrames, view.badgeFrames.dropFirst()) { XCTAssertFalse(first.intersects(second)) }
         for (badge, frame) in zip(view.badges, view.badgeFrames) {
             XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(frame) inside \(view.bounds)")
-            for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) { XCTFail("\(frame) covers \(glyph)") }
+            let roomEnd = badge.end > 0 ? x(badge.end - 1) : used.maxX + view.textContainerInset.left
+            let room = view.textStorage.attribute(.kern, at: badge.end, effectiveRange: nil) as? CGFloat ?? 0
+            XCTAssertGreaterThanOrEqual(frame.minX, roomEnd - room - 0.5, "\(frame) after the character's own advance")
+            XCTAssertLessThanOrEqual(frame.maxX, roomEnd + 0.5, "\(frame) before the next glyph")
             XCTAssertTrue(badge.isRightToLeft)
             XCTAssertEqual(badge.end, text.range(of: badge.notes[0]).location, "at the passage's first character")
-            let first = inked(view, badge.end)
-            XCTAssertGreaterThanOrEqual(frame.minX, first.maxX - 0.5, "on its right, before it as it is read")
-            XCTAssertLessThanOrEqual(frame.minX, first.maxX + MarkdownAnnotationBadge.spacing + 0.5, "next to it")
+            XCTAssertGreaterThan(frame.minX, x(badge.end), "on the right of its first character, before it as it is read")
         }
     }
 }
