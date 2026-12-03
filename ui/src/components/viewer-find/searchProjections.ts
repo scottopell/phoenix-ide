@@ -1,7 +1,7 @@
 import { eventCardFragments } from '../ConversationEventCard';
 import { prepareMarkdown, type MarkdownMode } from '../prepareMarkdown';
 
-import type { ContentBlock, Message, ToolResultContent } from '../../api';
+import type { ContentBlock, Message, SubAgentOutcome, ToolResultContent } from '../../api';
 import type { BashToolProgress } from '../../generated/sse';
 import type { StreamingBuffer } from '../../conversation/atom';
 import type { DiffSection } from '../../contexts/ReviewNotesContext';
@@ -644,10 +644,13 @@ export function buildConversationSearchProjection(
   };
 }
 
-function subAgentOutcomeText(outcome: { type: 'success' | 'implicit_completion'; result?: string } | { type: 'failure'; error?: string; error_kind?: string } | { type: 'timed_out' }): string {
+export const SUB_AGENT_TURN_BUDGET_EXHAUSTED = 'Turn budget exhausted';
+
+function subAgentOutcomeText(outcome: SubAgentOutcome): string {
   switch (outcome.type) {
     case 'success': return outcome.result ?? 'success';
     case 'implicit_completion': return outcome.result ?? 'completed';
+    case 'budget_exhausted': return outcome.report || SUB_AGENT_TURN_BUDGET_EXHAUSTED;
     case 'failure': return outcome.error ?? outcome.error_kind ?? 'failure';
     case 'timed_out': return 'timed out';
   }
@@ -989,6 +992,9 @@ export function buildSubAgentCardFragments(displayData: unknown, toolUseId = '')
 function semanticSubAgentOutcome(outcome: unknown): string {
   if (!outcome || typeof outcome !== 'object') return '';
   const value = outcome as Record<string, unknown>;
+  if (value['type'] === 'budget_exhausted') {
+    return typeof value['report'] === 'string' && value['report'] ? value['report'] : SUB_AGENT_TURN_BUDGET_EXHAUSTED;
+  }
   for (const key of ['result', 'error', 'partial_result']) {
     if (typeof value[key] === 'string' && value[key].length > 0) return value[key];
   }

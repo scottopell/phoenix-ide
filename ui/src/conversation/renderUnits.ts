@@ -20,9 +20,9 @@ import type {
 } from '../api';
 import type { PendingUserMessage } from '../hooks/useMessageQueue';
 
-export type AwaitingSubAgentsState = Extract<
-  ConversationState,
-  { type: 'awaiting_sub_agents' }
+export type SubAgentStatusData = Pick<
+  Extract<ConversationState, { type: 'awaiting_sub_agents' }>,
+  'pending' | 'completed_results'
 >;
 
 export interface AgentTurnUnit {
@@ -49,7 +49,7 @@ export type HistoricalUnit =
   | { kind: 'pending_user'; key: string; message: PendingUserMessage };
 
 export type TailUnit =
-  | { kind: 'sub_agent_status'; key: string; state: AwaitingSubAgentsState }
+  | { kind: 'sub_agent_status'; key: string; state: SubAgentStatusData }
   | { kind: 'streaming_agent'; key: string; isFirstInTurn: boolean };
 
 export type RenderUnit = HistoricalUnit | TailUnit;
@@ -351,6 +351,18 @@ export function buildTailUnits(inputs: TailBuildInputs): TailUnit[] {
       key: SUB_AGENT_STATUS_KEY,
       state: convState,
     });
+  } else if (convState.type === 'tool_executing' && convState.current_tool.name === 'continue_subagent') {
+    const childId = convState.current_tool.input['child_id'];
+    const continued = typeof childId === 'string'
+      ? convState.pending_sub_agents?.find((agent) => agent.child_id === childId)
+      : undefined;
+    if (continued) {
+      tailUnits.push({
+        kind: 'sub_agent_status',
+        key: SUB_AGENT_STATUS_KEY,
+        state: { pending: [continued], completed_results: [] },
+      });
+    }
   }
 
   if (streamingHandle !== null && !finalizedAgentKeys?.has(streamingHandle.key)) {

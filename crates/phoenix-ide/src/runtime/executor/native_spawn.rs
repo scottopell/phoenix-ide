@@ -14,6 +14,19 @@ use tokio::sync::oneshot;
 type NativeSubmissionFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 
+fn continuation_member(
+    run_id: String,
+    child_id: String,
+    mode: phoenix_core::domain::sm_state::SubAgentMode,
+) -> phoenix_core::domain::sm_state::PendingSubAgent {
+    phoenix_core::domain::sm_state::PendingSubAgent {
+        child_id: Some(child_id),
+        agent_id: run_id,
+        task: "Continue sub-agent".into(),
+        mode,
+    }
+}
+
 pub(super) enum NativeSpawnPhase {
     Submission {
         send: std::sync::Mutex<NativeSubmissionFuture>,
@@ -163,6 +176,12 @@ where
             {
                 Ok(Some(Event::ToolAborted { tool_use_id })) if tool_use_id == expected_tool => {
                     NativeSpawnCutoff::Reconciled
+                }
+                Ok(Some(event @ Event::SubAgentResult { .. })) => {
+                    if let Err(error) = Box::pin(self.process_event(event)).await {
+                        tracing::error!(%error, "continuation cancellation could not settle");
+                    }
+                    NativeSpawnCutoff::Stop
                 }
                 Ok(_) => NativeSpawnCutoff::Stop,
                 Err(error) => {
@@ -377,37 +396,45 @@ where
                 Ok(None)
             }
             NativeSpawnObservation::Admission(Ok(receipt)) => match receipt.outcome {
-                SubAgentAdmissionResponse::Admitted => {
-                    let handoff = self.native_spawn_handoff.as_mut().expect("origin retained");
-                    if matches!(self.state, ConvState::CancellingTool { .. })
-                        || handoff.control.is_cancelled()
-                    {
-                        handoff.request_cancel();
-                        return Ok(None);
-                    }
-                    let phase = std::mem::replace(&mut handoff.phase, NativeSpawnPhase::Closing);
-                    let NativeSpawnPhase::Admission { activation, .. } = phase else {
-                        handoff.phase = phase;
-                        return Ok(None);
-                    };
-                    handoff.phase = NativeSpawnPhase::Admitted { activation };
-                    Ok(Some(Event::SpawnAgentsComplete {
-                        tool_use_id: origin.tool_use_id.clone(),
-                        result: ToolResult::success(
-                            origin.tool_use_id,
-                            format!(
-                                "Spawning {} sub-agent(s): {}",
-                                handoff.members.len(),
-                                handoff
-                                    .members
-                                    .iter()
-                                    .map(|member| member.agent_id.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
+                SubAgentAdmissionResponse::Admitted => Ok(self.native_sub_agent_admitted(origin)),
+                SubAgentAdmissionResponse::Continued {
+                    run_id,
+                    mode,
+                    replayed,
+                    outcome,
+                } => {
+                    let child = self.continuation_input(&origin)?.child_id;
+                    if replayed {
+                        self.native_spawn_handoff = None;
+                        if let Some(outcome) = outcome {
+                            if self.storage.sub_agent_terminal_is_accepted(&run_id).await? {
+                                return Ok(Some(Event::ToolComplete {
+                                    tool_use_id: origin.tool_use_id.clone(),
+                                    result: phoenix_core::domain::sub_agent_result::continued_child_result(
+                                        origin.tool_use_id,
+                                        &child, &run_id, &outcome,
+                                    ),
+                                }));
+                            }
+                            self.sub_agent_result_buffer.push(Event::SubAgentResult {
+                                agent_id: run_id.clone(),
+                                outcome,
+                            });
+                        }
+                        return Ok(Some(Event::SpawnAgentsComplete {
+                            tool_use_id: origin.tool_use_id.clone(),
+                            result: ToolResult::success(
+                                origin.tool_use_id,
+                                "Waiting for sub-agent".into(),
                             ),
-                        ),
-                        spawned: handoff.members.clone(),
-                    }))
+                            spawned: vec![continuation_member(run_id, child, mode)],
+                        }));
+                    }
+                    self.native_spawn_handoff
+                        .as_mut()
+                        .expect("origin retained")
+                        .members = vec![continuation_member(run_id, child, mode)];
+                    Ok(self.native_sub_agent_admitted(origin))
                 }
                 SubAgentAdmissionResponse::Rejected(error) => {
                     self.native_spawn_handoff = None;
@@ -458,14 +485,23 @@ where
                     }
                     NativeSpawnTerminalEvidence::NotAdmitted => {}
                     NativeSpawnTerminalEvidence::Terminal(terminals) => {
-                        let members = &self
-                            .native_spawn_handoff
-                            .as_ref()
-                            .expect("origin retained")
-                            .members;
+                        let handoff = self.native_spawn_handoff.as_mut().expect("origin retained");
+                        if handoff.members.is_empty() {
+                            handoff.members = terminals
+                                .iter()
+                                .map(|terminal| {
+                                    continuation_member(
+                                        terminal.run_id.clone(),
+                                        terminal.child_conversation_id.clone(),
+                                        terminal.mode,
+                                    )
+                                })
+                                .collect();
+                        }
+                        let members = &handoff.members;
                         if !terminals
                             .iter()
-                            .map(|terminal| &terminal.child_conversation_id)
+                            .map(|terminal| &terminal.run_id)
                             .eq(members.iter().map(|member| &member.agent_id))
                         {
                             self.fail_native_spawn(
@@ -517,7 +553,7 @@ where
                         }
                         self.sub_agent_result_buffer
                             .extend(terminals.into_iter().map(|terminal| Event::SubAgentResult {
-                                agent_id: terminal.child_conversation_id,
+                                agent_id: terminal.run_id,
                                 outcome: terminal.outcome,
                             }));
                     }
@@ -531,7 +567,14 @@ where
                     return Ok(None);
                 }
                 self.native_spawn_handoff = None;
-                if matches!(self.state, ConvState::CancellingTool { .. }) {
+                if self.selected_continued_run().is_some() {
+                    let result = self
+                        .drain_buffer_for_round()
+                        .into_iter()
+                        .next()
+                        .ok_or("continuation closure omitted the exact run outcome")?;
+                    Ok(Some(result))
+                } else if matches!(self.state, ConvState::CancellingTool { .. }) {
                     Ok(Some(Event::ToolAborted {
                         tool_use_id: origin.tool_use_id,
                     }))
@@ -546,6 +589,69 @@ where
                 }
             }
         }
+    }
+
+    fn continuation_input(
+        &self,
+        origin: &phoenix_db::SubAgentSpawnInvocation,
+    ) -> Result<phoenix_core::domain::sm_state::ContinueSubagentInput, String> {
+        let (ConvState::ToolExecuting {
+            assistant_message, ..
+        }
+        | ConvState::CancellingTool {
+            assistant_message, ..
+        }) = &self.state
+        else {
+            return Err("continuation has no retained tool round".into());
+        };
+        assistant_message
+            .tool_uses()
+            .iter()
+            .find_map(|block| {
+                let super::ContentBlock::ToolUse { id, name, input } = block else {
+                    return None;
+                };
+                if id != &origin.tool_use_id || name != "continue_subagent" {
+                    return None;
+                }
+                serde_json::from_value(input.clone()).ok()
+            })
+            .ok_or_else(|| "continuation origin no longer has its typed input".into())
+    }
+
+    fn native_sub_agent_admitted(
+        &mut self,
+        origin: phoenix_db::SubAgentSpawnInvocation,
+    ) -> Option<Event> {
+        let handoff = self.native_spawn_handoff.as_mut().expect("origin retained");
+        if matches!(self.state, ConvState::CancellingTool { .. }) || handoff.control.is_cancelled()
+        {
+            handoff.request_cancel();
+            return None;
+        }
+        let phase = std::mem::replace(&mut handoff.phase, NativeSpawnPhase::Closing);
+        let NativeSpawnPhase::Admission { activation, .. } = phase else {
+            handoff.phase = phase;
+            return None;
+        };
+        handoff.phase = NativeSpawnPhase::Admitted { activation };
+        Some(Event::SpawnAgentsComplete {
+            tool_use_id: origin.tool_use_id.clone(),
+            result: ToolResult::success(
+                origin.tool_use_id,
+                format!(
+                    "Spawning {} sub-agent(s): {}",
+                    handoff.members.len(),
+                    handoff
+                        .members
+                        .iter()
+                        .map(|member| member.agent_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
+            spawned: handoff.members.clone(),
+        })
     }
 
     pub(super) async fn fail_native_spawn(&mut self, error: String) -> Result<(), String> {

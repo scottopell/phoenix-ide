@@ -1042,6 +1042,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "suggest_capability_credentials",
         sql: include_str!("migrations/suggest_capability_credentials.sql"),
     },
+    Migration {
+        version: 199,
+        name: "subagent_continuation",
+        sql: include_str!("migrations/subagent_continuation.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17138,6 +17143,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (199, "subagent_continuation"),
             (198, "suggest_capability_credentials"),
             (197, "retire_fork_proposals"),
             (196, "drop_close_attempts"),

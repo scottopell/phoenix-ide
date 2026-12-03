@@ -739,7 +739,7 @@ describe('buildRenderUnits', () => {
       ]);
     });
 
-    it('omits the sub_agent_status tail unit for any other convState', () => {
+    it('omits the sub_agent_status tail unit when idle', () => {
       const out = buildRenderUnits({
         messages: [],
         pendingMessages: [],

@@ -141,7 +141,7 @@ impl Database {
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         sqlx::query_as(
             "SELECT (EXISTS(SELECT 1 FROM messages WHERE message_id = ?1)
-                    OR EXISTS(SELECT 1 FROM sub_agent_runs WHERE child_conversation_id = ?9 AND parent_accepted_at_unix_micros IS NOT NULL)),
+                    OR EXISTS(SELECT 1 FROM sub_agent_runs WHERE run_id = ?9 AND parent_accepted_at_unix_micros IS NOT NULL)),
                 EXISTS(SELECT 1 FROM messages WHERE message_id = ?1
                   AND conversation_id = ?2 AND sequence_id = ?3 AND message_type = ?4
                   AND content = ?5 AND display_data IS ?6 AND usage_data IS ?7
@@ -155,7 +155,7 @@ impl Database {
                   AND EXISTS(SELECT 1 FROM conversations c
                     JOIN sub_agent_batches b ON b.parent_conversation_id = c.id
                     JOIN sub_agent_runs r ON r.batch_id = b.batch_id
-                    WHERE c.id = ?2 AND r.child_conversation_id = ?9
+                    WHERE c.id = ?2 AND r.run_id = ?9
                       AND c.state = ?10 AND c.state_updated_at = ?11
                       AND r.parent_accepted_at_unix_micros = ?12)",
         )

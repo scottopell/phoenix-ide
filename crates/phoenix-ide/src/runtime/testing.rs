@@ -4244,6 +4244,7 @@ mod tests {
 
         let initial_state = ConvState::CancellingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "sub-1".to_string(),
                 task: "do thing".to_string(),
                 mode: SubAgentMode::Work,
@@ -5244,6 +5245,7 @@ mod tests {
         // Single pending agent: the real result drives the last-one → Idle arm.
         let state = ConvState::CancellingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "X".to_string(),
                 task: "t".to_string(),
                 mode: SubAgentMode::Work,
@@ -5316,6 +5318,7 @@ mod tests {
         // Two pending: X already drained, only Y remains.
         let state = ConvState::CancellingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "Y".to_string(),
                 task: "ty".to_string(),
                 mode: SubAgentMode::Work,
@@ -5457,11 +5460,13 @@ mod tests {
         let two = ConvState::AwaitingSubAgents {
             pending: vec![
                 PendingSubAgent {
+                    child_id: None,
                     agent_id: "a".to_string(),
                     task: "ta".to_string(),
                     mode: SubAgentMode::Work,
                 },
                 PendingSubAgent {
+                    child_id: None,
                     agent_id: "b".to_string(),
                     task: "tb".to_string(),
                     mode: SubAgentMode::Work,
@@ -5472,6 +5477,7 @@ mod tests {
         };
         let one = ConvState::AwaitingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "b".to_string(),
                 task: "tb".to_string(),
                 mode: SubAgentMode::Work,
@@ -5492,6 +5498,7 @@ mod tests {
         // change, so the deadline re-arms (to the 3s cancellation window).
         let cancelling = ConvState::CancellingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "b".to_string(),
                 task: "tb".to_string(),
                 mode: SubAgentMode::Work,

@@ -37,6 +37,7 @@ async fn register_actor(
         .with_fatal_local_authority_fence(manager.fatal_local_authority_fence.clone());
     let (state_tx, state_rx) = watch::channel(runtime.state.clone());
     let handle = ConversationHandle {
+        sub_agent_run: None,
         event_tx,
         acknowledged_event_tx,
         handoff_review_tx: None,

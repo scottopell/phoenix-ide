@@ -569,11 +569,11 @@ THE SYSTEM SHALL require it to call a dedicated result submission tool
 AND capture the submitted result
 
 WHEN an admitted sub-agent terminal outcome is delivered
-THE SYSTEM SHALL accept it only for the exact pending child identity
-AND atomically move that child from pending to completed
-AND treat duplicate delivery for an already accepted child as idempotent success
+THE SYSTEM SHALL accept it only for the exact pending run identity
+AND atomically move that run from pending to completed
+AND treat duplicate delivery for an already accepted run as idempotent success
 
-WHEN all admitted sub-agents have parent-accepted terminal outcomes
+WHEN all runs admitted by a spawn call have parent-accepted terminal outcomes
 THE SYSTEM SHALL aggregate results
 AND return them to parent conversation
 AND SHALL NOT settle or resume the parent while any admitted child remains pending
@@ -581,6 +581,9 @@ AND SHALL NOT settle or resume the parent while any admitted child remains pendi
 WHEN any sub-agent fails or times out without submitting
 THE SYSTEM SHALL include failure information in aggregated results
 AND allow parent to handle the failure
+
+WHEN the parent continues a child under REQ-SA-012
+THE SYSTEM SHALL wait for the single new run and answer the originating call with that outcome
 
 **Rationale:** Users benefit from parallel task execution for bootstrapping and complex operations. Explicit result submission provides clean completion semantics. Time limits prevent indefinite resource consumption by stuck sub-agents.
 
@@ -591,7 +594,7 @@ AND allow parent to handle the failure
 WHEN sub-agent is executing
 THE SYSTEM SHALL maintain completely independent state from parent
 AND prevent sub-agents from spawning their own sub-agents
-AND provide only the result submission tool plus standard tools
+AND provide the tools permitted by the child's authority and the submission tools defined by REQ-SA-003 and REQ-SA-010
 
 WHEN sub-agent conversation exists
 THE SYSTEM SHALL track it as non-user-initiated
@@ -1043,25 +1046,25 @@ THE SYSTEM SHALL immediately reflect the stopped state
 
 ### REQ-BED-026: Sub-Agent Turn Limit and Timeout Enforcement
 
-WHEN sub-agent is spawned
+WHEN a sub-agent run is admitted
 THE SYSTEM SHALL assign a mandatory time limit
-AND assign a mandatory turn limit (maximum LLM turns before termination)
+AND assign a mandatory regular LLM turn limit to the run
 
 WHEN sub-agent exceeds its time limit without submitting a result
 THE SYSTEM SHALL terminate the sub-agent
 AND report timeout failure to parent conversation
 
-WHEN sub-agent reaches its turn limit without submitting a result
+WHEN a sub-agent run reaches its turn limit without submitting a result
 THE SYSTEM SHALL grant one final "grace turn"
 AND SHALL inject a user-role meta message visible to the LLM with mode-specific terminal guidance
-AND SHALL state that only `submit_result` or `submit_error` can produce a useful terminal outcome from that grace turn
-AND if the grace turn produces neither a submitted terminal action nor fresh admitted text-only implicit completion, terminate the sub-agent
-AND report turn-limit failure to parent conversation
+AND SHALL expose the grace tools defined by REQ-SA-010
+AND SHALL report budget exhaustion with any partial report when the grace response has no explicit result or error and no independent failure or cancellation governs the outcome
 
 WHEN sub-agent timeout or turn limit fires
 THE SYSTEM SHALL NOT wait for the sub-agent to finish its current operation
 
-**Rationale:** Without enforced limits, a stuck or verbose sub-agent can hold the parent conversation indefinitely — either by wall-clock time (time limit) or by open-ended tool use (turn limit). Users need assurance that sub-agent work will complete or fail within bounded resources. The grace turn on turn-limit exit gives the sub-agent one last chance to synthesize a result from the work it already did, preserving useful output that would otherwise be discarded.
+**Rationale:** Run limits bound how long the parent waits. The grace turn can
+preserve partial work before the parent decides whether to continue the child.
 
 ---
 

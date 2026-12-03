@@ -520,17 +520,20 @@ export interface Project {
 
 export interface PendingSubAgent {
   agent_id: string;
+  child_id?: string | null;
   task: string;
 }
 
 export type SubAgentOutcome =
   | { type: 'success'; result?: string }
   | { type: 'implicit_completion'; result?: string }
+  | { type: 'budget_exhausted'; report: string | null }
   | { type: 'failure'; error?: string; error_kind?: string }
   | { type: 'timed_out' };
 
 export interface SubAgentResult {
   agent_id: string;
+  child_id?: string | null;
   task: string;
   outcome: SubAgentOutcome;
 }
@@ -610,7 +613,7 @@ export type ConversationState =
   | { type: 'llm_requesting'; attempt: number }
   | { type: 'server_overload_retrying'; attempt: number; maxAttempts: number; retryAt: number | null; target: 'ordinary' | 'continuation' }
   | { type: 'seeded_llm_requesting'; seed_message_id: string; attempt: number }
-  | ({ type: 'tool_executing'; current_tool: ToolCall; remaining_tools: ToolCall[] } & ToolRoundState)
+  | ({ type: 'tool_executing'; current_tool: ToolCall; remaining_tools: ToolCall[]; pending_sub_agents?: PendingSubAgent[] | undefined } & ToolRoundState)
   | { type: 'awaiting_sub_agents'; pending: PendingSubAgent[]; completed_results: SubAgentResult[] }
   | { type: 'awaiting_continuation'; attempt: number }
   | { type: 'recoverable_continuation_failure'; message: string; error_kind: ErrorKind; operation_id: string; attempt: number }

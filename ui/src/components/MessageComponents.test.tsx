@@ -10,11 +10,12 @@ import { readReactionSelection } from './inlineReactionSelection';
 import { FilePathContextMenu } from './FilePathContextMenu';
 import { MessageContextMenu, OPEN_MESSAGE_VIEWER_EVENT } from './MessageContextMenu';
 import { StreamingMessageView } from './StreamingMessage';
-import { api, type ContentBlock, type ConversationState, type InputOrigin, type Message } from '../api';
+import { api, type ContentBlock, type ConversationState, type InputOrigin, type Message, type PendingSubAgent } from '../api';
 import { copyToClipboard } from '../utils/clipboard';
 import { createInitialAtom } from '../conversation/atom';
 import { buildRenderUnits } from '../conversation/renderUnits';
 import { buildAgentTextFragments, buildReadFileOutputProjection } from './viewer-find/searchProjections';
+import { parseConversationState } from '../utils';
 
 describe('subscription event UserMessage branch', () => {
   it('keeps original message identity and diagnostic text while rendering a compact fallback', () => {
@@ -3570,7 +3571,8 @@ describe('SubAgentStatus inline activity', () => {
     expect(screen.queryByText(/Another live sub-agent stream/)).not.toBeInTheDocument();
   });
 
-  it('preserves expanded state when a pending sub-agent completes', async () => {
+  it('preserves expanded state when a pending spawned sub-agent completes', async () => {
+    const identity = { agent_id: 'agent-1' };
     (api.getConversation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       conversation: baseConversation,
       messages: [],
@@ -3587,14 +3589,14 @@ describe('SubAgentStatus inline activity', () => {
 
     const pendingState: ConversationState = {
       type: 'awaiting_sub_agents',
-      pending: [{ agent_id: 'agent-1', task: 'Review telescope config' }],
+      pending: [{ ...identity, task: 'Review telescope config' }],
       completed_results: [],
     };
     const completedState: ConversationState = {
       type: 'awaiting_sub_agents',
       pending: [],
       completed_results: [{
-        agent_id: 'agent-1',
+        ...identity,
         task: 'Review telescope config',
         outcome: { type: 'success', result: 'Done without collapsing.' },
       }],
@@ -3608,6 +3610,8 @@ describe('SubAgentStatus inline activity', () => {
 
     fireEvent.click(screen.getByText(/Review telescope config/));
     await waitFor(() => expect(screen.getByRole('button', { expanded: true })).toBeInTheDocument());
+    expect(api.getConversation).toHaveBeenCalledWith('agent-1');
+    expect(document.querySelector(`[data-fragment-id="subagent-card:${identity.agent_id}"]`)).not.toBeNull();
     fireEvent.click(screen.getByText('Delegated task'));
     const taskDetails = screen.getByText('Delegated task').closest('details');
     expect(taskDetails).toHaveAttribute('open');
@@ -3624,6 +3628,46 @@ describe('SubAgentStatus inline activity', () => {
     expect(screen.getAllByText('Delegated task')).toHaveLength(1);
     expect(screen.getByText('Delegated task').closest('details')).toBe(taskDetails);
     expect(taskDetails).toHaveAttribute('open');
+  });
+
+  it('opens the continued child transcript from the live tool round', async () => {
+    (api.getConversation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      conversation: baseConversation,
+      messages: [],
+      agent_working: true,
+      presentation_mode: 'working',
+      context_window_size: 0,
+    });
+    const continuation = { agent_id: 'child-run-2', child_id: 'agent-1', task: 'Review telescope config' };
+    const spawned = { agent_id: 'spawned-sibling', task: 'Review camera config' };
+    const state = {
+      type: 'tool_executing',
+      assistant_message: { message_id: 'assistant-1' },
+      current_tool: {
+        id: 'continue-1',
+        name: 'continue_subagent',
+        input: { _tool: 'continue_subagent', child_id: 'agent-1', after_run_id: 'agent-1', additional_turns: 15 },
+      },
+      remaining_tools: [],
+      completed_results: [],
+    };
+    const tailUnitsFor = (pending: PendingSubAgent[]) => buildRenderUnits({
+      messages: [],
+      pendingMessages: [],
+      convState: parseConversationState({ ...state, pending_sub_agents: pending }),
+      streamingHandle: null,
+    }).tailUnits;
+    expect(tailUnitsFor([spawned])).toEqual([]);
+    const [unit] = tailUnitsFor([spawned, continuation]);
+    if (unit?.kind !== 'sub_agent_status') throw new Error('Expected a live child status card');
+
+    render(<MemoryRouter><SubAgentStatus stateData={unit.state} /></MemoryRouter>);
+
+    expect(screen.queryByText(/Review camera config/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Review telescope config/));
+    await waitFor(() => expect(api.getConversation).toHaveBeenCalledWith('agent-1'));
+    expect(api.getConversation).not.toHaveBeenCalledWith('child-run-2');
+    expect(document.querySelector('[data-fragment-id="subagent-card:child-run-2"]')).not.toBeNull();
   });
 
   it('renders implicit completion as successful with its exact result', () => {
@@ -3680,6 +3724,8 @@ describe('sub-agent persistent summary', () => {
         { agent_id: 'implicit', task: 'Grace task', outcome: { type: 'implicit_completion', result: 'Grace result' } },
         { agent_id: 'failed', task: 'Failure task', outcome: { type: 'failure', error: 'Failure result' } },
         { agent_id: 'timeout', task: 'Timeout task', outcome: { type: 'timed_out' } },
+        { agent_id: 'paused', task: 'Interrupted task', outcome: { type: 'budget_exhausted', report: 'Edited the parser' } },
+        { agent_id: 'empty-pause', task: 'No report task', outcome: { type: 'budget_exhausted', report: null } },
       ],
     });
 
@@ -3691,6 +3737,9 @@ describe('sub-agent persistent summary', () => {
 
     expect(container.querySelector('.subagent-summary-stats .success')).toHaveTextContent('2');
     expect(container.querySelectorAll('.subagent-summary-stats .error')).toHaveLength(2);
+    expect(screen.getByText('2 at turn limit')).toBeInTheDocument();
+    expect(screen.getAllByText('Turn budget exhausted')).toHaveLength(2);
+    expect(screen.getByText('Edited the parser')).toBeInTheDocument();
     expect(screen.getByText('Grace result')).toBeInTheDocument();
     expect(within(container.querySelector('.subagent-item.implicit-completion') as HTMLElement).getByText('completed')).toBeInTheDocument();
     expect(container.querySelector('.subagent-item.implicit-completion .subagent-icon svg')).not.toBeNull();

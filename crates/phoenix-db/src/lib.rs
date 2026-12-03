@@ -104,6 +104,7 @@ pub use rerunnable_close::{
 mod sqlite_native_statement;
 mod sqlite_telemetry;
 mod sqlite_workload;
+mod sub_agent_continuation_receipt;
 mod sub_agent_lifecycle;
 mod sub_agent_summary;
 pub mod workflow;
@@ -11821,7 +11822,37 @@ impl Database {
         // mid-round silently drops them and rewinds the conversation to the
         // prior user turn (REQ-BED-007, F1).
         let step = startup.step("materialize_in_flight_tool_rounds");
-        let materialized = self.materialize_in_flight_tool_rounds(&now, None).await?;
+        let interrupted = self.interrupted_continued_children().await?;
+        let outcomes = interrupted
+            .iter()
+            .map(|run| Ok((run.run_id.clone(), run.outcome()?)))
+            .collect::<DbResult<StartupChildOutcomes>>()?;
+        let plans = self.plan_in_flight_tool_rounds(None, &outcomes).await?;
+        let continued_transcripts: std::collections::HashSet<_> = interrupted
+            .iter()
+            .map(|run| run.child_id.as_str())
+            .collect();
+        let (child_plans, parent_plans): (Vec<_>, Vec<_>) = plans.into_iter().partition(|plan| {
+            continued_transcripts.contains(plan.assistant.conversation_id.as_str())
+        });
+        let mut materialized = self
+            .persist_in_flight_tool_rounds(&now, child_plans)
+            .await?;
+        self.settle_interrupted_continued_children(interrupted, now)
+            .await?;
+        materialized.extend(
+            self.persist_in_flight_tool_rounds(&now, parent_plans)
+                .await?,
+        );
+        materialized.extend(self.accept_checkpointed_continuations(now).await?);
+        let continuation_parents = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT b.parent_conversation_id FROM sub_agent_runs r
+             JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+             WHERE r.predecessor_run_id IS NOT NULL AND r.parent_accepted_at_unix_micros IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        materialized.extend(continuation_parents);
         if !materialized.is_empty() {
             self.reconcile_startup_obligated_parents(&materialized)
                 .await?;
@@ -12028,10 +12059,12 @@ impl Database {
         let mut outcomes = HashMap::new();
         for agent in pending {
             let row: Option<(String, Option<String>)> = sqlx::query_as(
-                "SELECT c.state, r.terminal_cause
-                 FROM conversations c
-                 LEFT JOIN sub_agent_runs r ON r.child_conversation_id = c.id
-                 WHERE c.id = ?1",
+                "SELECT COALESCE(r.superseded_terminal_state, c.state), r.terminal_cause
+                 FROM sub_agent_runs r JOIN conversations c ON c.id = r.child_conversation_id
+                 WHERE r.run_id = ?1
+                 UNION ALL
+                 SELECT c.state, NULL FROM conversations c WHERE c.id = ?1
+                   AND NOT EXISTS(SELECT 1 FROM sub_agent_runs WHERE child_conversation_id = c.id)",
             )
             .bind(&agent.agent_id)
             .fetch_optional(&self.pool)
@@ -12056,13 +12089,251 @@ impl Database {
         Ok(outcomes)
     }
 
-    #[allow(clippy::too_many_lines)]
+    async fn interrupted_continued_children(
+        &self,
+    ) -> DbResult<Vec<InterruptedStartupContinuation>> {
+        use phoenix_core::domain::sm_event::CancelCause;
+
+        let rows = sqlx::query(
+            "SELECT r.run_id, r.child_conversation_id, r.cancellation_cause,
+                    b.origin_assistant_message_id, b.origin_tool_use_id,
+                    CASE WHEN parent.state_kind IN ('cancelling_tool', 'cancelling_sub_agents')
+                         THEN parent.state END AS cancelling_parent_state
+             FROM sub_agent_runs r
+             JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+             JOIN conversations parent ON parent.id = b.parent_conversation_id
+             WHERE r.predecessor_run_id IS NOT NULL AND r.terminal_cause IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let run_id: String = row.try_get("run_id")?;
+                let child_id = row.try_get("child_conversation_id")?;
+                let cancellation: Option<String> = row.try_get("cancellation_cause")?;
+                let cancellation = match cancellation.as_deref() {
+                    Some("cancelled") => Some(CancelCause::UserRequested),
+                    Some("timed_out") => Some(CancelCause::Timeout),
+                    None => {
+                        let parent_state: Option<String> =
+                            row.try_get("cancelling_parent_state")?;
+                        parent_state
+                            .as_deref()
+                            .map(|state| {
+                                exact_continuation_parent_cancel_cause(
+                                    state,
+                                    &run_id,
+                                    row.try_get("origin_assistant_message_id")?,
+                                    row.try_get("origin_tool_use_id")?,
+                                )
+                            })
+                            .transpose()?
+                            .flatten()
+                    }
+                    Some(other) => {
+                        return Err(DbError::Serialization(format!(
+                            "Unexpected continuation cancellation cause {other}"
+                        )))
+                    }
+                };
+                let (cause, error_kind, error) = match cancellation {
+                    Some(CancelCause::UserRequested) => (
+                        SubAgentTerminalCause::Cancelled,
+                        ErrorKind::Cancelled,
+                        "Sub-agent cancelled",
+                    ),
+                    Some(CancelCause::Timeout) => (
+                        SubAgentTerminalCause::TimedOut,
+                        ErrorKind::TimedOut,
+                        "Sub-agent timed out",
+                    ),
+                    None => (
+                        SubAgentTerminalCause::RuntimeFailure,
+                        ErrorKind::SubAgentError,
+                        "Sub-agent interrupted by server restart",
+                    ),
+                };
+                Ok(InterruptedStartupContinuation {
+                    run_id,
+                    child_id,
+                    cause,
+                    state: ConvState::Failed {
+                        error: error.into(),
+                        error_kind,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    async fn settle_interrupted_continued_children(
+        &self,
+        interrupted: Vec<InterruptedStartupContinuation>,
+        now: DateTime<Utc>,
+    ) -> DbResult<()> {
+        for run in interrupted {
+            match self
+                .update_child_state_and_record_sub_agent_terminal(
+                    &run.run_id,
+                    &run.state,
+                    now,
+                    run.cause,
+                    now,
+                )
+                .await
+            {
+                workflow::LocalAuthorityResult::DurableFactEstablished(result) => result?,
+                workflow::LocalAuthorityResult::DurableFactUnclassified => {
+                    return Err(DbError::Serialization(format!(
+                        "Interrupted continuation {} could not be classified",
+                        run.run_id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn startup_continuations_for_round(
+        &self,
+        parent_id: &str,
+        assistant_message_id: &str,
+        interrupted: &StartupChildOutcomes,
+    ) -> DbResult<Vec<StartupContinuedChildResult>> {
+        let jobs = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT r.run_id, r.child_conversation_id, b.origin_tool_use_id
+             FROM sub_agent_runs r JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+             WHERE b.parent_conversation_id = ?1 AND b.origin_assistant_message_id = ?2
+               AND r.predecessor_run_id IS NOT NULL",
+        )
+        .bind(parent_id)
+        .bind(assistant_message_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut results = Vec::with_capacity(jobs.len());
+        for (run_id, child_id, tool_use_id) in jobs {
+            let outcome = if let Some(outcome) = interrupted.get(&run_id) {
+                outcome.clone()
+            } else {
+                self.sub_agent_terminal_outcome_for_run(&run_id)
+                    .await?
+                    .ok_or_else(|| {
+                        DbError::Serialization(format!(
+                            "Recovered continuation {run_id} lacks an outcome"
+                        ))
+                    })?
+            };
+            let result = phoenix_core::domain::sub_agent_result::continued_child_result(
+                tool_use_id,
+                &child_id,
+                &run_id,
+                &outcome,
+            );
+            results.push(StartupContinuedChildResult { run_id, result });
+        }
+        Ok(results)
+    }
+
+    async fn accept_checkpointed_continuations(
+        &self,
+        now: DateTime<Utc>,
+    ) -> DbResult<std::collections::HashSet<String>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let pending = sqlx::query(
+            "SELECT r.run_id, r.child_conversation_id, r.terminal_cause,
+                    COALESCE(r.superseded_terminal_state, child.state) AS child_state,
+                    parent.id AS parent_id, b.origin_assistant_message_id, b.origin_tool_use_id
+             FROM sub_agent_runs r
+             JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+             JOIN conversations child ON child.id = r.child_conversation_id
+             JOIN conversations parent ON parent.id = b.parent_conversation_id
+             WHERE r.predecessor_run_id IS NOT NULL AND r.terminal_cause IS NOT NULL
+               AND r.parent_accepted_at_unix_micros IS NULL
+               AND parent.state_kind NOT IN ('tool_executing', 'cancelling_tool',
+                                             'awaiting_sub_agents', 'cancelling_sub_agents')",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut accepted_parents = std::collections::HashSet::new();
+        for row in pending {
+            let run_id: String = row.try_get("run_id")?;
+            let parent_id: String = row.try_get("parent_id")?;
+            let child_state = serde_json::from_str(row.try_get("child_state")?)
+                .map_err(|error| DbError::Serialization(error.to_string()))?;
+            let outcome = sub_agent_lifecycle::terminal_sub_agent_outcome(
+                child_state,
+                Some(SubAgentTerminalCause::from_db_str(
+                    row.try_get("terminal_cause")?,
+                )?),
+            )
+            .ok_or_else(|| {
+                DbError::Serialization(format!(
+                    "Checkpointed continuation {run_id} lacks an outcome"
+                ))
+            })?;
+            let tool_use_id: String = row.try_get("origin_tool_use_id")?;
+            let assistant_id: String = row.try_get("origin_assistant_message_id")?;
+            let result = phoenix_core::domain::sub_agent_result::continued_child_result(
+                tool_use_id.clone(),
+                row.try_get("child_conversation_id")?,
+                &run_id,
+                &outcome,
+            );
+            let message_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
+                &assistant_id,
+                &tool_use_id,
+            );
+            let content = MessageContent::Tool(tool_result_transcript_content(&result))
+                .to_stored_json()
+                .to_string();
+            let display_data = result.display_data().map(serde_json::Value::to_string);
+            let accepted = sqlx::query(
+                "UPDATE sub_agent_runs SET parent_accepted_at_unix_micros = ?1
+                 WHERE run_id = ?2 AND parent_accepted_at_unix_micros IS NULL
+                   AND EXISTS(
+                       SELECT 1 FROM messages result
+                       JOIN messages assistant ON assistant.conversation_id = result.conversation_id
+                         AND assistant.message_id = ?6 AND assistant.message_type = 'agent'
+                         AND assistant.sequence_id < result.sequence_id
+                       WHERE result.conversation_id = ?3 AND result.message_id = ?4
+                         AND result.message_type = 'tool' AND result.content = ?5 AND result.display_data IS ?7
+                   )",
+            )
+            .bind(now.timestamp_micros())
+            .bind(run_id)
+            .bind(&parent_id)
+            .bind(message_id)
+            .bind(content)
+            .bind(assistant_id)
+            .bind(display_data)
+            .execute(&mut *tx)
+            .await?;
+            if accepted.rows_affected() == 1 {
+                accepted_parents.insert(parent_id);
+            }
+        }
+        tx.commit().await?;
+        Ok(accepted_parents)
+    }
+
     async fn materialize_in_flight_tool_rounds(
         &self,
         now: &DateTime<Utc>,
         only_conversations: Option<&std::collections::HashSet<String>>,
     ) -> DbResult<std::collections::HashSet<String>> {
-        use phoenix_core::domain::sm_state::{ConvState, SubAgentOutcome};
+        let plans = self
+            .plan_in_flight_tool_rounds(only_conversations, &StartupChildOutcomes::new())
+            .await?;
+        self.persist_in_flight_tool_rounds(now, plans).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn plan_in_flight_tool_rounds(
+        &self,
+        only_conversations: Option<&std::collections::HashSet<String>>,
+        interrupted: &StartupChildOutcomes,
+    ) -> DbResult<Vec<RestartToolRoundPlan>> {
+        use phoenix_core::domain::sm_state::ConvState;
 
         // Both `tool_executing` and `cancelling_tool` rows carry an
         // un-persisted assistant turn (the cancel snapshots the in-flight round
@@ -12115,7 +12386,7 @@ impl Database {
                 assistant_message,
                 completed_results,
                 interrupted_tool_ids,
-                pending_sub_agents,
+                mut pending_sub_agents,
             }) = normalize_in_flight_round(state)
             else {
                 return Err(DbError::Serialization(format!(
@@ -12127,6 +12398,27 @@ impl Database {
             // its child conversation row) while the parent only buffered the
             // result in memory. Read those real outcomes so a finished sub-agent
             // is fanned in as success/failure rather than "interrupted".
+            let continuations = self
+                .startup_continuations_for_round(
+                    &conv_id,
+                    &assistant_message.message_id,
+                    interrupted,
+                )
+                .await?;
+            if !continuations.is_empty() {
+                validate_tool_round_ids(
+                    assistant_tool_use_ids(&assistant_message),
+                    completed_results.iter().map(|result| result.tool_use_id.as_str())
+                        .chain(interrupted_tool_ids.iter().map(String::as_str)),
+                ).map_err(|error| DbError::Serialization(format!(
+                    "cannot recover in-flight tool round for {conv_id}; persisted state retained: {error}"
+                )))?;
+            }
+            pending_sub_agents.retain(|agent| {
+                !continuations
+                    .iter()
+                    .any(|continued| continued.run_id == agent.agent_id)
+            });
             let sub_agent_outcomes = self
                 .resolve_pending_sub_agent_outcomes(&pending_sub_agents)
                 .await?;
@@ -12142,8 +12434,24 @@ impl Database {
                 None => self.next_sequence_id(&conv_id).await?,
             };
             let mut completed_results = completed_results;
+            completed_results.retain(|completed| {
+                !continuations
+                    .iter()
+                    .any(|continued| continued.result.tool_use_id == completed.tool_use_id)
+            });
+            completed_results.extend(
+                continuations
+                    .iter()
+                    .map(|continued| continued.result.clone()),
+            );
             let mut unfinished = Vec::new();
             for tool_id in interrupted_tool_ids {
+                if continuations
+                    .iter()
+                    .any(|continued| continued.result.tool_use_id == tool_id)
+                {
+                    continue;
+                }
                 let is_svg = assistant_message.tool_uses().iter().any(|block| {
                     matches!(block, phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, name, .. }
                         if id == &tool_id && name == "present_svg")
@@ -12187,9 +12495,24 @@ impl Database {
                 results: tool_msgs,
                 pending_sub_agents,
                 sub_agent_outcomes,
+                accepted_continuations: continuations
+                    .into_iter()
+                    .map(|continued| continued.run_id)
+                    .collect(),
                 completed_count: completed_results.len(),
             });
         }
+
+        Ok(plans)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn persist_in_flight_tool_rounds(
+        &self,
+        now: &DateTime<Utc>,
+        plans: Vec<RestartToolRoundPlan>,
+    ) -> DbResult<std::collections::HashSet<String>> {
+        use phoenix_core::domain::sm_state::SubAgentOutcome;
 
         let mut materialized = std::collections::HashSet::new();
         for RestartToolRoundPlan {
@@ -12197,6 +12520,7 @@ impl Database {
             results: tool_msgs,
             pending_sub_agents,
             sub_agent_outcomes,
+            accepted_continuations,
             completed_count,
         } in plans
         {
@@ -12211,6 +12535,17 @@ impl Database {
             for message in &tool_msgs {
                 insert_message_tx(&mut tx, message).await?;
             }
+            for run_id in accepted_continuations {
+                sqlx::query(
+                    "UPDATE sub_agent_runs SET parent_accepted_at_unix_micros =
+                         COALESCE(parent_accepted_at_unix_micros, ?2)
+                     WHERE run_id = ?1 AND terminal_at_unix_micros IS NOT NULL",
+                )
+                .bind(run_id)
+                .bind(now.timestamp_micros())
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
                 .bind(now.to_rfc3339())
                 .bind(&conv_id)
@@ -12223,6 +12558,7 @@ impl Database {
                         .map_or("runtime_failure", |outcome| match outcome {
                             SubAgentOutcome::Success { .. } => "submit_result",
                             SubAgentOutcome::ImplicitCompletion { .. } => "implicit_completion",
+                            SubAgentOutcome::BudgetExhausted { .. } => "budget_exhausted",
                             SubAgentOutcome::TimedOut => "timed_out",
                             SubAgentOutcome::Failure { error_kind, .. } => match error_kind {
                                 ErrorKind::Cancelled => "cancelled",
@@ -12266,7 +12602,7 @@ impl Database {
                      SET terminal_cause = COALESCE(terminal_cause, ?2),
                          terminal_at_unix_micros = COALESCE(terminal_at_unix_micros, ?3),
                          parent_accepted_at_unix_micros = COALESCE(parent_accepted_at_unix_micros, ?3)
-                     WHERE child_conversation_id = ?1",
+                     WHERE run_id = ?1",
                 )
                 .bind(&agent.agent_id)
                 .bind(cause)
@@ -12305,8 +12641,85 @@ impl Database {
         action: StartupParentAction,
         now: DateTime<Utc>,
     ) -> DbResult<()> {
-        let (content, display_data) = build_sub_agent_fan_in(results);
         let mut tx = self.pool.begin().await?;
+        let mut spawn_results = Vec::new();
+        let mut continuation_tools = std::collections::HashSet::new();
+        for result in results {
+            let origin = sqlx::query_as::<_, (String, String, String, String, String)>(
+                "SELECT b.origin_assistant_message_id, b.origin_tool_use_id, r.child_conversation_id,
+                        COALESCE(r.superseded_terminal_state, c.state), r.terminal_cause
+                 FROM sub_agent_runs r JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+                 JOIN conversations c ON c.id = r.child_conversation_id
+                 WHERE r.run_id = ?1 AND b.parent_conversation_id = ?2 AND r.predecessor_run_id IS NOT NULL",
+            )
+            .bind(&result.agent_id)
+            .bind(conversation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((assistant_id, tool_use_id, child_id, child_state, terminal_cause)) = origin
+            else {
+                spawn_results.push(result.clone());
+                continue;
+            };
+            let child_state = serde_json::from_str(&child_state)
+                .map_err(|error| DbError::Serialization(error.to_string()))?;
+            let outcome = sub_agent_lifecycle::terminal_sub_agent_outcome(
+                child_state,
+                Some(SubAgentTerminalCause::from_db_str(&terminal_cause)?),
+            )
+            .ok_or_else(|| {
+                DbError::Serialization(format!(
+                    "Recovered continuation {} lacks an outcome",
+                    result.agent_id
+                ))
+            })?;
+            let message_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
+                &assistant_id,
+                &tool_use_id,
+            );
+            let tool_result = phoenix_core::domain::sub_agent_result::continued_child_result(
+                tool_use_id.clone(),
+                &child_id,
+                &result.agent_id,
+                &outcome,
+            );
+            let content = serde_json::to_string(
+                &MessageContent::Tool(tool_result_transcript_content(&tool_result))
+                    .to_stored_json(),
+            )
+            .map_err(|error| DbError::Serialization(error.to_string()))?;
+            let display = tool_result
+                .display_data()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|error| DbError::Serialization(error.to_string()))?;
+            let message = sqlx::query(
+                "UPDATE messages SET content = ?3, display_data = ?4
+                 WHERE conversation_id = ?1 AND message_id = ?2 AND message_type = 'tool'
+                 RETURNING message_id, conversation_id, sequence_id, message_type, content, display_data,
+                    usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id,
+                    origin_subscription_event_id, origin_source_instance_id, origin_source_message_id,
+                    origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id",
+            )
+            .bind(conversation_id)
+            .bind(&message_id)
+            .bind(content)
+            .bind(display)
+            .try_map(parse_message_row)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| DbError::MessageNotFound(message_id))?;
+            retrieval::fts_upsert_conn(
+                &mut tx,
+                &message,
+                retrieval::FtsObservation::ParentTransaction(
+                    sqlite_telemetry::ParentSqliteObserver::UninstrumentedNested,
+                ),
+            )
+            .await?;
+            continuation_tools.insert(tool_use_id);
+        }
+        let (content, display_data) = build_sub_agent_fan_in(&spawn_results);
         let observed_state: String =
             sqlx::query_scalar("SELECT state FROM conversations WHERE id = ?1")
                 .bind(conversation_id)
@@ -12350,7 +12763,9 @@ impl Database {
                 "parent {conversation_id} has unrecognized state fields during recovered fan-in"
             )));
         }
-        if let Some(tool_id) = spawn_tool_id {
+        if let Some(tool_id) =
+            spawn_tool_id.filter(|tool_id| !continuation_tools.contains(*tool_id))
+        {
             let messages = sqlx::query(
                 "SELECT message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id
                  FROM messages WHERE conversation_id = ?1 AND message_type = 'tool'",
@@ -12405,7 +12820,7 @@ impl Database {
                 ),
             )
             .await?;
-        } else {
+        } else if !spawn_results.is_empty() || continuation_tools.is_empty() {
             let sequence_id: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(MAX(sequence_id), 0) + 1
                  FROM messages WHERE conversation_id = ?1",
@@ -12414,7 +12829,7 @@ impl Database {
             .fetch_one(&mut *tx)
             .await?;
             let mut identity = sha2::Sha256::new();
-            for result in results {
+            for result in &spawn_results {
                 identity.update(result.agent_id.as_bytes());
                 identity.update([0]);
             }
@@ -12466,6 +12881,7 @@ impl Database {
             let cause = match &result.outcome {
                 SubAgentOutcome::Success { .. } => "submit_result",
                 SubAgentOutcome::ImplicitCompletion { .. } => "implicit_completion",
+                SubAgentOutcome::BudgetExhausted { .. } => "budget_exhausted",
                 SubAgentOutcome::TimedOut => "timed_out",
                 SubAgentOutcome::Failure { error_kind, .. } => match error_kind {
                     ErrorKind::Cancelled => "cancelled",
@@ -12493,7 +12909,7 @@ impl Database {
                  SET terminal_cause = COALESCE(terminal_cause, ?2),
                      terminal_at_unix_micros = COALESCE(terminal_at_unix_micros, ?3),
                      parent_accepted_at_unix_micros = COALESCE(parent_accepted_at_unix_micros, ?3)
-                 WHERE child_conversation_id = ?1",
+                 WHERE run_id = ?1",
             )
             .bind(&result.agent_id)
             .bind(cause)
@@ -12766,6 +13182,7 @@ impl Database {
                         (_, outcome) => outcome,
                     };
                     completed_results.push(phoenix_core::domain::sm_state::SubAgentResult {
+                        child_id: agent.child_id,
                         agent_id: agent.agent_id,
                         task: agent.task,
                         outcome,
@@ -12900,11 +13317,14 @@ impl Database {
     async fn orphan_tool_repair_targets(&self) -> DbResult<Vec<OrphanToolRepairTarget>> {
         sqlx::query_as(
             "SELECT c.id,
-                    CASE WHEN r.terminal_cause IN ('submit_result', 'submit_error')
+                    CASE WHEN r.terminal_cause IN (
+                        'submit_result', 'submit_error', 'turn_limit', 'budget_exhausted'
+                    )
                         THEN c.state END,
                     r.terminal_cause, r.terminal_at_unix_micros
              FROM conversations AS c
              LEFT JOIN sub_agent_runs AS r ON r.child_conversation_id = c.id
+                 AND r.superseded_terminal_state IS NULL
              WHERE c.state_kind NOT IN
                  ('context_exhausted', 'handed_off', 'terminal',
                   'awaiting_continuation', 'recoverable_continuation_failure',
@@ -15454,13 +15874,73 @@ struct NormalizedRound {
     pending_sub_agents: Vec<phoenix_core::domain::sm_state::PendingSubAgent>,
 }
 
+fn exact_continuation_parent_cancel_cause(
+    state: &str,
+    run_id: &str,
+    assistant_message_id: &str,
+    tool_use_id: &str,
+) -> DbResult<Option<phoenix_core::domain::sm_event::CancelCause>> {
+    let state: ConvState =
+        serde_json::from_str(state).map_err(|error| DbError::Serialization(error.to_string()))?;
+    if let ConvState::CancellingTool {
+        tool_use_id: cancelling_tool,
+        assistant_message,
+        pending_sub_agents,
+        cause,
+        ..
+    } = state
+    {
+        return Ok(((assistant_message.message_id == assistant_message_id
+            && cancelling_tool == tool_use_id)
+            || pending_sub_agents
+                .iter()
+                .any(|pending| pending.agent_id == run_id))
+        .then_some(cause));
+    }
+    if let ConvState::CancellingSubAgents { pending, cause, .. } = state {
+        return Ok(pending
+            .iter()
+            .any(|pending| pending.agent_id == run_id)
+            .then_some(cause));
+    }
+    Ok(None)
+}
+
+type StartupChildOutcomes =
+    std::collections::HashMap<String, phoenix_core::domain::sm_state::SubAgentOutcome>;
+
+struct InterruptedStartupContinuation {
+    run_id: String,
+    child_id: String,
+    cause: SubAgentTerminalCause,
+    state: ConvState,
+}
+
+impl InterruptedStartupContinuation {
+    fn outcome(&self) -> DbResult<phoenix_core::domain::sm_state::SubAgentOutcome> {
+        sub_agent_lifecycle::terminal_sub_agent_outcome(self.state.clone(), Some(self.cause))
+            .ok_or_else(|| {
+                DbError::Serialization(format!(
+                    "Continued run {} has no interruption outcome",
+                    self.run_id
+                ))
+            })
+    }
+}
+
 struct RestartToolRoundPlan {
     assistant: Message,
     results: Vec<Message>,
     pending_sub_agents: Vec<phoenix_core::domain::sm_state::PendingSubAgent>,
     sub_agent_outcomes:
         std::collections::HashMap<String, phoenix_core::domain::sm_state::SubAgentOutcome>,
+    accepted_continuations: Vec<String>,
     completed_count: usize,
+}
+
+struct StartupContinuedChildResult {
+    run_id: String,
+    result: ToolResult,
 }
 
 fn recovered_finalized_results(
@@ -15636,6 +16116,7 @@ fn synthesize_spawn_fan_ins(
                 agents
                     .iter()
                     .map(|a| phoenix_core::domain::sm_state::SubAgentResult {
+                        child_id: a.child_id.clone(),
                         agent_id: a.agent_id.clone(),
                         task: a.task.clone(),
                         // The child conversation's real terminal outcome if it
@@ -15671,14 +16152,23 @@ fn build_sub_agent_fan_in(
         .iter()
         .map(|r| {
             let outcome = match &r.outcome {
-                SubAgentOutcome::Success { result }
-                | SubAgentOutcome::ImplicitCompletion { result } => format!("Result: {result}"),
+                SubAgentOutcome::Success { result } => format!("Completed: {result}"),
+                SubAgentOutcome::ImplicitCompletion { result } => {
+                    format!("Completed implicitly: {result}")
+                }
+                SubAgentOutcome::BudgetExhausted { report } => report.as_deref().map_or_else(
+                    || "Turn budget exhausted. No progress report was submitted.".into(),
+                    |report| format!("Turn budget exhausted. {report}"),
+                ),
                 SubAgentOutcome::Failure { error, .. } => format!("Failed: {error}"),
                 SubAgentOutcome::TimedOut => {
                     "Timed out: sub-agent exceeded its time limit".to_string()
                 }
             };
-            format!("Task: \"{}\"\n{outcome}", r.task)
+            format!(
+                "Task: \"{}\"\n{outcome}\nChild: {}\nRun: {}",
+                r.task, r.agent_id, r.agent_id
+            )
         })
         .collect::<Vec<_>>()
         .join("\n\n");
@@ -15789,7 +16279,7 @@ fn sub_agent_submission<'a>(
     terminal_cause: &str,
 ) -> Option<(&'a str, String, &'static str)> {
     use phoenix_core::domain::llm_types::ContentBlock;
-    use phoenix_core::domain::sm_state::{SubmitErrorInput, SubmitResultInput};
+    use phoenix_core::domain::sm_state::{SubmitErrorInput, SubmitPartialInput, SubmitResultInput};
 
     let state: ConvState = serde_json::from_str(terminal_state).ok()?;
     let cause = SubAgentTerminalCause::from_db_str(terminal_cause).ok()?;
@@ -15825,9 +16315,48 @@ fn sub_agent_submission<'a>(
         {
             "Sub-agent error report recorded."
         }
+        (
+            SubAgentTerminalCause::TurnLimit | SubAgentTerminalCause::BudgetExhausted,
+            ConvState::Failed {
+                error,
+                error_kind: ErrorKind::TurnLimitExhausted,
+            },
+            "submit_partial",
+        ) if serde_json::from_value::<SubmitPartialInput>(input.clone())
+            .is_ok_and(|submitted| submitted.report() == error.as_str()) =>
+        {
+            "Sub-agent progress report recorded."
+        }
         _ => return None,
     };
     Some((message_id, id.clone(), receipt))
+}
+
+fn assistant_tool_use_ids(
+    assistant_message: &phoenix_core::domain::sm_state::AssistantMessage,
+) -> impl Iterator<Item = &str> {
+    assistant_message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+            phoenix_core::domain::llm_types::ContentBlock::Text { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::Image { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::ToolResult { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::ServerToolUse { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::ToolSearchToolResult { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::WebSearchToolResult { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::WebFetchToolResult { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::CodeExecutionToolResult { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::BashCodeExecutionToolResult {
+                ..
+            }
+            | phoenix_core::domain::llm_types::ContentBlock::TextEditorCodeExecutionToolResult {
+                ..
+            }
+            | phoenix_core::domain::llm_types::ContentBlock::McpToolUse { .. }
+            | phoenix_core::domain::llm_types::ContentBlock::McpToolResult { .. } => None,
+        })
 }
 
 /// Build the materialized message rows for an in-flight tool round recovered
@@ -15882,27 +16411,10 @@ fn build_materialized_tool_round(
         ))
     }));
     validate_tool_round_ids(
-        assistant_message
-            .tool_uses()
+        assistant_tool_use_ids(assistant_message),
+        results
             .iter()
-            .filter_map(|block| match block {
-                phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, .. } => {
-                    Some(id.as_str())
-                }
-                phoenix_core::domain::llm_types::ContentBlock::Text { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::Image { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::ToolResult { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::ServerToolUse { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::ToolSearchToolResult { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::WebSearchToolResult { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::WebFetchToolResult { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::CodeExecutionToolResult { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::BashCodeExecutionToolResult { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::TextEditorCodeExecutionToolResult { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::McpToolUse { .. }
-                | phoenix_core::domain::llm_types::ContentBlock::McpToolResult { .. } => None,
-            }),
-        results.iter().map(|result| result.result().tool_use_id.as_str()),
+            .map(|result| result.result().tool_use_id.as_str()),
     )?;
     results.sort_by_key(|result| {
         assistant_message.content.iter().position(|block| {
@@ -26281,11 +26793,13 @@ mod tests {
             completed_results: vec![ToolResult::success("tool-1".to_string(), placeholder).into()],
             pending_sub_agents: vec![
                 PendingSubAgent {
+                    child_id: None,
                     agent_id: agent_a.to_string(),
                     task: "investigate the parser".to_string(),
                     mode: SubAgentMode::Explore,
                 },
                 PendingSubAgent {
+                    child_id: None,
                     agent_id: agent_b.to_string(),
                     task: "audit the lexer".to_string(),
                     mode: SubAgentMode::Explore,
@@ -26472,6 +26986,7 @@ mod tests {
                 )
                 .into()],
                 pending_sub_agents: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: child_id.to_string(),
                     task: "audit".to_string(),
                     mode: SubAgentMode::Explore,
@@ -26795,6 +27310,7 @@ mod tests {
             .await
             .unwrap();
             pending.push(PendingSubAgent {
+                child_id: None,
                 agent_id: child_id.to_string(),
                 task: child_id.to_string(),
                 mode: SubAgentMode::Explore,
@@ -26892,11 +27408,13 @@ mod tests {
             &ConvState::AwaitingSubAgents {
                 pending: vec![
                     PendingSubAgent {
+                        child_id: None,
                         agent_id: done_id.to_string(),
                         task: "done".to_string(),
                         mode: SubAgentMode::Explore,
                     },
                     PendingSubAgent {
+                        child_id: None,
                         agent_id: live_id.to_string(),
                         task: "live".to_string(),
                         mode: SubAgentMode::Explore,
@@ -26984,6 +27502,7 @@ mod tests {
             db.persist_startup_sub_agent_fan_in(
                 parent_id,
                 &[SubAgentResult {
+                    child_id: None,
                     agent_id: agent_id.to_string(),
                     task: agent_id.to_string(),
                     outcome: SubAgentOutcome::Success {
@@ -27036,6 +27555,7 @@ mod tests {
             parent_id,
             &ConvState::AwaitingSubAgents {
                 pending: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: child_id.to_string(),
                     task: "unreadable".to_string(),
                     mode: SubAgentMode::Explore,
@@ -27130,6 +27650,7 @@ mod tests {
                 &parent_id,
                 &ConvState::CancellingSubAgents {
                     pending: vec![PendingSubAgent {
+                        child_id: None,
                         agent_id: child_id.clone(),
                         task: "cancel".to_string(),
                         mode: SubAgentMode::Explore,
@@ -27566,11 +28087,13 @@ mod tests {
             completed_results: vec![ToolResult::success("sp".to_string(), placeholder).into()],
             pending_sub_agents: vec![
                 PendingSubAgent {
+                    child_id: None,
                     agent_id: done_agent.to_string(),
                     task: "investigate the parser".to_string(),
                     mode: SubAgentMode::Explore,
                 },
                 PendingSubAgent {
+                    child_id: None,
                     agent_id: running_agent.to_string(),
                     task: "audit the lexer".to_string(),
                     mode: SubAgentMode::Explore,

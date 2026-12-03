@@ -85,6 +85,7 @@ impl ClearedOrdinaryCall {
 pub(super) enum PreparedTool {
     Result(Box<Event>),
     Native(super::super::agent_execution::SpawnCatalog),
+    ContinueSubagent,
     Ordinary(Box<ClearedOrdinaryCall>),
 }
 
@@ -414,6 +415,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 self.spawn_catalog = Some(catalog);
                 self.start_selected_spawn_agents_tool(current)
             }
+            PreparedTool::ContinueSubagent => self.start_selected_continue_subagent_tool(current),
             PreparedTool::Ordinary(cleared) => {
                 let mut admitted = self.admit_authoritative_effect()?;
                 self.launch_cleared_tool(current, *cleared, &mut admitted);
@@ -517,6 +519,20 @@ async fn prepare_selected_tool<S: Storage, T: ToolExecutor>(
             PreparedOrdinaryTool::Result(unavailable(
                 tool,
                 "spawn_agents no longer matches the originating request policy",
+            ))
+            .into()
+        });
+    }
+    if tool.name() == "continue_subagent" {
+        let advertised = executor.definitions().await.into_iter().any(|definition| {
+            definition.name == "continue_subagent" && definition.input_schema == schema
+        });
+        return Ok(if advertised {
+            PreparedTool::ContinueSubagent
+        } else {
+            PreparedOrdinaryTool::Result(unavailable(
+                tool,
+                "continue_subagent no longer matches the originating request policy",
             ))
             .into()
         });

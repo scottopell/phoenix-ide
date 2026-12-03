@@ -2023,6 +2023,7 @@ mod tests {
                 "read_file",
                 "bash",
                 "submit_result",
+                "submit_partial",
                 "submit_error",
             ]
             .into_iter()
@@ -3473,6 +3474,7 @@ mod tests {
             vec![
                 "think",
                 "spawn_agents",
+                "continue_subagent",
                 "search_conversations",
                 "read_conversation",
                 "query_database",

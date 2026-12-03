@@ -322,6 +322,7 @@ export function parseConversationState(raw: unknown): ConversationState {
         type: 'tool_executing',
         current_tool: obj['current_tool'] as ToolCall,
         remaining_tools: (obj['remaining_tools'] as ToolCall[]) ?? [],
+        pending_sub_agents: obj['pending_sub_agents'] as PendingSubAgent[] | undefined,
         assistant_message: obj['assistant_message'] as { message_id: string } | undefined,
         completed_results: obj['completed_results'] as import('./api').ToolRoundState['completed_results'],
       };

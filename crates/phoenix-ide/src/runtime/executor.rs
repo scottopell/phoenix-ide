@@ -1266,6 +1266,20 @@ mod grace_response_admission_tests {
     }
 
     #[test]
+    fn rejects_blank_partial_before_the_tool_call_can_enter_the_transcript() {
+        for report in ["", "   \n\t", "\u{a0}"] {
+            let input = serde_json::json!({ "report": report });
+            let call = tool_call(ToolInput::from_name_and_value(
+                "submit_partial",
+                input.clone(),
+            ));
+            assert!(matches!(call.input, ToolInput::Malformed { .. }));
+            let block = ContentBlock::tool_use(&call.id, "submit_partial", input);
+            assert!(!grace_response_can_enter_reducer(&[block], &[call]));
+        }
+    }
+
+    #[test]
     fn rejects_server_tool_blocks_without_phoenix_tool_calls() {
         assert!(!grace_response_can_enter_reducer(
             &[ContentBlock::ServerToolUse {
@@ -2016,14 +2030,25 @@ fn render_sub_agent_summary(results: &[SubAgentResult]) -> String {
         .iter()
         .map(|r| {
             let outcome = match &r.outcome {
-                SubAgentOutcome::Success { result }
-                | SubAgentOutcome::ImplicitCompletion { result } => format!("Result: {result}"),
+                SubAgentOutcome::Success { result } => format!("Completed: {result}"),
+                SubAgentOutcome::ImplicitCompletion { result } => {
+                    format!("Completed implicitly: {result}")
+                }
                 SubAgentOutcome::Failure { error, .. } => format!("Failed: {error}"),
+                SubAgentOutcome::BudgetExhausted { report } => {
+                    let report = report
+                        .as_deref()
+                        .unwrap_or("No progress report was submitted.");
+                    format!("Turn budget exhausted. {report}")
+                }
                 SubAgentOutcome::TimedOut => {
                     "Timed out: sub-agent exceeded its time limit".to_string()
                 }
             };
-            format!("Task: \"{}\"\n{outcome}", r.task)
+            format!(
+                "Task: \"{}\"\nChild: {}\nRun: {}\n{outcome}",
+                r.task, r.agent_id, r.agent_id
+            )
         })
         .collect::<Vec<_>>()
         .join("\n\n");
@@ -2086,10 +2111,18 @@ impl LlmToolSurface {
         tools: Vec<phoenix_llm::ToolDefinition>,
     ) -> Vec<phoenix_llm::ToolDefinition> {
         match self {
-            Self::Full => tools,
+            Self::Full => tools
+                .into_iter()
+                .filter(|tool| tool.name != "submit_partial")
+                .collect(),
             Self::SubAgentTerminal => tools
                 .into_iter()
-                .filter(|tool| matches!(tool.name.as_str(), "submit_result" | "submit_error"))
+                .filter(|tool| {
+                    matches!(
+                        tool.name.as_str(),
+                        "submit_result" | "submit_partial" | "submit_error"
+                    )
+                })
                 .collect(),
         }
     }
@@ -2344,6 +2377,9 @@ fn sub_agent_terminal_cause(outcome: &SubAgentOutcome) -> phoenix_db::SubAgentTe
         SubAgentOutcome::ImplicitCompletion { .. } => {
             phoenix_db::SubAgentTerminalCause::ImplicitCompletion
         }
+        SubAgentOutcome::BudgetExhausted { .. } => {
+            phoenix_db::SubAgentTerminalCause::BudgetExhausted
+        }
         SubAgentOutcome::TimedOut => phoenix_db::SubAgentTerminalCause::TimedOut,
         SubAgentOutcome::Failure { error_kind, .. } => match error_kind {
             crate::db::ErrorKind::Cancelled => phoenix_db::SubAgentTerminalCause::Cancelled,
@@ -2592,7 +2628,7 @@ where
     terminal_effect_admission_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// Count of active Work-mode sub-agents for one-writer constraint (REQ-PROJ-008)
     /// LLM turn counter for sub-agents (REQ-PROJ-008 max turns enforcement)
-    llm_turn_count: u32,
+    llm_turn_count: u64,
     ordinary_turn_context: Option<OrdinaryTurnContext>,
     /// Whether this sub-agent has been given its grace turn (one extra LLM turn to produce a terminal outcome)
     grace_turn_granted: bool,
@@ -4105,7 +4141,7 @@ where
             {
                 tracing::debug!(
                     conv_id = %self.context.conversation_id,
-                    "Grace-turn response produced neither terminal tool nor text-only implicit completion; failing turn-limit path"
+                    "Grace request ended without a usable progress report or terminal submission"
                 );
                 return self
                     .process_event(Event::GraceTurnExhausted { result: None })
@@ -4436,8 +4472,10 @@ where
         }
 
         // Check if this is a SubAgentResult that needs buffering
-        if let Event::SubAgentResult { .. } = &event {
-            if !self.can_handle_sub_agent_result() {
+        if let Event::SubAgentResult { agent_id, .. } = &event {
+            if !self.can_handle_sub_agent_result()
+                && self.selected_continued_run().as_deref() != Some(agent_id.as_str())
+            {
                 tracing::debug!("Buffering SubAgentResult, parent not in AwaitingSubAgents");
                 self.sub_agent_result_buffer.push(event);
                 return Ok(());
@@ -4546,6 +4584,12 @@ where
                 self.terminal_transition_retry = None;
             }
             self.classify_active_direct_turn_terminal(&terminal_event, &result.new_state);
+            if let Some(run_id) = accepted_sub_agent.as_deref().filter(|run_id| {
+                self.context.is_coordinator
+                    && self.selected_continued_run().as_deref() == Some(*run_id)
+            }) {
+                super::retire_inline_child_bash_controller(&self.bash_handles, run_id).await;
+            }
             self.pending_sub_agent_acceptance
                 .clone_from(&accepted_sub_agent);
             let ordinary_input_id = match &terminal_event {
@@ -4642,6 +4686,13 @@ where
     /// `sub_agent_round_gen` tags the entering round for observability in the
     /// discard log; correctness comes from the pending-set membership test.
     fn drain_buffer_for_round(&mut self) -> Vec<Event> {
+        if let Some(run_id) = self.selected_continued_run() {
+            let (matched, other) = std::mem::take(&mut self.sub_agent_result_buffer)
+                .into_iter()
+                .partition(|event| matches!(event, Event::SubAgentResult { agent_id, .. } if agent_id == &run_id));
+            self.sub_agent_result_buffer = other;
+            return matched;
+        }
         self.sub_agent_round_gen = self.sub_agent_round_gen.wrapping_add(1);
         let round_gen = self.sub_agent_round_gen;
         let round_pending: std::collections::HashSet<&str> = match &self.state {
@@ -5063,7 +5114,7 @@ where
         );
 
         // Drain buffer when entering AwaitingSubAgents.
-        if entering_awaiting {
+        if entering_awaiting || self.selected_continued_run().is_some() {
             generated_events.extend(self.drain_buffer_for_round());
         }
 
@@ -5849,7 +5900,7 @@ where
         let recorded = self
             .storage
             .update_state_and_record_sub_agent_terminal(
-                &self.context.conversation_id,
+                self.context.sub_agent_run_id(),
                 &self.state,
                 self.state_updated_at,
                 cause,
@@ -5890,6 +5941,55 @@ where
         Ok(())
     }
 
+    async fn accept_continued_child(&mut self, run_id: &str) -> Result<(), String> {
+        use phoenix_db::workflow::LocalAuthorityResult;
+        match self
+            .storage
+            .accept_held_continued_child_result(
+                &self.context.conversation_id,
+                &self.state,
+                self.state_updated_at,
+                run_id,
+                Utc::now(),
+            )
+            .await
+        {
+            LocalAuthorityResult::DurableFactEstablished(result) => result?,
+            LocalAuthorityResult::DurableFactUnclassified => {
+                self.fatal_local_authority_fence
+                    .close("continued_child_result");
+                return Err("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: continuation result".into());
+            }
+        }
+        if let Some(scope) = &mut self.required_settlement_authority {
+            scope.record_child_acceptance(run_id);
+        }
+        self.pending_sub_agent_acceptance = None;
+        Ok(())
+    }
+
+    fn note_continuation_checkpoint(&mut self, assistant: &crate::db::Message) {
+        let Some(run) = self.pending_sub_agent_acceptance.as_deref() else {
+            return;
+        };
+        let MessageContent::Agent(blocks) = &assistant.content else {
+            return;
+        };
+        let matches = blocks.iter().any(|block| {
+            matches!(block, ContentBlock::ToolUse { id, name, .. }
+                if name == "continue_subagent"
+                    && phoenix_core::domain::sub_agent_result::continued_child_run_id(
+                        &assistant.message_id, id
+                    ) == run)
+        });
+        if matches {
+            if let Some(scope) = &mut self.required_settlement_authority {
+                scope.record_child_acceptance(run);
+            }
+            self.pending_sub_agent_acceptance = None;
+        }
+    }
+
     /// Persist the current state to the DB. When `broadcast` is true, also
     /// emit the `StateChange` SSE; the inline-drain path persists with
     /// `broadcast = false` to suppress an intermediate Idle flicker (task
@@ -5906,23 +6006,32 @@ where
         let state_persisted = if let Some(cause) = self.pending_sub_agent_terminal.take() {
             self.record_own_terminal(cause, admitted).await?;
             true
-        } else if let Some(child_id) = self.pending_sub_agent_acceptance.as_deref() {
+        } else if let Some(run_id) = self.pending_sub_agent_acceptance.clone() {
             if self.context.is_coordinator {
-                super::retire_inline_child_bash_controller(&self.bash_handles, child_id).await;
+                super::retire_inline_child_bash_controller(&self.bash_handles, &run_id).await;
             }
-            self.storage
-                .update_state_and_accept_sub_agent(
-                    &self.context.conversation_id,
-                    &self.state,
-                    self.state_updated_at,
-                    child_id,
-                    Utc::now(),
-                )
-                .await?;
-            if let Some(scope) = &mut self.required_settlement_authority {
-                scope.record_child_acceptance(child_id);
+            if self
+                .storage
+                .sub_agent_continuation_origin(&run_id)
+                .await?
+                .is_some()
+            {
+                self.accept_continued_child(&run_id).await?;
+            } else {
+                self.storage
+                    .update_state_and_accept_sub_agent(
+                        &self.context.conversation_id,
+                        &self.state,
+                        self.state_updated_at,
+                        &run_id,
+                        Utc::now(),
+                    )
+                    .await?;
+                if let Some(scope) = &mut self.required_settlement_authority {
+                    scope.record_child_acceptance(&run_id);
+                }
+                self.pending_sub_agent_acceptance = None;
             }
-            self.pending_sub_agent_acceptance = None;
             true
         } else {
             false
@@ -6561,8 +6670,36 @@ where
             | ConvState::CancellingSubAgents { pending, .. } => {
                 pending.iter().any(|child| child.agent_id == agent_id)
             }
-            _ => false,
+            _ => self.selected_continued_run().as_deref() == Some(agent_id),
         }
+    }
+
+    fn selected_continued_run(&self) -> Option<String> {
+        let (tool_use_id, assistant_message, pending) = match &self.state {
+            ConvState::ToolExecuting {
+                current_tool,
+                assistant_message,
+                pending_sub_agents,
+                ..
+            } if matches!(current_tool.input, ToolInput::ContinueSubagent(_)) => {
+                (&current_tool.id, assistant_message, pending_sub_agents)
+            }
+            ConvState::CancellingTool {
+                tool_use_id,
+                assistant_message,
+                pending_sub_agents,
+                ..
+            } => (tool_use_id, assistant_message, pending_sub_agents),
+            _ => return None,
+        };
+        let run_id = phoenix_core::domain::sub_agent_result::continued_child_run_id(
+            &assistant_message.message_id,
+            tool_use_id,
+        );
+        pending
+            .iter()
+            .any(|member| member.agent_id == run_id)
+            .then_some(run_id)
     }
 
     /// Handle the `AwaitingSubAgents` completion timeout (REQ-SA-006) by routing
@@ -7047,6 +7184,11 @@ where
             }
         }
 
+        if let Some(run_id) = self.selected_continued_run() {
+            self.settle_continuation_cancellation_cutoff(run_id).await;
+            return;
+        }
+
         tracing::warn!(
             conv_id = %self.context.conversation_id,
             tool_id = %tool_use_id,
@@ -7072,6 +7214,48 @@ where
             .await
         {
             tracing::warn!(error = %e, "Failed to process cancellation backstop ToolCancellationRetired");
+        }
+    }
+
+    async fn settle_continuation_cancellation_cutoff(&mut self, run_id: String) {
+        use phoenix_db::{workflow::LocalAuthorityResult, SubAgentTerminalCause};
+        let ConvState::CancellingTool { cause, .. } = &self.state else {
+            return;
+        };
+        let cause = match cause {
+            crate::state_machine::event::CancelCause::Timeout => SubAgentTerminalCause::TimedOut,
+            crate::state_machine::event::CancelCause::UserRequested => {
+                SubAgentTerminalCause::Cancelled
+            }
+        };
+        let Ok(admitted) = self.admit_authoritative_effect() else {
+            return;
+        };
+        let result = self
+            .storage
+            .terminalize_sub_agent_cancellation_backstop(&run_id, cause, Utc::now())
+            .await;
+        drop(admitted);
+        match result {
+            LocalAuthorityResult::DurableFactEstablished(Ok(outcome)) => {
+                if let Err(error) = Box::pin(self.process_event(Event::SubAgentResult {
+                    agent_id: run_id,
+                    outcome,
+                }))
+                .await
+                {
+                    tracing::error!(%error, "continuation cutoff outcome could not settle");
+                }
+            }
+            LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
+                if let Err(settlement_error) = self.fail_native_spawn(error).await {
+                    tracing::error!(%settlement_error, "continuation cutoff refusal could not settle");
+                }
+            }
+            LocalAuthorityResult::DurableFactUnclassified => {
+                self.fatal_local_authority_fence
+                    .close("continuation_cancellation_cutoff");
+            }
         }
     }
 
@@ -7485,6 +7669,64 @@ where
             });
         }
 
+        let members = specs
+            .iter()
+            .map(|spec| PendingSubAgent {
+                child_id: None,
+                agent_id: spec.agent_id.clone(),
+                task: spec.task.clone(),
+                mode: spec.mode,
+            })
+            .collect();
+        self.enqueue_sub_agent_admission(
+            tool,
+            context,
+            expected_assistant_message_id,
+            crate::runtime::SubAgentAdmissionKind::Spawn(specs),
+            members,
+            parallel_work_qualified,
+        )
+    }
+
+    fn start_selected_continue_subagent_tool(
+        &mut self,
+        selection: tool_preparation::CurrentSelection,
+    ) -> Result<Option<Event>, String> {
+        let selection = selection.into_selection();
+        let tool = &selection.tool;
+        let ToolInput::ContinueSubagent(input) = &tool.input else {
+            return Ok(Some(Event::ToolComplete {
+                tool_use_id: tool.id.clone(),
+                result: ToolResult::error(tool.id.clone(), "Invalid continuation input".into()),
+            }));
+        };
+        let parallel_work_qualified = self
+            .llm_registry
+            .is_builtin_model(&selection.context.model_id)
+            && phoenix_core::subagent_qualification::supports_parallel_work_subagents(
+                &selection.context.model_id,
+            );
+        self.enqueue_sub_agent_admission(
+            tool,
+            &selection.context,
+            selection.assistant_message_id(),
+            crate::runtime::SubAgentAdmissionKind::Continue(input.clone()),
+            Vec::new(),
+            parallel_work_qualified,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn enqueue_sub_agent_admission(
+        &mut self,
+        tool: &ToolCall,
+        context: &ConvContext,
+        expected_assistant_message_id: &str,
+        kind: crate::runtime::SubAgentAdmissionKind,
+        members: Vec<phoenix_core::domain::sm_state::PendingSubAgent>,
+        parallel_work_qualified: bool,
+    ) -> Result<Option<Event>, String> {
+        let tool_use_id = tool.id.clone();
         // Captured before borrowing spawn_tx (current_turn_span needs &mut
         // self). Each sub-agent's turn links back to this span; the context
         // is extracted here, while the turn span is open, because a closed
@@ -7512,14 +7754,6 @@ where
             }));
         };
 
-        let spawned = specs
-            .iter()
-            .map(|spec| PendingSubAgent {
-                agent_id: spec.agent_id.clone(),
-                task: spec.task.clone(),
-                mode: spec.mode,
-            })
-            .collect::<Vec<_>>();
         let (response_tx, response_rx) = oneshot::channel();
         let (activation_tx, activation_rx) = oneshot::channel();
         let (closure_tx, closure_rx) = oneshot::channel();
@@ -7538,11 +7772,19 @@ where
         if self.native_spawn_handoff.is_some() {
             return Err("native spawn origin already has an unresolved handoff".into());
         }
+        let batch_id = if matches!(kind, crate::runtime::SubAgentAdmissionKind::Continue(_)) {
+            phoenix_core::domain::sub_agent_result::continued_child_run_id(
+                &assistant_message_id,
+                &tool_use_id,
+            )
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
         let invocation = phoenix_db::SubAgentSpawnInvocation {
             parent_conversation_id: context.conversation_id.clone(),
             assistant_message_id,
             tool_use_id: tool_use_id.clone(),
-            batch_id: uuid::Uuid::new_v4().to_string(),
+            batch_id,
         };
         let control = Arc::new(crate::runtime::NativeSpawnControl::new(
             invocation.clone(),
@@ -7550,7 +7792,7 @@ where
         ));
         let request = SubAgentSpawnRequest {
             invocation: invocation.clone(),
-            specs,
+            kind,
             parent_scope: context.resource_scope.work_scope_id().cloned(),
             parallel_work_qualified,
             parent_turn_link,
@@ -7560,7 +7802,7 @@ where
         };
         self.native_spawn_handoff = Some(NativeSpawnHandoff {
             invocation,
-            members: spawned,
+            members,
             control,
             phase: NativeSpawnPhase::Admission {
                 response: response_rx,
@@ -9061,19 +9303,18 @@ where
             }
             ControlEffect::NotifyParent { outcome } => {
                 tracing::info!(?outcome, "Notifying parent of sub-agent completion");
-                let child_conversation_id = self.context.conversation_id.clone();
                 if self.context.is_sub_agent
                     && self.context.execution_environment.working_dir().is_none()
                 {
                     super::retire_inline_child_bash_controller(
                         &self.bash_handles,
-                        &child_conversation_id,
+                        self.context.sub_agent_run_id(),
                     )
                     .await;
                 }
                 if let Some((parent_conversation_id, dispatcher)) = &self.parent_dispatch {
                     let event = Event::SubAgentResult {
-                        agent_id: child_conversation_id.clone(),
+                        agent_id: self.context.sub_agent_run_id().to_string(),
                         outcome,
                     };
                     if let Err(error) = dispatcher.dispatch(parent_conversation_id, event).await {
@@ -9592,7 +9833,7 @@ where
             if retry_attempt == 1 {
                 self.llm_turn_count += 1;
             }
-            if self.llm_turn_count > self.context.max_turns {
+            if self.llm_turn_count > u64::from(self.context.max_turns) {
                 if self.grace_turn_granted {
                     if retry_attempt == 1 {
                         // A new LLM cycle after the grace response is the hard stop.
@@ -9610,6 +9851,7 @@ where
                 } else {
                     // First hit: grant grace turn (REQ-BED-026 SubAgentTurnLimitGraceTurn)
                     self.grace_turn_granted = true;
+                    self.context.sub_agent_grace = true;
                     tracing::info!(
                         conv_id = %self.context.conversation_id,
                         turns = self.llm_turn_count,
@@ -9628,18 +9870,13 @@ where
                         &self.context.mode_context,
                         Some(ModeContext::Explore { .. })
                     ) {
-                        "You have reached your turn limit. Only submit_result or submit_error can \
-                         produce a useful terminal outcome from this grace turn. Call submit_result \
-                         with whatever findings you have so far, or call submit_error if you are \
-                         blocked and do not have useful findings to report. Other tool calls will \
-                         not help complete this grace turn."
+                        "You have reached your turn limit. Call submit_result if your research is \
+                         complete, submit_partial with findings and remaining questions if it is \
+                         unfinished, or submit_error for an unrecoverable blocker."
                     } else {
-                        "You have reached your turn limit. Only submit_result or submit_error can \
-                         produce a useful terminal outcome from this grace turn. If your assigned \
-                         task required code changes and you have not made them, call submit_error \
-                         and include the useful analysis, plan, blockers, and any partial progress \
-                         for the parent. Only call submit_result if the assigned implementation is \
-                         actually complete."
+                        "You have reached your turn limit. Call submit_result if the assignment is \
+                         complete, submit_partial with your edits, validation, and remaining work if \
+                         it is unfinished, or submit_error for an unrecoverable blocker."
                     };
                     let content = MessageContent::User(crate::db::UserContent::meta(grace_prompt));
                     let (reservation, sequences) = self
@@ -10739,6 +10976,7 @@ where
                 return Err(error);
             }
         }
+        self.note_continuation_checkpoint(&agent_msg);
         merge_trusted_tool_results(&mut self.pending_trusted_tool_results, new_trusted_results);
         let _ = self
             .broadcast_tx
@@ -10851,6 +11089,7 @@ where
                     }
                 };
                 self.await_ordinary_batch_commit(write).await?;
+                self.note_continuation_checkpoint(&agent_msg);
 
                 merge_trusted_tool_results(
                     &mut self.pending_trusted_tool_results,
@@ -14572,6 +14811,10 @@ mod sub_agent_terminal_cause_tests {
                     error_kind: crate::db::ErrorKind::Cancelled,
                 },
                 phoenix_db::SubAgentTerminalCause::Cancelled,
+            ),
+            (
+                SubAgentOutcome::BudgetExhausted { report: None },
+                phoenix_db::SubAgentTerminalCause::BudgetExhausted,
             ),
             (
                 SubAgentOutcome::Failure {
@@ -19120,6 +19363,7 @@ mod authoritative_user_message_effect_tests {
         let result = crate::state_machine::transition::TransitionResult::new(ConvState::Idle)
             .with_effect(Effect::PersistSubAgentResults {
                 results: vec![SubAgentResult {
+                    child_id: None,
                     agent_id: "a".to_string(),
                     task: "investigate".to_string(),
                     outcome: SubAgentOutcome::TimedOut,
@@ -22089,6 +22333,7 @@ mod steer_drain_detector_tests {
     fn mk_awaiting_sub_agents() -> ConvState {
         ConvState::AwaitingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "sub-1".to_string(),
                 task: "do thing".to_string(),
                 mode: SubAgentMode::Work,
@@ -22328,6 +22573,7 @@ mod steer_drain_detector_tests {
         {
             for id in ["child-a", "child-b"] {
                 pending_sub_agents.push(PendingSubAgent {
+                    child_id: None,
                     agent_id: id.into(),
                     task: id.into(),
                     mode: SubAgentMode::Work,
@@ -22945,6 +23191,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "admitted-child".into(),
                 task: "owed work".into(),
                 mode: SubAgentMode::Work,
@@ -23560,6 +23807,7 @@ mod steer_drain_detector_tests {
             } = &mut initial
             {
                 pending_sub_agents.push(PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".into(),
                     task: "authentic work".into(),
                     mode: SubAgentMode::Explore,
@@ -24149,6 +24397,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "task".into(),
                 mode: SubAgentMode::Explore,
@@ -24265,6 +24514,7 @@ mod steer_drain_detector_tests {
         {
             for child in ["child-a", "child-b"] {
                 pending_sub_agents.push(PendingSubAgent {
+                    child_id: None,
                     agent_id: child.into(),
                     task: "task".into(),
                     mode: SubAgentMode::Work,
@@ -24337,6 +24587,7 @@ mod steer_drain_detector_tests {
                 } = &mut initial
                 {
                     pending_sub_agents.push(PendingSubAgent {
+                        child_id: None,
                         agent_id: "child".into(),
                         task: "task".into(),
                         mode: SubAgentMode::Explore,
@@ -24463,6 +24714,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "task".into(),
                 mode: SubAgentMode::Explore,
@@ -24553,6 +24805,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "task".into(),
                 mode: SubAgentMode::Work,
@@ -26124,6 +26377,7 @@ mod steer_drain_detector_tests {
         } = &mut second
         {
             completed_results.push(SubAgentResult {
+                child_id: None,
                 agent_id: "completed".to_string(),
                 task: "completed task".to_string(),
                 outcome: SubAgentOutcome::Success {
@@ -26144,6 +26398,7 @@ mod steer_drain_detector_tests {
 
         let cancelling_first = ConvState::CancellingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "sub-1".to_string(),
                 task: "task".to_string(),
                 mode: SubAgentMode::Work,
@@ -27290,6 +27545,7 @@ mod steer_drain_detector_tests {
         let mut admitted = rt.admit_authoritative_effect().unwrap();
         rt.persist_sub_agent_results(
             vec![SubAgentResult {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "work".into(),
                 outcome: SubAgentOutcome::TimedOut,
@@ -27333,6 +27589,7 @@ mod steer_drain_detector_tests {
         );
 
         let results = vec![SubAgentResult {
+            child_id: None,
             agent_id: "a".to_string(),
             task: "investigate".to_string(),
             outcome: SubAgentOutcome::TimedOut,
@@ -27371,6 +27628,7 @@ mod steer_drain_detector_tests {
             "conv-missing-fan-in",
             ConvState::AwaitingSubAgents {
                 pending: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".to_string(),
                     task: "work".to_string(),
                     mode: SubAgentMode::Explore,
@@ -27405,6 +27663,7 @@ mod steer_drain_detector_tests {
             mk_awaiting_with_pending("child"),
             ConvState::CancellingSubAgents {
                 pending: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".to_string(),
                     task: "task child".to_string(),
                     mode: SubAgentMode::Work,
@@ -27451,6 +27710,7 @@ mod steer_drain_detector_tests {
         let conversation_id = "conv-cancel-persist-first";
         let awaiting = ConvState::AwaitingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "child".to_string(),
                 task: "work".to_string(),
                 mode: SubAgentMode::Work,
@@ -27499,6 +27759,7 @@ mod steer_drain_detector_tests {
                 remaining_tools: vec![],
                 completed_results: vec![],
                 pending_sub_agents: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".to_string(),
                     task: "work".to_string(),
                     mode: SubAgentMode::Work,
@@ -27616,6 +27877,7 @@ mod steer_drain_detector_tests {
     fn mk_awaiting_with_pending(agent_id: &str) -> ConvState {
         ConvState::AwaitingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: agent_id.to_string(),
                 task: "do thing".to_string(),
                 mode: SubAgentMode::Work,
@@ -27749,6 +28011,7 @@ mod steer_drain_detector_tests {
             pending: agent_ids
                 .iter()
                 .map(|id| PendingSubAgent {
+                    child_id: None,
                     agent_id: (*id).to_string(),
                     task: format!("task {id}"),
                     mode: SubAgentMode::Work,
@@ -30667,6 +30930,7 @@ mod goal_report_cancellation_checkpoint_tests {
     async fn cancelled_current_and_skipped_goal_reports_checkpoint_subagent_cancellation_in_real_database(
     ) {
         cancellation_checkpoint(vec![PendingSubAgent {
+            child_id: None,
             agent_id: "pending-child".into(),
             task: "independent work".into(),
             mode: SubAgentMode::Work,
@@ -30692,7 +30956,8 @@ mod subagent_grace_tool_surface_tests {
             MockToolExecutor::new()
                 .with_tool("search", ToolOutput::success("found"))
                 .with_tool("submit_result", ToolOutput::success("submitted"))
-                .with_tool("submit_error", ToolOutput::success("submitted")),
+                .with_tool("submit_error", ToolOutput::success("submitted"))
+                .with_tool("submit_partial", ToolOutput::success("submitted")),
         )
     }
 
@@ -30761,10 +31026,14 @@ mod subagent_grace_tool_surface_tests {
             .iter()
             .map(String::as_str)
             .collect();
-        assert_eq!(names, vec!["submit_error", "submit_result"]);
-        assert!(request.messages.iter().any(|message| {
-            format!("{message:?}").contains("Only submit_result or submit_error")
-        }));
+        assert_eq!(
+            names,
+            vec!["submit_error", "submit_partial", "submit_result"]
+        );
+        assert!(request
+            .messages
+            .iter()
+            .any(|message| { format!("{message:?}").contains("submit_partial") }));
 
         if let Some(task) = runtime.llm_task_handle.take() {
             task.abort();
@@ -30904,7 +31173,10 @@ mod subagent_grace_tool_surface_tests {
             .iter()
             .map(String::as_str)
             .collect();
-        assert_eq!(names, vec!["submit_error", "submit_result"]);
+        assert_eq!(
+            names,
+            vec!["submit_error", "submit_partial", "submit_result"]
+        );
         assert_eq!(
             runtime.llm_turn_count, 2,
             "retry must not spend another turn"
@@ -31023,7 +31295,9 @@ mod work_subagent_cwd_guard_tests {
             .await
             .expect("spawn batch request remained live")
             .expect("spawn batch request");
-        let specs = request.specs;
+        let crate::runtime::SubAgentAdmissionKind::Spawn(specs) = request.kind else {
+            panic!("expected spawn admission");
+        };
         request
             .response_tx
             .send(crate::runtime::SubAgentAdmissionReceipt {

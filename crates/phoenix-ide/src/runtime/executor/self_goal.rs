@@ -176,6 +176,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
             .inspect_err(|_| {
                 self.recovery_disposition = RuntimeRecoveryDisposition::RecreateFromDatabase;
             })?;
+        self.note_continuation_checkpoint(&assistant);
         self.pending_provider_replay_update = None;
         let (results, replayed) = apply_self_goal_round_commit(
             &mut self.state,

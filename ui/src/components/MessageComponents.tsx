@@ -29,9 +29,9 @@ import type { Components } from 'react-markdown';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { SyntaxHighlighter, oneDark, oneLight } from '../utils/syntaxHighlighter';
 import { api } from '../api';
-import type { Message, InputOrigin, ContentBlock, ToolResultContent, ConversationState, PendingSubAgent, SubAgentResult } from '../api';
+import type { Message, InputOrigin, ContentBlock, ToolResultContent, SubAgentResult } from '../api';
 import type { BashToolInput } from '../generated/sse';
-import { agentTurnsInHistoricalUnit, buildHistoricalUnits, type AgentTurnUnit } from '../conversation/renderUnits';
+import { agentTurnsInHistoricalUnit, buildHistoricalUnits, type AgentTurnUnit, type SubAgentStatusData } from '../conversation/renderUnits';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
 import { cacheDB } from '../cache';
 import type { PendingUserMessage } from '../hooks';
@@ -48,7 +48,7 @@ import { CopyButton } from './CopyButton';
 import { PatchFileSummary, containsUnifiedDiff } from './PatchFileSummary';
 import { BrowserProfileResponseView, STRUCTURED_PROFILE_ACTIONS } from './BrowserProfileResponseView';
 import { deriveToolStripItems, type ToolStripItem } from './agentTurnToolStrip';
-import { buildAgentTextFragments, buildKeywordSearchOutputProjection, buildMarkdownDisplayBlocks, buildPatchOutputProjection, buildReadFileOutputProjection, buildSearchOutputProjection, buildSubAgentCardFragments, buildTerminalToolResultProjection, type ConversationTextFragment, type ConversationFragmentRevealTarget, type TerminalToolResultFamily } from './viewer-find/searchProjections';
+import { buildAgentTextFragments, buildKeywordSearchOutputProjection, buildMarkdownDisplayBlocks, buildPatchOutputProjection, buildReadFileOutputProjection, buildSearchOutputProjection, buildSubAgentCardFragments, buildTerminalToolResultProjection, SUB_AGENT_TURN_BUDGET_EXHAUSTED, type ConversationTextFragment, type ConversationFragmentRevealTarget, type TerminalToolResultFamily } from './viewer-find/searchProjections';
 import { bashInputCopyText, cleanToolThoughts as cleanThoughts, formatToolInput, isBashToolInput, skillCommandFromInput, skillResultVisibleText, truncateToolInputValue as truncateValue } from './toolInputDisplay';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
 import { ConversationMarkdownTable } from './conversationMarkdownTable';
@@ -3250,7 +3250,7 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
 
 // =====================================================================// Sub-Agent Summary (persistent view after completion)
 // =====================================================================
-type SubAgentStatusKind = 'running' | 'success' | 'implicit_completion' | 'failure' | 'timed_out';
+type SubAgentStatusKind = 'running' | SubAgentResult['outcome']['type'];
 
 function statusKindFromOutcome(outcome: SubAgentResult['outcome'] | null): SubAgentStatusKind {
   if (!outcome) return 'running';
@@ -3262,6 +3262,7 @@ function getStatusLabel(status: SubAgentStatusKind): string {
     case 'running': return 'running…';
     case 'success': return 'success';
     case 'implicit_completion': return 'completed';
+    case 'budget_exhausted': return SUB_AGENT_TURN_BUDGET_EXHAUSTED;
     case 'failure': return 'failed';
     case 'timed_out': return 'timed out';
     default: status satisfies never; return '';
@@ -3272,6 +3273,7 @@ function getOutcomeText(outcome: SubAgentResult['outcome']): string {
   switch (outcome.type) {
     case 'success': return outcome.result || 'Completed successfully';
     case 'implicit_completion': return outcome.result || 'Completed';
+    case 'budget_exhausted': return outcome.report || SUB_AGENT_TURN_BUDGET_EXHAUSTED;
     case 'failure': return outcome.error || 'Failed';
     case 'timed_out': return 'Timed out: sub-agent exceeded its time limit';
     default: outcome satisfies never; return '';
@@ -3304,6 +3306,7 @@ function SubAgentStatusIcon({ status }: { status: SubAgentStatusKind }) {
     return <span className="spinner"></span>;
   }
   if (status === 'success' || status === 'implicit_completion') return <CheckIcon />;
+  if (status === 'budget_exhausted') return <span aria-hidden="true">Ⅱ</span>;
   return <XIcon />;
 }
 
@@ -3451,13 +3454,15 @@ function ChildConversationActivity({ agentId, task, expanded, running, finalResu
 }
 
 function SubAgentActivityCard({
-  agentId,
+  runId,
+  childId,
   task,
   outcome,
   revealRequest = null,
   activeHighlight = null,
 }: {
-  agentId: string;
+  runId: string;
+  childId: string;
   task: string;
   outcome: SubAgentResult['outcome'] | null;
   revealRequest?: AgentTextRevealRequest | null;
@@ -3468,12 +3473,13 @@ function SubAgentActivityCard({
   const statusClass = status.replace('_', '-');
   const running = status === 'running';
   const resultText = outcome ? getOutcomeText(outcome) : '';
-  const fragmentId = `subagent-card:${agentId}`;
+  const resultDetail = outcome?.type === 'budget_exhausted' ? outcome.report : resultText;
+  const fragmentId = `subagent-card:${runId}`;
   const isActive = activeHighlight?.fragmentId === fragmentId;
   useEffect(() => {
-    if (revealRequest?.revealTarget.kind !== 'subagent-card' || revealRequest.revealTarget.agentId !== agentId) return;
+    if (revealRequest?.revealTarget.kind !== 'subagent-card' || revealRequest.revealTarget.agentId !== runId) return;
     setExpanded(true);
-  }, [agentId, revealRequest]);
+  }, [runId, revealRequest]);
   const semanticText = [task, resultText].filter(Boolean).join('\n');
 
   return (
@@ -3496,18 +3502,18 @@ function SubAgentActivityCard({
           <span className={`subagent-status ${statusClass}`}>{getStatusLabel(status)}</span>
           <span className="subagent-expand-toggle">{expanded ? <ChevronUpIcon /> : <ChevronDownIcon />}</span>
         </button>
-        <OpenConversationButton agentId={agentId} task={task} />
+        <OpenConversationButton agentId={childId} task={task} />
       </div>
-      {!isActive && resultText && !expanded && (
-        <div className="subagent-result preview">{truncate(resultText, 180)}</div>
+      {!isActive && resultDetail && !expanded && (
+        <div className="subagent-result preview">{truncate(resultDetail, 180)}</div>
       )}
       {!isActive && (
         <ChildConversationActivity
-          agentId={agentId}
+          agentId={childId}
           task={task}
           expanded={expanded}
           running={running}
-          finalResult={resultText ? { text: resultText, statusClass } : undefined}
+          finalResult={resultDetail ? { text: resultDetail, statusClass } : undefined}
         />
       )}
     </div>
@@ -3534,7 +3540,8 @@ function isSubAgentSummaryData(data: unknown): data is SubAgentSummaryData {
 function SubAgentSummaryRow({ result, revealRequest, activeHighlight }: { result: SubAgentResult; revealRequest?: AgentTextRevealRequest | null; activeHighlight?: AgentTextHighlight | null }) {
   return (
     <SubAgentActivityCard
-      agentId={result.agent_id}
+      runId={result.agent_id}
+      childId={result.child_id ?? result.agent_id}
       task={result.task}
       outcome={result.outcome}
       {...(revealRequest !== undefined ? { revealRequest } : {})}
@@ -3548,6 +3555,7 @@ function SubAgentSummary({ results, revealRequest = null, activeHighlight = null
   const successCount = results.filter(r => r.outcome.type === 'success' || r.outcome.type === 'implicit_completion').length;
   const timeoutCount = results.filter(r => r.outcome.type === 'timed_out').length;
   const failCount = results.filter(r => r.outcome.type === 'failure').length;
+  const budgetCount = results.filter(r => r.outcome.type === 'budget_exhausted').length;
 
   return (
     <div className="subagent-summary-block">
@@ -3556,8 +3564,9 @@ function SubAgentSummary({ results, revealRequest = null, activeHighlight = null
           {successCount > 0 && <span className="success"><CheckIcon /> {successCount}</span>}
           {failCount > 0 && <span className="error"><XIcon /> {failCount}</span>}
           {timeoutCount > 0 && <span className="error">⏱ {timeoutCount}</span>}
+          {budgetCount > 0 && <span>{budgetCount} at turn limit</span>}
         </span>
-        <span>completed</span>
+        <span>{budgetCount > 0 ? 'runs ended' : 'completed'}</span>
       </div>
       <div className="subagent-summary-list">
         {results.map((result) => (
@@ -3586,8 +3595,7 @@ const ExternalLinkIcon = () => (
 
 /**
  * Resolves a sub-agent's slug and navigates to its full conversation page.
- * Sub-agent `agent_id` is the child conversation_id by construction
- * (runtime/executor.rs invariant); the route is keyed by slug, so resolve via
+ * The caller supplies the child transcript ID. The route is keyed by slug, so resolve via
  * cacheDB (populated by the sidebar poll + SSE) with a REST fallback for the
  * rare cache miss. Hides itself only on a 404 (conversation deleted).
  *
@@ -3678,22 +3686,21 @@ function OpenConversationButton({
   );
 }
 
-type AwaitingSubAgentsState = Extract<ConversationState, { type: 'awaiting_sub_agents' }>;
-
 export const SubAgentStatus = memo(SubAgentStatusImpl);
 
-function SubAgentStatusImpl({ stateData }: { stateData: AwaitingSubAgentsState }) {
-  const pending: PendingSubAgent[] = stateData.pending;
-  const completed: SubAgentResult[] = stateData.completed_results;
+function SubAgentStatusImpl({ stateData }: { stateData: SubAgentStatusData }) {
+  const { pending, completed_results: completed } = stateData;
   const total = pending.length + completed.length;
   const agents = [
     ...completed.map((result) => ({
-      agentId: result.agent_id,
+      runId: result.agent_id,
+      childId: result.child_id ?? result.agent_id,
       task: result.task,
       outcome: result.outcome,
     })),
     ...pending.map((agent) => ({
-      agentId: agent.agent_id,
+      runId: agent.agent_id,
+      childId: agent.child_id ?? agent.agent_id,
       task: agent.task,
       outcome: null,
     })),
@@ -3710,8 +3717,9 @@ function SubAgentStatusImpl({ stateData }: { stateData: AwaitingSubAgentsState }
       <div className="subagent-list">
         {agents.map((agent) => (
           <SubAgentActivityCard
-            key={agent.agentId}
-            agentId={agent.agentId}
+            key={agent.runId}
+            runId={agent.runId}
+            childId={agent.childId}
             task={agent.task}
             outcome={agent.outcome}
           />

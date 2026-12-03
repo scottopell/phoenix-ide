@@ -9,20 +9,21 @@ runtime where loop state lives; the proof is required at the executor trait
 boundary (`ToolExecutor::execute`) where every *executed* tool call — registry
 or MCP — converges.
 
-Not every LLM tool call reaches that boundary. The state-machine reducer
-intercepts a fixed class of tool calls and handles them as typed transitions
-before any "execute this tool" effect is emitted: `spawn_agents`, `propose_task`,
-`ask_user_question`, `submit_result`, `submit_error`. These never reach
-`dispatch_tool_execution` and are a structural exception (REQ-PERM-007), each
-gated by its own typed-transition contract rather than Layer 0.
+REQ-PERM-007 defines the native operations that settle through typed admission
+ahead of Layer 0. The state-machine reducer intercepts `propose_task`,
+`ask_user_question`, `submit_result`, `submit_partial`, and `submit_error`.
+The runtime intercepts `spawn_agents` and `continue_subagent` before dispatch
+to the generic tool executor.
 
 ```
 LLM tool_use
   → state-machine reducer
-      ├─ intercepted (spawn_agents / propose_task / ask_user_question /
-      │   submit_result / submit_error) → typed transition, NOT gated by Layer 0
+      ├─ intercepted (propose_task / ask_user_question /
+      │   submit_result / submit_partial / submit_error) → typed transition
       └─ otherwise → Effect::ExecuteTool
   → dispatch_tool_execution            (runtime/executor.rs)   ── decision here
+      ├─ spawn_agents / continue_subagent → typed native admission
+      └─ ordinary tool dispatch
       DenyGate::check(name, input)
         ├─ Deny  → synthesize denial outcome, forward, DO NOT spawn
         └─ Allow → CheckedToolCall ──┐
@@ -130,18 +131,12 @@ autonomy posture: the consecutive trigger catches a model stuck retrying variant
 of a blocked action; the total trigger catches slow accumulation across a long
 session.
 
-## Reducer-intercepted tool calls
+## Native tool calls
 
-A fixed class of tool calls never reaches the gate because the state-machine
-reducer handles them as typed transitions before any execute effect is emitted:
-`spawn_agents`, `propose_task`, `ask_user_question`, `submit_result`,
-`submit_error` (REQ-PERM-007). `spawn_agents` is additionally special-cased ahead
-of the gate in `dispatch_tool_execution`; the rest are intercepted upstream in
-the reducer. Each is gated by its own typed-transition contract — the reducer
-validates the proposal / question / submission against the relevant state — not
-by Layer 0, whose intrinsic-danger question does not apply to a typed transition.
-Delegation is additionally intent-relative (a Tier B judgment), a second reason
-it sits outside intent-agnostic Layer 0.
+The reducer validates proposals, questions, and submissions against the owning
+conversation state. Partial submissions require the child's grace request
+under REQ-SA-010. The runtime applies the native delegation admission contracts
+in REQ-SA-001 and REQ-SA-012 before admitting work.
 
 ## Design Decisions
 

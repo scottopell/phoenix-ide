@@ -47,7 +47,9 @@ pub use executor::ConversationRuntime;
 pub use traits::*;
 
 use crate::platform::PlatformCapability;
-use crate::state_machine::state::{ModeKind, SubAgentMode, SubAgentOutcome, SubAgentSpec};
+use crate::state_machine::state::{
+    ContinueSubagentInput, ModeKind, SubAgentMode, SubAgentOutcome, SubAgentSpec,
+};
 use crate::tools::browser::session::{
     BrowserSessionAudience, BrowserSessionLifecycleEvent, BrowserSessionLifecycleKind,
 };
@@ -179,16 +181,9 @@ impl ConversationEventDispatcher for AddressedConversationEventDispatcher {
     async fn dispatch(&self, conversation_id: &str, event: Event) -> Result<(), String> {
         #[cfg(test)]
         if matches!(event, Event::UserCancel { .. }) {
-            let barrier = self
-                .manager
-                .subagent_cancel_dispatch_barriers
-                .lock()
-                .await
-                .remove(conversation_id);
-            if let Some(barrier) = barrier {
-                barrier.wait().await;
-                barrier.wait().await;
-            }
+            self.manager
+                .wait_for_subagent_cancel_dispatch(conversation_id)
+                .await;
         }
         let handle = self.resolve(conversation_id).await?;
         self.dispatch_resolved(&handle, event).await
@@ -230,14 +225,26 @@ impl ConversationEventDispatcher for TestConversationEventDispatcher {
 #[derive(Debug)]
 pub enum SubAgentAdmissionResponse {
     Admitted,
+    Continued {
+        run_id: String,
+        mode: SubAgentMode,
+        replayed: bool,
+        outcome: Option<SubAgentOutcome>,
+    },
     Rejected(String),
     Unclassified,
 }
 
 #[derive(Debug)]
+pub enum SubAgentAdmissionKind {
+    Spawn(Vec<SubAgentSpec>),
+    Continue(ContinueSubagentInput),
+}
+
+#[derive(Debug)]
 pub struct SubAgentSpawnRequest {
     pub invocation: phoenix_db::SubAgentSpawnInvocation,
-    pub specs: Vec<SubAgentSpec>,
+    pub kind: SubAgentAdmissionKind,
     pub parent_scope: Option<WorkScopeId>,
     pub parallel_work_qualified: bool,
     pub parent_turn_link: opentelemetry::trace::SpanContext,
@@ -925,6 +932,13 @@ pub struct ConversationHandle {
     /// when no handle is present (see `effective_conversation_state`).
     pub(crate) state_rx: watch::Receiver<ConvState>,
     startup_llm_recovery_ack: SharedStartupLlmRecoveryReceipt,
+    pub(crate) sub_agent_run: Option<LiveSubAgentRun>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveSubAgentRun {
+    id: String,
+    retired: tokio_util::sync::CancellationToken,
 }
 
 /// Capacity of the per-conversation SSE broadcast channel.
@@ -2785,6 +2799,7 @@ impl RuntimeManager {
         &self,
         conversation: &crate::db::Conversation,
         disposition: executor::RuntimeExitDisposition,
+        sub_agent_run_id: Option<&str>,
     ) {
         self.propagate_fatal_runtime_exit(disposition, "primary conversation runtime");
         #[cfg(test)]
@@ -2796,7 +2811,8 @@ impl RuntimeManager {
         {
             barrier.wait().await;
         }
-        self.handle_runtime_exit(conversation, disposition).await;
+        self.handle_runtime_exit_for_run(conversation, disposition, sub_agent_run_id)
+            .await;
     }
 
     pub(crate) async fn fence_fatal_local_authority(&self) {
@@ -4578,10 +4594,21 @@ impl RuntimeManager {
         }
     }
 
+    #[cfg(test)]
     async fn handle_runtime_exit(
         &self,
         conv: &crate::db::Conversation,
         disposition: executor::RuntimeExitDisposition,
+    ) {
+        self.handle_runtime_exit_for_run(conv, disposition, Some(&conv.id))
+            .await;
+    }
+
+    async fn handle_runtime_exit_for_run(
+        &self,
+        conv: &crate::db::Conversation,
+        disposition: executor::RuntimeExitDisposition,
+        sub_agent_run_id: Option<&str>,
     ) {
         if disposition != executor::RuntimeExitDisposition::Terminal
             || conv.runtime_role != crate::work_scope::RuntimeRole::SubAgent
@@ -4603,7 +4630,8 @@ impl RuntimeManager {
                     Ok(parent)
                         if parent.runtime_role == crate::work_scope::RuntimeRole::Coordinator =>
                     {
-                        retire_inline_child_bash_controller(&self.bash_handles, &conv.id).await;
+                        let controller = sub_agent_run_id.expect("sub-agent runtime owns a run");
+                        retire_inline_child_bash_controller(&self.bash_handles, controller).await;
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -4629,9 +4657,13 @@ impl RuntimeManager {
     }
 
     async fn handle_spawn_request(self: &Arc<Self>, req: SubAgentSpawnRequest) {
+        if matches!(req.kind, SubAgentAdmissionKind::Continue(_)) {
+            self.handle_continue_request(req).await;
+            return;
+        }
         let SubAgentSpawnRequest {
             invocation,
-            specs,
+            kind,
             parent_scope,
             parallel_work_qualified,
             parent_turn_link,
@@ -4639,6 +4671,9 @@ impl RuntimeManager {
             activation_rx,
             control,
         } = req;
+        let SubAgentAdmissionKind::Spawn(specs) = kind else {
+            unreachable!("continuation uses the single-child request path");
+        };
         let mut lifecycle = native_spawn::NativeSpawnLifecycleOwner::new(Arc::clone(&control));
         let batch = phoenix_db::SubAgentBatchAdmission {
             batch_id: invocation.batch_id.clone(),
@@ -4681,12 +4716,11 @@ impl RuntimeManager {
                     tokio::select! {
                         biased;
                         () = control.cancelled() => false,
-                        activation = activation_rx => activation.is_ok() && !control.is_cancelled(),
+                        activation = activation_rx => activation.is_ok() && control.try_activate(),
                     }
                 };
                 if activate {
-                    control.activated();
-                    self.kick_admitted_sub_agent_batch(specs, parent_turn_link);
+                    self.kick_admitted_sub_agent_batch(specs, &parent_turn_link);
                 } else {
                     let evidence = self.close_native_spawn_batch(&batch, &mut lifecycle).await;
                     if !control.publish(evidence) {
@@ -4710,6 +4744,304 @@ impl RuntimeManager {
                 control.publish(NativeSpawnTerminalEvidence::NotAdmitted);
             }
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_continue_request(self: &Arc<Self>, req: SubAgentSpawnRequest) {
+        let SubAgentSpawnRequest {
+            invocation,
+            kind: SubAgentAdmissionKind::Continue(input),
+            parent_scope,
+            parallel_work_qualified,
+            parent_turn_link,
+            response_tx,
+            activation_rx,
+            control,
+        } = req
+        else {
+            unreachable!("only a continuation request reaches this handler");
+        };
+        let mut lifecycle = native_spawn::NativeSpawnLifecycleOwner::new(Arc::clone(&control));
+        let admission = match self
+            .admit_sub_agent_continuation(
+                &invocation,
+                &input,
+                parent_scope.as_ref(),
+                parallel_work_qualified,
+                &mut lifecycle,
+            )
+            .await
+        {
+            Ok(admission) => admission,
+            Err(error) => {
+                let outcome = if error.starts_with("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED:") {
+                    control.publish(NativeSpawnTerminalEvidence::Unclassified);
+                    SubAgentAdmissionResponse::Unclassified
+                } else {
+                    control.publish(NativeSpawnTerminalEvidence::NotAdmitted);
+                    SubAgentAdmissionResponse::Rejected(error)
+                };
+                let _ = response_tx.send(SubAgentAdmissionReceipt {
+                    invocation,
+                    outcome,
+                });
+                return;
+            }
+        };
+
+        #[cfg(test)]
+        control.mark_batch_admitted();
+        let outcome = if admission.replayed {
+            match self
+                .db
+                .sub_agent_terminal_outcome_for_run(&admission.run_id)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    control.activated();
+                    let _ = response_tx.send(SubAgentAdmissionReceipt {
+                        invocation,
+                        outcome: SubAgentAdmissionResponse::Rejected(format!(
+                            "Could not read continuation outcome: {error}"
+                        )),
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let response_lost = response_tx
+            .send(SubAgentAdmissionReceipt {
+                invocation: invocation.clone(),
+                outcome: SubAgentAdmissionResponse::Continued {
+                    run_id: admission.run_id.clone(),
+                    mode: admission.mode,
+                    replayed: admission.replayed,
+                    outcome,
+                },
+            })
+            .is_err();
+        if admission.replayed {
+            control.activated();
+            return;
+        }
+        let activate = if response_lost {
+            false
+        } else {
+            tokio::select! {
+                biased;
+                () = control.cancelled() => false,
+                activation = activation_rx => activation.is_ok() && control.try_activate(),
+            }
+        };
+        if activate {
+            self.kick_admitted_sub_agent_run(input.child_id, admission.run_id, parent_turn_link);
+        } else {
+            let batch = phoenix_db::SubAgentBatchAdmission {
+                batch_id: invocation.batch_id,
+                parent_conversation_id: invocation.parent_conversation_id,
+                parallel_work_qualified,
+                runs: vec![phoenix_db::SubAgentRunAdmission {
+                    child_conversation_id: input.child_id,
+                    execution_authority: match admission.mode {
+                        SubAgentMode::Explore => phoenix_db::SubAgentExecutionAuthority::ReadOnly,
+                        SubAgentMode::Work => phoenix_db::SubAgentExecutionAuthority::WriteCapable,
+                    },
+                }],
+            };
+            let evidence = self.close_native_spawn_batch(&batch, &mut lifecycle).await;
+            if !control.publish(evidence) {
+                tracing::error!(run_id = %admission.run_id,
+                    "Continuation closure owner disappeared before accepting terminal evidence");
+            }
+        }
+    }
+
+    async fn validate_continued_child_environment(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        parent_scope: Option<&WorkScopeId>,
+    ) -> Result<(), String> {
+        use crate::work_scope::{ResourceAuthority, RuntimeRole, WorkScopeLifecycle};
+
+        let child = self
+            .db
+            .get_conversation(child_id)
+            .await
+            .map_err(|_| "Sub-agent is not available to this parent".to_string())?;
+        if child.runtime_role != RuntimeRole::SubAgent
+            || child.parent_conversation_id.as_deref() != Some(parent_id)
+        {
+            return Err("Sub-agent is not available to this parent".into());
+        }
+        let parent = self
+            .db
+            .get_conversation(parent_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if parent.attached_work_scope_id.as_ref() != parent_scope {
+            return Err("Parent WorkScope changed before continuation".into());
+        }
+        if parent.runtime_role == RuntimeRole::Coordinator && child.attached_work_scope_id.is_none()
+        {
+            return Ok(());
+        }
+        if child.attached_work_scope_id.as_ref() != parent_scope {
+            return Err("Sub-agent no longer shares its original parent WorkScope".into());
+        }
+        let cwd =
+            crate::conversation_cwd::validate_conversation_cwd_for_runtime(child_id, &child.cwd)
+                .map_err(|error| error.to_string())?;
+        if parent_scope.is_some() {
+            let (_, lifecycle, _) = self
+                .db
+                .get_conversation_work_scope_context(child_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if lifecycle != WorkScopeLifecycle::Active {
+                return Err("Sub-agent WorkScope is no longer active".into());
+            }
+        }
+        if !matches!(child.conv_mode, ConvMode::Explore { .. }) {
+            let authority =
+                crate::resource_authority::resolve_resource_authority(&self.db, &parent)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            if authority.authority != ResourceAuthority::Work {
+                return Err("Work sub-agents require parent Work authority".into());
+            }
+            if matches!(child.conv_mode, ConvMode::AttachedWorkChild) {
+                let worktree = authority
+                    .worktree_path()
+                    .ok_or("Attached Work child requires its original worktree")?;
+                let root = std::fs::canonicalize(worktree).map_err(|error| error.to_string())?;
+                let directory =
+                    std::fs::canonicalize(cwd.as_path()).map_err(|error| error.to_string())?;
+                if !directory.starts_with(root) {
+                    return Err("Sub-agent working directory has left its WorkScope".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn admit_sub_agent_continuation(
+        &self,
+        invocation: &phoenix_db::SubAgentSpawnInvocation,
+        input: &ContinueSubagentInput,
+        parent_scope: Option<&WorkScopeId>,
+        parallel_work_qualified: bool,
+        lifecycle: &mut native_spawn::NativeSpawnLifecycleOwner,
+    ) -> Result<phoenix_db::SubAgentContinuationAdmission, String> {
+        use phoenix_db::workflow::LocalAuthorityResult;
+
+        if let Some(replay) = self
+            .db
+            .sub_agent_continuation_replay(invocation, input)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(replay);
+        }
+        let _gate = self.subagent_dispatch.lock(&input.child_id).await;
+        self.validate_continued_child_environment(
+            &invocation.parent_conversation_id,
+            &input.child_id,
+            parent_scope,
+        )
+        .await?;
+        let (_, timeout_millis) = self
+            .db
+            .sub_agent_dispatch_config(&input.after_run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let broadcaster = self.conversation_broadcaster(&input.child_id).await;
+        let sequence_floor = self
+            .db
+            .get_last_sequence_id(&input.child_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (reservation, sequence_id) = broadcaster
+            .persisted_message_reservation_authority()
+            .await
+            .reserve_next_after(sequence_floor)
+            .expect("one continuation instruction reserves one sequence");
+        #[cfg(test)]
+        if let Some(barrier) = self.native_admission_prewrite_barrier.lock().await.take() {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        let fill_unused_sequence = || {
+            let _ = broadcaster.send_reserved_seq(sequence_id, |sequence_id| {
+                SseEvent::ConversationUpdate {
+                    sequence_id,
+                    update: ConversationMetadataUpdate::default(),
+                }
+            });
+        };
+        let owner = self.acquire_local_authority_pass().map_err(|()| {
+            "Continuation admission is closed after local authority loss".to_string()
+        })?;
+        if !lifecycle.control.try_issue() {
+            fill_unused_sequence();
+            return Err("Continuation admission was cancelled before its database command".into());
+        }
+        let authority = lifecycle.arm_write(owner);
+        let result = self
+            .db
+            .admit_sub_agent_continuation(
+                invocation,
+                input,
+                parent_scope,
+                parallel_work_qualified,
+                timeout_millis,
+                Utc::now(),
+                sequence_id,
+            )
+            .await;
+        if matches!(result, LocalAuthorityResult::DurableFactUnclassified) {
+            self.signal_fatal_local_authority("sub_agent_continuation_admission");
+        }
+        authority.classified();
+        let mut admission = match result {
+            LocalAuthorityResult::DurableFactEstablished(Ok(admission)) => admission,
+            LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
+                fill_unused_sequence();
+                return Err(error.to_string());
+            }
+            LocalAuthorityResult::DurableFactUnclassified => {
+                return Err(
+                    "FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: continuation admission could not be classified"
+                        .into(),
+                );
+            }
+        };
+        if let Some(instruction) = admission.instruction.take() {
+            {
+                let _runtimes = self.runtimes.read().await;
+                self.evicted_broadcasters
+                    .write()
+                    .await
+                    .entry(input.child_id.clone())
+                    .or_insert_with(|| broadcaster.clone());
+            }
+            let _ = broadcaster.send_with_ring(
+                SseEvent::Message {
+                    message: instruction,
+                    opening: None,
+                },
+                sequence_id,
+                RingOp::Anchor,
+            );
+        } else {
+            fill_unused_sequence();
+        }
+        drop(reservation);
+        Ok(admission)
     }
 
     fn sub_agent_child_mode(spec: &SubAgentSpec, parent_mode: &ConvMode) -> ConvMode {
@@ -4887,39 +5219,149 @@ impl RuntimeManager {
     fn kick_admitted_sub_agent_batch(
         self: &Arc<Self>,
         specs: Vec<SubAgentSpec>,
-        parent_turn_link: opentelemetry::trace::SpanContext,
+        parent_turn_link: &opentelemetry::trace::SpanContext,
     ) {
-        for (spec, turn_link) in specs.into_iter().zip(std::iter::repeat(parent_turn_link)) {
-            let manager = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(error) = manager.kick_admitted_sub_agent(spec, turn_link).await {
-                    tracing::error!(agent_id = %error.0, error = %error.1, "failed to kick admitted sub-agent");
-                }
-            });
+        for spec in specs {
+            self.kick_admitted_sub_agent_run(
+                spec.agent_id.clone(),
+                spec.agent_id,
+                parent_turn_link.clone(),
+            );
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn kick_admitted_sub_agent_run(
+        self: &Arc<Self>,
+        child_id: String,
+        run_id: String,
+        parent_turn_link: opentelemetry::trace::SpanContext,
+    ) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = manager
+                .dispatch_admitted_sub_agent_run(&child_id, &run_id, parent_turn_link)
+                .await
+            {
+                tracing::error!(%child_id, %run_id, %error, "failed to kick admitted sub-agent");
+                if !manager.fatal_local_authority_fence.is_closed() {
+                    if let Err(settlement_error) = manager
+                        .settle_sub_agent_dispatch_error(&run_id, &error)
+                        .await
+                    {
+                        tracing::error!(%child_id, %run_id, %settlement_error,
+                            "could not settle sub-agent dispatch failure");
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
     async fn kick_admitted_sub_agent(
         self: &Arc<Self>,
         spec: SubAgentSpec,
         parent_turn_link: opentelemetry::trace::SpanContext,
     ) -> Result<(), (String, String)> {
-        let agent_id = spec.agent_id.clone();
-        let gate = self.subagent_dispatch.lock(&agent_id).await;
-        if self.llm_registry.get(&spec.model_id).is_none() {
-            return Err((
-                agent_id,
-                format!(
-                    "Admitted sub-agent model '{}' is no longer available",
-                    spec.model_id
-                ),
-            ));
-        }
-        let handle = self
-            .get_or_create(&agent_id)
+        self.dispatch_admitted_sub_agent_run(&spec.agent_id, &spec.agent_id, parent_turn_link)
             .await
-            .map_err(|error| (agent_id.clone(), error))?;
+            .map_err(|error| (spec.agent_id, error))
+    }
+
+    async fn resolve_sub_agent_run_runtime(
+        self: &Arc<Self>,
+        child_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ConversationHandle>, String> {
+        loop {
+            let (latest_run, _, timeout_millis) = self
+                .db
+                .sub_agent_run_for_child(child_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if latest_run != run_id {
+                return Ok(None);
+            }
+            let handle = self.get_or_create(child_id).await?;
+            if let Some(live) = &handle.sub_agent_run {
+                if live.id == run_id {
+                    return Ok(Some(handle));
+                }
+                if self
+                    .db
+                    .sub_agent_run_for_child(child_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .0
+                    != run_id
+                {
+                    return Ok(None);
+                }
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_millis),
+                    live.retired.cancelled(),
+                )
+                .await
+                .map_err(|_| "Prior sub-agent runtime did not retire".to_string())?;
+                if self
+                    .try_get_handle(child_id)
+                    .await
+                    .is_some_and(|current| Arc::ptr_eq(&current.identity, &handle.identity))
+                {
+                    return Err(
+                        "Prior sub-agent runtime remained registered after retirement".into(),
+                    );
+                }
+            } else {
+                #[cfg(test)]
+                if child_id == run_id {
+                    return Ok(Some(handle));
+                }
+                return Err("Sub-agent runtime does not carry a run identity".into());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch_admitted_sub_agent_run(
+        self: &Arc<Self>,
+        child_id: &str,
+        run_id: &str,
+        parent_turn_link: opentelemetry::trace::SpanContext,
+    ) -> Result<(), String> {
+        if let Some(origin) = self
+            .db
+            .sub_agent_continuation_origin(run_id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let parent = self
+                .db
+                .get_conversation(&origin.parent_conversation_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.validate_continued_child_environment(
+                &origin.parent_conversation_id,
+                child_id,
+                parent.attached_work_scope_id.as_ref(),
+            )
+            .await?;
+        }
+        let conversation = self
+            .db
+            .get_conversation(child_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(model) = conversation.model.as_ref() {
+            if self.llm_registry.get(model).is_none() {
+                return Err(format!(
+                    "Admitted sub-agent model '{model}' is no longer available"
+                ));
+            }
+        }
+        let Some(handle) = self.resolve_sub_agent_run_runtime(child_id, run_id).await? else {
+            return Ok(());
+        };
+        let gate = self.subagent_dispatch.lock(child_id).await;
         if parent_turn_link.is_valid() {
             if let Ok(mut slot) = handle.turn_trigger.lock() {
                 *slot = Some(parent_turn_link);
@@ -4927,19 +5369,14 @@ impl RuntimeManager {
         }
         let dispatch = match self
             .db
-            .claim_sub_agent_initial_dispatch(&agent_id, Utc::now())
+            .claim_sub_agent_initial_dispatch(run_id, Utc::now())
             .await
         {
             phoenix_db::SubAgentInitialDispatchAuthority::Established(dispatch) => dispatch,
-            phoenix_db::SubAgentInitialDispatchAuthority::Rejected(error) => {
-                return Err((agent_id, error));
-            }
+            phoenix_db::SubAgentInitialDispatchAuthority::Rejected(error) => return Err(error),
             phoenix_db::SubAgentInitialDispatchAuthority::Unclassified => {
                 self.signal_fatal_local_authority("sub_agent_initial_dispatch");
-                return Err((
-                    agent_id,
-                    "FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: sub-agent initial dispatch commit could not be classified".to_string(),
-                ));
+                return Err("sub-agent initial dispatch commit could not be classified".into());
             }
         };
         if dispatch.outcome != phoenix_db::SubAgentInitialDispatchOutcome::Claimed {
@@ -4948,125 +5385,217 @@ impl RuntimeManager {
                 phoenix_db::SubAgentInitialDispatchOutcome::CancelledBeforeDispatch
                     | phoenix_db::SubAgentInitialDispatchOutcome::AlreadyTerminal
             ) {
-                drop(gate);
-                self.evict_runtime(&agent_id, EvictionReason::SubAgentTerminalBeforeDispatch)
-                    .await;
+                let latest = self
+                    .db
+                    .sub_agent_run_for_child(child_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if latest.0 == run_id {
+                    self.evict_runtime(child_id, EvictionReason::SubAgentTerminalBeforeDispatch)
+                        .await;
+                }
             }
             return Ok(());
         }
-        if let Err(error) = handle
+        handle
             .event_tx
             .send(Event::PersistedSubAgentBootstrap)
             .await
-        {
-            let terminal_at = Utc::now();
-            let failed = ConvState::Failed {
-                error: error.to_string(),
-                error_kind: crate::db::ErrorKind::SubAgentError,
-            };
-            match self
-                .db
-                .update_child_state_and_record_sub_agent_terminal(
-                    &agent_id,
-                    &failed,
-                    terminal_at,
-                    phoenix_db::SubAgentTerminalCause::RuntimeFailure,
-                    terminal_at,
-                )
-                .await
-            {
-                phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(result) => {
-                    result
-                        .map_err(|persist_error| (agent_id.clone(), persist_error.to_string()))?;
-                }
-                phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified => {
-                    self.signal_fatal_local_authority("sub_agent_bootstrap_terminal");
-                    return Err((agent_id, "FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: bootstrap failure terminal commit could not be classified".to_string()));
-                }
-            }
-            let parent_id = self
-                .db
-                .sub_agent_parent_conversation_id(&agent_id)
-                .await
-                .map_err(|persist_error| (agent_id.clone(), persist_error.to_string()))?;
-            let dispatcher = AddressedConversationEventDispatcher::new(Arc::clone(self));
-            let outcome = SubAgentOutcome::Failure {
-                error: error.to_string(),
-                error_kind: phoenix_core::domain::db_schema::ErrorKind::SubAgentError,
-            };
-            if let Err(dispatch_error) = dispatcher
-                .dispatch(
-                    &parent_id,
-                    Event::SubAgentResult {
-                        agent_id: agent_id.clone(),
-                        outcome,
-                    },
-                )
-                .await
-            {
-                dispatcher
-                    .reconcile(&parent_id)
-                    .await
-                    .map_err(|reconcile_error| (agent_id.clone(), reconcile_error))?;
-                tracing::warn!(%agent_id, %parent_id, %dispatch_error, "parent delivery deferred to durable reconciliation");
-            }
-            return Err((agent_id, error.to_string()));
-        }
+            .map_err(|error| error.to_string())?;
         drop(gate);
 
         let manager = Arc::clone(self);
+        let run_id = run_id.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(dispatch.timeout_millis)).await;
             match manager
                 .request_sub_agent_cancellation(
-                    &agent_id,
+                    &run_id,
                     phoenix_db::SubAgentTerminalCause::TimedOut,
                     Utc::now(),
                 )
                 .await
             {
-                Ok((phoenix_db::SubAgentCancellationOutcome::DeliverToRuntime(cause), _)) => {
-                    let _ = AddressedConversationEventDispatcher::new(Arc::clone(&manager))
-                        .dispatch(
-                            &agent_id,
-                            Event::UserCancel {
-                                reason: Some("Sub-agent timed out".to_string()),
-                                cause: match cause {
-                                    phoenix_db::SubAgentTerminalCause::TimedOut => {
-                                        crate::state_machine::event::CancelCause::Timeout
-                                    }
-                                    _ => crate::state_machine::event::CancelCause::UserRequested,
-                                },
-                            },
+                Ok((
+                    phoenix_db::SubAgentCancellationOutcome::DeliverToRuntime(cause),
+                    child_id,
+                    _,
+                )) => {
+                    let _ = manager
+                        .dispatch_sub_agent_run_cancellation(
+                            &child_id,
+                            &run_id,
+                            Some("Sub-agent timed out".to_string()),
+                            cause,
                         )
                         .await;
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(%error, %agent_id, "failed to persist sub-agent timeout");
+                    tracing::warn!(%error, %run_id, "failed to persist sub-agent timeout");
                 }
             }
         });
         Ok(())
     }
 
+    async fn settle_sub_agent_dispatch_error(
+        self: &Arc<Self>,
+        run_id: &str,
+        error: &str,
+    ) -> Result<(), String> {
+        use phoenix_db::workflow::LocalAuthorityResult;
+
+        if self
+            .db
+            .sub_agent_terminal_outcome_for_run(run_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let terminal_at = Utc::now();
+        let error_kind = crate::db::ErrorKind::SubAgentError;
+        let state = ConvState::Failed {
+            error: error.into(),
+            error_kind: error_kind.clone(),
+        };
+        let owner = self
+            .acquire_local_authority_pass()
+            .map_err(|()| "Sub-agent dispatch error settlement admission closed".to_string())?;
+        let authority = native_spawn::NativeSpawnWriteAuthority { owner: Some(owner) };
+        let result = self
+            .db
+            .update_child_state_and_record_sub_agent_terminal(
+                run_id,
+                &state,
+                terminal_at,
+                phoenix_db::SubAgentTerminalCause::RuntimeFailure,
+                terminal_at,
+            )
+            .await;
+        match result {
+            LocalAuthorityResult::DurableFactEstablished(Ok(())) => {}
+            LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
+                authority.classified();
+                if self
+                    .db
+                    .sub_agent_terminal_outcome_for_run(run_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                return Err(error.to_string());
+            }
+            LocalAuthorityResult::DurableFactUnclassified => {
+                self.signal_fatal_local_authority("sub_agent_bootstrap_terminal");
+                authority.classified();
+                return Err("Sub-agent dispatch terminal commit could not be classified".into());
+            }
+        }
+        authority.classified();
+        let child_id = self
+            .db
+            .sub_agent_child_for_run(run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if self.try_get_handle(&child_id).await.is_some_and(|handle| {
+            handle
+                .sub_agent_run
+                .as_ref()
+                .is_some_and(|run| run.id == run_id)
+        }) {
+            self.evict_runtime(&child_id, EvictionReason::SubAgentTerminalBeforeDispatch)
+                .await;
+        }
+        let parent_id = self
+            .db
+            .sub_agent_parent_conversation_id(run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let dispatcher = AddressedConversationEventDispatcher::new(Arc::clone(self));
+        let outcome = SubAgentOutcome::Failure {
+            error: error.into(),
+            error_kind,
+        };
+        if let Err(error) = dispatcher
+            .dispatch(
+                &parent_id,
+                Event::SubAgentResult {
+                    agent_id: run_id.into(),
+                    outcome,
+                },
+            )
+            .await
+        {
+            tracing::warn!(%run_id, %parent_id, %error,
+                "sub-agent dispatch failure delivery deferred to durable reconciliation");
+            dispatcher.reconcile(&parent_id).await?;
+        }
+        Ok(())
+    }
+
     async fn request_sub_agent_cancellation(
         &self,
-        agent_id: &str,
+        run_id: &str,
         cause: phoenix_db::SubAgentTerminalCause,
         requested_at: DateTime<Utc>,
-    ) -> Result<(phoenix_db::SubAgentCancellationOutcome, bool), crate::db::DbError> {
-        let inline_child = self.is_inline_coordinator_child(agent_id).await?;
+    ) -> Result<(phoenix_db::SubAgentCancellationOutcome, String, bool), crate::db::DbError> {
+        let child_id = self.db.sub_agent_child_for_run(run_id).await?;
+        let inline_child = self.is_inline_coordinator_child(&child_id).await?;
         let outcome = self
             .db
-            .request_sub_agent_cancellation(agent_id, cause, requested_at)
+            .request_sub_agent_cancellation(run_id, cause, requested_at)
             .await?;
         if inline_child {
             self.bash_handles
-                .begin_unattached_controller_retirement(agent_id)
+                .begin_unattached_controller_retirement(run_id)
                 .await;
         }
-        Ok((outcome, inline_child))
+        Ok((outcome, child_id, inline_child))
+    }
+
+    #[cfg(test)]
+    async fn wait_for_subagent_cancel_dispatch(&self, child_id: &str) {
+        let barrier = self
+            .subagent_cancel_dispatch_barriers
+            .lock()
+            .await
+            .remove(child_id);
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+
+    async fn dispatch_sub_agent_run_cancellation(
+        self: &Arc<Self>,
+        child_id: &str,
+        run_id: &str,
+        reason: Option<String>,
+        cause: phoenix_db::SubAgentTerminalCause,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        self.wait_for_subagent_cancel_dispatch(child_id).await;
+        if let Some(handle) = self.resolve_sub_agent_run_runtime(child_id, run_id).await? {
+            handle
+                .event_tx
+                .send(Event::UserCancel {
+                    reason,
+                    cause: match cause {
+                        phoenix_db::SubAgentTerminalCause::TimedOut => {
+                            crate::state_machine::event::CancelCause::Timeout
+                        }
+                        _ => crate::state_machine::event::CancelCause::UserRequested,
+                    },
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     async fn is_inline_coordinator_child(
@@ -5112,6 +5641,7 @@ impl RuntimeManager {
             match outcome {
                 Ok((
                     phoenix_db::SubAgentCancellationOutcome::CancelledBeforeDispatch,
+                    _,
                     inline_child,
                 )) => {
                     let dispatcher = dispatcher.clone();
@@ -5147,29 +5677,26 @@ impl RuntimeManager {
                         }
                     }));
                 }
-                Ok((phoenix_db::SubAgentCancellationOutcome::DeliverToRuntime(cause), _)) => {
-                    let dispatcher = dispatcher.clone();
+                Ok((
+                    phoenix_db::SubAgentCancellationOutcome::DeliverToRuntime(cause),
+                    child_id,
+                    _,
+                )) => {
+                    let manager = Arc::clone(self);
                     runtime_deliveries.push(tokio::spawn(async move {
-                        if let Err(error) = dispatcher
-                            .dispatch(
-                                &agent_id,
-                                Event::UserCancel {
-                                    reason: None,
-                                    cause: match cause {
-                                        phoenix_db::SubAgentTerminalCause::TimedOut => crate::state_machine::event::CancelCause::Timeout,
-                                        _ => crate::state_machine::event::CancelCause::UserRequested,
-                                    },
-                                },
-                            )
+                        if let Err(error) = manager
+                            .dispatch_sub_agent_run_cancellation(&child_id, &agent_id, None, cause)
                             .await
                         {
-                            tracing::warn!(%error, %agent_id, "child cancellation delivery deferred to durable terminal backstop");
+                            tracing::warn!(%error, %agent_id,
+                                "child cancellation delivery deferred to durable terminal backstop");
                         }
                     }));
                 }
                 Ok((
                     phoenix_db::SubAgentCancellationOutcome::AlreadyRequested
                     | phoenix_db::SubAgentCancellationOutcome::AlreadyTerminal,
+                    _,
                     _,
                 )) => {}
                 Err(error) => {
@@ -5452,7 +5979,11 @@ impl RuntimeManager {
             _ => return Ok(()),
         };
         for pending_child in pending {
-            let child = match self.db.get_conversation(&pending_child.agent_id).await {
+            let child_id = pending_child
+                .child_id
+                .as_deref()
+                .unwrap_or(&pending_child.agent_id);
+            let child = match self.db.get_conversation(child_id).await {
                 Ok(child) => child,
                 Err(crate::db::DbError::ConversationNotFound(_)) => continue,
                 Err(error) => {
@@ -5463,7 +5994,8 @@ impl RuntimeManager {
                 && child.parent_conversation_id.as_deref() == Some(conversation_id)
                 && child.attached_work_scope_id.is_none()
             {
-                retire_inline_child_bash_controller(&self.bash_handles, &child.id).await;
+                retire_inline_child_bash_controller(&self.bash_handles, &pending_child.agent_id)
+                    .await;
             }
         }
         Ok(())
@@ -5870,6 +6402,22 @@ impl RuntimeManager {
             .get_conversation(conversation_id)
             .await
             .map_err(|e| e.to_string())?;
+        let sub_agent_execution = if conv.runtime_role == crate::work_scope::RuntimeRole::SubAgent {
+            let _gate = self.subagent_dispatch.lock(conversation_id).await;
+            conv = self
+                .db
+                .get_conversation(conversation_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (run_id, max_turns, _) = self
+                .db
+                .sub_agent_run_for_child(conversation_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            Some((run_id, max_turns))
+        } else {
+            None
+        };
         let terminal_recovery = match self
             .settle_database_terminal_obligation(conversation_id)
             .await
@@ -5981,13 +6529,28 @@ impl RuntimeManager {
                 output_budget,
             )
         };
+        if let Some((run_id, max_turns)) = sub_agent_execution {
+            context.sub_agent_run_id = Some(run_id);
+            context.max_turns = max_turns;
+        }
+        let live_sub_agent_run = context
+            .sub_agent_run_id
+            .as_ref()
+            .map(|run_id| LiveSubAgentRun {
+                id: run_id.clone(),
+                retired: tokio_util::sync::CancellationToken::new(),
+            });
         context.resource_scope = match conv.attached_work_scope_id.clone() {
             Some(scope) => crate::work_scope::ResourceScopeKey::Work(scope),
             None if conv.runtime_role == crate::work_scope::RuntimeRole::Coordinator => {
                 crate::work_scope::ResourceScopeKey::Coordinator
             }
             None if is_sub_agent => {
-                crate::work_scope::ResourceScopeKey::Unattached(conv.id.clone())
+                crate::work_scope::ResourceScopeKey::Unattached(if is_coordinator_research {
+                    context.sub_agent_run_id().to_string()
+                } else {
+                    conv.id.clone()
+                })
             }
             None => return Err("ordinary conversation is missing its work scope".to_string()),
         };
@@ -6046,15 +6609,6 @@ impl RuntimeManager {
                 ),
             }
         }
-        if is_sub_agent {
-            context.max_turns = self
-                .db
-                .sub_agent_dispatch_config(conversation_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .0;
-        }
-
         let (event_tx, event_rx) = mpsc::channel(32);
         let (acknowledged_event_tx, acknowledged_event_rx) = mpsc::channel(1);
         tracing::debug!(
@@ -6230,6 +6784,8 @@ impl RuntimeManager {
                     obligation.projection.state_updated_at,
                     false,
                 )
+            } else if is_sub_agent {
+                (conv.state.clone(), conv.state_updated_at, false)
             } else {
                 self.determine_resume_state(conversation_id).await?
             };
@@ -6521,6 +7077,7 @@ impl RuntimeManager {
             identity: identity.clone(),
             state_rx: state_rx.clone(),
             startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
+            sub_agent_run: live_sub_agent_run.clone(),
         };
         // Another caller may have completed construction while this caller was
         // awaiting DB/tool setup. Publish exactly one runtime and discard the
@@ -6550,6 +7107,7 @@ impl RuntimeManager {
                     identity,
                     state_rx,
                     startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
+                    sub_agent_run: live_sub_agent_run.clone(),
                 },
             );
             // The live handle and reservation hand-off change atomically under
@@ -6557,10 +7115,18 @@ impl RuntimeManager {
             reservations.remove(conversation_id);
         }
 
+        let sub_agent_retirement = live_sub_agent_run
+            .as_ref()
+            .map(|run| run.retired.clone().drop_guard());
         tokio::spawn(async move {
+            let _sub_agent_retirement = sub_agent_retirement;
             let disposition = phoenix_db::operation("conversation_runtime", runtime.run()).await;
             manager_for_cleanup
-                .handle_primary_runtime_exit(&cleanup_conversation, disposition)
+                .handle_primary_runtime_exit(
+                    &cleanup_conversation,
+                    disposition,
+                    live_sub_agent_run.as_ref().map(|run| run.id.as_str()),
+                )
                 .await;
 
             // Only remove this runtime's HashMap entry. After evict_runtime()
@@ -6654,6 +7220,7 @@ impl RuntimeManager {
                 identity: Arc::new(()),
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+                sub_agent_run: None,
             },
         );
     }
@@ -6683,6 +7250,7 @@ impl RuntimeManager {
                 identity: Arc::new(()),
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+                sub_agent_run: None,
             },
         );
         event_rx
@@ -6860,7 +7428,12 @@ impl RuntimeManager {
                 .map_err(|error| error.to_string())?
         {
             self.bash_handles
-                .begin_unattached_controller_retirement(conversation_id)
+                .begin_unattached_controller_retirement(
+                    handle
+                        .sub_agent_run
+                        .as_ref()
+                        .map_or(conversation_id, |run| &run.id),
+                )
                 .await;
         }
         deposit_turn_trigger(&handle);
@@ -7431,16 +8004,7 @@ impl RuntimeManager {
     /// observe the row gone seconds later).
     pub async fn try_get_handle(&self, conversation_id: &str) -> Option<ConversationHandle> {
         let runtimes = self.runtimes.read().await;
-        runtimes.get(conversation_id).map(|h| ConversationHandle {
-            event_tx: h.event_tx.clone(),
-            acknowledged_event_tx: h.acknowledged_event_tx.clone(),
-            handoff_review_tx: h.handoff_review_tx.clone(),
-            turn_trigger: h.turn_trigger.clone(),
-            broadcast_tx: h.broadcast_tx.clone(),
-            identity: h.identity.clone(),
-            state_rx: h.state_rx.clone(),
-            startup_llm_recovery_ack: Arc::clone(&h.startup_llm_recovery_ack),
-        })
+        runtimes.get(conversation_id).cloned()
     }
 
     /// Subscribe to the authoritative in-memory state for one conversation.
@@ -9559,6 +10123,7 @@ mod scope_liveness_tests {
                     .handle_primary_runtime_exit(
                         &conversation,
                         executor::RuntimeExitDisposition::FatalLocalAuthorityLoss,
+                        None,
                     )
                     .await;
             })
@@ -9949,7 +10514,7 @@ mod scope_liveness_tests {
                 manager
                     .handle_spawn_request(SubAgentSpawnRequest {
                         invocation: phoenix_db::SubAgentSpawnInvocation { batch_id: "atomic-subagent-batch".into(), parent_conversation_id: parent.id.clone(), assistant_message_id: "assistant".into(), tool_use_id: "spawn".into() },
-                        specs: vec![SubAgentSpec {
+                        kind: SubAgentAdmissionKind::Spawn(vec![SubAgentSpec {
                             agent_id: agent_id.to_string(),
                             task: "persist all child semantics".to_string(),
                             environment: phoenix_core::domain::sm_state::ConversationExecutionEnvironment::NoFilesystem,
@@ -9961,7 +10526,7 @@ mod scope_liveness_tests {
                             max_turns: 1,
                             agent_name: Some("atomic-test".to_string()),
                             persona: Some("test persona".to_string()),
-                        }],
+                        }]),
                         parent_scope: None,
                         parallel_work_qualified: false,
                         parent_turn_link: opentelemetry::trace::SpanContext::NONE,
@@ -10051,7 +10616,7 @@ mod scope_liveness_tests {
                     assistant_message_id: "assistant".into(),
                     tool_use_id: "spawn".into(),
                 },
-                specs: vec![spec.clone()],
+                kind: SubAgentAdmissionKind::Spawn(vec![spec.clone()]),
                 parent_scope: None,
                 parallel_work_qualified: false,
                 parent_turn_link: opentelemetry::trace::SpanContext::NONE,
@@ -10214,6 +10779,7 @@ mod scope_liveness_tests {
                 identity: Arc::new(()),
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+                sub_agent_run: None,
             },
         );
         (event_rx, acknowledged_event_rx)
@@ -10709,6 +11275,7 @@ mod scope_liveness_tests {
                 .unwrap();
             let parent_state = ConvState::CancellingSubAgents {
                 pending: vec![phoenix_core::domain::sm_state::PendingSubAgent {
+                    child_id: None,
                     agent_id: child_id.into(),
                     task: "durable research".into(),
                     mode: SubAgentMode::Explore,
@@ -11486,14 +12053,19 @@ mod scope_liveness_tests {
             .collect();
         assert_eq!(child_requests.len(), 3);
         for request in &child_requests {
-            let tools: std::collections::BTreeSet<_> = request
-                .tool_availability
+            let availability = &request.tool_availability;
+            let declarations: std::collections::BTreeSet<_> = availability
                 .declarations()
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect();
+            let callable: std::collections::BTreeSet<_> = availability
+                .callable_names()
+                .iter()
+                .map(String::as_str)
+                .collect();
             assert_eq!(
-                tools,
+                callable,
                 std::collections::BTreeSet::from([
                     "think",
                     "query_database",
@@ -11505,6 +12077,10 @@ mod scope_liveness_tests {
                     "submit_result",
                     "submit_error"
                 ])
+            );
+            assert_eq!(
+                declarations,
+                callable.into_iter().chain(["submit_partial"]).collect()
             );
         }
         let child_id = &child_requests[0]
@@ -11646,6 +12222,7 @@ mod scope_liveness_tests {
                 identity: Arc::new(()),
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+                sub_agent_run: None,
             },
         );
         acknowledged_event_rx
@@ -12038,6 +12615,7 @@ mod scope_liveness_tests {
                 identity: Arc::new(()),
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+                sub_agent_run: None,
             },
         );
 
@@ -12266,6 +12844,7 @@ mod scope_liveness_tests {
                 identity: Arc::new(()),
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+                sub_agent_run: None,
             },
         );
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -13628,6 +14207,7 @@ mod scope_liveness_tests {
                 identity: Arc::new(()),
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+                sub_agent_run: None,
             },
         );
     }

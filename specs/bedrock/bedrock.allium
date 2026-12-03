@@ -69,7 +69,8 @@ value ToolResult {
 }
 
 value SubAgentResult {
-    agent_id: String
+    run_id: String
+    child_id: String
     outcome: SubAgentOutcome
 }
 
@@ -198,9 +199,11 @@ contract ToolRoundAdmission {
 
 contract ParentTerminalAcceptance {
     @invariant AcceptanceIsOneEstablishedCommit
-        -- REQ-BED-008 / REQ-SA-004: adopting the exact pending child into
-        -- completed and its normal parent-acceptance marker is one established
-        -- native transaction. SubAgentParentAcceptanceCommitted observes that
+        -- REQ-BED-008 / REQ-SA-004 / REQ-SA-012: adopting the exact pending
+        -- run and recording its parent acceptance is one established native
+        -- transaction. For a continuation this commit establishes the
+        -- result under its exact held tool call for the containing round.
+        -- SubAgentParentAcceptanceCommitted observes that
         -- transaction; it is not emitted by raw transport, buffering, or merely
         -- evaluating a pure reducer proposal. Failed establishment leaves
         -- delivery owed; unclassified local authority follows REQ-BED-033.
@@ -230,7 +233,7 @@ enum ConversationErrorKind {
     | content_filter
 }
 enum ToolOutcome { success | error | cancelled }
-enum SubAgentOutcome { success | implicit_completion | failure | timed_out }
+enum SubAgentOutcome { success | implicit_completion | budget_exhausted | failure | timed_out }
 enum RecoveryKind { credential }
 enum RecoveryResumeTarget { conversation_turn | continuation_summary | server_overload_retry }
 enum TaskApprovalDecision {
@@ -563,9 +566,9 @@ entity Conversation {
     tool_queue: List<ToolCall> when core_status = executing_tools
     cancelling_tool_use_id: String when core_status = cancelling_tool
     tool_results: List<ToolResult> when core_status = executing_tools | cancelling_tool
-    accumulated_sub_agents: Set<Conversation> when core_status = executing_tools
+    accumulated_sub_agents: Set<String> when core_status = executing_tools
     skipped_tools: List<ToolCall> when core_status = cancelling_tool
-    sub_agents_pending: Set<Conversation>
+    sub_agents_pending: Set<String>
         when core_status = awaiting_sub_agents | cancelling_tool | cancelling_sub_agents
     sub_agents_completed: List<SubAgentResult>
         when core_status = awaiting_sub_agents | cancelling_sub_agents
@@ -706,19 +709,19 @@ variant Parent : Conversation {
 -- or Terminal (parent-only).
 variant SubAgent : Conversation {
     parent: Conversation
-    sub_agent_status: completed | failed
+    sub_agent_run_id: String
+    sub_agent_status: running | completed | failed | budget_exhausted
 
     grace_turn_granted: Boolean = false
     completion_result: String when sub_agent_status = completed
     failure_error: String when sub_agent_status = failed
     failure_error_class: ErrorClass? when sub_agent_status = failed
+    progress_report: String? when sub_agent_status = budget_exhausted
 
-    is_terminal: sub_agent_status in { completed, failed }
+    is_terminal: sub_agent_status in { completed, failed, budget_exhausted }
 
-    -- Sub-agent status is set exactly once, at terminal transition. There are
-    -- no intermediate sub_agent_status values. Terminal states: completed,
-    -- failed. (Not expressed as a v3 `transitions` block: grammar does not
-    -- support transitions inside `variant` bodies.)
+    -- This projects the current run. Earlier run outcomes belong to their
+    -- respective admissions and remain available after rebinding this projection.
     --
     -- Entity-level invariant (grammar does not support `invariant` inside
     -- `variant` bodies either): sub-agents cannot spawn further sub-agents —
@@ -819,6 +822,8 @@ rule LlmRespondsWithTools {
     requires: conversation.core_status = llm_requesting
     requires: tool_calls.count > 0
     requires: not is_sole_intercepted_tool(tool_calls)
+    requires: conversation.kind = Parent or not conversation.grace_turn_granted
+    requires: not tool_calls.any(t => t.name = "submit_partial")
     requires: not conversation.context_at_threshold
     ensures: conversation.core_status = executing_tools
     ensures: conversation.current_tool = tool_calls.first
@@ -829,11 +834,25 @@ rule LlmRespondsWithTools {
     ensures: ToolExecutionStarted(conversation, tool_calls.first)
 }
 
+rule RejectPartialSubmissionOutsideGrace {
+    when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
+    requires: conversation.kind = SubAgent
+    requires: conversation.core_status = llm_requesting
+    requires: valid_tool_identities(content, tool_calls)
+    requires: not conversation.context_at_threshold
+    requires: not conversation.grace_turn_granted
+    requires: tool_calls.any(t => t.name = "submit_partial")
+    ensures: ToolRoundRejected(conversation, tool_calls, "submit_partial requires the grace request")
+    ensures: LlmRequestDispatched(conversation)
+}
+
 -- Intercepted tool mixed with other tools -> error results fed back to LLM
 rule InterceptedToolNotSole {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
     requires: conversation.core_status = llm_requesting
+    requires: conversation.kind = Parent or not conversation.grace_turn_granted
+    requires: not tool_calls.any(t => t.name = "submit_partial")
     requires: tool_calls.count > 1
     requires: tool_calls.any(t => is_intercepted_tool(t.name))
     let msg = intercepted_tool_name(tool_calls) + " must be the only tool in response"
@@ -957,7 +976,7 @@ rule SpawnAgentsCompletesWithMoreTools {
     ensures: conversation.tool_results.add(result)
     ensures:
         for agent in spawned_agents:
-            conversation.accumulated_sub_agents.add(agent)
+            conversation.accumulated_sub_agents.add(agent.sub_agent_run_id)
             agent.product_conversation = conversation.product_conversation
             agent.parent = conversation
     ensures: conversation.current_tool = next_tool
@@ -970,7 +989,7 @@ rule SpawnAgentsCompletesAsLastTool {
     requires: conversation.core_status = executing_tools
     requires: conversation.tool_queue.count = 0
     requires: result.tool_use_id = conversation.current_tool.tool_use_id
-    let pending_children = conversation.accumulated_sub_agents + spawned_agents
+    let pending_children = conversation.accumulated_sub_agents + run_ids(spawned_agents)
     ensures: conversation.tool_results.add(result)
     ensures:
         for agent in spawned_agents:
@@ -1078,10 +1097,10 @@ rule CancelDuringSubAgentWait {
 rule LastSubAgentDuringCancellation {
     when: SubAgentReportsResult(conversation, result)
     requires: conversation.core_status = cancelling_sub_agents
-    requires: result.agent_id in conversation.sub_agents_pending
+    requires: result.run_id in conversation.sub_agents_pending
     requires: conversation.sub_agents_pending.count = 1
     let forced_tool_retired = conversation.forced_tool_retirement_observed
-    ensures: conversation.sub_agents_pending.remove(result.agent_id)
+    ensures: conversation.sub_agents_pending.remove(result.run_id)
     ensures: conversation.sub_agents_completed.add(result)
     ensures: conversation.core_status = idle
     ensures: conversation.forced_tool_retirement_observed = null
@@ -1102,9 +1121,9 @@ rule LastSubAgentDuringCancellation {
 rule SubAgentResultDuringCancellation {
     when: SubAgentReportsResult(conversation, result)
     requires: conversation.core_status = cancelling_sub_agents
-    requires: result.agent_id in conversation.sub_agents_pending
+    requires: result.run_id in conversation.sub_agents_pending
     requires: conversation.sub_agents_pending.count > 1
-    ensures: conversation.sub_agents_pending.remove(result.agent_id)
+    ensures: conversation.sub_agents_pending.remove(result.run_id)
     ensures: conversation.sub_agents_completed.add(result)
     ensures: conversation.forced_tool_retirement_observed = previous(conversation.forced_tool_retirement_observed)
 }
@@ -1193,7 +1212,7 @@ rule BackstopTerminalEvidenceEntersNormalFanIn {
     when: SubAgentBackstopTerminalEvidenceEstablished(conversation, result)
     requires: live_runtime_authority_open(conversation)
     requires: conversation.core_status = cancelling_sub_agents
-    requires: result.agent_id in conversation.sub_agents_pending
+    requires: result.run_id in conversation.sub_agents_pending
     ensures: ParentTerminalTransportArrived(conversation, result)
 }
 
@@ -1383,18 +1402,18 @@ rule UnreadyParentRetainsTerminalTransport {
 rule SubAgentReportsResultMorePending {
     when: SubAgentReportsResult(conversation, result)
     requires: conversation.core_status = awaiting_sub_agents
-    requires: result.agent_id in conversation.sub_agents_pending
+    requires: result.run_id in conversation.sub_agents_pending
     requires: conversation.sub_agents_pending.count > 1
-    ensures: conversation.sub_agents_pending.remove(result.agent_id)
+    ensures: conversation.sub_agents_pending.remove(result.run_id)
     ensures: conversation.sub_agents_completed.add(result)
 }
 
 rule LastSubAgentReportsResult {
     when: SubAgentReportsResult(conversation, result)
     requires: conversation.core_status = awaiting_sub_agents
-    requires: result.agent_id in conversation.sub_agents_pending
+    requires: result.run_id in conversation.sub_agents_pending
     requires: conversation.sub_agents_pending.count = 1
-    ensures: conversation.sub_agents_pending.remove(result.agent_id)
+    ensures: conversation.sub_agents_pending.remove(result.run_id)
     ensures: conversation.sub_agents_completed.add(result)
     ensures: conversation.core_status = llm_requesting
     ensures: conversation.retry_attempt = 1
@@ -1404,13 +1423,53 @@ rule LastSubAgentReportsResult {
 rule DuplicateSubAgentResultIsIdempotent {
     when: SubAgentReportsResult(conversation, result)
     requires: conversation.core_status in { awaiting_sub_agents, cancelling_sub_agents }
-    requires: result.agent_id not in conversation.sub_agents_pending
-    requires: conversation.sub_agents_completed.any(r => r.agent_id = result.agent_id)
-    ensures: DuplicateSubAgentResultAccepted(conversation, result.agent_id)
+    requires: result.run_id not in conversation.sub_agents_pending
+    requires: conversation.sub_agents_completed.any(r => r.run_id = result.run_id)
+    ensures: DuplicateSubAgentResultAccepted(conversation, result.run_id)
     ensures: conversation.sub_agents_pending = previous(conversation.sub_agents_pending)
     ensures: conversation.sub_agents_completed = previous(conversation.sub_agents_completed)
-    ensures: LlmDispatchCountForSubAgent(conversation, result.agent_id)
-        = previous(LlmDispatchCountForSubAgent(conversation, result.agent_id))
+    ensures: LlmDispatchCountForSubAgent(conversation, result.run_id)
+        = previous(LlmDispatchCountForSubAgent(conversation, result.run_id))
+}
+
+-- REQ-SA-012: continuation owns a single tool result, even when the
+-- parent assistant message contains other calls.
+rule ContinuedChildOutcomeAnswersExactCall {
+    when: ContinuedChildResultArrived(conversation, assistant_message_id, tool_use_id, result)
+    requires: continued_child_call_owns_run(conversation, assistant_message_id, tool_use_id, result.run_id)
+    requires: not continued_child_call_answered(conversation, assistant_message_id, tool_use_id)
+    ensures: ContinuedChildResultAndParentAcceptanceRequested(conversation,
+        assistant_message_id, tool_use_id, result)
+
+    @guidance
+        -- Commit the result and acceptance together under the same exact
+        -- call. Normal tool-round completion and cancellation still govern
+        -- the containing round. No per-call wait can advance the parent past
+        -- other unresolved round members.
+}
+
+rule CancellationTargetsContinuedChildRun {
+    when: UserCancels(conversation)
+    let admissions = exact_continuation_admissions_in_flight(conversation)
+    let waits = unresolved_child_continuations(conversation)
+    ensures:
+        for call in admissions:
+            ChildContinuationAdmissionCancelRequested(conversation,
+                call.assistant_message_id, call.tool_use_id)
+        for wait in waits:
+            ContinuedChildCancelRequested(wait.run_id)
+}
+
+rule RestartSettlesInterruptedChildContinuation {
+    when: ChildContinuationRecovered(conversation, assistant_message_id, tool_use_id, run_id)
+    requires: continued_child_call_owns_run(conversation, assistant_message_id, tool_use_id, run_id)
+    ensures: ContinuedChildResultArrived(conversation, assistant_message_id,
+        tool_use_id, established_or_interrupted_run_outcome(run_id))
+    ensures: NoChildToolReplay(run_id)
+    @guidance
+        -- Resolve the exact admission before generic interrupted-tool repair
+        -- can fabricate a result for this call, and before interrupted parent
+        -- turn recovery can use the round. Use the committed outcome if present.
 }
 
 ------------------------------------------------------------
@@ -3503,24 +3562,30 @@ rule UnsafeRetryRequiresConcreteProposal {
 rule SubAgentImplicitCompletion {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 0
+    requires: not conversation.grace_turn_granted
     requires: content = null
     ensures: conversation.sub_agent_status = completed
     ensures: conversation.completion_result = ""
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 -- Sub-agent text-only with content -> also implicit completion
 rule SubAgentTextOnlyCompletion {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 0
+    requires: not conversation.grace_turn_granted
     requires: content != null
     ensures: conversation.sub_agent_status = completed
     ensures: conversation.completion_result = extract_text(content)
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 -- ===========================================================
@@ -3530,23 +3595,27 @@ rule SubAgentTextOnlyCompletion {
 rule SubAgentSubmitsResult {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 1
-    requires: tool_calls.first.name = "submit_result"
+    requires: is_valid_child_submission(tool_calls.first, "submit_result")
     ensures: conversation.sub_agent_status = completed
     ensures: conversation.completion_result = parse_result(tool_calls.first)
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 rule SubAgentSubmitsError {
     when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
     requires: valid_tool_identities(content, tool_calls)
+    requires: conversation.kind = SubAgent
     requires: conversation.core_status = llm_requesting
+    requires: not conversation.context_at_threshold
     requires: tool_calls.count = 1
-    requires: tool_calls.first.name = "submit_error"
+    requires: is_valid_child_submission(tool_calls.first, "submit_error")
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = parse_error(tool_calls.first)
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 -- ===========================================================
@@ -3560,7 +3629,7 @@ rule SubAgentCancelled {
     requires: conversation.core_status not in { executing_tools, cancelling_tool }
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = UserCancels.reason or "Cancelled"
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 -- REQ-SA-005 / REQ-BED-005: a child shares the full foreground drain barrier
@@ -3575,7 +3644,7 @@ rule SubAgentFinalForegroundCompletionDuringCancellation {
     ensures: CancellationCheckpointed(conversation)
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = cancellation_failure(conversation)
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 rule SubAgentFinalForegroundAbortDuringCancellation {
@@ -3586,7 +3655,7 @@ rule SubAgentFinalForegroundAbortDuringCancellation {
     ensures: CancellationCheckpointed(conversation)
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = cancellation_failure(conversation)
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 rule SubAgentForegroundRetirementDuringCancellation {
@@ -3597,7 +3666,7 @@ rule SubAgentForegroundRetirementDuringCancellation {
     ensures: CancellationCheckpointed(conversation)
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = cancellation_failure(conversation)
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 -- ===========================================================
@@ -3611,7 +3680,7 @@ rule SubAgentLlmError {
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = message
     ensures: conversation.failure_error_class = error_class
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 -- ===========================================================
@@ -3625,7 +3694,7 @@ rule SubAgentContextExhausted {
     requires: conversation.context_at_threshold
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = "Context exhausted before result submission"
-    ensures: SubAgentCompleted(conversation)
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 
 -- ===========================================================
@@ -3633,38 +3702,61 @@ rule SubAgentContextExhausted {
 -- ===========================================================
 
 rule SubAgentTurnLimitGraceTurn {
-    when: TurnLimitReached(conversation)
+    when: TurnLimitReached(conversation, run_id)
+    requires: conversation.sub_agent_run_id = run_id
+    requires: conversation.sub_agent_status = running
     requires: not conversation.grace_turn_granted
     ensures: conversation.grace_turn_granted = true
     ensures: MetaUserMessageInjected(conversation, content: GraceTurnTerminalGuidance(conversation.mode))
-    ensures: GraceTurnGuidanceNamesUsefulTerminalTools(conversation, tools: {"submit_result", "submit_error"})
+    ensures: GraceTurnGuidanceNamesUsefulTerminalTools(conversation,
+        tools: {"submit_result", "submit_partial", "submit_error"})
     ensures: LlmRequestDispatched(conversation)
 
     @guidance
-        -- Grace turn is an executor-level concern: the executor injects a
-        -- user-role meta message so the guidance is visible to the LLM, then
-        -- allows one more LLM request. Status stays at llm_requesting (no
-        -- transition). Explore guidance asks for findings via submit_result;
-        -- Work guidance says submit_result is useful only for completed work and
-        -- routes unfinished required edits through submit_error. Text-only
-        -- implicit completion remains a bedrock terminal path when admitted by the
-        -- reducer. Other tool calls are not modeled as forbidden by the
-        -- runtime; they simply do not produce the terminal outcome needed to avoid
-        -- GraceTurnExhausted.
+        -- The final request retains completed ordinary-tool rounds. Provider
+        -- retries retain the same three-tool surface and spend no additional
+        -- regular turn. Explicit result or error follows the usual terminal
+        -- rules. The executor rejects an ordinary tool at this boundary.
 }
 
-rule SubAgentTurnLimitHardStop {
-    when: GraceTurnExhausted(conversation, partial_result)
-    requires: conversation.grace_turn_granted = true
-    ensures:
-        if partial_result != null:
-            conversation.sub_agent_status = completed
-            conversation.completion_result = partial_result
-            SubAgentCompleted(conversation) with outcome = success
-        else:
-            conversation.sub_agent_status = failed
-            conversation.failure_error = "Turn limit exceeded, no output"
-            SubAgentCompleted(conversation) with outcome = failure
+rule SubAgentGraceResponseReportsPartialOrExhausts {
+    when: LlmResponds(conversation, content, tool_calls, end_turn, usage)
+    requires: conversation.kind = SubAgent
+    requires: conversation.core_status = llm_requesting
+    requires: conversation.grace_turn_granted
+    requires: valid_tool_identities(content, tool_calls)
+    requires: not conversation.context_at_threshold
+    requires: not GraceResponseIsExplicitSuccessOrError(tool_calls)
+    ensures: GraceTurnExhausted(conversation, conversation.sub_agent_run_id,
+        grace_partial_report(content, tool_calls))
+}
+
+rule SubAgentTurnLimitSettlesBudgetExhaustion {
+    when: GraceTurnExhausted(conversation, run_id, partial_result)
+    requires: conversation.sub_agent_run_id = run_id
+    requires: conversation.sub_agent_status = running
+    requires: conversation.grace_turn_granted
+    ensures: conversation.sub_agent_status = budget_exhausted
+    ensures: conversation.progress_report = partial_result
+    ensures: SubAgentRunEnded(conversation, run_id) with outcome = budget_exhausted
+
+    @guidance
+        -- An admitted submit_partial or fresh text alone supplies the optional
+        -- report. Absent or unusable grace output leaves the report absent.
+        -- A separately established timeout, context failure, or runtime
+        -- failure retains its own outcome. The partial submission, when
+        -- present, receives its exact tool result at terminal commit.
+}
+
+rule ApprovedChildRunUsesOrdinaryRequestSurface {
+    when: SubAgentContinuationActivated(conversation, run_id)
+    requires: conversation.is_terminal
+    ensures: conversation.sub_agent_run_id = run_id
+    ensures: conversation.sub_agent_status = running
+    ensures: conversation.grace_turn_granted = false
+    ensures: conversation.core_status = llm_requesting
+    ensures: conversation.retry_attempt = 1
+    ensures: LlmRequestDispatched(conversation)
 }
 
 ------------------------------------------------------------
@@ -3863,8 +3955,34 @@ rule ModeChangeNotification {
 --       Returns the durable number of child identities admitted for the tool
 --       round represented by conversation's pending and completed collections.
 --
---   no_duplicate_agent_ids(results: List<SubAgentResult>) -> Boolean
---       True exactly when each child identity occurs at most once.
+--   run_ids(children: Set<Conversation>) -> Set<String>
+--       The exact run IDs admitted by this spawn invocation.
+--   no_duplicate_run_ids(results: List<SubAgentResult>) -> Boolean
+--       True exactly when each run identity occurs at most once.
+--   GraceResponseIsExplicitSuccessOrError(tool_calls) -> Boolean
+--       Exactly one valid submit_result or submit_error.
+--   grace_partial_report(content, tool_calls) -> String?
+--       The nonblank report supplied by a sole valid submit_partial, or fresh
+--       text in a text-only response. Every other response supplies no report.
+--   exact_child_initial_dispatch_claimed(conversation, run_id) -> Boolean
+--       Live ownership of the exact successor's committed dispatch claim.
+--   exact_interrupted_continuation_found(conversation, assistant_message_id, tool_use_id, run_id)
+--       Startup has located this durable obligation and retired its previous owner.
+--   continued_child_call_owns_run(conversation, assistant_message_id, tool_use_id, run_id)
+--       The exact durable parent invocation is bound to that one run.
+--   continued_child_call_answered(conversation, assistant_message_id, tool_use_id)
+--       The exact invocation has an established result and acceptance.
+--   unresolved_child_continuations(conversation)
+--       Exact run identities durably owned by calls in the cancelled turn.
+--   exact_continuation_admissions_in_flight(conversation)
+--       The selected native call owners, including ones whose writes have not
+--       returned. Their admission classification still owes cancellation settlement.
+--   established_or_interrupted_run_outcome(run_id) -> SubAgentResult
+--       Preserve any established terminal outcome. Otherwise establish the
+--       interruption only after old execution ownership is retired.
+--   provider_owns_outstanding_response(provider, conversation) -> Boolean
+--       The response belongs to the exact current request, including the
+--       child run identity where applicable.
 --
 --   SubAgentFanInSettled(conversation: Conversation) -> Boolean
 --       True exactly when the parent leaves sub-agent awaiting or cancellation
@@ -4355,30 +4473,24 @@ invariant NoRecursiveSubAgents {
         c.sub_agents.count = 0
 }
 
--- Sub-agent notifies parent exactly once
-invariant SubAgentNotifiesParentOnce {
-    for c in SubAgent:
-        count(SubAgentCompleted(c)) <= 1
-}
-
--- Grace turn resolves to terminal
+-- A transcript may project a subsequent run after terminal settlement.
 invariant GraceTurnOutcome {
     for c in SubAgent:
         c.grace_turn_granted and c.is_terminal
-            implies (c.sub_agent_status = completed or c.sub_agent_status = failed)
+            implies c.sub_agent_status in { completed, failed, budget_exhausted }
 }
 
 -- REQ-BED-001: Pure state transitions
 -- Enforced by construction: transitions are pure functions.
 
 -- REQ-BED-008: Sub-agent fan-in conservation. Every accepted result removes
--- the same durable child identity from pending and adds one completed outcome;
+-- the same durable run identity from pending and adds one completed outcome;
 -- duplicates leave both collections and parent dispatch unchanged.
 invariant SubAgentFanInConservesAdmittedChildren {
     for c in Conversations where c.core_status in { awaiting_sub_agents, cancelling_sub_agents }:
         c.sub_agents_pending.count + c.sub_agents_completed.count
             = admitted_sub_agent_count(c)
-        and no_duplicate_agent_ids(c.sub_agents_completed)
+        and no_duplicate_run_ids(c.sub_agents_completed)
 }
 
 invariant ParentSettlementRequiresCompleteSubAgentFanIn {
@@ -4719,17 +4831,23 @@ surface RuntimeChildResultObservations {
         SubAgentParentAcceptanceCommitted(conversation, result)
             when executor_owns_conversation(runtime, conversation)
                  and exact_parent_child_commit_established(conversation, result)
+        SubAgentContinuationActivated(conversation, run_id)
+            when executor_owns_conversation(runtime, conversation)
+                 and exact_child_initial_dispatch_claimed(conversation, run_id)
+        ChildContinuationRecovered(conversation, assistant_message_id, tool_use_id, run_id)
+            when exact_interrupted_continuation_found(conversation, assistant_message_id,
+                tool_use_id, run_id)
 
     @guarantee DurableParentAndChildCorrelation
-        -- The delivered result retains the admitted child's exact identity and
+        -- The delivered result retains the admitted run and child identities and
         -- durable parent destination, under the sub-agent terminal-evidence and
         -- delivery contracts. Bedrock's pending/completed membership guards own
         -- acceptance and duplicate handling; delivery alone is not acceptance.
 
     @guarantee NativeCommitIsTheOnlyAcceptanceReceiptProducer
-        -- The ready event evaluates a fan-in transition, but does not itself
+        -- The ready event evaluates the appropriate result transition but does not itself
         -- acknowledge delivery. Only the established native transaction adopting
-        -- that exact parent state together with the child's acceptance marker
+        -- that exact parent state or call result together with the run's acceptance marker
         -- provides SubAgentParentAcceptanceCommitted. A failed write keeps the
         -- raw result owed/buffered; an unclassified write follows REQ-BED-033.
         -- A pure transition proposal remains private until this establishment.
@@ -4744,6 +4862,19 @@ surface RuntimeChildResultObservations {
         -- guards then move each child pending -> completed once. Results from
         -- another round are not reattributed to this round. The process-local
         -- buffer is not independent durable delivery or restart authority.
+}
+
+surface ProviderResponses {
+    facing provider: LlmProvider
+    context conversation: Conversation
+
+    provides:
+        LlmResponds(conversation, content, tool_calls, end_turn, usage)
+            when provider_owns_outstanding_response(provider, conversation)
+
+    @guarantee RequestIdentity
+        -- Each response belongs to the still-owned request. A response from
+        -- an earlier child run cannot act on the latest run.
 }
 
 surface RuntimeCancellationBackstopObservations {

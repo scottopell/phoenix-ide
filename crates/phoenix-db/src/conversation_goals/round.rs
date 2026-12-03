@@ -276,7 +276,7 @@ pub(crate) async fn write_round_tx(
             "tool round transcript differs".into(),
         ));
     }
-    match input {
+    let written = match input {
         ToolRoundWrite::Finalized(results) => {
             let replayed = persist_finalized_round_tx(tx, assistant, results).await?;
             Ok(RoundWriteOutcome {
@@ -298,7 +298,15 @@ pub(crate) async fn write_round_tx(
         )
         .await
         .map_err(db_error),
-    }
+    }?;
+    crate::sub_agent_continuation_receipt::accept_continuations_in_tool_round(
+        tx,
+        assistant,
+        &written.results,
+        state_updated_at,
+    )
+    .await?;
+    Ok(written)
 }
 
 pub(crate) fn validate_round_shape(checkpoint: &GoalRoundCheckpoint<'_>) -> Result<()> {

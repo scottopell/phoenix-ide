@@ -31,6 +31,7 @@ use phoenix_core::domain::mode_context::ModeContext;
 use phoenix_core::domain::retry_policy::{
     AutoRetryPolicy, GENERIC_MAX_ATTEMPTS, OVERLOAD_MAX_ATTEMPTS,
 };
+use phoenix_core::domain::sub_agent_result::{continued_child_result, continued_child_run_id};
 use phoenix_core::domain::tool_round::{
     result_for_invocation, validate_response_tool_calls, ToolRoundAssembly, ToolRoundError,
 };
@@ -984,7 +985,8 @@ pub fn transition_core(
 
         // Tool Execution (REQ-BED-004)
         (CoreState::ToolExecuting { .. }, CoreEvent::ToolComplete { .. })
-        | (CoreState::ToolExecuting { .. }, CoreEvent::SpawnAgentsComplete { .. }) => {
+        | (CoreState::ToolExecuting { .. }, CoreEvent::SpawnAgentsComplete { .. })
+        | (CoreState::ToolExecuting { .. }, CoreEvent::SubAgentResult { .. }) => {
             handle_core_tool_complete(state, event)
         }
 
@@ -1375,7 +1377,7 @@ fn cancel_ordinary_sibling(
     .with_effect(Effect::notify_state_change())))
 }
 
-/// Handles `ToolComplete` and `SpawnAgentsComplete` events during `ToolExecuting` state.
+/// Handles tool completion and sub-agent admission or results during a tool round.
 #[allow(clippy::too_many_lines)]
 fn handle_core_tool_complete(
     state: &CoreState,
@@ -1392,15 +1394,85 @@ fn handle_core_tool_complete(
         unreachable!("handle_core_tool_complete called in non-ToolExecuting state");
     };
 
+    let continuation_run = matches!(current_tool.input, ToolInput::ContinueSubagent(_))
+        .then(|| continued_child_run_id(&assistant_message.message_id, &current_tool.id));
+    let waiting_for_continuation = continuation_run.as_ref().is_some_and(|run_id| {
+        pending_sub_agents
+            .iter()
+            .any(|agent| agent.agent_id == *run_id)
+    });
+
     if let CoreEvent::ToolComplete {
         tool_use_id,
         result,
     } = event
     {
+        if waiting_for_continuation {
+            return Err(TransitionError::InvalidTransition {
+                state: state.variant_name(),
+                event: "ToolComplete",
+            });
+        }
         return complete_ordinary_sibling(state, &tool_use_id, result);
     }
 
     match event {
+        CoreEvent::SpawnAgentsComplete {
+            tool_use_id,
+            result,
+            spawned,
+        } if continuation_run.is_some() && tool_use_id == current_tool.id => {
+            if waiting_for_continuation
+                || result.tool_use_id != tool_use_id
+                || !matches!(spawned.as_slice(), [run]
+                    if continuation_run.as_deref() == Some(run.agent_id.as_str()))
+            {
+                return Err(TransitionError::InvalidTransition {
+                    state: state.variant_name(),
+                    event: "SpawnAgentsComplete",
+                });
+            }
+            let mut pending = pending_sub_agents.clone();
+            pending.extend(spawned);
+            Ok(CoreTransitionResult::new(CoreState::ToolExecuting {
+                current_tool: current_tool.clone(),
+                remaining_tools: remaining_tools.clone(),
+                completed_results: completed_results.clone(),
+                pending_sub_agents: pending,
+                assistant_message: assistant_message.clone(),
+            })
+            .with_effect(Effect::PersistState)
+            .with_effect(Effect::notify_state_change()))
+        }
+
+        CoreEvent::SubAgentResult { agent_id, outcome }
+            if waiting_for_continuation
+                && continuation_run.as_deref() == Some(agent_id.as_str()) =>
+        {
+            let ToolInput::ContinueSubagent(input) = &current_tool.input else {
+                unreachable!("an admitted continuation owns a typed continue call");
+            };
+            let result = continued_child_result(
+                current_tool.id.clone(),
+                &input.child_id,
+                &agent_id,
+                &outcome,
+            );
+            let pending = pending_sub_agents
+                .iter()
+                .filter(|agent| agent.agent_id != agent_id)
+                .cloned()
+                .collect();
+            let state = CoreState::ToolExecuting {
+                current_tool: current_tool.clone(),
+                remaining_tools: remaining_tools.clone(),
+                completed_results: completed_results.clone(),
+                pending_sub_agents: pending,
+                assistant_message: assistant_message.clone(),
+            };
+            complete_ordinary_sibling(&state, &current_tool.id, result.into())
+        }
+
         // SpawnAgentsComplete (more tools) -> accumulate
         CoreEvent::SpawnAgentsComplete {
             tool_use_id,
@@ -1481,6 +1553,107 @@ fn handle_core_tool_complete(
     }
 }
 
+fn settle_cancelled_continuation(
+    state: &CoreState,
+    event: &CoreEvent,
+) -> Option<Result<CoreTransitionResult, TransitionError>> {
+    let CoreState::CancellingTool {
+        tool_use_id,
+        cause,
+        skipped_tools,
+        completed_results,
+        assistant_message,
+        pending_sub_agents,
+    } = state
+    else {
+        return None;
+    };
+    let run_id = continued_child_run_id(&assistant_message.message_id, tool_use_id);
+    let continued = pending_sub_agents
+        .iter()
+        .find(|child| child.agent_id == run_id)?;
+
+    Some(match event {
+        CoreEvent::SubAgentResult { agent_id, outcome } if agent_id == &run_id => {
+            let Some(child_id) = continued.child_id.as_deref() else {
+                return Some(Err(TransitionError::InvalidTransition {
+                    state: state.variant_name(),
+                    event: event.variant_name(),
+                }));
+            };
+            let receipt = continued_child_result(tool_use_id.clone(), child_id, &run_id, outcome);
+            let skipped = skipped_tools
+                .iter()
+                .map(|call| ToolResult::cancelled(call.id.clone(), "Skipped due to cancellation"));
+            source_order_checkpoint(
+                assistant_message,
+                completed_results.clone(),
+                std::iter::once(receipt).chain(skipped),
+            )
+            .map_err(TransitionError::from)
+            .map(|checkpoint| {
+                let pending: Vec<_> = pending_sub_agents
+                    .iter()
+                    .filter(|child| child.agent_id != run_id)
+                    .cloned()
+                    .collect();
+                let next = if pending.is_empty() {
+                    CoreState::Idle
+                } else {
+                    CoreState::CancellingSubAgents {
+                        pending,
+                        completed_results: vec![],
+                        cause: *cause,
+                        spawn_tool_id: None,
+                        forced_tool_retirement: crate::state::ForcedToolRetirement::NotObserved,
+                    }
+                };
+                let idle = matches!(next, CoreState::Idle);
+                let result = CoreTransitionResult::new(next)
+                    .with_effect(Effect::PersistCheckpoint { data: checkpoint })
+                    .with_effect(Effect::PersistState);
+                if idle {
+                    result.with_effect(Effect::notify_agent_done())
+                } else {
+                    result
+                }
+            })
+        }
+        CoreEvent::ToolAborted {
+            tool_use_id: finished,
+        }
+        | CoreEvent::ToolCancellationRetired {
+            tool_use_id: finished,
+        }
+        | CoreEvent::ToolComplete {
+            tool_use_id: finished,
+            ..
+        } if finished == tool_use_id => Ok(CoreTransitionResult::new(state.clone())),
+        CoreEvent::UserMessage { .. }
+        | CoreEvent::AuthoritativeUserMessage { .. }
+        | CoreEvent::UserCancel { .. }
+        | CoreEvent::LlmResponse { .. }
+        | CoreEvent::LlmError { .. }
+        | CoreEvent::ServerOverloaded { .. }
+        | CoreEvent::ContinuationServerOverloaded { .. }
+        | CoreEvent::OverloadRetryDeadlineExpired
+        | CoreEvent::RetryTimeout { .. }
+        | CoreEvent::ToolComplete { .. }
+        | CoreEvent::ToolAborted { .. }
+        | CoreEvent::ToolCancellationRetired { .. }
+        | CoreEvent::SpawnAgentsComplete { .. }
+        | CoreEvent::SubAgentResult { .. }
+        | CoreEvent::ContinuationResponse { .. }
+        | CoreEvent::ContinuationFailed { .. }
+        | CoreEvent::ContinuationError { .. }
+        | CoreEvent::UserTriggerContinuation { .. }
+        | CoreEvent::SteerDrainedUserMessages { .. } => Err(TransitionError::InvalidTransition {
+            state: state.variant_name(),
+            event: event.variant_name(),
+        }),
+    })
+}
+
 /// Handles cancellation-related events: `UserCancel` from active states,
 /// `ToolAborted`/`ToolComplete` during `CancellingTool`, `SubAgentResult` during `CancellingTool`.
 #[allow(clippy::too_many_lines)]
@@ -1488,6 +1661,9 @@ fn handle_core_cancellation(
     state: &CoreState,
     event: CoreEvent,
 ) -> Result<CoreTransitionResult, TransitionError> {
+    if let Some(continued) = settle_cancelled_continuation(state, &event) {
+        return continued;
+    }
     if let Some(partial) = cancel_ordinary_sibling(state, &event, "Cancelled by user") {
         return partial;
     }
@@ -1738,10 +1914,10 @@ fn handle_core_sub_agents(
             },
             CoreEvent::SubAgentResult { agent_id, outcome },
         ) if pending.iter().any(|p| p.agent_id == agent_id) && pending.len() > 1 => {
-            let task = pending
+            let (task, child_id) = pending
                 .iter()
                 .find(|p| p.agent_id == agent_id)
-                .map(|p| p.task.clone())
+                .map(|p| (p.task.clone(), p.child_id.clone()))
                 .unwrap_or_default();
             let new_pending: Vec<_> = pending
                 .iter()
@@ -1750,6 +1926,7 @@ fn handle_core_sub_agents(
                 .collect();
             let mut new_results = completed_results.clone();
             new_results.push(SubAgentResult {
+                child_id,
                 agent_id,
                 task,
                 outcome,
@@ -1775,13 +1952,14 @@ fn handle_core_sub_agents(
             },
             CoreEvent::SubAgentResult { agent_id, outcome },
         ) if pending.iter().any(|p| p.agent_id == agent_id) && pending.len() == 1 => {
-            let task = pending
+            let (task, child_id) = pending
                 .iter()
                 .find(|p| p.agent_id == agent_id)
-                .map(|p| p.task.clone())
+                .map(|p| (p.task.clone(), p.child_id.clone()))
                 .unwrap_or_default();
             let mut new_results = completed_results.clone();
             new_results.push(SubAgentResult {
+                child_id,
                 agent_id,
                 task,
                 outcome,
@@ -1811,10 +1989,10 @@ fn handle_core_sub_agents(
             },
             CoreEvent::SubAgentResult { agent_id, outcome },
         ) if pending.iter().any(|p| p.agent_id == agent_id) && pending.len() > 1 => {
-            let task = pending
+            let (task, child_id) = pending
                 .iter()
                 .find(|p| p.agent_id == agent_id)
-                .map(|p| p.task.clone())
+                .map(|p| (p.task.clone(), p.child_id.clone()))
                 .unwrap_or_default();
             let new_pending: Vec<_> = pending
                 .iter()
@@ -1824,6 +2002,7 @@ fn handle_core_sub_agents(
             let recorded = map_teardown_outcome(outcome, *cause);
             let mut new_results = completed_results.clone();
             new_results.push(SubAgentResult {
+                child_id,
                 agent_id,
                 task,
                 outcome: recorded,
@@ -1852,14 +2031,15 @@ fn handle_core_sub_agents(
             },
             CoreEvent::SubAgentResult { agent_id, outcome },
         ) if pending.iter().any(|p| p.agent_id == agent_id) && pending.len() == 1 => {
-            let task = pending
+            let (task, child_id) = pending
                 .iter()
                 .find(|p| p.agent_id == agent_id)
-                .map(|p| p.task.clone())
+                .map(|p| (p.task.clone(), p.child_id.clone()))
                 .unwrap_or_default();
             let recorded = map_teardown_outcome(outcome, *cause);
             let mut new_results = completed_results.clone();
             new_results.push(SubAgentResult {
+                child_id,
                 agent_id: agent_id.clone(),
                 task,
                 outcome: recorded,
@@ -3117,7 +3297,9 @@ pub fn transition_parent(
                     | ToolInput::PresentSvg(_)
                     | ToolInput::CoordinatorPresentSvg(_)
                     | ToolInput::SpawnAgents(_)
+                    | ToolInput::ContinueSubagent(_)
                     | ToolInput::SubmitResult(_)
+                    | ToolInput::SubmitPartial(_)
                     | ToolInput::SubmitError(_)
                     | ToolInput::ProposeTask(_)
                     | ToolInput::AskUserQuestion(_) => false,
@@ -3169,7 +3351,9 @@ pub fn transition_parent(
                         | ToolInput::PresentSvg(_)
                         | ToolInput::CoordinatorPresentSvg(_)
                         | ToolInput::SpawnAgents(_)
+                        | ToolInput::ContinueSubagent(_)
                         | ToolInput::SubmitResult(_)
+                        | ToolInput::SubmitPartial(_)
                         | ToolInput::SubmitError(_)
                         | ToolInput::AskUserQuestion(_)
                         | ToolInput::Unknown { .. }
@@ -3374,7 +3558,9 @@ pub fn transition_parent(
                 | ToolInput::PresentSvg(_)
                 | ToolInput::CoordinatorPresentSvg(_)
                 | ToolInput::SpawnAgents(_)
+                | ToolInput::ContinueSubagent(_)
                 | ToolInput::SubmitResult(_)
+                | ToolInput::SubmitPartial(_)
                 | ToolInput::SubmitError(_)
                 | ToolInput::ProposeTask(_)
                 | ToolInput::Unknown { .. }
@@ -3850,33 +4036,11 @@ pub fn transition_sub_agent(
         // ============================================================
         // Grace Turn Exhausted (REQ-BED-026)
         // ============================================================
-        (
-            _state,
-            SubAgentEvent::SubAgent(SubAgentOnlyEvent::GraceTurnExhausted { result: Some(text) }),
-        ) => Ok(SubAgentTransitionResult::new(SubAgentState::Completed {
-            result: text.clone(),
-        })
-        .with_effect(Effect::PersistState)
-        .with_effect(Effect::NotifyParent {
-            outcome: SubAgentOutcome::ImplicitCompletion { result: text },
-        })),
-
-        (
-            _state,
-            SubAgentEvent::SubAgent(SubAgentOnlyEvent::GraceTurnExhausted { result: None }),
-        ) => {
-            let error = "Sub-agent exceeded turn limit with no terminal output".to_string();
-            Ok(SubAgentTransitionResult::new(SubAgentState::Failed {
-                error: error.clone(),
-                error_kind: ErrorKind::TurnLimitExhausted,
-            })
-            .with_effect(Effect::PersistState)
-            .with_effect(Effect::NotifyParent {
-                outcome: SubAgentOutcome::Failure {
-                    error,
-                    error_kind: ErrorKind::TurnLimitExhausted,
-                },
-            }))
+        (_, SubAgentEvent::SubAgent(SubAgentOnlyEvent::GraceTurnExhausted { result })) => {
+            let (state, outcome) = sub_agent_budget_exhausted(result);
+            Ok(SubAgentTransitionResult::new(state)
+                .with_effect(Effect::PersistState)
+                .with_effect(Effect::NotifyParent { outcome }))
         }
 
         // ============================================================
@@ -4145,12 +4309,21 @@ pub fn transition_sub_agent(
                 });
             }
 
-            // Text-only response -> implicit Completed
             if tool_calls.is_empty() {
                 let result_text = extract_text_from_content(&content);
-                let mut tr = SubAgentTransitionResult::new(SubAgentState::Completed {
-                    result: result_text.clone(),
-                });
+                let (state, outcome) = if context.sub_agent_grace {
+                    sub_agent_budget_exhausted(Some(result_text))
+                } else {
+                    (
+                        SubAgentState::Completed {
+                            result: result_text.clone(),
+                        },
+                        SubAgentOutcome::ImplicitCompletion {
+                            result: result_text,
+                        },
+                    )
+                };
+                let mut tr = SubAgentTransitionResult::new(state);
                 if !content.is_empty() {
                     tr = tr.with_effect(Effect::persist_agent_message(
                         content,
@@ -4160,44 +4333,47 @@ pub fn transition_sub_agent(
                         final_attempt,
                     ));
                 }
-                return Ok(tr.with_effect(Effect::PersistState).with_effect(
-                    Effect::NotifyParent {
-                        outcome: SubAgentOutcome::Success {
-                            result: result_text,
-                        },
-                    },
-                ));
+                return Ok(tr
+                    .with_effect(Effect::PersistState)
+                    .with_effect(Effect::NotifyParent { outcome }));
             }
 
-            // Terminal tools (submit_result/submit_error)
-            if let Some(terminal_tool) = tool_calls.iter().find(|t| t.input.is_terminal_tool()) {
-                if tool_calls.len() > 1 {
-                    let msg =
-                        "submit_result/submit_error must be the only tool in response".to_string();
-                    let display_data = context
-                        .execution_environment
-                        .working_dir()
-                        .and_then(|cwd| compute_bash_display_data(&content, cwd));
-                    let assistant_message = AssistantMessage::new(
-                        request_id.clone(),
-                        content,
-                        Some(usage_data),
-                        display_data,
-                    );
-                    let error_results: Vec<ToolResult> = tool_calls
-                        .iter()
-                        .map(|t| ToolResult::error(t.id.clone(), msg.clone()))
-                        .collect();
-                    let checkpoint = CheckpointData::tool_round(assistant_message, error_results)?;
-                    return Ok(SubAgentTransitionResult::new(SubAgentState::Core(
-                        CoreState::LlmRequesting { attempt: 1 },
-                    ))
-                    .with_effect(Effect::PersistCheckpoint { data: checkpoint })
-                    .with_effect(Effect::PersistState)
-                    .with_effect(Effect::notify_state_change())
-                    .with_effect(Effect::RequestLlm));
-                }
+            let stale_partial = !context.sub_agent_grace
+                && tool_calls
+                    .iter()
+                    .any(|tool| tool.input.tool_name() == "submit_partial");
+            let terminal_tool = tool_calls.iter().find(|tool| tool.input.is_terminal_tool());
+            if stale_partial || terminal_tool.is_some() && tool_calls.len() > 1 {
+                let msg = if stale_partial {
+                    "submit_partial is only available on the turn-limit grace request"
+                } else {
+                    "A sub-agent submission must be the only tool in its response"
+                };
+                let display_data = context
+                    .execution_environment
+                    .working_dir()
+                    .and_then(|cwd| compute_bash_display_data(&content, cwd));
+                let assistant_message = AssistantMessage::new(
+                    request_id.clone(),
+                    content,
+                    Some(usage_data),
+                    display_data,
+                );
+                let error_results: Vec<ToolResult> = tool_calls
+                    .iter()
+                    .map(|t| ToolResult::error(t.id.clone(), msg.to_owned()))
+                    .collect();
+                let checkpoint = CheckpointData::tool_round(assistant_message, error_results)?;
+                return Ok(SubAgentTransitionResult::new(SubAgentState::Core(
+                    CoreState::LlmRequesting { attempt: 1 },
+                ))
+                .with_effect(Effect::PersistCheckpoint { data: checkpoint })
+                .with_effect(Effect::PersistState)
+                .with_effect(Effect::notify_state_change())
+                .with_effect(Effect::RequestLlm));
+            }
 
+            if let Some(terminal_tool) = terminal_tool {
                 return match &terminal_tool.input {
                     ToolInput::SubmitResult(input) => {
                         Ok(SubAgentTransitionResult::new(SubAgentState::Completed {
@@ -4237,6 +4413,20 @@ pub fn transition_sub_agent(
                             },
                         }))
                     }
+                    ToolInput::SubmitPartial(input) => {
+                        let (state, outcome) =
+                            sub_agent_budget_exhausted(Some(input.report().to_owned()));
+                        Ok(SubAgentTransitionResult::new(state)
+                            .with_effect(Effect::persist_agent_message(
+                                content,
+                                Some(usage_data),
+                                context.execution_environment.working_dir(),
+                                request_id,
+                                final_attempt,
+                            ))
+                            .with_effect(Effect::PersistState)
+                            .with_effect(Effect::NotifyParent { outcome }))
+                    }
                     ToolInput::Bash(_)
                     | ToolInput::Think(_)
                     | ToolInput::Patch(_)
@@ -4245,6 +4435,7 @@ pub fn transition_sub_agent(
                     | ToolInput::PresentSvg(_)
                     | ToolInput::CoordinatorPresentSvg(_)
                     | ToolInput::SpawnAgents(_)
+                    | ToolInput::ContinueSubagent(_)
                     | ToolInput::ProposeTask(_)
                     | ToolInput::AskUserQuestion(_)
                     | ToolInput::Unknown { .. }
@@ -4311,6 +4502,17 @@ pub fn transition_sub_agent(
             Ok(core_result.into_sub_agent_result())
         }
     }
+}
+
+fn sub_agent_budget_exhausted(report: Option<String>) -> (SubAgentState, SubAgentOutcome) {
+    let report = report.filter(|report| !report.trim().is_empty());
+    (
+        SubAgentState::Failed {
+            error: report.clone().unwrap_or_default(),
+            error_kind: ErrorKind::TurnLimitExhausted,
+        },
+        SubAgentOutcome::BudgetExhausted { report },
+    )
 }
 
 // ============================================================================
@@ -5600,7 +5802,7 @@ mod tests {
             matches!(sub_agent.new_state, ConvState::Completed { ref result } if result == "done")
         );
         assert!(sub_agent.effects.iter().any(|effect| matches!(effect,
-            Effect::NotifyParent { outcome: SubAgentOutcome::Success { result } } if result == "done"
+            Effect::NotifyParent { outcome: SubAgentOutcome::ImplicitCompletion { result } } if result == "done"
         )));
     }
 
@@ -6555,7 +6757,7 @@ mod tests {
         assert_eq!(
             result.new_state,
             SubAgentState::Failed {
-                error: "Sub-agent exceeded turn limit with no terminal output".to_string(),
+                error: String::new(),
                 error_kind: ErrorKind::TurnLimitExhausted,
             }
         );
@@ -6563,13 +6765,317 @@ mod tests {
             matches!(
                 effect,
                 Effect::NotifyParent {
-                    outcome: SubAgentOutcome::Failure {
-                        error_kind: ErrorKind::TurnLimitExhausted,
-                        ..
-                    }
+                    outcome: SubAgentOutcome::BudgetExhausted { report: None }
                 }
             )
         }));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn continuation_keeps_its_tool_slot_until_its_exact_run_settles() {
+        use crate::state::{ContinueSubagentInput, PendingSubAgent, SubAgentMode, ThinkInput};
+
+        let ctx = test_context();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "prior-run".into(),
+            additional_turns: 5,
+            instruction: None,
+        };
+        let continuation = ToolCall::new("continue", ToolInput::ContinueSubagent(input.clone()));
+        let sibling = ToolCall::new(
+            "sibling",
+            ToolInput::Think(ThinkInput {
+                thoughts: "after continuation".into(),
+            }),
+        );
+        let previous = PendingSubAgent {
+            agent_id: "other-run".into(),
+            child_id: None,
+            task: "Earlier spawn".into(),
+            mode: SubAgentMode::Explore,
+        };
+        let assistant = AssistantMessage::new(
+            "assistant".into(),
+            vec![
+                ContentBlock::tool_use(
+                    &continuation.id,
+                    continuation.name(),
+                    serde_json::to_value(input).unwrap(),
+                ),
+                ContentBlock::tool_use(&sibling.id, sibling.name(), serde_json::json!({})),
+            ],
+            None,
+            None,
+        );
+        let run = PendingSubAgent {
+            agent_id: continued_child_run_id(&assistant.message_id, &continuation.id),
+            child_id: Some("child".into()),
+            task: "Continue".into(),
+            mode: SubAgentMode::Explore,
+        };
+        let state = ConvState::ToolExecuting {
+            current_tool: continuation.clone(),
+            remaining_tools: vec![sibling.clone()],
+            completed_results: vec![],
+            assistant_message: assistant,
+            pending_sub_agents: vec![previous.clone()],
+        };
+        let outcome = SubAgentOutcome::Success {
+            result: "Done".into(),
+        };
+        let deliver = |state: &ConvState, agent: &PendingSubAgent| {
+            transition(
+                state,
+                &ctx,
+                Event::SubAgentResult {
+                    agent_id: agent.agent_id.clone(),
+                    outcome: outcome.clone(),
+                },
+            )
+        };
+        assert!(deliver(&state, &previous).is_err());
+        let admission = transition(
+            &state,
+            &ctx,
+            Event::SpawnAgentsComplete {
+                tool_use_id: continuation.id.clone(),
+                result: ToolResult::success(continuation.id.clone(), "Admitted".into()),
+                spawned: vec![run.clone()],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            &admission.new_state,
+            ConvState::ToolExecuting {
+                current_tool, remaining_tools, completed_results, pending_sub_agents, ..
+            } if current_tool == &continuation
+                && remaining_tools.as_slice() == std::slice::from_ref(&sibling)
+                && completed_results.is_empty()
+                && pending_sub_agents == &[previous.clone(), run.clone()]
+        ));
+        assert!(matches!(
+            admission.effects.as_slice(),
+            [Effect::PersistState, Effect::NotifyStateChange]
+        ));
+        assert!(deliver(&admission.new_state, &previous).is_err());
+        assert!(transition(
+            &admission.new_state,
+            &ctx,
+            Event::ToolComplete {
+                tool_use_id: sibling.id.clone(),
+                result: ToolResult::success(sibling.id.clone(), "Too soon".into()),
+            },
+        )
+        .is_err());
+
+        let settled = deliver(&admission.new_state, &run).unwrap();
+        let expected: ToolRoundResult =
+            continued_child_result(continuation.id.clone(), "child", &run.agent_id, &outcome)
+                .into();
+        assert!(matches!(
+            settled.new_state,
+            ConvState::ToolExecuting {
+                current_tool, remaining_tools, completed_results, pending_sub_agents, ..
+            } if current_tool == sibling
+                && remaining_tools.is_empty()
+                && completed_results.as_slice() == std::slice::from_ref(&expected)
+                && pending_sub_agents.as_slice() == std::slice::from_ref(&previous)
+        ));
+        assert!(matches!(
+            settled.effects.as_slice(),
+            [Effect::PersistState, Effect::NotifyStateChange, Effect::ExecuteTool { tool }]
+                if tool == &sibling
+        ));
+
+        for admitted_after_cancel in [false, true] {
+            let before_cancel = if admitted_after_cancel {
+                &state
+            } else {
+                &admission.new_state
+            };
+            let cancelled = transition(
+                before_cancel,
+                &ctx,
+                Event::UserCancel {
+                    reason: None,
+                    cause: CancelCause::Timeout,
+                },
+            )
+            .unwrap();
+            let mut cancelling = cancelled.new_state;
+            if admitted_after_cancel {
+                let ConvState::CancellingTool {
+                    pending_sub_agents, ..
+                } = &mut cancelling
+                else {
+                    panic!("expected late admission to retain the cancelling owner");
+                };
+                pending_sub_agents.push(run.clone());
+            }
+            let aborted = transition(
+                &cancelling,
+                &ctx,
+                Event::ToolAborted {
+                    tool_use_id: continuation.id.clone(),
+                },
+            )
+            .unwrap();
+            assert_eq!(aborted.new_state, cancelling);
+            assert!(aborted.effects.is_empty());
+            assert!(deliver(&cancelling, &previous).is_err());
+
+            let settled = deliver(&cancelling, &run).unwrap();
+            assert!(matches!(
+                settled.new_state,
+                ConvState::CancellingSubAgents { pending, cause: CancelCause::Timeout, .. }
+                    if pending.as_slice() == std::slice::from_ref(&previous)
+            ));
+            let skipped: ToolRoundResult =
+                ToolResult::cancelled(sibling.id.clone(), "Skipped due to cancellation").into();
+            assert!(matches!(
+                settled.effects.as_slice(),
+                [
+                    Effect::PersistCheckpoint { data: CheckpointData::ToolRound(round) },
+                    Effect::PersistState,
+                ] if round.results() == [expected.clone(), skipped]
+            ));
+        }
+    }
+
+    #[test]
+    fn continued_child_result_keeps_exact_run_and_live_transcript_identities() {
+        use crate::state::{PendingSubAgent, SubAgentMode};
+
+        let child = PendingSubAgent {
+            agent_id: "run-2".into(),
+            child_id: Some("child-1".into()),
+            task: "Verify".into(),
+            mode: SubAgentMode::Explore,
+        };
+        let still_running = PendingSubAgent {
+            agent_id: "other-child".into(),
+            child_id: None,
+            task: "Research".into(),
+            mode: SubAgentMode::Explore,
+        };
+        let transition = transition(
+            &ConvState::AwaitingSubAgents {
+                pending: vec![child, still_running.clone()],
+                completed_results: Vec::new(),
+                spawn_tool_id: None,
+            },
+            &test_context(),
+            Event::SubAgentResult {
+                agent_id: "run-2".into(),
+                outcome: SubAgentOutcome::Success {
+                    result: "Pass".into(),
+                },
+            },
+        )
+        .expect("known run settles");
+        assert!(matches!(
+            transition.new_state,
+            ConvState::AwaitingSubAgents { pending, completed_results, .. }
+                if pending == [still_running]
+                    && completed_results[0].agent_id == "run-2"
+                    && completed_results[0].child_id.as_deref() == Some("child-1")
+        ));
+    }
+
+    #[test]
+    fn grace_partial_and_text_keep_the_assistant_message_and_pause_the_run() {
+        use phoenix_core::domain::db_schema::MessageContent;
+
+        let mut context = sub_agent_context();
+        context.sub_agent_grace = true;
+        let report = "Applied the patch; verification is pending.";
+        let submission = ToolCall::new(
+            "partial",
+            ToolInput::from_name_and_value(
+                "submit_partial",
+                serde_json::json!({ "report": report }),
+            ),
+        );
+        let submitted_tool = ContentBlock::tool_use(
+            &submission.id,
+            submission.name(),
+            submission.input.to_value(),
+        );
+        for (content, tool_calls) in [
+            (vec![submitted_tool], vec![submission]),
+            (vec![ContentBlock::text(report)], vec![]),
+        ] {
+            let result = transition(
+                &ConvState::LlmRequesting { attempt: 1 },
+                &context,
+                Event::LlmResponse {
+                    content: content.clone(),
+                    tool_calls,
+                    end_turn: true,
+                    usage: UsageData::default(),
+                    request_id: "grace-request".into(),
+                },
+            )
+            .expect("valid grace response");
+            assert_eq!(
+                result.new_state,
+                ConvState::Failed {
+                    error: report.into(),
+                    error_kind: ErrorKind::TurnLimitExhausted,
+                }
+            );
+            assert!(matches!(
+                result.effects.as_slice(),
+                [
+                    Effect::PersistMessage { content: MessageContent::Agent(saved), .. },
+                    Effect::PersistState,
+                    Effect::NotifyParent {
+                        outcome: SubAgentOutcome::BudgetExhausted { report: Some(reported) }
+                    }
+                ] if *saved == content && reported == report
+            ));
+        }
+    }
+
+    #[test]
+    fn stale_partial_submission_answers_the_call_without_ending_work() {
+        let call = ToolCall::new(
+            "stale-partial",
+            ToolInput::from_name_and_value(
+                "submit_partial",
+                serde_json::json!({ "report": "Still working" }),
+            ),
+        );
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &sub_agent_context(),
+            Event::LlmResponse {
+                content: vec![ContentBlock::tool_use(
+                    &call.id,
+                    call.name(),
+                    call.input.to_value(),
+                )],
+                tool_calls: vec![call],
+                end_turn: true,
+                usage: UsageData::default(),
+                request_id: "regular-request".into(),
+            },
+        )
+        .expect("stale call is answered");
+        assert!(matches!(result.new_state, ConvState::LlmRequesting { .. }));
+        assert!(matches!(
+            result.effects.as_slice(),
+            [
+                Effect::PersistCheckpoint { data: CheckpointData::ToolRound(round) },
+                Effect::PersistState,
+                Effect::NotifyStateChange,
+                Effect::RequestLlm
+            ] if round.results().first().and_then(|result| result.finalized()).is_some_and(|result| {
+                result.tool_use_id == "stale-partial" && matches!(result.outcome, ToolOutcome::Error { .. })
+            })
+        ));
     }
 
     // A usage-limit 429's `resets_at` must survive the outcome→event
@@ -7758,6 +8264,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 100_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -7839,6 +8347,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 100_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8187,6 +8697,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8399,6 +8911,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8465,6 +8979,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8539,6 +9055,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -10783,6 +11301,7 @@ mod teardown_tests {
 
     fn pending(id: &str) -> PendingSubAgent {
         PendingSubAgent {
+            child_id: None,
             agent_id: id.to_string(),
             task: format!("task for {id}"),
             mode: SubAgentMode::Work,

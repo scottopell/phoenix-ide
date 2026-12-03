@@ -291,6 +291,26 @@ pub trait MessageStore: Send + Sync {
         accepted_at: DateTime<Utc>,
     ) -> phoenix_db::workflow::LocalAuthorityResult<Result<(), String>>;
 
+    async fn sub_agent_continuation_origin(
+        &self,
+        _run_id: &str,
+    ) -> Result<Option<phoenix_db::SubAgentContinuationOrigin>, String> {
+        Ok(None)
+    }
+
+    async fn accept_held_continued_child_result(
+        &self,
+        _parent_id: &str,
+        _state: &ConvState,
+        _state_updated_at: DateTime<Utc>,
+        _run_id: &str,
+        _accepted_at: DateTime<Utc>,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<(), String>> {
+        phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Err(
+            "continuation receipts are unavailable in this message store".into(),
+        ))
+    }
+
     async fn sub_agent_terminal_is_accepted(
         &self,
         _child_conversation_id: &str,
@@ -939,6 +959,32 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
                 state,
                 state_updated_at,
                 child_id,
+                accepted_at,
+            )
+            .await
+    }
+
+    async fn sub_agent_continuation_origin(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<phoenix_db::SubAgentContinuationOrigin>, String> {
+        (**self).sub_agent_continuation_origin(run_id).await
+    }
+
+    async fn accept_held_continued_child_result(
+        &self,
+        parent_id: &str,
+        state: &ConvState,
+        state_updated_at: DateTime<Utc>,
+        run_id: &str,
+        accepted_at: DateTime<Utc>,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<(), String>> {
+        (**self)
+            .accept_held_continued_child_result(
+                parent_id,
+                state,
+                state_updated_at,
+                run_id,
                 accepted_at,
             )
             .await
@@ -2214,6 +2260,47 @@ impl MessageStore for DatabaseStorage {
             }
             phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified => {
                 phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified
+            }
+        }
+    }
+
+    async fn sub_agent_continuation_origin(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<phoenix_db::SubAgentContinuationOrigin>, String> {
+        self.db
+            .sub_agent_continuation_origin(run_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn accept_held_continued_child_result(
+        &self,
+        parent_id: &str,
+        state: &ConvState,
+        state_updated_at: DateTime<Utc>,
+        run_id: &str,
+        accepted_at: DateTime<Utc>,
+    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<(), String>> {
+        use phoenix_db::workflow::LocalAuthorityResult;
+        match self
+            .db
+            .accept_held_continued_child_result(
+                parent_id,
+                state,
+                state_updated_at,
+                run_id,
+                accepted_at,
+            )
+            .await
+        {
+            LocalAuthorityResult::DurableFactEstablished(result) => {
+                LocalAuthorityResult::DurableFactEstablished(
+                    result.map_err(|error| error.to_string()),
+                )
+            }
+            LocalAuthorityResult::DurableFactUnclassified => {
+                LocalAuthorityResult::DurableFactUnclassified
             }
         }
     }

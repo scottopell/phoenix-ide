@@ -281,6 +281,7 @@ fn restart_spawn_fan_in_replaces_display_and_duration_but_preserves_images() {
     };
     let completed = [spawn];
     let pending = [PendingSubAgent {
+        child_id: None,
         agent_id: "child".into(),
         task: "investigate".into(),
         mode: SubAgentMode::Explore,
@@ -306,7 +307,7 @@ fn restart_spawn_fan_in_replaces_display_and_duration_but_preserves_images() {
         rows[0].content,
         MessageContent::Tool(ToolContent::with_images(
             "spawn",
-            "Sub-agent results (1 completed):\n\nTask: \"investigate\"\nResult: answer",
+            "Sub-agent results (1 completed):\n\nTask: \"investigate\"\nCompleted: answer\nChild: child\nRun: child",
             false,
             vec![image]
         ))
@@ -315,7 +316,7 @@ fn restart_spawn_fan_in_replaces_display_and_duration_but_preserves_images() {
         rows[0].display_data,
         Some(serde_json::json!({
             "type": "subagent_summary",
-            "results": [{"agent_id":"child","task":"investigate","outcome":{"type":"success","result":"answer"}}],
+            "results": [{"agent_id":"child","child_id":null,"task":"investigate","outcome":{"type":"success","result":"answer"}}],
         }))
     );
     assert_eq!(rows[0].created_at, now);
@@ -535,6 +536,7 @@ async fn malformed_child_round_is_validated_before_parent_recovery_mutates_it() 
             ).bind(child_id).execute(db.pool()).await.unwrap();
             let parent_assistant = assistant(&[("spawn", "spawn_agents"), ("wait", "think")]);
             let pending = vec![PendingSubAgent {
+                child_id: None,
                 agent_id: child_id.into(),
                 task: "retain child evidence".into(),
                 mode: SubAgentMode::Explore,
