@@ -246,6 +246,8 @@ final class ConversationCreation {
     private func show(_ answer: CreationStatus) {
         if answer.kind == "published", let row = answer.transcript_row_id {
             forget()
+            // Sent: what New holds for this server is not to come back, form open or not.
+            NewChatDraft.clear(server: server)
             state = .published(transcriptRowId: row)
             return
         }

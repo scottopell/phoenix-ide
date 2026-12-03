@@ -412,6 +412,21 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertEqual(creation.state, .waiting(nil), "the older answer is dropped")
     }
 
+    /// REQ-IOS-009: once the chat is published, what New held for the server is gone,
+    /// whether or not the form is open then.
+    func testPublishingClearsNewsDraft() async {
+        let creation = make(), server = Server()
+        NewChatDraft.save(NewChatDraft(cwd: "/repo", text: "Do it", model: "m", effort: nil), server: "https://s")
+        creation.formIsClosed = true
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        server.kind = "published"
+        server.row = "row-1"
+        await creation.step(server)
+        XCTAssertEqual(creation.state, .published(transcriptRowId: "row-1"))
+        XCTAssertNil(NewChatDraft.load(server: "https://s"))
+    }
+
     /// Every other answer is one state, also one this client has never heard of.
     func testAnyOtherAnswerIsStillBeingCreated() async {
         for (kind, actions) in [
