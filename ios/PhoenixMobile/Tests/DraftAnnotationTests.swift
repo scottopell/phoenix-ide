@@ -167,4 +167,63 @@ final class DraftAnnotationTests: XCTestCase {
         ])
         XCTAssertTrue(session.draft.annotations.isEmpty)
     }
+
+    /// The sheet keeps each row in place: a removed note becomes a placeholder, and a
+    /// sent one too, while the others are listed as they are now.
+    func testSheetRowsKeepTheirPlaceAsPlaceholders() async {
+        let draft = ComposerDraft(rowId: "row")
+        _ = note(draft, "a", "one")
+        _ = note(draft, "b", "two")
+        _ = note(draft, "c", "three")
+        let listed = AnnotationSheetRow.rows(draft)
+        XCTAssertEqual(listed.map(\.number), [1, 2, 3])
+        draft.removeAnnotation(number: 2)
+        draft.editAnnotation(number: 3, note: "three, edited")
+        let now = AnnotationSheetRow.next(listed, in: draft)
+        XCTAssertEqual(now.map(\.number), [1, 2, 3])
+        XCTAssertEqual(now.map(\.state), [.editable, .removed, .editable])
+        XCTAssertEqual(now[2].note, "three, edited")
+        _ = await draft.recordSubmission(localId: "l1")
+        let sending = AnnotationSheetRow.next(now, in: draft)
+        XCTAssertEqual(sending.map(\.state), [.sending, .removed, .sending])
+        _ = await draft.clearSubmission(localId: "l1")
+        XCTAssertEqual(AnnotationSheetRow.next(sending, in: draft).map(\.state), [.sent, .removed, .sent])
+    }
+
+    /// A jump finds a passage only where its message is and its text is still there.
+    func testAPassageIsFoundOnlyWhereItsTextIs() {
+        let session = session(messages: agent)
+        func at(_ message: String, _ start: Int, _ quotation: String) -> DraftTextAnchor {
+            DraftTextAnchor(message_id: message, sequence_id: 9, block_index: 0, utf16_start: start,
+                            utf16_end: start + quotation.utf16.count, quotation: quotation)
+        }
+        XCTAssertTrue(session.findsPassage(at("m-9", 11, "Friday")))
+        XCTAssertFalse(session.findsPassage(at("m-9", 11, "Monday")), "the text there changed")
+        XCTAssertFalse(session.findsPassage(at("m-8", 11, "Friday")), "no such message")
+        XCTAssertFalse(session.findsPassage(at("m-9", 40, "Friday")), "past the block's end")
+    }
+
+    /// A jump into a collapsed disclosure opens it.
+    func testAJumpIntoACollapsedDisclosureOpensIt() throws {
+        let text = "Intro.\\n\\n<details><summary>Outer</summary>\\n\\nHidden passage.\\n\\n</details>"
+        let message = #"{"message_id":"m-7","sequence_id":7,"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#
+        let session = session(messages: message)
+        let parsed = try XCTUnwrap(session.messages.first)
+        let contents = MarkdownMessage.contents(AgentMessageView.texts(parsed.content))
+        let rows = contents.flatMap(\.rows)
+        let hidden = try XCTUnwrap(rows.first { $0.texts.contains { $0.string == "Hidden passage." } })
+        let index = try XCTUnwrap(hidden.texts.first?.blockIndex)
+        let summaries = rows.filter { if case .summary = $0.kind { true } else { false } }
+        XCTAssertEqual(summaries.count, 1)
+        MarkdownExpansion.shared.removeAll()
+        for summary in summaries {
+            XCTAssertFalse(MarkdownExpansion.shared.isOpen(MarkdownExpansion.key(summary, messageID: "m-7"), by: false))
+        }
+        session.revealPassage(DraftTextAnchor(
+            message_id: "m-7", sequence_id: 7, block_index: Int(index), utf16_start: 0, utf16_end: 6, quotation: "Hidden"))
+        for summary in summaries {
+            XCTAssertTrue(MarkdownExpansion.shared.isOpen(MarkdownExpansion.key(summary, messageID: "m-7"), by: false), "\(summary.kind)")
+        }
+        MarkdownExpansion.shared.removeAll()
+    }
 }

@@ -438,6 +438,30 @@ final class ConversationSession {
         return true
     }
 
+    /// Opens the disclosures around an annotation's passage, so that a jump to it
+    /// lands on text that is shown.
+    func revealPassage(_ anchor: DraftTextAnchor) {
+        guard let message = messages.first(where: { $0.message_id == anchor.message_id }) else { return }
+        MarkdownExpansion.shared.open(
+            around: UInt32(clamping: anchor.block_index), messageID: message.message_id,
+            in: MarkdownMessage.contents(AgentMessageView.texts(message.content)))
+    }
+
+    /// Whether an annotation's passage is still in the transcript: its agent message is
+    /// here, and the text at its anchor is its quotation.
+    func findsPassage(_ anchor: DraftTextAnchor) -> Bool {
+        guard let message = messages.first(where: { $0.message_id == anchor.message_id }),
+              message.message_type == "agent" else { return false }
+        let block = MarkdownMessage.contents(AgentMessageView.texts(message.content))
+            .lazy.flatMap { $0.rows.flatMap(\.texts) }
+            .first { $0.blockIndex == UInt32(clamping: anchor.block_index) }
+        guard let text = block?.string as NSString?,
+              anchor.utf16_start >= 0, anchor.utf16_end <= text.length, anchor.utf16_start < anchor.utf16_end
+        else { return false }
+        return text.substring(with: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
+            == anchor.quotation
+    }
+
     /// Hands the composer draft to the queue (ios_draft.allium): its contents
     /// become a recorded submission first, so a crash at any point leaves them
     /// either in the draft or in the queue, never in both or neither. False when

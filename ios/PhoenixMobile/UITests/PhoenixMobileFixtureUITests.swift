@@ -796,6 +796,76 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// REQ-IOS-025: the chip opens the notes; a removed row stays as a placeholder that
+    /// a repeated tap does nothing to; a note opens with its note editable; a jump to a
+    /// passage that is gone keeps the sheet open, and one that is here closes it.
+    func testTheNotesSheet() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, ["-fixture-notes-marked", "-fixture-notes-missing"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let chip = element("annotations.chip")
+            XCTAssertTrue(chip.waitForExistence(timeout: 5))
+            XCTAssertTrue(chip.label.contains("4 notes"), chip.label)
+            XCTAssertGreaterThanOrEqual(chip.frame.height, 44)
+            attachScreenshot(named: "sheet-\(name)-1-chip")
+
+            chip.tap()
+            XCTAssertTrue(element("annotations.done").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.open.1").waitForExistence(timeout: 5))
+            attachScreenshot(named: "sheet-\(name)-2-list")
+
+            let remove = element("annotations.remove.2")
+            XCTAssertTrue(remove.exists)
+            XCTAssertGreaterThanOrEqual(min(remove.frame.width, remove.frame.height), 44)
+            // Where the button was, not the button: a repeated tap lands on what replaced it.
+            let point = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: remove.frame.midX, dy: remove.frame.midY))
+            let below = element("annotations.open.3").frame
+            point.tap()
+            XCTAssertTrue(element("annotations.placeholder.2").waitForExistence(timeout: 5))
+            XCTAssertEqual(element("annotations.open.3").frame.minY, below.minY, accuracy: 0.5, "the rows below stay in place")
+            point.tap()
+            XCTAssertTrue(element("annotations.open.1").exists && element("annotations.open.3").exists, "a repeated tap removes nothing")
+            attachScreenshot(named: "sheet-\(name)-3-removed")
+
+            element("annotations.open.1").tap()
+            let note = element("annotation.note")
+            XCTAssertTrue(note.waitForExistence(timeout: 5))
+            note.tap()
+            note.typeText(" Check the tag.")
+            attachScreenshot(named: "sheet-\(name)-4-open")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(element("annotations.open.1").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.open.1").label.contains("Check the tag."))
+
+            element("annotations.jump.4").tap()
+            XCTAssertTrue(app.staticTexts["This passage is no longer in the conversation."].waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.done").exists, "the sheet stays open")
+            attachScreenshot(named: "sheet-\(name)-5-unavailable")
+
+            element("annotations.jump.3").tap()
+            XCTAssertTrue(element("annotations.done").waitForNonExistence(timeout: 5), "the sheet closes")
+            XCTAssertTrue(chip.label.contains("3 notes"), chip.label)
+            attachScreenshot(named: "sheet-\(name)-6-jumped")
+        }
+    }
+
+    /// A jump to a passage inside a collapsed disclosure opens it and shows the passage.
+    func testAJumpIntoACollapsedDisclosureShowsThePassage() {
+        launchFixture(.notes, ["-fixture-notes-disclosure"])
+        XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+        let hidden = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Keep the old build'")).firstMatch
+        XCTAssertFalse(hidden.exists, "collapsed")
+        element("annotations.chip").tap()
+        XCTAssertTrue(element("annotations.jump.1").waitForExistence(timeout: 5))
+        element("annotations.jump.1").tap()
+        XCTAssertTrue(element("annotations.done").waitForNonExistence(timeout: 5))
+        XCTAssertTrue(hidden.waitForExistence(timeout: 5))
+        XCTAssertTrue(hidden.isHittable, "in view")
+        attachScreenshot(named: "jump-into-disclosure")
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {

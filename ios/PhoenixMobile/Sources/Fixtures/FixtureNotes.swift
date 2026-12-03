@@ -9,6 +9,10 @@ struct FixtureNotesScreen: View {
     static let markedFlag = "-fixture-notes-marked"
     /// The dock already open on a short passage, or with `long` after it, a long one.
     static let dockFlag = "-fixture-notes-dock"
+    /// A note on a message that is not in the transcript.
+    static let missingFlag = "-fixture-notes-missing"
+    /// A collapsed disclosure in the reply, with a note on the passage inside it.
+    static let disclosureFlag = "-fixture-notes-disclosure"
 
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
@@ -42,6 +46,11 @@ struct FixtureNotesScreen: View {
              {"message_id":"fixture-notes-agent","sequence_id":2,"message_type":"agent","content":[{"type":"text","text":"Ship the release on Friday at noon, after the migration has run on staging.\n\nKeep the old build available for a day, so that anyone who hits a problem can go back while we look into it."}]}]
             """#.utf8))
         if let long { messages[1].content = .array([.object(["type": .string("text"), "text": .string(long)])]) }
+        let disclosure = ProcessInfo.processInfo.arguments.contains(Self.disclosureFlag)
+        if disclosure {
+            messages[1].content = .array([.object(["type": .string("text"), "text": .string(
+                "Ship the release on Friday at noon, after the migration has run on staging.\n\n<details><summary>Rollback steps</summary>\n\nKeep the old build available for a day.\n\n</details>")])])
+        }
         session.receive(.initSnapshot(.init(
             conversation: conversation, messages: messages, agentWorking: false,
             presentationMode: "idle", lastSequenceId: 2,
@@ -58,7 +67,7 @@ struct FixtureNotesScreen: View {
         }
         if ProcessInfo.processInfo.arguments.contains(Self.markedFlag), long == nil {
             let first = "Ship the release on Friday at noon, after the migration has run on staging." as NSString
-            for (word, note) in [("release", "Which build is it?"), ("Friday", "A holiday here."), ("noon", "Which time zone?")] {
+            for (word, note) in [("release", "Which build is it?"), ("Friday", "A holiday here, and most of the team is away until Monday."), ("noon", "Which time zone?")] {
                 let range = first.range(of: word)
                 session.draft.startNote(at: DraftTextAnchor(
                     message_id: "fixture-notes-agent", sequence_id: 2, block_index: 0,
@@ -66,6 +75,20 @@ struct FixtureNotesScreen: View {
                 session.draft.editUnfinishedNote(note)
                 session.draft.addUnfinishedNote()
             }
+        }
+        if disclosure {
+            session.draft.startNote(at: DraftTextAnchor(
+                message_id: "fixture-notes-agent", sequence_id: 2, block_index: 2,
+                utf16_start: 9, utf16_end: 18, quotation: "old build"))
+            session.draft.editUnfinishedNote("Which one is old?")
+            session.draft.addUnfinishedNote()
+        }
+        if arguments.contains(Self.missingFlag) {
+            session.draft.startNote(at: DraftTextAnchor(
+                message_id: "fixture-notes-gone", sequence_id: 1, block_index: 0,
+                utf16_start: 0, utf16_end: 9, quotation: "An answer"))
+            session.draft.editUnfinishedNote("On a reply that is no longer here.")
+            session.draft.addUnfinishedNote()
         }
         return session
     }
