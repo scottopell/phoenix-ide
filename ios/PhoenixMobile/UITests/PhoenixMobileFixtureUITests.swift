@@ -713,6 +713,40 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         return (element, read?.frame.minY ?? 0)
     }
 
+    /// REQ-IOS-025: Add note in the edit menu on agent text, and the dock it opens
+    /// above the composer, empty and then with a note and the keyboard up, in each
+    /// appearance. The screenshots are for review.
+    func testAddingANoteFromAgentText() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let paragraph = app.descendants(matching: .any).matching(
+                NSPredicate(format: "value BEGINSWITH 'Ship the release'")).firstMatch
+            XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+            paragraph.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.25)).press(forDuration: 1)
+            let addNote = app.menuItems["Add note"]
+            XCTAssertTrue(addNote.waitForExistence(timeout: 5))
+            attachScreenshot(named: "notes-\(name)-1-menu")
+
+            addNote.tap()
+            let dock = element("noteDock")
+            XCTAssertTrue(dock.waitForExistence(timeout: 5))
+            XCTAssertFalse(element("noteDock.add").isEnabled, "nothing to add yet")
+            attachScreenshot(named: "notes-\(name)-2-dock-empty")
+
+            let field = element("noteDock.note")
+            field.tap()
+            field.typeText("Friday is a holiday here; Monday instead?")
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            attachScreenshot(named: "notes-\(name)-3-dock-keyboard")
+            XCTAssertTrue(element("noteDock.add").isEnabled)
+
+            element("noteDock.add").tap()
+            XCTAssertTrue(dock.waitForNonExistence(timeout: 5))
+        }
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
@@ -784,5 +818,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case list
         case markdown
         case follow
+        case notes
     }
 }

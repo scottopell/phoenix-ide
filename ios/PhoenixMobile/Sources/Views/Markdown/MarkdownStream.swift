@@ -153,6 +153,8 @@ struct StreamingBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.markdownMessageID, MarkdownExpansion.streamingID(requestID))
+        // Not yet a message: nothing to put a note on.
+        .environment(\.markdownAddNote, nil)
         .onChange(of: text, initial: true) { stream.update(text, request: requestID) }
         .onDisappear { stream.pause() }
         .onAppear { stream.update(text, request: requestID) }

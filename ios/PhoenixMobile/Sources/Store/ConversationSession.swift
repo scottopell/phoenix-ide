@@ -188,6 +188,9 @@ final class ConversationSession {
     func start() {
         guard !isHardDeleted else { return }
         viewIsActive = true
+        #if DEBUG
+        if isFixtureWithoutServer { return }
+        #endif
         if connectivityToken == nil {
             connectivityToken = connectivity.addPathObserver(
                 onRestore: { [weak self] in self?.connectivityRestored() },
@@ -294,6 +297,14 @@ final class ConversationSession {
     }
 
     #if DEBUG
+    private var isFixtureWithoutServer = false
+
+    /// A fixture's session: shown as live, and never connects.
+    func showLiveWithoutServer() {
+        isFixtureWithoutServer = true
+        connection = .live
+    }
+
     var isDrainingForTesting: Bool { drainTask != nil }
 
     func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {
@@ -406,11 +417,27 @@ final class ConversationSession {
 
     // MARK: - Sending
 
-    /// Optimistic enqueue-then-send. The entry is persisted before the POST
-    /// leaves the device; if the network is down the send is deferred, not
-    /// failed. Images ride the same outbox path as text — same durability,
-    /// same idempotent delivery.
+    /// Starts a note on a passage of a finalized agent message (REQ-IOS-025). The dock
+    /// keeps a note that holds text until it is added or discarded.
+    /// False when nothing was started: not a finalized agent message, chat is not
+    /// accepted, or the dock holds note text.
     @discardableResult
+    func startNote(on selection: MarkdownSelection) -> Bool {
+        guard acceptsChatMessage,
+              let message = messages.first(where: { $0.message_id == selection.messageID }),
+              message.message_type == "agent"
+        else { return false }
+        let anchor = DraftTextAnchor(
+            message_id: message.message_id, sequence_id: message.sequence_id,
+            block_index: Int(selection.blockIndex), utf16_start: selection.range.location,
+            utf16_end: NSMaxRange(selection.range), quotation: selection.text)
+        guard draft.startNote(at: anchor) else {
+            lastErrorToast = "Add the open note to your message, or discard it, before starting another."
+            return false
+        }
+        return true
+    }
+
     /// Hands the composer draft to the queue (ios_draft.allium): its contents
     /// become a recorded submission first, so a crash at any point leaves them
     /// either in the draft or in the queue, never in both or neither. False when
