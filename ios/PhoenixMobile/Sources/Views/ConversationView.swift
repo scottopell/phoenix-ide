@@ -104,6 +104,7 @@ struct ConversationView: View {
                             AccessibilityNotification.Announcement("Add or discard the open note first").post()
                         }
                     } : nil)
+                    .environment(\.markdownAnnotationMarks, session.draft.annotationMarks)
                 StateDetailView(session: session, availableHeight: availableHeight)
                 if session.acceptsChatMessage, let unfinished = session.draft.unfinishedNote {
                     NoteDock(draft: session.draft, unfinished: unfinished)
@@ -520,6 +521,19 @@ struct OutboxEntryBody: View {
             }
         case .reconciled, .dismissed:
             EmptyView()
+        }
+    }
+}
+
+extension ComposerDraft {
+    /// The passages to draw as annotated: the draft's annotations and those of its
+    /// unresolved submission.
+    var annotationMarks: [MarkdownAnnotationMark] {
+        (annotations + (submission?.annotations ?? [])).map {
+            MarkdownAnnotationMark(
+                messageID: $0.anchor.message_id, blockIndex: $0.anchor.block_index,
+                range: NSRange(location: $0.anchor.utf16_start, length: $0.anchor.utf16_end - $0.anchor.utf16_start),
+                number: $0.number)
         }
     }
 }

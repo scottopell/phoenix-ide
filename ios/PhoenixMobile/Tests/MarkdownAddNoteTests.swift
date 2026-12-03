@@ -21,9 +21,12 @@ final class MarkdownAddNoteTests: XCTestCase {
         return try drawn(AgentMessageView(messageID: "m-1", content: content), addNote)
     }
 
-    private func drawn(_ root: some View, _ addNote: ((MarkdownSelection) -> Void)?) throws -> [MarkdownTextView] {
+    private func drawn(
+        _ root: some View, _ addNote: ((MarkdownSelection) -> Void)?, marks: [MarkdownAnnotationMark] = []
+    ) throws -> [MarkdownTextView] {
         let view = root
             .environment(\.markdownAddNote, addNote)
+            .environment(\.markdownAnnotationMarks, marks)
             .frame(width: 360)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -125,5 +128,28 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertTrue(heading.accessibilityCustomActions?.isEmpty ?? true)
         let note = try XCTUnwrap(views.first { $0.text.contains("The source") })
         XCTAssertNotNil(note.accessibilityCustomActions?.first { $0.name == "Add note" }, "a footnote is a block")
+    }
+
+    /// REQ-IOS-025: each annotated passage is drawn highlighted, in its own message's
+    /// block only, and the text is left as it was.
+    func testAnnotatedPassagesAreHighlightedInTheirBlock() throws {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Hello **world**.\n\nSecond paragraph.")])])
+        let marks = [
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: NSRange(location: 7, length: 9), number: 1),
+            MarkdownAnnotationMark(messageID: "m-2", blockIndex: 0, range: NSRange(location: 0, length: 5), number: 2),
+        ]
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        XCTAssertEqual(views.count, 2)
+        XCTAssertEqual(views[0].highlighted, [], "another message's passage")
+        XCTAssertNil(views[0].highlightBounds)
+        XCTAssertEqual(views[1].highlighted, [NSRange(location: 7, length: 9)])
+        let word = try XCTUnwrap(views[1].position(from: views[1].beginningOfDocument, offset: 7)
+            .flatMap { start in views[1].position(from: start, offset: 9).flatMap { views[1].textRange(from: start, to: $0) } })
+        let expected = views[1].firstRect(for: word)
+        let drawn = try XCTUnwrap(views[1].highlightBounds)
+        XCTAssertEqual(drawn.minX, expected.minX, accuracy: 1)
+        XCTAssertEqual(drawn.maxX, expected.maxX, accuracy: 1)
+        XCTAssertEqual(views[1].text, "Second paragraph.")
+        XCTAssertNil(views[1].textStorage.attribute(.backgroundColor, at: 7, effectiveRange: nil), "the text is not changed")
     }
 }

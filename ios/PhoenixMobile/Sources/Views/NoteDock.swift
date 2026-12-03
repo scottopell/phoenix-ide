@@ -20,9 +20,12 @@ struct NoteDock: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
+                        .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
                         .frame(minWidth: 44, minHeight: 44)
                 }
+                // Not tinted: a gray clear button, legible in both appearances.
+                .buttonStyle(.plain)
                 .accessibilityLabel("Discard note")
                 .accessibilityIdentifier("noteDock.discard")
             }

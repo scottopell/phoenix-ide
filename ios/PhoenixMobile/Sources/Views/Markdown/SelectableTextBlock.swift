@@ -102,6 +102,22 @@ private struct MarkdownAddNoteKey: EnvironmentKey {
     static let defaultValue: ((MarkdownSelection) -> Void)? = nil
 }
 
+/// An annotated passage of a block (REQ-IOS-025): its UTF-16 range in the block's
+/// rendered text, and the annotation's number.
+struct MarkdownAnnotationMark: Equatable {
+    var messageID: String
+    var blockIndex: Int
+    var range: NSRange
+    var number: Int
+
+    /// The web's amber, behind the passage's text.
+    static let highlight = UIColor(red: 245 / 255, green: 180 / 255, blue: 40 / 255, alpha: 0.32)
+}
+
+private struct MarkdownAnnotationMarksKey: EnvironmentKey {
+    static let defaultValue: [MarkdownAnnotationMark] = []
+}
+
 private struct MarkdownMessageIDKey: EnvironmentKey {
     static let defaultValue = ""
 }
@@ -114,6 +130,12 @@ extension EnvironmentValues {
         set { self[MarkdownAddNoteKey.self] = newValue }
     }
 
+    /// The annotated passages to draw, of any message.
+    var markdownAnnotationMarks: [MarkdownAnnotationMark] {
+        get { self[MarkdownAnnotationMarksKey.self] }
+        set { self[MarkdownAnnotationMarksKey.self] = newValue }
+    }
+
     var markdownMessageID: String {
         get { self[MarkdownMessageIDKey.self] }
         set { self[MarkdownMessageIDKey.self] = newValue }
@@ -123,6 +145,47 @@ extension EnvironmentValues {
 /// A text view that only shows, selects and copies plain text.
 final class MarkdownTextView: UITextView {
     var follow: (URL) -> Void = { _ in }
+
+    /// Annotated passages, drawn highlighted behind the text; the text and a held
+    /// selection stay as they are.
+    var highlighted: [NSRange] = [] {
+        didSet { if highlighted != oldValue { setNeedsLayout() } }
+    }
+
+    private let highlightLayer: CAShapeLayer = {
+        let layer = CAShapeLayer()
+        layer.fillColor = MarkdownAnnotationMark.highlight.cgColor
+        return layer
+    }()
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        drawHighlights()
+    }
+
+    private func drawHighlights() {
+        guard !highlighted.isEmpty else {
+            highlightLayer.path = nil
+            return
+        }
+        if highlightLayer.superlayer == nil { layer.insertSublayer(highlightLayer, at: 0) }
+        let path = UIBezierPath()
+        let none = NSRange(location: NSNotFound, length: 0)
+        for range in highlighted {
+            let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphs, withinSelectedGlyphRange: none, in: textContainer
+            ) { rect, _ in
+                let drawn = rect.offsetBy(dx: self.textContainerInset.left, dy: self.textContainerInset.top)
+                path.append(UIBezierPath(roundedRect: drawn, cornerRadius: 2))
+            }
+        }
+        highlightLayer.frame = CGRect(origin: .zero, size: CGSize(width: max(bounds.width, contentSize.width), height: max(bounds.height, contentSize.height)))
+        highlightLayer.path = path.cgPath
+    }
+
+    /// Where the annotated passages are drawn, for tests.
+    var highlightBounds: CGRect? { highlightLayer.path?.boundingBoxOfPath }
 
     var spoken: MarkdownSpoken? {
         didSet {
@@ -241,6 +304,7 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.legibilityWeight) private var legibility
     @Environment(\.openURL) private var openURL
     @Environment(\.markdownMessageID) private var messageID
+    @Environment(\.markdownAnnotationMarks) private var marks
     @Environment(\.markdownAddNote) private var addNote
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
@@ -283,16 +347,27 @@ struct SelectableTextBlock: UIViewRepresentable {
         let content = Coordinator.Content(
             text: text, role: role, metrics: metrics, alignment: alignment, isCached: !isTail)
         // Assigning the text drops a held selection.
-        if coordinator.content?.isSame(as: content) != true {
+        let assigns = coordinator.content?.isSame(as: content) != true
+        if assigns {
             coordinator.content = content
             coordinator.assignments += 1
             view.attributedText = sizing == .scrolls ? content.wrapped : content.attributed
         }
+        view.highlighted = annotated(length: view.textStorage.length)
+        if assigns { view.setNeedsLayout() }
         let isHeading: Bool
         if case .heading = role.kind { isHeading = true } else { isHeading = false }
         view.spoken = MarkdownSpoken(
             label: label, text: text, isHeading: isHeading, linksOnly: speaksOnlyLinks)
         view.follow = { [weak coordinator] url in coordinator?.follow(url) }
+    }
+
+    /// The ranges of this block's annotated passages, as far as it is drawn.
+    private func annotated(length: Int) -> [NSRange] {
+        guard let index = text.blockIndex else { return [] }
+        return marks.filter { $0.messageID == messageID && $0.blockIndex == Int(index) }
+            .map { NSIntersectionRange($0.range, NSRange(location: 0, length: length)) }
+            .filter { $0.length > 0 }
     }
 
     func sizeThatFits(
@@ -404,8 +479,10 @@ struct SelectableTextBlock: UIViewRepresentable {
             guard let addNote, let selection = selection(range, in: textView.text),
                   !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
-            let item = UIAction(title: "Add note", image: UIImage(systemName: "text.bubble")) { _ in
+            let item = UIAction(title: "Add note", image: UIImage(systemName: "text.bubble")) { [weak textView] _ in
                 addNote(selection)
+                // The passage is now drawn as noted; the selection would hide that.
+                textView?.selectedTextRange = nil
             }
             return UIMenu(children: [item] + suggestedActions)
         }
