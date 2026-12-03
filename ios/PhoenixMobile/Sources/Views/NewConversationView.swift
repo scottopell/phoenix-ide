@@ -299,7 +299,15 @@ struct NewConversationView: View {
     }
 
     private var draft: NewChatDraft {
-        NewChatDraft(cwd: cwd, text: firstMessage, model: selectedModel, effort: effort)
+        Self.draft(cwd: cwd, text: firstMessage, selectedModel: selectedModel, restoredModel: draftModel, effort: effort)
+    }
+
+    /// The restored model stands until the server's models are loaded and one is chosen:
+    /// closing the form before then, or after they could not be loaded, keeps it.
+    static func draft(
+        cwd: String, text: String, selectedModel: String?, restoredModel: String?, effort: String?
+    ) -> NewChatDraft {
+        NewChatDraft(cwd: cwd, text: text, model: selectedModel ?? restoredModel, effort: effort)
     }
 
     /// Kept a moment after the last change, and when the form closes. While a request

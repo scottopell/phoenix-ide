@@ -45,4 +45,15 @@ final class NewChatDraftTests: XCTestCase {
         await DiskStore.removeAllAndWait()
         XCTAssertNil(NewChatDraft.load(server: "https://a.example"))
     }
+
+    /// The restored model is kept until the server's models are loaded and one chosen.
+    func testTheRestoredModelIsKeptUntilOneIsChosen() {
+        let loading = NewConversationView.draft(
+            cwd: "/repo", text: "t", selectedModel: nil, restoredModel: "m-1", effort: "high")
+        XCTAssertEqual(loading.model, "m-1")
+        XCTAssertEqual(loading.effort, "high")
+        let chosen = NewConversationView.draft(
+            cwd: "/repo", text: "t", selectedModel: "m-2", restoredModel: "m-1", effort: nil)
+        XCTAssertEqual(chosen.model, "m-2")
+    }
 }
