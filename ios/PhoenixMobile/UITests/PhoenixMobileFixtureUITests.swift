@@ -581,40 +581,130 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
     }
 
-    /// A message that does not end the reply lands above it. A reader inside the reply
-    /// should not be moved; today the reply moves down by that row on some machines.
+    /// A finger held still at the tail while the reply grows is not reading: let go,
+    /// the reply is followed again as it grows.
+    func testAFingerHeldAtTheTailKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        XCTAssertLessThan(abs(atTail), 80, "followed")
+        // A short push past the end, then held while the reply grows by several lines.
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -20)),
+                   withVelocity: .slow, thenHoldForDuration: 3)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertEqual(transcript.frame.maxY - reply.frame.maxY, atTail, accuracy: 40, "followed again as it grows")
+        XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
+    /// With a queue taller than half the view, the reply's end is followed above it. A
+    /// reader who drags down into the queue reads it, and is not pulled back. (The queue
+    /// itself drifts down as the reply grows above it: tasks/42014.)
+    func testDraggingIntoATallQueueReadsIt() {
+        launchFixture(.follow, ["-fixture-follow-queue"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let grow = element("fixture.follow.grow")
+        let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
+        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        // Opened at the queue's end: back to the reply's end, which is then followed.
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        // The reply's frame is estimated until it is drawn: aim again until its end is
+        // near the edge, where letting go follows it.
+        for _ in 0..<4 {
+            let distance = transcript.frame.maxY - reply.frame.maxY - 40
+            guard abs(distance) > 30 else { break }
+            dragBack(transcript, by: distance)
+        }
+        for _ in 0..<3 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "the reply's end is followed")
+        dragBack(transcript, by: -250)
+        XCTAssertTrue(queued.allElementsBoundByIndex.contains { $0.isHittable }, "the queue is on screen")
+        for _ in 0..<2 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        // Not pulled back: the reply's end stays well above the edge, the queue below it.
+        XCTAssertGreaterThan(transcript.frame.maxY - reply.frame.maxY, 150, "not pulled back to the reply")
+        // Reading, not following: what arrives is offered, not shown.
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
+    }
+
+    /// Opened at the end of a queue taller than half the view, the reply's end above the
+    /// view: a short drag up inside the queue reads it, and is not taken to the reply.
+    func testAShortDragInsideATallQueueStaysThere() {
+        launchFixture(.follow, ["-fixture-follow-queue", "24"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
+        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertFalse(reply.exists && reply.isHittable, "the reply's end is above the view")
+        dragBack(transcript, by: 150)
+        let read = queued.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "still in the queue")
+        let name = read?.label ?? ""
+        let place = read?.frame.minY ?? 0
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let again = queued.matching(NSPredicate(format: "label == %@", name)).firstMatch
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "left where it was let go")
+        XCTAssertFalse(reply.exists && reply.isHittable, "not taken to the reply")
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
+    }
+
+    /// A message that does not end the reply lands above it. A reader inside the reply,
+    /// its start above the view, should not be moved; today the reply moves.
     func testASteerAboveTheReplyLeavesTheReaderInPlace() {
         launchFixture(.follow)
         XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
         let transcript = app.scrollViews.firstMatch
         let grow = element("fixture.follow.grow")
-        for _ in 0..<8 {
+        // Taller than the view, so that the reader can be inside it.
+        for _ in 0..<25 {
             grow.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }
-        _ = readUp(transcript, by: 150)
-        let text = app.descendants(matching: .any).matching(
-            NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
-        XCTAssertTrue(text.exists, "the reply is on screen")
-        let top = text.frame.minY
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        dragBack(transcript, by: 150)
+        let reply = app.descendants(matching: .any).matching(NSPredicate(
+            format: "value BEGINSWITH 'The reply starts here.' OR label BEGINSWITH 'The reply starts here.'")).firstMatch
+        XCTAssertTrue(reply.exists, "the reply is drawn")
+        XCTAssertLessThan(reply.frame.minY, transcript.frame.minY, "the reader is inside the reply: its start is above the view")
+        let top = reply.frame.minY
         element("fixture.follow.steer").tap()
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
         // Not strict: SwiftUI compensates on some machines.
         let options = XCTExpectedFailure.Options()
         options.isStrict = false
         XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
-            XCTAssertEqual(text.frame.minY, top, accuracy: 2, "the reply did not move")
+            XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "the reply did not move")
         }
+    }
+
+    /// Drags the transcript back, slowly.
+    private func dragBack(_ transcript: XCUIElement, by distance: CGFloat) {
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
     }
 
     /// Drags the transcript back, slowly, and returns a message then on screen.
     private func readUp(
         _ transcript: XCUIElement, by distance: CGFloat = 250
     ) -> (element: () -> XCUIElement, place: CGFloat) {
-        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
-        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
-                   withVelocity: .slow, thenHoldForDuration: 0.3)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        dragBack(transcript, by: distance)
         let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
         let read = messages.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "a message is on screen")

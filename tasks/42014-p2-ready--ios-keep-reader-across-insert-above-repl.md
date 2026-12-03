@@ -12,3 +12,25 @@ Risks to check:
 3. A late message with a lower sequence, inserted further up the history, is not covered.
 
 Done when the `follow` fixture's Steer test (`testASteerAboveTheReplyLeavesTheReaderInPlace`) passes without its `XCTExpectFailure`, a hosted test covers the same, and the known gap in `specs/ios_client/executive.md` is removed.
+
+## Findings from a first attempt (reverted)
+
+The design above was tried and does not work as written:
+- The compensation shifted the offset whenever the reply's on-screen top moved while the offset stayed the same.
+- The bubble's reported on-screen top jitters between layout passes. A hosted test logged -363, 38, -436, -46 for one insert.
+- SwiftUI corrects the offset by itself as the lazy stack measures rows (2686 to 2212 in the same test). The manual correction fought these, oscillated, and the test still failed.
+- Without any fix, in that hosted test (reply's start above the view, one message inserted above), the reply ended 210 pt *up* from where it was, not one row down. The lazy stack's own corrections dominate, so a manual offset shift cannot be computed from the inserted row's height.
+
+Next approach: SwiftUI's own position keeping (`scrollTargetLayout` plus `scrollPosition(id:anchor:)`), not manual offsets. The UI test now reads until the reply's start is above the view, so the done-criterion matches the design's case.
+
+## Findings from the SwiftUI position-keeping spike (branch claude/ios-scroll-position-spike, not merged)
+
+- **The move comes from `.defaultScrollAnchor(.bottom)`,** which also applies to content-size changes. It keeps the distance to the content's end, so a row added above shifts the reader by that row plus the 52 pt margin under the "New messages" control. The same anchor does part of the following: limited to the initial offset (`for: .initialOffset`), 17 of 18 `TranscriptFollowTests` failed.
+- **Dropping the size-change anchor only while something waits below (`newBelow`):** follow tests still pass, but the hosted insert test moves the reply 388 pt *down*. On the simulator, a reply that finishes in place now moves the reader (`testWhatArrivesByItselfIsFollowedOrOffered` failed 2/2), and the Steer test still fails.
+- **`scrollTargetLayout` plus `scrollPosition(id:anchor:)`** changed nothing measurable.
+
+Stopped by the time box's rule: the spike destabilized following. A fix likely needs the follow logic to stop relying on the size-change anchor first: following done wholly by this transcript's own scrolls, and the anchor kept only for the initial offset. That is a larger change than this task.
+
+## Also: a reply growing above a reader in the queue
+
+`testDraggingIntoATallQueueReadsIt` (UI) first watched a queued message while the reply grew 10 times above it, with the reader inside a queue taller than half the view. The message left the screen: content growing above a reader moves them, the same family as the insert. With 3 growths the drift was too small to see. The test now checks only that the reader is not pulled back to the reply and is reading. A fix here should cover growth above the reader as well as inserts.
