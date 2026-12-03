@@ -840,7 +840,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let transcript = app.scrollViews.firstMatch
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1)).withOffset(CGVector(dx: 0, dy: -20))
         from.press(forDuration: 0.05, thenDragTo: from.withOffset(
-            CGVector(dx: 0, dy: keyboard.frame.midY - transcript.frame.maxY + 20)))
+            CGVector(dx: 0, dy: keyboard.frame.midY - transcript.frame.maxY + 20)),
+                   withVelocity: .slow, thenHoldForDuration: 0.1)
     }
 
     private func element(_ identifier: String) -> XCUIElement {
