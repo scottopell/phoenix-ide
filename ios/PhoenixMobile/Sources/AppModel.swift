@@ -427,6 +427,7 @@ final class AppModel {
                 onHardDeleted: onHardDeleted)
         }
         sessions[conversationId] = session
+        if conversationId == coordinatorConversationId { session.draft.markCoordinator() }
         for aggregateId in closeAdmissionFencedProductConversationIds where sessionBelongsToAggregate(
             session,
             transcriptId: conversationId,
@@ -924,6 +925,9 @@ final class AppModel {
             throw ProductHistoryLoadError.staleServerGeneration
         }
         deletedProductHistoryIds.remove(productConversationId)
+        ComposerDraft.supply(
+            Dictionary(snapshot.segments.map { ($0.transcript_row_id, productConversationId) }, uniquingKeysWith: { a, _ in a }),
+            source: .productHistory)
         return cached
     }
 
@@ -1080,6 +1084,7 @@ final class AppModel {
                 }
                 coordinatorConversationId = conversation.id
                 UserDefaults.standard.set(conversation.id, forKey: Self.coordinatorIdKey)
+                ComposerDraft.shared(rowId: conversation.id).markCoordinator()
                 listStore.upsert(conversation)
                 return conversation.id
             } catch {

@@ -152,4 +152,55 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(olderReceipt, .superseded)
         XCTAssertEqual(DiskStore.loadVersioned(String.self, name: "receipts", version: 1), "new")
     }
+
+    /// REQ-IOS-026: the relation a list, Product History or a lookup supplied is kept
+    /// with its source, replaced by a newer one, and kept when a list omits the row.
+    func testARelationIsKeptWithItsSource() async {
+        let a = ComposerDraft.shared(rowId: "a")
+        a.text = "half a thought"
+        await a.saveNow()
+        let empty = ComposerDraft.shared(rowId: "empty")
+        ComposerDraft.supply(["a": "pc-1", "empty": "pc-1", "other": "pc-2"], source: .list)
+        XCTAssertEqual(a.relation, DraftRelation(product_conversation_id: "pc-1", source: .list))
+        XCTAssertNil(empty.relation, "an empty draft keeps nothing")
+        ComposerDraft.supply(["a": "pc-1"], source: .productHistory)
+        XCTAssertEqual(a.relation?.source, .productHistory, "the newer one")
+        ComposerDraft.supply(["b": "pc-3"], source: .list)
+        XCTAssertEqual(a.relation?.product_conversation_id, "pc-1", "kept when a list omits the row")
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.shared(rowId: "a").relation,
+                       DraftRelation(product_conversation_id: "pc-1", source: .productHistory))
+    }
+
+    /// A stored draft that is not open is given its relation too.
+    func testARelationReachesADraftThatIsNotOpen() async {
+        let a = ComposerDraft.shared(rowId: "a")
+        a.text = "x"
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        ComposerDraft.supply(["a": "pc-1"], source: .list)
+        await ComposerDraft.shared(rowId: "a").saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.shared(rowId: "a").relation?.product_conversation_id, "pc-1")
+    }
+
+    /// Ember's mark is kept with the draft, and a draft saved before the mark existed
+    /// reads as unmarked.
+    func testTheCoordinatorMarkIsKept() async throws {
+        let ember = ComposerDraft.shared(rowId: "ember")
+        ember.markCoordinator()
+        ember.text = "for Ember"
+        await ember.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertTrue(ComposerDraft.shared(rowId: "ember").isCoordinator)
+        try FileManager.default.createDirectory(at: file("old").deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"schema_version":1,"payload":{"text":"older","images":[],"highest_annotation_number":0,"annotations":[]}}"#.utf8)
+            .write(to: file("old"))
+        let old = ComposerDraft.shared(rowId: "old")
+        XCTAssertEqual(old.durability, .saved)
+        XCTAssertEqual(old.text, "older")
+        XCTAssertFalse(old.isCoordinator)
+        XCTAssertNil(old.relation)
+    }
 }
