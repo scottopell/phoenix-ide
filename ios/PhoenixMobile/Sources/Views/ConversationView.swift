@@ -444,6 +444,9 @@ struct ConversationTranscriptView: View {
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
                 followsReplyEnd = false
+                // What arrived during the reply is now above it: with nothing queued, there
+                // is nothing below to measure.
+                if queuedIds.isEmpty { queueHeight = 0 }
                 seen.replyEnd = nil
                 seen.withQueue = true
                 arrived(animated: false)
@@ -465,7 +468,8 @@ struct ConversationTranscriptView: View {
             // too tall to be kept in view with it.
             DispatchQueue.main.async { [seen] in
                 DispatchQueue.main.async {
-                    seen.scroll.apply(.shownEnd)
+                    // A reader who moved meanwhile reads, and is not taken back.
+                    guard seen.scroll.mode == .following, !seen.bridge.isMovedByReader else { return }
                     if !TranscriptScroll.queueFits(queue: queueHeight, viewport: seen.viewport) {
                         followsReplyEnd = true
                         seen.withQueue = false
