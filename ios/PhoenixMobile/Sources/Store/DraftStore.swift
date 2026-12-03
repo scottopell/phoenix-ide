@@ -192,14 +192,16 @@ final class ComposerDraft {
     func clearSubmission() async -> Bool {
         guard stored.submission != nil else { return true }
         submissionStage = .clearing
-        stored.submission = nil
         if durability == .standIn {
+            stored.submission = nil
             submissionStage = nil
             return true
         }
         pendingSave?.cancel()
         pendingSave = nil
-        if await writeNow() {
+        // Held until the removal is written: until then the entry stays withheld and
+        // no other send starts.
+        if await writeNow(removingSubmission: true) {
             submissionStage = nil
             return true
         }
@@ -208,16 +210,18 @@ final class ComposerDraft {
 
     /// Writes the draft as it is now and reports whether this revision, or a
     /// newer one, reached the disk.
-    private func writeNow() async -> Bool {
+    private func writeNow(removingSubmission: Bool = false) async -> Bool {
         while true {
             dirty = false
             let revision = writer.reserveRevision()
-            let snapshot = stored
+            var snapshot = stored
+            if removingSubmission { snapshot.submission = nil }
             let receipt = snapshot.isEmpty
                 ? await writer.removeReceipt(revision: revision)
                 : await writer.saveReceipt(snapshot, revision: revision)
             switch receipt {
             case .written:
+                if removingSubmission { stored.submission = nil }
                 if !dirty { durability = .saved }
                 return true
             case .failed:

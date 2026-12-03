@@ -212,6 +212,49 @@ final class DraftSubmissionTests: XCTestCase {
         XCTAssertNil(session.withheldReason(for: entry))
     }
 
+    func testAFailedClearKeepsTheSubmissionHeld() async throws {
+        let session = bare()
+        session.draft.text = "recorded"
+        _ = await session.draft.recordSubmission(localId: "l1")
+        _ = await session.outbox.enqueueDurably(localId: "l1", text: "recorded", images: [], fromRecordedDraft: true)
+        // A folder that cannot be changed makes the removal fail.
+        let folder = file("draft-row").deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        let cleared = await session.draft.clearSubmission()
+        XCTAssertFalse(cleared)
+        XCTAssertEqual(session.draft.submission?.local_id, "l1", "held until the removal is written")
+        XCTAssertNotNil(session.withheldReason(for: session.outbox.entries[0]))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        let retried = await session.draft.clearSubmission()
+        XCTAssertTrue(retried)
+        XCTAssertNil(session.draft.submission)
+    }
+
+    func testARecoveryGoesOnOnceTheOutboxCanBeRead() async throws {
+        let first = bare()
+        first.draft.text = "held"
+        _ = await first.draft.recordSubmission(localId: "l1")
+        try Data("not json".utf8).write(to: file("outbox-row"))
+        let relaunched = bare()
+        await relaunched.advanceSubmissionForTesting()
+        XCTAssertEqual(relaunched.draft.submission?.local_id, "l1", "held")
+        try FileManager.default.removeItem(at: file("outbox-row"))
+        await relaunched.advanceSubmissionForTesting()
+        XCTAssertNil(relaunched.draft.submission)
+        XCTAssertEqual(relaunched.draft.text, "held", "not queued before: returned")
+    }
+
+    func testImagesOverTheBudgetKeepTheDraftAndRefuseTheSend() async {
+        let session = session()
+        let image = ImagePayload(data: "aGVsbG8=", media_type: "image/png")
+        session.draft.images = Array(repeating: image, count: ImageProcessing.maxAttachments + 1)
+        let sent = await session.sendDraft()
+        XCTAssertFalse(sent)
+        XCTAssertEqual(session.draft.images.count, ImageProcessing.maxAttachments + 1, "all kept")
+        XCTAssertTrue(session.outbox.entries.isEmpty)
+        XCTAssertNotNil(session.lastErrorToast)
+    }
+
     func testWordsTypedWhileASubmissionReturnsComeAfterIt() async {
         let draft = ComposerDraft(rowId: "row")
         draft.text = "first"

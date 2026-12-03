@@ -94,7 +94,7 @@ struct ComposerView: View {
                 attachmentControl: AnyView(
                     PhotosPicker(
                         selection: $pickerItems,
-                        maxSelectionCount: Self.maxAttachments - draft.images.count,
+                        maxSelectionCount: max(0, Self.maxAttachments - draft.images.count),
                         matching: .images
                     ) {
                         Image(systemName: "photo.badge.plus")

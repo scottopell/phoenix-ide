@@ -78,6 +78,7 @@ final class Outbox {
     /// won't survive an app restart. Cleared by the next successful write.
     private(set) var persistenceHealthy = true
     private var storageWritable = true
+    private var unreadableAtLoad = false
     private let writer: VersionedDiskWriter
     private var latestPersistenceRevision = 0
 
@@ -104,6 +105,7 @@ final class Outbox {
             entries = []
             persistenceHealthy = false
             storageWritable = false
+            unreadableAtLoad = true
         }
     }
 
@@ -184,6 +186,7 @@ final class Outbox {
     }
 
     private func invalidateForRemoval() -> Int {
+        unreadableAtLoad = false
         entries.removeAll()
         suppressedMessageIds.removeAll()
         persistenceHealthy = true
@@ -251,7 +254,25 @@ final class Outbox {
     /// Whether the stored outbox can be read and written: false when the file is
     /// unreadable or newer, or this instance cannot write.
     var isReadable: Bool {
-        storageWritable && Self.storedContents(conversationId: conversationId) != .inaccessible
+        reloadIfItBecameReadable()
+        return storageWritable && Self.storedContents(conversationId: conversationId) != .inaccessible
+    }
+
+    /// A store unreadable when loaded is loaded again once it can be read, so that a
+    /// recovery waiting on it can go on. A store cleared on purpose stays closed.
+    private func reloadIfItBecameReadable() {
+        guard unreadableAtLoad, !storageWritable else { return }
+        let loaded: [OutboxEntry]
+        switch DiskStore.loadVersionedResult([OutboxEntry].self, name: storeName, version: Self.schemaVersion) {
+        case .missing: loaded = []
+        case .value(let stored): loaded = stored
+        case .incompatible, .unreadable: return
+        }
+        let known = Set(entries.map(\.localId))
+        entries += loaded.filter { $0.conversationId == conversationId && $0.isVisible && !known.contains($0.localId) }
+        unreadableAtLoad = false
+        storageWritable = true
+        persistenceHealthy = true
     }
 
     /// Whether the stored outbox holds the entry in any visible status.

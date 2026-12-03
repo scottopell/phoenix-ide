@@ -425,6 +425,14 @@ final class ConversationSession {
             lastErrorToast = "Queued messages here can't be read, so this can't be sent. Your draft is kept."
             return false
         }
+        // Returned images may have joined ones staged since: all are kept, and the
+        // send waits until enough are removed.
+        guard draft.images.count <= ImageProcessing.maxAttachments,
+              ImageProcessing.encodedSize(of: draft.images) <= ImageProcessing.maxTotalEncodedBytes
+        else {
+            lastErrorToast = "Too many images to send at once. Remove some and try again."
+            return false
+        }
         let localId = UUID().uuidString.lowercased()
         guard await draft.recordSubmission(localId: localId) == .recorded else {
             lastErrorToast = "Your draft could not be saved before sending. Free storage and try again."
