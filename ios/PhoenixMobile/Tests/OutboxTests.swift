@@ -87,7 +87,8 @@ final class OutboxTests: XCTestCase {
 
         let outbox = Outbox(conversationId: "c1")
         let queuedEntry = await outbox.enqueue(text: "must be durable")
-        let entry = try XCTUnwrap(queuedEntry)
+        XCTAssertNil(queuedEntry, "the write did not reach the disk")
+        let entry = try XCTUnwrap(outbox.entries.first, "kept in memory")
         XCTAssertFalse(outbox.persistenceHealthy)
         let firstPreparation = await outbox.prepareForDelivery()
         XCTAssertFalse(firstPreparation, "POST must stay blocked without a disk copy")
