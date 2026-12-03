@@ -13218,6 +13218,10 @@ impl Database {
                     "SELECT EXISTS(
                          SELECT 1 FROM conversations AS child
                          WHERE child.parent_conversation_id = ?1
+                         UNION ALL
+                         SELECT 1 FROM sub_agent_batches AS batch
+                         WHERE batch.parent_conversation_id = ?1
+                           AND batch.origin_assistant_message_id IS NOT NULL
                      )",
                 )
                 .bind(conversation_id)

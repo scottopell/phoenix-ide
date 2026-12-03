@@ -388,7 +388,7 @@ WHEN the current parent is a context-continuation successor
 THE SYSTEM SHALL retain access to the delegating ProductConversation's eligible children
 AND SHALL preserve the original spawning transcript as provenance
 AND SHALL bind each new run's delivery obligation to the exact invoking transcript and tool call
-AND SHALL require the same active WorkScope and current execution authority for an attached child
+AND SHALL require the same active WorkScope and current execution authority for a child inherited by an ordinary successor
 AND SHALL preserve the filesystem-free environment and tool target rules of an inline Coordinator child
 
 WHEN the predecessor explicitly completed

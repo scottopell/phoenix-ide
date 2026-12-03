@@ -24,8 +24,8 @@ execution environment.
 ## Decision
 
 Use option 2. The current parent transcript can continue eligible children of
-the same delegating ProductConversation. An attached child requires the
-aggregate's exact active WorkScope and current execution authority. Inline
+the same delegating ProductConversation. An ordinary successor inherits access
+within the aggregate's exact active WorkScope and current execution authority. Inline
 Coordinator children use Coordinator membership and their existing targeted
 tool authority.
 

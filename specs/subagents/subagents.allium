@@ -1099,7 +1099,8 @@ surface NativeSpawnAdoptionBoundary {
 --   explicit success or budget exhaustion, valid bounded budget and nonblank
 --   instruction for success, live original execution authority, and the ordinary
 --   Work admission policy. An attached child and the calling parent must share
---   the exact active WorkScope owned by that aggregate. An inline Coordinator
+--   the exact active WorkScope owned by that aggregate. An ordinary successor
+--   requires this attachment to inherit access. An inline Coordinator
 --   child uses the same Coordinator aggregate and keeps its filesystem-free
 --   environment and explicit tool targets.
 -- established_continuation_input_matches(admission, request) -> Boolean:
