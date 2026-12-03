@@ -143,7 +143,13 @@ struct MarkdownAnnotationBadge: Equatable {
     /// The notes, in the order of `numbers`.
     var notes: [String]
 
-    var label: String { numbers.map(String.init).joined(separator: ",") }
+    /// Two numbers at most, then how many more: a badge stays short however many
+    /// passages end together. VoiceOver speaks every one.
+    var label: String {
+        numbers.count <= 2
+            ? numbers.map(String.init).joined(separator: ",")
+            : "\(numbers[0])+\(numbers.count - 1)"
+    }
 
     static var font: UIFont {
         UIFont.monospacedDigitSystemFont(

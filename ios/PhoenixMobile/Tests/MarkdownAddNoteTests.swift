@@ -296,4 +296,40 @@ final class MarkdownAddNoteTests: XCTestCase {
             for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) { XCTFail("\(frame) covers \(glyph)") }
         }
     }
+
+    /// A short summary with a link is spoken by its button, which speaks every note on
+    /// it; its link speaks none twice.
+    func testASummaryWithALinkSpeaksItsNotesOnItsButton() throws {
+        let summary = "c [d](https://x.y/a) e"
+        let marks = [MarkdownAnnotationMark(
+            messageID: "m-1", blockIndex: 0, range: NSRange(location: 4, length: 1), number: 1, note: "on e", quotation: "e")]
+        let views = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("<details><summary>\(summary)</summary>\n\nbody\n\n</details>")])])),
+            nil, marks: marks)
+        func elements(_ object: NSObject) -> [NSObject] {
+            let children = (object as? UIView)?.subviews ?? []
+            let own = (object.accessibilityElements as? [NSObject]) ?? []
+            return [object] + (own + children).flatMap { elements($0) }
+        }
+        let all = elements(try XCTUnwrap(window))
+        let button = try XCTUnwrap(all.first { $0.isAccessibilityElement && $0.accessibilityLabel == "c d e" })
+        let notes = button.value(forKey: "accessibilityCustomContent") as? [AXCustomContent] ?? []
+        XCTAssertEqual(notes.map { "\($0.label): \($0.value)" }, ["Note 1: on e"])
+        let text = try XCTUnwrap(views.first { $0.text == "c d e" })
+        XCTAssertEqual(text.accessibilityCustomContent.count, 0, "spoken once, by the button")
+    }
+
+    /// Many passages ending together share one short badge; VoiceOver speaks them all.
+    func testManyNumbersOnOneCharacterMakeOneShortBadge() throws {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Ship it.")])])
+        let marks = (1...50).map {
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: NSRange(location: 5, length: 2), number: $0, note: "n\($0)", quotation: "it")
+        }
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.badges.map(\.label), ["1+49"])
+        XCTAssertLessThan(try XCTUnwrap(view.badgeFrames.first).width, 60)
+        XCTAssertEqual(view.accessibilityCustomContent.count, 50)
+    }
 }

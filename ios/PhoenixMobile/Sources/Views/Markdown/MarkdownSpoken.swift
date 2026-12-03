@@ -133,7 +133,9 @@ extension MarkdownTextView: AXCustomContentProvider {
 
     /// "Note 2", with its note, for each passage that ends within `range`.
     func spokenNotes(in range: NSRange) -> [AXCustomContent] {
-        badges.filter { NSLocationInRange($0.end, range) }.flatMap { badge in
+        // A control beside the text speaks it, and its notes with it.
+        if spoken?.linksOnly == true { return [] }
+        return badges.filter { NSLocationInRange($0.end, range) }.flatMap { badge in
             zip(badge.numbers, badge.notes).map { number, note in
                 let content = AXCustomContent(label: "Note \(number)", value: note)
                 content.importance = .high
