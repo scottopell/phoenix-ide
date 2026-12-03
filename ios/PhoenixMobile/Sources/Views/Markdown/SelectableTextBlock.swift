@@ -85,8 +85,8 @@ struct MarkdownSelection: Equatable {
     var text: String
 }
 
-private struct MarkdownMenuKey: EnvironmentKey {
-    static let defaultValue: ((MarkdownSelection) -> UIMenuElement?)? = nil
+private struct MarkdownAddNoteKey: EnvironmentKey {
+    static let defaultValue: ((MarkdownSelection) -> Void)? = nil
 }
 
 private struct MarkdownMessageIDKey: EnvironmentKey {
@@ -94,10 +94,11 @@ private struct MarkdownMessageIDKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Adds an item to the edit menu of a selection.
-    var markdownSelectionMenu: ((MarkdownSelection) -> UIMenuElement?)? {
-        get { self[MarkdownMenuKey.self] }
-        set { self[MarkdownMenuKey.self] = newValue }
+    /// Starts a note on a passage: offered as Add note in a selection's edit menu, and
+    /// for the whole block as an accessibility action. Nil where notes are not offered.
+    var markdownAddNote: ((MarkdownSelection) -> Void)? {
+        get { self[MarkdownAddNoteKey.self] }
+        set { self[MarkdownAddNoteKey.self] = newValue }
     }
 
     var markdownMessageID: String {
@@ -128,7 +129,13 @@ final class MarkdownTextView: UITextView {
             elements = spoken.map { MarkdownSpokenElement.elements($0, in: self, reusing: elements) } ?? []
             areElementsCurrent = true
         }
+        for element in elements { element.accessibilityCustomActions = blockActions }
         return elements
+    }
+
+    /// Actions on the whole block, wherever VoiceOver stops in it.
+    var blockActions: [UIAccessibilityCustomAction] = [] {
+        didSet { accessibilityCustomActions = blockActions }
     }
 
     var ownsSpeech: Bool { spoken?.isOwn ?? false }
@@ -219,7 +226,7 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.legibilityWeight) private var legibility
     @Environment(\.openURL) private var openURL
     @Environment(\.markdownMessageID) private var messageID
-    @Environment(\.markdownSelectionMenu) private var selectionMenu
+    @Environment(\.markdownAddNote) private var addNote
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
 
@@ -249,7 +256,18 @@ struct SelectableTextBlock: UIViewRepresentable {
         coordinator.updated()
         coordinator.open = { openURL($0) }
         coordinator.messageID = messageID
-        coordinator.selectionMenu = selectionMenu
+        coordinator.addNote = addNote
+        if let addNote {
+            view.blockActions = [UIAccessibilityCustomAction(name: "Add note") { [weak view, weak coordinator] _ in
+                guard let view, let whole = coordinator?.selection(
+                    NSRange(location: 0, length: view.text.utf16.count), in: view.text)
+                else { return false }
+                addNote(whole)
+                return true
+            }]
+        } else if !view.blockActions.isEmpty {
+            view.blockActions = []
+        }
         let content = Coordinator.Content(
             text: text, role: role, metrics: metrics, alignment: alignment, isCached: !isTail)
         // Assigning the text drops a held selection.
@@ -341,7 +359,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         fileprivate(set) var assignments = 0
         var messageID = ""
         var open: (URL) -> Void = { _ in }
-        var selectionMenu: ((MarkdownSelection) -> UIMenuElement?)?
+        var addNote: ((MarkdownSelection) -> Void)?
 
         func textView(
             _ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction
@@ -371,9 +389,12 @@ struct SelectableTextBlock: UIViewRepresentable {
             _ textView: UITextView, editMenuForTextIn range: NSRange,
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
-            guard let selection = selection(range, in: textView.text),
-                  let item = selectionMenu?(selection)
+            guard let addNote, let selection = selection(range, in: textView.text),
+                  !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
+            let item = UIAction(title: "Add note", image: UIImage(systemName: "text.bubble")) { _ in
+                addNote(selection)
+            }
             return UIMenu(children: [item] + suggestedActions)
         }
 

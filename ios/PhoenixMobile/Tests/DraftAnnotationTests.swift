@@ -97,6 +97,57 @@ final class DraftAnnotationTests: XCTestCase {
         XCTAssertEqual(note(draft, "b", "two"), 2, "not 1 while the submission is unresolved")
     }
 
+    private func session(state: String = "idle", messages: String = "") -> ConversationSession {
+        let session = ConversationSession(
+            conversationId: "row",
+            api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+            connectivity: ConnectivityMonitor())
+        let conversation = try! JSONDecoder().decode(
+            Conversation.self, from: Data(#"{"id":"row","slug":"test","state":{"type":"\#(state)"}}"#.utf8))
+        let list = try! JSONDecoder().decode([Message].self, from: Data(("[" + messages + "]").utf8))
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: list, agentWorking: false,
+            presentationMode: state, lastSequenceId: 0,
+            pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
+        return session
+    }
+
+    private let agent = #"{"message_id":"m-9","sequence_id":9,"message_type":"agent","content":[{"type":"text","text":"Ship it on Friday."}]}"#
+    private let user = #"{"message_id":"u-1","sequence_id":8,"message_type":"user","content":{"text":"When?"}}"#
+
+    private func selection(_ message: String, block: UInt32 = 0, _ range: NSRange, _ text: String) -> MarkdownSelection {
+        MarkdownSelection(messageID: message, blockIndex: block, range: range, text: text)
+    }
+
+    func testANoteOnAnAgentMessageKeepsItsPassage() {
+        let session = session(messages: agent)
+        XCTAssertTrue(session.startNote(on: selection("m-9", NSRange(location: 8, length: 9), "on Friday")))
+        XCTAssertEqual(session.draft.unfinishedNote?.anchor, DraftTextAnchor(
+            message_id: "m-9", sequence_id: 9, block_index: 0, utf16_start: 8, utf16_end: 17, quotation: "on Friday"))
+    }
+
+    func testNotesAreNotStartedOnOtherText() {
+        let session = session(messages: [agent, user].joined(separator: ","))
+        XCTAssertFalse(session.startNote(on: selection("u-1", NSRange(location: 0, length: 5), "When?")), "a user message")
+        XCTAssertFalse(session.startNote(on: selection("streaming:r1", NSRange(location: 0, length: 3), "abc")), "streaming text")
+        XCTAssertNil(session.draft.unfinishedNote)
+    }
+
+    func testNotesAreNotStartedWhileChatIsNotAccepted() {
+        let session = session(state: "awaiting_task_approval", messages: agent)
+        XCTAssertFalse(session.acceptsChatMessage)
+        XCTAssertFalse(session.startNote(on: selection("m-9", NSRange(location: 0, length: 4), "Ship")))
+    }
+
+    func testAnotherPassageWaitsWhileTheDockHoldsText() {
+        let session = session(messages: agent)
+        session.startNote(on: selection("m-9", NSRange(location: 0, length: 4), "Ship"))
+        session.draft.editUnfinishedNote("half")
+        XCTAssertFalse(session.startNote(on: selection("m-9", NSRange(location: 8, length: 9), "on Friday")))
+        XCTAssertEqual(session.draft.unfinishedNote?.anchor.quotation, "Ship")
+        XCTAssertNotNil(session.lastErrorToast)
+    }
+
     func testASendOfNotesWithoutTextIsOneQueueEntryWithTheWebText() async {
         let session = ConversationSession(
             conversationId: "row",

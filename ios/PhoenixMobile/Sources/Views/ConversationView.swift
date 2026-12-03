@@ -99,7 +99,15 @@ struct ConversationView: View {
                     streamingText: session.streamingText,
                     streamingRequestId: session.streamingRequestId,
                     outboxSession: session)
+                    .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
+                        if !session.startNote(on: $0) {
+                            AccessibilityNotification.Announcement("Add or discard the open note first").post()
+                        }
+                    } : nil)
                 StateDetailView(session: session, availableHeight: availableHeight)
+                if session.acceptsChatMessage, let unfinished = session.draft.unfinishedNote {
+                    NoteDock(draft: session.draft, unfinished: unfinished)
+                }
                 ComposerView(session: session, draft: session.draft)
             }
         }
