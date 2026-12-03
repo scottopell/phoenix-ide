@@ -141,7 +141,11 @@ final class TranscriptScrollBridge: NSObject {
         laidOut()
         guard !beyondContent(view) else { return }
         if view.isTracking || view.isDragging || view.isDecelerating {
-            if TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) { reader(.readerLeftTail) }
+            // A finger held still while the reply grows moves nothing itself: the offset
+            // the content's growth corrects is not the reader's.
+            if !resized, TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) {
+                reader(.readerLeftTail)
+            }
         } else if ownMoves == 0, !resized, !settling {
             reader(.readerSettled(atTail: TranscriptScroll.atTail(below: targetBelow())))
         }
