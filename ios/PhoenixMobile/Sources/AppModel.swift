@@ -2111,6 +2111,8 @@ final class AppModel {
         closeAdmissionFencedProductConversationIds.removeAll()
         closeAdmissionFencedTranscriptIds.removeAll()
         closeConfirmationReconciliationProductConversationIds.removeAll()
+        // Before the files go: a draft opened earlier must not write them back.
+        ComposerDraft.retireAll()
         await DiskStore.removeAllAndWait()
         listStore.reset()
         MarkdownExpansion.shared.removeAll()

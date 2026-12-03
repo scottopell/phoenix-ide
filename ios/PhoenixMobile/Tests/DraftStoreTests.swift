@@ -124,6 +124,24 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(session().draft.text, "before going back")
     }
 
+    /// Clearing local data: a row opened again starts empty, and a draft opened before
+    /// never writes its contents back.
+    func testClearingLocalDataRetiresOpenDrafts() async throws {
+        let old = ComposerDraft.shared(rowId: "row")
+        old.text = "deleted with local data"
+        await old.saveNow()
+        old.text = "typed just before the clear"
+        ComposerDraft.retireAll()
+        await DiskStore.removeAllAndWait()
+        old.text = "typed after the clear"
+        await old.saveNow()
+        try await Task.sleep(for: .milliseconds(1_300))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("row").path), "never written again")
+        let reopened = ComposerDraft.shared(rowId: "row")
+        XCTAssertFalse(reopened === old)
+        XCTAssertEqual(reopened.text, "")
+    }
+
     func testAnOlderRevisionIsSupersededNotWritten() async {
         let writer = DiskStore.versionedWriter(name: "receipts", version: 1)
         let older = writer.reserveRevision()

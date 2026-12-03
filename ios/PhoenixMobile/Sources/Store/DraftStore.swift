@@ -126,6 +126,24 @@ final class ComposerDraft {
     /// session of that row.
     private static var live: [String: ComposerDraft] = [:]
 
+    /// Local data is being cleared: no draft opened so far writes again, and rows
+    /// opened next load from the cleared store.
+    static func retireAll() {
+        for draft in live.values { draft.retire() }
+        live = [:]
+        standIns = []
+    }
+
+    /// Set once local data is cleared: the draft keeps working in memory and never
+    /// writes again.
+    @ObservationIgnored private var retired = false
+
+    private func retire() {
+        retired = true
+        pendingSave?.cancel()
+        pendingSave = nil
+    }
+
     static func shared(rowId: String) -> ComposerDraft {
         // By store as well as row: tests point the store at a fresh folder.
         let key = DiskStore.baseDirectory.path + "\n" + rowId
@@ -253,6 +271,7 @@ final class ComposerDraft {
     /// newer one, reached the disk.
     private func writeNow(omittingSubmission: Bool = false) async -> Bool {
         while true {
+            guard !retired else { return false }
             dirty = false
             let revision = writer.reserveRevision()
             var snapshot = stored
@@ -294,7 +313,7 @@ final class ComposerDraft {
         edit(&next)
         guard next != stored else { return }
         stored = next
-        guard durability != .standIn else { return }
+        guard durability != .standIn, !retired else { return }
         dirty = true
         guard pendingSave == nil else { return }
         pendingSave = Task { [weak self] in
