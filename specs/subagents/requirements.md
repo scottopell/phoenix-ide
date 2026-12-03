@@ -372,8 +372,9 @@ that differ between schema construction and admission.
 
 ### REQ-SA-012: Parent Continues a Child
 
-WHEN the owning parent calls `continue_subagent` with a child, the identity of
-its latest run, and a positive additional turn budget
+WHEN the current parent transcript of the delegating ProductConversation calls
+`continue_subagent` with a child, the identity of its latest run, and a positive
+additional turn budget
 AND that exact run has been parent-accepted after explicit result submission or budget exhaustion
 AND the child's original execution environment and authority remain valid
 THE SYSTEM SHALL admit exactly one new run on the same child transcript
@@ -382,6 +383,13 @@ AND SHALL retain the child's execution selection, persona, and tool authority
 AND SHALL apply the requested turn budget and an independent wall-clock timeout
 AND SHALL persist the parent's instruction with the admitted run before requesting its first model response
 AND SHALL preserve every earlier result, receipt, and transcript message
+
+WHEN the current parent is a context-continuation successor
+THE SYSTEM SHALL retain access to the delegating ProductConversation's eligible children
+AND SHALL preserve the original spawning transcript as provenance
+AND SHALL bind each new run's delivery obligation to the exact invoking transcript and tool call
+AND SHALL require the same active WorkScope and current execution authority for an attached child
+AND SHALL preserve the filesystem-free environment and tool target rules of an inline Coordinator child
 
 WHEN the predecessor explicitly completed
 THE SYSTEM SHALL require a nonblank follow-up instruction
@@ -393,8 +401,8 @@ WHEN the exact originating assistant message and tool call are retried
 THE SYSTEM SHALL resolve the established invocation and its run
 AND SHALL NOT append a second instruction, dispatch a second run, or reinterpret changed arguments as the original call
 
-WHEN a fresh call targets a foreign child, stale predecessor, active child,
-ineligible outcome, invalid budget, or unavailable authority
+WHEN a fresh call comes from a historical parent transcript or targets a foreign child,
+stale predecessor run, active child, ineligible outcome, invalid budget, or unavailable authority
 THE SYSTEM SHALL return a rejection without admitting work or appending an instruction
 
 WHEN the parent has an admitted continuation call
@@ -426,4 +434,5 @@ THE SYSTEM SHALL address only that run and preserve the successor's state and ow
 the work. A run remains a bounded delegation with durable completion and ownership.
 
 **Dependencies:** REQ-SA-003, REQ-SA-004, REQ-SA-005, REQ-SA-006, REQ-SA-010,
-REQ-PROJ-008, REQ-BED-008, REQ-BED-026, REQ-BED-033
+REQ-PROJ-008, REQ-PROJ-WS-001, REQ-BED-008, REQ-BED-026, REQ-BED-030,
+REQ-BED-033, REQ-GR-007

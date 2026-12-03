@@ -134,7 +134,7 @@ only the architectural seams.
 ## Successor access follow-up
 
 The shipped tool requires the spawning parent transcript. Successor access is
-tracked in [task 55008](../../tasks/55008-p2-ready--successor-parent-subagent-access.md).
+tracked in [task 55008](../../tasks/55008-p2-in-progress--successor-parent-subagent-access.md).
 
 ## Open product questions
 
