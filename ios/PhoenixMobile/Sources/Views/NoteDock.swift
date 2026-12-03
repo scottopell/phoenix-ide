@@ -8,7 +8,7 @@ struct NoteDock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Text("“\(unfinished.anchor.quotation)”")
                     .font(.caption)
                     .foregroundStyle(.secondary)

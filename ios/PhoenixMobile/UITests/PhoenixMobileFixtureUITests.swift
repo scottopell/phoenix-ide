@@ -741,7 +741,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
             attachScreenshot(named: "notes-\(name)-3-dock-keyboard")
 
-            field.typeText("\n")
+            // A drag on the transcript puts the keyboard away; Return starts a new line.
+            app.scrollViews.firstMatch.swipeDown()
             XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
             XCTAssertTrue(element("noteDock.add").isEnabled)
             attachScreenshot(named: "notes-\(name)-4-dock-text")

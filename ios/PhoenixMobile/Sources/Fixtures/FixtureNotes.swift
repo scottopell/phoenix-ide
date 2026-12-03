@@ -29,7 +29,7 @@ struct FixtureNotesScreen: View {
         let conversation = try! JSONDecoder().decode(Conversation.self, from: Data(
             #"{"id":"fixture-notes","slug":"release-plan","state":{"type":"idle"}}"#.utf8))
         let messages = try! JSONDecoder().decode([Message].self, from: Data(#"""
-            [{"message_id":"fixture-notes-user","sequence_id":1,"message_type":"user","content":{"text":"How should we roll out the new release?"}},
+            [{"message_id":"fixture-notes-user","sequence_id":1,"message_type":"user","origin":{"kind":"user_api"},"content":{"text":"How should we roll out the new release?"}},
              {"message_id":"fixture-notes-agent","sequence_id":2,"message_type":"agent","content":[{"type":"text","text":"Ship the release on Friday at noon, after the migration has run on staging.\n\nKeep the old build available for a day, so that anyone who hits a problem can go back while we look into it."}]}]
             """#.utf8))
         session.receive(.initSnapshot(.init(
