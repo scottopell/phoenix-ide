@@ -115,9 +115,12 @@ struct MarkdownTableView: View {
         var shown = role
         shown.muted = muted && row > 0
         let height = MarkdownTextCache.size(text, role, metrics, width: width).height
+        // `table` may be the bounded one, whose cells are the start of this table's.
+        let whole = self.table.rows[row][column]
         return SelectableTextBlock(
             text: text,
             role: shown,
+            whole: whole.string == text.string ? nil : whole,
             sizing: .fixed(CGSize(width: width, height: height)),
             alignment: alignment(table.alignments[column]),
             // A container's label is no stop, so the first cell speaks the item's marker.

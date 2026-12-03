@@ -160,6 +160,7 @@ struct MarkdownShowAllButton: View {
     let role: MarkdownRole
 
     @State private var isShown = false
+    @Environment(\.markdownAddNote) private var addNote
 
     var body: some View {
         Button("Show all") { isShown = true }
@@ -171,6 +172,13 @@ struct MarkdownShowAllButton: View {
             .sheet(isPresented: $isShown) {
                 NavigationStack {
                     SelectableTextBlock(text: text, role: role, sizing: .scrolls)
+                        // A note is written in the dock, below this sheet.
+                        .environment(\.markdownAddNote, addNote.map { add in
+                            { selection in
+                                isShown = false
+                                add(selection)
+                            }
+                        })
                         .padding(.horizontal, 12)
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {

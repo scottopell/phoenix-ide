@@ -601,6 +601,24 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertFalse(element("transcript.newMessages").exists)
     }
 
+    /// Add note in the Show all sheet closes it, so that the dock below is seen.
+    func testAddingANoteInShowAllClosesIt() {
+        launchFixture(.notes, ["-fixture-notes-long"])
+        XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+        let showAll = element("markdown.showAll")
+        for _ in 0..<8 where !(showAll.exists && showAll.isHittable) { app.scrollViews.firstMatch.swipeDown() }
+        showAll.tap()
+        let done = app.buttons["Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        let text = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Step 0'")).allElementsBoundByIndex.last!
+        text.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.02)).press(forDuration: 1)
+        let addNote = app.menuItems["Add note"]
+        XCTAssertTrue(addNote.waitForExistence(timeout: 5))
+        addNote.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5), "the sheet closes")
+        XCTAssertTrue(element("noteDock").waitForExistence(timeout: 5))
+    }
+
     /// A drag that puts the keyboard away is no reading: the reply is still followed.
     func testPuttingTheKeyboardAwayKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])

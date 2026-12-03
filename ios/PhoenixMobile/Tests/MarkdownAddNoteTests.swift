@@ -105,4 +105,16 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertEqual(chosen.map(\.text), ["Release steps"])
         XCTAssertEqual(chosen.map(\.range), [NSRange(location: 0, length: 13)])
     }
+
+    /// A table cell too long to be drawn whole is shown in part; its note is on all of it.
+    func testTheNoteOfALongTableCellIsOnAllOfIt() throws {
+        let cell = (0..<600).map { "Word\($0)" }.joined(separator: " ")
+        var chosen: [MarkdownSelection] = []
+        let views = try textViews("| Head |\n| --- |\n| \(cell) |") { chosen.append($0) }
+        let view = try XCTUnwrap(views.first { $0.text.hasPrefix("Word0") })
+        XCTAssertLessThan(view.text.utf16.count, cell.utf16.count, "only a part is drawn")
+        let action = try XCTUnwrap(view.accessibilityCustomActions?.first { $0.name == "Add note" })
+        XCTAssertTrue(action.actionHandler?(action) ?? false)
+        XCTAssertEqual(chosen.map(\.text), [cell])
+    }
 }

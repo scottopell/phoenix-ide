@@ -4,6 +4,8 @@ import SwiftUI
 /// The conversation screen with an agent's reply, for adding notes with real
 /// gestures. The session never connects, and is shown as live.
 struct FixtureNotesScreen: View {
+    static let longFlag = "-fixture-notes-long"
+
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
 
@@ -28,10 +30,14 @@ struct FixtureNotesScreen: View {
             connectivity: ConnectivityMonitor())
         let conversation = try! JSONDecoder().decode(Conversation.self, from: Data(
             #"{"id":"fixture-notes","slug":"release-plan","state":{"type":"idle"}}"#.utf8))
-        let messages = try! JSONDecoder().decode([Message].self, from: Data(#"""
+        // With the flag, a reply too long to be drawn whole, read in its Show all sheet.
+        let long = ProcessInfo.processInfo.arguments.contains(Self.longFlag)
+            ? (0..<700).map { "Step \($0) of the rollout." }.joined(separator: " ") : nil
+        var messages = try! JSONDecoder().decode([Message].self, from: Data(#"""
             [{"message_id":"fixture-notes-user","sequence_id":1,"message_type":"user","origin":{"kind":"user_api"},"content":{"text":"How should we roll out the new release?"}},
              {"message_id":"fixture-notes-agent","sequence_id":2,"message_type":"agent","content":[{"type":"text","text":"Ship the release on Friday at noon, after the migration has run on staging.\n\nKeep the old build available for a day, so that anyone who hits a problem can go back while we look into it."}]}]
             """#.utf8))
+        if let long { messages[1].content = .array([.object(["type": .string("text"), "text": .string(long)])]) }
         session.receive(.initSnapshot(.init(
             conversation: conversation, messages: messages, agentWorking: false,
             presentationMode: "idle", lastSequenceId: 2,
