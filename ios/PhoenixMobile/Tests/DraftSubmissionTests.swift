@@ -230,6 +230,27 @@ final class DraftSubmissionTests: XCTestCase {
         XCTAssertNil(session.draft.submission)
     }
 
+    /// A save started while the clear is being written must not put the submission back.
+    func testASaveDuringTheClearDoesNotRestoreTheSubmission() async {
+        let session = bare()
+        session.draft.text = "recorded"
+        _ = await session.draft.recordSubmission(localId: "l1")
+        _ = await session.outbox.enqueueDurably(localId: "l1", text: "recorded", images: [], fromRecordedDraft: true)
+        let draft = session.draft
+        // The clear reserves its write first; the user types, and a save starts while
+        // the clear waits for its receipt.
+        let clear = Task { await draft.clearSubmission() }
+        await Task.yield()
+        draft.text = "typed while clearing"
+        let save = Task { await draft.saveNow() }
+        let cleared = await clear.value
+        await save.value
+        XCTAssertTrue(cleared)
+        XCTAssertNil(draft.submission)
+        XCTAssertNil(storedDraft()?.submission, "not written back")
+        XCTAssertEqual(storedDraft()?.text, "typed while clearing")
+    }
+
     func testARecoveryGoesOnOnceTheOutboxCanBeRead() async throws {
         let first = bare()
         first.draft.text = "held"

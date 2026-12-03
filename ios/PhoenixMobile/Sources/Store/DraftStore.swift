@@ -101,6 +101,8 @@ final class ComposerDraft {
     @ObservationIgnored private let writer: VersionedDiskWriter
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var dirty = false
+    /// A submission's removal is being written.
+    @ObservationIgnored private var clearing = false
 
     /// Rows whose stored draft an in-memory one stands in for, for the rest of the process.
     private static var standIns: Set<String> = []
@@ -200,8 +202,12 @@ final class ComposerDraft {
         pendingSave?.cancel()
         pendingSave = nil
         // Held until the removal is written: until then the entry stays withheld and
-        // no other send starts.
-        if await writeNow(removingSubmission: true) {
+        // no other send starts. Saves made meanwhile write the removal too, so a newer
+        // revision cannot put the submission back.
+        clearing = true
+        defer { clearing = false }
+        if await writeNow() {
+            stored.submission = nil
             submissionStage = nil
             return true
         }
@@ -210,18 +216,17 @@ final class ComposerDraft {
 
     /// Writes the draft as it is now and reports whether this revision, or a
     /// newer one, reached the disk.
-    private func writeNow(removingSubmission: Bool = false) async -> Bool {
+    private func writeNow() async -> Bool {
         while true {
             dirty = false
             let revision = writer.reserveRevision()
             var snapshot = stored
-            if removingSubmission { snapshot.submission = nil }
+            if clearing { snapshot.submission = nil }
             let receipt = snapshot.isEmpty
                 ? await writer.removeReceipt(revision: revision)
                 : await writer.saveReceipt(snapshot, revision: revision)
             switch receipt {
             case .written:
-                if removingSubmission { stored.submission = nil }
                 if !dirty { durability = .saved }
                 return true
             case .failed:
