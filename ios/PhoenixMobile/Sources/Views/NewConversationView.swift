@@ -432,7 +432,10 @@ private struct CreationSection: View {
 
     @ViewBuilder private var discard: some View {
         if creation.canDiscard, let api {
-            Button("Discard", role: .destructive) { Task { await creation.discard(api) } }
+            Button(creation.isDiscarding ? "Discarding…" : "Discard", role: .destructive) {
+                Task { await creation.discard(api) }
+            }
+            .disabled(creation.isDiscarding)
         }
     }
 }
