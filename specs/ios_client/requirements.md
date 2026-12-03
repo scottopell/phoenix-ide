@@ -316,6 +316,16 @@ default first, and drop a level the chosen model does not take
 WHEN a creation is published and the creation form is open
 THE SYSTEM SHALL open the conversation by the transcript row the server names
 
+WHILE the creation form holds text or a working directory that has not been
+created
+THE SYSTEM SHALL keep them, with the chosen model and effort, for that server,
+when the form is closed and when the app ends
+AND fill the form with them when it is opened again, unless a saved request or an
+earlier version's attempt fills it
+AND clear them when the conversation is published or the user discards it
+AND keep images only once the request is saved
+AND keep them apart from the transcript rows' drafts
+
 WHEN a creation has failed or was cancelled
 THE SYSTEM SHALL show the server's reason
 AND offer to edit it and try again as another request, and to discard it

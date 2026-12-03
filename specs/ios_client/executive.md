@@ -58,7 +58,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-006 steering visibility | `Outbox.markAccepted(steering:)`, `OutboxEntryView` |
 | REQ-IOS-007 connectivity transparency | `OfflineBanner`, `ConnectionStateBar`, composer send tint |
 | REQ-IOS-008 auth/TLS | `PhoenixAPI` (Bearer), `ServerTrustDelegate` + `CertPinStore` (TOFU pinning), `Keychain` |
-| REQ-IOS-009 creation flow | `NewConversationView`, `ConversationCreation` (ADR-345) |
+| REQ-IOS-009 creation flow | `NewConversationView`, `ConversationCreation` (ADR-345), `NewChatDraft` (the form's draft per server; `NewChatDraftTests`) |
 | REQ-IOS-010 rendering | Block Markdown and sub-range selection not started (`tasks/04008-p1-ready--ios-vnext-markdown-rendering.md`); otherwise `MessageViews.swift` (generic fallback), `ToolViews.swift` (dispatch + native bash/think renderers), `ConversationSession.toolUseIndex` (result join) |
 | REQ-IOS-011 typed state | `ConversationState.swift` (decode + fallback, tested), `StateViews.swift` (rendering, `BoundedStateCard`), `StateDetail.swift` (the one value shown, tested) |
 | REQ-IOS-012 action policy | `ConversationAction.swift` (policy axis), `ConversationSession.perform`, `AppModel.archive` |

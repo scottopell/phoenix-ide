@@ -412,6 +412,56 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertEqual(creation.state, .waiting(nil), "the older answer is dropped")
     }
 
+    /// REQ-IOS-009: once the chat is published, what New held for the server is gone,
+    /// whether or not the form is open then.
+    func testPublishingClearsNewsDraft() async {
+        let creation = make(), server = Server()
+        NewChatDraft.save(NewChatDraft(cwd: "/repo", text: "Do it", model: "m", effort: nil), server: "https://s")
+        creation.formIsClosed = true
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        server.kind = "published"
+        server.row = "row-1"
+        await creation.step(server)
+        XCTAssertEqual(creation.state, .published(transcriptRowId: "row-1"))
+        XCTAssertNil(NewChatDraft.load(server: "https://s"))
+    }
+
+    /// From Create until the chat is published or discarded, New's draft is what was
+    /// sent: a rejection keeps it, and a discard clears it.
+    func testNewsDraftIsWhatWasSentUntilPublishedOrDiscarded() async {
+        let sent = NewChatDraft(cwd: "/repo", text: "Do it", model: "m", effort: nil)
+        let rejected = make(), server = Server()
+        server.faults = [.http(422)]
+        XCTAssertTrue(rejected.start(request))
+        XCTAssertEqual(NewChatDraft.load(server: "https://s"), sent, "saved with the request")
+        await rejected.step(server)
+        XCTAssertTrue(rejected.state.isFailed)
+        XCTAssertNil(rejected.record, "the request is gone")
+        XCTAssertEqual(NewChatDraft.load(server: "https://s"), sent, "its contents are not")
+
+        let discarded = make(), other = Server()
+        XCTAssertTrue(discarded.start(CreationRequest(request_id: "r-2", cwd: "/repo", objective: "Do it", model: "m")))
+        await discarded.step(other)
+        (other.kind, other.actions) = ("failed", ["start_over", "delete"])
+        await discarded.step(other)
+        await discarded.discard(other)
+        XCTAssertNil(NewChatDraft.load(server: "https://s"), "discarded with it")
+    }
+
+    /// Taking a failed creation back to edit keeps its contents as New's draft at once.
+    func testEditingAFailedCreationAgainKeepsItAsTheDraft() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        (server.kind, server.actions, server.error) = ("failed", ["start_over", "delete"], "no room")
+        await creation.step(server)
+        XCTAssertTrue(creation.state.isFailed)
+        XCTAssertNotNil(creation.editAgain())
+        XCTAssertEqual(NewChatDraft.load(server: "https://s"),
+                       NewChatDraft(cwd: "/repo", text: "Do it", model: "m", effort: nil))
+    }
+
     /// Every other answer is one state, also one this client has never heard of.
     func testAnyOtherAnswerIsStillBeingCreated() async {
         for (kind, actions) in [

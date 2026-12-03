@@ -142,6 +142,9 @@ final class ConversationCreation {
     func start(_ request: CreationRequest) -> Bool {
         guard record == nil else { return false }
         let new = CreationRecord(server: server, request: request)
+        // From here until the chat is published or discarded, New's draft is what was
+        // sent: a rejection, a failure or editing again leaves it (REQ-IOS-009).
+        keepAsDraft(request)
         guard Self.save(new) else { return false }
         record = new
         pause = 1
@@ -246,6 +249,8 @@ final class ConversationCreation {
     private func show(_ answer: CreationStatus) {
         if answer.kind == "published", let row = answer.transcript_row_id {
             forget()
+            // Sent: what New holds for this server is not to come back, form open or not.
+            NewChatDraft.clear(server: server)
             state = .published(transcriptRowId: row)
             return
         }
@@ -279,6 +284,7 @@ final class ConversationCreation {
             guard isCurrent(record) else { return }
             if deletes {
                 forget()
+                NewChatDraft.clear(server: server)
                 state = .none
             } else {
                 state = .waiting(nil)
@@ -286,6 +292,7 @@ final class ConversationCreation {
         } catch let error as APIError where deletes && error.isNotFound {
             guard isCurrent(record) else { return }
             forget()
+            NewChatDraft.clear(server: server)
             state = .none
         } catch {
             guard isCurrent(record) else { return }
@@ -297,6 +304,7 @@ final class ConversationCreation {
     /// one stays on the server.
     func editAgain() -> CreationRequest? {
         guard case .failed = state, let request = record?.request else { return nil }
+        keepAsDraft(request)
         forget()
         state = .none
         return request
@@ -306,6 +314,14 @@ final class ConversationCreation {
         guard canStopShowing else { return }
         forget()
         state = .none
+    }
+
+    /// New's draft for this server, from a request's own contents. Images are kept
+    /// only in the saved request.
+    private func keepAsDraft(_ request: CreationRequest) {
+        NewChatDraft.save(
+            NewChatDraft(cwd: request.cwd, text: request.objective, model: request.model, effort: request.effort),
+            server: server)
     }
 
     private func isCurrent(_ old: CreationRecord) -> Bool {
