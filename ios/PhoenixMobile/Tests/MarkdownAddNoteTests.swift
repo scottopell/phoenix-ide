@@ -14,11 +14,15 @@ final class MarkdownAddNoteTests: XCTestCase {
         window = nil
     }
 
-    private func textViews(_ addNote: ((MarkdownSelection) -> Void)?) throws -> [MarkdownTextView] {
-        let content = JSONValue.array([
-            .object(["type": .string("text"), "text": .string("Hello **world**.\n\nSecond paragraph.")]),
-        ])
-        let view = AgentMessageView(messageID: "m-1", content: content)
+    private func textViews(
+        _ text: String = "Hello **world**.\n\nSecond paragraph.", addNote: ((MarkdownSelection) -> Void)?
+    ) throws -> [MarkdownTextView] {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(text)])])
+        return try drawn(AgentMessageView(messageID: "m-1", content: content), addNote)
+    }
+
+    private func drawn(_ root: some View, _ addNote: ((MarkdownSelection) -> Void)?) throws -> [MarkdownTextView] {
+        let view = root
             .environment(\.markdownAddNote, addNote)
             .frame(width: 360)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -55,9 +59,30 @@ final class MarkdownAddNoteTests: XCTestCase {
     }
 
     func testNothingIsOfferedWhereNotesAreNot() throws {
-        let views = try textViews(nil)
+        let views = try textViews(addNote: nil)
         let view = try XCTUnwrap(views.first)
         XCTAssertTrue(view.accessibilityCustomActions?.isEmpty ?? true)
         XCTAssertNil(view.delegate?.textView?(view, editMenuForTextIn: NSRange(location: 6, length: 5), suggestedActions: []))
+    }
+
+    /// A paragraph too long to be drawn whole is shown in part; its note is on all of it.
+    func testTheNoteOfALongBlockIsOnAllOfIt() throws {
+        let paragraph = (0..<800).map { "Word\($0)" }.joined(separator: " ")
+        var chosen: [MarkdownSelection] = []
+        let views = try textViews(paragraph) { chosen.append($0) }
+        let view = try XCTUnwrap(views.first)
+        XCTAssertLessThan(view.text.utf16.count, paragraph.utf16.count, "only a part is drawn")
+        let action = try XCTUnwrap(view.accessibilityCustomActions?.first { $0.name == "Add note" })
+        XCTAssertTrue(action.actionHandler?(action) ?? false)
+        XCTAssertEqual(chosen.map(\.text), [paragraph])
+        XCTAssertEqual(chosen.map(\.range), [NSRange(location: 0, length: paragraph.utf16.count)])
+    }
+
+    /// Text that still streams is not yet a message.
+    func testStreamingTextOffersNoNote() throws {
+        let views = try drawn(StreamingBubble(text: "Hello **world**, still coming.", requestID: "r-1")) { _ in }
+        let view = try XCTUnwrap(views.first)
+        XCTAssertTrue(view.accessibilityCustomActions?.isEmpty ?? true)
+        XCTAssertNil(view.delegate?.textView?(view, editMenuForTextIn: NSRange(location: 0, length: 5), suggestedActions: []))
     }
 }

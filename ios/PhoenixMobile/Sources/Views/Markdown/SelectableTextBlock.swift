@@ -212,6 +212,8 @@ struct SelectableTextBlock: UIViewRepresentable {
 
     let text: MarkdownText
     let role: MarkdownRole
+    /// The whole block, when `text` is only the start of it that is shown.
+    var whole: MarkdownText?
     var sizing = Sizing.fill
     var alignment = NSTextAlignment.natural
     /// Spoken before the text: an item's marker, or a cell's column.
@@ -258,9 +260,10 @@ struct SelectableTextBlock: UIViewRepresentable {
         coordinator.messageID = messageID
         coordinator.addNote = addNote
         if let addNote {
-            view.blockActions = [UIAccessibilityCustomAction(name: "Add note") { [weak view, weak coordinator] _ in
-                guard let view, let whole = coordinator?.selection(
-                    NSRange(location: 0, length: view.text.utf16.count), in: view.text)
+            let block = (whole ?? text).string
+            view.blockActions = [UIAccessibilityCustomAction(name: "Add note") { [weak coordinator] _ in
+                guard let whole = coordinator?.selection(
+                    NSRange(location: 0, length: block.utf16.count), in: block)
                 else { return false }
                 addNote(whole)
                 return true

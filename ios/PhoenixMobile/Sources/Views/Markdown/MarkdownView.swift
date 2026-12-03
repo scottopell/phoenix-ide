@@ -300,7 +300,7 @@ struct MarkdownRowView: View, Equatable {
         let role = MarkdownRole(kind: kind, muted: muted)
         if let shown = MarkdownBounds.prefix(text, role, metrics, column: column) {
             VStack(alignment: .leading, spacing: 0) {
-                SelectableTextBlock(text: shown, role: role, label: label)
+                SelectableTextBlock(text: shown, role: role, whole: text, label: label)
                 MarkdownShowAllButton(text: text, role: role)
             }
         } else {
@@ -484,7 +484,7 @@ struct MarkdownCodeBlock: View {
             box(MarkdownBounds.suffix(text, role, metrics) ?? text)
         } else if let shown = MarkdownBounds.prefix(text, role, metrics) {
             VStack(alignment: .leading, spacing: 0) {
-                box(shown)
+                box(shown, whole: text)
                 MarkdownShowAllButton(text: text, role: role)
             }
         } else {
@@ -492,10 +492,10 @@ struct MarkdownCodeBlock: View {
         }
     }
 
-    private func box(_ text: MarkdownText) -> some View {
+    private func box(_ text: MarkdownText, whole: MarkdownText? = nil) -> some View {
         let size = MarkdownCodeSize.size(text.string, metrics)
         return ScrollView(.horizontal) {
-            block(text, size).padding(metrics.space(12))
+            block(text, size, whole: whole).padding(metrics.space(12))
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(height: size.height + 2 * metrics.space(12))
@@ -507,7 +507,7 @@ struct MarkdownCodeBlock: View {
     }
 
     @ViewBuilder
-    private func block(_ text: MarkdownText, _ size: CGSize) -> some View {
+    private func block(_ text: MarkdownText, _ size: CGSize, whole: MarkdownText?) -> some View {
         let role = MarkdownRole(kind: .code)
         if isTail {
             Text(verbatim: text.string)
@@ -516,7 +516,7 @@ struct MarkdownCodeBlock: View {
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
                 .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
         } else {
-            SelectableTextBlock(text: text, role: role, sizing: .fixed(size), label: label)
+            SelectableTextBlock(text: text, role: role, whole: whole, sizing: .fixed(size), label: label)
         }
     }
 }
