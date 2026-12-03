@@ -59,6 +59,9 @@ struct StoredDraft: Codable, Equatable, Sendable {
     var unfinished_note: DraftUnfinishedNote?
     var relation: DraftRelation?
     var submission: DraftSubmission?
+    /// Ember's: its relation, never looked up (REQ-IOS-026). Only true or absent.
+    // owned: drafts saved before the mark had none; absent is correct, no migration owed.
+    var coordinator: Bool?
 
     var isEmpty: Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -184,6 +187,41 @@ final class ComposerDraft {
     }
 
     // MARK: - Annotations (REQ-IOS-025, ios_draft.allium "editing")
+
+    /// The ProductConversation the server last placed this row in, and which response
+    /// said so (REQ-IOS-026).
+    var relation: DraftRelation? { stored.relation }
+
+    /// The row is Ember's.
+    var isCoordinator: Bool { stored.coordinator == true }
+
+    /// A list, Product History or a lookup named this row: the newest relation is kept.
+    /// An empty draft has no file to keep it in.
+    func supply(_ relation: DraftRelation) {
+        guard stored.relation != relation else { return }
+        change { $0.relation = relation }
+    }
+
+    func markCoordinator() {
+        guard stored.coordinator != true else { return }
+        change { $0.coordinator = true }
+    }
+
+    /// Records the relations a list or Product History supplied, by row, on every
+    /// stored or open draft that is not empty. A row the response does not name keeps
+    /// what it has.
+    static func supply(_ placed: [String: String], source: DraftRelation.Source) {
+        guard !placed.isEmpty else { return }
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        let open = live.values.filter { !$0.stored.isEmpty }.map(\.rowId)
+        for rowId in Set(stored + open) {
+            guard let identity = placed[rowId] else { continue }
+            let draft = shared(rowId: rowId)
+            guard !draft.stored.isEmpty else { continue }
+            draft.supply(DraftRelation(product_conversation_id: identity, source: source))
+        }
+    }
 
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
     var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
