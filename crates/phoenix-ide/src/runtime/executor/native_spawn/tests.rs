@@ -1405,13 +1405,13 @@ async fn check_child_continuation(explicit_completion: bool) {
             .unwrap(),
         Some(expected_outcome)
     );
-    let requests = llm.requests.lock().unwrap();
-    assert_eq!(requests.len(), if explicit_completion { 2 } else { 1 });
-    let request = &requests[0];
-    let model_context = format!("{:?}", request.messages);
-    assert!(model_context.contains("Original child assignment"));
-    assert!(model_context.contains("Verify what is left"));
-    drop(requests);
+    {
+        let requests = llm.requests.lock().unwrap();
+        assert_eq!(requests.len(), if explicit_completion { 2 } else { 1 });
+        let model_context = format!("{:?}", requests[0].messages);
+        assert!(model_context.contains("Original child assignment"));
+        assert!(model_context.contains("Verify what is left"));
+    }
     let messages = db.get_messages(&parent.id).await.unwrap();
     let answer_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
         "follow-up-source",
