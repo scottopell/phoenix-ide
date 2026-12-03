@@ -83,6 +83,12 @@ final class TranscriptFollowTests: XCTestCase {
         }
     }
 
+    /// A drag on the transcript into the keyboard puts it away, as Messages does.
+    func testTheTranscriptPutsTheKeyboardAwayInteractively() throws {
+        let view = try transcript(Model("Start."))
+        XCTAssertTrue([.interactive, .interactiveWithAccessory].contains(view.keyboardDismissMode), "\(view.keyboardDismissMode.rawValue)")
+    }
+
     func testAtTheBottomItFollowsWhatArrives() throws {
         let model = Model("Start.")
         let view = try transcript(model)

@@ -633,9 +633,10 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertFalse(element("transcript.newMessages").exists)
     }
 
-    /// A drag from the transcript down into the keyboard puts it away, and the reply is
-    /// still followed.
-    func testADragIntoTheKeyboardPutsItAwayAndKeepsFollowing() {
+    /// The keyboard going away keeps the reply followed. (A drag into the keyboard
+    /// puts it away on a device; XCUITest's drags do not, so Return closes it here, and
+    /// TranscriptFollowTests checks the transcript dismisses it interactively.)
+    func testTheKeyboardGoingAwayKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
         XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
         let transcript = app.scrollViews.firstMatch
@@ -643,16 +644,13 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         let atTail = transcript.frame.maxY - reply.frame.maxY
-        element("fixture.follow.field").tap()
+        let field = element("fixture.follow.field")
+        field.tap()
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
         XCTAssertTrue(eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 })
-        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1)).withOffset(CGVector(dx: 0, dy: -40))
-        from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: keyboard.frame.height + 40)),
-                   withVelocity: .slow, thenHoldForDuration: 0.1)
-        let away = eventually(within: 5) { !keyboard.exists || keyboard.frame.minY >= app.frame.maxY - 1 }
-        if !away { attachScreenshot(named: "keyboard-not-put-away") }
-        XCTAssertTrue(away, "put away")
+        field.typeText("\n")
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "put away")
         let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
         if !followed { attachScreenshot(named: "not-followed-after-keyboard") }
         XCTAssertTrue(followed, "still followed: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
