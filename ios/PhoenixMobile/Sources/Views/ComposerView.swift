@@ -47,10 +47,9 @@ struct ComposerInputRow: View {
 struct ComposerView: View {
     @Environment(AppModel.self) private var model
     let session: ConversationSession
-    @Binding var draft: String
+    @Bindable var draft: ComposerDraft
 
     @State private var pickerItems: [PhotosPickerItem] = []
-    @State private var attachments: [ImagePayload] = []
     @State private var attachmentError: String?
     @State private var isLoadingAttachments = false
     @State private var attachmentLoadGeneration = UUID()
@@ -64,8 +63,17 @@ struct ComposerView: View {
         VStack(spacing: 0) {
             Divider()
 
-            if !attachments.isEmpty {
+            if !draft.images.isEmpty {
                 attachmentChips
+            }
+            if let durabilityNote {
+                Text(durabilityNote)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("conversation.draftNotSaved")
             }
             if let attachmentError {
                 Text(attachmentError)
@@ -77,7 +85,7 @@ struct ComposerView: View {
             }
 
             ComposerInputRow(
-                draft: $draft,
+                draft: $draft.text,
                 isOnline: model.connectivity.isOnline,
                 canSend: canSend,
                 showsCancel: showsUnconfirmedStop,
@@ -86,13 +94,13 @@ struct ComposerView: View {
                 attachmentControl: AnyView(
                     PhotosPicker(
                         selection: $pickerItems,
-                        maxSelectionCount: Self.maxAttachments - attachments.count,
+                        maxSelectionCount: Self.maxAttachments - draft.images.count,
                         matching: .images
                     ) {
                         Image(systemName: "photo.badge.plus")
                             .font(.title3)
                     }
-                    .disabled(attachments.count >= Self.maxAttachments || isLoadingAttachments)))
+                    .disabled(draft.images.count >= Self.maxAttachments || isLoadingAttachments)))
             .focused($focused)
         }
         .background(.bar)
@@ -117,20 +125,28 @@ struct ComposerView: View {
         session.acceptsChatMessage
             && !isLoadingAttachments
             && !isSubmitting
-            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !attachments.isEmpty)
+            && (!draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !draft.images.isEmpty)
+    }
+
+    private var durabilityNote: String? {
+        switch draft.durability {
+        case .saved: nil
+        case .unsaved: "This draft could not be saved and may not survive a restart."
+        case .standIn: "Drafts in this conversation can't be saved on this device."
+        }
     }
 
     private var attachmentChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(Array(attachments.enumerated()), id: \.offset) { index, attachment in
+                ForEach(Array(draft.images.enumerated()), id: \.offset) { index, attachment in
                     ZStack(alignment: .topTrailing) {
                         Base64ImageView(base64: attachment.data)
                             .frame(height: 56)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         Button {
-                            attachments.remove(at: index)
+                            draft.images.remove(at: index)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
@@ -149,9 +165,9 @@ struct ComposerView: View {
     /// send would be omission-as-data-loss in the other direction.
     private func loadPickedItems(_ items: [PhotosPickerItem], generation: UUID) async {
         attachmentError = nil
-        let (loaded, problem) = await ImageProcessing.load(items, after: attachments)
+        let (loaded, problem) = await ImageProcessing.load(items, after: draft.images)
         guard !Task.isCancelled, generation == attachmentLoadGeneration else { return }
-        attachments.append(contentsOf: loaded)
+        draft.images.append(contentsOf: loaded)
         attachmentError = problem
         pickerItems = []
         isLoadingAttachments = false
@@ -160,14 +176,16 @@ struct ComposerView: View {
 
     private func send() {
         guard canSend else { return }
-        let submittedDraft = draft
-        let submittedAttachments = attachments
+        let draft = draft
+        let text = draft.text
+        let images = draft.images
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
-            if await session.send(text: submittedDraft, images: submittedAttachments) {
-                if draft == submittedDraft { draft = "" }
-                if attachments == submittedAttachments { attachments = [] }
+            await draft.saveNow()
+            if await session.send(text: text, images: images) {
+                draft.clear(sentText: text, sentImages: images)
+                await draft.saveNow()
                 attachmentError = nil
             }
         }

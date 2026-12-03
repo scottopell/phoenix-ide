@@ -1,27 +1,55 @@
 import Foundation
 
+/// What became of one save or removal.
+enum DiskWriteReceipt: Equatable, Sendable {
+    /// This revision reached the disk.
+    case written(revision: Int)
+    /// A newer revision was requested first; this one was not written.
+    case superseded
+    case failed
+}
+
+/// How a store's files are kept on the device.
+struct DiskFileProtection: Equatable, Sendable {
+    /// Left out of device backups.
+    var excludedFromBackup = false
+    /// Readable after the first unlock following a restart.
+    var untilFirstUnlock = false
+
+    static let standard = DiskFileProtection()
+}
+
 /// Serial background sink for one destination. Every writer handle for the
 /// destination shares this revision fence.
 private actor VersionedDiskSink {
     private let destination: URL
+    private let protection: DiskFileProtection
     private var latestRevision = 0
 
-    init(destination: URL) {
+    init(destination: URL, protection: DiskFileProtection) {
         self.destination = destination
+        self.protection = protection
     }
 
     func save<T: Encodable & Sendable>(
         _ value: T, version: Int, revision: Int
-    ) -> Bool {
-        guard revision >= latestRevision else { return true }
+    ) -> DiskWriteReceipt {
+        guard revision >= latestRevision else { return .superseded }
         latestRevision = revision
-        return DiskStore.writeVersioned(value, to: destination, version: version)
+        return DiskStore.writeVersioned(value, to: destination, version: version, protection: protection)
+            ? .written(revision: revision) : .failed
     }
 
-    func remove(revision: Int) {
-        guard revision >= latestRevision else { return }
+    func remove(revision: Int) -> DiskWriteReceipt {
+        guard revision >= latestRevision else { return .superseded }
         latestRevision = revision
-        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.removeItem(at: destination)
+        } catch CocoaError.fileNoSuchFile {
+        } catch {
+            return .failed
+        }
+        return .written(revision: revision)
     }
 }
 
@@ -30,8 +58,8 @@ private final class VersionedDiskDestination {
     let sink: VersionedDiskSink
     private var nextRevision = 0
 
-    init(destination: URL) {
-        sink = VersionedDiskSink(destination: destination)
+    init(destination: URL, protection: DiskFileProtection) {
+        sink = VersionedDiskSink(destination: destination, protection: protection)
     }
 
     func reserveRevision() -> Int {
@@ -56,11 +84,21 @@ final class VersionedDiskWriter {
         destination.reserveRevision()
     }
 
+    /// True also for a superseded revision: callers that need evidence of their
+    /// own write use `saveReceipt`.
     func save<T: Encodable & Sendable>(_ value: T, revision: Int) async -> Bool {
+        await saveReceipt(value, revision: revision) != .failed
+    }
+
+    func saveReceipt<T: Encodable & Sendable>(_ value: T, revision: Int) async -> DiskWriteReceipt {
         await destination.sink.save(value, version: version, revision: revision)
     }
 
     func remove(revision: Int) async {
+        _ = await removeReceipt(revision: revision)
+    }
+
+    func removeReceipt(revision: Int) async -> DiskWriteReceipt {
         await destination.sink.remove(revision: revision)
     }
 }
@@ -148,13 +186,14 @@ enum DiskStore {
 
     @discardableResult
     static func saveVersioned<T: Encodable>(_ value: T, name: String, version: Int) -> Bool {
-        writeVersioned(value, to: url(for: name), version: version)
+        writeVersioned(value, to: url(for: name), version: version, protection: .standard)
     }
 
     nonisolated fileprivate static func writeVersioned<T: Encodable>(
         _ value: T,
         to destination: URL,
-        version: Int
+        version: Int,
+        protection: DiskFileProtection
     ) -> Bool {
         do {
             try FileManager.default.createDirectory(
@@ -176,18 +215,31 @@ enum DiskStore {
         guard let data = try? JSONEncoder().encode(
             SaveEnvelope(schema_version: version, payload: value))
         else { return false }
+        var options: Data.WritingOptions = .atomic
+        #if os(iOS)
+        if protection.untilFirstUnlock { options.insert(.completeFileProtectionUntilFirstUserAuthentication) }
+        #endif
         do {
-            try data.write(to: destination, options: .atomic)
+            try data.write(to: destination, options: options)
+            if protection.excludedFromBackup {
+                // The atomic write replaced the file, and with it this flag.
+                var file = destination
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try file.setResourceValues(values)
+            }
             return true
         } catch {
             return false
         }
     }
 
-    static func versionedWriter(name: String, version: Int) -> VersionedDiskWriter {
+    static func versionedWriter(
+        name: String, version: Int, protection: DiskFileProtection = .standard
+    ) -> VersionedDiskWriter {
         let destinationURL = url(for: name)
         let destination = versionedDestinations[destinationURL]
-            ?? VersionedDiskDestination(destination: destinationURL)
+            ?? VersionedDiskDestination(destination: destinationURL, protection: protection)
         versionedDestinations[destinationURL] = destination
         return VersionedDiskWriter(destination: destination, version: version)
     }
@@ -261,7 +313,7 @@ enum DiskStore {
             (destination.sink, destination.reserveRevision())
         }
         for (sink, revision) in removals {
-            await sink.remove(revision: revision)
+            _ = await sink.remove(revision: revision)
         }
         removeAll()
     }
