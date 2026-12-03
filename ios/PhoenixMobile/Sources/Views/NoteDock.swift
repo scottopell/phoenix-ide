@@ -6,52 +6,68 @@ struct NoteDock: View {
     @Bindable var draft: ComposerDraft
     let unfinished: DraftUnfinishedNote
 
+    private var isBlank: Bool {
+        unfinished.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
                 Text("“\(unfinished.anchor.quotation)”")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel("Note on: \(unfinished.anchor.quotation)")
                 Button {
                     draft.discardUnfinishedNote()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
+                        .font(.body)
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44)
+                        // A full touch target, over the spacing around the row.
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 // Not tinted: a gray clear button, legible in both appearances.
                 .buttonStyle(.plain)
+                .padding(.vertical, -12)
+                .padding(.trailing, -10)
                 .accessibilityLabel("Discard note")
                 .accessibilityIdentifier("noteDock.discard")
             }
-            HStack(alignment: .bottom, spacing: 8) {
+            .frame(minHeight: 20)
+            HStack(alignment: .bottom, spacing: 4) {
                 TextField("Note", text: Binding(
                     get: { draft.unfinishedNote?.note ?? "" },
                     set: { draft.editUnfinishedNote($0) }), axis: .vertical)
                     .lineLimit(1...4)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 7)
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .accessibilityIdentifier("noteDock.note")
-                Button("Add to message") {
+                Button {
                     if let number = draft.addUnfinishedNote() {
                         AccessibilityNotification.Announcement("Note \(number) added to your message").post()
                     }
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title2)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderedProminent)
-                .frame(minHeight: 44)
-                .disabled(unfinished.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isBlank)
+                .padding(.trailing, -6)
+                .accessibilityLabel("Add to message")
                 .accessibilityIdentifier("noteDock.add")
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
         .background(.bar)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("noteDock")
