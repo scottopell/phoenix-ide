@@ -34,3 +34,9 @@ Stopped by the time box's rule: the spike destabilized following. A fix likely n
 ## Also: a reply growing above a reader in the queue
 
 `testDraggingIntoATallQueueReadsIt` (UI) first watched a queued message while the reply grew 10 times above it, with the reader inside a queue taller than half the view. The message left the screen: content growing above a reader moves them, the same family as the insert. With 3 growths the drift was too small to see. The test now checks only that the reader is not pulled back to the reply and is reading. A fix here should cover growth above the reader as well as inserts.
+
+## Outcome
+
+- **A1** (`Transaction.scrollContentOffsetAdjustmentBehavior = .disabled` on the insert's transaction, one hour): the move fell from 230 pt to 144 pt on an iPhone 17 Pro simulator but did not go away. The lazy stack's later height corrections are outside that transaction. Dropped.
+- **A2**, built: while a reply streams, a message that arrives without ending it is drawn below the streaming reply. When the reply ends, every message is in sequence order, as on the server, after a relaunch and on the web. A reader inside the reply may see the message move above it at that moment; Scott accepted that (option 1 of 3). The session records the newest message's sequence when a reply starts (`ConversationSession.streamStartSequence`).
+- The growth-above-a-reader-in-the-queue case noted above is not addressed.

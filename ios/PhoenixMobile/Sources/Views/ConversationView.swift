@@ -155,6 +155,7 @@ struct ConversationView: View {
                     streamingText: session.streamingText,
                     streamingRequestId: session.streamingRequestId,
                     outboxSession: session,
+                    streamStartSequence: session.streamStartSequence,
                     jump: jump)
                     .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
                         if !session.startNote(on: $0) {
@@ -242,6 +243,8 @@ struct ConversationTranscriptView: View {
     let streamingText: String
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
+    /// While a reply streams: the sequence of its first token.
+    var streamStartSequence: Int64?
     /// A passage to bring into view: its message's row is brought in here, and the
     /// passage's text centres it.
     var jump: MarkdownJump?
@@ -295,6 +298,16 @@ struct ConversationTranscriptView: View {
         }
     }
 
+    /// REQ-IOS-028: while a reply streams, a message that arrived after it started,
+    /// which does not end it, is drawn below it, so that nothing is inserted above a
+    /// reader inside it. Once the reply ends, every message is in sequence order.
+    static func rows(
+        _ messages: [Message], streaming: Bool, startedAfter start: Int64?
+    ) -> (above: [Message], below: [Message]) {
+        guard streaming, let start else { return (messages, []) }
+        return (messages.filter { $0.sequence_id <= start }, messages.filter { $0.sequence_id > start })
+    }
+
     private var queuedIds: [String] {
         outboxSession?.outbox.visibleEntries.map(\.localId) ?? []
     }
@@ -307,14 +320,15 @@ struct ConversationTranscriptView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Self.spacing) {
-                    ForEach(messages) { message in
+                    let rows = Self.rows(messages, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
+                    ForEach(rows.above) { message in
                         MessageView(message: message, toolIndex: toolIndex)
                             .id(message.message_id)
                     }
                     if !streamingText.isEmpty {
                         StreamingBubble(
                             text: streamingText, requestID: streamingRequestId,
-                            queued: queuedIds.isEmpty ? 0 : queueHeight + Self.spacing,
+                            queued: queuedIds.isEmpty && rows.below.isEmpty ? 0 : queueHeight + Self.spacing,
                             followsReplyEnd: followsReplyEnd,
                             target: { [seen] withQueue in seen.scroll.target(withQueue: withQueue) },
                             // Not under the reader's finger, nor while a flick coasts: where
@@ -329,9 +343,15 @@ struct ConversationTranscriptView: View {
                             })
                         .id("streaming")
                     }
-                    if let outboxSession, !queuedIds.isEmpty {
+                    // Below the reply: what arrived during it, then what is queued. Measured
+                    // together, as what follows it.
+                    if !rows.below.isEmpty || (outboxSession != nil && !queuedIds.isEmpty) {
                         VStack(alignment: .leading, spacing: Self.spacing) {
-                            OutboxSection(session: outboxSession)
+                            ForEach(rows.below) { message in
+                                MessageView(message: message, toolIndex: toolIndex)
+                                    .id(message.message_id)
+                            }
+                            if let outboxSession, !queuedIds.isEmpty { OutboxSection(session: outboxSession) }
                         }
                         .background(GeometryReader { geometry in
                             Color.clear.onChange(of: geometry.size.height, initial: true) { queueHeight = $1 }
@@ -413,7 +433,9 @@ struct ConversationTranscriptView: View {
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in
                 // Off the screen it keeps the height it was drawn with; empty, it has none.
-                if new.isEmpty { queueHeight = 0 }
+                if new.isEmpty, Self.rows(messages, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence).below.isEmpty {
+                    queueHeight = 0
+                }
                 if let sent = new.last, !old.contains(sent) {
                     newBelow = false
                     seen.showEnd()
@@ -422,6 +444,9 @@ struct ConversationTranscriptView: View {
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
                 followsReplyEnd = false
+                // What arrived during the reply is now above it: with nothing queued, there
+                // is nothing below to measure.
+                if queuedIds.isEmpty { queueHeight = 0 }
                 seen.replyEnd = nil
                 seen.withQueue = true
                 arrived(animated: false)
@@ -434,7 +459,26 @@ struct ConversationTranscriptView: View {
         if seen.scroll.mode == .following {
             // Not animated under the reader's finger.
             let animates = animated && !reduceMotion && !seen.bridge.isTracking
-            withAnimation(animates ? .easeOut(duration: 0.2) : nil) { seen.showEnd(animated: animates) }
+            guard !streamingText.isEmpty else {
+                withAnimation(animates ? .easeOut(duration: 0.2) : nil) { seen.showEnd(animated: animates) }
+                return
+            }
+            // During a reply it is drawn below the reply, with what is queued: once it is
+            // measured, what is followed is shown, the reply's end if all that below it is
+            // too tall to be kept in view with it.
+            DispatchQueue.main.async { [seen] in
+                DispatchQueue.main.async {
+                    // A reader who moved meanwhile reads, and is not taken back.
+                    guard seen.scroll.mode == .following, !seen.bridge.isMovedByReader else { return }
+                    if !TranscriptScroll.queueFits(queue: queueHeight, viewport: seen.viewport) {
+                        followsReplyEnd = true
+                        seen.withQueue = false
+                    }
+                    withAnimation(animates ? .easeOut(duration: 0.2) : nil) {
+                        seen.show(seen.withQueue ? .end : .replyEnd, animated: animates)
+                    }
+                }
+            }
         } else {
             newBelow = true
         }

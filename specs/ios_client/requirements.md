@@ -1391,6 +1391,11 @@ THE SYSTEM SHALL follow the tail again
 WHEN a message is sent from this device
 THE SYSTEM SHALL show it and follow the tail again
 
+WHILE a reply streams
+THE SYSTEM SHALL draw a message that arrives without ending it, such as one sent
+from another device, below the streaming reply
+AND, when the reply ends, draw every message in sequence order
+
 WHEN a reply starts or ends, or a message arrives, while the transcript follows its
 tail
 THE SYSTEM SHALL show it
