@@ -614,7 +614,13 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         // Opened at the queue's end: back to the reply's end, which is then followed.
         let reply = element("message.streaming")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        dragBack(transcript, by: transcript.frame.maxY - reply.frame.maxY - 20)
+        // The reply's frame is estimated until it is drawn: aim again until its end is
+        // near the edge, where letting go follows it.
+        for _ in 0..<4 {
+            let distance = transcript.frame.maxY - reply.frame.maxY - 40
+            guard abs(distance) > 30 else { break }
+            dragBack(transcript, by: distance)
+        }
         for _ in 0..<3 {
             grow.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.4))
