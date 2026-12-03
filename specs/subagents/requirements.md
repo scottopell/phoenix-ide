@@ -333,7 +333,7 @@ WHEN the grace request returns a response without an explicit success or failure
 AND no independent failure or cancellation governs the outcome
 THE SYSTEM SHALL settle the run as budget-exhausted
 AND SHALL return the child and run identities even when no report is available
-AND SHALL preserve any admitted report
+AND SHALL preserve any admitted report verbatim in live and recovered results
 AND SHALL answer an accepted `submit_partial` call in the same transaction as the budget-exhausted outcome
 
 WHEN a retryable provider failure occurs during the grace request

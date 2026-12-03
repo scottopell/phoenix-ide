@@ -2363,7 +2363,9 @@ fn sub_agent_terminal_cause(outcome: &SubAgentOutcome) -> phoenix_db::SubAgentTe
         SubAgentOutcome::ImplicitCompletion { .. } => {
             phoenix_db::SubAgentTerminalCause::ImplicitCompletion
         }
-        SubAgentOutcome::BudgetExhausted { .. } => phoenix_db::SubAgentTerminalCause::TurnLimit,
+        SubAgentOutcome::BudgetExhausted { .. } => {
+            phoenix_db::SubAgentTerminalCause::BudgetExhausted
+        }
         SubAgentOutcome::TimedOut => phoenix_db::SubAgentTerminalCause::TimedOut,
         SubAgentOutcome::Failure { error_kind, .. } => match error_kind {
             crate::db::ErrorKind::Cancelled => phoenix_db::SubAgentTerminalCause::Cancelled,
@@ -5938,7 +5940,7 @@ where
                     .close("continued_child_result");
                 return Err("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: continuation result".into());
             }
-        };
+        }
         if let Some(scope) = &mut self.required_settlement_authority {
             scope.record_child_acceptance(run_id);
         }
@@ -7694,6 +7696,7 @@ where
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn enqueue_sub_agent_admission(
         &mut self,
         tool: &ToolCall,
@@ -14788,6 +14791,10 @@ mod sub_agent_terminal_cause_tests {
                     error_kind: crate::db::ErrorKind::Cancelled,
                 },
                 phoenix_db::SubAgentTerminalCause::Cancelled,
+            ),
+            (
+                SubAgentOutcome::BudgetExhausted { report: None },
+                phoenix_db::SubAgentTerminalCause::BudgetExhausted,
             ),
             (
                 SubAgentOutcome::Failure {

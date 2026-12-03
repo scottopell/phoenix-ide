@@ -1131,7 +1131,12 @@ fn spawn_request_specs(
     }
 }
 
-struct ContinuationLlm(std::sync::Mutex<Option<phoenix_llm::LlmRequest>>);
+const LEGACY_NO_REPORT_TEXT: &str = "Sub-agent exceeded turn limit with no terminal output";
+
+struct ContinuationLlm {
+    requests: std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>,
+    finish_with_partial: bool,
+}
 
 #[async_trait::async_trait]
 impl phoenix_llm::LlmService for ContinuationLlm {
@@ -1139,17 +1144,35 @@ impl phoenix_llm::LlmService for ContinuationLlm {
         &self,
         request: &phoenix_llm::LlmRequest,
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
-        *self.0.lock().unwrap() = Some(request.clone());
-        Ok(phoenix_llm::LlmResponse {
-            content: vec![ContentBlock::tool_use(
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(request.clone());
+        let tool = if self.finish_with_partial {
+            if requests.len() == 1 {
+                ContentBlock::tool_use(
+                    "child-think",
+                    "think",
+                    serde_json::json!({"thoughts": "Verify what is left"}),
+                )
+            } else {
+                ContentBlock::tool_use(
+                    "child-partial",
+                    "submit_partial",
+                    serde_json::json!({"report": LEGACY_NO_REPORT_TEXT}),
+                )
+            }
+        } else {
+            ContentBlock::tool_use(
                 "child-submit",
                 "submit_result",
                 serde_json::json!({"result": "follow-up verified"}),
-            )],
+            )
+        };
+        Ok(phoenix_llm::LlmResponse {
+            content: vec![tool],
             provider_replay: None,
             end_turn: true,
             usage: phoenix_llm::Usage::default(),
-            usage_observation: Default::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
             stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
         })
     }
@@ -1170,7 +1193,10 @@ async fn check_child_continuation(explicit_completion: bool) {
     use crate::runtime::SubAgentAdmissionKind;
     use phoenix_core::domain::sm_state::{ContinueSubagentInput, SubAgentSpec};
 
-    let llm = Arc::new(ContinuationLlm(std::sync::Mutex::new(None)));
+    let llm = Arc::new(ContinuationLlm {
+        requests: std::sync::Mutex::new(Vec::new()),
+        finish_with_partial: explicit_completion,
+    });
     let registry = Arc::new(ModelRegistry::for_test_with_sonnet(llm.clone()));
     let db = crate::db::Database::open_in_memory().await.unwrap();
     let manager = Arc::new(RuntimeManager::new(
@@ -1183,7 +1209,7 @@ async fn check_child_continuation(explicit_completion: bool) {
         None,
     ));
     let parent = db
-        .get_or_create_coordinator(None, Default::default())
+        .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
         .await
         .unwrap();
     let child_id = uuid::Uuid::new_v4().to_string();
@@ -1268,7 +1294,7 @@ async fn check_child_continuation(explicit_completion: bool) {
         ToolInput::ContinueSubagent(ContinueSubagentInput {
             child_id: child_id.clone(),
             after_run_id: child_id.clone(),
-            additional_turns: 15,
+            additional_turns: if explicit_completion { 1 } else { 15 },
             instruction: Some("Verify what is left".into()),
         }),
     );
@@ -1344,8 +1370,24 @@ async fn check_child_continuation(explicit_completion: bool) {
         .await
         .unwrap()
         .unwrap();
+    let (expected_outcome, expected_text) = if explicit_completion {
+        (
+            SubAgentOutcome::BudgetExhausted {
+                report: Some(LEGACY_NO_REPORT_TEXT.into()),
+            },
+            LEGACY_NO_REPORT_TEXT,
+        )
+    } else {
+        (
+            SubAgentOutcome::Success {
+                result: "follow-up verified".into(),
+            },
+            "follow-up verified",
+        )
+    };
     assert!(
-        matches!(&terminal, Event::SubAgentResult { agent_id, outcome: SubAgentOutcome::Success { .. } } if agent_id == &run_id)
+        matches!(&terminal, Event::SubAgentResult { agent_id, outcome }
+        if agent_id == &run_id && outcome == &expected_outcome)
     );
     parent_runtime.process_event(terminal).await.unwrap();
 
@@ -1357,10 +1399,19 @@ async fn check_child_continuation(explicit_completion: bool) {
             .unwrap(),
         Some(prior_outcome)
     );
-    let request = llm.0.lock().unwrap().take().unwrap();
+    assert_eq!(
+        db.sub_agent_terminal_outcome_for_run(&run_id)
+            .await
+            .unwrap(),
+        Some(expected_outcome)
+    );
+    let requests = llm.requests.lock().unwrap();
+    assert_eq!(requests.len(), if explicit_completion { 2 } else { 1 });
+    let request = &requests[0];
     let model_context = format!("{:?}", request.messages);
     assert!(model_context.contains("Original child assignment"));
     assert!(model_context.contains("Verify what is left"));
+    drop(requests);
     let messages = db.get_messages(&parent.id).await.unwrap();
     let answer_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
         "follow-up-source",
@@ -1369,5 +1420,5 @@ async fn check_child_continuation(explicit_completion: bool) {
     assert!(messages
         .iter()
         .any(|message| message.message_id == answer_id
-            && format!("{:?}", message.content).contains("follow-up verified")));
+            && format!("{:?}", message.content).contains(expected_text)));
 }

@@ -6939,7 +6939,7 @@ mod tests {
                 [
                     Effect::PersistCheckpoint { data: CheckpointData::ToolRound(round) },
                     Effect::PersistState,
-                ] if round.results() == &[expected.clone(), skipped]
+                ] if round.results() == [expected.clone(), skipped]
             ));
         }
     }

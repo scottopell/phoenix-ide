@@ -203,6 +203,13 @@ pub(crate) fn terminal_sub_agent_outcome(
     } else if let ConvState::Failed { error, error_kind } = state {
         Some(match cause {
             Some(SubAgentTerminalCause::TimedOut) => SubAgentOutcome::TimedOut,
+            Some(SubAgentTerminalCause::BudgetExhausted)
+                if error_kind == ErrorKind::TurnLimitExhausted =>
+            {
+                SubAgentOutcome::BudgetExhausted {
+                    report: (!error.is_empty()).then_some(error),
+                }
+            }
             Some(SubAgentTerminalCause::TurnLimit)
                 if error_kind == ErrorKind::TurnLimitExhausted =>
             {
@@ -251,6 +258,7 @@ pub enum SubAgentTerminalCause {
     TimedOut,
     Cancelled,
     TurnLimit,
+    BudgetExhausted,
     ImplicitCompletion,
     RuntimeFailure,
     ContextExhausted,
@@ -264,6 +272,7 @@ impl SubAgentTerminalCause {
             Self::TimedOut => "timed_out",
             Self::Cancelled => "cancelled",
             Self::TurnLimit => "turn_limit",
+            Self::BudgetExhausted => "budget_exhausted",
             Self::ImplicitCompletion => "implicit_completion",
             Self::RuntimeFailure => "runtime_failure",
             Self::ContextExhausted => "context_exhausted",
@@ -277,6 +286,7 @@ impl SubAgentTerminalCause {
             "timed_out" => Ok(Self::TimedOut),
             "cancelled" => Ok(Self::Cancelled),
             "turn_limit" => Ok(Self::TurnLimit),
+            "budget_exhausted" => Ok(Self::BudgetExhausted),
             "implicit_completion" => Ok(Self::ImplicitCompletion),
             "runtime_failure" => Ok(Self::RuntimeFailure),
             "context_exhausted" => Ok(Self::ContextExhausted),
@@ -979,7 +989,7 @@ impl Database {
                 }
             }
             (
-                SubAgentTerminalCause::TurnLimit,
+                SubAgentTerminalCause::TurnLimit | SubAgentTerminalCause::BudgetExhausted,
                 ConvState::Failed {
                     error_kind: ErrorKind::TurnLimitExhausted,
                     ..
@@ -2113,6 +2123,7 @@ impl Database {
             | SubAgentTerminalCause::ImplicitCompletion
             | SubAgentTerminalCause::SubmitError
             | SubAgentTerminalCause::TurnLimit
+            | SubAgentTerminalCause::BudgetExhausted
             | SubAgentTerminalCause::ContextExhausted
             | SubAgentTerminalCause::RuntimeFailure => {
                 return LocalAuthorityResult::DurableFactEstablished(Err(lifecycle_conflict(
@@ -4412,6 +4423,71 @@ mod tests {
         .await
         .unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn durable_budget_exhaustion_distinguishes_progress_from_the_legacy_sentinel() {
+        use phoenix_core::domain::sm_state::SubAgentOutcome;
+
+        let historical_message = "Sub-agent exceeded turn limit with no terminal output";
+        for (cause, db_cause, submitted_report, restored_report) in [
+            (
+                SubAgentTerminalCause::TurnLimit,
+                "turn_limit",
+                Some(historical_message),
+                None,
+            ),
+            (
+                SubAgentTerminalCause::BudgetExhausted,
+                "budget_exhausted",
+                Some(historical_message),
+                Some(historical_message),
+            ),
+            (
+                SubAgentTerminalCause::BudgetExhausted,
+                "budget_exhausted",
+                None,
+                None,
+            ),
+        ] {
+            let db = if let Some(report) = submitted_report {
+                submitted_child("submit_partial", serde_json::json!({"report": report})).await
+            } else {
+                submitted_child("think", serde_json::json!({})).await
+            };
+            let state = ConvState::Failed {
+                error: submitted_report.unwrap_or_default().into(),
+                error_kind: ErrorKind::TurnLimitExhausted,
+            };
+            let at = Utc::now();
+            let receipt = db
+                .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                receipt.map(|message| message.content),
+                submitted_report.map(|_| {
+                    MessageContent::tool("call", "Sub-agent progress report recorded.", false)
+                })
+            );
+            let persisted_cause: String = sqlx::query_scalar(
+                "SELECT terminal_cause FROM sub_agent_runs WHERE run_id = 'child'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(persisted_cause, db_cause);
+            assert_eq!(
+                db.sub_agent_terminal_outcome_for_run("child")
+                    .await
+                    .unwrap(),
+                Some(SubAgentOutcome::BudgetExhausted {
+                    report: restored_report.map(str::to_string),
+                })
+            );
+        }
     }
 
     fn submissions() -> [(

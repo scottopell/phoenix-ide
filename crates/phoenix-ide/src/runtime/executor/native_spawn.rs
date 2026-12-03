@@ -396,7 +396,7 @@ where
                 Ok(None)
             }
             NativeSpawnObservation::Admission(Ok(receipt)) => match receipt.outcome {
-                SubAgentAdmissionResponse::Admitted => self.native_sub_agent_admitted(origin),
+                SubAgentAdmissionResponse::Admitted => Ok(self.native_sub_agent_admitted(origin)),
                 SubAgentAdmissionResponse::Continued {
                     run_id,
                     mode,
@@ -434,7 +434,7 @@ where
                         .as_mut()
                         .expect("origin retained")
                         .members = vec![continuation_member(run_id, child, mode)];
-                    self.native_sub_agent_admitted(origin)
+                    Ok(self.native_sub_agent_admitted(origin))
                 }
                 SubAgentAdmissionResponse::Rejected(error) => {
                     self.native_spawn_handoff = None;
@@ -622,20 +622,20 @@ where
     fn native_sub_agent_admitted(
         &mut self,
         origin: phoenix_db::SubAgentSpawnInvocation,
-    ) -> Result<Option<Event>, String> {
+    ) -> Option<Event> {
         let handoff = self.native_spawn_handoff.as_mut().expect("origin retained");
         if matches!(self.state, ConvState::CancellingTool { .. }) || handoff.control.is_cancelled()
         {
             handoff.request_cancel();
-            return Ok(None);
+            return None;
         }
         let phase = std::mem::replace(&mut handoff.phase, NativeSpawnPhase::Closing);
         let NativeSpawnPhase::Admission { activation, .. } = phase else {
             handoff.phase = phase;
-            return Ok(None);
+            return None;
         };
         handoff.phase = NativeSpawnPhase::Admitted { activation };
-        Ok(Some(Event::SpawnAgentsComplete {
+        Some(Event::SpawnAgentsComplete {
             tool_use_id: origin.tool_use_id.clone(),
             result: ToolResult::success(
                 origin.tool_use_id,
@@ -651,7 +651,7 @@ where
                 ),
             ),
             spawned: handoff.members.clone(),
-        }))
+        })
     }
 
     pub(super) async fn fail_native_spawn(&mut self, error: String) -> Result<(), String> {

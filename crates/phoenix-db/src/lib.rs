@@ -12558,7 +12558,7 @@ impl Database {
                         .map_or("runtime_failure", |outcome| match outcome {
                             SubAgentOutcome::Success { .. } => "submit_result",
                             SubAgentOutcome::ImplicitCompletion { .. } => "implicit_completion",
-                            SubAgentOutcome::BudgetExhausted { .. } => "turn_limit",
+                            SubAgentOutcome::BudgetExhausted { .. } => "budget_exhausted",
                             SubAgentOutcome::TimedOut => "timed_out",
                             SubAgentOutcome::Failure { error_kind, .. } => match error_kind {
                                 ErrorKind::Cancelled => "cancelled",
@@ -12881,7 +12881,7 @@ impl Database {
             let cause = match &result.outcome {
                 SubAgentOutcome::Success { .. } => "submit_result",
                 SubAgentOutcome::ImplicitCompletion { .. } => "implicit_completion",
-                SubAgentOutcome::BudgetExhausted { .. } => "turn_limit",
+                SubAgentOutcome::BudgetExhausted { .. } => "budget_exhausted",
                 SubAgentOutcome::TimedOut => "timed_out",
                 SubAgentOutcome::Failure { error_kind, .. } => match error_kind {
                     ErrorKind::Cancelled => "cancelled",
@@ -13317,7 +13317,9 @@ impl Database {
     async fn orphan_tool_repair_targets(&self) -> DbResult<Vec<OrphanToolRepairTarget>> {
         sqlx::query_as(
             "SELECT c.id,
-                    CASE WHEN r.terminal_cause IN ('submit_result', 'submit_error', 'turn_limit')
+                    CASE WHEN r.terminal_cause IN (
+                        'submit_result', 'submit_error', 'turn_limit', 'budget_exhausted'
+                    )
                         THEN c.state END,
                     r.terminal_cause, r.terminal_at_unix_micros
              FROM conversations AS c
@@ -16314,7 +16316,7 @@ fn sub_agent_submission<'a>(
             "Sub-agent error report recorded."
         }
         (
-            SubAgentTerminalCause::TurnLimit,
+            SubAgentTerminalCause::TurnLimit | SubAgentTerminalCause::BudgetExhausted,
             ConvState::Failed {
                 error,
                 error_kind: ErrorKind::TurnLimitExhausted,

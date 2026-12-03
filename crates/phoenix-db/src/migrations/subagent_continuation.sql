@@ -44,7 +44,7 @@ CREATE TABLE sub_agent_runs (
         )),
     terminal_cause TEXT CHECK(terminal_cause IS NULL OR terminal_cause IN (
         'submit_result', 'submit_error', 'timed_out', 'cancelled',
-        'turn_limit', 'implicit_completion', 'runtime_failure', 'context_exhausted'
+        'turn_limit', 'budget_exhausted', 'implicit_completion', 'runtime_failure', 'context_exhausted'
     )),
     terminal_at_unix_micros INTEGER
         CHECK(terminal_at_unix_micros IS NULL OR (
@@ -101,7 +101,7 @@ FOR EACH ROW WHEN
           AND predecessor.child_conversation_id = NEW.child_conversation_id
           AND predecessor.execution_authority = NEW.execution_authority
           AND predecessor.parent_accepted_at_unix_micros IS NOT NULL
-          AND predecessor.terminal_cause IN ('submit_result', 'turn_limit')
+          AND predecessor.terminal_cause IN ('submit_result', 'turn_limit', 'budget_exhausted')
           AND predecessor.superseded_terminal_state IS NOT NULL
           AND batch.origin_assistant_message_id IS NOT NULL
     ))

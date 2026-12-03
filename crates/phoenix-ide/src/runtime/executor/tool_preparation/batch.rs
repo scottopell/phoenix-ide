@@ -521,21 +521,9 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
             return Ok(false);
         }
         if calls.len() < 2
-            || !source_calls.iter().all(|(_, name)| {
-                !matches!(
-                    name.as_str(),
-                    "spawn_agents"
-                        | "continue_subagent"
-                        | "create_goal"
-                        | "enable_auto_continuation"
-                        | "submit_result"
-                        | "submit_error"
-                        | "submit_partial"
-                        | "ask_user_question"
-                        | "propose_task"
-                ) && self.tool_executor.foreground_execution(name)
-                    == crate::tools::ForegroundExecution::Concurrent
-            })
+            || !source_calls
+                .iter()
+                .all(|(_, name)| self.is_ordinary_batch_tool(name))
         {
             return Ok(false);
         }
@@ -582,6 +570,22 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         });
         self.fill_ordinary_batch();
         Ok(true)
+    }
+
+    fn is_ordinary_batch_tool(&self, name: &str) -> bool {
+        !matches!(
+            name,
+            "spawn_agents"
+                | "continue_subagent"
+                | "create_goal"
+                | "enable_auto_continuation"
+                | "submit_result"
+                | "submit_error"
+                | "submit_partial"
+                | "ask_user_question"
+                | "propose_task"
+        ) && self.tool_executor.foreground_execution(name)
+            == crate::tools::ForegroundExecution::Concurrent
     }
 
     pub(in super::super) fn fill_ordinary_batch(&mut self) {

@@ -4720,7 +4720,7 @@ impl RuntimeManager {
                     }
                 };
                 if activate {
-                    self.kick_admitted_sub_agent_batch(specs, parent_turn_link);
+                    self.kick_admitted_sub_agent_batch(specs, &parent_turn_link);
                 } else {
                     let evidence = self.close_native_spawn_batch(&batch, &mut lifecycle).await;
                     if !control.publish(evidence) {
@@ -4746,6 +4746,7 @@ impl RuntimeManager {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_continue_request(self: &Arc<Self>, req: SubAgentSpawnRequest) {
         let SubAgentSpawnRequest {
             invocation,
@@ -4927,6 +4928,7 @@ impl RuntimeManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn admit_sub_agent_continuation(
         &self,
         invocation: &phoenix_db::SubAgentSpawnInvocation,
@@ -5217,7 +5219,7 @@ impl RuntimeManager {
     fn kick_admitted_sub_agent_batch(
         self: &Arc<Self>,
         specs: Vec<SubAgentSpec>,
-        parent_turn_link: opentelemetry::trace::SpanContext,
+        parent_turn_link: &opentelemetry::trace::SpanContext,
     ) {
         for spec in specs {
             self.kick_admitted_sub_agent_run(
@@ -5319,6 +5321,7 @@ impl RuntimeManager {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_admitted_sub_agent_run(
         self: &Arc<Self>,
         child_id: &str,
@@ -5429,7 +5432,7 @@ impl RuntimeManager {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(%error, %run_id, "failed to persist sub-agent timeout")
+                    tracing::warn!(%error, %run_id, "failed to persist sub-agent timeout");
                 }
             }
         });
@@ -5473,7 +5476,7 @@ impl RuntimeManager {
             )
             .await;
         match result {
-            LocalAuthorityResult::DurableFactEstablished(Ok(_)) => {}
+            LocalAuthorityResult::DurableFactEstablished(Ok(())) => {}
             LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
                 authority.classified();
                 if self
