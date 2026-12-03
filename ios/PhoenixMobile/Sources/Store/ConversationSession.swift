@@ -435,6 +435,8 @@ final class ConversationSession {
             await draft.saveNow()
             return false
         }
+        // Recorded: from here delivery triggers may also move it on.
+        draft.markSubmission(.queued)
         await advanceSubmission()
         drainOutbox()
         return true
@@ -460,8 +462,8 @@ final class ConversationSession {
                 return
             }
         }
-        if draft.submissionStage == .recording || draft.submissionStage == .queued {
-            draft.markSubmission(.queued)
+        // A submission still being recorded belongs to its send.
+        if draft.submissionStage == .queued {
             let durable = await outbox.enqueueDurably(
                 localId: submission.local_id,
                 text: submission.text.trimmingCharacters(in: .whitespacesAndNewlines),
