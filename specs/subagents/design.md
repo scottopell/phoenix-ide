@@ -116,7 +116,8 @@ sequence.
 The Explore and Work child registries live in `crates/phoenix-tools/src/lib.rs`
 (`ToolRegistry::for_subagent_explore` and `for_subagent_work`). Both register
 `submit_result`, `submit_partial`, and `submit_error`. Only the grace request
-exposes `submit_partial` to the provider. Both exclude recursive delegation,
+can call `submit_partial`. Provider context can retain its declaration.
+Both exclude recursive delegation,
 `ask_user_question`, `skill`, and `propose_task` (REQ-SA-002 and REQ-AUQ-006).
 The Work variant adds `patch` to the Explore set.
 

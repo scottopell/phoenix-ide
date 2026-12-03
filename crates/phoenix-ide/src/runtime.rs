@@ -12053,14 +12053,19 @@ mod scope_liveness_tests {
             .collect();
         assert_eq!(child_requests.len(), 3);
         for request in &child_requests {
-            let tools: std::collections::BTreeSet<_> = request
-                .tool_availability
+            let availability = &request.tool_availability;
+            let declarations: std::collections::BTreeSet<_> = availability
                 .declarations()
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect();
+            let callable: std::collections::BTreeSet<_> = availability
+                .callable_names()
+                .iter()
+                .map(String::as_str)
+                .collect();
             assert_eq!(
-                tools,
+                callable,
                 std::collections::BTreeSet::from([
                     "think",
                     "query_database",
@@ -12072,6 +12077,10 @@ mod scope_liveness_tests {
                     "submit_result",
                     "submit_error"
                 ])
+            );
+            assert_eq!(
+                declarations,
+                callable.into_iter().chain(["submit_partial"]).collect()
             );
         }
         let child_id = &child_requests[0]

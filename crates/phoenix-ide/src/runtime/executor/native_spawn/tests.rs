@@ -1434,6 +1434,10 @@ async fn check_child_continuation(ending: ContinuationTestEnding) {
     {
         let requests = llm.requests.lock().unwrap();
         assert_eq!(requests.len(), if explicit_completion { 2 } else { 1 });
+        assert!(!requests[0].tool_availability.is_callable("submit_partial"));
+        if explicit_completion {
+            assert!(requests[1].tool_availability.is_callable("submit_partial"));
+        }
         let model_context = format!("{:?}", requests[0].messages);
         assert!(model_context.contains("Original child assignment"));
         assert!(model_context.contains("Verify what is left"));
