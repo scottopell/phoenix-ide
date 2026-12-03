@@ -9,6 +9,8 @@ struct FixtureNotesScreen: View {
     static let markedFlag = "-fixture-notes-marked"
     /// The dock already open on a short passage, or with `long` after it, a long one.
     static let dockFlag = "-fixture-notes-dock"
+    /// A note on a message that is not in the transcript.
+    static let missingFlag = "-fixture-notes-missing"
 
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
@@ -66,6 +68,13 @@ struct FixtureNotesScreen: View {
                 session.draft.editUnfinishedNote(note)
                 session.draft.addUnfinishedNote()
             }
+        }
+        if arguments.contains(Self.missingFlag) {
+            session.draft.startNote(at: DraftTextAnchor(
+                message_id: "fixture-notes-gone", sequence_id: 1, block_index: 0,
+                utf16_start: 0, utf16_end: 9, quotation: "An answer"))
+            session.draft.editUnfinishedNote("On a reply that is no longer here.")
+            session.draft.addUnfinishedNote()
         }
         return session
     }

@@ -236,6 +236,22 @@ struct MarkdownAnnotationBadge: Equatable {
     }
 }
 
+/// A request to bring an annotated passage into view; a new token asks again.
+struct MarkdownJump: Equatable {
+    var messageID: String
+    var blockIndex: Int
+    var range: NSRange
+    var token = UUID()
+}
+
+private struct MarkdownJumpKey: EnvironmentKey {
+    static let defaultValue: MarkdownJump? = nil
+}
+
+private struct MarkdownEmphasizedKey: EnvironmentKey {
+    static let defaultValue: Set<Int> = []
+}
+
 private struct MarkdownAnnotationMarksKey: EnvironmentKey {
     static let defaultValue: [MarkdownAnnotationMark] = []
 }
@@ -250,6 +266,18 @@ extension EnvironmentValues {
     var markdownAddNote: ((MarkdownSelection) -> Void)? {
         get { self[MarkdownAddNoteKey.self] }
         set { self[MarkdownAddNoteKey.self] = newValue }
+    }
+
+    /// The passage to bring into view.
+    var markdownJump: MarkdownJump? {
+        get { self[MarkdownJumpKey.self] }
+        set { self[MarkdownJumpKey.self] = newValue }
+    }
+
+    /// The numbers of the annotations whose passages are set apart from the others.
+    var markdownEmphasized: Set<Int> {
+        get { self[MarkdownEmphasizedKey.self] }
+        set { self[MarkdownEmphasizedKey.self] = newValue }
     }
 
     /// The annotated passages to draw, of any message.
@@ -273,10 +301,23 @@ final class MarkdownTextView: UITextView {
     var highlighted: [NSRange] = [] {
         didSet { if highlighted != oldValue { setNeedsLayout() } }
     }
+    /// Those of `highlighted` that are set apart from the others.
+    var emphasized: [NSRange] = [] {
+        didSet { if emphasized != oldValue { setNeedsLayout() } }
+    }
+    var emphasizedNumbers: Set<Int> = [] {
+        didSet { if emphasizedNumbers != oldValue { setNeedsLayout() } }
+    }
 
     private let highlightLayer: CAShapeLayer = {
         let layer = CAShapeLayer()
         layer.fillColor = MarkdownAnnotationMark.highlight.cgColor
+        return layer
+    }()
+
+    private let emphasisLayer: CAShapeLayer = {
+        let layer = CAShapeLayer()
+        layer.fillColor = UIColor.systemBlue.withAlphaComponent(0.35).cgColor
         return layer
     }()
 
@@ -287,14 +328,19 @@ final class MarkdownTextView: UITextView {
     }
 
     private func drawHighlights() {
-        guard !highlighted.isEmpty else {
-            highlightLayer.path = nil
+        draw(highlighted.filter { !emphasized.contains($0) }, in: highlightLayer)
+        draw(emphasized, in: emphasisLayer)
+    }
+
+    private func draw(_ ranges: [NSRange], in shape: CAShapeLayer) {
+        guard !ranges.isEmpty else {
+            shape.path = nil
             return
         }
-        if highlightLayer.superlayer == nil { layer.insertSublayer(highlightLayer, at: 0) }
+        if shape.superlayer == nil { layer.insertSublayer(shape, at: 0) }
         let path = UIBezierPath()
         let none = NSRange(location: NSNotFound, length: 0)
-        for range in highlighted {
+        for range in ranges {
             let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             layoutManager.enumerateEnclosingRects(
                 forGlyphRange: glyphs, withinSelectedGlyphRange: none, in: textContainer
@@ -303,12 +349,29 @@ final class MarkdownTextView: UITextView {
                 path.append(UIBezierPath(roundedRect: drawn, cornerRadius: 2))
             }
         }
-        highlightLayer.frame = CGRect(origin: .zero, size: CGSize(width: max(bounds.width, contentSize.width), height: max(bounds.height, contentSize.height)))
-        highlightLayer.path = path.cgPath
+        shape.frame = CGRect(origin: .zero, size: CGSize(width: max(bounds.width, contentSize.width), height: max(bounds.height, contentSize.height)))
+        shape.path = path.cgPath
     }
 
     /// Where the annotated passages are drawn, for tests.
     var highlightBounds: CGRect? { highlightLayer.path?.boundingBoxOfPath }
+    var emphasisBounds: CGRect? { emphasisLayer.path?.boundingBoxOfPath }
+
+    /// Brings a passage to the middle of the scroll view the text is drawn in.
+    func reveal(_ range: NSRange) {
+        var outer: UIScrollView?
+        var view = superview
+        while let current = view {
+            if let scroll = current as? UIScrollView { outer = scroll }
+            view = current.superview
+        }
+        guard let scroll = outer else { return }
+        let passage = convert(rect(of: range), to: scroll)
+        let top = -scroll.adjustedContentInset.top
+        let bottom = max(top, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
+        let y = min(max(passage.midY - scroll.bounds.height / 2, top), bottom)
+        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: true)
+    }
 
     /// The numbers of annotated passages, in room made for them in the line after the
     /// passage.
@@ -348,6 +411,10 @@ final class MarkdownTextView: UITextView {
             label.isHidden = false
             label.font = MarkdownAnnotationBadge.font
             label.text = badge.label
+            let isEmphasized = !emphasizedNumbers.isDisjoint(with: badge.numbers)
+            label.backgroundColor = isEmphasized
+                ? .systemBlue : UIColor(red: 220 / 255, green: 167 / 255, blue: 43 / 255, alpha: 0.45)
+            label.textColor = isEmphasized ? .white : .label
             label.frame = CGRect(
                 origin: CGPoint(x: line.roomX + MarkdownAnnotationBadge.spacing, y: line.rect.midY - size.height / 2),
                 size: size)
@@ -495,6 +562,8 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.openURL) private var openURL
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.markdownAnnotationMarks) private var marks
+    @Environment(\.markdownEmphasized) private var emphasized
+    @Environment(\.markdownJump) private var jump
     @Environment(\.markdownAddNote) private var addNote
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
@@ -546,7 +615,22 @@ struct SelectableTextBlock: UIViewRepresentable {
             coordinator.assignments += 1
             view.attributedText = sizing == .scrolls ? content.wrapped : content.attributed
         }
-        view.highlighted = annotated(length: view.textStorage.length)
+        let drawn = MarkdownAnnotationMark.drawn(
+            marks, messageID: messageID, blockIndex: text.blockIndex, in: (whole ?? text).string)
+        let length = view.textStorage.length
+        func shown(_ marks: [MarkdownAnnotationMark]) -> [NSRange] {
+            marks.map { NSIntersectionRange($0.range, NSRange(location: 0, length: length)) }.filter { $0.length > 0 }
+        }
+        view.highlighted = shown(drawn)
+        view.emphasized = shown(drawn.filter { emphasized.contains($0.number) })
+        view.emphasizedNumbers = emphasized
+        if let jump, jump.token != coordinator.jumped, jump.messageID == messageID,
+           let index = text.blockIndex, jump.blockIndex == Int(index) {
+            coordinator.jumped = jump.token
+            let range = NSIntersectionRange(jump.range, NSRange(location: 0, length: length))
+            // After the transcript has brought the message's row in.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak view] in view?.reveal(range) }
+        }
         if assigns { view.setNeedsLayout() }
         let isHeading: Bool
         if case .heading = role.kind { isHeading = true } else { isHeading = false }
@@ -560,13 +644,6 @@ struct SelectableTextBlock: UIViewRepresentable {
             marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string, whole: whole?.string)
     }
 
-
-    /// The ranges of this block's annotated passages, as far as it is drawn.
-    private func annotated(length: Int) -> [NSRange] {
-        MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: text.blockIndex, in: (whole ?? text).string)
-            .map { NSIntersectionRange($0.range, NSRange(location: 0, length: length)) }
-            .filter { $0.length > 0 }
-    }
 
     func sizeThatFits(
         _ proposal: ProposedViewSize, uiView: MarkdownTextView, context: Context
@@ -651,6 +728,8 @@ struct SelectableTextBlock: UIViewRepresentable {
         private(set) var updates = 0
         fileprivate(set) var assignments = 0
         var messageID = ""
+        /// The last jump this block brought into view.
+        var jumped: UUID?
         var open: (URL) -> Void = { _ in }
         var addNote: ((MarkdownSelection) -> Void)?
 

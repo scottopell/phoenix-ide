@@ -8,6 +8,13 @@ struct ConversationView: View {
     let session: ConversationSession
 
     @State private var readCursor = ReadCursor()
+    @State private var showsNotes = false
+    @State private var jump: MarkdownJump?
+    /// Notes whose passages are set apart: in the sheet, and after a jump while the chip
+    /// has focus.
+    @State private var emphasized: Set<Int> = []
+    @State private var composerFocus = false
+    @AccessibilityFocusState private var chipFocused: Bool
 
     var body: some View {
         GeometryReader { proxy in
@@ -16,6 +23,15 @@ struct ConversationView: View {
         }
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showsNotes, onDismiss: notesClosed) {
+            AnnotationSheet(
+                draft: session.draft, isEditable: session.acceptsChatMessage,
+                jump: jumpToPassage, emphasized: $emphasized, close: { showsNotes = false })
+                .presentationDetents([.medium, .large])
+        }
+        .onChange(of: chipFocused) { _, focused in
+            if !focused, !showsNotes { emphasized = [] }
+        }
         .alert(
             "Server error",
             isPresented: Binding(
@@ -52,6 +68,39 @@ struct ConversationView: View {
             }
         }
         .onChange(of: model.connectivity.isOnline) { advanceRead() }
+    }
+
+    private var noteCount: Int {
+        session.draft.annotations.count + (session.draft.submission?.annotations.count ?? 0)
+    }
+
+    /// Brings a note's passage into view and closes the sheet, if the passage is here.
+    private func jumpToPassage(_ anchor: DraftTextAnchor, number: Int) -> Bool {
+        guard session.findsPassage(anchor) else { return false }
+        jump = MarkdownJump(
+            messageID: anchor.message_id, blockIndex: anchor.block_index,
+            range: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
+        emphasized = [number]
+        showsNotes = false
+        return true
+    }
+
+    /// Focus goes to the chip, or to the composer when no notes are left; the
+    /// transcript is not moved.
+    private func notesClosed() {
+        let jumped = jump != nil && !emphasized.isEmpty
+        if noteCount > 0 {
+            if !jumped { emphasized = [] }
+            DispatchQueue.main.async { chipFocused = true }
+            // Without VoiceOver the chip never holds focus: the passage is set apart
+            // briefly, to show where it is.
+            if jumped, !UIAccessibility.isVoiceOverRunning {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if !showsNotes { emphasized = [] } }
+            }
+        } else {
+            emphasized = []
+            composerFocus = true
+        }
     }
 
     private func screen(availableHeight: CGFloat) -> some View {
@@ -98,18 +147,30 @@ struct ConversationView: View {
                     toolIndex: session.toolUseIndex,
                     streamingText: session.streamingText,
                     streamingRequestId: session.streamingRequestId,
-                    outboxSession: session)
+                    outboxSession: session,
+                    jump: jump)
                     .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
                         if !session.startNote(on: $0) {
                             AccessibilityNotification.Announcement("Add or discard the open note first").post()
                         }
                     } : nil)
                     .environment(\.markdownAnnotationMarks, session.draft.annotationMarks)
+                    .environment(\.markdownEmphasized, emphasized)
+                    .environment(\.markdownJump, jump)
                 StateDetailView(session: session, availableHeight: availableHeight)
                 if session.acceptsChatMessage, let unfinished = session.draft.unfinishedNote {
                     NoteDock(draft: session.draft, unfinished: unfinished)
                 }
-                ComposerView(session: session, draft: session.draft)
+                if noteCount > 0 {
+                    HStack {
+                        AnnotationChip(count: noteCount) { showsNotes = true }
+                            .accessibilityFocused($chipFocused)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .background(.bar)
+                }
+                ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
             }
         }
     }
@@ -174,6 +235,9 @@ struct ConversationTranscriptView: View {
     let streamingText: String
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
+    /// A passage to bring into view: its message's row is brought in here, and the
+    /// passage's text centres it.
+    var jump: MarkdownJump?
 
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -330,6 +394,13 @@ struct ConversationTranscriptView: View {
             .onChange(of: messages.count) { old, new in
                 guard new > old else { return }
                 arrived(animated: true)
+            }
+            // The reader asked for a passage: they read there, and are not followed away.
+            .onChange(of: jump?.token) {
+                guard let jump else { return }
+                seen.scroll.apply(.readerSettled(atTail: false))
+                newBelow = false
+                proxy.scrollTo(jump.messageID, anchor: .center)
             }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in
