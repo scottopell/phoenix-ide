@@ -38,7 +38,7 @@ pub fn continued_child_result(
     let text = render_continued_child_result(child_id, run_id, outcome);
     let display = serde_json::json!({
         "type": "subagent_summary",
-        "results": [{"agent_id": child_id, "task": "Continue sub-agent", "outcome": outcome}],
+        "results": [{"agent_id": run_id, "child_id": child_id, "task": "Continue sub-agent", "outcome": outcome}],
     });
     ToolResult::success_with_display(tool_use_id, text, Some(display))
 }

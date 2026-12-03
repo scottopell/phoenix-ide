@@ -607,13 +607,14 @@ where
         assistant_message
             .tool_uses()
             .iter()
-            .find_map(|block| match block {
-                super::ContentBlock::ToolUse { id, name, input }
-                    if id == &origin.tool_use_id && name == "continue_subagent" =>
-                {
-                    serde_json::from_value(input.clone()).ok()
+            .find_map(|block| {
+                let super::ContentBlock::ToolUse { id, name, input } = block else {
+                    return None;
+                };
+                if id != &origin.tool_use_id || name != "continue_subagent" {
+                    return None;
                 }
-                _ => None,
+                serde_json::from_value(input.clone()).ok()
             })
             .ok_or_else(|| "continuation origin no longer has its typed input".into())
     }

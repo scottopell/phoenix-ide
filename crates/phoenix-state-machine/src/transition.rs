@@ -1641,7 +1641,6 @@ fn settle_cancelled_continuation(
         | CoreEvent::ToolComplete { .. }
         | CoreEvent::ToolAborted { .. }
         | CoreEvent::ToolCancellationRetired { .. }
-        | CoreEvent::ToolRoundComplete { .. }
         | CoreEvent::SpawnAgentsComplete { .. }
         | CoreEvent::SubAgentResult { .. }
         | CoreEvent::ContinuationResponse { .. }

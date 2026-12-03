@@ -169,15 +169,24 @@ export function buildRenderUnits(inputs: BuildInputs): RenderUnits {
 
   const tailUnits: TailUnit[] = [];
 
-  // The waiting state exposes its group. An admitted blocking continuation
-  // exposes only its current child from the tool-executing state.
-  const childActivity = projectVisibleSubAgentStatus(convState);
-  if (childActivity) {
+  if (convState.type === 'awaiting_sub_agents') {
     tailUnits.push({
       kind: 'sub_agent_status',
       key: 'sub-agent-status',
-      state: childActivity,
+      state: convState,
     });
+  } else if (convState.type === 'tool_executing' && convState.current_tool.name === 'continue_subagent') {
+    const childId = convState.current_tool.input['child_id'];
+    const continued = typeof childId === 'string'
+      ? convState.pending_sub_agents?.find((agent) => agent.child_id === childId)
+      : undefined;
+    if (continued) {
+      tailUnits.push({
+        kind: 'sub_agent_status',
+        key: 'sub-agent-status',
+        state: { pending: [continued], completed_results: [] },
+      });
+    }
   }
 
   if (streamingHandle !== null) {

@@ -15,9 +15,12 @@ pub(crate) async fn accept_continuations_in_tool_round(
     let MessageContent::Agent(blocks) = &assistant.content else {
         return Ok(());
     };
-    for tool_id in blocks.iter().filter_map(|block| match block {
-        ContentBlock::ToolUse { id, name, .. } if name == "continue_subagent" => Some(id),
-        _ => None,
+    for tool_id in blocks.iter().filter_map(|block| {
+        if let ContentBlock::ToolUse { id, name, .. } = block {
+            (name == "continue_subagent").then_some(id)
+        } else {
+            None
+        }
     }) {
         let run = sqlx::query_as::<_, (String, String, Option<String>, String, Option<i64>)>(
             "SELECT r.run_id, r.child_conversation_id, r.terminal_cause,
