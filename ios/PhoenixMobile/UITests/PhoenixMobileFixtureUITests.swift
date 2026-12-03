@@ -636,7 +636,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// Opened at the end of a queue taller than half the view, the reply's end above the
     /// view: a short drag up inside the queue reads it, and is not taken to the reply.
     func testAShortDragInsideATallQueueStaysThere() {
-        launchFixture(.follow, ["-fixture-follow-queue"])
+        launchFixture(.follow, ["-fixture-follow-queue", "24"])
         XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")

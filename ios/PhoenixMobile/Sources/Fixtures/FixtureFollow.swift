@@ -7,7 +7,8 @@ import SwiftUI
 /// `-fixture-follow-timer`, the reply also grows by itself.
 struct FixtureFollowScreen: View {
     static let timerFlag = "-fixture-follow-timer"
-    /// Twenty-four messages queued below the reply, taller than the view.
+    /// Messages queued below the reply: twelve, taller than half the view, or the
+    /// number after the flag.
     static let queueFlag = "-fixture-follow-queue"
 
     @State private var reply = "The reply starts here."
@@ -42,7 +43,9 @@ struct FixtureFollowScreen: View {
                 .accessibilityIdentifier("fixture.ready.follow")
         }
         .task {
-            guard ProcessInfo.processInfo.arguments.contains(Self.queueFlag) else { return }
+            let arguments = ProcessInfo.processInfo.arguments
+            guard let flag = arguments.firstIndex(of: Self.queueFlag) else { return }
+            let count = arguments.indices.contains(flag + 1) ? Int(arguments[flag + 1]) ?? 12 : 12
             // Never sent: the server does not exist.
             DiskStore.baseDirectory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("phoenix-follow-\(UUID().uuidString)")
@@ -50,7 +53,7 @@ struct FixtureFollowScreen: View {
                 conversationId: "c-follow",
                 api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
                 connectivity: ConnectivityMonitor())
-            for index in 0..<24 { _ = await session.outbox.enqueue(text: "queued \(index)") }
+            for index in 0..<count { _ = await session.outbox.enqueue(text: "queued \(index)") }
             self.session = session
         }
         .task {
