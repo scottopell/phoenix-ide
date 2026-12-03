@@ -137,8 +137,11 @@ extension MarkdownAnnotationMark {
 /// The numbers drawn after the last character of annotated passages that end there
 /// (REQ-IOS-025). Room is made for them in the line, so they cover no text.
 struct MarkdownAnnotationBadge: Equatable {
-    /// The character the numbers follow.
+    /// The character the numbers are drawn beside, in the room made after it.
     var end: Int
+    /// A right-to-left passage: its numbers are drawn before it, on the right of its
+    /// first character, where right-to-left text takes the room made after a character.
+    var isRightToLeft = false
     var numbers: [Int]
     /// The notes, in the order of `numbers`.
     var notes: [String]
@@ -196,22 +199,40 @@ struct MarkdownAnnotationBadge: Equatable {
         whole: String? = nil
     ) -> [MarkdownAnnotationBadge] {
         let text = string as NSString
+        func isSpace(_ index: Int) -> Bool {
+            UnicodeScalar(text.character(at: index)).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
+        }
         var byEnd: [Int: [MarkdownAnnotationMark]] = [:]
+        var rightToLeft: Set<Int> = []
         for mark in MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: blockIndex, in: whole ?? string) {
             let range = NSIntersectionRange(mark.range, NSRange(location: 0, length: text.length))
+            guard range.length > 0 else { continue }
             var end = NSMaxRange(range) - 1
-            while end >= range.location,
-                  let scalar = UnicodeScalar(text.character(at: end)),
-                  CharacterSet.whitespacesAndNewlines.contains(scalar) { end -= 1 }
-            guard range.length > 0, end >= range.location else { continue }
+            while end >= range.location, isSpace(end) { end -= 1 }
+            guard end >= range.location else { continue }
             // The whole character, if it is a surrogate pair or a cluster.
             end = text.rangeOfComposedCharacterSequence(at: end).location
+            if isRightToLeft(text.substring(with: text.rangeOfComposedCharacterSequence(at: end))) {
+                var start = range.location
+                while start < end, isSpace(start) { start += 1 }
+                end = text.rangeOfComposedCharacterSequence(at: start).location
+                rightToLeft.insert(end)
+            }
             byEnd[end, default: []].append(mark)
         }
         return byEnd.keys.sorted().map { end in
             let marks = byEnd[end]!.sorted { $0.number < $1.number }
-            return MarkdownAnnotationBadge(end: end, numbers: marks.map(\.number), notes: marks.map(\.note))
+            return MarkdownAnnotationBadge(
+                end: end, isRightToLeft: rightToLeft.contains(end), numbers: marks.map(\.number), notes: marks.map(\.note))
         }
+    }
+
+    /// Whether a character is of a script written right to left.
+    static func isRightToLeft(_ character: String) -> Bool {
+        guard let value = character.unicodeScalars.first?.value else { return false }
+        return (0x0590...0x08FF).contains(value) || (0xFB1D...0xFDFF).contains(value)
+            || (0xFE70...0xFEFF).contains(value) || (0x10800...0x10FFF).contains(value)
+            || (0x1E800...0x1EFFF).contains(value)
     }
 }
 
@@ -316,7 +337,9 @@ final class MarkdownTextView: UITextView {
             badgeLabels.append(label)
         }
         for (index, label) in badgeLabels.enumerated() {
-            guard index < badges.count, let line = lineRect(ofCharacterAt: badges[index].end) else {
+            guard index < badges.count, let line = lineRect(
+                ofCharacterAt: badges[index].end, room: badges[index].width,
+                isRightToLeft: badges[index].isRightToLeft) else {
                 label.isHidden = true
                 continue
             }
@@ -326,13 +349,17 @@ final class MarkdownTextView: UITextView {
             label.font = MarkdownAnnotationBadge.font
             label.text = badge.label
             label.frame = CGRect(
-                origin: CGPoint(x: line.after - badge.width + MarkdownAnnotationBadge.spacing, y: line.rect.midY - size.height / 2),
+                origin: CGPoint(x: line.roomX + MarkdownAnnotationBadge.spacing, y: line.rect.midY - size.height / 2),
                 size: size)
         }
     }
 
-    /// The line a character is drawn on, and where what follows it begins.
-    private func lineRect(ofCharacterAt index: Int) -> (rect: CGRect, after: CGFloat)? {
+    /// The line a character is drawn on, and where the room made after it begins:
+    /// on its right, up to the glyph drawn there, which is the next character in a
+    /// left-to-right run and the one before it in a right-to-left one.
+    private func lineRect(
+        ofCharacterAt index: Int, room: CGFloat, isRightToLeft: Bool
+    ) -> (rect: CGRect, roomX: CGFloat)? {
         guard index < textStorage.length else { return nil }
         let glyph = layoutManager.glyphIndexForCharacter(at: index)
         guard glyph < layoutManager.numberOfGlyphs else { return nil }
@@ -342,12 +369,12 @@ final class MarkdownTextView: UITextView {
         let glyphs = layoutManager.glyphRange(
             forCharacterRange: textStorage.mutableString.rangeOfComposedCharacterSequence(at: index),
             actualCharacterRange: nil)
-        let next = NSMaxRange(glyphs)
-        let after = next < NSMaxRange(lineGlyphs)
-            ? line.minX + layoutManager.location(forGlyphAt: next).x
+        let neighbor = isRightToLeft ? glyphs.location - 1 : NSMaxRange(glyphs)
+        let edge = NSLocationInRange(neighbor, lineGlyphs)
+            ? line.minX + layoutManager.location(forGlyphAt: neighbor).x
             : used.maxX
         let inset = CGPoint(x: textContainerInset.left, y: textContainerInset.top)
-        return (used.offsetBy(dx: inset.x, dy: inset.y), after + inset.x)
+        return (used.offsetBy(dx: inset.x, dy: inset.y), edge - room + inset.x)
     }
 
     var spoken: MarkdownSpoken? {

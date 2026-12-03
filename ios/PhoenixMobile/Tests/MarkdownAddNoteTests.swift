@@ -171,6 +171,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil)
         var rect = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
             .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
+        // The room is on the glyph's right, in either direction.
         rect.size.width -= view.textStorage.attribute(.kern, at: character, effectiveRange: nil) as? CGFloat ?? 0
         return rect
     }
@@ -331,5 +332,30 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertEqual(view.badges.map(\.label), ["1+49"])
         XCTAssertLessThan(try XCTUnwrap(view.badgeFrames.first).width, 60)
         XCTAssertEqual(view.accessibilityCustomContent.count, 50)
+    }
+
+    /// In a right-to-left paragraph a number goes before its passage as it is read, on
+    /// the right of its first character, in room made there, and covers no text.
+    func testNumbersInARightToLeftParagraphGoOnItsSide() throws {
+        let paragraph = "שלום עולם"
+        let text = paragraph as NSString
+        let marks = ["שלום", "עולם"].enumerated().map { index, word in
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: word), number: index + 1, note: word, quotation: word)
+        }
+        let views = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string(paragraph)])])), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.badges.count, 2)
+        let glyphs = glyphRects(view)
+        for (badge, frame) in zip(view.badges, view.badgeFrames) {
+            XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(frame) inside \(view.bounds)")
+            for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) { XCTFail("\(frame) covers \(glyph)") }
+            XCTAssertTrue(badge.isRightToLeft)
+            XCTAssertEqual(badge.end, text.range(of: badge.notes[0]).location, "at the passage's first character")
+            let first = inked(view, badge.end)
+            XCTAssertGreaterThanOrEqual(frame.minX, first.maxX - 0.5, "on its right, before it as it is read")
+            XCTAssertLessThanOrEqual(frame.minX, first.maxX + MarkdownAnnotationBadge.spacing + 0.5, "next to it")
+        }
     }
 }
