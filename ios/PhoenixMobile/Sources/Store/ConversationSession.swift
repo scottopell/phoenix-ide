@@ -438,6 +438,15 @@ final class ConversationSession {
         return true
     }
 
+    /// Opens the disclosures around an annotation's passage, so that a jump to it
+    /// lands on text that is shown.
+    func revealPassage(_ anchor: DraftTextAnchor) {
+        guard let message = messages.first(where: { $0.message_id == anchor.message_id }) else { return }
+        MarkdownExpansion.shared.open(
+            around: UInt32(clamping: anchor.block_index), messageID: message.message_id,
+            in: MarkdownMessage.contents(AgentMessageView.texts(message.content)))
+    }
+
     /// Whether an annotation's passage is still in the transcript: its agent message is
     /// here, and the text at its anchor is its quotation.
     func findsPassage(_ anchor: DraftTextAnchor) -> Bool {

@@ -128,6 +128,21 @@ final class MarkdownExpansion {
 
     func removeAll() { chosen.removeAll() }
 
+    /// Opens the disclosures that hold the block, so that a passage brought into view
+    /// is not hidden.
+    func open(around blockIndex: UInt32, messageID: String, in contents: [MarkdownContent]) {
+        for content in contents {
+            guard let row = content.rows.firstIndex(where: { $0.texts.contains { $0.blockIndex == blockIndex } })
+            else { continue }
+            var summary = content.rows[row].summary
+            while let position = summary {
+                set(Self.key(content.rows[position], messageID: messageID), open: true)
+                summary = content.rows[position].summary
+            }
+            return
+        }
+    }
+
     static func key(_ row: MarkdownRow, messageID: String) -> Key {
         Key(messageID: messageID, number: row.disclosure ?? 0)
     }

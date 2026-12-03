@@ -849,6 +849,21 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// A jump to a passage inside a collapsed disclosure opens it and shows the passage.
+    func testAJumpIntoACollapsedDisclosureShowsThePassage() {
+        launchFixture(.notes, ["-fixture-notes-disclosure"])
+        XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+        let hidden = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Keep the old build'")).firstMatch
+        XCTAssertFalse(hidden.exists, "collapsed")
+        element("annotations.chip").tap()
+        XCTAssertTrue(element("annotations.jump.1").waitForExistence(timeout: 5))
+        element("annotations.jump.1").tap()
+        XCTAssertTrue(element("annotations.done").waitForNonExistence(timeout: 5))
+        XCTAssertTrue(hidden.waitForExistence(timeout: 5))
+        XCTAssertTrue(hidden.isHittable, "in view")
+        attachScreenshot(named: "jump-into-disclosure")
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {

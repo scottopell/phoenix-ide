@@ -202,4 +202,28 @@ final class DraftAnnotationTests: XCTestCase {
         XCTAssertFalse(session.findsPassage(at("m-8", 11, "Friday")), "no such message")
         XCTAssertFalse(session.findsPassage(at("m-9", 40, "Friday")), "past the block's end")
     }
+
+    /// A jump into a collapsed disclosure opens it.
+    func testAJumpIntoACollapsedDisclosureOpensIt() throws {
+        let text = "Intro.\\n\\n<details><summary>Outer</summary>\\n\\nHidden passage.\\n\\n</details>"
+        let message = #"{"message_id":"m-7","sequence_id":7,"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#
+        let session = session(messages: message)
+        let parsed = try XCTUnwrap(session.messages.first)
+        let contents = MarkdownMessage.contents(AgentMessageView.texts(parsed.content))
+        let rows = contents.flatMap(\.rows)
+        let hidden = try XCTUnwrap(rows.first { $0.texts.contains { $0.string == "Hidden passage." } })
+        let index = try XCTUnwrap(hidden.texts.first?.blockIndex)
+        let summaries = rows.filter { if case .summary = $0.kind { true } else { false } }
+        XCTAssertEqual(summaries.count, 1)
+        MarkdownExpansion.shared.removeAll()
+        for summary in summaries {
+            XCTAssertFalse(MarkdownExpansion.shared.isOpen(MarkdownExpansion.key(summary, messageID: "m-7"), by: false))
+        }
+        session.revealPassage(DraftTextAnchor(
+            message_id: "m-7", sequence_id: 7, block_index: Int(index), utf16_start: 0, utf16_end: 6, quotation: "Hidden"))
+        for summary in summaries {
+            XCTAssertTrue(MarkdownExpansion.shared.isOpen(MarkdownExpansion.key(summary, messageID: "m-7"), by: false), "\(summary.kind)")
+        }
+        MarkdownExpansion.shared.removeAll()
+    }
 }

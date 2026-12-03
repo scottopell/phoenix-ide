@@ -77,6 +77,7 @@ struct ConversationView: View {
     /// Brings a note's passage into view and closes the sheet, if the passage is here.
     private func jumpToPassage(_ anchor: DraftTextAnchor, number: Int) -> Bool {
         guard session.findsPassage(anchor) else { return false }
+        session.revealPassage(anchor)
         jump = MarkdownJump(
             messageID: anchor.message_id, blockIndex: anchor.block_index,
             range: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
