@@ -117,4 +117,13 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertTrue(action.actionHandler?(action) ?? false)
         XCTAssertEqual(chosen.map(\.text), [cell])
     }
+
+    /// Text that is no block of the message, such as the Footnotes heading, offers no note.
+    func testTextOutsideAnyBlockOffersNoNote() throws {
+        let views = try textViews("A claim.[^1]\n\n[^1]: The source.") { _ in }
+        let heading = try XCTUnwrap(views.first { $0.text == "Footnotes" })
+        XCTAssertTrue(heading.accessibilityCustomActions?.isEmpty ?? true)
+        let note = try XCTUnwrap(views.first { $0.text.contains("The source") })
+        XCTAssertNotNil(note.accessibilityCustomActions?.first { $0.name == "Add note" }, "a footnote is a block")
+    }
 }
