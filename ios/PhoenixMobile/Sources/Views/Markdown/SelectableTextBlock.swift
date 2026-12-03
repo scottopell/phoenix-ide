@@ -252,6 +252,16 @@ struct MarkdownJump: Equatable {
     var token = UUID()
 }
 
+extension MarkdownJump {
+    /// Jumps already brought into view, kept apart from the text views, which are made
+    /// again when a disclosure closes and opens: a jump is acted on once.
+    @MainActor private static var handledTokens: Set<UUID> = []
+
+    @MainActor static func isHandled(_ jump: MarkdownJump) -> Bool { handledTokens.contains(jump.token) }
+
+    @MainActor static func handled(_ jump: MarkdownJump) { handledTokens.insert(jump.token) }
+}
+
 private struct MarkdownJumpKey: EnvironmentKey {
     static let defaultValue: MarkdownJump? = nil
 }
@@ -642,9 +652,9 @@ struct SelectableTextBlock: UIViewRepresentable {
         view.highlighted = shown(drawn)
         view.emphasized = shown(drawn.filter { emphasized.contains($0.number) })
         view.emphasizedNumbers = emphasized
-        if let jump, jump.token != coordinator.jumped, jump.messageID == messageID,
+        if let jump, !MarkdownJump.isHandled(jump), jump.messageID == messageID,
            let index = text.blockIndex, jump.blockIndex == Int(index) {
-            coordinator.jumped = jump.token
+            MarkdownJump.handled(jump)
             if whole != nil, NSMaxRange(jump.range) > length {
                 // Past what the transcript draws of the block: its Show all sheet has it.
                 MarkdownShowAllRequest.shared.jump = jump
@@ -751,8 +761,6 @@ struct SelectableTextBlock: UIViewRepresentable {
         private(set) var updates = 0
         fileprivate(set) var assignments = 0
         var messageID = ""
-        /// The last jump this block brought into view.
-        var jumped: UUID?
         var open: (URL) -> Void = { _ in }
         var addNote: ((MarkdownSelection) -> Void)?
 

@@ -425,4 +425,22 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertNil(MarkdownShowAllRequest.shared.jump, "taken by its Show all")
         XCTAssertNotNil(window?.rootViewController?.presentedViewController, "which is shown")
     }
+
+    /// A jump is acted on once: a block drawn again, as when its disclosure closes and
+    /// opens, does not open Show all again.
+    func testAJumpIsActedOnOnce() throws {
+        let paragraph = (0..<800).map { "Word\($0)" }.joined(separator: " ")
+        let jump = MarkdownJump(messageID: "m-1", blockIndex: 0, range: (paragraph as NSString).range(of: "Word799"))
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(paragraph)])])
+        MarkdownShowAllRequest.shared.jump = nil
+        _ = try drawn(AgentMessageView(messageID: "m-1", content: content).environment(\.markdownJump, jump), nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(1))
+        XCTAssertNotNil(window?.rootViewController?.presentedViewController, "the first time")
+        window?.isHidden = true
+        window = nil
+        _ = try drawn(AgentMessageView(messageID: "m-1", content: content).environment(\.markdownJump, jump), nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(1))
+        XCTAssertNil(MarkdownShowAllRequest.shared.jump)
+        XCTAssertNil(window?.rootViewController?.presentedViewController, "not again")
+    }
 }
