@@ -423,7 +423,13 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(views.first).text.utf16.count, NSMaxRange(range), "beyond what is drawn")
         RunLoop.main.run(until: Date().addingTimeInterval(1))
         XCTAssertNil(MarkdownShowAllRequest.shared.jump, "taken by its Show all")
-        XCTAssertNotNil(window?.rootViewController?.presentedViewController, "which is shown")
+        let sheet = try XCTUnwrap(window?.rootViewController?.presentedViewController, "which is shown")
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let full = try XCTUnwrap(all(sheet.view).compactMap { $0 as? MarkdownTextView }.first { $0.isScrollEnabled })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let passage = full.rect(of: range)
+        XCTAssertGreaterThan(full.contentOffset.y, 0, "scrolled to the passage")
+        XCTAssertTrue(full.bounds.intersects(passage), "\(passage) in view of \(full.bounds)")
     }
 
     /// A jump is acted on once: a block drawn again, as when its disclosure closes and
