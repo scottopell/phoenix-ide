@@ -131,10 +131,13 @@ only the architectural seams.
 | **REQ-SA-011:** Spawn Override Defaults and Path Base | ✅ Complete | `omitted_execution_and_blank_cwd_use_defaults`, `relative_cwd_resolves_from_parent_working_directory`, and `advertised_model_removed_from_live_registry_is_rejected` |
 | **REQ-SA-012:** Parent Continues a Child | Implemented | Coverage includes native same-transcript continuation, exact replay and stale cancellation, serial tool ordering, and startup cuts at admission and result settlement. |
 
+## Successor access follow-up
+
+The shipped tool requires the spawning parent transcript. Successor access is
+tracked in [task 55008](../../tasks/55008-p2-ready--successor-parent-subagent-access.md).
+
 ## Open product questions
 
-- Should a parent transcript that succeeds the owning transcript ever inherit
-  access to its children? Continuation requires the exact owning transcript.
 - Should users be able to request a follow-up from the child transcript UI?
   The owning parent tool is the only continuation entry point in this scope.
 
