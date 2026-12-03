@@ -328,12 +328,11 @@ struct NewConversationView: View {
         NewChatDraft.save(draft, server: model.serverURLString)
     }
 
-    /// The user discarded the chat: its draft goes with it.
+    /// The user discarded the chat, and the creation its draft: the form empties too.
     private func discarded() {
         draftSave?.cancel()
         firstMessage = ""
         images = []
-        NewChatDraft.clear(server: model.serverURLString)
     }
 
     private func create() {
@@ -419,7 +418,9 @@ struct NewConversationView: View {
             firstMessage = old.text
             errorText = "An earlier chat may have been created. Check the list before you send this again."
         } else if let saved = NewChatDraft.load(server: model.serverURLString) {
-            if !saved.cwd.isEmpty { cwd = saved.cwd }
+            // Every field as it was kept, an empty one too: the last directory used is
+            // that of any server.
+            cwd = saved.cwd
             firstMessage = saved.text
             effort = saved.effort
             draftModel = saved.model

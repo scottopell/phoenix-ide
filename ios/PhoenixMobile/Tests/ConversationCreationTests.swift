@@ -427,6 +427,28 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertNil(NewChatDraft.load(server: "https://s"))
     }
 
+    /// From Create until the chat is published or discarded, New's draft is what was
+    /// sent: a rejection keeps it, and a discard clears it.
+    func testNewsDraftIsWhatWasSentUntilPublishedOrDiscarded() async {
+        let sent = NewChatDraft(cwd: "/repo", text: "Do it", model: "m", effort: nil)
+        let rejected = make(), server = Server()
+        server.faults = [.http(422)]
+        XCTAssertTrue(rejected.start(request))
+        XCTAssertEqual(NewChatDraft.load(server: "https://s"), sent, "saved with the request")
+        await rejected.step(server)
+        XCTAssertTrue(rejected.state.isFailed)
+        XCTAssertNil(rejected.record, "the request is gone")
+        XCTAssertEqual(NewChatDraft.load(server: "https://s"), sent, "its contents are not")
+
+        let discarded = make(), other = Server()
+        XCTAssertTrue(discarded.start(CreationRequest(request_id: "r-2", cwd: "/repo", objective: "Do it", model: "m")))
+        await discarded.step(other)
+        (other.kind, other.actions) = ("failed", ["start_over", "delete"])
+        await discarded.step(other)
+        await discarded.discard(other)
+        XCTAssertNil(NewChatDraft.load(server: "https://s"), "discarded with it")
+    }
+
     /// Taking a failed creation back to edit keeps its contents as New's draft at once.
     func testEditingAFailedCreationAgainKeepsItAsTheDraft() async {
         let creation = make(), server = Server()
