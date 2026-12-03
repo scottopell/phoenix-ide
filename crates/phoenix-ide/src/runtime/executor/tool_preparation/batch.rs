@@ -525,10 +525,12 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 !matches!(
                     name.as_str(),
                     "spawn_agents"
+                        | "continue_subagent"
                         | "create_goal"
                         | "enable_auto_continuation"
                         | "submit_result"
                         | "submit_error"
+                        | "submit_partial"
                         | "ask_user_question"
                         | "propose_task"
                 ) && self.tool_executor.foreground_execution(name)

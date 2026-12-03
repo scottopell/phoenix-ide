@@ -50,7 +50,10 @@ pub use read_image::ReadImageTool;
 pub use reminders::RemindersTool;
 pub use search::SearchTool;
 pub use skill::SkillTool;
-pub use subagent::{SpawnAgentsTool, SpawnModelChoice, SubmitErrorTool, SubmitResultTool};
+pub use subagent::{
+    ContinueSubagentTool, SpawnAgentsTool, SpawnModelChoice, SubmitErrorTool, SubmitPartialTool,
+    SubmitResultTool,
+};
 pub use terminal_command_history::TerminalCommandHistoryTool;
 pub use terminal_last_command::TerminalLastCommandTool;
 pub use think::ThinkTool;
@@ -943,6 +946,7 @@ fn browser_tools() -> Vec<Arc<dyn Tool>> {
 fn parent_coordination_tools(agents: Vec<phoenix_agents::AgentDefinition>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SpawnAgentsTool::with_agents(agents)),
+        Arc::new(ContinueSubagentTool),
         Arc::new(AskUserQuestionTool),
         Arc::new(SkillTool::default()),
     ]
@@ -955,10 +959,13 @@ fn explore_coordination_tools() -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// Sub-agent terminal tools — how a sub-agent reports its result or error
-/// back to the parent. Only available to sub-agents.
+/// Child submissions that settle the current run.
 fn sub_agent_terminal_tools() -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(SubmitResultTool), Arc::new(SubmitErrorTool)]
+    vec![
+        Arc::new(SubmitResultTool),
+        Arc::new(SubmitPartialTool),
+        Arc::new(SubmitErrorTool),
+    ]
 }
 
 /// Terminal-integration tools present only in parent Direct/Work modes
@@ -1034,6 +1041,7 @@ impl ToolRegistry {
         let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(ThinkTool),
             Arc::new(SpawnAgentsTool::new().for_coordinator()),
+            Arc::new(ContinueSubagentTool),
         ];
         if let Some(catalog) = coordinator_catalog {
             tools.push(Arc::new(SkillTool::for_global_coordinator(catalog)));
@@ -1544,7 +1552,8 @@ mod tests {
             BTreeSet::from([
                 "read_file".to_string(),
                 "think".to_string(),
-                "spawn_agents".to_string()
+                "spawn_agents".to_string(),
+                "continue_subagent".to_string(),
             ])
         );
 
@@ -1688,9 +1697,11 @@ mod tests {
             assert!(direct.contains(*tool), "Direct missing {tool}");
         }
         assert!(direct.contains("spawn_agents"));
+        assert!(direct.contains("continue_subagent"));
         assert!(direct.contains("ask_user_question"));
         assert!(!direct.contains("propose_task"));
         assert!(!direct.contains("submit_result"));
+        assert!(!direct.contains("submit_partial"));
         assert!(!direct.contains("submit_error"));
 
         // Git-backed parents with write authority retain the full suite and
@@ -1718,6 +1729,7 @@ mod tests {
         assert!(work.contains("propose_task"));
         assert!(!work.contains("commission_review"));
         assert!(work.contains("spawn_agents"));
+        assert!(work.contains("continue_subagent"));
         assert!(work.contains("ask_user_question"));
         for tool in PARENT_TERMINAL_TOOLS {
             assert!(
@@ -1739,6 +1751,10 @@ mod tests {
         assert!(explore.contains("ask_user_question"));
         assert!(explore.contains("browser_wait_for_selector"));
         assert!(explore.contains("spawn_agents"));
+        assert_eq!(
+            explore.contains("continue_subagent"),
+            explore.contains("spawn_agents")
+        );
         assert!(explore.contains("patch"));
         assert!(!explore.contains("bash"));
         assert!(!explore.contains("tmux_run"));
@@ -1765,9 +1781,11 @@ mod tests {
             "sub-agent explore must not have tmux (task 03001)"
         );
         assert!(sub_explore.contains("submit_result"));
+        assert!(sub_explore.contains("submit_partial"));
         assert!(sub_explore.contains("submit_error"));
         assert!(!sub_explore.contains("patch"));
         assert!(!sub_explore.contains("spawn_agents"));
+        assert!(!sub_explore.contains("continue_subagent"));
         assert!(!sub_explore.contains("ask_user_question"));
         assert!(!sub_explore.contains("propose_task"));
         assert!(!sub_explore.contains("commission_review"));
@@ -1796,7 +1814,9 @@ mod tests {
             "sub-agent work must not have tmux (task 03001)"
         );
         assert!(sub_work.contains("submit_result"));
+        assert!(sub_work.contains("submit_partial"));
         assert!(!sub_work.contains("spawn_agents"));
+        assert!(!sub_work.contains("continue_subagent"));
         assert!(!sub_work.contains("propose_task"));
         assert!(!sub_work.contains("commission_review"));
         for tool in PARENT_TERMINAL_TOOLS {

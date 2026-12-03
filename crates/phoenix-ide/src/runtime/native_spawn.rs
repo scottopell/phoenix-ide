@@ -108,6 +108,16 @@ impl NativeSpawnControl {
         drop(Self::take_reply(&mut gate));
     }
 
+    pub(super) fn try_activate(&self) -> bool {
+        let mut gate = self.gate.lock().expect("native spawn gate poisoned");
+        if self.cancellation.is_cancelled() || !matches!(*gate, NativeSpawnAdmissionGate::Issued(_))
+        {
+            return false;
+        }
+        drop(Self::take_reply(&mut gate));
+        true
+    }
+
     fn owner_disappeared(&self) {
         let mut gate = self.gate.lock().expect("native spawn gate poisoned");
         let evidence = match &*gate {
@@ -188,6 +198,12 @@ pub struct NativeSpawnClosureReceipt {
 
 pub(super) struct NativeSpawnWriteAuthority {
     pub(super) owner: Option<AdmittedOperation>,
+}
+
+impl NativeSpawnWriteAuthority {
+    pub(super) fn classified(mut self) {
+        self.owner = None;
+    }
 }
 
 pub(super) struct NativeSpawnLifecycleOwner {

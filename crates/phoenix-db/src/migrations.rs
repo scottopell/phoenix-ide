@@ -1042,6 +1042,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "suggest_capability_credentials",
         sql: include_str!("migrations/suggest_capability_credentials.sql"),
     },
+    Migration {
+        version: 199,
+        name: "subagent_continuation",
+        sql: include_str!("migrations/subagent_continuation.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"

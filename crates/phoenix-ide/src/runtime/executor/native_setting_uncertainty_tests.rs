@@ -152,6 +152,7 @@ async fn uncertain_registered_setting_closes_authority_and_stops_https_superviso
     manager.runtimes.write().await.insert(
         source.clone(),
         crate::runtime::ConversationHandle {
+            sub_agent_run: None,
             event_tx: crate::runtime::ConversationEventSender::for_test_receiver(event_tx.clone()),
             acknowledged_event_tx:
                 crate::runtime::cancellation_inbox::AcknowledgedEventSender::for_test_receiver(

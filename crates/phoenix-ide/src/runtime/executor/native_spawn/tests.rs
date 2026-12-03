@@ -509,7 +509,7 @@ async fn native_prewrite_refusal_is_known_without_unknown_authority_or_false_com
     manager
         .admit_sub_agent_batch(
             &request.invocation.batch_id,
-            &request.specs,
+            spawn_request_specs(&request),
             &request.invocation.parent_conversation_id,
             request.parent_scope.clone(),
             request.parallel_work_qualified,
@@ -521,8 +521,7 @@ async fn native_prewrite_refusal_is_known_without_unknown_authority_or_false_com
         batch_id: request.invocation.batch_id.clone(),
         parent_conversation_id: request.invocation.parent_conversation_id.clone(),
         parallel_work_qualified: request.parallel_work_qualified,
-        runs: request
-            .specs
+        runs: spawn_request_specs(&request)
             .iter()
             .map(|spec| phoenix_db::SubAgentRunAdmission {
                 child_conversation_id: spec.agent_id.clone(),
@@ -594,8 +593,7 @@ async fn native_run_loop_accepts_cancellation_while_admission_response_is_outsta
 async fn native_cancel_and_late_admission_join_one_closure_then_atomic_fan_in() {
     let (manager, mut runtime, request) = pending_native_spawn().await;
     let origin = request.invocation.clone();
-    let children: Vec<_> = request
-        .specs
+    let children: Vec<_> = spawn_request_specs(&request)
         .iter()
         .map(|spec| spec.agent_id.clone())
         .collect();
@@ -953,9 +951,9 @@ async fn native_postcommit_activation_receiver_loss_stops_effect_tail_without_fe
     manager
         .admit_sub_agent_batch(
             &request.invocation.batch_id,
-            &request.specs,
+            spawn_request_specs(&request),
             &request.invocation.parent_conversation_id,
-            request.parent_scope,
+            request.parent_scope.clone(),
             request.parallel_work_qualified,
             &mut lifecycle,
         )
@@ -1122,4 +1120,217 @@ async fn native_abnormal_replaced_origin_withholds_activation_without_fencing() 
     assert!(!manager.fatal_local_authority_fence.is_closed());
     let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sub_agent_runs WHERE initial_dispatch_claimed_at_unix_micros IS NOT NULL OR parent_accepted_at_unix_micros IS NOT NULL").fetch_one(manager.db().pool()).await.unwrap();
     assert_eq!(claims, 0);
+}
+
+fn spawn_request_specs(
+    request: &crate::runtime::SubAgentSpawnRequest,
+) -> &[phoenix_core::domain::sm_state::SubAgentSpec] {
+    match &request.kind {
+        crate::runtime::SubAgentAdmissionKind::Spawn(specs) => specs,
+        crate::runtime::SubAgentAdmissionKind::Continue(_) => panic!("expected spawn request"),
+    }
+}
+
+struct ContinuationLlm(std::sync::Mutex<Option<phoenix_llm::LlmRequest>>);
+
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for ContinuationLlm {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        *self.0.lock().unwrap() = Some(request.clone());
+        Ok(phoenix_llm::LlmResponse {
+            content: vec![ContentBlock::tool_use(
+                "child-submit",
+                "submit_result",
+                serde_json::json!({"result": "follow-up verified"}),
+            )],
+            provider_replay: None,
+            end_turn: true,
+            usage: phoenix_llm::Usage::default(),
+            usage_observation: Default::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        })
+    }
+
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5"
+    }
+}
+
+#[tokio::test]
+async fn continued_child_uses_original_transcript_and_answers_the_exact_call() {
+    use crate::runtime::SubAgentAdmissionKind;
+    use phoenix_core::domain::sm_state::{ContinueSubagentInput, SubAgentSpec};
+
+    let llm = Arc::new(ContinuationLlm(std::sync::Mutex::new(None)));
+    let registry = Arc::new(ModelRegistry::for_test_with_sonnet(llm.clone()));
+    let db = crate::db::Database::open_in_memory().await.unwrap();
+    let manager = Arc::new(RuntimeManager::new(
+        db.clone(),
+        registry.clone(),
+        crate::platform::PlatformCapability::None {
+            details: "test".into(),
+        },
+        Arc::new(crate::tools::mcp::McpClientManager::new()),
+        None,
+    ));
+    let parent = db
+        .get_or_create_coordinator(None, Default::default())
+        .await
+        .unwrap();
+    let child_id = uuid::Uuid::new_v4().to_string();
+    let spec = SubAgentSpec {
+        agent_id: child_id.clone(),
+        task: "Original child assignment".into(),
+        environment: ConversationExecutionEnvironment::NoFilesystem,
+        timeout: Duration::from_secs(60),
+        mode: SubAgentMode::Explore,
+        model_id: "claude-sonnet-5".into(),
+        connection: "anthropic".into(),
+        effort: None,
+        max_turns: 1,
+        agent_name: None,
+        persona: None,
+    };
+    let mut owner = crate::runtime::native_spawn::NativeSpawnLifecycleOwner::new(
+        NativeSpawnControl::test_for_batch(&parent.id, "original-batch"),
+    );
+    manager
+        .admit_sub_agent_batch(
+            "original-batch",
+            &[spec],
+            &parent.id,
+            None,
+            false,
+            &mut owner,
+        )
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let prior_state = ConvState::Failed {
+        error: String::new(),
+        error_kind: crate::db::ErrorKind::TurnLimitExhausted,
+    };
+    assert!(matches!(
+        db.update_child_state_and_record_sub_agent_terminal(
+            &child_id,
+            &prior_state,
+            now,
+            phoenix_db::SubAgentTerminalCause::TurnLimit,
+            now,
+        )
+        .await,
+        phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(_))
+    ));
+    db.accept_sub_agent_terminal(&child_id, now).await.unwrap();
+
+    let tool = ToolCall::new(
+        "follow-up",
+        ToolInput::ContinueSubagent(ContinueSubagentInput {
+            child_id: child_id.clone(),
+            after_run_id: child_id.clone(),
+            additional_turns: 15,
+            instruction: Some("Verify what is left".into()),
+        }),
+    );
+    let state = ConvState::ToolExecuting {
+        current_tool: tool.clone(),
+        remaining_tools: vec![],
+        completed_results: vec![],
+        pending_sub_agents: vec![],
+        assistant_message: AssistantMessage::new(
+            "follow-up-source".into(),
+            vec![ContentBlock::tool_use(
+                &tool.id,
+                tool.name(),
+                tool.input.to_value(),
+            )],
+            None,
+            None,
+        ),
+    };
+    db.update_conversation_state(&parent.id, &state)
+        .await
+        .unwrap();
+    let mut outcomes = manager
+        .inject_handle_with_event_capture_for_test(&parent.id, state.clone())
+        .await;
+    let mut context = ConvContext::coordinator(&parent.id, "claude-sonnet-5", 200_000, 16_384);
+    context.is_coordinator = true;
+    let (event_tx, event_rx) = mpsc::channel(32);
+    let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
+    let (cancel_tx, _) = mpsc::channel(1);
+    let mut parent_runtime = ConversationRuntime::new(
+        context.clone(),
+        state,
+        DatabaseStorage::new(db.clone()),
+        Arc::new(MockLlmClient::new("claude-sonnet-5")),
+        Arc::new(MockToolExecutor::new()),
+        Arc::new(BrowserSessionManager::default()),
+        Arc::new(crate::tools::BashHandleRegistry::new()),
+        Arc::new(crate::tools::TmuxRegistry::new()),
+        registry,
+        crate::terminal::ActiveTerminals::new(),
+        event_rx,
+        event_tx,
+        SseBroadcaster::new(128, 0),
+    )
+    .with_spawn_channels(spawn_tx, cancel_tx);
+    let ToolInput::ContinueSubagent(input) = tool.input.clone() else {
+        unreachable!()
+    };
+    assert!(parent_runtime
+        .enqueue_sub_agent_admission(
+            &tool,
+            &context,
+            "follow-up-source",
+            SubAgentAdmissionKind::Continue(input),
+            vec![],
+            false,
+        )
+        .unwrap()
+        .is_none());
+    let request = spawn_rx.try_recv().unwrap();
+    let run_id = request.invocation.batch_id.clone();
+    let manager_task = issue_native_spawn(&manager, request).await;
+    let observation = parent_runtime.observe_native_spawn().await;
+    let admitted = parent_runtime
+        .native_spawn_observed(observation)
+        .await
+        .unwrap()
+        .unwrap();
+    parent_runtime.process_event(admitted).await.unwrap();
+    manager_task.await.unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(20), outcomes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&terminal, Event::SubAgentResult { agent_id, outcome: SubAgentOutcome::Success { .. } } if agent_id == &run_id)
+    );
+    parent_runtime.process_event(terminal).await.unwrap();
+
+    assert_ne!(run_id, child_id);
+    assert!(db.sub_agent_terminal_is_accepted(&run_id).await.unwrap());
+    assert_eq!(
+        db.sub_agent_terminal_outcome_for_run(&child_id)
+            .await
+            .unwrap(),
+        Some(SubAgentOutcome::BudgetExhausted { report: None })
+    );
+    let request = llm.0.lock().unwrap().take().unwrap();
+    let model_context = format!("{:?}", request.messages);
+    assert!(model_context.contains("Original child assignment"));
+    assert!(model_context.contains("Verify what is left"));
+    let messages = db.get_messages(&parent.id).await.unwrap();
+    let answer_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
+        "follow-up-source",
+        &tool.id,
+    );
+    assert!(messages
+        .iter()
+        .any(|message| message.message_id == answer_id
+            && format!("{:?}", message.content).contains("follow-up verified")));
 }

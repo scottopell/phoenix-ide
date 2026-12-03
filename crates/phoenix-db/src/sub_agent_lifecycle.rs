@@ -1,4 +1,5 @@
 use super::*;
+use phoenix_core::domain::sm_state::{ContinueSubagentInput, SubAgentMode, ToolInput};
 
 #[derive(Clone, Copy)]
 enum ExistingChildTerminal {
@@ -200,10 +201,18 @@ pub(crate) fn terminal_sub_agent_outcome(
             },
         )
     } else if let ConvState::Failed { error, error_kind } = state {
-        Some(if cause == Some(SubAgentTerminalCause::TimedOut) {
-            SubAgentOutcome::TimedOut
-        } else {
-            SubAgentOutcome::Failure { error, error_kind }
+        Some(match cause {
+            Some(SubAgentTerminalCause::TimedOut) => SubAgentOutcome::TimedOut,
+            Some(SubAgentTerminalCause::TurnLimit)
+                if error_kind == ErrorKind::TurnLimitExhausted =>
+            {
+                SubAgentOutcome::BudgetExhausted {
+                    report: (!error.trim().is_empty()
+                        && error != "Sub-agent exceeded turn limit with no terminal output")
+                        .then_some(error),
+                }
+            }
+            _ => SubAgentOutcome::Failure { error, error_kind },
         })
     } else {
         None
@@ -434,6 +443,7 @@ pub enum SubAgentParentAcceptanceOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwedSubAgentTerminal {
+    pub run_id: String,
     pub parent_conversation_id: String,
     pub child_conversation_id: String,
     pub cause: SubAgentTerminalCause,
@@ -442,7 +452,9 @@ pub struct OwedSubAgentTerminal {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnactivatedSubAgentTerminal {
+    pub run_id: String,
     pub child_conversation_id: String,
+    pub mode: SubAgentMode,
     pub outcome: phoenix_core::domain::sm_state::SubAgentOutcome,
 }
 
@@ -464,7 +476,7 @@ impl SubAgentSpawnInvocation {
         } = state
         {
             return current_tool.id == self.tool_use_id
-                && current_tool.name() == "spawn_agents"
+                && matches!(current_tool.name(), "spawn_agents" | "continue_subagent")
                 && assistant_message.message_id == self.assistant_message_id;
         }
         matches!(state, ConvState::CancellingTool {
@@ -475,6 +487,76 @@ impl SubAgentSpawnInvocation {
                     && assistant_message.message_id == self.assistant_message_id
         )
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubAgentContinuationAdmission {
+    pub run_id: String,
+    pub mode: SubAgentMode,
+    pub replayed: bool,
+    pub instruction: Option<Message>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubAgentContinuationOrigin {
+    pub parent_conversation_id: String,
+    pub assistant_message_id: String,
+    pub tool_use_id: String,
+    pub child_conversation_id: String,
+}
+
+const CONTINUATION_INSTRUCTION: &str = "Continue the prior assignment.";
+
+const CONTINUATION_ADMISSION_LOOKUP: &str = "
+    SELECT r.run_id, r.child_conversation_id, r.predecessor_run_id, r.max_turns,
+           r.execution_authority, r.instruction_supplied, m.content
+    FROM sub_agent_batches b
+    JOIN sub_agent_runs r ON r.batch_id = b.batch_id
+    JOIN messages m ON m.message_id = 'sub-agent-continuation:' || r.run_id
+                   AND m.conversation_id = r.child_conversation_id
+    WHERE b.parent_conversation_id = ?1
+      AND b.origin_assistant_message_id = ?2 AND b.origin_tool_use_id = ?3
+      AND r.predecessor_run_id IS NOT NULL";
+
+fn mode_for_sub_agent_authority(authority: SubAgentExecutionAuthority) -> SubAgentMode {
+    match authority {
+        SubAgentExecutionAuthority::ReadOnly => SubAgentMode::Explore,
+        SubAgentExecutionAuthority::WriteCapable => SubAgentMode::Work,
+    }
+}
+
+fn read_continuation_replay(
+    row: &sqlx::sqlite::SqliteRow,
+    input: &ContinueSubagentInput,
+) -> DbResult<SubAgentContinuationAdmission> {
+    let stored_content: serde_json::Value = serde_json::from_str(row.try_get("content")?)
+        .map_err(|error| DbError::Serialization(error.to_string()))?;
+    let message = MessageContent::from_stored_json(MessageType::User, stored_content)
+        .map_err(DbError::Serialization)?;
+    let expected = MessageContent::user(
+        input
+            .instruction
+            .as_deref()
+            .unwrap_or(CONTINUATION_INSTRUCTION),
+    );
+    if row.try_get::<String, _>("child_conversation_id")? != input.child_id
+        || row.try_get::<String, _>("predecessor_run_id")? != input.after_run_id
+        || row.try_get::<u32, _>("max_turns")? != input.additional_turns
+        || row.try_get::<bool, _>("instruction_supplied")? != input.instruction.is_some()
+        || message != expected
+    {
+        return Err(lifecycle_conflict(
+            "continuation call was already admitted with different arguments",
+        ));
+    }
+    Ok(SubAgentContinuationAdmission {
+        run_id: row.try_get("run_id")?,
+        mode: mode_for_sub_agent_authority(SubAgentExecutionAuthority::from_db_str(
+            row.try_get("execution_authority")?,
+        )?),
+        replayed: true,
+        instruction: None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -529,7 +611,7 @@ impl UnactivatedSubAgentMembership {
 
 #[derive(PartialEq)]
 struct UnactivatedChildProjection {
-    child: String,
+    run_id: String,
     state: String,
     cancellation_at: i64,
     terminal_at: i64,
@@ -627,6 +709,362 @@ async fn existing_batch_matches(
 
 #[allow(clippy::missing_errors_doc)]
 impl Database {
+    pub async fn sub_agent_run_for_child(&self, child_id: &str) -> DbResult<(String, u32, u64)> {
+        let (run_id, max_turns, timeout_millis) = sqlx::query_as::<_, (String, u32, i64)>(
+            "SELECT run_id, max_turns, timeout_millis FROM sub_agent_runs
+             WHERE child_conversation_id = ?1 AND superseded_terminal_state IS NULL",
+        )
+        .bind(child_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let timeout_millis = u64::try_from(timeout_millis)
+            .map_err(|_| lifecycle_conflict("invalid sub-agent timeout"))?;
+        Ok((run_id, max_turns, timeout_millis))
+    }
+
+    pub async fn sub_agent_child_for_run(&self, run_id: &str) -> DbResult<String> {
+        sqlx::query_scalar("SELECT child_conversation_id FROM sub_agent_runs WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn sub_agent_terminal_outcome_for_run(
+        &self,
+        run_id: &str,
+    ) -> DbResult<Option<phoenix_core::domain::sm_state::SubAgentOutcome>> {
+        let terminal = sqlx::query_as::<_, (String, String)>(
+            "SELECT COALESCE(r.superseded_terminal_state, c.state), r.terminal_cause
+             FROM sub_agent_runs r JOIN conversations c ON c.id = r.child_conversation_id
+             WHERE r.run_id = ?1 AND r.terminal_cause IS NOT NULL",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        terminal
+            .map(|(state, cause)| {
+                let state = serde_json::from_str(&state)
+                    .map_err(|error| DbError::Serialization(error.to_string()))?;
+                terminal_sub_agent_outcome(state, Some(SubAgentTerminalCause::from_db_str(&cause)?))
+                    .ok_or_else(|| {
+                        lifecycle_conflict("sub-agent run has no authentic terminal projection")
+                    })
+            })
+            .transpose()
+    }
+
+    pub async fn sub_agent_continuation_replay(
+        &self,
+        invocation: &SubAgentSpawnInvocation,
+        input: &ContinueSubagentInput,
+    ) -> DbResult<Option<SubAgentContinuationAdmission>> {
+        let row = sqlx::query(CONTINUATION_ADMISSION_LOOKUP)
+            .bind(&invocation.parent_conversation_id)
+            .bind(&invocation.assistant_message_id)
+            .bind(&invocation.tool_use_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref()
+            .map(|row| read_continuation_replay(row, input))
+            .transpose()
+    }
+
+    pub async fn sub_agent_continuation_origin(
+        &self,
+        run_id: &str,
+    ) -> DbResult<Option<SubAgentContinuationOrigin>> {
+        let row = sqlx::query(
+            "SELECT r.child_conversation_id, b.parent_conversation_id, b.origin_assistant_message_id,
+                    b.origin_tool_use_id
+             FROM sub_agent_runs r JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+             WHERE r.run_id = ?1 AND r.predecessor_run_id IS NOT NULL",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(SubAgentContinuationOrigin {
+                parent_conversation_id: row.try_get("parent_conversation_id")?,
+                assistant_message_id: row.try_get("origin_assistant_message_id")?,
+                tool_use_id: row.try_get("origin_tool_use_id")?,
+                child_conversation_id: row.try_get("child_conversation_id")?,
+            })
+        })
+        .transpose()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_sub_agent_continuation(
+        &self,
+        invocation: &SubAgentSpawnInvocation,
+        input: &ContinueSubagentInput,
+        parent_scope: Option<&WorkScopeId>,
+        parallel_work_qualified: bool,
+        timeout_millis: u64,
+        now: DateTime<Utc>,
+        instruction_sequence: i64,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<SubAgentContinuationAdmission>> {
+        use crate::workflow::LocalAuthorityResult;
+        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
+        };
+        let admission = Self::prepare_sub_agent_continuation(
+            &mut tx,
+            invocation,
+            input,
+            parent_scope,
+            parallel_work_qualified,
+            timeout_millis,
+            now,
+            instruction_sequence,
+        )
+        .await;
+        let admission = match admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                return match tx.rollback().await {
+                    Ok(()) => LocalAuthorityResult::DurableFactEstablished(Err(error)),
+                    Err(_) => LocalAuthorityResult::DurableFactUnclassified,
+                };
+            }
+        };
+        if admission.replayed {
+            return LocalAuthorityResult::DurableFactEstablished(
+                tx.rollback().await.map(|()| admission).map_err(Into::into),
+            );
+        }
+        if let Err(error) = tx.commit().await {
+            let matches = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sub_agent_runs r
+                 JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+                 JOIN messages m ON m.message_id = 'sub-agent-continuation:' || r.run_id
+                                AND m.conversation_id = r.child_conversation_id
+                 WHERE r.run_id = ?1 AND b.parent_conversation_id = ?2
+                   AND b.origin_assistant_message_id = ?3 AND b.origin_tool_use_id = ?4)",
+            )
+            .bind(&admission.run_id)
+            .bind(&invocation.parent_conversation_id)
+            .bind(&invocation.assistant_message_id)
+            .bind(&invocation.tool_use_id)
+            .fetch_one(&self.pool)
+            .await;
+            return match matches {
+                Ok(true) => LocalAuthorityResult::DurableFactEstablished(Ok(admission)),
+                Ok(false) => LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
+                Err(_) => LocalAuthorityResult::DurableFactUnclassified,
+            };
+        }
+        LocalAuthorityResult::DurableFactEstablished(Ok(admission))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn prepare_sub_agent_continuation(
+        tx: &mut Transaction<'_, Sqlite>,
+        invocation: &SubAgentSpawnInvocation,
+        input: &ContinueSubagentInput,
+        parent_scope: Option<&WorkScopeId>,
+        parallel_work_qualified: bool,
+        timeout_millis: u64,
+        now: DateTime<Utc>,
+        instruction_sequence: i64,
+    ) -> DbResult<SubAgentContinuationAdmission> {
+        let existing = sqlx::query(CONTINUATION_ADMISSION_LOOKUP)
+            .bind(&invocation.parent_conversation_id)
+            .bind(&invocation.assistant_message_id)
+            .bind(&invocation.tool_use_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if let Some(row) = existing {
+            return read_continuation_replay(&row, input);
+        }
+        let timeout_millis = i64::try_from(timeout_millis)
+            .ok()
+            .filter(|timeout| *timeout > 0)
+            .ok_or_else(|| lifecycle_conflict("invalid sub-agent timeout"))?;
+        if input.additional_turns == 0
+            || input
+                .instruction
+                .as_ref()
+                .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(lifecycle_conflict(
+                "continuation needs a positive budget and any instruction must be nonblank",
+            ));
+        }
+        let record = sqlx::query(
+            "SELECT child.state AS child_state, parent.state AS parent_state,
+                    parent.work_scope_id AS parent_scope, scope.authority_kind,
+                    r.execution_authority, r.terminal_cause
+             FROM sub_agent_runs r
+             JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+             JOIN conversations child ON child.id = r.child_conversation_id
+             JOIN conversations parent ON parent.id = b.parent_conversation_id
+             LEFT JOIN work_scopes scope ON scope.id = child.work_scope_id
+             WHERE r.run_id = ?1 AND child.id = ?2 AND parent.id = ?3
+               AND child.parent_conversation_id = parent.id
+               AND child.archived = 0 AND parent.archived = 0
+               AND parent.continued_in_conv_id IS NULL
+               AND r.parent_accepted_at_unix_micros IS NOT NULL
+               AND r.superseded_terminal_state IS NULL
+               AND (child.work_scope_id IS parent.work_scope_id OR (
+                   parent.runtime_role = 'coordinator' AND child.work_scope_id IS NULL))",
+        )
+        .bind(&input.after_run_id)
+        .bind(&input.child_id)
+        .bind(&invocation.parent_conversation_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| {
+            lifecycle_conflict("continuation needs the owning parent and its latest accepted run")
+        })?;
+        let actual_parent_scope: Option<String> = record.try_get("parent_scope")?;
+        if actual_parent_scope.as_deref() != parent_scope.map(WorkScopeId::as_str) {
+            return Err(lifecycle_conflict(
+                "parent WorkScope changed before continuation admission",
+            ));
+        }
+        let parent_state: ConvState = serde_json::from_str(record.try_get("parent_state")?)
+            .map_err(|error| DbError::Serialization(error.to_string()))?;
+        if !matches!(parent_state, ConvState::ToolExecuting { ref current_tool, .. }
+            if matches!(&current_tool.input, ToolInput::ContinueSubagent(request) if request == input))
+            || !invocation.owns_state(&parent_state)
+        {
+            return Err(lifecycle_conflict(
+                "continuation lost its exact selected parent call",
+            ));
+        }
+        let authority =
+            SubAgentExecutionAuthority::from_db_str(record.try_get("execution_authority")?)?;
+        let work_scope_authority: Option<String> = record.try_get("authority_kind")?;
+        if authority == SubAgentExecutionAuthority::WriteCapable
+            && work_scope_authority.as_deref() != Some("work")
+        {
+            return Err(lifecycle_conflict(
+                "continued Work child needs its original Work authority",
+            ));
+        }
+        let old_state: String = record.try_get("child_state")?;
+        let child_state: ConvState = serde_json::from_str(&old_state)
+            .map_err(|error| DbError::Serialization(error.to_string()))?;
+        let cause = SubAgentTerminalCause::from_db_str(record.try_get("terminal_cause")?)?;
+        match (cause, child_state) {
+            (SubAgentTerminalCause::SubmitResult, ConvState::Completed { .. }) => {
+                if input.instruction.is_none() {
+                    return Err(lifecycle_conflict(
+                        "a completed run requires a follow-up instruction",
+                    ));
+                }
+                let newest: Vec<OrphanToolHistoryRow> = sqlx::query_as(NEWEST_ROUND_SQL)
+                    .bind(&input.child_id)
+                    .fetch_all(&mut **tx)
+                    .await?;
+                let opening_sequence: Option<i64> =
+                    sqlx::query_scalar("SELECT sequence_id FROM messages WHERE message_id = ?1")
+                        .bind(format!("sub-agent-continuation:{}", input.after_run_id))
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                let submission = sub_agent_submission(&newest, &old_state, cause.as_db_str());
+                if !submission.is_some_and(|(assistant_id, _, _)| {
+                    newest.iter().any(|(message_id, seq, _, _, _)| {
+                        message_id == assistant_id
+                            && opening_sequence.is_none_or(|opening| *seq > opening)
+                    })
+                }) {
+                    return Err(lifecycle_conflict(
+                        "the preceding run did not explicitly submit a result",
+                    ));
+                }
+            }
+            (
+                SubAgentTerminalCause::TurnLimit,
+                ConvState::Failed {
+                    error_kind: ErrorKind::TurnLimitExhausted,
+                    ..
+                },
+            ) => {}
+            _ => {
+                return Err(lifecycle_conflict(
+                    "run outcome is not eligible for continuation",
+                ))
+            }
+        }
+        sqlx::query("UPDATE sub_agent_runs SET superseded_terminal_state = ?2 WHERE run_id = ?1")
+            .bind(&input.after_run_id)
+            .bind(old_state)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(ESTABLISH_PARENT_RECONCILE_ACTION_SQL)
+            .bind(&invocation.parent_conversation_id)
+            .bind(now.to_rfc3339())
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO sub_agent_batches (
+                batch_id, parent_conversation_id, parallel_work_qualified, admitted_at_unix_micros,
+                origin_assistant_message_id, origin_tool_use_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(&invocation.batch_id)
+        .bind(&invocation.parent_conversation_id)
+        .bind(parallel_work_qualified)
+        .bind(now.timestamp_micros())
+        .bind(&invocation.assistant_message_id)
+        .bind(&invocation.tool_use_id)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sub_agent_runs (
+                 child_conversation_id, batch_id, predecessor_run_id, instruction_supplied, ordinal,
+                 execution_authority, max_turns, timeout_millis
+             ) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
+        )
+        .bind(&input.child_id)
+        .bind(&invocation.batch_id)
+        .bind(&input.after_run_id)
+        .bind(input.instruction.is_some())
+        .bind(authority.as_db_str())
+        .bind(input.additional_turns)
+        .bind(timeout_millis)
+        .execute(&mut **tx)
+        .await?;
+        let instruction = Message {
+            origin: InputOrigin::SubAgentTask,
+            message_id: format!("sub-agent-continuation:{}", invocation.batch_id),
+            conversation_id: input.child_id.clone(),
+            sequence_id: instruction_sequence,
+            message_type: MessageType::User,
+            content: MessageContent::user(
+                input
+                    .instruction
+                    .as_deref()
+                    .unwrap_or(CONTINUATION_INSTRUCTION),
+            ),
+            display_data: None,
+            usage_data: None,
+            created_at: now,
+        };
+        insert_message_tx(tx, &instruction).await?;
+        let idle = serde_json::to_string(&ConvState::Idle)
+            .map_err(|error| DbError::Serialization(error.to_string()))?;
+        sqlx::query(
+            "UPDATE conversations SET state = ?2, state_kind = 'idle', state_updated_at = ?3, updated_at = ?3
+             WHERE id = ?1",
+        )
+        .bind(&input.child_id)
+        .bind(idle)
+        .bind(now.to_rfc3339())
+        .execute(&mut **tx)
+        .await?;
+        Ok(SubAgentContinuationAdmission {
+            run_id: invocation.batch_id.clone(),
+            mode: mode_for_sub_agent_authority(authority),
+            replayed: false,
+            instruction: Some(instruction),
+        })
+    }
+
     pub async fn admit_sub_agent_batch(
         &self,
         batch: &SubAgentBatchAdmission,
@@ -1008,7 +1446,7 @@ impl Database {
                 return Err(lifecycle_conflict("parent changed before unactivated membership commit"));
             }
             let members: Vec<(String, bool)> = sqlx::query_as(
-                "SELECT r.child_conversation_id,
+                "SELECT r.run_id,
                         r.initial_dispatch_claimed_at_unix_micros IS NULL
                         AND r.terminal_at_unix_micros IS NOT NULL
                         AND r.parent_accepted_at_unix_micros IS NULL
@@ -1099,24 +1537,24 @@ impl Database {
 
     async fn live_unactivated_projection(
         tx: &mut Transaction<'_, Sqlite>,
-        child: &str,
+        run_id: &str,
     ) -> DbResult<Option<UnactivatedChildProjection>> {
         let row = sqlx::query(
             "SELECT c.state, r.cancellation_requested_at_unix_micros,
                     r.terminal_at_unix_micros, r.terminal_cause
              FROM sub_agent_runs r JOIN conversations c ON c.id = r.child_conversation_id
-             WHERE r.child_conversation_id = ?1
+             WHERE r.run_id = ?1
                AND r.initial_dispatch_claimed_at_unix_micros IS NULL
                AND r.parent_accepted_at_unix_micros IS NULL
                AND r.cancellation_requested_at_unix_micros IS NOT NULL
                AND r.terminal_at_unix_micros IS NOT NULL",
         )
-        .bind(child)
+        .bind(run_id)
         .fetch_optional(&mut **tx)
         .await?;
         row.map(|row| {
             Ok(UnactivatedChildProjection {
-                child: child.into(),
+                run_id: run_id.into(),
                 state: row.try_get("state")?,
                 cancellation_at: row.try_get("cancellation_requested_at_unix_micros")?,
                 terminal_at: row.try_get("terminal_at_unix_micros")?,
@@ -1134,7 +1572,7 @@ impl Database {
         let mut tx = self.pool.begin_with("BEGIN").await?;
         let mut matches = existing_batch_matches(&mut tx, batch).await? == Some(true);
         for projection in projections {
-            matches &= Self::live_unactivated_projection(&mut tx, &projection.child)
+            matches &= Self::live_unactivated_projection(&mut tx, &projection.run_id)
                 .await?
                 .as_ref()
                 == Some(projection);
@@ -1169,19 +1607,24 @@ impl Database {
         let mut outcomes = Vec::with_capacity(batch.runs.len());
         for run in &batch.runs {
             let child = &run.child_conversation_id;
-            let was_terminal: bool = sqlx::query_scalar(
-                "SELECT terminal_at_unix_micros IS NOT NULL FROM sub_agent_runs WHERE child_conversation_id = ?1",
-            ).bind(child).fetch_one(&mut *tx).await?;
+            let (run_id, was_terminal) = sqlx::query_as::<_, (String, bool)>(
+                "SELECT run_id, terminal_at_unix_micros IS NOT NULL FROM sub_agent_runs
+                 WHERE child_conversation_id = ?1 AND batch_id = ?2",
+            )
+            .bind(child)
+            .bind(&batch.batch_id)
+            .fetch_one(&mut *tx)
+            .await?;
             let changed = sqlx::query(
                 "UPDATE sub_agent_runs
                  SET cancellation_requested_at_unix_micros = COALESCE(cancellation_requested_at_unix_micros, ?2),
                      cancellation_cause = COALESCE(cancellation_cause, 'cancelled'),
                      terminal_cause = COALESCE(terminal_cause, 'cancelled'),
                      terminal_at_unix_micros = COALESCE(terminal_at_unix_micros, ?2)
-                 WHERE child_conversation_id = ?1
+                 WHERE run_id = ?1
                    AND initial_dispatch_claimed_at_unix_micros IS NULL
                    AND parent_accepted_at_unix_micros IS NULL",
-            ).bind(child).bind(cancelled_at.timestamp_micros())
+            ).bind(&run_id).bind(cancelled_at.timestamp_micros())
                 .execute(&mut *tx).await?.rows_affected();
             if changed != 1 {
                 return Err(lifecycle_conflict(format!(
@@ -1192,7 +1635,7 @@ impl Database {
                 sqlx::query("UPDATE conversations SET state = ?2, state_kind = 'failed', state_updated_at = ?3, updated_at = ?3 WHERE id = ?1")
                     .bind(child).bind(&state).bind(cancelled_at.to_rfc3339()).execute(&mut *tx).await?;
             }
-            let projection = Self::live_unactivated_projection(&mut tx, child)
+            let projection = Self::live_unactivated_projection(&mut tx, &run_id)
                 .await?
                 .ok_or_else(|| {
                     lifecycle_conflict("live unactivated closure lacks terminal projection")
@@ -1205,7 +1648,9 @@ impl Database {
                     lifecycle_conflict("live unactivated child has no authentic terminal outcome")
                 })?;
             outcomes.push(UnactivatedSubAgentTerminal {
+                run_id,
                 child_conversation_id: child.clone(),
+                mode: mode_for_sub_agent_authority(run.execution_authority),
                 outcome,
             });
             projections.push(projection);
@@ -1218,12 +1663,13 @@ impl Database {
         abandoned_at: DateTime<Utc>,
     ) -> DbResult<()> {
         let candidates = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT DISTINCT r.batch_id, r.child_conversation_id, parent.state
+            "SELECT DISTINCT r.batch_id, r.run_id, parent.state
              FROM sub_agent_runs r
              JOIN sub_agent_batches batch ON batch.batch_id = r.batch_id
              JOIN conversations parent ON parent.id = batch.parent_conversation_id
              WHERE r.initial_dispatch_claimed_at_unix_micros IS NULL
                AND r.terminal_at_unix_micros IS NULL
+               AND r.predecessor_run_id IS NULL
                AND NOT EXISTS (
                    SELECT 1 FROM sub_agent_runs claimed
                    WHERE claimed.batch_id = r.batch_id
@@ -1352,30 +1798,24 @@ impl Database {
         Ok(())
     }
 
-    pub async fn sub_agent_parent_conversation_id(
-        &self,
-        child_conversation_id: &str,
-    ) -> DbResult<String> {
+    pub async fn sub_agent_parent_conversation_id(&self, run_id: &str) -> DbResult<String> {
         sqlx::query_scalar(
             "SELECT b.parent_conversation_id
              FROM sub_agent_runs r
              JOIN sub_agent_batches b ON b.batch_id = r.batch_id
-             WHERE r.child_conversation_id = ?1",
+             WHERE r.run_id = ?1",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .fetch_one(&self.pool)
         .await
         .map_err(Into::into)
     }
 
-    pub async fn sub_agent_dispatch_config(
-        &self,
-        child_conversation_id: &str,
-    ) -> DbResult<(u32, u64)> {
+    pub async fn sub_agent_dispatch_config(&self, run_id: &str) -> DbResult<(u32, u64)> {
         let (max_turns, timeout_millis): (i64, i64) = sqlx::query_as(
-            "SELECT max_turns, timeout_millis FROM sub_agent_runs WHERE child_conversation_id = ?1",
+            "SELECT max_turns, timeout_millis FROM sub_agent_runs WHERE run_id = ?1",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .fetch_one(&self.pool)
         .await?;
         Ok((
@@ -1388,22 +1828,19 @@ impl Database {
 
     pub async fn claim_sub_agent_initial_dispatch(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         claimed_at: DateTime<Utc>,
     ) -> SubAgentInitialDispatchAuthority {
         match self
-            .claim_sub_agent_initial_dispatch_inner(child_conversation_id, claimed_at)
+            .claim_sub_agent_initial_dispatch_inner(run_id, claimed_at)
             .await
         {
             Ok(dispatch) => SubAgentInitialDispatchAuthority::Established(dispatch),
-            Err(error) => match self
-                .classify_sub_agent_initial_dispatch(child_conversation_id)
-                .await
-            {
+            Err(error) => match self.classify_sub_agent_initial_dispatch(run_id).await {
                 Ok(Some(dispatch)) => SubAgentInitialDispatchAuthority::Established(dispatch),
                 Ok(None) => SubAgentInitialDispatchAuthority::Rejected(error.to_string()),
                 Err(classification_error) => {
-                    tracing::error!(%error, %classification_error, %child_conversation_id, "initial dispatch claim commit could not be classified");
+                    tracing::error!(%error, %classification_error, %run_id, "initial dispatch claim commit could not be classified");
                     SubAgentInitialDispatchAuthority::Unclassified
                 }
             },
@@ -1412,15 +1849,15 @@ impl Database {
 
     async fn classify_sub_agent_initial_dispatch(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
     ) -> DbResult<Option<SubAgentInitialDispatch>> {
         let row = sqlx::query(
             "SELECT initial_dispatch_claimed_at_unix_micros,
                     cancellation_requested_at_unix_micros,
                     terminal_at_unix_micros, max_turns, timeout_millis
-             FROM sub_agent_runs WHERE child_conversation_id = ?1",
+             FROM sub_agent_runs WHERE run_id = ?1",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -1455,19 +1892,19 @@ impl Database {
 
     async fn claim_sub_agent_initial_dispatch_inner(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         claimed_at: DateTime<Utc>,
     ) -> DbResult<SubAgentInitialDispatch> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = sqlx::query(
             "UPDATE sub_agent_runs
              SET initial_dispatch_claimed_at_unix_micros = ?2
-             WHERE child_conversation_id = ?1
+             WHERE run_id = ?1
                AND cancellation_requested_at_unix_micros IS NULL
                AND initial_dispatch_claimed_at_unix_micros IS NULL
                AND terminal_at_unix_micros IS NULL",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .bind(claimed_at.timestamp_micros())
         .execute(&mut *tx)
         .await?
@@ -1479,12 +1916,12 @@ impl Database {
                 "SELECT cancellation_requested_at_unix_micros,
                         initial_dispatch_claimed_at_unix_micros, terminal_at_unix_micros,
                         max_turns, timeout_millis
-                 FROM sub_agent_runs WHERE child_conversation_id = ?1",
+                 FROM sub_agent_runs WHERE run_id = ?1",
             )
-            .bind(child_conversation_id)
+            .bind(run_id)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| lifecycle_conflict(format!("unknown child {child_conversation_id}")))?;
+            .ok_or_else(|| lifecycle_conflict(format!("unknown sub-agent run {run_id}")))?;
             if row
                 .try_get::<Option<i64>, _>("terminal_at_unix_micros")?
                 .is_some()
@@ -1500,9 +1937,9 @@ impl Database {
             }
         };
         let config: (i64, i64) = sqlx::query_as(
-            "SELECT max_turns, timeout_millis FROM sub_agent_runs WHERE child_conversation_id = ?1",
+            "SELECT max_turns, timeout_millis FROM sub_agent_runs WHERE run_id = ?1",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1517,7 +1954,7 @@ impl Database {
 
     pub async fn request_sub_agent_cancellation(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         cause: SubAgentTerminalCause,
         requested_at: DateTime<Utc>,
     ) -> DbResult<SubAgentCancellationOutcome> {
@@ -1527,12 +1964,12 @@ impl Database {
             "UPDATE sub_agent_runs
              SET cancellation_requested_at_unix_micros = ?2, cancellation_cause = ?3,
                  terminal_cause = ?3, terminal_at_unix_micros = ?2
-             WHERE child_conversation_id = ?1
+             WHERE run_id = ?1
                AND cancellation_requested_at_unix_micros IS NULL
                AND initial_dispatch_claimed_at_unix_micros IS NULL
                AND terminal_at_unix_micros IS NULL",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .bind(at)
         .bind(cause.as_db_str())
         .execute(&mut *tx)
@@ -1551,9 +1988,9 @@ impl Database {
                 "UPDATE conversations
                  SET state = ?2, state_kind = 'failed',
                      state_updated_at = ?3, updated_at = ?3
-                 WHERE id = ?1",
+                 WHERE id = (SELECT child_conversation_id FROM sub_agent_runs WHERE run_id = ?1)",
             )
-            .bind(child_conversation_id)
+            .bind(run_id)
             .bind(serialized)
             .bind(updated_at)
             .execute(&mut *tx)
@@ -1566,10 +2003,10 @@ impl Database {
             let changed = sqlx::query(
                 "UPDATE sub_agent_runs
                  SET cancellation_requested_at_unix_micros = ?2, cancellation_cause = ?3
-                 WHERE child_conversation_id = ?1 AND terminal_at_unix_micros IS NULL
+                 WHERE run_id = ?1 AND terminal_at_unix_micros IS NULL
                    AND cancellation_requested_at_unix_micros IS NULL",
             )
-            .bind(child_conversation_id)
+            .bind(run_id)
             .bind(at)
             .bind(cause.as_db_str())
             .execute(&mut *tx)
@@ -1579,12 +2016,12 @@ impl Database {
             let row = sqlx::query(
                 "SELECT initial_dispatch_claimed_at_unix_micros, terminal_at_unix_micros,
                         cancellation_cause
-                 FROM sub_agent_runs WHERE child_conversation_id = ?1",
+                 FROM sub_agent_runs WHERE run_id = ?1",
             )
-            .bind(child_conversation_id)
+            .bind(run_id)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| lifecycle_conflict(format!("unknown child {child_conversation_id}")))?;
+            .ok_or_else(|| lifecycle_conflict(format!("unknown sub-agent run {run_id}")))?;
             if row
                 .try_get::<Option<i64>, _>("terminal_at_unix_micros")?
                 .is_some()
@@ -1605,7 +2042,7 @@ impl Database {
 
     pub async fn record_sub_agent_terminal(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
     ) -> DbResult<SubAgentTerminalOutcome> {
@@ -1613,9 +2050,9 @@ impl Database {
         let at = terminal_at.timestamp_micros();
         let changed = sqlx::query(
             "UPDATE sub_agent_runs SET terminal_cause = ?2, terminal_at_unix_micros = ?3
-             WHERE child_conversation_id = ?1 AND terminal_at_unix_micros IS NULL",
+             WHERE run_id = ?1 AND terminal_at_unix_micros IS NULL",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .bind(cause.as_db_str())
         .bind(at)
         .execute(&mut *tx)
@@ -1626,19 +2063,19 @@ impl Database {
         } else {
             let row = sqlx::query(
                 "SELECT terminal_cause, terminal_at_unix_micros
-                 FROM sub_agent_runs WHERE child_conversation_id = ?1",
+                 FROM sub_agent_runs WHERE run_id = ?1",
             )
-            .bind(child_conversation_id)
+            .bind(run_id)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| lifecycle_conflict(format!("unknown child {child_conversation_id}")))?;
+            .ok_or_else(|| lifecycle_conflict(format!("unknown sub-agent run {run_id}")))?;
             let existing_cause = row.try_get::<Option<String>, _>("terminal_cause")?;
             let existing_at = row.try_get::<Option<i64>, _>("terminal_at_unix_micros")?;
             if existing_cause.as_deref() == Some(cause.as_db_str()) && existing_at == Some(at) {
                 SubAgentTerminalOutcome::Replayed
             } else {
                 return Err(lifecycle_conflict(format!(
-                    "child {child_conversation_id} already has different terminal evidence"
+                    "sub-agent run {run_id} already has different terminal evidence"
                 )));
             }
         };
@@ -1648,7 +2085,7 @@ impl Database {
 
     pub async fn terminalize_sub_agent_cancellation_backstop(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
     ) -> crate::workflow::LocalAuthorityResult<
@@ -1678,7 +2115,7 @@ impl Database {
         };
         match self
             .establish_child_terminal_projection(
-                child_conversation_id,
+                run_id,
                 &state,
                 terminal_at,
                 cause,
@@ -1705,14 +2142,14 @@ impl Database {
     #[allow(clippy::too_many_lines)]
     pub async fn update_child_state_and_record_sub_agent_terminal(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
         terminal_at: DateTime<Utc>,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<()>> {
         self.establish_child_terminal_projection(
-            child_conversation_id,
+            run_id,
             state,
             state_updated_at,
             cause,
@@ -1735,7 +2172,7 @@ impl Database {
     /// write fails.
     pub async fn record_sub_agent_terminal_with_receipt(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
@@ -1743,7 +2180,7 @@ impl Database {
         allocate_sequence: ReceiptSequence<'_>,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<Option<Message>>> {
         self.establish_child_terminal_projection(
-            child_conversation_id,
+            run_id,
             state,
             state_updated_at,
             cause,
@@ -1759,7 +2196,7 @@ impl Database {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn establish_child_terminal_projection(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
         cause: SubAgentTerminalCause,
@@ -1783,25 +2220,30 @@ impl Database {
             Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
         };
         let existing = sqlx::query(
-            "SELECT r.terminal_cause, r.terminal_at_unix_micros, c.state
+            "SELECT r.child_conversation_id, r.terminal_cause, r.terminal_at_unix_micros,
+                    COALESCE(r.superseded_terminal_state, c.state) AS state
              FROM sub_agent_runs r
              JOIN conversations c ON c.id = r.child_conversation_id
-             WHERE r.child_conversation_id = ?1",
+             WHERE r.run_id = ?1",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .fetch_optional(&mut *tx)
         .await;
         let existing = match existing {
             Ok(Some(row)) => row,
             Ok(None) => {
                 return LocalAuthorityResult::DurableFactEstablished(Err(lifecycle_conflict(
-                    format!("child {child_conversation_id} has no lifecycle row"),
+                    format!("sub-agent run {run_id} has no lifecycle row"),
                 )))
             }
             Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
         };
         let existing_cause = match existing.try_get::<Option<String>, _>("terminal_cause") {
             Ok(cause) => cause,
+            Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
+        };
+        let child_id: String = match existing.try_get("child_conversation_id") {
+            Ok(id) => id,
             Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
         };
         let existing_at = match existing.try_get::<Option<i64>, _>("terminal_at_unix_micros") {
@@ -1850,16 +2292,16 @@ impl Database {
                 }));
             }
             return LocalAuthorityResult::DurableFactEstablished(Err(lifecycle_conflict(format!(
-                "child {child_conversation_id} already has different terminal evidence"
+                "sub-agent run {run_id} already has different terminal evidence"
             ))));
         }
         if let Err(error) = sqlx::query(
             "UPDATE sub_agent_runs
              SET terminal_cause = ?2, terminal_at_unix_micros = ?3
-             WHERE child_conversation_id = ?1
+             WHERE run_id = ?1
                AND terminal_cause IS NULL AND terminal_at_unix_micros IS NULL",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .bind(cause.as_db_str())
         .bind(terminal_at.timestamp_micros())
         .execute(&mut *tx)
@@ -1872,7 +2314,7 @@ impl Database {
              SET state = ?2, state_kind = ?3, state_updated_at = ?4, updated_at = ?4
              WHERE id = ?1",
         )
-        .bind(child_conversation_id)
+        .bind(&child_id)
         .bind(&state_json)
         .bind(state_kind)
         .bind(state_updated_at.to_rfc3339())
@@ -1885,7 +2327,7 @@ impl Database {
             Some(allocate_sequence) => {
                 match write_submission_receipt_tx(
                     &mut tx,
-                    child_conversation_id,
+                    &child_id,
                     &state_json,
                     cause,
                     terminal_at,
@@ -1906,12 +2348,13 @@ impl Database {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM sub_agent_runs r
                  JOIN conversations c ON c.id = r.child_conversation_id
-                 WHERE r.child_conversation_id = ?1
+                 WHERE r.run_id = ?1
                    AND r.terminal_cause = ?2
                    AND r.terminal_at_unix_micros IS NOT NULL
-                   AND c.state = ?3 AND c.state_updated_at = ?4",
+                   AND COALESCE(r.superseded_terminal_state, c.state) = ?3
+                   AND (r.superseded_terminal_state IS NOT NULL OR c.state_updated_at = ?4)",
                 )
-                .bind(child_conversation_id)
+                .bind(run_id)
                 .bind(cause.as_db_str())
                 .bind(&state_json)
                 .bind(state_updated_at.to_rfc3339())
@@ -1942,14 +2385,14 @@ impl Database {
         parent_conversation_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
-        child_conversation_id: &str,
+        run_id: &str,
         accepted_at: DateTime<Utc>,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<SubAgentParentAcceptanceOutcome>> {
         self.update_parent_state_and_accept_sub_agent_with_commit(
             parent_conversation_id,
             state,
             state_updated_at,
-            child_conversation_id,
+            run_id,
             accepted_at,
             SubAgentAcceptanceCommit::Normal,
         )
@@ -1961,7 +2404,7 @@ impl Database {
         parent_conversation_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
-        child_conversation_id: &str,
+        run_id: &str,
         accepted_at: DateTime<Utc>,
         commit: SubAgentAcceptanceCommit,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<SubAgentParentAcceptanceOutcome>> {
@@ -1971,7 +2414,7 @@ impl Database {
                 parent_conversation_id,
                 state,
                 state_updated_at,
-                child_conversation_id,
+                run_id,
                 accepted_at,
             )
             .await;
@@ -1986,7 +2429,7 @@ impl Database {
                     parent_conversation_id,
                     state,
                     state_updated_at,
-                    child_conversation_id,
+                    run_id,
                     accepted_at,
                     commit,
                 )
@@ -2004,7 +2447,7 @@ impl Database {
         parent_conversation_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
-        child_conversation_id: &str,
+        run_id: &str,
         accepted_at: DateTime<Utc>,
     ) -> DbResult<(Transaction<'a, Sqlite>, SubAgentParentAcceptanceOutcome)> {
         let mut tx = self.begin_settlement_write().await?;
@@ -2030,12 +2473,14 @@ impl Database {
         }
         let accepted = sqlx::query(
             "UPDATE sub_agent_runs SET parent_accepted_at_unix_micros = ?2
-             WHERE child_conversation_id = ?1
+             WHERE run_id = ?1
                AND terminal_at_unix_micros IS NOT NULL
-               AND parent_accepted_at_unix_micros IS NULL",
+               AND parent_accepted_at_unix_micros IS NULL
+               AND batch_id IN (SELECT batch_id FROM sub_agent_batches WHERE parent_conversation_id = ?3)",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .bind(accepted_at.timestamp_micros())
+        .bind(parent_conversation_id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -2043,10 +2488,12 @@ impl Database {
             SubAgentParentAcceptanceOutcome::Accepted
         } else {
             let existing: Option<i64> = sqlx::query_scalar(
-                "SELECT parent_accepted_at_unix_micros FROM sub_agent_runs
-                 WHERE child_conversation_id = ?1",
+                "SELECT r.parent_accepted_at_unix_micros FROM sub_agent_runs r
+                 JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+                 WHERE r.run_id = ?1 AND b.parent_conversation_id = ?2",
             )
-            .bind(child_conversation_id)
+            .bind(run_id)
+            .bind(parent_conversation_id)
             .fetch_optional(&mut *tx)
             .await?
             .flatten();
@@ -2054,7 +2501,7 @@ impl Database {
                 SubAgentParentAcceptanceOutcome::Replayed
             } else {
                 return Err(lifecycle_conflict(format!(
-                    "child {child_conversation_id} has no terminal evidence to accept"
+                    "sub-agent run {run_id} has no terminal evidence to accept"
                 )));
             }
         };
@@ -2067,7 +2514,7 @@ impl Database {
         parent_conversation_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
-        child_conversation_id: &str,
+        run_id: &str,
         accepted_at: DateTime<Utc>,
         commit: SubAgentAcceptanceCommit,
     ) -> DbResult<bool> {
@@ -2083,11 +2530,12 @@ impl Database {
         let row = sqlx::query(
             "SELECT c.state, c.state_updated_at, r.parent_accepted_at_unix_micros
              FROM conversations c
-             JOIN sub_agent_runs r ON r.child_conversation_id = ?2
+             JOIN sub_agent_runs r ON r.run_id = ?2
+             JOIN sub_agent_batches b ON b.batch_id = r.batch_id AND b.parent_conversation_id = c.id
              WHERE c.id = ?1",
         )
         .bind(parent_conversation_id)
-        .bind(child_conversation_id)
+        .bind(run_id)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some_and(|row| {
@@ -2102,25 +2550,21 @@ impl Database {
         }))
     }
 
-    pub async fn sub_agent_lifecycle_exists(&self, child_conversation_id: &str) -> DbResult<bool> {
-        let exists: i64 = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sub_agent_runs WHERE child_conversation_id = ?1)",
-        )
-        .bind(child_conversation_id)
-        .fetch_one(&self.pool)
-        .await?;
+    pub async fn sub_agent_lifecycle_exists(&self, run_id: &str) -> DbResult<bool> {
+        let exists: i64 =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sub_agent_runs WHERE run_id = ?1)")
+                .bind(run_id)
+                .fetch_one(&self.pool)
+                .await?;
         Ok(exists != 0)
     }
 
-    pub async fn sub_agent_terminal_is_accepted(
-        &self,
-        child_conversation_id: &str,
-    ) -> DbResult<bool> {
+    pub async fn sub_agent_terminal_is_accepted(&self, run_id: &str) -> DbResult<bool> {
         let accepted: Option<i64> = sqlx::query_scalar(
             "SELECT parent_accepted_at_unix_micros
-             FROM sub_agent_runs WHERE child_conversation_id = ?1",
+             FROM sub_agent_runs WHERE run_id = ?1",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .fetch_optional(&self.pool)
         .await?
         .flatten();
@@ -2129,17 +2573,17 @@ impl Database {
 
     pub async fn accept_sub_agent_terminal(
         &self,
-        child_conversation_id: &str,
+        run_id: &str,
         accepted_at: DateTime<Utc>,
     ) -> DbResult<SubAgentParentAcceptanceOutcome> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = sqlx::query(
             "UPDATE sub_agent_runs SET parent_accepted_at_unix_micros = ?2
-             WHERE child_conversation_id = ?1
+             WHERE run_id = ?1
                AND terminal_at_unix_micros IS NOT NULL
                AND parent_accepted_at_unix_micros IS NULL",
         )
-        .bind(child_conversation_id)
+        .bind(run_id)
         .bind(accepted_at.timestamp_micros())
         .execute(&mut *tx)
         .await?
@@ -2149,21 +2593,21 @@ impl Database {
         } else {
             let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
                 "SELECT terminal_at_unix_micros, parent_accepted_at_unix_micros
-                 FROM sub_agent_runs WHERE child_conversation_id = ?1",
+                 FROM sub_agent_runs WHERE run_id = ?1",
             )
-            .bind(child_conversation_id)
+            .bind(run_id)
             .fetch_optional(&mut *tx)
             .await?;
             match row {
                 Some((Some(_), Some(_))) => SubAgentParentAcceptanceOutcome::Replayed,
                 Some((None, _)) => {
                     return Err(lifecycle_conflict(format!(
-                        "child {child_conversation_id} is not terminal"
+                        "sub-agent run {run_id} is not terminal"
                     )))
                 }
                 None => {
                     return Err(lifecycle_conflict(format!(
-                        "unknown child {child_conversation_id}"
+                        "unknown sub-agent run {run_id}"
                     )))
                 }
                 Some((Some(_), None)) => {
@@ -2180,7 +2624,7 @@ impl Database {
         parent_conversation_id: &str,
     ) -> DbResult<Vec<OwedSubAgentTerminal>> {
         let rows = sqlx::query(
-            "SELECT batch.parent_conversation_id, run.child_conversation_id,
+            "SELECT batch.parent_conversation_id, run.child_conversation_id, run.run_id,
                     run.terminal_cause, run.terminal_at_unix_micros
              FROM sub_agent_runs run
              JOIN sub_agent_batches batch ON batch.batch_id = run.batch_id
@@ -2195,6 +2639,7 @@ impl Database {
         rows.into_iter()
             .map(|row| {
                 Ok(OwedSubAgentTerminal {
+                    run_id: row.try_get("run_id")?,
                     parent_conversation_id: row.try_get("parent_conversation_id")?,
                     child_conversation_id: row.try_get("child_conversation_id")?,
                     cause: SubAgentTerminalCause::from_db_str(
@@ -2742,6 +3187,198 @@ mod tests {
             .await
             .unwrap()
             .attached_work_scope_id
+    }
+
+    async fn continuation_fixture(
+        db: &Database,
+        input: ContinueSubagentInput,
+    ) -> (SubAgentSpawnInvocation, Option<WorkScopeId>) {
+        use phoenix_core::domain::llm_types::ContentBlock;
+        use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall};
+
+        let scope = atomic_parent(db).await;
+        let mut original = atomic_batch("initial-batch", scope.clone());
+        original.children[0].run.execution_authority = SubAgentExecutionAuthority::ReadOnly;
+        db.admit_sub_agent_batch_atomically(&original)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let now = Utc::now();
+        db.update_child_state_and_record_sub_agent_terminal(
+            "child",
+            &ConvState::Failed {
+                error: "Sub-agent exceeded turn limit with no terminal output".into(),
+                error_kind: ErrorKind::TurnLimitExhausted,
+            },
+            now,
+            SubAgentTerminalCause::TurnLimit,
+            now,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        db.accept_sub_agent_terminal("child", now).await.unwrap();
+        let invocation = SubAgentSpawnInvocation {
+            parent_conversation_id: "parent".into(),
+            assistant_message_id: "continue-assistant".into(),
+            tool_use_id: "continue-call".into(),
+            batch_id: "second-run".into(),
+        };
+        let assistant = AssistantMessage::new(
+            invocation.assistant_message_id.clone(),
+            vec![ContentBlock::ToolUse {
+                id: invocation.tool_use_id.clone(),
+                name: "continue_subagent".into(),
+                input: serde_json::to_value(&input).unwrap(),
+            }],
+            None,
+            None,
+        );
+        db.update_conversation_state(
+            &invocation.parent_conversation_id,
+            &ConvState::ToolExecuting {
+                current_tool: ToolCall::new(
+                    &invocation.tool_use_id,
+                    ToolInput::ContinueSubagent(input),
+                ),
+                remaining_tools: vec![],
+                completed_results: vec![],
+                pending_sub_agents: vec![],
+                assistant_message: assistant,
+            },
+        )
+        .await
+        .unwrap();
+        (invocation, scope)
+    }
+
+    #[tokio::test]
+    async fn continued_run_replay_and_predecessor_cancellation_are_exact() {
+        use phoenix_core::domain::sm_state::SubAgentOutcome;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (mut invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        let admitted = db
+            .admit_sub_agent_continuation(
+                &invocation,
+                &input,
+                scope.as_ref(),
+                false,
+                1000,
+                Utc::now(),
+                2,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.run_id, "second-run");
+        assert_eq!(admitted.mode, SubAgentMode::Explore);
+        assert_eq!(
+            admitted.instruction.unwrap().content,
+            MessageContent::user("Continue the prior assignment."),
+        );
+        assert_eq!(
+            db.sub_agent_terminal_outcome_for_run("child")
+                .await
+                .unwrap(),
+            Some(SubAgentOutcome::BudgetExhausted { report: None }),
+        );
+        assert_eq!(
+            db.request_sub_agent_cancellation("child", SubAgentTerminalCause::TimedOut, Utc::now())
+                .await
+                .unwrap(),
+            SubAgentCancellationOutcome::AlreadyTerminal,
+        );
+        assert_eq!(
+            db.sub_agent_run_for_child("child").await.unwrap(),
+            ("second-run".into(), 15, 1000)
+        );
+        assert!(matches!(
+            db.get_conversation("child").await.unwrap().state,
+            ConvState::Idle
+        ));
+        invocation.batch_id = "different-retry-batch".into();
+        let replay = db
+            .admit_sub_agent_continuation(
+                &invocation,
+                &input,
+                scope.as_ref(),
+                false,
+                1000,
+                Utc::now(),
+                3,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.run_id, admitted.run_id);
+        assert!(replay.replayed && replay.instruction.is_none());
+        let changed = ContinueSubagentInput {
+            additional_turns: 16,
+            ..input
+        };
+        assert!(db
+            .sub_agent_continuation_replay(&invocation, &changed)
+            .await
+            .is_err());
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn restart_answers_continuation_admitted_before_parent_adoption() {
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: Some("Finish the test.".into()),
+        };
+        let (invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        db.admit_sub_agent_continuation(
+            &invocation,
+            &input,
+            scope.as_ref(),
+            false,
+            1000,
+            Utc::now(),
+            2,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        db.reset_all_to_idle().await.unwrap();
+        let receipt_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
+            &invocation.assistant_message_id,
+            &invocation.tool_use_id,
+        );
+        let messages = db.get_messages("parent").await.unwrap();
+        let receipt = messages
+            .iter()
+            .find(|message| message.message_id == receipt_id)
+            .unwrap();
+        let MessageContent::Tool(tool) = &receipt.content else {
+            panic!("missing tool result")
+        };
+        assert!(tool.content.contains("Run: second-run"));
+        assert!(tool
+            .content
+            .contains("Sub-agent interrupted by server restart"));
+        assert!(db
+            .sub_agent_terminal_is_accepted("second-run")
+            .await
+            .unwrap());
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
     }
 
     #[tokio::test]

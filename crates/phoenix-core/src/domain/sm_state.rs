@@ -90,10 +90,25 @@ pub struct SpawnAgentsInput {
     pub tasks: Vec<SubAgentTask>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueSubagentInput {
+    pub child_id: String,
+    pub after_run_id: String,
+    pub additional_turns: u32,
+    pub instruction: Option<String>,
+}
+
 /// Input for the `submit_result` tool (sub-agent only)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitResultInput {
     pub result: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitPartialInput {
+    pub report: String,
 }
 
 /// Input for the `submit_error` tool (sub-agent only)
@@ -379,7 +394,9 @@ pub enum ToolInput {
     PresentSvg(PresentSvgInput),
     CoordinatorPresentSvg(CoordinatorPresentSvgInput),
     SpawnAgents(SpawnAgentsInput),
+    ContinueSubagent(ContinueSubagentInput),
     SubmitResult(SubmitResultInput),
+    SubmitPartial(SubmitPartialInput),
     SubmitError(SubmitErrorInput),
     ProposeTask(ProposeTaskInput),
     AskUserQuestion(AskUserQuestionInput),
@@ -516,8 +533,14 @@ impl<'de> Deserialize<'de> for ToolInput {
             "spawn_agents" => {
                 parse_tool_input_or_malformed::<SpawnAgentsInput>("spawn_agents", payload)
             }
+            "continue_subagent" => {
+                parse_tool_input_or_malformed::<ContinueSubagentInput>("continue_subagent", payload)
+            }
             "submit_result" => {
                 parse_tool_input_or_malformed::<SubmitResultInput>("submit_result", payload)
+            }
+            "submit_partial" => {
+                parse_tool_input_or_malformed::<SubmitPartialInput>("submit_partial", payload)
             }
             "submit_error" => {
                 parse_tool_input_or_malformed::<SubmitErrorInput>("submit_error", payload)
@@ -592,9 +615,19 @@ impl From<SpawnAgentsInput> for ToolInput {
         ToolInput::SpawnAgents(input)
     }
 }
+impl From<ContinueSubagentInput> for ToolInput {
+    fn from(input: ContinueSubagentInput) -> Self {
+        Self::ContinueSubagent(input)
+    }
+}
 impl From<SubmitResultInput> for ToolInput {
     fn from(input: SubmitResultInput) -> Self {
         ToolInput::SubmitResult(input)
+    }
+}
+impl From<SubmitPartialInput> for ToolInput {
+    fn from(input: SubmitPartialInput) -> Self {
+        Self::SubmitPartial(input)
     }
 }
 impl From<SubmitErrorInput> for ToolInput {
@@ -631,7 +664,9 @@ impl ToolInput {
             ToolInput::ReadImage(_) => "read_image",
             ToolInput::PresentSvg(_) | ToolInput::CoordinatorPresentSvg(_) => "present_svg",
             ToolInput::SpawnAgents(_) => "spawn_agents",
+            ToolInput::ContinueSubagent(_) => "continue_subagent",
             ToolInput::SubmitResult(_) => "submit_result",
+            ToolInput::SubmitPartial(_) => "submit_partial",
             ToolInput::SubmitError(_) => "submit_error",
             ToolInput::ProposeTask(_) => "propose_task",
             ToolInput::AskUserQuestion(_) => "ask_user_question",
@@ -642,7 +677,10 @@ impl ToolInput {
     /// Check if this is a sub-agent terminal tool
     #[must_use]
     pub fn is_terminal_tool(&self) -> bool {
-        matches!(self, ToolInput::SubmitResult(_) | ToolInput::SubmitError(_))
+        matches!(
+            self,
+            Self::SubmitResult(_) | Self::SubmitPartial(_) | Self::SubmitError(_)
+        )
     }
 
     /// Convert to JSON Value for tool execution
@@ -659,7 +697,11 @@ impl ToolInput {
                 serde_json::to_value(input).unwrap_or(Value::Null)
             }
             ToolInput::SpawnAgents(input) => serde_json::to_value(input).unwrap_or(Value::Null),
+            ToolInput::ContinueSubagent(input) => {
+                serde_json::to_value(input).unwrap_or(Value::Null)
+            }
             ToolInput::SubmitResult(input) => serde_json::to_value(input).unwrap_or(Value::Null),
+            ToolInput::SubmitPartial(input) => serde_json::to_value(input).unwrap_or(Value::Null),
             ToolInput::SubmitError(input) => serde_json::to_value(input).unwrap_or(Value::Null),
             ToolInput::ProposeTask(input) => serde_json::to_value(input).unwrap_or(Value::Null),
             ToolInput::AskUserQuestion(input) => serde_json::to_value(input).unwrap_or(Value::Null),
@@ -726,7 +768,9 @@ impl ToolInput {
             }
             "present_svg" => parse::<PresentSvgInput>(name, value),
             "spawn_agents" => parse::<SpawnAgentsInput>(name, value),
+            "continue_subagent" => parse::<ContinueSubagentInput>(name, value),
             "submit_result" => parse::<SubmitResultInput>(name, value),
+            "submit_partial" => parse::<SubmitPartialInput>(name, value),
             "submit_error" => parse::<SubmitErrorInput>(name, value),
             "propose_task" => parse::<ProposeTaskInput>(name, value),
             "ask_user_question" => parse::<AskUserQuestionInput>(name, value),
@@ -741,6 +785,40 @@ impl ToolInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sub_agent_continuation_tools_preserve_typed_inputs_through_storage() {
+        for (name, payload, terminal) in [
+            (
+                "continue_subagent",
+                serde_json::json!({
+                    "child_id": "child",
+                    "after_run_id": "previous-run",
+                    "additional_turns": 15,
+                    "instruction": null
+                }),
+                false,
+            ),
+            (
+                "submit_partial",
+                serde_json::json!({"report": "Changed the file"}),
+                true,
+            ),
+        ] {
+            let input = ToolInput::from_name_and_value(name, payload.clone());
+            assert!(matches!(
+                input,
+                ToolInput::ContinueSubagent(_) | ToolInput::SubmitPartial(_)
+            ));
+            assert_eq!(input.tool_name(), name);
+            assert_eq!(input.to_value(), payload);
+            assert_eq!(input.is_terminal_tool(), terminal);
+            assert_eq!(
+                serde_json::from_value::<ToolInput>(serde_json::to_value(&input).unwrap()).unwrap(),
+                input
+            );
+        }
+    }
 
     #[test]
     fn awaiting_user_response_identity_preserves_legacy_absence_and_new_value() {
@@ -2809,6 +2887,9 @@ pub enum SubAgentOutcome {
     ImplicitCompletion {
         result: String,
     },
+    BudgetExhausted {
+        report: Option<String>,
+    },
     Failure {
         error: String,
         error_kind: ErrorKind,
@@ -2907,6 +2988,8 @@ impl ConversationExecutionEnvironment {
 #[derive(Debug, Clone)]
 pub struct ConvContext {
     pub conversation_id: String,
+    pub sub_agent_run_id: Option<String>,
+    pub sub_agent_grace: bool,
 
     /// The top-level conversation that owns this work tree.
     /// For root conversations this equals `conversation_id`.
@@ -2999,6 +3082,8 @@ impl ConvContext {
         Self {
             root_conversation_id: id.clone(),
             conversation_id: id,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             execution_environment,
             model_id: model_id.into(),
             is_sub_agent: false,
@@ -3058,6 +3143,13 @@ impl ConvContext {
         self.execution_environment = ConversationExecutionEnvironment::Filesystem { working_dir };
     }
 
+    #[must_use]
+    pub fn sub_agent_run_id(&self) -> &str {
+        self.sub_agent_run_id
+            .as_deref()
+            .unwrap_or(&self.conversation_id)
+    }
+
     /// Create a sub-agent context
     pub fn sub_agent(
         conversation_id: impl Into<String>,
@@ -3087,6 +3179,8 @@ impl ConvContext {
     ) -> Self {
         Self {
             conversation_id: conversation_id.into(),
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             root_conversation_id: root_conversation_id.into(),
             execution_environment,
             model_id: model_id.into(),

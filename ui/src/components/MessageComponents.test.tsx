@@ -3680,6 +3680,8 @@ describe('sub-agent persistent summary', () => {
         { agent_id: 'implicit', task: 'Grace task', outcome: { type: 'implicit_completion', result: 'Grace result' } },
         { agent_id: 'failed', task: 'Failure task', outcome: { type: 'failure', error: 'Failure result' } },
         { agent_id: 'timeout', task: 'Timeout task', outcome: { type: 'timed_out' } },
+        { agent_id: 'paused', task: 'Interrupted task', outcome: { type: 'budget_exhausted', report: 'Edited the parser' } },
+        { agent_id: 'empty-pause', task: 'No report task', outcome: { type: 'budget_exhausted', report: null } },
       ],
     });
 
@@ -3691,6 +3693,9 @@ describe('sub-agent persistent summary', () => {
 
     expect(container.querySelector('.subagent-summary-stats .success')).toHaveTextContent('2');
     expect(container.querySelectorAll('.subagent-summary-stats .error')).toHaveLength(2);
+    expect(screen.getByText('2 at turn limit')).toBeInTheDocument();
+    expect(screen.getAllByText('Turn budget exhausted')).toHaveLength(2);
+    expect(screen.getByText('Edited the parser')).toBeInTheDocument();
     expect(screen.getByText('Grace result')).toBeInTheDocument();
     expect(within(container.querySelector('.subagent-item.implicit-completion') as HTMLElement).getByText('completed')).toBeInTheDocument();
     expect(container.querySelector('.subagent-item.implicit-completion .subagent-icon svg')).not.toBeNull();

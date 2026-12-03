@@ -3117,7 +3117,9 @@ pub fn transition_parent(
                     | ToolInput::PresentSvg(_)
                     | ToolInput::CoordinatorPresentSvg(_)
                     | ToolInput::SpawnAgents(_)
+                    | ToolInput::ContinueSubagent(_)
                     | ToolInput::SubmitResult(_)
+                    | ToolInput::SubmitPartial(_)
                     | ToolInput::SubmitError(_)
                     | ToolInput::ProposeTask(_)
                     | ToolInput::AskUserQuestion(_) => false,
@@ -3169,7 +3171,9 @@ pub fn transition_parent(
                         | ToolInput::PresentSvg(_)
                         | ToolInput::CoordinatorPresentSvg(_)
                         | ToolInput::SpawnAgents(_)
+                        | ToolInput::ContinueSubagent(_)
                         | ToolInput::SubmitResult(_)
+                        | ToolInput::SubmitPartial(_)
                         | ToolInput::SubmitError(_)
                         | ToolInput::AskUserQuestion(_)
                         | ToolInput::Unknown { .. }
@@ -3374,7 +3378,9 @@ pub fn transition_parent(
                 | ToolInput::PresentSvg(_)
                 | ToolInput::CoordinatorPresentSvg(_)
                 | ToolInput::SpawnAgents(_)
+                | ToolInput::ContinueSubagent(_)
                 | ToolInput::SubmitResult(_)
+                | ToolInput::SubmitPartial(_)
                 | ToolInput::SubmitError(_)
                 | ToolInput::ProposeTask(_)
                 | ToolInput::Unknown { .. }
@@ -3850,33 +3856,11 @@ pub fn transition_sub_agent(
         // ============================================================
         // Grace Turn Exhausted (REQ-BED-026)
         // ============================================================
-        (
-            _state,
-            SubAgentEvent::SubAgent(SubAgentOnlyEvent::GraceTurnExhausted { result: Some(text) }),
-        ) => Ok(SubAgentTransitionResult::new(SubAgentState::Completed {
-            result: text.clone(),
-        })
-        .with_effect(Effect::PersistState)
-        .with_effect(Effect::NotifyParent {
-            outcome: SubAgentOutcome::ImplicitCompletion { result: text },
-        })),
-
-        (
-            _state,
-            SubAgentEvent::SubAgent(SubAgentOnlyEvent::GraceTurnExhausted { result: None }),
-        ) => {
-            let error = "Sub-agent exceeded turn limit with no terminal output".to_string();
-            Ok(SubAgentTransitionResult::new(SubAgentState::Failed {
-                error: error.clone(),
-                error_kind: ErrorKind::TurnLimitExhausted,
-            })
-            .with_effect(Effect::PersistState)
-            .with_effect(Effect::NotifyParent {
-                outcome: SubAgentOutcome::Failure {
-                    error,
-                    error_kind: ErrorKind::TurnLimitExhausted,
-                },
-            }))
+        (_, SubAgentEvent::SubAgent(SubAgentOnlyEvent::GraceTurnExhausted { result })) => {
+            let (state, outcome) = sub_agent_budget_exhausted(result);
+            Ok(SubAgentTransitionResult::new(state)
+                .with_effect(Effect::PersistState)
+                .with_effect(Effect::NotifyParent { outcome }))
         }
 
         // ============================================================
@@ -4145,12 +4129,21 @@ pub fn transition_sub_agent(
                 });
             }
 
-            // Text-only response -> implicit Completed
             if tool_calls.is_empty() {
                 let result_text = extract_text_from_content(&content);
-                let mut tr = SubAgentTransitionResult::new(SubAgentState::Completed {
-                    result: result_text.clone(),
-                });
+                let (state, outcome) = if context.sub_agent_grace {
+                    sub_agent_budget_exhausted(Some(result_text))
+                } else {
+                    (
+                        SubAgentState::Completed {
+                            result: result_text.clone(),
+                        },
+                        SubAgentOutcome::ImplicitCompletion {
+                            result: result_text,
+                        },
+                    )
+                };
+                let mut tr = SubAgentTransitionResult::new(state);
                 if !content.is_empty() {
                     tr = tr.with_effect(Effect::persist_agent_message(
                         content,
@@ -4160,44 +4153,47 @@ pub fn transition_sub_agent(
                         final_attempt,
                     ));
                 }
-                return Ok(tr.with_effect(Effect::PersistState).with_effect(
-                    Effect::NotifyParent {
-                        outcome: SubAgentOutcome::Success {
-                            result: result_text,
-                        },
-                    },
-                ));
+                return Ok(tr
+                    .with_effect(Effect::PersistState)
+                    .with_effect(Effect::NotifyParent { outcome }));
             }
 
-            // Terminal tools (submit_result/submit_error)
-            if let Some(terminal_tool) = tool_calls.iter().find(|t| t.input.is_terminal_tool()) {
-                if tool_calls.len() > 1 {
-                    let msg =
-                        "submit_result/submit_error must be the only tool in response".to_string();
-                    let display_data = context
-                        .execution_environment
-                        .working_dir()
-                        .and_then(|cwd| compute_bash_display_data(&content, cwd));
-                    let assistant_message = AssistantMessage::new(
-                        request_id.clone(),
-                        content,
-                        Some(usage_data),
-                        display_data,
-                    );
-                    let error_results: Vec<ToolResult> = tool_calls
-                        .iter()
-                        .map(|t| ToolResult::error(t.id.clone(), msg.clone()))
-                        .collect();
-                    let checkpoint = CheckpointData::tool_round(assistant_message, error_results)?;
-                    return Ok(SubAgentTransitionResult::new(SubAgentState::Core(
-                        CoreState::LlmRequesting { attempt: 1 },
-                    ))
-                    .with_effect(Effect::PersistCheckpoint { data: checkpoint })
-                    .with_effect(Effect::PersistState)
-                    .with_effect(Effect::notify_state_change())
-                    .with_effect(Effect::RequestLlm));
-                }
+            let stale_partial = !context.sub_agent_grace
+                && tool_calls
+                    .iter()
+                    .any(|tool| tool.input.tool_name() == "submit_partial");
+            let terminal_tool = tool_calls.iter().find(|tool| tool.input.is_terminal_tool());
+            if stale_partial || terminal_tool.is_some() && tool_calls.len() > 1 {
+                let msg = if stale_partial {
+                    "submit_partial is only available on the turn-limit grace request"
+                } else {
+                    "A sub-agent submission must be the only tool in its response"
+                };
+                let display_data = context
+                    .execution_environment
+                    .working_dir()
+                    .and_then(|cwd| compute_bash_display_data(&content, cwd));
+                let assistant_message = AssistantMessage::new(
+                    request_id.clone(),
+                    content,
+                    Some(usage_data),
+                    display_data,
+                );
+                let error_results: Vec<ToolResult> = tool_calls
+                    .iter()
+                    .map(|t| ToolResult::error(t.id.clone(), msg.to_owned()))
+                    .collect();
+                let checkpoint = CheckpointData::tool_round(assistant_message, error_results)?;
+                return Ok(SubAgentTransitionResult::new(SubAgentState::Core(
+                    CoreState::LlmRequesting { attempt: 1 },
+                ))
+                .with_effect(Effect::PersistCheckpoint { data: checkpoint })
+                .with_effect(Effect::PersistState)
+                .with_effect(Effect::notify_state_change())
+                .with_effect(Effect::RequestLlm));
+            }
 
+            if let Some(terminal_tool) = terminal_tool {
                 return match &terminal_tool.input {
                     ToolInput::SubmitResult(input) => {
                         Ok(SubAgentTransitionResult::new(SubAgentState::Completed {
@@ -4237,6 +4233,20 @@ pub fn transition_sub_agent(
                             },
                         }))
                     }
+                    ToolInput::SubmitPartial(input) => {
+                        let (state, outcome) =
+                            sub_agent_budget_exhausted(Some(input.report.clone()));
+                        Ok(SubAgentTransitionResult::new(state)
+                            .with_effect(Effect::persist_agent_message(
+                                content,
+                                Some(usage_data),
+                                context.execution_environment.working_dir(),
+                                request_id,
+                                final_attempt,
+                            ))
+                            .with_effect(Effect::PersistState)
+                            .with_effect(Effect::NotifyParent { outcome }))
+                    }
                     ToolInput::Bash(_)
                     | ToolInput::Think(_)
                     | ToolInput::Patch(_)
@@ -4245,6 +4255,7 @@ pub fn transition_sub_agent(
                     | ToolInput::PresentSvg(_)
                     | ToolInput::CoordinatorPresentSvg(_)
                     | ToolInput::SpawnAgents(_)
+                    | ToolInput::ContinueSubagent(_)
                     | ToolInput::ProposeTask(_)
                     | ToolInput::AskUserQuestion(_)
                     | ToolInput::Unknown { .. }
@@ -4311,6 +4322,17 @@ pub fn transition_sub_agent(
             Ok(core_result.into_sub_agent_result())
         }
     }
+}
+
+fn sub_agent_budget_exhausted(report: Option<String>) -> (SubAgentState, SubAgentOutcome) {
+    let report = report.filter(|report| !report.trim().is_empty());
+    (
+        SubAgentState::Failed {
+            error: report.clone().unwrap_or_default(),
+            error_kind: ErrorKind::TurnLimitExhausted,
+        },
+        SubAgentOutcome::BudgetExhausted { report },
+    )
 }
 
 // ============================================================================
@@ -5600,7 +5622,7 @@ mod tests {
             matches!(sub_agent.new_state, ConvState::Completed { ref result } if result == "done")
         );
         assert!(sub_agent.effects.iter().any(|effect| matches!(effect,
-            Effect::NotifyParent { outcome: SubAgentOutcome::Success { result } } if result == "done"
+            Effect::NotifyParent { outcome: SubAgentOutcome::ImplicitCompletion { result } } if result == "done"
         )));
     }
 
@@ -6555,7 +6577,7 @@ mod tests {
         assert_eq!(
             result.new_state,
             SubAgentState::Failed {
-                error: "Sub-agent exceeded turn limit with no terminal output".to_string(),
+                error: String::new(),
                 error_kind: ErrorKind::TurnLimitExhausted,
             }
         );
@@ -6563,13 +6585,105 @@ mod tests {
             matches!(
                 effect,
                 Effect::NotifyParent {
-                    outcome: SubAgentOutcome::Failure {
-                        error_kind: ErrorKind::TurnLimitExhausted,
-                        ..
-                    }
+                    outcome: SubAgentOutcome::BudgetExhausted { report: None }
                 }
             )
         }));
+    }
+
+    #[test]
+    fn grace_partial_and_text_keep_the_assistant_message_and_pause_the_run() {
+        use crate::state::SubmitPartialInput;
+        use phoenix_core::domain::db_schema::MessageContent;
+
+        let mut context = sub_agent_context();
+        context.sub_agent_grace = true;
+        let report = "Applied the patch; verification is pending.";
+        let submission = ToolCall::new(
+            "partial",
+            ToolInput::SubmitPartial(SubmitPartialInput {
+                report: report.into(),
+            }),
+        );
+        let submitted_tool = ContentBlock::tool_use(
+            &submission.id,
+            submission.name(),
+            submission.input.to_value(),
+        );
+        for (content, tool_calls) in [
+            (vec![submitted_tool], vec![submission]),
+            (vec![ContentBlock::text(report)], vec![]),
+        ] {
+            let result = transition(
+                &ConvState::LlmRequesting { attempt: 1 },
+                &context,
+                Event::LlmResponse {
+                    content: content.clone(),
+                    tool_calls,
+                    end_turn: true,
+                    usage: UsageData::default(),
+                    request_id: "grace-request".into(),
+                },
+            )
+            .expect("valid grace response");
+            assert_eq!(
+                result.new_state,
+                ConvState::Failed {
+                    error: report.into(),
+                    error_kind: ErrorKind::TurnLimitExhausted,
+                }
+            );
+            assert!(matches!(
+                result.effects.as_slice(),
+                [
+                    Effect::PersistMessage { content: MessageContent::Agent(saved), .. },
+                    Effect::PersistState,
+                    Effect::NotifyParent {
+                        outcome: SubAgentOutcome::BudgetExhausted { report: Some(reported) }
+                    }
+                ] if *saved == content && reported == report
+            ));
+        }
+    }
+
+    #[test]
+    fn stale_partial_submission_answers_the_call_without_ending_work() {
+        use crate::state::SubmitPartialInput;
+
+        let call = ToolCall::new(
+            "stale-partial",
+            ToolInput::SubmitPartial(SubmitPartialInput {
+                report: "Still working".into(),
+            }),
+        );
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &sub_agent_context(),
+            Event::LlmResponse {
+                content: vec![ContentBlock::tool_use(
+                    &call.id,
+                    call.name(),
+                    call.input.to_value(),
+                )],
+                tool_calls: vec![call],
+                end_turn: true,
+                usage: UsageData::default(),
+                request_id: "regular-request".into(),
+            },
+        )
+        .expect("stale call is answered");
+        assert!(matches!(result.new_state, ConvState::LlmRequesting { .. }));
+        assert!(matches!(
+            result.effects.as_slice(),
+            [
+                Effect::PersistCheckpoint { data: CheckpointData::ToolRound(round) },
+                Effect::PersistState,
+                Effect::NotifyStateChange,
+                Effect::RequestLlm
+            ] if round.results().first().and_then(|result| result.finalized()).is_some_and(|result| {
+                result.tool_use_id == "stale-partial" && matches!(result.outcome, ToolOutcome::Error { .. })
+            })
+        ));
     }
 
     // A usage-limit 429's `resets_at` must survive the outcome→event
@@ -7758,6 +7872,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 100_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -7839,6 +7955,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 100_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8187,6 +8305,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8399,6 +8519,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8465,6 +8587,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,
@@ -8539,6 +8663,8 @@ mod tests {
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
             is_sub_agent: true,
+            sub_agent_run_id: None,
+            sub_agent_grace: false,
             context_window: 200_000,
             output_budget: 16_384,
             context_exhaustion_behavior: ContextExhaustionBehavior::IntentionallyUnhandled,

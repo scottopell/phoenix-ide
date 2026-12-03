@@ -1,7 +1,9 @@
 //! Sub-agent tools - tools for sub-agent lifecycle management
 //!
 //! - `spawn_agents`: Spawn sub-agents (parent only)
+//! - `continue_subagent`: Continue one existing sub-agent (parent only)
 //! - `submit_result`: Submit successful result (sub-agent only)
+//! - `submit_partial`: Report unfinished work at the turn limit (sub-agent only)
 //! - `submit_error`: Submit error result (sub-agent only)
 
 use super::{Tool, ToolContext, ToolOutput};
@@ -30,7 +32,7 @@ impl Tool for SubmitResultTool {
     }
 
     fn description(&self) -> String {
-        "Submit your final result to the parent conversation. Call this when you have completed your assigned task. After calling this, your conversation ends.".to_string()
+        "Submit your final result to the parent conversation once you have completed the assigned task. This ends the current run.".to_string()
     }
 
     fn input_schema(&self) -> Value {
@@ -60,6 +62,41 @@ impl Tool for SubmitResultTool {
     }
 }
 
+pub struct SubmitPartialTool;
+
+#[async_trait]
+impl Tool for SubmitPartialTool {
+    fn foreground_execution(&self) -> crate::ForegroundExecution {
+        crate::ForegroundExecution::Serial
+    }
+
+    fn name(&self) -> &'static str {
+        "submit_partial"
+    }
+
+    fn description(&self) -> String {
+        "Report useful progress from unfinished work during the turn-limit grace request. The parent can use the report to decide whether to continue this sub-agent.".to_string()
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["report"],
+            "properties": {
+                "report": {
+                    "type": "string",
+                    "description": "Progress, evidence, and what remains to do"
+                }
+            }
+        })
+    }
+
+    async fn run(&self, _input: Value, _ctx: ToolContext) -> ToolOutput {
+        ToolOutput::error("Partial submission requires the sub-agent grace request".to_string())
+    }
+}
+
 /// Tool for sub-agents to report failure
 pub struct SubmitErrorTool;
 
@@ -79,7 +116,7 @@ impl Tool for SubmitErrorTool {
     }
 
     fn description(&self) -> String {
-        "Report that you cannot complete the assigned task. Call this if you encounter an unrecoverable error or determine the task is impossible. After calling this, your conversation ends.".to_string()
+        "Report an unrecoverable blocker or explain why the assigned task is impossible. This ends the current run.".to_string()
     }
 
     fn input_schema(&self) -> Value {
@@ -103,6 +140,57 @@ impl Tool for SubmitErrorTool {
             }
             Err(e) => ToolOutput::error(format!("Invalid input: {e}")),
         }
+    }
+}
+
+pub struct ContinueSubagentTool;
+
+#[async_trait]
+impl Tool for ContinueSubagentTool {
+    fn foreground_execution(&self) -> crate::ForegroundExecution {
+        crate::ForegroundExecution::Serial
+    }
+
+    fn name(&self) -> &'static str {
+        "continue_subagent"
+    }
+
+    fn description(&self) -> String {
+        "Start one more bounded run on a child you own, using its existing transcript and execution environment. Use the child and run IDs from its latest result. An explicitly completed run requires a follow-up instruction. A budget-exhausted run can continue the previous assignment with optional steering. This call returns the outcome of the new run.".to_string()
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["child_id", "after_run_id", "additional_turns"],
+            "properties": {
+                "child_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The child transcript ID from the latest result"
+                },
+                "after_run_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The predecessor run ID from that same result"
+                },
+                "additional_turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": u32::MAX,
+                    "description": "Number of regular model turns available to the new run"
+                },
+                "instruction": {
+                    "type": "string",
+                    "description": "Follow-up assignment or steering. Required after explicit completion."
+                }
+            }
+        })
+    }
+
+    async fn run(&self, _input: Value, _ctx: ToolContext) -> ToolOutput {
+        ToolOutput::error("Sub-agent continuation requires the parent runtime".to_string())
     }
 }
 
@@ -178,7 +266,7 @@ impl SpawnAgentsTool {
                 "description": "Coordinator delegation (default). Includes unsandboxed Bash with explicit WorkScope targets; no ambient filesystem or Work-mode workspace."
             });
             task_props["max_turns"]["description"] =
-                json!("Maximum LLM turns before forced completion. Defaults to 20.");
+                json!("Regular model turns before the final grace request. Defaults to 20.");
         }
     }
 
@@ -233,7 +321,7 @@ impl Tool for SpawnAgentsTool {
             "max_turns": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Maximum LLM turns before forced completion. Defaults to 20 (explore) or 50 (work)."
+                "description": "Regular model turns before the final grace request. Defaults to 20 (explore) or 50 (work)."
             }
         });
 

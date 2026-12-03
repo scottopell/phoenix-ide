@@ -130,6 +130,7 @@ impl Session {
         .with_state_watcher(state_tx)
         .with_fatal_local_authority_fence(fixture.manager.fatal_local_authority_fence.clone());
         let handle = crate::runtime::ConversationHandle {
+            sub_agent_run: None,
             event_tx: crate::runtime::ConversationEventSender::for_test_receiver(event_tx),
             acknowledged_event_tx:
                 crate::runtime::cancellation_inbox::AcknowledgedEventSender::for_test_receiver(

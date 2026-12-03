@@ -412,6 +412,8 @@ describe('typed semantic display projections', () => {
         { agent_id: 'failed', task: 'Broken task', outcome: { type: 'failure', error: '' } },
         { agent_id: 'success', task: 'Done task', outcome: { type: 'success', result: '' } },
         { agent_id: 'implicit', task: 'Grace task', outcome: { type: 'implicit_completion', result: '' } },
+        { agent_id: 'paused', task: 'Patch task', outcome: { type: 'budget_exhausted', report: 'Edited the parser' } },
+        { agent_id: 'empty-pause', task: 'No report task', outcome: { type: 'budget_exhausted', report: null } },
       ],
     }, 'spawn-1');
     expect(fragments.map((fragment) => fragment.semanticText)).toEqual([
@@ -419,6 +421,8 @@ describe('typed semantic display projections', () => {
       'Broken task\nFailed',
       'Done task\nCompleted successfully',
       'Grace task\nCompleted',
+      'Patch task\nEdited the parser',
+      'No report task\nTurn budget exhausted',
     ]);
   });
 });
