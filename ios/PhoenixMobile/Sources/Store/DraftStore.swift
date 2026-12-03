@@ -416,6 +416,12 @@ final class ComposerDraft {
         await save()
     }
 
+    /// Saves at once every open draft with changes waiting, also those no conversation
+    /// shows, as a list's relations: the app is leaving the foreground.
+    static func savePending() async {
+        for draft in live.values where draft.pendingSave != nil { await draft.saveNow() }
+    }
+
     private func change(_ edit: (inout StoredDraft) -> Void) {
         var next = stored
         edit(&next)
