@@ -188,6 +188,9 @@ final class ConversationSession {
     func start() {
         guard !isHardDeleted else { return }
         viewIsActive = true
+        #if DEBUG
+        if isFixtureWithoutServer { return }
+        #endif
         if connectivityToken == nil {
             connectivityToken = connectivity.addPathObserver(
                 onRestore: { [weak self] in self?.connectivityRestored() },
@@ -294,6 +297,14 @@ final class ConversationSession {
     }
 
     #if DEBUG
+    private var isFixtureWithoutServer = false
+
+    /// A fixture's session: shown as live, and never connects.
+    func showLiveWithoutServer() {
+        isFixtureWithoutServer = true
+        connection = .live
+    }
+
     var isDrainingForTesting: Bool { drainTask != nil }
 
     func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {

@@ -2,7 +2,7 @@
 import SwiftUI
 
 /// The conversation screen with an agent's reply, for adding notes with real
-/// gestures. The session never reaches a server: its address does not exist.
+/// gestures. The session never connects, and is shown as live.
 struct FixtureNotesScreen: View {
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
@@ -36,6 +36,7 @@ struct FixtureNotesScreen: View {
             conversation: conversation, messages: messages, agentWorking: false,
             presentationMode: "idle", lastSequenceId: 2,
             pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
+        session.showLiveWithoutServer()
         return session
     }
 }

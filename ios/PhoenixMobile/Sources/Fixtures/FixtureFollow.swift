@@ -3,7 +3,7 @@ import SwiftUI
 
 /// A transcript whose reply grows each time Grow is tapped, arrives as a message each
 /// time Arrive is tapped, and gets a message above it each time Steer is tapped, for
-/// following with real gestures. With
+/// following with real gestures. A field brings up the keyboard. With
 /// `-fixture-follow-timer`, the reply also grows by itself.
 struct FixtureFollowScreen: View {
     static let timerFlag = "-fixture-follow-timer"
@@ -12,6 +12,7 @@ struct FixtureFollowScreen: View {
     static let queueFlag = "-fixture-follow-queue"
 
     @State private var reply = "The reply starts here."
+    @State private var typed = ""
     @State private var grown = 0
     @State private var session: ConversationSession?
     @State private var messages = (0..<30).map { Self.message($0, "Message \($0), long enough that it takes up more than a single line of the screen.") }
@@ -27,6 +28,9 @@ struct FixtureFollowScreen: View {
                     .accessibilityIdentifier("fixture.follow.arrive")
                 Button("Steer", action: steer)
                     .accessibilityIdentifier("fixture.follow.steer")
+                TextField("Type", text: $typed)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("fixture.follow.field")
             }
             .buttonStyle(.bordered)
             .padding(6)

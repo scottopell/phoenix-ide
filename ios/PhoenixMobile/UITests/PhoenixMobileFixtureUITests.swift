@@ -601,6 +601,24 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertFalse(element("transcript.newMessages").exists)
     }
 
+    /// A drag that puts the keyboard away is no reading: the reply is still followed.
+    func testPuttingTheKeyboardAwayKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        element("fixture.follow.field").tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed above the keyboard")
+        dragIntoKeyboard()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed as it grows")
+        XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
     /// With a queue taller than half the view, the reply's end is followed above it. A
     /// reader who drags down into the queue reads it, and is not pulled back. (The queue
     /// itself drifts down as the reply grows above it: tasks/42014.)
@@ -741,8 +759,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
             attachScreenshot(named: "notes-\(name)-3-dock-keyboard")
 
-            // A drag on the transcript puts the keyboard away; Return starts a new line.
-            app.scrollViews.firstMatch.swipeDown()
+            // A drag down into the keyboard puts it away; Return starts a new line.
+            dragIntoKeyboard()
             XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
             XCTAssertTrue(element("noteDock.add").isEnabled)
             attachScreenshot(named: "notes-\(name)-4-dock-text")
@@ -796,6 +814,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             transcript.swipeUp()
         }
         return target.exists
+    }
+
+    /// From the transcript's bottom down into the keyboard, as a reader puts it away.
+    private func dragIntoKeyboard() {
+        let keyboard = app.keyboards.firstMatch
+        let transcript = app.scrollViews.firstMatch
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1)).withOffset(CGVector(dx: 0, dy: -20))
+        from.press(forDuration: 0.05, thenDragTo: from.withOffset(
+            CGVector(dx: 0, dy: keyboard.frame.midY - transcript.frame.maxY + 20)))
     }
 
     private func element(_ identifier: String) -> XCUIElement {
