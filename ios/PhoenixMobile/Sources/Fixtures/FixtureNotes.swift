@@ -67,7 +67,7 @@ struct FixtureNotesScreen: View {
         }
         if ProcessInfo.processInfo.arguments.contains(Self.markedFlag), long == nil {
             let first = "Ship the release on Friday at noon, after the migration has run on staging." as NSString
-            for (word, note) in [("release", "Which build is it?"), ("Friday", "A holiday here."), ("noon", "Which time zone?")] {
+            for (word, note) in [("release", "Which build is it?"), ("Friday", "A holiday here, and most of the team is away until Monday."), ("noon", "Which time zone?")] {
                 let range = first.range(of: word)
                 session.draft.startNote(at: DraftTextAnchor(
                     message_id: "fixture-notes-agent", sequence_id: 2, block_index: 0,

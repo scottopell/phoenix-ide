@@ -388,4 +388,41 @@ final class MarkdownAddNoteTests: XCTestCase {
             XCTAssertGreaterThan(frame.minX, x(badge.end), "on the right of its first character, before it as it is read")
         }
     }
+
+    /// A jump to a passage far along a wide code block scrolls the block to it.
+    func testAJumpScrollsAWideCodeBlockToThePassage() throws {
+        // Wider than the view, and short enough to be drawn whole.
+        let line = (0..<40).map { "word\($0)" }.joined(separator: "_") + "_target"
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("```\n\(line)\n```")])])
+        let range = (line as NSString).range(of: "target")
+        let jump = MarkdownJump(messageID: "m-1", blockIndex: 0, range: range)
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content).environment(\.markdownJump, jump), nil)
+        let code = try XCTUnwrap(views.first)
+        var wide: UIScrollView?
+        var view = code.superview
+        while let current = view {
+            if let scroll = current as? UIScrollView, scroll.contentSize.width > scroll.bounds.width { wide = scroll; break }
+            view = current.superview
+        }
+        let block = try XCTUnwrap(wide, "the code block scrolls sideways")
+        XCTAssertEqual(code.text, line, "drawn whole")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let passage = code.convert(code.rect(of: range), to: block)
+        XCTAssertTrue(block.bounds.contains(passage), "\(passage) in view of \(block.bounds)")
+    }
+
+    /// A jump to a passage beyond what the transcript draws of a long block opens its
+    /// Show all sheet.
+    func testAJumpPastTheDrawnPartOfABlockOpensShowAll() throws {
+        let paragraph = (0..<800).map { "Word\($0)" }.joined(separator: " ")
+        let range = (paragraph as NSString).range(of: "Word799")
+        let jump = MarkdownJump(messageID: "m-1", blockIndex: 0, range: range)
+        MarkdownShowAllRequest.shared.jump = nil
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(paragraph)])])
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content).environment(\.markdownJump, jump), nil)
+        XCTAssertLessThan(try XCTUnwrap(views.first).text.utf16.count, NSMaxRange(range), "beyond what is drawn")
+        RunLoop.main.run(until: Date().addingTimeInterval(1))
+        XCTAssertNil(MarkdownShowAllRequest.shared.jump, "taken by its Show all")
+        XCTAssertNotNil(window?.rootViewController?.presentedViewController, "which is shown")
+    }
 }

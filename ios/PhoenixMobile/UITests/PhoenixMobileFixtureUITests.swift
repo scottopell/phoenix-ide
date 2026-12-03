@@ -821,8 +821,10 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             // Where the button was, not the button: a repeated tap lands on what replaced it.
             let point = app.coordinate(withNormalizedOffset: .zero)
                 .withOffset(CGVector(dx: remove.frame.midX, dy: remove.frame.midY))
+            let below = element("annotations.open.3").frame
             point.tap()
             XCTAssertTrue(element("annotations.placeholder.2").waitForExistence(timeout: 5))
+            XCTAssertEqual(element("annotations.open.3").frame.minY, below.minY, accuracy: 0.5, "the rows below stay in place")
             point.tap()
             XCTAssertTrue(element("annotations.open.1").exists && element("annotations.open.3").exists, "a repeated tap removes nothing")
             attachScreenshot(named: "sheet-\(name)-3-removed")

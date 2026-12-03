@@ -79,6 +79,8 @@ struct AnnotationSheet: View {
     @State private var path: [Int] = []
     @State private var visible: Set<Int> = []
     @State private var unavailable: Int?
+    /// Each live row's height, so that its placeholder keeps its place exactly.
+    @State private var rowHeights: [Int: CGFloat] = [:]
     @AccessibilityFocusState private var focus: Focus?
 
     enum Focus: Hashable {
@@ -117,8 +119,10 @@ struct AnnotationSheet: View {
         .onAppear { rows = AnnotationSheetRow.rows(draft) }
         .onChange(of: AnnotationSheetRow.rows(draft)) { rows = AnnotationSheetRow.next(rows, in: draft) }
         .onChange(of: path) { old, new in
-            // Back from a note: focus returns to its row.
-            if new.isEmpty, let number = old.last {
+            // Back from a note: focus returns to its row, unless it was removed there, in
+            // which case focus has already moved on.
+            if new.isEmpty, let number = old.last,
+               rows.contains(where: { $0.number == number && ($0.state == .editable || $0.state == .sending) }) {
                 emphasized = [number]
                 DispatchQueue.main.async { focus = .row(number) }
             }
@@ -166,7 +170,7 @@ struct AnnotationSheet: View {
             Text(row.state == .removed ? "Note \(row.number) removed" : "Note \(row.number) sent")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: max(48, rowHeights[row.number] ?? 48), alignment: .leading)
                 .accessibilityFocused($focus, equals: .row(row.number))
                 .accessibilityIdentifier("annotations.placeholder.\(row.number)")
         case .editable, .sending:
@@ -218,6 +222,11 @@ struct AnnotationSheet: View {
                     .accessibilityIdentifier("annotations.remove.\(row.number)")
                 }
             }
+            .background(GeometryReader { geometry in
+                Color.clear
+                    .onAppear { rowHeights[row.number] = geometry.size.height }
+                    .onChange(of: geometry.size.height) { _, height in rowHeights[row.number] = height }
+            })
         }
     }
 

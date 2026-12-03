@@ -161,9 +161,11 @@ struct MarkdownShowAllButton: View {
 
     @State private var isShown = false
     @Environment(\.markdownAddNote) private var addNote
+    @Environment(\.markdownMessageID) private var messageID
 
     var body: some View {
         Button("Show all") { isShown = true }
+            .onChange(of: MarkdownShowAllRequest.shared.jump?.token, initial: true) { openForJump() }
             .font(.callout)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -191,5 +193,13 @@ struct MarkdownShowAllButton: View {
                         }
                 }
             }
+    }
+
+    /// Opens on a jump to a passage of this block.
+    private func openForJump() {
+        guard let jump = MarkdownShowAllRequest.shared.jump, jump.messageID == messageID,
+              let index = text.blockIndex, jump.blockIndex == Int(index) else { return }
+        MarkdownShowAllRequest.shared.jump = nil
+        isShown = true
     }
 }

@@ -236,6 +236,14 @@ struct MarkdownAnnotationBadge: Equatable {
     }
 }
 
+/// A jump to a passage beyond what the transcript draws of its block: the block's
+/// Show all sheet opens on it.
+@MainActor @Observable
+final class MarkdownShowAllRequest {
+    static let shared = MarkdownShowAllRequest()
+    var jump: MarkdownJump?
+}
+
 /// A request to bring an annotated passage into view; a new token asks again.
 struct MarkdownJump: Equatable {
     var messageID: String
@@ -357,15 +365,25 @@ final class MarkdownTextView: UITextView {
     var highlightBounds: CGRect? { highlightLayer.path?.boundingBoxOfPath }
     var emphasisBounds: CGRect? { emphasisLayer.path?.boundingBoxOfPath }
 
-    /// Brings a passage to the middle of the scroll view the text is drawn in.
+    /// Brings a passage into view: in this text, when it scrolls; across any wide block
+    /// it is drawn in, such as a code block or a table; and to the middle of the
+    /// outermost scroll view, the transcript.
     func reveal(_ range: NSRange) {
-        var outer: UIScrollView?
+        if isScrollEnabled {
+            scrollRangeToVisible(range)
+            return
+        }
+        var scrolls: [UIScrollView] = []
         var view = superview
         while let current = view {
-            if let scroll = current as? UIScrollView { outer = scroll }
+            if let scroll = current as? UIScrollView { scrolls.append(scroll) }
             view = current.superview
         }
-        guard let scroll = outer else { return }
+        func isWide(_ scroll: UIScrollView) -> Bool { scroll.contentSize.width > scroll.bounds.width + 0.5 }
+        for wide in scrolls where isWide(wide) {
+            wide.scrollRectToVisible(convert(rect(of: range), to: wide).insetBy(dx: -12, dy: 0), animated: false)
+        }
+        guard let scroll = scrolls.last(where: { !isWide($0) }) else { return }
         let passage = convert(rect(of: range), to: scroll)
         let top = -scroll.adjustedContentInset.top
         let bottom = max(top, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
@@ -627,9 +645,14 @@ struct SelectableTextBlock: UIViewRepresentable {
         if let jump, jump.token != coordinator.jumped, jump.messageID == messageID,
            let index = text.blockIndex, jump.blockIndex == Int(index) {
             coordinator.jumped = jump.token
-            let range = NSIntersectionRange(jump.range, NSRange(location: 0, length: length))
-            // After the transcript has brought the message's row in.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak view] in view?.reveal(range) }
+            if whole != nil, NSMaxRange(jump.range) > length {
+                // Past what the transcript draws of the block: its Show all sheet has it.
+                MarkdownShowAllRequest.shared.jump = jump
+            } else {
+                let range = NSIntersectionRange(jump.range, NSRange(location: 0, length: length))
+                // After the transcript has brought the message's row in.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak view] in view?.reveal(range) }
+            }
         }
         if assigns { view.setNeedsLayout() }
         let isHeading: Bool

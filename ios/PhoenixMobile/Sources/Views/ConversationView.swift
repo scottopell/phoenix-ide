@@ -10,6 +10,7 @@ struct ConversationView: View {
     @State private var readCursor = ReadCursor()
     @State private var showsNotes = false
     @State private var jump: MarkdownJump?
+    @State private var pendingJump: MarkdownJump?
     /// Notes whose passages are set apart: in the sheet, and after a jump while the chip
     /// has focus.
     @State private var emphasized: Set<Int> = []
@@ -78,7 +79,8 @@ struct ConversationView: View {
     private func jumpToPassage(_ anchor: DraftTextAnchor, number: Int) -> Bool {
         guard session.findsPassage(anchor) else { return false }
         session.revealPassage(anchor)
-        jump = MarkdownJump(
+        // Once the sheet has closed: a Show all sheet may have to open for it.
+        pendingJump = MarkdownJump(
             messageID: anchor.message_id, blockIndex: anchor.block_index,
             range: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
         emphasized = [number]
@@ -89,7 +91,11 @@ struct ConversationView: View {
     /// Focus goes to the chip, or to the composer when no notes are left; the
     /// transcript is not moved.
     private func notesClosed() {
-        let jumped = jump != nil && !emphasized.isEmpty
+        let jumped = pendingJump != nil
+        if let pendingJump {
+            jump = pendingJump
+            self.pendingJump = nil
+        }
         if noteCount > 0 {
             if !jumped { emphasized = [] }
             DispatchQueue.main.async { chipFocused = true }
