@@ -18,3 +18,9 @@ The durable composer draft (42003) and the selectable Markdown layer (04008).
 
 ## Physical device checks (user)
 Selection handles and edit menu; dock and sheet with the keyboard and in landscape; airplane-mode queue and drain; largest Dynamic Type; VoiceOver Add note action.
+
+## Leaves (one PR each)
+- (a) Model, formatter and send: annotations and the unfinished note on `ComposerDraft` with stable numbers, `AnnotationFormat` (the web formatter's port, checked against `ios/PhoenixMobile/Tests/Fixtures/annotation-format-vectors.json`, which the web formatter produced), and `sendDraft` sending text and notes as one queue entry. No UI.
+- (b) Add note: the edit-menu item on finalized agent text blocks, the anchor (block index, UTF-16 range, quotation), the accessibility action, and the dock above the composer.
+- (c) Highlights and number markers in the Markdown text views.
+- (d) The chip and sheet: list, open with editable note, jump, remove, placeholders, focus, read-only while sending or when chat is not accepted.

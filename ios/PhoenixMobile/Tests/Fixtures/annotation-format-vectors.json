@@ -1,0 +1,99 @@
+[
+  {
+    "name": "text only",
+    "text": "Please look again.",
+    "annotations": [],
+    "expected": "Please look again."
+  },
+  {
+    "name": "one note with text",
+    "text": "Thanks, two things:",
+    "annotations": [
+      {
+        "number": 1,
+        "message_id": "m-agent-7",
+        "sequence_id": 12,
+        "quotation": "The deploy runs at noon.",
+        "note": "Make it 6 pm."
+      }
+    ],
+    "expected": "Thanks, two things:\n\nRegarding message #12 (m-agent-7):\n\n```text\nThe deploy runs at noon.\n```\n\nMake it 6 pm."
+  },
+  {
+    "name": "notes without text",
+    "text": "",
+    "annotations": [
+      {
+        "number": 1,
+        "message_id": "m-1",
+        "sequence_id": 3,
+        "quotation": "first passage",
+        "note": "first note"
+      },
+      {
+        "number": 2,
+        "message_id": "m-2",
+        "sequence_id": 5,
+        "quotation": "second passage",
+        "note": "second note"
+      }
+    ],
+    "expected": "Regarding message #3 (m-1):\n\n```text\nfirst passage\n```\n\nfirst note\n\nRegarding message #5 (m-2):\n\n```text\nsecond passage\n```\n\nsecond note"
+  },
+  {
+    "name": "whitespace is trimmed from the draft text only",
+    "text": "  \n  leading and trailing  \n ",
+    "annotations": [
+      {
+        "number": 1,
+        "message_id": "m-1",
+        "sequence_id": 1,
+        "quotation": "  spaced quote  ",
+        "note": "  spaced note  "
+      }
+    ],
+    "expected": "leading and trailing\n\nRegarding message #1 (m-1):\n\n```text\n  spaced quote  \n```\n\n  spaced note  "
+  },
+  {
+    "name": "a backtick run in the quotation lengthens the fence",
+    "text": "Code:",
+    "annotations": [
+      {
+        "number": 1,
+        "message_id": "m-1",
+        "sequence_id": 9,
+        "quotation": "use ```swift fences``` and `inline`",
+        "note": "why four?"
+      }
+    ],
+    "expected": "Code:\n\nRegarding message #9 (m-1):\n\n````text\nuse ```swift fences``` and `inline`\n````\n\nwhy four?"
+  },
+  {
+    "name": "a single backtick keeps the shortest fence",
+    "text": "",
+    "annotations": [
+      {
+        "number": 1,
+        "message_id": "m-1",
+        "sequence_id": 2,
+        "quotation": "call `run()` first",
+        "note": "ok"
+      }
+    ],
+    "expected": "Regarding message #2 (m-1):\n\n```text\ncall `run()` first\n```\n\nok"
+  },
+  {
+    "name": "Markdown in the quotation is isolated",
+    "text": "See:",
+    "annotations": [
+      {
+        "number": 3,
+        "message_id": "m-9",
+        "sequence_id": 40,
+        "quotation": "# Heading\n- item *one*\n\n| a | b |",
+        "note": "**bold** note\nsecond line"
+      }
+    ],
+    "expected": "See:\n\nRegarding message #40 (m-9):\n\n```text\n# Heading\n- item *one*\n\n| a | b |\n```\n\n**bold** note\nsecond line"
+  }
+]

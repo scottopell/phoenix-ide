@@ -127,7 +127,7 @@ struct ComposerView: View {
             && !isSubmitting
             && draft.submission == nil
             && (!draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !draft.images.isEmpty)
+                || !draft.images.isEmpty || !draft.annotations.isEmpty)
     }
 
     private var durabilityNote: String? {
