@@ -615,6 +615,24 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         return condition()
     }
 
+    /// The keyboard coming up while the reply is followed keeps its end in view.
+    func testTheKeyboardComingUpKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        XCTAssertLessThan(abs(atTail), 80, "followed")
+        element("fixture.follow.field").tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
+        if !followed { attachScreenshot(named: "keyboard-not-followed") }
+        XCTAssertTrue(followed, "followed above the keyboard: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
+        XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
     /// With a queue taller than half the view, the reply's end is followed above it. A
     /// reader who drags down into the queue reads it, and is not pulled back. (The queue
     /// itself drifts down as the reply grows above it: tasks/42014.)
