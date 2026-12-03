@@ -58,16 +58,6 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path))
     }
 
-    func testSendingClearsOnlyWhatWasSent() {
-        let draft = ComposerDraft(rowId: "a")
-        draft.text = "sent"
-        draft.images = [image]
-        draft.text = "typed after"
-        draft.clear(sentText: "sent", sentImages: [image])
-        XCTAssertEqual(draft.text, "typed after")
-        XCTAssertEqual(draft.images, [])
-    }
-
     func testAnUnreadableDraftIsStoodInForAndNeverWritten() async throws {
         try FileManager.default.createDirectory(
             at: file("a").deletingLastPathComponent(), withIntermediateDirectories: true)

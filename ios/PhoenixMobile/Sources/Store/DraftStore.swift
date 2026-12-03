@@ -124,6 +124,7 @@ final class ComposerDraft {
         case .value(let draft):
             stored = draft
             durability = .saved
+            if draft.submission != nil { submissionStage = .recovering }
         case .incompatible, .unreadable:
             Self.standIns.insert(rowId)
             stored = StoredDraft()
@@ -131,12 +132,109 @@ final class ComposerDraft {
         }
     }
 
-    /// Empties what was handed to the queue, keeping what changed since.
-    func clear(sentText: String, sentImages: [ImagePayload]) {
+    // MARK: - Submission (ios_draft.allium, handoff to the queue)
+
+    /// Where a send's handoff stands. Not stored: a submission loaded from disk
+    /// starts as `recovering`.
+    @ObservationIgnored private(set) var submissionStage: DraftSubmission.Stage?
+
+    var submission: DraftSubmission? { stored.submission }
+
+    /// A submission the stored draft could not keep, held for this process only.
+    var submissionIsMemoryOnly: Bool { durability == .standIn }
+
+    enum RecordResult: Equatable {
+        case recorded
+        case failed
+    }
+
+    /// Moves the draft's text, images and annotations into a submission under
+    /// `localId`, with one save of the whole draft. A stood-in draft records in
+    /// memory at once. A failed save returns the contents to the draft.
+    func recordSubmission(localId: String) async -> RecordResult {
+        guard stored.submission == nil else { return .failed }
+        pendingSave?.cancel()
+        pendingSave = nil
+        var next = stored
+        next.submission = DraftSubmission(
+            local_id: localId, text: next.text, images: next.images,
+            annotations: next.annotations.sorted { $0.number < $1.number }, stage: .recording)
+        next.text = ""
+        next.images = []
+        next.annotations = []
+        stored = next
+        submissionStage = .recording
+        if durability == .standIn { return .recorded }
+        if await writeNow() { return .recorded }
+        returnSubmission()
+        return .failed
+    }
+
+    /// Puts a submission's contents back in front of what the draft holds now.
+    func returnSubmission() {
+        guard let submission = stored.submission else { return }
+        submissionStage = nil
         change {
-            if $0.text == sentText { $0.text = "" }
-            if $0.images == sentImages { $0.images = [] }
+            $0.submission = nil
+            $0.text = Self.joined(submission.text, $0.text)
+            $0.images = submission.images + $0.images
+            $0.annotations = submission.annotations + $0.annotations
         }
+    }
+
+    func markSubmission(_ stage: DraftSubmission.Stage) {
+        guard stored.submission != nil else { return }
+        submissionStage = stage
+    }
+
+    /// Removes the submission once its queue entry is durable; true when that
+    /// removal reached the disk (or the submission was memory-only).
+    func clearSubmission() async -> Bool {
+        guard stored.submission != nil else { return true }
+        submissionStage = .clearing
+        stored.submission = nil
+        if durability == .standIn {
+            submissionStage = nil
+            return true
+        }
+        pendingSave?.cancel()
+        pendingSave = nil
+        if await writeNow() {
+            submissionStage = nil
+            return true
+        }
+        return false
+    }
+
+    /// Writes the draft as it is now and reports whether this revision, or a
+    /// newer one, reached the disk.
+    private func writeNow() async -> Bool {
+        while true {
+            dirty = false
+            let revision = writer.reserveRevision()
+            let snapshot = stored
+            let receipt = snapshot.isEmpty
+                ? await writer.removeReceipt(revision: revision)
+                : await writer.saveReceipt(snapshot, revision: revision)
+            switch receipt {
+            case .written:
+                if !dirty { durability = .saved }
+                return true
+            case .failed:
+                durability = .unsaved
+                dirty = true
+                return false
+            case .superseded:
+                continue
+            }
+        }
+    }
+
+    private static func joined(_ first: String, _ second: String) -> String {
+        let blank = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if blank(first) { return second }
+        if blank(second) { return first }
+        return first + "\n\n" + second
     }
 
     /// Saves a pending change now: the conversation closes, the app leaves the
@@ -165,22 +263,8 @@ final class ComposerDraft {
 
     private func save() async {
         guard dirty, durability != .standIn else { return }
-        dirty = false
-        let revision = writer.reserveRevision()
-        let snapshot = stored
-        let receipt = snapshot.isEmpty
-            ? await writer.removeReceipt(revision: revision)
-            : await writer.saveReceipt(snapshot, revision: revision)
-        switch receipt {
-        case .written:
-            if !dirty { durability = .saved }
-        case .superseded:
-            break
-        case .failed:
-            // Kept in memory, and tried again with the next change.
-            durability = .unsaved
-            dirty = true
-        }
+        // Kept in memory on failure, and tried again with the next change.
+        _ = await writeNow()
     }
 
     func standInForTesting() { Self.standIns.insert(rowId) }

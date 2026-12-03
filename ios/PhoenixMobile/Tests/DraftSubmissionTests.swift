@@ -1,0 +1,180 @@
+import XCTest
+
+@testable import PhoenixMobile
+
+/// REQ-IOS-026, ios_draft.allium "handoff to the queue" and "relaunch": a send
+/// leaves its words in the draft or in the queue, never in both or neither.
+@MainActor
+final class DraftSubmissionTests: XCTestCase {
+    private var previousDirectory: URL!
+
+    override func setUp() async throws {
+        previousDirectory = DiskStore.baseDirectory
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-submission-\(UUID().uuidString)")
+        ComposerDraft.forgetStandInsForTesting()
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: DiskStore.baseDirectory)
+        DiskStore.baseDirectory = previousDirectory
+        ComposerDraft.forgetStandInsForTesting()
+    }
+
+    /// A session that never received the conversation, so nothing drains by itself.
+    private func bare(_ row: String = "row") -> ConversationSession {
+        ConversationSession(
+            conversationId: row,
+            api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+            connectivity: ConnectivityMonitor())
+    }
+
+    /// An idle conversation, which accepts chat.
+    private func session(_ row: String = "row") -> ConversationSession {
+        let session = ConversationSession(
+            conversationId: row,
+            api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+            connectivity: ConnectivityMonitor())
+        let conversation = try! JSONDecoder().decode(
+            Conversation.self, from: Data(#"{"id":"\#(row)","slug":"test","state":{"type":"idle"}}"#.utf8))
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: [], agentWorking: false,
+            presentationMode: "idle", lastSequenceId: 0,
+            pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
+        return session
+    }
+
+    private func file(_ name: String) -> URL {
+        DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+            .appendingPathComponent(name + ".json")
+    }
+
+    private func storedDraft(_ row: String = "row") -> StoredDraft? {
+        DiskStore.loadVersioned(StoredDraft.self, name: ComposerDraft.fileName(rowId: row), version: ComposerDraft.version)
+    }
+
+    private func storedOutbox(_ row: String = "row") -> [OutboxEntry] {
+        DiskStore.loadVersioned([OutboxEntry].self, name: "outbox-\(row)", version: Outbox.schemaVersion) ?? []
+    }
+
+    func testASendMovesTheWordsIntoTheQueueAndOutOfTheDraft() async {
+        let session = session()
+        XCTAssertTrue(session.acceptsChatMessage)
+        session.draft.text = "  hello  "
+        let sent = await session.sendDraft()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(storedOutbox().map(\.text), ["hello"])
+        XCTAssertEqual(session.draft.text, "")
+        XCTAssertNil(session.draft.submission)
+        XCTAssertNil(storedDraft(), "the emptied draft leaves no file")
+    }
+
+    func testAFailedRecordReturnsTheWordsAndQueuesNothing() async throws {
+        let session = session()
+        session.draft.text = "keep me"
+        // A directory where the draft's file belongs makes its write fail.
+        try FileManager.default.createDirectory(at: file(ComposerDraft.fileName(rowId: "row")), withIntermediateDirectories: true)
+        let sent = await session.sendDraft()
+        XCTAssertFalse(sent)
+        XCTAssertEqual(session.draft.text, "keep me")
+        XCTAssertNil(session.draft.submission)
+        XCTAssertTrue(session.outbox.entries.isEmpty)
+        XCTAssertNotNil(session.lastErrorToast)
+    }
+
+    func testAnUnreadableOutboxRefusesTheSend() async throws {
+        try FileManager.default.createDirectory(
+            at: file("outbox-row").deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: file("outbox-row"))
+        let session = session()
+        session.draft.text = "keep me"
+        let sent = await session.sendDraft()
+        XCTAssertFalse(sent)
+        XCTAssertEqual(session.draft.text, "keep me")
+        XCTAssertNil(session.draft.submission)
+        XCTAssertNotNil(session.lastErrorToast)
+    }
+
+    func testAStoodInDraftStillSendsDurably() async throws {
+        try FileManager.default.createDirectory(
+            at: file("draft-row").deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: file("draft-row"))
+        let session = session()
+        XCTAssertEqual(session.draft.durability, .standIn)
+        session.draft.text = "from memory"
+        let sent = await session.sendDraft()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(storedOutbox().map(\.text), ["from memory"])
+        XCTAssertNil(session.draft.submission)
+        XCTAssertEqual(try Data(contentsOf: file("draft-row")), Data("not json".utf8))
+    }
+
+    /// A relaunch after the entry was written but before the draft was cleared.
+    func testARecordedSubmissionAlreadyQueuedIsClearedAfterRelaunch() async {
+        let first = bare()
+        first.draft.text = "sent before the crash"
+        let r1 = await first.draft.recordSubmission(localId: "l1")
+        XCTAssertEqual(r1, .recorded)
+        let queued = await first.outbox.enqueueDurably(localId: "l1", text: "sent before the crash", images: [])
+        XCTAssertTrue(queued)
+        XCTAssertNotNil(storedDraft()?.submission, "the crash: the draft still holds it")
+
+        let relaunched = bare()
+        XCTAssertEqual(relaunched.draft.submissionStage, .recovering)
+        await relaunched.advanceSubmissionForTesting()
+        XCTAssertNil(relaunched.draft.submission)
+        XCTAssertEqual(relaunched.draft.text, "", "not back in the draft: it is in the queue")
+        XCTAssertNil(storedDraft()?.submission)
+        XCTAssertEqual(storedOutbox().map(\.localId), ["l1"])
+    }
+
+    /// A relaunch after the submission was recorded but before its entry was written.
+    func testARecordedSubmissionNeverQueuedReturnsToTheDraftAfterRelaunch() async {
+        let first = bare()
+        first.draft.text = "recorded only"
+        let r2 = await first.draft.recordSubmission(localId: "l1")
+        XCTAssertEqual(r2, .recorded)
+
+        let relaunched = bare()
+        relaunched.draft.text += ""
+        await relaunched.advanceSubmissionForTesting()
+        XCTAssertNil(relaunched.draft.submission)
+        XCTAssertEqual(relaunched.draft.text, "recorded only")
+        XCTAssertTrue(storedOutbox().isEmpty)
+        await relaunched.draft.saveNow()
+        XCTAssertEqual(storedDraft()?.text, "recorded only")
+    }
+
+    func testARecoveryWaitsForAReadableOutbox() async throws {
+        let first = bare()
+        first.draft.text = "held"
+        let r3 = await first.draft.recordSubmission(localId: "l1")
+        XCTAssertEqual(r3, .recorded)
+        try Data("not json".utf8).write(to: file("outbox-row"))
+
+        let relaunched = bare()
+        await relaunched.advanceSubmissionForTesting()
+        XCTAssertEqual(relaunched.draft.submission?.local_id, "l1", "held, not returned or cleared")
+        XCTAssertEqual(relaunched.draft.submissionStage, .recovering)
+    }
+
+    func testWordsTypedWhileASubmissionReturnsComeAfterIt() async {
+        let draft = ComposerDraft(rowId: "row")
+        draft.text = "first"
+        let r4 = await draft.recordSubmission(localId: "l1")
+        XCTAssertEqual(r4, .recorded)
+        draft.text = "second"
+        draft.returnSubmission()
+        XCTAssertEqual(draft.text, "first\n\nsecond")
+    }
+
+    func testAnEnqueueThatIsNotWrittenSaysSo() async throws {
+        let session = session()
+        try FileManager.default.createDirectory(
+            at: file("outbox-row").deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: file("outbox-row"), withIntermediateDirectories: true)
+        let entry = await session.outbox.enqueue(text: "memory only")
+        XCTAssertNil(entry)
+        XCTAssertEqual(session.outbox.entries.count, 1, "kept in memory")
+    }
+}

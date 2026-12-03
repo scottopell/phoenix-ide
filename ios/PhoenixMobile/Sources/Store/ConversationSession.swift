@@ -411,19 +411,82 @@ final class ConversationSession {
     /// failed. Images ride the same outbox path as text — same durability,
     /// same idempotent delivery.
     @discardableResult
-    func send(text: String, images: [ImagePayload] = []) async -> Bool {
-        guard !isHardDeleted else { return false }
-        guard ClientOperation.chat.policy == .outboxed else { return false }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!trimmed.isEmpty || !images.isEmpty), acceptsChatMessage else {
+    /// Hands the composer draft to the queue (ios_draft.allium): its contents
+    /// become a recorded submission first, so a crash at any point leaves them
+    /// either in the draft or in the queue, never in both or neither. False when
+    /// the send was refused; the contents are then back in the draft.
+    func sendDraft() async -> Bool {
+        guard !isHardDeleted, ClientOperation.chat.policy == .outboxed, acceptsChatMessage else { return false }
+        let draft = self.draft
+        guard draft.submission == nil else { return false }
+        guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.images.isEmpty
+        else { return false }
+        guard outbox.isReadable else {
+            lastErrorToast = "Queued messages here can't be read, so this can't be sent. Your draft is kept."
             return false
         }
-        guard await outbox.enqueue(text: trimmed, images: images) != nil else {
-            lastErrorToast = "Message could not be saved on this device. Free storage and try again."
+        let localId = UUID().uuidString.lowercased()
+        guard await draft.recordSubmission(localId: localId) == .recorded else {
+            lastErrorToast = "Your draft could not be saved before sending. Free storage and try again."
             return false
         }
+        guard acceptsChatMessage else {
+            draft.returnSubmission()
+            await draft.saveNow()
+            return false
+        }
+        await advanceSubmission()
         drainOutbox()
         return true
+    }
+
+    /// Moves the draft's submission on as far as it can go: into the queue,
+    /// written; then out of the draft, written. A submission loaded from disk is
+    /// first matched against the stored queue. Runs on every delivery trigger.
+    private func advanceSubmission() async {
+        let draft = self.draft
+        guard let submission = draft.submission else { return }
+        if draft.submissionStage == .recovering {
+            guard outbox.isReadable else { return }
+            if outbox.persistedContainsVisible(submission.local_id) {
+                draft.markSubmission(.clearing)
+            } else if outbox.containsVisible(submission.local_id) {
+                draft.markSubmission(.queued)
+            } else {
+                // Never became durable: delivery waits for the clear, so nothing
+                // was posted. The words go back to the draft.
+                draft.returnSubmission()
+                await draft.saveNow()
+                return
+            }
+        }
+        if draft.submissionStage == .recording || draft.submissionStage == .queued {
+            draft.markSubmission(.queued)
+            let durable = await outbox.enqueueDurably(
+                localId: submission.local_id,
+                text: submission.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                images: submission.images)
+            guard durable else {
+                lastErrorToast = "Message is not yet saved on this device. It will be retried."
+                return
+            }
+            if draft.submissionIsMemoryOnly {
+                _ = await draft.clearSubmission()
+                return
+            }
+            draft.markSubmission(.clearing)
+        }
+        if draft.submissionStage == .clearing {
+            _ = await draft.clearSubmission()
+        }
+    }
+
+    func advanceSubmissionForTesting() async { await advanceSubmission() }
+
+    /// The local id of a queue entry that must not be posted yet: its draft
+    /// still holds the submission it came from.
+    private var heldSubmissionId: String? {
+        draft.submission?.local_id
     }
 
     func retryEntry(_ localId: String) {
@@ -465,12 +528,17 @@ final class ConversationSession {
             // while a drain is already running is picked up by this pass
             // instead of waiting for the next trigger.
             while !Task.isCancelled {
+                // A send's handoff from the draft is finished first; its entry
+                // is not posted until the draft no longer holds it.
+                await advanceSubmission()
+                guard !Task.isCancelled else { return }
                 // Never POST an entry whose durable copy is missing. This
                 // retries the persistence point on every delivery trigger.
                 guard await outbox.prepareForDelivery(), !Task.isCancelled else { return }
+                let held = heldSubmissionId
                 let sendable = outbox.entries.filter {
                     $0.status == .pending && !$0.acceptedByServer
-                        && !inFlight.contains($0.localId)
+                        && !inFlight.contains($0.localId) && $0.localId != held
                 }
                 guard let entry = sendable.first else { return }
                 inFlight.insert(entry.localId)

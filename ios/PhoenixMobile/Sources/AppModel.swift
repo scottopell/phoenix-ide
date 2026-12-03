@@ -2006,16 +2006,29 @@ final class AppModel {
     /// stream; they exist to drain (their outbox reconciles on next open).
     private func drainPersistedOutboxes() {
         guard let api else { return }
+        var rows: [String] = []
         for name in DiskStore.names(withPrefix: "outbox-") {
             let conversationId = String(name.dropFirst("outbox-".count))
-            guard !conversationId.isEmpty, sessions[conversationId] == nil else {
-                // Open sessions already drain via their own triggers.
-                continue
-            }
             guard let entries = DiskStore.loadVersioned(
                 [OutboxEntry].self, name: name, version: Outbox.schemaVersion),
                   entries.contains(where: { $0.status == .pending && !$0.acceptedByServer })
             else { continue }
+            rows.append(conversationId)
+        }
+        // A send whose handoff a relaunch interrupted is finished, or its words
+        // returned to the draft, whatever the outbox holds.
+        for name in DiskStore.names(withPrefix: "draft-") {
+            let conversationId = String(name.dropFirst("draft-".count))
+            guard DiskStore.loadVersioned(StoredDraft.self, name: name, version: ComposerDraft.version)?
+                .submission != nil
+            else { continue }
+            rows.append(conversationId)
+        }
+        for conversationId in Set(rows) {
+            guard !conversationId.isEmpty, sessions[conversationId] == nil else {
+                // Open sessions already drain via their own triggers.
+                continue
+            }
             let drainSession: ConversationSession
             if let existing = drainSessions[conversationId] {
                 drainSession = existing

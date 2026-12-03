@@ -125,6 +125,7 @@ struct ComposerView: View {
         session.acceptsChatMessage
             && !isLoadingAttachments
             && !isSubmitting
+            && draft.submission == nil
             && (!draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !draft.images.isEmpty)
     }
@@ -176,18 +177,10 @@ struct ComposerView: View {
 
     private func send() {
         guard canSend else { return }
-        let draft = draft
-        let text = draft.text
-        let images = draft.images
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
-            await draft.saveNow()
-            if await session.send(text: text, images: images) {
-                draft.clear(sentText: text, sentImages: images)
-                await draft.saveNow()
-                attachmentError = nil
-            }
+            if await session.sendDraft() { attachmentError = nil }
         }
     }
 
