@@ -77,6 +77,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [351](351_ios-queue-latch-stays-view-state.md) | The iOS queue latch stays view state, outside the follow state | Accepted | REQ-IOS-028 |
 | [352](352_federation-threat-model-hardening.md) | Federation requires an owner password, bundles define the peer, and peer-facing output is narrowed | Accepted; partially supersedes 092 | REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028 |
 | [353](353_child-transcripts-can-hold-several-bounded-runs.md) | Child transcripts can hold several bounded runs | Accepted | REQ-SA-003/004/010/012, REQ-BED-008/026 |
+| [354](354_codex-responses-lite-keeps-parallel-tool-calls-false.md) | Codex Responses Lite keeps parallel tool calls false | Accepted | Allium `CodexResponsesLitePrefixTranslated` |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |

@@ -524,6 +524,9 @@ rule CodexResponsesLitePrefixTranslated {
         -- instructions and tools are absent. The request retains store=false
         -- and prompt_cache_key. Direct-platform requests and pre-GPT-5.6 Codex
         -- requests retain the platform-shaped translation.
+        -- parallel_tool_calls is false because the provider rejects any
+        -- Lite create carrying true (HTTP 400 on WebSocket and HTTP/SSE);
+        -- see specs/adrs/354_codex-responses-lite-keeps-parallel-tool-calls-false.md.
         -- The Lite request composes OpenAI's `reasoning` object from the
         -- effective effort and the fixed context value: `{ effort, context }`
         -- with context `all_turns`. That full object participates in the
