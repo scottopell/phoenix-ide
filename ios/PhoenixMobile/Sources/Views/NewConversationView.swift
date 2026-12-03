@@ -28,6 +28,12 @@ struct NewConversationView: View {
     @State private var isLoadingImages = false
     /// The old attempt's text while it is in the form as it was.
     @State private var oldText: String?
+    /// The draft's model, chosen once the server's models are loaded.
+    @State private var draftModel: String?
+    /// Whether what is typed is kept: once the form has been filled from what was
+    /// stored, and not after the chat is published.
+    @State private var keepsDraft = false
+    @State private var draftSave: Task<Void, Never>?
 
     /// An attempt an earlier version saved, for an endpoint this one does not use.
     private static let oldAttemptStoreName = "pending-conversation-creation"
@@ -64,7 +70,9 @@ struct NewConversationView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let creation { CreationSection(creation: creation, api: model.api, onEdit: edit) }
+                if let creation {
+                    CreationSection(creation: creation, api: model.api, onEdit: edit, onDiscarded: discarded)
+                }
                 Section("Working directory") {
                     HStack(spacing: 6) {
                         cwdIndicator
@@ -221,8 +229,12 @@ struct NewConversationView: View {
             .onChange(of: cwd) { _, newValue in
                 scheduleValidation(newValue)
             }
+            .onChange(of: draft) { scheduleDraftSave() }
             .onAppear { creation?.formIsClosed = false }
-            .onDisappear { creation?.formIsClosed = true }
+            .onDisappear {
+                creation?.formIsClosed = true
+                saveDraft()
+            }
             .task {
                 restore()
                 if !cwd.isEmpty { scheduleValidation(cwd) }
@@ -286,6 +298,36 @@ struct NewConversationView: View {
         }
     }
 
+    private var draft: NewChatDraft {
+        NewChatDraft(cwd: cwd, text: firstMessage, model: selectedModel, effort: effort)
+    }
+
+    /// Kept a moment after the last change, and when the form closes. While a request
+    /// is saved, the request holds it instead.
+    private func scheduleDraftSave() {
+        guard keepsDraft, !isPending else { return }
+        draftSave?.cancel()
+        draftSave = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            saveDraft()
+        }
+    }
+
+    private func saveDraft() {
+        guard keepsDraft, !isPending else { return }
+        draftSave?.cancel()
+        NewChatDraft.save(draft, server: model.serverURLString)
+    }
+
+    /// The user discarded the chat: its draft goes with it.
+    private func discarded() {
+        draftSave?.cancel()
+        firstMessage = ""
+        images = []
+        NewChatDraft.clear(server: model.serverURLString)
+    }
+
     private func create() {
         guard let creation, let selectedModel else { return }
         let request = Self.request(
@@ -314,6 +356,9 @@ struct NewConversationView: View {
             // so cancels it.
             if creation.formIsClosed { return }
             if case .published(let row) = creation.state {
+                keepsDraft = false
+                draftSave?.cancel()
+                NewChatDraft.clear(server: model.serverURLString)
                 model.pendingOpenConversationId = row
                 dismiss()
                 // Not in this task: it ends with the sheet, and with what it waited for.
@@ -365,7 +410,13 @@ struct NewConversationView: View {
             cwd = old.cwd
             firstMessage = old.text
             errorText = "An earlier chat may have been created. Check the list before you send this again."
+        } else if let saved = NewChatDraft.load(server: model.serverURLString) {
+            if !saved.cwd.isEmpty { cwd = saved.cwd }
+            firstMessage = saved.text
+            effort = saved.effort
+            draftModel = saved.model
         }
+        keepsDraft = true
     }
 
     private func loadModels() async {
@@ -381,7 +432,7 @@ struct NewConversationView: View {
             serverDefaultModel = models.default.flatMap {
                 models.modelIDs.contains($0) ? $0 : nil
             }
-            let wanted = creation?.record?.request.model
+            let wanted = creation?.record?.request.model ?? draftModel
             selectedModel = wanted.flatMap { models.modelIDs.contains($0) ? $0 : nil }
                 ?? serverDefaultModel ?? models.modelIDs.first
         } catch {
@@ -397,6 +448,7 @@ private struct CreationSection: View {
     let creation: ConversationCreation
     let api: PhoenixAPI?
     let onEdit: (CreationRequest) -> Void
+    let onDiscarded: () -> Void
 
     var body: some View {
         switch creation.state {
@@ -433,7 +485,10 @@ private struct CreationSection: View {
     @ViewBuilder private var discard: some View {
         if creation.canDiscard, let api {
             Button(creation.isDiscarding ? "Discarding…" : "Discard", role: .destructive) {
-                Task { await creation.discard(api) }
+                Task {
+                    await creation.discard(api)
+                    if creation.record == nil { onDiscarded() }
+                }
             }
             .disabled(creation.isDiscarding)
         }
