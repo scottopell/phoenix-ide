@@ -647,6 +647,11 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         dragBack(transcript, by: 150)
         let read = queued.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "still in the queue")
+        let name = read?.label ?? ""
+        let place = read?.frame.minY ?? 0
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let again = queued.matching(NSPredicate(format: "label == %@", name)).firstMatch
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "left where it was let go")
         XCTAssertFalse(reply.exists && reply.isHittable, "not taken to the reply")
         element("fixture.follow.arrive").tap()
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
