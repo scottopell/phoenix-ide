@@ -601,7 +601,7 @@ private struct ProductHistoryView: View {
             isOnline: model.connectivity.isOnline)
         ) {
             if cached == nil {
-                cached = model.cachedProductHistory(productConversationId: productConversationId)
+                cached = model.shownCachedProductHistory(productConversationId: productConversationId)
             }
             error = nil
             if !model.connectivity.isOnline {

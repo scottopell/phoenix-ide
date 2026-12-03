@@ -844,6 +844,23 @@ final class AppModel {
             latestTranscriptRowId: latestTranscriptRowId)
     }
 
+    /// A cached Product History, as it is shown: drafts of its rows that have no
+    /// relation take the one it supplies (REQ-IOS-026).
+    func shownCachedProductHistory(productConversationId: String) -> CachedProductHistory? {
+        let cached = cachedProductHistory(productConversationId: productConversationId)
+        if let cached { Self.supplyRelations(from: cached, productConversationId: productConversationId, onlyWhereMissing: true) }
+        return cached
+    }
+
+    static func supplyRelations(
+        from history: CachedProductHistory, productConversationId: String, onlyWhereMissing: Bool
+    ) {
+        ComposerDraft.supply(
+            Dictionary(history.snapshot.segments.map { ($0.transcript_row_id, productConversationId) },
+                       uniquingKeysWith: { first, _ in first }),
+            source: .productHistory, onlyWhereMissing: onlyWhereMissing)
+    }
+
     func cachedProductHistory(productConversationId: String) -> CachedProductHistory? {
         ProductHistorySnapshotStore.load(productConversationId: productConversationId)
     }
@@ -864,7 +881,7 @@ final class AppModel {
 
     func loadProductHistory(productConversationId: String) async throws -> CachedProductHistory {
         guard let api, connectivity.isOnline else {
-            if let cached = cachedProductHistory(productConversationId: productConversationId) {
+            if let cached = shownCachedProductHistory(productConversationId: productConversationId) {
                 return cached
             }
             throw APIError.transport(underlying: URLError(.notConnectedToInternet))
@@ -929,9 +946,7 @@ final class AppModel {
             throw ProductHistoryLoadError.staleServerGeneration
         }
         deletedProductHistoryIds.remove(productConversationId)
-        ComposerDraft.supply(
-            Dictionary(snapshot.segments.map { ($0.transcript_row_id, productConversationId) }, uniquingKeysWith: { a, _ in a }),
-            source: .productHistory)
+        Self.supplyRelations(from: cached, productConversationId: productConversationId, onlyWhereMissing: false)
         return cached
     }
 

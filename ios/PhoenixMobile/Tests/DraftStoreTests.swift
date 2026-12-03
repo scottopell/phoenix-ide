@@ -218,4 +218,17 @@ final class DraftStoreTests: XCTestCase {
         ComposerDraft.knownRelation = { _ in nil }
         XCTAssertEqual(ComposerDraft.shared(rowId: "a").relation?.product_conversation_id, "pc-1")
     }
+
+    /// A cached response fills a missing relation and replaces no newer one.
+    func testACachedResponseFillsOnlyMissingRelations() async {
+        let a = ComposerDraft.shared(rowId: "a"), b = ComposerDraft.shared(rowId: "b")
+        a.text = "x"
+        b.text = "y"
+        await a.saveNow()
+        await b.saveNow()
+        ComposerDraft.supply(["a": "pc-new"], source: .list)
+        ComposerDraft.supply(["a": "pc-cached", "b": "pc-cached"], source: .productHistory, onlyWhereMissing: true)
+        XCTAssertEqual(a.relation, DraftRelation(product_conversation_id: "pc-new", source: .list))
+        XCTAssertEqual(b.relation, DraftRelation(product_conversation_id: "pc-cached", source: .productHistory))
+    }
 }

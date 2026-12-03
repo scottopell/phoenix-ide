@@ -215,7 +215,9 @@ final class ComposerDraft {
 
     /// Records the relations a list or Product History supplied, by row, on every
     /// stored or open draft. A row the response does not name keeps what it has.
-    static func supply(_ placed: [String: String], source: DraftRelation.Source) {
+    static func supply(
+        _ placed: [String: String], source: DraftRelation.Source, onlyWhereMissing: Bool = false
+    ) {
         guard !placed.isEmpty else { return }
         let prefix = fileName(rowId: "")
         let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
@@ -223,7 +225,10 @@ final class ComposerDraft {
         let open = live.values.map(\.rowId)
         for rowId in Set(stored + open) {
             guard let identity = placed[rowId] else { continue }
-            shared(rowId: rowId).supply(DraftRelation(product_conversation_id: identity, source: source))
+            let draft = shared(rowId: rowId)
+            // A cached response fills what is missing, and replaces nothing newer.
+            if onlyWhereMissing, draft.stored.relation != nil { continue }
+            draft.supply(DraftRelation(product_conversation_id: identity, source: source))
         }
     }
 
