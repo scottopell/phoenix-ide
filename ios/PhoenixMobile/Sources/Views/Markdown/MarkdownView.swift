@@ -579,6 +579,7 @@ struct MarkdownSummaryRow: View {
 
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.markdownAddNote) private var addNote
+    @Environment(\.markdownAnnotationMarks) private var marks
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The button speaks at most this much of the summary. A longer one is also
@@ -625,6 +626,8 @@ struct MarkdownSummaryRow: View {
                     Button("Add note") { addNote(whole) }
                 }
             }
+            .modifier(SpokenNotes(notes: textHidden ? MarkdownAnnotationMark.drawn(
+                marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string) : []))
             VStack(alignment: .leading, spacing: 0) {
                 SelectableTextBlock(text: shown ?? text, role: role, whole: shown == nil ? nil : text, speaksOnlyLinks: !isLong)
                     .accessibilityHidden(textHidden)
@@ -637,5 +640,19 @@ struct MarkdownSummaryRow: View {
         // The button's own space stands in for the box's padding beside it.
         .padding(.leading, -metrics.space(12))
         .padding(.vertical, -metrics.space(6))
+    }
+}
+
+/// The notes on a passage that a control speaks in the text's place, spoken with it.
+private struct SpokenNotes: ViewModifier {
+    let notes: [MarkdownAnnotationMark]
+
+    func body(content: Content) -> some View {
+        var view = AnyView(content)
+        for note in notes.sorted(by: { $0.number < $1.number }) {
+            view = AnyView(view.accessibilityCustomContent(
+                Text("Note \(note.number)"), Text(note.note), importance: .high))
+        }
+        return view
     }
 }

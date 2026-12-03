@@ -1,3 +1,4 @@
+import Accessibility
 import SwiftUI
 import XCTest
 
@@ -248,5 +249,51 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertEqual(view.highlighted, [])
         XCTAssertEqual(view.badges, [])
         XCTAssertEqual(view.text, "Second paragraph.")
+    }
+
+    /// A short summary is spoken by its disclosure button, which speaks its notes too.
+    func testADisclosureSummarySpokenByItsButtonSpeaksItsNotes() throws {
+        let marks = [MarkdownAnnotationMark(
+            messageID: "m-1", blockIndex: 0, range: NSRange(location: 0, length: 7), number: 5,
+            note: "Which steps?", quotation: "Release")]
+        _ = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("<details><summary>Release steps</summary>\n\nbody\n\n</details>")])])),
+            nil, marks: marks)
+        func elements(_ object: NSObject) -> [NSObject] {
+            let children = (object as? UIView)?.subviews ?? []
+            let own = (object.accessibilityElements as? [NSObject]) ?? []
+            return [object] + (own + children).flatMap { elements($0) }
+        }
+        let button = try XCTUnwrap(elements(try XCTUnwrap(window)).first {
+            $0.isAccessibilityElement && $0.accessibilityLabel == "Release steps"
+        })
+        // SwiftUI's element answers the selector without the Swift protocol.
+        let notes = button.value(forKey: "accessibilityCustomContent") as? [AXCustomContent] ?? []
+        XCTAssertEqual(notes.map { "\($0.label): \($0.value)" }, ["Note 5: Which steps?"])
+    }
+
+    /// In a table cell, room is made for each number in the cell's line, and the cell is
+    /// sized with it: numbers cover no text, inside the cell.
+    func testNumbersInATableCellCoverNoTextAndStayInTheCell() throws {
+        let cell = "Ship the release on Friday at noon after the migration has run on staging"
+        let text = cell as NSString
+        let words = cell.split(separator: " ").map(String.init)
+        let marks = words.enumerated().map { index, word in
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: text.range(of: word), number: index + 1, note: word, quotation: word)
+        }
+        let views = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("| When |\n| --- |\n| \(cell) |")])])),
+            nil, marks: marks)
+        let view = try XCTUnwrap(views.first { $0.text == cell })
+        view.layoutIfNeeded()
+        // Repeated words share their first occurrence's badge.
+        XCTAssertEqual(view.badges.count, Set(marks.map(\.range.location)).count)
+        let used = view.layoutManager.usedRect(for: view.textContainer)
+        XCTAssertLessThanOrEqual(used.maxY + view.textContainerInset.top, view.bounds.height + 0.5, "no line is cut off")
+        let glyphs = glyphRects(view)
+        for frame in view.badgeFrames {
+            XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(frame) inside \(view.bounds)")
+            for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) { XCTFail("\(frame) covers \(glyph)") }
+        }
     }
 }

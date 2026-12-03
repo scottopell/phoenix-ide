@@ -161,6 +161,28 @@ struct MarkdownAnnotationBadge: Equatable {
     /// The room made for it in the line.
     var width: CGFloat { size.width + 2 * Self.spacing }
 
+    /// The text with room made after each badge's character.
+    static func roomy(_ text: NSAttributedString, for badges: [MarkdownAnnotationBadge]) -> NSAttributedString {
+        guard !badges.isEmpty else { return text }
+        let roomy = NSMutableAttributedString(attributedString: text)
+        for badge in badges where badge.end < roomy.length {
+            let last = NSMaxRange((roomy.string as NSString).rangeOfComposedCharacterSequence(at: badge.end)) - 1
+            let kern = roomy.attribute(.kern, at: last, effectiveRange: nil) as? CGFloat ?? 0
+            roomy.addAttribute(.kern, value: kern + badge.width, range: NSRange(location: last, length: 1))
+        }
+        return roomy
+    }
+
+    /// A text's size with room made for its badges, wrapped to `width`.
+    @MainActor
+    static func size(
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics, width: CGFloat,
+        badges: [MarkdownAnnotationBadge]
+    ) -> CGSize {
+        guard !badges.isEmpty else { return MarkdownTextCache.size(text, role, metrics, width: width) }
+        return MarkdownLayout.measure(roomy(MarkdownTextCache.attributed(text, role, metrics), for: badges), width: width)
+    }
+
     /// A block's badges: one at the last character that is not a space of each
     /// passage, as far as the block is drawn, with every number that ends there.
     static func badges(
@@ -261,8 +283,8 @@ final class MarkdownTextView: UITextView {
     /// Where the annotated passages are drawn, for tests.
     var highlightBounds: CGRect? { highlightLayer.path?.boundingBoxOfPath }
 
-    /// The numbers of annotated passages. In the line, room is made for them after the
-    /// passage; otherwise they go in the space beside the view, to the trailing side.
+    /// The numbers of annotated passages, in room made for them in the line after the
+    /// passage.
     var badges: [MarkdownAnnotationBadge] = [] {
         didSet {
             guard badges != oldValue else { return }
@@ -270,8 +292,6 @@ final class MarkdownTextView: UITextView {
             areElementsCurrent = false
         }
     }
-    var badgesInLine = true
-
     private var badgeLabels: [UILabel] = []
 
     /// Where each badge is drawn, for tests.
@@ -289,8 +309,6 @@ final class MarkdownTextView: UITextView {
             addSubview(label)
             badgeLabels.append(label)
         }
-        clipsToBounds = badges.isEmpty || badgesInLine ? isScrollEnabled : false
-        var stacked: [CGFloat: CGFloat] = [:]
         for (index, label) in badgeLabels.enumerated() {
             guard index < badges.count, let line = lineRect(ofCharacterAt: badges[index].end) else {
                 label.isHidden = true
@@ -301,16 +319,9 @@ final class MarkdownTextView: UITextView {
             label.isHidden = false
             label.font = MarkdownAnnotationBadge.font
             label.text = badge.label
-            let x: CGFloat
-            var y = line.rect.midY - size.height / 2
-            if badgesInLine {
-                x = line.after - badge.width + MarkdownAnnotationBadge.spacing
-            } else {
-                x = bounds.maxX + 1
-                y += stacked[line.rect.minY, default: 0]
-                stacked[line.rect.minY, default: 0] += size.height + 1
-            }
-            label.frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
+            label.frame = CGRect(
+                origin: CGPoint(x: line.after - badge.width + MarkdownAnnotationBadge.spacing, y: line.rect.midY - size.height / 2),
+                size: size)
         }
     }
 
@@ -493,8 +504,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         let badges = self.badges
         let content = Coordinator.Content(
             text: text, role: role, metrics: metrics, alignment: alignment, isCached: !isTail,
-            badges: badgesInLine ? badges : [])
-        view.badgesInLine = badgesInLine
+            badges: badges)
         view.badges = badges
         // Assigning the text drops a held selection.
         let assigns = coordinator.content?.isSame(as: content) != true
@@ -517,12 +527,6 @@ struct SelectableTextBlock: UIViewRepresentable {
             marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string, whole: whole?.string)
     }
 
-    /// Room for badges is made in the line, except in a table cell, whose size is
-    /// worked out from its text alone: there they go in the cell's padding.
-    private var badgesInLine: Bool {
-        if case .fixed = sizing { return role.kind == .code }
-        return true
-    }
 
     /// The ranges of this block's annotated passages, as far as it is drawn.
     private func annotated(length: Int) -> [NSRange] {
@@ -587,15 +591,7 @@ struct SelectableTextBlock: UIViewRepresentable {
             }
 
             @MainActor var attributed: NSAttributedString {
-                let aligned = alignedText
-                guard !badges.isEmpty else { return aligned }
-                let roomy = NSMutableAttributedString(attributedString: aligned)
-                for badge in badges where badge.end < roomy.length {
-                    let character = (roomy.string as NSString).rangeOfComposedCharacterSequence(at: badge.end)
-                    let kern = roomy.attribute(.kern, at: NSMaxRange(character) - 1, effectiveRange: nil) as? CGFloat ?? 0
-                    roomy.addAttribute(.kern, value: kern + badge.width, range: NSRange(location: NSMaxRange(character) - 1, length: 1))
-                }
-                return roomy
+                MarkdownAnnotationBadge.roomy(alignedText, for: badges)
             }
 
             @MainActor private var alignedText: NSAttributedString {

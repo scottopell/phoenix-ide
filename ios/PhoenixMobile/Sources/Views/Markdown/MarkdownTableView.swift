@@ -46,6 +46,8 @@ struct MarkdownTableView: View {
     var isTail = false
 
     @Environment(\.markdownViewport) private var viewport
+    @Environment(\.markdownMessageID) private var messageID
+    @Environment(\.markdownAnnotationMarks) private var marks
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
@@ -74,7 +76,20 @@ struct MarkdownTableView: View {
     private func layout(_ table: MarkdownTable, _ available: CGFloat) -> MarkdownTableLayout {
         MarkdownTableCache.layout(
             table, metrics, available: available,
-            viewport: viewport ?? Self.windowWidth ?? available, isCached: !isTail)
+            viewport: viewport ?? Self.windowWidth ?? available, isCached: !isTail,
+            badges: badges(table))
+    }
+
+    /// Each cell's note numbers, by row and column: room is made for them in its line.
+    private func badges(_ shown: MarkdownTable) -> [[[MarkdownAnnotationBadge]]] {
+        guard marks.contains(where: { $0.messageID == messageID }) else { return [] }
+        return shown.rows.enumerated().map { row, cells in
+            cells.enumerated().map { column, cell in
+                MarkdownAnnotationBadge.badges(
+                    marks, messageID: messageID, blockIndex: cell.blockIndex, in: cell.string,
+                    whole: table.rows[row][column].string)
+            }
+        }
     }
 
     @MainActor private static var windowWidth: CGFloat? {
@@ -114,7 +129,10 @@ struct MarkdownTableView: View {
         let role = MarkdownTableLayout.role(row: row)
         var shown = role
         shown.muted = muted && row > 0
-        let height = MarkdownTextCache.size(text, role, metrics, width: width).height
+        let cellBadges = badges(table)
+        let height = MarkdownAnnotationBadge.size(
+            text, role, metrics, width: width,
+            badges: cellBadges.indices.contains(row) ? cellBadges[row][column] : []).height
         // `table` may be the bounded one, whose cells are the start of this table's.
         let whole = self.table.rows[row][column]
         return SelectableTextBlock(
@@ -230,8 +248,12 @@ enum MarkdownTableCache {
 
     static func layout(
         _ table: MarkdownTable, _ metrics: MarkdownMetrics, available: CGFloat, viewport: CGFloat,
-        isCached: Bool = true
+        isCached: Bool = true, badges: [[[MarkdownAnnotationBadge]]] = []
     ) -> MarkdownTableLayout {
+        // A table with notes is laid out for them, and not kept: notes come and go.
+        if badges.contains(where: { $0.contains { !$0.isEmpty } }) {
+            return MarkdownTableLayout.make(table, metrics, available: available, viewport: viewport, badges: badges)
+        }
         let key = Key(table, metrics, available, viewport)
         if let hit = cache.object(forKey: key) { return hit.layout }
         if !isCached, let arriving, arriving.key.isEqual(key) { return arriving.layout }
