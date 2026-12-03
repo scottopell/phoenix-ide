@@ -40,6 +40,11 @@ struct OutboxEntry: Codable, Identifiable, Equatable, Sendable {
     var acceptedAt: Date?
     var lastError: String?
     var attemptCount: Int
+    /// Made from a draft's recorded submission (REQ-IOS-026): withheld while that
+    /// draft cannot be read or still holds the submission, until the server accepts
+    /// it. Only ever absent or true.
+    // owned: entries from before drafts had no mark; absent is unmarked, no migration owed.
+    var fromRecordedDraft: Bool?
 
     var id: String { localId }
 
@@ -73,6 +78,7 @@ final class Outbox {
     /// won't survive an app restart. Cleared by the next successful write.
     private(set) var persistenceHealthy = true
     private var storageWritable = true
+    private var unreadableAtLoad = false
     private let writer: VersionedDiskWriter
     private var latestPersistenceRevision = 0
 
@@ -99,6 +105,7 @@ final class Outbox {
             entries = []
             persistenceHealthy = false
             storageWritable = false
+            unreadableAtLoad = true
         }
     }
 
@@ -126,20 +133,30 @@ final class Outbox {
         }
     }
 
+    /// True only when this write, or a newer one, reached the disk with every
+    /// visible entry as it was then: a superseded revision writes again.
     @discardableResult
     private func persist() async -> Bool {
         guard storageWritable else {
             persistenceHealthy = false
             return false
         }
-        let revision = writer.reserveRevision()
-        latestPersistenceRevision = revision
-        let snapshot = entries.filter(\.isVisible)
-        let saved = await writer.save(snapshot, revision: revision)
-        if latestPersistenceRevision == revision {
-            persistenceHealthy = saved
+        while true {
+            let revision = writer.reserveRevision()
+            latestPersistenceRevision = revision
+            let snapshot = entries.filter(\.isVisible)
+            let receipt = await writer.saveReceipt(snapshot, revision: revision)
+            switch receipt {
+            case .written:
+                if latestPersistenceRevision == revision { persistenceHealthy = true }
+                return true
+            case .failed:
+                if latestPersistenceRevision == revision { persistenceHealthy = false }
+                return false
+            case .superseded:
+                continue
+            }
         }
-        return saved
     }
 
     private func persistEventually() {
@@ -169,6 +186,7 @@ final class Outbox {
     }
 
     private func invalidateForRemoval() -> Int {
+        unreadableAtLoad = false
         entries.removeAll()
         suppressedMessageIds.removeAll()
         persistenceHealthy = true
@@ -201,10 +219,74 @@ final class Outbox {
 
     /// EnqueueLocalMessage: the entry exists (and persists) before any POST
     /// is attempted, so navigation or connection loss cannot erase the
-    /// user's words.
+    /// user's words. Nil when the write did not reach the disk; the entry is
+    /// then in memory only.
     func enqueue(text: String, images: [ImagePayload] = []) async -> OutboxEntry? {
+        let entry = append(localId: UUID().uuidString.lowercased(), text: text, images: images)
+        return await persist() ? entry : nil
+    }
+
+    /// Adds an entry under a chosen local id and reports whether it reached the
+    /// disk. Not durable: the entry is in memory only, and `persistAgain` retries.
+    func enqueueDurably(
+        localId: String, text: String, images: [ImagePayload], fromRecordedDraft: Bool
+    ) async -> Bool {
+        if !entries.contains(where: { $0.localId == localId }) {
+            var entry = append(localId: localId, text: text, images: images)
+            if fromRecordedDraft {
+                entry.fromRecordedDraft = true
+                entries[entries.count - 1] = entry
+            }
+        }
+        return await persist()
+    }
+
+    /// Writes the entries again, reporting whether they reached the disk.
+    func persistAgain() async -> Bool {
+        await persist()
+    }
+
+    /// Whether this outbox, in memory, holds the entry in any visible status.
+    func containsVisible(_ localId: String) -> Bool {
+        entries.contains { $0.localId == localId && $0.isVisible }
+    }
+
+    /// Whether the stored outbox can be read and written: false when the file is
+    /// unreadable or newer, or this instance cannot write.
+    var isReadable: Bool {
+        reloadIfItBecameReadable()
+        return storageWritable && Self.storedContents(conversationId: conversationId) != .inaccessible
+    }
+
+    /// A store unreadable when loaded is loaded again once it can be read, so that a
+    /// recovery waiting on it can go on. A store cleared on purpose stays closed.
+    private func reloadIfItBecameReadable() {
+        guard unreadableAtLoad, !storageWritable else { return }
+        let loaded: [OutboxEntry]
+        switch DiskStore.loadVersionedResult([OutboxEntry].self, name: storeName, version: Self.schemaVersion) {
+        case .missing: loaded = []
+        case .value(let stored): loaded = stored
+        case .incompatible, .unreadable: return
+        }
+        let known = Set(entries.map(\.localId))
+        entries += loaded.filter { $0.conversationId == conversationId && $0.isVisible && !known.contains($0.localId) }
+        unreadableAtLoad = false
+        storageWritable = true
+        persistenceHealthy = true
+    }
+
+    /// Whether the stored outbox holds the entry in any visible status.
+    func persistedContainsVisible(_ localId: String) -> Bool {
+        guard case .value(let stored) = DiskStore.loadVersionedResult(
+            [OutboxEntry].self, name: storeName, version: Self.schemaVersion)
+        else { return false }
+        return stored.contains { $0.localId == localId && $0.isVisible }
+    }
+
+    @discardableResult
+    private func append(localId: String, text: String, images: [ImagePayload]) -> OutboxEntry {
         let entry = OutboxEntry(
-            localId: UUID().uuidString.lowercased(),
+            localId: localId,
             conversationId: conversationId,
             text: text,
             images: images,
@@ -215,7 +297,6 @@ final class Outbox {
             lastError: nil,
             attemptCount: 0)
         entries.append(entry)
-        _ = await persist()
         return entry
     }
 
@@ -232,6 +313,7 @@ final class Outbox {
             guard entry.isVisible else { return }
             entry.acceptedByServer = true
             entry.acceptedAt = Date()
+            entry.fromRecordedDraft = nil
             entry.lastError = nil
             if steering {
                 entry.status = .steeringQueued
