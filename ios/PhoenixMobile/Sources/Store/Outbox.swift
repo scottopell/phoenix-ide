@@ -40,6 +40,11 @@ struct OutboxEntry: Codable, Identifiable, Equatable, Sendable {
     var acceptedAt: Date?
     var lastError: String?
     var attemptCount: Int
+    /// Made from a draft's recorded submission (REQ-IOS-026): withheld while that
+    /// draft cannot be read or still holds the submission, until the server accepts
+    /// it. Only ever absent or true.
+    // owned: entries from before drafts had no mark; absent is unmarked, no migration owed.
+    var fromRecordedDraft: Bool?
 
     var id: String { localId }
 
@@ -220,9 +225,15 @@ final class Outbox {
 
     /// Adds an entry under a chosen local id and reports whether it reached the
     /// disk. Not durable: the entry is in memory only, and `persistAgain` retries.
-    func enqueueDurably(localId: String, text: String, images: [ImagePayload]) async -> Bool {
+    func enqueueDurably(
+        localId: String, text: String, images: [ImagePayload], fromRecordedDraft: Bool
+    ) async -> Bool {
         if !entries.contains(where: { $0.localId == localId }) {
-            append(localId: localId, text: text, images: images)
+            var entry = append(localId: localId, text: text, images: images)
+            if fromRecordedDraft {
+                entry.fromRecordedDraft = true
+                entries[entries.count - 1] = entry
+            }
         }
         return await persist()
     }
@@ -281,6 +292,7 @@ final class Outbox {
             guard entry.isVisible else { return }
             entry.acceptedByServer = true
             entry.acceptedAt = Date()
+            entry.fromRecordedDraft = nil
             entry.lastError = nil
             if steering {
                 entry.status = .steeringQueued

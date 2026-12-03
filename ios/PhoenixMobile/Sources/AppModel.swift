@@ -2019,10 +2019,15 @@ final class AppModel {
         // returned to the draft, whatever the outbox holds.
         for name in DiskStore.names(withPrefix: "draft-") {
             let conversationId = String(name.dropFirst("draft-".count))
-            guard DiskStore.loadVersioned(StoredDraft.self, name: name, version: ComposerDraft.version)?
-                .submission != nil
-            else { continue }
-            rows.append(conversationId)
+            switch DiskStore.loadVersionedResult(StoredDraft.self, name: name, version: ComposerDraft.version) {
+            case .missing:
+                continue
+            case .value(let draft):
+                if draft.submission != nil { rows.append(conversationId) }
+            case .incompatible, .unreadable:
+                // Its marked entries wait, and the rest go out.
+                rows.append(conversationId)
+            }
         }
         for conversationId in Set(rows) {
             guard !conversationId.isEmpty, sessions[conversationId] == nil else {

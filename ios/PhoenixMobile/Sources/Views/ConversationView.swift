@@ -435,6 +435,7 @@ struct OutboxEntryView: View {
     var body: some View {
         OutboxEntryBody(
             entry: entry,
+            withheldReason: session.withheldReason(for: entry),
             onRetry: { session.retryEntry(entry.localId) },
             onDiscard: { Task { await session.dismissEntry(entry.localId) } })
     }
@@ -442,6 +443,7 @@ struct OutboxEntryView: View {
 
 struct OutboxEntryBody: View {
     let entry: OutboxEntry
+    var withheldReason: String? = nil
     let onRetry: () -> Void
     let onDiscard: () -> Void
 
@@ -482,7 +484,7 @@ struct OutboxEntryBody: View {
         switch entry.status {
         case .pending:
             Label(
-                entry.acceptedByServer ? "Sent — awaiting confirmation" : "Queued — will send",
+                entry.acceptedByServer ? "Sent — awaiting confirmation" : withheldReason ?? "Queued — will send",
                 systemImage: entry.acceptedByServer ? "checkmark.circle" : "clock")
                 .font(.caption2)
                 .foregroundStyle(.secondary)

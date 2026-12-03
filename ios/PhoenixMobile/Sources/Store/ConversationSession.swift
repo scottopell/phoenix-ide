@@ -467,7 +467,8 @@ final class ConversationSession {
             let durable = await outbox.enqueueDurably(
                 localId: submission.local_id,
                 text: submission.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                images: submission.images)
+                images: submission.images,
+                fromRecordedDraft: !draft.submissionIsMemoryOnly)
             guard durable else {
                 lastErrorToast = "Message is not yet saved on this device. It will be retried."
                 return
@@ -485,10 +486,17 @@ final class ConversationSession {
 
     func advanceSubmissionForTesting() async { await advanceSubmission() }
 
-    /// The local id of a queue entry that must not be posted yet: its draft
-    /// still holds the submission it came from.
-    private var heldSubmissionId: String? {
-        draft.submission?.local_id
+    /// Why a queue entry is not posted yet, or nil. An entry is withheld while the
+    /// draft still holds the submission it came from, and an entry made from a
+    /// recorded submission also while the draft cannot be read.
+    func withheldReason(for entry: OutboxEntry) -> String? {
+        if entry.localId == draft.submission?.local_id {
+            return "Waiting to finish saving this send"
+        }
+        if entry.fromRecordedDraft == true, draft.durability == .standIn {
+            return "Waiting: this conversation's draft can't be read"
+        }
+        return nil
     }
 
     func retryEntry(_ localId: String) {
@@ -537,10 +545,9 @@ final class ConversationSession {
                 // Never POST an entry whose durable copy is missing. This
                 // retries the persistence point on every delivery trigger.
                 guard await outbox.prepareForDelivery(), !Task.isCancelled else { return }
-                let held = heldSubmissionId
                 let sendable = outbox.entries.filter {
                     $0.status == .pending && !$0.acceptedByServer
-                        && !inFlight.contains($0.localId) && $0.localId != held
+                        && !inFlight.contains($0.localId) && withheldReason(for: $0) == nil
                 }
                 guard let entry = sendable.first else { return }
                 inFlight.insert(entry.localId)

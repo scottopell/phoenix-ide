@@ -115,7 +115,8 @@ final class DraftSubmissionTests: XCTestCase {
         first.draft.text = "sent before the crash"
         let r1 = await first.draft.recordSubmission(localId: "l1")
         XCTAssertEqual(r1, .recorded)
-        let queued = await first.outbox.enqueueDurably(localId: "l1", text: "sent before the crash", images: [])
+        let queued = await first.outbox.enqueueDurably(
+            localId: "l1", text: "sent before the crash", images: [], fromRecordedDraft: true)
         XCTAssertTrue(queued)
         XCTAssertNotNil(storedDraft()?.submission, "the crash: the draft still holds it")
 
@@ -156,6 +157,59 @@ final class DraftSubmissionTests: XCTestCase {
         await relaunched.advanceSubmissionForTesting()
         XCTAssertEqual(relaunched.draft.submission?.local_id, "l1", "held, not returned or cleared")
         XCTAssertEqual(relaunched.draft.submissionStage, .recovering)
+    }
+
+    func testAnEntryFromARecordedDraftIsMarkedUntilAccepted() async {
+        let session = session()
+        session.draft.text = "marked"
+        let sent = await session.sendDraft()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(storedOutbox().map(\.fromRecordedDraft), [true], "the mark is stored")
+        let localId = session.outbox.entries[0].localId
+        session.outbox.markAccepted(localId, steering: false)
+        XCTAssertNil(session.outbox.entries[0].fromRecordedDraft)
+    }
+
+    func testAStoodInDraftsSendIsNotMarked() async throws {
+        try FileManager.default.createDirectory(
+            at: file("draft-row").deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: file("draft-row"))
+        let session = session()
+        session.draft.text = "memory only"
+        let sent = await session.sendDraft()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(session.outbox.entries.map(\.fromRecordedDraft), [nil])
+    }
+
+    /// A draft that cannot be read may still hold the submission a marked entry came
+    /// from: delivering it could send the words twice once the draft is read again.
+    func testAMarkedEntryWaitsWhileTheDraftCannotBeRead() async throws {
+        let first = bare()
+        first.draft.text = "earlier"
+        _ = await first.draft.recordSubmission(localId: "l1")
+        let queued = await first.outbox.enqueueDurably(
+            localId: "l1", text: "earlier", images: [], fromRecordedDraft: true)
+        XCTAssertTrue(queued)
+        _ = await first.outbox.enqueue(text: "unmarked")
+        try Data("not json".utf8).write(to: file("draft-row"))
+
+        let relaunched = bare()
+        XCTAssertEqual(relaunched.draft.durability, .standIn)
+        let marked = try XCTUnwrap(relaunched.outbox.entries.first { $0.localId == "l1" })
+        let unmarked = try XCTUnwrap(relaunched.outbox.entries.first { $0.localId != "l1" })
+        XCTAssertNotNil(relaunched.withheldReason(for: marked))
+        XCTAssertNil(relaunched.withheldReason(for: unmarked), "other entries still go out")
+    }
+
+    func testAnEntryWaitsWhileItsSubmissionIsUnresolved() async {
+        let session = bare()
+        session.draft.text = "recorded"
+        _ = await session.draft.recordSubmission(localId: "l1")
+        _ = await session.outbox.enqueueDurably(localId: "l1", text: "recorded", images: [], fromRecordedDraft: true)
+        let entry = session.outbox.entries[0]
+        XCTAssertNotNil(session.withheldReason(for: entry))
+        _ = await session.draft.clearSubmission()
+        XCTAssertNil(session.withheldReason(for: entry))
     }
 
     func testWordsTypedWhileASubmissionReturnsComeAfterIt() async {
