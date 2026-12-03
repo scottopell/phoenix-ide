@@ -110,9 +110,28 @@ struct MarkdownAnnotationMark: Equatable {
     var range: NSRange
     var number: Int
     var note: String
+    /// The passage's text when the annotation was made.
+    var quotation: String
+
+    /// Whether the passage is still the text at its range of `block`: one that no
+    /// longer matches is drawn nowhere, rather than on other text.
+    func matches(_ block: String) -> Bool {
+        let text = block as NSString
+        return NSMaxRange(range) <= text.length && text.substring(with: range) == quotation
+    }
 
     /// The web's amber, behind the passage's text.
     static let highlight = UIColor(red: 245 / 255, green: 180 / 255, blue: 40 / 255, alpha: 0.32)
+}
+
+extension MarkdownAnnotationMark {
+    /// The marks drawn on a block: its own, whose passage is still its text.
+    static func drawn(
+        _ marks: [MarkdownAnnotationMark], messageID: String, blockIndex: UInt32?, in block: String
+    ) -> [MarkdownAnnotationMark] {
+        guard let blockIndex else { return [] }
+        return marks.filter { $0.messageID == messageID && $0.blockIndex == Int(blockIndex) && $0.matches(block) }
+    }
 }
 
 /// The numbers drawn after the last character of annotated passages that end there
@@ -145,12 +164,12 @@ struct MarkdownAnnotationBadge: Equatable {
     /// A block's badges: one at the last character that is not a space of each
     /// passage, as far as the block is drawn, with every number that ends there.
     static func badges(
-        _ marks: [MarkdownAnnotationMark], messageID: String, blockIndex: UInt32?, in string: String
+        _ marks: [MarkdownAnnotationMark], messageID: String, blockIndex: UInt32?, in string: String,
+        whole: String? = nil
     ) -> [MarkdownAnnotationBadge] {
-        guard let blockIndex else { return [] }
         let text = string as NSString
         var byEnd: [Int: [MarkdownAnnotationMark]] = [:]
-        for mark in marks where mark.messageID == messageID && mark.blockIndex == Int(blockIndex) {
+        for mark in MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: blockIndex, in: whole ?? string) {
             let range = NSIntersectionRange(mark.range, NSRange(location: 0, length: text.length))
             var end = NSMaxRange(range) - 1
             while end >= range.location,
@@ -494,7 +513,8 @@ struct SelectableTextBlock: UIViewRepresentable {
     }
 
     private var badges: [MarkdownAnnotationBadge] {
-        MarkdownAnnotationBadge.badges(marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string)
+        MarkdownAnnotationBadge.badges(
+            marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string, whole: whole?.string)
     }
 
     /// Room for badges is made in the line, except in a table cell, whose size is
@@ -506,8 +526,7 @@ struct SelectableTextBlock: UIViewRepresentable {
 
     /// The ranges of this block's annotated passages, as far as it is drawn.
     private func annotated(length: Int) -> [NSRange] {
-        guard let index = text.blockIndex else { return [] }
-        return marks.filter { $0.messageID == messageID && $0.blockIndex == Int(index) }
+        MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: text.blockIndex, in: (whole ?? text).string)
             .map { NSIntersectionRange($0.range, NSRange(location: 0, length: length)) }
             .filter { $0.length > 0 }
     }

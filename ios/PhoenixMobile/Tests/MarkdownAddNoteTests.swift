@@ -135,8 +135,8 @@ final class MarkdownAddNoteTests: XCTestCase {
     func testAnnotatedPassagesAreHighlightedInTheirBlock() throws {
         let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Hello **world**.\n\nSecond paragraph.")])])
         let marks = [
-            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: NSRange(location: 7, length: 9), number: 1, note: "a"),
-            MarkdownAnnotationMark(messageID: "m-2", blockIndex: 0, range: NSRange(location: 0, length: 5), number: 2, note: "b"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: NSRange(location: 7, length: 9), number: 1, note: "a", quotation: "paragraph"),
+            MarkdownAnnotationMark(messageID: "m-2", blockIndex: 0, range: NSRange(location: 0, length: 5), number: 2, note: "b", quotation: "Hello"),
         ]
         let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
         XCTAssertEqual(views.count, 2)
@@ -183,10 +183,10 @@ final class MarkdownAddNoteTests: XCTestCase {
         let text = paragraph as NSString
         let marks = [
             // Mid-line, two on one line, and two that end together.
-            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "release"), number: 1, note: "Which release?"),
-            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "Friday"), number: 2, note: "A holiday."),
-            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "noon"), number: 3, note: "Too early."),
-            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "at noon"), number: 4, note: "Time zone?"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "release"), number: 1, note: "Which release?", quotation: "release"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "Friday"), number: 2, note: "A holiday.", quotation: "Friday"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "noon"), number: 3, note: "Too early.", quotation: "noon"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "at noon"), number: 4, note: "Time zone?", quotation: "at noon"),
         ]
         let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
         let view = try XCTUnwrap(views.first)
@@ -219,7 +219,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         let text = paragraph as NSString
         let words = paragraph.split(separator: " ").map(String.init)
         let marks = words.enumerated().map { index, word in
-            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: word), number: index + 1, note: word)
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: word), number: index + 1, note: word, quotation: word)
         }
         let content = JSONValue.array([.object(["type": .string("text"), "text": .string(paragraph)])])
         for width in stride(from: 160, through: 360, by: 25) {
@@ -235,5 +235,18 @@ final class MarkdownAddNoteTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// A passage that is no longer the text at its range is drawn nowhere.
+    func testAPassageThatNoLongerMatchesIsNotDrawn() throws {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Second paragraph.")])])
+        let marks = [MarkdownAnnotationMark(
+            messageID: "m-1", blockIndex: 0, range: NSRange(location: 7, length: 9), number: 1, note: "a", quotation: "sentence!")]
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.highlighted, [])
+        XCTAssertEqual(view.badges, [])
+        XCTAssertEqual(view.text, "Second paragraph.")
     }
 }

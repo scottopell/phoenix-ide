@@ -533,7 +533,7 @@ extension ComposerDraft {
             MarkdownAnnotationMark(
                 messageID: $0.anchor.message_id, blockIndex: $0.anchor.block_index,
                 range: NSRange(location: $0.anchor.utf16_start, length: $0.anchor.utf16_end - $0.anchor.utf16_start),
-                number: $0.number, note: $0.note)
+                number: $0.number, note: $0.note, quotation: $0.anchor.quotation)
         }
     }
 }

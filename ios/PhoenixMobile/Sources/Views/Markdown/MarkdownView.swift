@@ -499,7 +499,7 @@ struct MarkdownCodeBlock: View {
         var size = MarkdownCodeSize.size(text.string, metrics)
         // Room for the numbers of annotated passages, made in their lines.
         size.width += MarkdownAnnotationBadge.badges(
-            marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string
+            marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string, whole: whole?.string
         ).reduce(0) { $0 + $1.width }
         return ScrollView(.horizontal) {
             block(text, size, whole: whole).padding(metrics.space(12))
