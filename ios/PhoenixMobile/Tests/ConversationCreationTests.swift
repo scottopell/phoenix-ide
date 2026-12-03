@@ -427,6 +427,19 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertNil(NewChatDraft.load(server: "https://s"))
     }
 
+    /// Taking a failed creation back to edit keeps its contents as New's draft at once.
+    func testEditingAFailedCreationAgainKeepsItAsTheDraft() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        (server.kind, server.actions, server.error) = ("failed", ["start_over", "delete"], "no room")
+        await creation.step(server)
+        XCTAssertTrue(creation.state.isFailed)
+        XCTAssertNotNil(creation.editAgain())
+        XCTAssertEqual(NewChatDraft.load(server: "https://s"),
+                       NewChatDraft(cwd: "/repo", text: "Do it", model: "m", effort: nil))
+    }
+
     /// Every other answer is one state, also one this client has never heard of.
     func testAnyOtherAnswerIsStillBeingCreated() async {
         for (kind, actions) in [

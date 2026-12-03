@@ -299,6 +299,11 @@ final class ConversationCreation {
     /// one stays on the server.
     func editAgain() -> CreationRequest? {
         guard case .failed = state, let request = record?.request else { return nil }
+        // Kept as New's draft before the record goes: the form may show the same values,
+        // and save nothing of its own (REQ-IOS-009).
+        NewChatDraft.save(
+            NewChatDraft(cwd: request.cwd, text: request.objective, model: request.model, effort: request.effort),
+            server: server)
         forget()
         state = .none
         return request
