@@ -29,6 +29,11 @@ final class ConversationCreationTests: XCTestCase {
         private(set) var posts: [(body: Data, known: Bool)] = []
         private(set) var asked = 0
         var duringAsk: () -> Void = {}
+        /// Set to hold each status answer until `release` is called.
+        var holdsAnswers = false
+        /// The answers held, kept on the main actor, where the test waits and releases.
+        @MainActor private(set) var held: [CheckedContinuation<Void, Never>] = []
+        @MainActor func release() { held.forEach { $0.resume() }; held = [] }
         private(set) var cancelled: [String] = []
         private(set) var deleted: [String] = []
         /// Answers about a request nobody made.
@@ -62,6 +67,11 @@ final class ConversationCreationTests: XCTestCase {
         func productCreation(requestId: String) async throws -> CreationStatus {
             asked += 1
             await MainActor.run { duringAsk() }
+            if holdsAnswers {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self.held.append(continuation) } }
+                }
+            }
             switch fault() {
             case .lostBefore, .lostAfter: throw lost
             case .http(let status): throw APIError.http(status: status, body: "")
@@ -378,6 +388,28 @@ final class ConversationCreationTests: XCTestCase {
         server.actions = ["delete", "start_over"]
         await creation.step(server)
         XCTAssertTrue(creation.state.isFailed)
+    }
+
+    /// Discard is not held up by a status request under way, and that request's answer,
+    /// older than the discard, is dropped.
+    func testDiscardDoesNotWaitForAStatusRequestUnderWay() async throws {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        server.actions = ["cancel", "delete"]
+        await creation.step(server)
+        XCTAssertTrue(creation.canDiscard)
+        server.holdsAnswers = true
+        let poll = Task { await creation.step(server) }
+        // Held, and so released below, before the discard.
+        while server.held.isEmpty { await Task.yield() }
+        server.error = "an answer from before the discard"
+        await creation.discard(server)
+        XCTAssertEqual(server.cancelled, ["r-1"], "not held up by the status request")
+        XCTAssertFalse(creation.isDiscarding)
+        server.release()
+        await poll.value
+        XCTAssertEqual(creation.state, .waiting(nil), "the older answer is dropped")
     }
 
     /// Every other answer is one state, also one this client has never heard of.
