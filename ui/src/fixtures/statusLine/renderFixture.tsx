@@ -59,11 +59,11 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
     const theme = new URLSearchParams(window.location.search).get('theme') === 'light' ? 'light' : 'dark';
     document.documentElement.dataset['theme'] = theme;
     const list = api.listReminders;
-    api.listReminders = async () => [{
+    api.listReminders = async () => ({ awaiting_admission: 0, reminders: [{
       id: 'wake', product_conversation_id: 'fixture', text: 'Check the deploy',
       due_at_us: (Date.now() + 3_600_000) * 1000, timezone: 'UTC', revision: 1, created_at_us: 1,
       state: { kind: 'scheduled' },
-    }];
+    }] });
     setReady(true);
     return () => { api.listReminders = list; };
   }, []);

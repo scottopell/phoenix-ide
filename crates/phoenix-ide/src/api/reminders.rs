@@ -16,6 +16,8 @@ use ts_rs::TS;
 
 use super::{handlers::AppError, AppState};
 
+const OWNER_LIST_LIMIT: u32 = 50;
+
 #[allow(clippy::wildcard_enum_match_arm)]
 fn db_error(error: DbError) -> AppError {
     match error {
@@ -44,14 +46,41 @@ async fn transcript(state: &AppState, id: &str) -> Result<String, AppError> {
     }
 }
 
+#[derive(Serialize, TS)]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub struct ReminderOverview {
+    pub reminders: Vec<Reminder>,
+    pub awaiting_admission: u32,
+}
+
 pub(super) async fn list(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Reminder>>, AppError> {
     let id = transcript(&state, &id).await?;
     Ok(Json(
-        state.db.list_reminders(&id, 50).await.map_err(db_error)?,
+        state
+            .db
+            .list_reminders(&id, OWNER_LIST_LIMIT)
+            .await
+            .map_err(db_error)?,
     ))
+}
+
+pub(super) async fn overview(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ReminderOverview>, AppError> {
+    let id = transcript(&state, &id).await?;
+    let (reminders, awaiting_admission) = state
+        .db
+        .reminder_overview(&id, OWNER_LIST_LIMIT)
+        .await
+        .map_err(db_error)?;
+    Ok(Json(ReminderOverview {
+        reminders,
+        awaiting_admission,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -291,18 +320,23 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(due.status(), StatusCode::CONFLICT);
+        let Json(overview) = overview(State(state.clone()), Path("rem-owner".into()))
+            .await
+            .unwrap();
+        assert_eq!(overview.awaiting_admission, 1);
         let Json(rows) = list(State(state.clone()), Path("rem-owner".into()))
             .await
             .unwrap();
+        assert_eq!(overview.reminders, rows);
         assert!(matches!(
-            rows[0].state,
+            overview.reminders[0].state,
             phoenix_core::domain::reminder::ReminderState::Due { .. }
         ));
         let Json(feed) = due_feed(State(state), Query(FeedQuery::default()))
             .await
             .unwrap();
         assert_eq!(feed.items[0].target.id, "rem-owner");
-        assert_eq!(feed.items[0].reminder, rows[0]);
+        assert_eq!(feed.items[0].reminder, overview.reminders[0]);
     }
 
     #[tokio::test]

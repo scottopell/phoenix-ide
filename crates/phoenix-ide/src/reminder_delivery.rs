@@ -442,6 +442,11 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        let (rows, awaiting_admission) =
+            reopened.reminder_overview(&successor.id, 50).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, reminder.id);
+        assert_eq!(awaiting_admission, 0);
         assert_eq!(count(&reopened, &reminder).await, 0);
     }
 
@@ -723,6 +728,10 @@ mod tests {
         deliver_pass(&runtime, time(30)).await;
         assert_eq!(db.pending_due_reminders(None, 100).await.unwrap().len(), 2);
         for (source, reminder) in &reminders {
+            let (rows, awaiting_admission) = db.reminder_overview(&source.id, 50).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, reminder.id);
+            assert_eq!(awaiting_admission, 1);
             assert_eq!(count(&db, reminder).await, 0);
             assert!(db.get_steering_queue(&source.id).await.unwrap().is_empty());
         }
@@ -738,7 +747,11 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        for (_, reminder) in &reminders {
+        for (source, reminder) in &reminders {
+            let (rows, awaiting_admission) = db.reminder_overview(&source.id, 50).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, reminder.id);
+            assert_eq!(awaiting_admission, 0);
             assert_eq!(count(&db, reminder).await, 1);
         }
     }

@@ -286,7 +286,8 @@ AND SHALL keep PR identity and the active-PR selector on the primary lines
 AND SHALL place model, effort, and speed, and on the Coordinator the watch, running-command, and automatic-continuation activity, behind one details control
 
 WHEN the compact StateBar is collapsed
-THE SYSTEM SHALL show run state, a non-interactive context usage readout, and the next reminder wake on the collapsed row
+THE SYSTEM SHALL show run state, a non-interactive context usage readout, and any next reminder wake in the collapsed StateBar
+AND SHALL give the Coordinator identity and run state room on narrow phones by placing context and reminder status in a second row when a wake indicator is present
 AND SHALL treat a tap on any of those as expanding the StateBar
 
 WHEN a new backend state variant is added

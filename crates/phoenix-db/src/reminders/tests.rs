@@ -827,6 +827,10 @@ async fn reminders_owner_sections_cannot_crowd_out_due_cards() {
         .create_reminder(&input(&owner.id, "due", 20))
         .await
         .unwrap();
+    db.create_reminder(&input(&owner.id, "older-due", 19))
+        .await
+        .unwrap();
+    db.promote_due_reminders(time(19), 10).await.unwrap();
     db.promote_due_reminders(time(20), 10).await.unwrap();
     db.create_reminder(&input(&owner.id, "future-a", 100))
         .await
@@ -841,8 +845,9 @@ async fn reminders_owner_sections_cannot_crowd_out_due_cards() {
     db.cancel_reminder(&owner.id, &cancelled.id, cancelled.revision, time(30))
         .await
         .unwrap();
-    let rows = db.list_reminders(&owner.id, 1).await.unwrap();
+    let (rows, awaiting_admission) = db.reminder_overview(&owner.id, 1).await.unwrap();
     assert_eq!(rows.len(), 3);
+    assert_eq!(awaiting_admission, 2);
     assert!(rows.iter().any(|row| row.id == due.id));
     assert!(rows.iter().any(|row| row.id == cancelled.id));
 }

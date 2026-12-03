@@ -1107,9 +1107,11 @@ def scenario_reminders(_base_url: str) -> None:
             log_file.close()
 
         def reminders(conv_id):
-            response = httpx.get(f"{base_url}/api/conversations/{conv_id}/reminders", timeout=10)
+            response = httpx.get(f"{base_url}/api/conversations/{conv_id}/reminders/overview", timeout=10)
             response.raise_for_status()
-            return response.json()
+            overview = response.json()
+            assert overview['awaiting_admission'] == 0, overview
+            return overview['reminders']
 
         def mutate(conv_id, reminder, operation, **extra):
             return httpx.post(

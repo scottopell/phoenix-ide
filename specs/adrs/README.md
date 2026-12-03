@@ -78,6 +78,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [352](352_federation-threat-model-hardening.md) | Federation requires an owner password, bundles define the peer, and peer-facing output is narrowed | Accepted; partially supersedes 092 | REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028 |
 | [353](353_child-transcripts-can-hold-several-bounded-runs.md) | Child transcripts can hold several bounded runs | Accepted | REQ-SA-003/004/010/012, REQ-BED-008/026 |
 | [354](354_retire-terminal-command-suggestion.md) | Retire terminal command suggestion | Accepted | REQ-CSUG-001–008, REQ-API-013, REQ-AUTH-006/009/011, REQ-TERM-002, REQ-TPANEL-009/010, REQ-TMUX-015 |
+| [355](355_the-wake-badge-follows-reminder-acceptance.md) | The wake badge follows reminder acceptance | Accepted | REQ-REM-008, REQ-CONV-007 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |

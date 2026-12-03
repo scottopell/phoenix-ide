@@ -861,7 +861,7 @@
      elapsed counter, so flex shrinking stops before it clips the counter. */
   .statebar-mobile-status {
     display: inline-grid;
-    grid-template-columns: auto minmax(min-content, max-content);
+    grid-template-columns: max-content minmax(min-content, max-content);
     flex: 0 1 auto;
     min-width: min-content;
     max-width: 34vw;
@@ -877,6 +877,18 @@
     color: var(--text-secondary);
   }
 
+  .statebar-mobile-metrics {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    gap: inherit;
+    min-width: 0;
+  }
+
+  .statebar-mobile-metrics:empty {
+    display: none;
+  }
+
   @media (width <= 600px) {
     .statebar-mobile-primary {
       gap: 6px;
@@ -884,6 +896,33 @@
 
     .statebar-mobile-status .state-text__modifier {
       display: none;
+    }
+
+    .statebar-mobile-primary--coordinator .statebar-mobile-slug {
+      flex: 0 0 auto;
+      max-width: 30%;
+    }
+
+    .statebar-mobile-primary--coordinator .statebar-mobile-status {
+      flex: 1 1 auto;
+      max-width: none;
+    }
+
+    .statebar-mobile-primary--coordinator:has(.statebar-reminder--glyph) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 0 8px;
+    }
+
+    .statebar-mobile-primary--coordinator:has(.statebar-reminder--glyph) .statebar-mobile-slug {
+      max-width: 26vw;
+    }
+
+    .statebar-mobile-primary--coordinator .statebar-mobile-metrics:has(.statebar-reminder--glyph) {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      gap: 10px;
+      padding: 0 0 8px;
     }
   }
 
@@ -898,13 +937,17 @@
       flex-shrink: 10000;
     }
 
-    .statebar-mobile-primary > .statebar-reminder--glyph {
+    .statebar-mobile-metrics {
+      flex-shrink: 1;
+    }
+
+    .statebar-mobile-metrics .statebar-reminder--glyph {
       flex-shrink: 1;
       min-width: 28px;
       overflow: hidden;
     }
 
-    .statebar-mobile-primary > .statebar-reminder--glyph > span {
+    .statebar-mobile-metrics .statebar-reminder--glyph > span {
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;

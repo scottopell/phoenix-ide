@@ -312,7 +312,7 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const requestUrl = new URL(url, location.href);
     const reminderPath = `/api/conversations/${encodeURIComponent(conversation.id)}/reminders`;
-    if (scenario.reminderFixture && requestUrl.pathname === reminderPath && (init?.method ?? 'GET') === 'GET') {
+    if (scenario.reminderFixture && requestUrl.pathname === `${reminderPath}/overview` && (init?.method ?? 'GET') === 'GET') {
       if (scenario.reminderFixture.reminders.some((row) => row.product_conversation_id !== scenario.snapshot?.product_conversation_id)) {
         throw new Error('Reminders fixture owner differs from product conversation');
       }
@@ -336,7 +336,10 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
         : rows;
       if (scenario.reminderFixture.advanceRevisionOnRefresh) reminderRevisionBump += 1;
       record('ReminderServedRevision', servedRows.find((row) => row.id === 'upcoming-fixture')?.revision ?? 0);
-      return Response.json(servedRows);
+      return Response.json({
+        reminders: servedRows,
+        awaiting_admission: scenario.reminderFixture.awaitingAdmission,
+      } satisfies Awaited<ReturnType<typeof api.listReminders>>);
     }
     if (scenario.reminderFixture?.rejectMutation && requestUrl.pathname.startsWith(`${reminderPath}/`) && init?.method === 'POST') {
       reminderMutationCount += 1;
@@ -366,8 +369,8 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
       record('OpenTelemetry', typeof init?.body === 'string' ? init.body : '');
       return new Response(null, { status: 204 });
     }
-    if (url.endsWith(`/api/conversations/${encodeURIComponent(conversation.id)}/reminders`) && (init?.method ?? 'GET') === 'GET') {
-      return Response.json([] satisfies Awaited<ReturnType<typeof api.listReminders>>);
+    if (requestUrl.pathname === `${reminderPath}/overview` && (init?.method ?? 'GET') === 'GET') {
+      return Response.json({ reminders: [], awaiting_admission: 0 } satisfies Awaited<ReturnType<typeof api.listReminders>>);
     }
     if (url.endsWith(`/api/conversations/${conversation.id}/chat`) && init?.method === 'POST') {
       const body = JSON.parse(String(init.body)) as { text?: string; message_id: string };

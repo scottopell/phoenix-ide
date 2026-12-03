@@ -105,6 +105,7 @@ export type ProductConversationScenarioId = (typeof productConversationScenarioD
 
 export interface ReminderFixture {
   reminders: import('../../generated/Reminder').Reminder[];
+  awaitingAdmission: number;
   initialFailures?: number;
   rejectMutation?: boolean;
   failuresAfterFirstLoad?: number;

@@ -127,7 +127,7 @@ const withReminders = (id: Extract<ProductConversationScenarioId, `reminders-${s
   ...reminderBase,
   id,
   title: `Reminders ${id.slice('reminders-'.length)}`,
-  reminderFixture: { reminders: [...reminderRows], initialFailures, rejectMutation, failuresAfterFirstLoad },
+  reminderFixture: { reminders: [...reminderRows], awaitingAdmission: 1, initialFailures, rejectMutation, failuresAfterFirstLoad },
 });
 const longReminderText = Array.from({ length: 18 }, (_, index) =>
   `Line ${index + 1}: review the deployment checklist, confirm the service owner, inspect the latest monitoring evidence, and record any follow-up before the scheduled release window.`
@@ -165,7 +165,7 @@ const compactReminders = (kind: 'due' | 'scheduled' | 'cancelled') => {
       } : segment),
     },
     reminderFixture: {
-      reminders: [compactReminder(`compact-${kind}`, kind)], initialFailures: 0,
+      reminders: [compactReminder(`compact-${kind}`, kind)], awaitingAdmission: kind === 'due' ? 1 : 0, initialFailures: 0,
       advanceRevisionOnRefresh: true,
     },
   };
@@ -173,7 +173,7 @@ const compactReminders = (kind: 'due' | 'scheduled' | 'cancelled') => {
 const compactDueScenario = compactReminders('due');
 const compactScheduledScenario = compactReminders('scheduled');
 const compactCancelledScenario = compactReminders('cancelled');
-const compactEmptyScenario = { ...withReminders('reminders-compact-empty', 0), reminderFixture: { reminders: [], initialFailures: 0 } };
+const compactEmptyScenario = { ...withReminders('reminders-compact-empty', 0), reminderFixture: { reminders: [], awaitingAdmission: 0, initialFailures: 0 } };
 export const RemindersCompactDue: Story = () => <ProductConversationFixture scenario={compactDueScenario} />;
 RemindersCompactDue.storyName = 'reminders-compact-due';
 export const RemindersCompactScheduled: Story = () => <ProductConversationFixture scenario={compactScheduledScenario} />;

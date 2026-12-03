@@ -1243,7 +1243,7 @@ export function StateBar({
           onClick={!mobileExpanded ? () => setMobileExpanded(true) : undefined}
           onKeyDown={!mobileExpanded ? handleCollapsedKey : undefined}
         >
-          <div className="statebar-mobile-primary">
+          <div className={`statebar-mobile-primary${conversationExtension ? " statebar-mobile-primary--coordinator" : ""}`}>
             {conversation ? (
               <Link
                 to="/"
@@ -1266,10 +1266,12 @@ export function StateBar({
                 <StatusLabelText label={status} />
               )}
             </div>
-            {!mobileExpanded && contextWindowUsed > 0 && (
-              <ContextReadout used={contextWindowUsed} max={maxTokens} />
+            {!mobileExpanded && (
+              <div className="statebar-mobile-metrics">
+                {contextWindowUsed > 0 && <ContextReadout used={contextWindowUsed} max={maxTokens} />}
+                {reminderItems?.glyph}
+              </div>
             )}
-            {!mobileExpanded && reminderItems?.glyph}
             <div className="statebar-mobile-actions">
               {renderFilesButton()}
               <button

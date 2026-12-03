@@ -533,6 +533,10 @@ pub(crate) fn create_router_with_inventory(
             get(super::reminders::list),
         )
         .route(
+            "/api/conversations/{id}/reminders/overview",
+            get(super::reminders::overview),
+        )
+        .route(
             "/api/conversations/{id}/reminders/{reminder_id}/cancel",
             post(super::reminders::cancel),
         )
