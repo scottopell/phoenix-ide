@@ -91,12 +91,13 @@ A good async test can explain who owns pending work, what marks completion, why 
 | SSE wire shape | Rust parity tests, `./dev.py codegen`, TypeScript/schema checks |
 | Persistence/migration | Schema/migration tests plus old-row/crash-recovery coverage as applicable. For a view or trigger change, exercise its real operation on a [fully migrated database](references/development-loop.md#persistence). |
 | Tool/provider boundary | Tool spec, focused adapter test, capability-gap logging. For a tool surface change, [check registration, retained declarations, and callability](references/development-loop.md#toolsproviders) at the affected boundaries. |
+| iOS behavior | Unit test that fails without the fix, plus a fixture UI test on the iOS simulator (not only Mac Catalyst) for gestures, layout or accessibility; light and dark screenshots on a large and a small iPhone for visible change |
 | Deployment/lifecycle | Unit tests plus a disposable end-to-end harness; never experiment on live production |
 | Production-only behavior | Narrow TraceQL/log inspection first; fetch full traces only after finding trace IDs |
 
 A red broad check is evidence to classify, not permission to ignore it or to fix unrelated code blindly: **introduced**, **exposed**, **unrelated blocking**, or **unrelated non-blocking**. Record anything not fixed.
 
-When a broad run fails after focused tests pass, reproduce the named test alone, then run its entire owning module. If multiple standalone fixtures fail on the same missing production dependency, fix the constructor/type invariant instead of patching fixtures one by one. Distinguish a deterministic test failure from a suite timeout caused by an earlier failure leaving companion tests blocked; resolve the first causal failure before treating the timeout as a separate defect.
+A test that fails on CI but passes locally is not a flake until checked; see [before calling a failure a flake](references/development-loop.md#before-calling-a-failure-a-flake). When a broad run fails after focused tests pass, reproduce the named test alone, then run its entire owning module. If multiple standalone fixtures fail on the same missing production dependency, fix the constructor/type invariant instead of patching fixtures one by one. Distinguish a deterministic test failure from a suite timeout caused by an earlier failure leaving companion tests blocked; resolve the first causal failure before treating the timeout as a separate defect.
 
 ## Route specialized work
 
