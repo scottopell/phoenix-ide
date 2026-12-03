@@ -19,6 +19,8 @@ final class ConversationSession {
 
     let conversationId: String
     let outbox: Outbox
+    /// This row's composer draft (REQ-IOS-026), loaded when first needed.
+    @ObservationIgnored private(set) lazy var draft = ComposerDraft(rowId: conversationId)
 
     private(set) var conversation: Conversation?
     private(set) var messages: [Message] = []

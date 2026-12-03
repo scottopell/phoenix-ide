@@ -1,0 +1,146 @@
+import XCTest
+
+@testable import PhoenixMobile
+
+/// REQ-IOS-026: a composer draft per transcript row, kept across relaunch.
+@MainActor
+final class DraftStoreTests: XCTestCase {
+    private var previousDirectory: URL!
+
+    override func setUp() async throws {
+        previousDirectory = DiskStore.baseDirectory
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-draft-\(UUID().uuidString)")
+        ComposerDraft.forgetStandInsForTesting()
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: DiskStore.baseDirectory)
+        DiskStore.baseDirectory = previousDirectory
+        ComposerDraft.forgetStandInsForTesting()
+    }
+
+    private func file(_ row: String) -> URL {
+        DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+            .appendingPathComponent(ComposerDraft.fileName(rowId: row) + ".json")
+    }
+
+    private let image = ImagePayload(data: "aGVsbG8=", media_type: "image/png")
+
+    func testTextAndImagesSurviveARelaunch() async {
+        let draft = ComposerDraft(rowId: "a")
+        draft.text = "half a thought"
+        draft.images = [image]
+        await draft.saveNow()
+        let again = ComposerDraft(rowId: "a")
+        XCTAssertEqual(again.text, "half a thought")
+        XCTAssertEqual(again.images, [image])
+        XCTAssertEqual(again.durability, .saved)
+        XCTAssertEqual(ComposerDraft(rowId: "b").text, "", "each row has its own draft")
+    }
+
+    func testChangesAreSavedWithinASecondWithoutBeingAsked() async throws {
+        let draft = ComposerDraft(rowId: "a")
+        draft.text = "one"
+        draft.text = "one two"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path), "coalesced, not written at once")
+        try await Task.sleep(for: .milliseconds(1_400))
+        XCTAssertEqual(ComposerDraft(rowId: "a").text, "one two")
+    }
+
+    func testAnEmptiedDraftLeavesNoFile() async {
+        let draft = ComposerDraft(rowId: "a")
+        draft.text = "x"
+        await draft.saveNow()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file("a").path))
+        draft.text = "  "
+        await draft.saveNow()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path))
+    }
+
+    func testSendingClearsOnlyWhatWasSent() {
+        let draft = ComposerDraft(rowId: "a")
+        draft.text = "sent"
+        draft.images = [image]
+        draft.text = "typed after"
+        draft.clear(sentText: "sent", sentImages: [image])
+        XCTAssertEqual(draft.text, "typed after")
+        XCTAssertEqual(draft.images, [])
+    }
+
+    func testAnUnreadableDraftIsStoodInForAndNeverWritten() async throws {
+        try FileManager.default.createDirectory(
+            at: file("a").deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: file("a"))
+        let draft = ComposerDraft(rowId: "a")
+        XCTAssertEqual(draft.durability, .standIn)
+        XCTAssertEqual(draft.text, "")
+        draft.text = "typed"
+        await draft.saveNow()
+        draft.text = ""
+        await draft.saveNow()
+        XCTAssertEqual(try Data(contentsOf: file("a")), Data("not json".utf8), "neither written nor removed")
+        // Readable again, but not loaded again in this process.
+        try FileManager.default.removeItem(at: file("a"))
+        XCTAssertEqual(ComposerDraft(rowId: "a").durability, .standIn)
+    }
+
+    func testADraftFromANewerVersionIsStoodInFor() async throws {
+        try FileManager.default.createDirectory(
+            at: file("a").deletingLastPathComponent(), withIntermediateDirectories: true)
+        let newer = #"{"schema_version":99,"payload":{"text":"from the future"}}"#
+        try Data(newer.utf8).write(to: file("a"))
+        let draft = ComposerDraft(rowId: "a")
+        XCTAssertEqual(draft.durability, .standIn)
+        draft.text = "typed"
+        await draft.saveNow()
+        XCTAssertEqual(try String(contentsOf: file("a")), newer)
+    }
+
+    func testAFailedSaveIsSaidAndTriedAgain() async throws {
+        let draft = ComposerDraft(rowId: "a")
+        // A directory where the file belongs makes the write fail.
+        try FileManager.default.createDirectory(at: file("a"), withIntermediateDirectories: true)
+        draft.text = "kept in memory"
+        await draft.saveNow()
+        XCTAssertEqual(draft.durability, .unsaved)
+        XCTAssertEqual(draft.text, "kept in memory")
+        try FileManager.default.removeItem(at: file("a"))
+        draft.text = "kept in memory, then saved"
+        await draft.saveNow()
+        XCTAssertEqual(draft.durability, .saved)
+        XCTAssertEqual(ComposerDraft(rowId: "a").text, "kept in memory, then saved")
+    }
+
+    func testAStoredDraftIsLeftOutOfBackups() async throws {
+        let draft = ComposerDraft(rowId: "a")
+        draft.text = "x"
+        await draft.saveNow()
+        let values = try file("a").resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+    }
+
+    func testASessionsDraftSurvivesTheSession() async throws {
+        func session() -> ConversationSession {
+            ConversationSession(
+                conversationId: "row",
+                api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+                connectivity: ConnectivityMonitor())
+        }
+        let first = session()
+        first.draft.text = "before going back"
+        await first.draft.saveNow()
+        XCTAssertEqual(session().draft.text, "before going back")
+    }
+
+    func testAnOlderRevisionIsSupersededNotWritten() async {
+        let writer = DiskStore.versionedWriter(name: "receipts", version: 1)
+        let older = writer.reserveRevision()
+        let newer = writer.reserveRevision()
+        let newerReceipt = await writer.saveReceipt("new", revision: newer)
+        let olderReceipt = await writer.saveReceipt("old", revision: older)
+        XCTAssertEqual(newerReceipt, .written(revision: newer))
+        XCTAssertEqual(olderReceipt, .superseded)
+        XCTAssertEqual(DiskStore.loadVersioned(String.self, name: "receipts", version: 1), "new")
+    }
+}

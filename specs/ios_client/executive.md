@@ -73,7 +73,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-021 prose comments | Lifecycle specified in `ios_prose_feedback.allium`; deferred (ADR-309), `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 | REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`, `ConversationListState` (shape, color and words; tested) |
 | REQ-IOS-025 message annotations | Not started (`tasks/42005-p1-blocked--ios-message-annotations.md`) |
-| REQ-IOS-026 durable draft | Not started; the composer draft is `ConversationView` view state (`tasks/42003-p1-ready--ios-durable-composer-draft.md`). Lifecycle: `ios_draft.allium` |
+| REQ-IOS-026 durable draft | Partial: text and images per transcript row are kept across navigation, backgrounding and relaunch (`Store/DraftStore.swift`, `ComposerView`; `DraftStoreTests`). Not yet: recorded submission and relaunch recovery, server relations and read-only blocks, removal on deletion and sign-out (`tasks/42003-p1-ready--ios-durable-composer-draft.md`, leaves b to d). Lifecycle: `ios_draft.allium` |
 | REQ-IOS-028 tail follow | `TranscriptScroll` (follow mode, table tested), `TranscriptScrollBridge` (reader moves, decided where a gesture ends), `ConversationTranscriptView` and `StreamingBubble` (latch, ADR-351); hosted `TranscriptFollowTests`, real swipes in `testASwipeBackToTheTailFollowsAgain`. Arrivals while reading: "New messages" control in `ConversationTranscriptView`; hosted `testAMessageThatArrivesLeavesAReaderInPlace`, real gestures in `testAMessageThatArrivesWhileReadingIsOffered` and, with the fixture's timer, `testWhatArrivesByItselfIsFollowedOrOffered`. The announcement and reduced motion are not covered by a test. Known gap: a message that does not end the reply (steering, or a message from another device) is drawn above the streaming reply, and a reader inside the reply can be moved down by that row (`tasks/42014`; `testASteerAboveTheReplyLeavesTheReaderInPlace` expects the failure). |
 
 ## Planned iOS vNext Program
@@ -131,9 +131,6 @@ migration.
 - Grounding/file browsing and the prose reader/commenting interface
   (`REQ-IOS-019` through `REQ-IOS-021`) are not implemented in the native
   client and are deferred by ADR-309.
-- Aggregate reconciliation can treat the row id of a conversation created on this
-  device as a removed ProductConversation and delete its session, snapshot and
-  outbox (deviation from REQ-IOS-005, `tasks/42007-p0-ready--ios-reconciliation-deletes-created-conve.md`).
 - `Outbox.enqueue` returns an entry when its disk write fails, so the composer
   clears although the message is in memory only (deviation from REQ-IOS-026).
 - The `recoverable_inconsistency` trigger is time-based rather than

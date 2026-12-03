@@ -7,7 +7,6 @@ struct ConversationView: View {
     @Environment(\.scenePhase) private var scenePhase
     let session: ConversationSession
 
-    @State private var draft = ""
     @State private var readCursor = ReadCursor()
 
     var body: some View {
@@ -35,6 +34,7 @@ struct ConversationView: View {
         .onDisappear {
             readCursor.disappeared()
             session.closeView()
+            Task { await session.draft.saveNow() }
         }
         .onChange(of: model.notificationOpens[session.conversationId]) {
             readCursor.reopened()
@@ -44,7 +44,12 @@ struct ConversationView: View {
         .onChange(of: model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)) { advanceRead() }
         .onChange(of: session.messages.last?.message_id) { advanceRead() }
         .onChange(of: scenePhase) {
-            if scenePhase == .active { advanceRead() } else { readCursor.stop() }
+            if scenePhase == .active {
+                advanceRead()
+            } else {
+                readCursor.stop()
+                Task { await session.draft.saveNow() }
+            }
         }
         .onChange(of: model.connectivity.isOnline) { advanceRead() }
     }
@@ -95,7 +100,7 @@ struct ConversationView: View {
                     streamingRequestId: session.streamingRequestId,
                     outboxSession: session)
                 StateDetailView(session: session, availableHeight: availableHeight)
-                ComposerView(session: session, draft: $draft)
+                ComposerView(session: session, draft: session.draft)
             }
         }
     }

@@ -45,3 +45,9 @@ PR 745 edits `ConversationView.swift`, `ConversationSession.swift` and `AppModel
 - Stored number high-water mark survives removal and relaunch, and restarts at 1 when empty.
 - Superseded and failed writes never count as receipts. Over-budget returned images block the send. Read-only drafts reject edits.
 - A UI test types, navigates back, reopens and finds the text, and again after relaunch.
+
+## Leaves (one PR each)
+- (a) Store and composer binding: `Store/DraftStore.swift` (`ComposerDraft`, `StoredDraft` with annotations, unfinished note, relation and submission in the stored shape from the start), saves within a second and at once on close, background and send, write receipts on `VersionedDiskWriter`, backup exclusion and first-unlock protection, the in-memory stand-in for an unreadable or newer file, and the composer's note when a draft is not saved.
+- (b) Recorded submission: `Outbox.enqueue` reports its write, `storageWritable` reloaded, the "from recorded draft" mark, the drain loads the draft first, relaunch recovery. Until it lands, a crash between the queue write and the draft's clearing can leave sent text in the draft.
+- (c) Relations and read-only blocks: stored relation and source, lookup by row id, blocks above the composer and in History, other rows' queue entries.
+- (d) Removal on permanent deletion, sign-out and clearing local data; close and archive blocked by a submission.
