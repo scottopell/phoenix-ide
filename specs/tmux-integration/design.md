@@ -293,7 +293,7 @@ short-lived process spawn) and the only reliable way to detect both
 post-Phoenix-restart (probe → live, no in-memory entry needed) and
 post-system-reboot (probe → dead_socket, recreate).
 
-### PTY env injection
+### PTY environment
 
 A tmux pane's shell is a child of the tmux **server**, not of the
 `tmux attach` client the in-app terminal execs — so it inherits the
@@ -302,12 +302,8 @@ server's environment, captured when the server is spawned. By default a
 secrets (LLM API keys, gateway config); inheriting it would leak those into
 every pane and diverge from the direct-shell path. The `new-session` command is
 therefore spawned from a **cleared** environment set to exactly the explicit
-construction `build_env_for_tmux` produces — the fixed base, the
-`PtyEnvInjection` (a `PATH` prefix for the `phx` shim plus `PHOENIX_API_URL` /
-`PHOENIX_SUGGEST_TOKEN`, see `specs/command-suggestion` REQ-CSUG-006), and the
-safe-var allowlist (`specs/terminal` REQ-TERM-002). This makes pane environments
-identical to the direct-shell path and keeps secrets out of panes — an
-enumerated set, never a blind copy of the server's environment.
+construction specified by `specs/terminal` REQ-TERM-002, plus the generated
+tmux server identity token.
 
 ### Server config (server.conf)
 
@@ -315,43 +311,13 @@ Phoenix ships a tmux server config, loaded with `-f` at server spawn. Beyond
 the screen/scrollback settings it advertises the `hyperlinks` terminal feature:
 
 ```
-set -as terminal-features "*:hyperlinks"
+set -as terminal-features ",*:hyperlinks"
 ```
 
 tmux forwards OSC 8 hyperlinks to its client only when the client's terminal is
 known to support them. Without this directive tmux strips the hyperlink wrapper
-and only the visible text reaches xterm.js — which would silently break the
-`phxrun:` click-to-run links (`specs/command-suggestion` REQ-CSUG-007,
-`specs/terminal-panel`).
-
-### Companion refresh on reuse
-
-The `phx` companion setup (the `phx` shim on PATH plus the `hyperlinks` feature)
-is established when a server is *spawned*. A server that predates the feature, or
-an Phoenix upgrade, is *reused* by `ensure_live` (probe → live) and never
-re-spawned, so its panes would otherwise lack both. A version stamp closes the
-gap: every spawned server carries `PHOENIX_COMPANION_VERSION` in its global
-environment, and on reuse `ensure_live` reads it back; a missing or older stamp
-triggers a one-time, non-destructive refresh:
-
-- `set -ag terminal-features ",*:hyperlinks"` — restores OSC-8 forwarding for the
-  next fresh attach (the relay re-attaches per panel open, so the user gets it
-  then).
-- `set -g default-command` to a wrapper that prepends the `phx` bin dir to
-  `PATH` before `exec`-ing the shell — so new windows/panes resolve `phx`. A
-  `set-environment -g PATH` does *not* work here: tmux takes a new pane's `PATH`
-  from the server process, ignoring the global-environment override (it does
-  honor the override for non-`PATH` vars). `default-command` is the seam that
-  reaches a new pane's `PATH` without restarting the server.
-- `set-environment -g` for `PHOENIX_API_URL` / `PHOENIX_SUGGEST_TOKEN` — these
-  *do* propagate to new panes via the global environment.
-- update the stamp; a one-time `display-message` tells the user a new window
-  picks up `phx`.
-
-Recreating the server would also fix the *current* pane (whose shell already
-exported its `PATH` and cannot be changed from outside), but would destroy the
-user's running panes and jobs — so the refresh is non-destructive and the
-current pane is handled by the hint instead.
+and only the visible text reaches xterm.js. Forwarding preserves web
+hyperlinks in the terminal panel (REQ-TPANEL-010).
 
 ## Tool Dispatch (REQ-TMUX-003, REQ-TMUX-010)
 

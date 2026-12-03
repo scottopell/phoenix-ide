@@ -139,11 +139,6 @@ AND SHALL reject requests using invalid or revoked tokens with HTTP 404
 the password. The share token is the authorization -- it grants read-only
 access to one specific conversation.
 
-The same shape -- exempt from the password middleware, gated by its own scoped
-token -- backs `/api/suggest`'s capability token (`specs/command-suggestion`
-REQ-CSUG-003). That token additionally binds to the password fingerprint (like
-a session token), so rotating `PHOENIX_PASSWORD` revokes it.
-
 ---
 
 ### REQ-AUTH-007: Multiple Simultaneous Viewers
@@ -186,7 +181,7 @@ SO THAT one raw bearer cannot inhabit both owner and peer authority domains
 
 THE SYSTEM SHALL persist only a nonrecoverable verifier of the peer credential and SHALL deny that verifier through bounded agent SQL reads
 
-THE SYSTEM SHALL deny bounded agent SQL reads of every credential Phoenix itself writes, including owner session tokens and their password fingerprints, the suggest capability token and its password fingerprint, share tokens, MCP OAuth secrets and tokens, federation credential verifiers, and outbound peer bearer credentials
+THE SYSTEM SHALL deny bounded agent SQL reads of every credential Phoenix itself writes, including owner session tokens and their password fingerprints, share tokens, MCP OAuth secrets and tokens, federation credential verifiers, and outbound peer bearer credentials
 
 ---
 
@@ -201,3 +196,11 @@ WHERE `PHOENIX_PASSWORD` is set
 THE SYSTEM SHALL apply the owner and peer authentication rules of REQ-AUTH-001 and REQ-AUTH-009 to those surfaces
 
 **Rationale:** Without a password every request reaching the server is treated as the owner, so enrollment administration would be open to the network that peers must be able to reach. See ADR-352.
+
+---
+
+### REQ-AUTH-011: Retire Command Suggestion Credentials
+
+WHEN upgrading a Phoenix database that contains a legacy command suggestion token or its associated password fingerprint
+THE SYSTEM SHALL discard those credential records
+AND SHALL preserve credentials for other capabilities.

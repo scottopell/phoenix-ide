@@ -401,24 +401,6 @@ class PhoenixClient:
         )
         resp.raise_for_status()
 
-    def suggest(self, query: str, model: str | None = None) -> list[str]:
-        """One-shot shell-command suggestion. Stateless: no conversation.
-
-        /api/suggest is gated by the PHOENIX_SUGGEST_TOKEN capability token
-        (injected into Phoenix terminal sessions), not the master password —
-        so run this inside a Phoenix terminal, or export the token yourself.
-        """
-        payload: dict = {"query": query}
-        if model:
-            payload["model"] = model
-        headers = {}
-        token = os.environ.get("PHOENIX_SUGGEST_TOKEN")
-        if token:
-            headers["X-Phoenix-Suggest-Token"] = token
-        resp = self.http.post(f"{self.base_url}/api/suggest", json=payload, headers=headers)
-        resp.raise_for_status()
-        return resp.json().get("commands", [])
-
     def get_messages(self, conv_id: str, after_sequence: int = 0) -> dict:
         """Get conversation with messages."""
         params = {}
@@ -589,19 +571,6 @@ class PhoenixClient:
             return self.poll_until_complete(conv_id, timeout, interval)
         else:
             return self.stream_until_complete(conv_id, timeout)
-
-
-def osc8_run_link(command: str) -> str:
-    """Render a command as a clickable OSC 8 hyperlink with a phxrun: URI.
-
-    The visible text is the command itself (prefixed with ▶ to signal it is
-    runnable); the link target carries the base64-encoded command. Phoenix's
-    terminal intercepts phxrun: links and drops the decoded command onto the
-    shell prompt for the user to review and run.
-    """
-    b64 = base64.b64encode(command.encode()).decode()
-    esc, st = "\033", "\033\\"
-    return f"{esc}]8;;phxrun:{b64}{st}▶ {command}{esc}]8;;{st}"
 
 
 def encode_image(path: str) -> dict:
@@ -924,9 +893,6 @@ def parse_kv_pairs(pairs: tuple[str, ...]) -> dict[str, str]:
               help='Model ID for new conversations (e.g. claude-4.5-sonnet)')
 @click.option('--list-models', is_flag=True, help='List available models and exit')
 @click.option('--list-projects', is_flag=True, help='List projects and exit')
-@click.option('--suggest', 'suggest', is_flag=True,
-              help='One-shot shell-command suggestion (stateless). MESSAGE may be piped on stdin. '
-                   'Emits clickable run-links for the Phoenix terminal.')
 # Discovery (REQ-CLI-011)
 @click.option('--list-conversations', is_flag=True,
               help='List all conversations and exit')
@@ -981,7 +947,7 @@ def parse_kv_pairs(pairs: tuple[str, ...]) -> dict[str, str]:
 @click.option('--poll', is_flag=True, help='Use polling instead of SSE streaming')
 @click.option('--password', envvar='PHOENIX_PASSWORD', default=None,
               help='Password for authenticated access (or set PHOENIX_PASSWORD)')
-def main(message, conversation, directory, images, model, list_models, list_projects, suggest, list_conversations, search_conversations, search_limit, respond, respond_json, dismiss_question, dismiss_error, cancel_steer, continue_conv, diff, git_status, usage, system_prompt, tasks, show_version, deployment, show_env, mcp_status, usage_overview, trajectory_export, api_url, timeout, poll_interval, poll, password):
+def main(message, conversation, directory, images, model, list_models, list_projects, list_conversations, search_conversations, search_limit, respond, respond_json, dismiss_question, dismiss_error, cancel_steer, continue_conv, diff, git_status, usage, system_prompt, tasks, show_version, deployment, show_env, mcp_status, usage_overview, trajectory_export, api_url, timeout, poll_interval, poll, password):
     """Send a message to Phoenix IDE and wait for response.
 
     Uses SSE (Server-Sent Events) for real-time streaming by default.
@@ -1068,7 +1034,6 @@ def main(message, conversation, directory, images, model, list_models, list_proj
     legacy_selected = [name for name, flag in [
         ('--list-models', list_models),
         ('--list-projects', list_projects),
-        ('--suggest', suggest),
     ] if flag]
     if len(conv_selected) > 1:
         raise click.UsageError(
@@ -1094,15 +1059,14 @@ def main(message, conversation, directory, images, model, list_models, list_proj
             "--search-limit requires --search-conversations."
         )
     # A positional MESSAGE combined with any early-return mode (other than
-    # --continue / --suggest, which consume it) is silently dropped. Reject.
-    message_consuming = continue_conv or suggest
-    if message and not message_consuming and (
+    # --continue, which consumes it) is silently dropped. Reject.
+    if message and not continue_conv and (
         conv_selected or platform_selected or discovery_selected or legacy_selected
     ):
         modes = conv_selected + platform_selected + discovery_selected + legacy_selected
         raise click.UsageError(
             f"Conflicting: MESSAGE cannot be combined with {', '.join(modes)}. "
-            f"(Only --continue and --suggest consume MESSAGE.)"
+            f"(Only --continue consumes MESSAGE among these modes.)"
         )
     # --continue sends only the handoff text; the continuation endpoint does
     # not accept images, so --images would be silently discarded (REQ-CLI-003).
@@ -1190,22 +1154,6 @@ def main(message, conversation, directory, images, model, list_models, list_proj
             for p in projects:
                 convs = p.get('conversation_count', 0)
                 click.echo(f"  {p.get('name', p['id']):30s} {convs} conversation(s)  {p.get('repo_root', '')}")
-        return
-
-    if suggest:
-        # Query comes from MESSAGE or, if absent, stdin (so prompts can be piped).
-        query = message
-        if not query and not sys.stdin.isatty():
-            query = sys.stdin.read().strip()
-        if not query:
-            raise click.UsageError("--suggest needs a query as MESSAGE or piped on stdin.")
-        commands = client.suggest(query, model=model)
-        if not commands:
-            click.echo("No commands suggested.", err=True)
-            return
-        click.echo("Suggested commands (click ▶ to drop onto your prompt):", err=True)
-        for command in commands:
-            print(osc8_run_link(command))
         return
 
     if list_conversations:

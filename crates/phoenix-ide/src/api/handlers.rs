@@ -45,9 +45,8 @@ use super::types::{
     ProjectFileSearchQuery, ProjectSkillsQuery, ProjectTasksQuery, ReadFileResponse,
     RecentManagementRootSuggestion, RecentManagementRootSuggestionsResponse,
     ReconcileAcceptedMessagesRequest, ReconcileAcceptedMessagesResponse, SkillEntry,
-    SkillsResponse, SuccessResponse, SuggestRequest, SuggestResponse, SystemPromptResponse,
-    TaskCountQuery, TaskCountResponse, TaskEntry, TasksResponse, UpgradeModelRequest,
-    ValidateCwdResponse,
+    SkillsResponse, SuccessResponse, SystemPromptResponse, TaskCountQuery, TaskCountResponse,
+    TaskEntry, TasksResponse, UpgradeModelRequest, ValidateCwdResponse,
 };
 use super::AppState;
 use crate::api::terminal_ws::{terminal_ws_global_handler, terminal_ws_handler};
@@ -368,10 +367,6 @@ pub(crate) fn create_router_with_inventory(
             "/api/conversations/{id}/system-prompt",
             get(get_system_prompt),
         )
-        // One-shot shell-command suggestion. Stateless: a single LLM
-        // completion with no conversation, no tools, no persistence. The
-        // terminal renders results as click-to-run affordances.
-        .route("/api/suggest", post(suggest_handler))
         // Slug resolution (REQ-API-007)
         .route("/api/conversations/by-slug/{slug}", get(get_by_slug))
         .route(
@@ -6982,62 +6977,6 @@ pub(crate) fn title_from_text(text: &str) -> String {
 }
 
 // ============================================================
-// One-shot command suggestion
-// ============================================================
-
-/// `POST /api/suggest` — return suggested shell commands for a natural-language
-/// query. Stateless and tool-less: a single LLM completion, nothing executed or
-/// persisted server-side.
-async fn suggest_handler(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<SuggestRequest>,
-) -> Result<Json<SuggestResponse>, AppError> {
-    // Capability-token gate: the endpoint is exempt from the password
-    // middleware, so authorization rests entirely on the scoped token the
-    // server injected into the PTY env (held by `phx`, never the password).
-    let provided = headers
-        .get("x-phoenix-suggest-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    // Constant-time compare, matching the password path: an empty provided token
-    // is rejected up front so it can never match an (unexpected) empty server token.
-    if provided.is_empty()
-        || !super::auth::constant_time_eq(provided.as_bytes(), state.suggest_token.as_bytes())
-    {
-        return Err(AppError::Forbidden(
-            "invalid or missing suggest token".to_string(),
-        ));
-    }
-
-    let query = req.query.trim();
-    if query.is_empty() {
-        return Err(AppError::BadRequest("query must not be empty".to_string()));
-    }
-
-    let (model_id, llm) = match &req.model {
-        Some(id) => state
-            .llm_registry
-            .get(id)
-            .map(|service| (id.clone(), service)),
-        None => state.llm_registry.get_cheap_model_with_id(),
-    }
-    .ok_or_else(|| AppError::Internal("no LLM model available".to_string()))?;
-    let effective_effort = state.llm_registry.effective_effort(&model_id, None);
-
-    let commands = crate::suggest::suggest_commands(
-        query,
-        llm,
-        effective_effort,
-        state.llm_registry.output_token_limit(&model_id),
-    )
-    .await
-    .map_err(AppError::Internal)?;
-
-    Ok(Json(SuggestResponse { commands }))
-}
-
-// ============================================================
 // Slug Resolution (REQ-API-007)
 // ============================================================
 
@@ -9990,7 +9929,6 @@ pub(crate) mod hard_delete_cascade_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -15129,7 +15067,6 @@ mod regenerate_conversation_name_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -15604,7 +15541,6 @@ mod upgrade_model_state_guard_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -16040,7 +15976,6 @@ mod file_read_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -16859,7 +16794,6 @@ mod chat_authority_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -17661,7 +17595,6 @@ mod lifecycle_handler_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()

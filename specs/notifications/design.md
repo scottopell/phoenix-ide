@@ -248,4 +248,4 @@ a clear "what fires me" rule that doesn't overlap with the other.
 - `specs/sse_wire/`: every desktop-notification trigger reads from `state_change` events. The notification system is a parallel consumer of the same stream the conversation atom drives off. No new SSE event types needed.
 - `specs/bedrock/`: phase transitions (`awaiting_task_approval`, `awaiting_user_response`, `error`, `context_exhausted`, busy → idle) define notification-worthiness. Same source of truth as the conversation atom and the StateBar.
 - `specs/conversation-ui/`: the `<Toast />` container is mounted in `DesktopLayout.tsx:111`. The eventual notification settings panel would live in the same chrome.
-- `specs/terminal-panel/` REQ-TPANEL-009: the assist-setup error path currently uses `console.error` and is documented as a gap. Once REQ-NOTIF-002 is the canonical visible-error mechanism, that gap closes by routing through `useToast.showError`.
+- `specs/terminal-panel/` REQ-TPANEL-006: the assist-setup error path uses `useToast.showError`.

@@ -315,7 +315,7 @@ fn throttle_key(req_headers: &header::HeaderMap, peer: Option<SocketAddr>) -> St
 }
 
 /// Constant-time string comparison to prevent timing attacks on secret checks.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -461,14 +461,6 @@ fn is_exempt_path(path: &str) -> bool {
     }
 
     if path.starts_with("/api/federation/peer/") {
-        return true;
-    }
-
-    // Command suggestion is gated by its own scoped capability token
-    // (PHOENIX_SUGGEST_TOKEN), checked inside the handler — not the master
-    // password. Exempt it from the password middleware so the in-terminal
-    // `phx`, which holds the token but not the password, can reach it.
-    if path == "/api/suggest" {
         return true;
     }
 
@@ -805,7 +797,6 @@ mod tests {
             "/api/share/{token}/svg-artifacts/{artifact_id}/source",
             "/api/share/{token}/svg-artifacts/{artifact_id}/download",
             "/assets/{*path}",
-            "/api/suggest",
             "/api/mcp/oauth/callback",
         ];
         let allowed: std::collections::BTreeSet<&str> = EXEMPT_OWNER_ROUTES

@@ -1047,6 +1047,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "subagent_continuation",
         sql: include_str!("migrations/subagent_continuation.sql"),
     },
+    Migration {
+        version: 200,
+        name: "retire_suggest_capability",
+        sql: include_str!("migrations/retire_suggest_capability.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17100,14 +17105,8 @@ mod tests {
 
     #[tokio::test]
     async fn suggest_capability_moves_out_of_app_settings() {
-        let migration = MIGRATIONS
-            .iter()
-            .find(|migration| migration.name == "suggest_capability_credentials")
-            .unwrap();
         for persisted in [true, false] {
-            let db = crate::Database::open_in_memory().await.unwrap();
-            sqlx::raw_sql("DROP TABLE suggest_capability")
-                .execute(db.pool())
+            let db = crate::Database::open_in_memory_prefix_for_test(197)
                 .await
                 .unwrap();
             db.set_app_setting("unrelated", "kept").await.unwrap();
@@ -17117,13 +17116,16 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sqlx::raw_sql(migration.sql)
-                .execute(db.pool())
-                .await
-                .unwrap();
+            assert_eq!(run_through_for_test(db.pool(), 198).await.unwrap(), 1);
 
             let expected = persisted.then(|| ("minted".to_owned(), "fp".to_owned()));
-            assert_eq!(db.suggest_capability().await.unwrap(), expected);
+            let credential: Option<(String, String)> = sqlx::query_as(
+                "SELECT token, password_fingerprint FROM suggest_capability WHERE id = 1",
+            )
+            .fetch_optional(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(credential, expected);
             assert_eq!(db.get_app_setting("suggest_token").await.unwrap(), None);
             assert_eq!(
                 db.get_app_setting("suggest_token_password_fingerprint")
@@ -17138,11 +17140,57 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn suggest_capability_is_retired_by_forward_migration() {
+        for predecessor in [197, 199] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("suggest-upgrade.sqlite");
+            let db = crate::Database::open_prefix_for_test(path.to_str().unwrap(), predecessor)
+                .await
+                .unwrap();
+            db.set_app_setting("unrelated", "kept").await.unwrap();
+            if predecessor == 197 {
+                db.set_app_setting("suggest_token", "minted").await.unwrap();
+                db.set_app_setting("suggest_token_password_fingerprint", "fp")
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("INSERT INTO suggest_capability VALUES (1, 'minted', 'fp')")
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+            }
+            db.pool().close().await;
+
+            let db = crate::Database::open(path.to_str().unwrap()).await.unwrap();
+            assert_eq!(
+                run_pending_migrations(db.pool()).await.unwrap(),
+                200 - predecessor
+            );
+            let table_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'suggest_capability')",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert!(!table_exists);
+            for key in ["suggest_token", "suggest_token_password_fingerprint"] {
+                assert_eq!(db.get_app_setting(key).await.unwrap(), None);
+            }
+            assert_eq!(
+                db.get_app_setting("unrelated").await.unwrap().as_deref(),
+                Some("kept")
+            );
+            assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
+        }
+    }
+
     #[test]
     fn capability_migrations_are_forward_only_and_unique() {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (200, "retire_suggest_capability"),
             (199, "subagent_continuation"),
             (198, "suggest_capability_credentials"),
             (197, "retire_fork_proposals"),

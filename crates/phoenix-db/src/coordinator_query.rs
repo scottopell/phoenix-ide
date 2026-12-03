@@ -414,10 +414,8 @@ fn read_allowed(table: &str, column: &str) -> bool {
         && table != "message_fts"
         && !matches!(
             (table.as_str(), column.as_str()),
-            (
-                "auth_sessions" | "suggest_capability",
-                "token" | "password_fingerprint"
-            ) | ("share_tokens", "token")
+            ("auth_sessions", "token" | "password_fingerprint")
+                | ("share_tokens", "token")
                 | ("mcp_oauth_registrations", "client_secret")
                 | ("mcp_oauth_tokens", "access_token" | "refresh_token")
                 | ("federation_enrollments", "credential_verifier")
@@ -827,8 +825,6 @@ mod tests {
             ("mcp_oauth_tokens", "refresh_token"),
             ("federation_enrollments", "credential_verifier"),
             ("federation_peer_connections", "bearer_credential"),
-            ("suggest_capability", "token"),
-            ("suggest_capability", "password_fingerprint"),
         ] {
             assert!(!read_allowed(table, column), "{table}.{column}");
         }
