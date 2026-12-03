@@ -1359,6 +1359,31 @@ describe('StateBar status line priorities', () => {
     expect(document.querySelector('.statebar-mobile-section--runtime .context-indicator')).toBeVisible();
   });
 
+  it('uses an icon for Ember’s wake and opens Files from the compact drawer', async () => {
+    setMobileViewport(true);
+    const onOpenFiles = vi.fn();
+    renderStateBar({
+      ...working,
+      onOpenFiles,
+      conversationExtension: { summary: <span>Watching 3</span>, details: <div>Extension details</div> },
+    });
+    const summary = `next wake ${formatReminderWakeTime(wake, NOW)}`;
+    const icon = await screen.findByTitle(summary);
+    expect(icon).toHaveAccessibleName(summary);
+    expect(icon.textContent).toBe('');
+    expect(icon.querySelector('svg')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Browse project files' })).not.toBeInTheDocument();
+
+    fireEvent.click(icon);
+
+    expect(within(screen.getByRole('region', { name: 'Reminders' })).getByText(summary)).toBeVisible();
+    const files = screen.getByRole('button', { name: 'Browse project files' });
+    expect(files).toBeVisible();
+    expect(files.closest('.statebar-mobile-details')).not.toBeNull();
+    fireEvent.click(files);
+    expect(onOpenFiles).toHaveBeenCalledOnce();
+  });
+
   it('uses one Coordinator details control that absorbs the summary and the model control', () => {
     renderStateBar({
       ...working,

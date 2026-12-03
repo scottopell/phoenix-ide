@@ -907,23 +907,6 @@
       flex: 1 1 auto;
       max-width: none;
     }
-
-    .statebar-mobile-primary--coordinator:has(.statebar-reminder--glyph) {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      gap: 0 8px;
-    }
-
-    .statebar-mobile-primary--coordinator:has(.statebar-reminder--glyph) .statebar-mobile-slug {
-      max-width: 26vw;
-    }
-
-    .statebar-mobile-primary--coordinator .statebar-mobile-metrics:has(.statebar-reminder--glyph) {
-      grid-column: 1 / -1;
-      grid-row: 2;
-      gap: 10px;
-      padding: 0 0 8px;
-    }
   }
 
   /* Below this width the wake time truncates, after the title and the state
@@ -941,7 +924,7 @@
       flex-shrink: 1;
     }
 
-    .statebar-mobile-metrics .statebar-reminder--glyph {
+    .statebar-mobile-metrics .statebar-reminder--glyph:has(> span) {
       flex-shrink: 1;
       min-width: 28px;
       overflow: hidden;
@@ -1088,11 +1071,11 @@
     border-color: var(--text-muted);
   }
 
-  .statebar-mobile-section--terminal {
+  .statebar-mobile-section--launcher {
     padding: 0;
   }
 
-  .statebar-terminal-launcher {
+  .statebar-drawer-launcher {
     width: 100%;
     min-width: 0;
     min-height: 52px;
@@ -1108,11 +1091,11 @@
     cursor: pointer;
   }
 
-  .statebar-terminal-launcher:hover {
+  .statebar-drawer-launcher:hover {
     background: var(--bg-tertiary);
   }
 
-  .statebar-terminal-launcher:focus-visible {
+  .statebar-drawer-launcher:focus-visible {
     outline: 2px solid var(--accent-blue, currentColor);
     outline-offset: -2px;
   }

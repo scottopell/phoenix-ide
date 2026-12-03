@@ -338,7 +338,7 @@ export function StateBar({
   const reminderItems = reminders ? {
     announcement: <ReminderAnnouncement handle={reminderHandle} />,
     status: <ReminderWakeStatus key={reminders.conversationId} handle={reminderHandle} readOnly={remindersReadOnly} />,
-    glyph: <ReminderWakeGlyph handle={reminderHandle} />,
+    glyph: <ReminderWakeGlyph handle={reminderHandle} iconOnly={conversationExtension !== undefined} />,
     drawer: <ReminderDrawerSection handle={reminderHandle} readOnly={remindersReadOnly} />,
   } : null;
   const [mobileExpanded, setMobileExpanded] = useState(false);
@@ -1273,7 +1273,7 @@ export function StateBar({
               </div>
             )}
             <div className="statebar-mobile-actions">
-              {renderFilesButton()}
+              {!conversationExtension && renderFilesButton()}
               <button
                 ref={detailsToggleRef}
                 type="button"
@@ -1304,6 +1304,14 @@ export function StateBar({
                   </div>
                   {conversationExtension.details}
                 </section>
+              )}
+              {mobileExpanded && conversationExtension && onOpenFiles && (
+                <div className="statebar-mobile-section statebar-mobile-section--launcher">
+                  <button type="button" className="statebar-drawer-launcher" onClick={onOpenFiles}>
+                    <FolderTree size={20} aria-hidden="true" />
+                    <span>Browse project files</span>
+                  </button>
+                </div>
               )}
               {mobileExpanded && conversation && (
                 <>
@@ -1380,13 +1388,13 @@ export function StateBar({
 
               {terminalLauncher && (
                 <section
-                  className="statebar-mobile-section statebar-mobile-section--terminal"
+                  className="statebar-mobile-section statebar-mobile-section--launcher"
                   aria-label="Terminal"
                 >
                   <button
                     ref={terminalLauncher.buttonRef}
                     type="button"
-                    className="statebar-terminal-launcher"
+                    className="statebar-drawer-launcher"
                     onClick={(event) => {
                       event.stopPropagation();
                       terminalLauncher.onOpen();

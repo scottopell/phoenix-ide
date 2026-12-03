@@ -287,7 +287,8 @@ AND SHALL place model, effort, and speed, and on the Coordinator the watch, runn
 
 WHEN the compact StateBar is collapsed
 THE SYSTEM SHALL show run state, a non-interactive context usage readout, and any next reminder wake in the collapsed StateBar
-AND SHALL give the Coordinator identity and run state room on narrow phones by placing context and reminder status in a second row when a wake indicator is present
+AND SHALL keep the Coordinator identity, run state, context usage and any reminder icon on one row
+AND SHALL place the Coordinator's available project files action in the expanded status drawer
 AND SHALL treat a tap on any of those as expanding the StateBar
 
 WHEN a new backend state variant is added

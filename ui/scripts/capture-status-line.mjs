@@ -20,6 +20,7 @@ runSurfaceCapture({
     const label = `${id}/${viewport.name}`;
     await page.screenshot({ path: `${outDir}/${id}--${viewport.name}.png` });
     const compact = viewport.width <= 1024;
+    const coordinator = id.startsWith('coordinator');
     const geometry = await page.evaluate(() => {
       // Visible fraction after intersecting with every clipping ancestor.
       const fullyVisible = (element) => {
@@ -36,18 +37,16 @@ runSurfaceCapture({
         return rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5;
       };
       const first = (selector) => document.querySelector(selector);
+      const name = first('.statebar-mobile-slug .slug-text');
+      const status = first('.statebar-mobile-status')?.getBoundingClientRect();
+      const reminder = first('.statebar-reminder--glyph');
+      const alarm = reminder?.getBoundingClientRect();
       return {
         elapsed: fullyVisible(first('.state-text__elapsed')),
         elapsedText: first('.state-text__elapsed')?.textContent ?? null,
-        coordinatorNameFits: (() => {
-          const name = first('.statebar-mobile-slug .slug-text');
-          return name?.scrollWidth === name?.clientWidth;
-        })(),
-        hasSeparateMetricsRow: (() => {
-          const status = first('.statebar-mobile-status')?.getBoundingClientRect();
-          const reminder = first('.statebar-reminder--glyph')?.getBoundingClientRect();
-          return status !== undefined && reminder !== undefined && reminder.top >= status.bottom;
-        })(),
+        coordinatorNameFits: Boolean(name && name.scrollWidth === name.clientWidth),
+        reminderOnStatusRow: Boolean(status && alarm && alarm.top < status.bottom && alarm.bottom > status.top),
+        reminderText: reminder?.textContent ?? null,
         context: fullyVisible(first('.context-readout') ?? first('.context-indicator')),
         reminder: fullyVisible(first('.statebar-reminder')),
         badge: fullyVisible(first('#state-bar-left .pr-badge')),
@@ -73,15 +72,16 @@ runSurfaceCapture({
     }
     if (compact) {
       assert.equal(geometry.chevron, true, message);
-      assert.equal(geometry.files, true, message);
+      assert.equal(geometry.files, coordinator ? null : true, message);
       if (id === 'coordinator-working') {
         assert.equal(geometry.coordinatorNameFits, true, message);
-        assert.equal(geometry.hasSeparateMetricsRow, viewport.width <= 600, message);
+        assert.equal(geometry.reminderOnStatusRow, true, message);
+        assert.equal(geometry.reminderText, '', message);
       }
     } else {
       assert.equal(geometry.details, true, message);
       if (COUNTERLESS.has(id)) assert.ok(geometry.popoverBottom !== null && geometry.popoverBottom <= geometry.composerTop, message);
-      if (!id.startsWith('coordinator')) {
+      if (!coordinator) {
         assert.equal(geometry.badge, true, message);
         assert.equal(geometry.selector, true, message);
       }
@@ -90,11 +90,11 @@ runSurfaceCapture({
       // The widest row: long elapsed and a next-day wake.
       for (const width of [320, 360, 390]) {
         await page.setViewportSize({ width, height: viewport.height });
-        const row = await page.evaluate((coordinator) => {
+        const row = await page.evaluate(() => {
           const elapsed = document.querySelector('.statebar-mobile-status .state-text__elapsed');
           if (elapsed) elapsed.textContent = '12m 34s';
           const wake = document.querySelector('.statebar-mobile-primary .statebar-reminder--glyph > span');
-          if (wake) wake.textContent = coordinator ? '51 due · Mon 00:33 UTC' : 'Mon 00:33 UTC';
+          if (wake) wake.textContent = 'Mon 00:33 UTC';
           const primary = document.querySelector('.statebar-mobile-primary');
           return {
             width: innerWidth,
@@ -102,12 +102,19 @@ runSurfaceCapture({
             page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
             chevronInside: document.querySelector('.statebar-chevron').getBoundingClientRect().right <= innerWidth,
           };
-        }, id === 'coordinator-working');
+        });
         assert.ok(row.row <= 0 && row.page <= 0 && row.chevronInside, `${label}: ${JSON.stringify(row)}`);
         if (width < 390 && id === 'working') await page.screenshot({ path: `${outDir}/${id}--widest-row-${width}--${viewport.name.split('-').at(-1)}.png` });
       }
     }
-    if (!compact && viewport.width < 1280 && !id.startsWith('coordinator')) {
+    if (compact && coordinator) {
+      if (!expanded) await page.locator('.statebar-reminder--glyph').click();
+      const drawer = page.locator('.statebar-mobile-details');
+      assert.equal(await drawer.getByRole('button', { name: 'Browse project files' }).isVisible(), true, message);
+      assert.match(await drawer.getByRole('region', { name: 'Reminders' }).innerText(), /next wake/, message);
+      if (!expanded) await page.screenshot({ path: `${outDir}/${id}--${viewport.name}--drawer.png` });
+    }
+    if (!compact && viewport.width < 1280 && !coordinator) {
       // A 745px pane: the narrowest desktop window beside a 280px sidebar.
       await page.setViewportSize({ width: 1025, height: viewport.height });
       const narrow = await page.evaluate(() => {

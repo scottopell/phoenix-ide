@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { AlarmClock } from 'lucide-react';
+import { AlarmClock, CircleHelp } from 'lucide-react';
 import type { Reminder } from '../generated/Reminder';
 import type { ConversationReminders, ReminderWake } from './useConversationReminders';
 import { formatReminderTime, formatReminderWakeTime, reminderLocalInput } from './reminderTime';
@@ -202,15 +202,23 @@ export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationR
   </div>;
 }
 
-/** Mobile collapsed bar: clock glyph plus due count / next wake time, or a fallback while an outcome is pending. */
-export function ReminderWakeGlyph({ handle }: { handle: ConversationReminders }) {
+export function ReminderWakeGlyph({ handle, iconOnly }: { handle: ConversationReminders; iconOnly: boolean }) {
   const { wake } = handle;
   if (!reminderWakeVisible(handle)) return null;
+  const className = `${wakeClass(handle)} statebar-reminder--glyph`;
+  const title = reminderWakeTitle(handle);
+  if (iconOnly) {
+    const Icon = handle.loadError ? CircleHelp : AlarmClock;
+    const label = wake.kind === 'none' ? 'Reminder details' : title;
+    return <span className={className} title={label} role="img" aria-label={label}>
+      <Icon size={14} aria-hidden="true" />
+    </span>;
+  }
   const text = wake.kind === 'active' ? [
     wake.awaitingAdmission > 0 && `${wake.awaitingAdmission} due`,
     wake.next && formatReminderWakeTime(wake.next),
   ].filter(Boolean).join(' · ') : wake.kind === 'unknown' ? '?' : 'reminders';
-  return <span className={`${wakeClass(handle)} statebar-reminder--glyph`} title={reminderWakeTitle(handle)}>
+  return <span className={className} title={title}>
     <AlarmClock size={14} aria-hidden="true" />
     <span>{text}</span>
   </span>;
