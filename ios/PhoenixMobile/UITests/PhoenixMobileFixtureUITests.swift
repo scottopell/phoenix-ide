@@ -615,6 +615,47 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         return condition()
     }
 
+    /// The keyboard coming up while the reply is followed keeps its end in view.
+    func testTheKeyboardComingUpKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        XCTAssertLessThan(abs(atTail), 80, "followed")
+        element("fixture.follow.field").tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
+        if !followed { attachScreenshot(named: "keyboard-not-followed") }
+        XCTAssertTrue(followed, "followed above the keyboard: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
+        XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
+    /// The keyboard going away keeps the reply followed. (A drag into the keyboard
+    /// puts it away on a device; XCUITest's drags do not, so Return closes it here, and
+    /// TranscriptFollowTests checks the transcript dismisses it interactively.)
+    func testTheKeyboardGoingAwayKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        let field = element("fixture.follow.field")
+        field.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 })
+        field.typeText("\n")
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "put away")
+        let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
+        if !followed { attachScreenshot(named: "not-followed-after-keyboard") }
+        XCTAssertTrue(followed, "still followed: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
+    }
+
     /// With a queue taller than half the view, the reply's end is followed above it. A
     /// reader who drags down into the queue reads it, and is not pulled back. (The queue
     /// itself drifts down as the reply grows above it: tasks/42014.)

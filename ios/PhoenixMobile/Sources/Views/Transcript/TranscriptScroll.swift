@@ -90,6 +90,7 @@ final class TranscriptScrollBridge: NSObject {
     private var observations: [NSKeyValueObservation] = []
     private var lastContentSize = CGSize.zero
     private var lastViewSize = CGSize.zero
+    private var lastInsets = UIEdgeInsets.zero
     private var lastWidth: CGFloat = 0
     private var ownMoves = 0
     private var settling = false
@@ -109,6 +110,7 @@ final class TranscriptScrollBridge: NSObject {
         scrollView = view
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
+        lastInsets = view.adjustedContentInset
         lastWidth = view.bounds.width
         observations = [
             view.observe(\.contentOffset, options: [.old, .new]) { [weak self] view, change in
@@ -132,13 +134,16 @@ final class TranscriptScrollBridge: NSObject {
     }
 
     /// A change of the offset is the reader's unless this transcript made it, or the
-    /// content or the view changed size with it: a lazy stack corrects the offset as it
+    /// content, the view or its insets changed with it: a lazy stack corrects the offset as it
     /// measures rows, and the keyboard and rotation resize the view. During a gesture
     /// only leaving the tail counts; where the reader lets go decides the rest.
     private func offsetChanged(_ view: UIScrollView, from old: CGFloat, to new: CGFloat) {
+        // The keyboard changes the insets, and the offset with them.
         let resized = view.contentSize != lastContentSize || view.bounds.size != lastViewSize
+            || view.adjustedContentInset != lastInsets
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
+        lastInsets = view.adjustedContentInset
         laidOut()
         guard !beyondContent(view) else { return }
         if view.isTracking || view.isDragging || view.isDecelerating {
