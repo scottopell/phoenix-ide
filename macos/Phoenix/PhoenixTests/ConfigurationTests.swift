@@ -2870,4 +2870,15 @@ final class ServerManagerHelpersTests: XCTestCase {
         }
         XCTFail("Timed out waiting for stdout device-code helper; final status: \(runner.status)")
     }
+
+    func testUserConfigTomlAcceptsHexOctalAndBinaryIntegers() throws {
+        let hexParsed = try UserConfigTomlParser.parseSnippet("[llm]\napi_key_helper = \"h\"\napi_key_helper_ttl_ms = 0x6DDD00\n")
+        XCTAssertEqual(hexParsed.llm.apiKeyHelperTTLMs, 7_200_000)
+
+        let octParsed = try UserConfigTomlParser.parseSnippet("[llm]\napi_key_helper = \"h\"\napi_key_helper_ttl_ms = 0o755\n")
+        XCTAssertEqual(octParsed.llm.apiKeyHelperTTLMs, 493)
+
+        let binParsed = try UserConfigTomlParser.parseSnippet("[llm]\napi_key_helper = \"h\"\napi_key_helper_ttl_ms = 0b1111_1010_0000\n")
+        XCTAssertEqual(binParsed.llm.apiKeyHelperTTLMs, 4000)
+    }
 }

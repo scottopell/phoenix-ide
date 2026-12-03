@@ -812,8 +812,28 @@ enum UserConfigTomlParser {
     }
 
     private static func parseInt(_ rawValue: String, field: String, line: Int) throws -> Int {
-        let cleaned = rawValue.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "_", with: "")
-        guard let value = Int(cleaned) else {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("_"),
+              !trimmed.hasSuffix("_"),
+              !trimmed.contains("__") else {
+            throw UserConfigTomlError.invalidValue(field: field, detail: "expected an integer on line \(line)")
+        }
+        let cleaned = trimmed.replacingOccurrences(of: "_", with: "")
+        let parsed: Int?
+        if cleaned.hasPrefix("0x") {
+            let digits = String(cleaned.dropFirst(2))
+            parsed = (!digits.isEmpty && !trimmed.hasPrefix("0x_")) ? Int(digits, radix: 16) : nil
+        } else if cleaned.hasPrefix("0o") {
+            let digits = String(cleaned.dropFirst(2))
+            parsed = (!digits.isEmpty && !trimmed.hasPrefix("0o_")) ? Int(digits, radix: 8) : nil
+        } else if cleaned.hasPrefix("0b") {
+            let digits = String(cleaned.dropFirst(2))
+            parsed = (!digits.isEmpty && !trimmed.hasPrefix("0b_")) ? Int(digits, radix: 2) : nil
+        } else {
+            parsed = Int(cleaned, radix: 10)
+        }
+        guard let value = parsed else {
             throw UserConfigTomlError.invalidValue(field: field, detail: "expected an integer on line \(line)")
         }
         return value
