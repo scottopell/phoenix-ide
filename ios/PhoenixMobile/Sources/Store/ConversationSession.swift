@@ -20,7 +20,7 @@ final class ConversationSession {
     let conversationId: String
     let outbox: Outbox
     /// This row's composer draft (REQ-IOS-026), loaded when first needed.
-    @ObservationIgnored private(set) lazy var draft = ComposerDraft(rowId: conversationId)
+    @ObservationIgnored private(set) lazy var draft = ComposerDraft.shared(rowId: conversationId)
 
     private(set) var conversation: Conversation?
     private(set) var messages: [Message] = []
@@ -434,26 +434,37 @@ final class ConversationSession {
             return false
         }
         let localId = UUID().uuidString.lowercased()
-        guard await draft.recordSubmission(localId: localId) == .recorded else {
-            lastErrorToast = "Your draft could not be saved before sending. Free storage and try again."
-            return false
+        // One handoff at a time per row: no delivery trigger moves this submission
+        // while its send is recording it.
+        let sent = await draft.handoff.run { [self] () -> Bool in
+            guard draft.submission == nil else { return false }
+            guard await draft.recordSubmission(localId: localId) == .recorded else {
+                lastErrorToast = "Your draft could not be saved before sending. Free storage and try again."
+                return false
+            }
+            guard acceptsChatMessage else {
+                draft.returnSubmission()
+                await draft.saveNow()
+                return false
+            }
+            draft.markSubmission(.queued)
+            await advanceSubmissionInTurn()
+            return true
         }
-        guard acceptsChatMessage else {
-            draft.returnSubmission()
-            await draft.saveNow()
-            return false
-        }
-        // Recorded: from here delivery triggers may also move it on.
-        draft.markSubmission(.queued)
-        await advanceSubmission()
-        drainOutbox()
-        return true
+        if sent { drainOutbox() }
+        return sent
     }
 
     /// Moves the draft's submission on as far as it can go: into the queue,
     /// written; then out of the draft, written. A submission loaded from disk is
-    /// first matched against the stored queue. Runs on every delivery trigger.
+    /// first matched against the stored queue. Runs on every delivery trigger, in
+    /// turn with sends and other triggers for the row.
     private func advanceSubmission() async {
+        await draft.handoff.run { [self] in await advanceSubmissionInTurn() }
+    }
+
+    /// `advanceSubmission`, by one that already holds the row's handoff.
+    private func advanceSubmissionInTurn() async {
         let draft = self.draft
         guard let submission = draft.submission else { return }
         if draft.submissionStage == .recovering {
@@ -482,13 +493,13 @@ final class ConversationSession {
                 return
             }
             if draft.submissionIsMemoryOnly {
-                _ = await draft.clearSubmission()
+                _ = await draft.clearSubmission(localId: submission.local_id)
                 return
             }
             draft.markSubmission(.clearing)
         }
         if draft.submissionStage == .clearing {
-            _ = await draft.clearSubmission()
+            _ = await draft.clearSubmission(localId: submission.local_id)
         }
     }
 

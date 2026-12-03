@@ -13,6 +13,7 @@ final class DraftSubmissionTests: XCTestCase {
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-submission-\(UUID().uuidString)")
         ComposerDraft.forgetStandInsForTesting()
+        ComposerDraft.forgetLiveDraftsForTesting()
     }
 
     override func tearDown() async throws {
@@ -120,6 +121,7 @@ final class DraftSubmissionTests: XCTestCase {
         XCTAssertTrue(queued)
         XCTAssertNotNil(storedDraft()?.submission, "the crash: the draft still holds it")
 
+        ComposerDraft.forgetLiveDraftsForTesting()
         let relaunched = bare()
         XCTAssertEqual(relaunched.draft.submissionStage, .recovering)
         await relaunched.advanceSubmissionForTesting()
@@ -136,6 +138,7 @@ final class DraftSubmissionTests: XCTestCase {
         let r2 = await first.draft.recordSubmission(localId: "l1")
         XCTAssertEqual(r2, .recorded)
 
+        ComposerDraft.forgetLiveDraftsForTesting()
         let relaunched = bare()
         relaunched.draft.text += ""
         await relaunched.advanceSubmissionForTesting()
@@ -153,6 +156,7 @@ final class DraftSubmissionTests: XCTestCase {
         XCTAssertEqual(r3, .recorded)
         try Data("not json".utf8).write(to: file("outbox-row"))
 
+        ComposerDraft.forgetLiveDraftsForTesting()
         let relaunched = bare()
         await relaunched.advanceSubmissionForTesting()
         XCTAssertEqual(relaunched.draft.submission?.local_id, "l1", "held, not returned or cleared")
@@ -193,6 +197,7 @@ final class DraftSubmissionTests: XCTestCase {
         _ = await first.outbox.enqueue(text: "unmarked")
         try Data("not json".utf8).write(to: file("draft-row"))
 
+        ComposerDraft.forgetLiveDraftsForTesting()
         let relaunched = bare()
         XCTAssertEqual(relaunched.draft.durability, .standIn)
         let marked = try XCTUnwrap(relaunched.outbox.entries.first { $0.localId == "l1" })
@@ -208,7 +213,7 @@ final class DraftSubmissionTests: XCTestCase {
         _ = await session.outbox.enqueueDurably(localId: "l1", text: "recorded", images: [], fromRecordedDraft: true)
         let entry = session.outbox.entries[0]
         XCTAssertNotNil(session.withheldReason(for: entry))
-        _ = await session.draft.clearSubmission()
+        _ = await session.draft.clearSubmission(localId: "l1")
         XCTAssertNil(session.withheldReason(for: entry))
     }
 
@@ -220,12 +225,12 @@ final class DraftSubmissionTests: XCTestCase {
         // A folder that cannot be changed makes the removal fail.
         let folder = file("draft-row").deletingLastPathComponent()
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
-        let cleared = await session.draft.clearSubmission()
+        let cleared = await session.draft.clearSubmission(localId: "l1")
         XCTAssertFalse(cleared)
         XCTAssertEqual(session.draft.submission?.local_id, "l1", "held until the removal is written")
         XCTAssertNotNil(session.withheldReason(for: session.outbox.entries[0]))
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
-        let retried = await session.draft.clearSubmission()
+        let retried = await session.draft.clearSubmission(localId: "l1")
         XCTAssertTrue(retried)
         XCTAssertNil(session.draft.submission)
     }
@@ -239,7 +244,7 @@ final class DraftSubmissionTests: XCTestCase {
         let draft = session.draft
         // The clear reserves its write first; the user types, and a save starts while
         // the clear waits for its receipt.
-        let clear = Task { await draft.clearSubmission() }
+        let clear = Task { await draft.clearSubmission(localId: "l1") }
         await Task.yield()
         draft.text = "typed while clearing"
         let save = Task { await draft.saveNow() }
@@ -256,6 +261,7 @@ final class DraftSubmissionTests: XCTestCase {
         first.draft.text = "held"
         _ = await first.draft.recordSubmission(localId: "l1")
         try Data("not json".utf8).write(to: file("outbox-row"))
+        ComposerDraft.forgetLiveDraftsForTesting()
         let relaunched = bare()
         await relaunched.advanceSubmissionForTesting()
         XCTAssertEqual(relaunched.draft.submission?.local_id, "l1", "held")
@@ -274,6 +280,47 @@ final class DraftSubmissionTests: XCTestCase {
         XCTAssertEqual(session.draft.images.count, ImageProcessing.maxAttachments + 1, "all kept")
         XCTAssertTrue(session.outbox.entries.isEmpty)
         XCTAssertNotNil(session.lastErrorToast)
+    }
+
+    func testAClearNamesItsSubmissionAndLeavesANewerOne() async {
+        let draft = ComposerDraft(rowId: "row")
+        draft.text = "newer"
+        _ = await draft.recordSubmission(localId: "l2")
+        let cleared = await draft.clearSubmission(localId: "l1")
+        XCTAssertTrue(cleared, "l1 is not held")
+        XCTAssertEqual(draft.submission?.local_id, "l2")
+        XCTAssertEqual(storedDraft()?.submission?.local_id, "l2")
+    }
+
+    /// Sends and delivery triggers racing for one row: every send ends in the queue
+    /// once, and the draft keeps no submission. Repeated, since the order varies.
+    func testSendsAndDeliveryTriggersTakeTurns() async {
+        for round in 0..<10 {
+            ComposerDraft.forgetLiveDraftsForTesting()
+            let row = "race-\(round)"
+            let session = session(row)
+            session.draft.text = "first \(round)"
+            let first = Task { await session.sendDraft() }
+            let trigger = Task { await session.advanceSubmissionForTesting() }
+            let otherTrigger = Task { await session.advanceSubmissionForTesting() }
+            let sentFirst = await first.value
+            session.draft.text = "second \(round)"
+            let second = Task { await session.sendDraft() }
+            let lateTrigger = Task { await session.advanceSubmissionForTesting() }
+            let sentSecond = await second.value
+            await trigger.value
+            await otherTrigger.value
+            await lateTrigger.value
+            XCTAssertTrue(sentFirst && sentSecond, "round \(round)")
+            XCTAssertEqual(storedOutbox(row).map(\.text).sorted(), ["first \(round)", "second \(round)"], "round \(round)")
+            XCTAssertNil(session.draft.submission, "round \(round)")
+            XCTAssertNil(storedDraft(row)?.submission, "round \(round)")
+        }
+    }
+
+    /// Two sessions of one row, an open one and the background drain's, share the draft.
+    func testSessionsOfOneRowShareItsDraft() {
+        XCTAssertTrue(bare().draft === bare().draft)
     }
 
     func testWordsTypedWhileASubmissionReturnsComeAfterIt() async {

@@ -66,6 +66,22 @@ struct StoredDraft: Codable, Equatable, Sendable {
     }
 }
 
+/// Runs operations one at a time, in the order they were asked for.
+@MainActor
+final class SerialGate {
+    private var tail: Task<Void, Never>?
+
+    func run<T: Sendable>(_ operation: @escaping @MainActor () async -> T) async -> T {
+        let previous = tail
+        let task = Task { @MainActor in
+            await previous?.value
+            return await operation()
+        }
+        tail = Task { _ = await task.value }
+        return await task.value
+    }
+}
+
 /// A transcript row's composer draft, kept across navigation, backgrounding and
 /// relaunch. Changes are saved within a second, and at once when asked.
 @MainActor
@@ -101,8 +117,23 @@ final class ComposerDraft {
     @ObservationIgnored private let writer: VersionedDiskWriter
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var dirty = false
-    /// A submission's removal is being written.
-    @ObservationIgnored private var clearing = false
+    /// Every write of this row's draft, in order: no save overlaps a record or a clear.
+    @ObservationIgnored private let writes = SerialGate()
+    /// A send's handoff and every delivery trigger's, one at a time.
+    @ObservationIgnored let handoff = SerialGate()
+
+    /// The draft of each row this process has opened: one per row, shared by every
+    /// session of that row.
+    private static var live: [String: ComposerDraft] = [:]
+
+    static func shared(rowId: String) -> ComposerDraft {
+        // By store as well as row: tests point the store at a fresh folder.
+        let key = DiskStore.baseDirectory.path + "\n" + rowId
+        if let draft = live[key] { return draft }
+        let draft = ComposerDraft(rowId: rowId)
+        live[key] = draft
+        return draft
+    }
 
     /// Rows whose stored draft an in-memory one stands in for, for the rest of the process.
     private static var standIns: Set<String> = []
@@ -167,7 +198,7 @@ final class ComposerDraft {
         stored = next
         submissionStage = .recording
         if durability == .standIn { return .recorded }
-        if await writeNow() { return .recorded }
+        if await write() { return .recorded }
         returnSubmission()
         return .failed
     }
@@ -189,39 +220,43 @@ final class ComposerDraft {
         submissionStage = stage
     }
 
-    /// Removes the submission once its queue entry is durable; true when that
-    /// removal reached the disk (or the submission was memory-only).
-    func clearSubmission() async -> Bool {
-        guard stored.submission != nil else { return true }
-        submissionStage = .clearing
-        if durability == .standIn {
-            stored.submission = nil
-            submissionStage = nil
+    /// Removes the submission under `localId` once its queue entry is durable; true
+    /// when that removal reached the disk, or when that submission is no longer held.
+    /// A newer submission is never cleared by it.
+    func clearSubmission(localId: String) async -> Bool {
+        await writes.run { [self] in
+            guard stored.submission?.local_id == localId else { return true }
+            submissionStage = .clearing
+            if durability == .standIn {
+                stored.submission = nil
+                submissionStage = nil
+                return true
+            }
+            pendingSave?.cancel()
+            pendingSave = nil
+            // Held until the removal is written: until then the entry stays withheld
+            // and no other send starts.
+            guard await writeNow(omittingSubmission: true) else { return false }
+            if stored.submission?.local_id == localId {
+                stored.submission = nil
+                submissionStage = nil
+            }
             return true
         }
-        pendingSave?.cancel()
-        pendingSave = nil
-        // Held until the removal is written: until then the entry stays withheld and
-        // no other send starts. Saves made meanwhile write the removal too, so a newer
-        // revision cannot put the submission back.
-        clearing = true
-        defer { clearing = false }
-        if await writeNow() {
-            stored.submission = nil
-            submissionStage = nil
-            return true
-        }
-        return false
+    }
+
+    private func write() async -> Bool {
+        await writes.run { [self] in await writeNow() }
     }
 
     /// Writes the draft as it is now and reports whether this revision, or a
     /// newer one, reached the disk.
-    private func writeNow() async -> Bool {
+    private func writeNow(omittingSubmission: Bool = false) async -> Bool {
         while true {
             dirty = false
             let revision = writer.reserveRevision()
             var snapshot = stored
-            if clearing { snapshot.submission = nil }
+            if omittingSubmission { snapshot.submission = nil }
             let receipt = snapshot.isEmpty
                 ? await writer.removeReceipt(revision: revision)
                 : await writer.saveReceipt(snapshot, revision: revision)
@@ -273,9 +308,11 @@ final class ComposerDraft {
     private func save() async {
         guard dirty, durability != .standIn else { return }
         // Kept in memory on failure, and tried again with the next change.
-        _ = await writeNow()
+        _ = await write()
     }
 
     func standInForTesting() { Self.standIns.insert(rowId) }
     static func forgetStandInsForTesting() { standIns = [] }
+    /// A relaunch, for tests: every row's draft is loaded again.
+    static func forgetLiveDraftsForTesting() { live = [:] }
 }

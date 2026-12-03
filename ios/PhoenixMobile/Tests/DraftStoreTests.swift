@@ -120,6 +120,7 @@ final class DraftStoreTests: XCTestCase {
         let first = session()
         first.draft.text = "before going back"
         await first.draft.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
         XCTAssertEqual(session().draft.text, "before going back")
     }
 
