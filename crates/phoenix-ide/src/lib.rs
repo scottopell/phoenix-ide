@@ -483,6 +483,18 @@ fn build_identity_requested() -> bool {
     matches!(args.next().as_deref(), Some("--build-identity")) && args.next().is_none()
 }
 
+fn validate_user_config_arg() -> Option<std::path::PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--validate-user-config")) {
+        return None;
+    }
+    let path = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(path))
+}
+
 fn file_bytes(path: &std::path::Path) -> u64 {
     std::fs::metadata(path).map_or(0, |metadata| metadata.len())
 }
@@ -558,6 +570,17 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             env!("PHOENIX_GIT_SHA")
         );
         return Ok(());
+    }
+
+    if let Some(config_path) = validate_user_config_arg() {
+        let env_models = std::env::var("PHOENIX_LLM_MODELS").ok();
+        match phoenix_llm::validate_user_config_file(&config_path, env_models.as_deref()) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if let Some(cmd) = sandbox_exec_arg() {

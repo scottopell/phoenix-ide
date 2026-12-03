@@ -11,6 +11,7 @@ fn parse_invocation(args: impl IntoIterator<Item = String>) -> Result<Invocation
         [] => Ok(Invocation::Server),
         [arg] if arg == "--migrate-only" => Ok(Invocation::MigrateOnly),
         [arg] if arg == "--build-identity" => Ok(Invocation::ServerCommand),
+        [flag, _path] if flag == "--validate-user-config" => Ok(Invocation::ServerCommand),
         [subcommand, separator, _] if subcommand == "--sandbox-exec" && separator == "--" => {
             Ok(Invocation::ServerCommand)
         }
@@ -153,6 +154,10 @@ mod tests {
         );
         for args in [
             vec!["--build-identity".to_string()],
+            vec![
+                "--validate-user-config".to_string(),
+                "/tmp/config.toml".to_string(),
+            ],
             vec![
                 "--sandbox-exec".to_string(),
                 "--".to_string(),
