@@ -274,7 +274,6 @@ struct ConversationTranscriptView: View {
             // On the scroll view only: on the reader, it would name the control over it too.
             .accessibilityIdentifier("conversation.transcript")
             .defaultScrollAnchor(.bottom)
-            .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottom) {
                 if newBelow {
                     Button {
