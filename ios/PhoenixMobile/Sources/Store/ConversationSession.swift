@@ -37,6 +37,10 @@ final class ConversationSession {
     /// In-flight LLM text accumulated from token events; cleared when the
     /// finalized message arrives or the turn ends.
     private(set) var streamingText = ""
+    /// While a reply streams: the newest message's sequence when it started. Messages
+    /// after it, which do not end the reply, are drawn below it until it ends
+    /// (REQ-IOS-028).
+    private(set) var streamStartSequence: Int64?
     private(set) var lastErrorToast: String?
     private(set) var isHardDeleted = false
     /// The server answered the last attempt that it has no such conversation. That is
@@ -867,6 +871,7 @@ final class ConversationSession {
                 || !snap.agentWorking || snap.pendingTruncated {
                 streamingText = ""
                 streamingRequestId = nil
+                streamStartSequence = nil
             }
             pendingMessagePatches.removeAll()
             // Replay the ring through the same reducer so an in-flight turn
@@ -917,6 +922,7 @@ final class ConversationSession {
         if let streamingRequestId { MarkdownExpansion.shared.finish(streamingRequestId, as: messageID) }
         streamingText = ""
         streamingRequestId = nil
+        streamStartSequence = nil
     }
 
     /// Sequence-guarded application of non-init events. Events at or below
@@ -1032,6 +1038,7 @@ final class ConversationSession {
             if streamingRequestId != requestId {
                 endStreaming(as: nil)
                 streamingRequestId = requestId
+                streamStartSequence = messages.map(\.sequence_id).max() ?? 0
             }
             streamingText += text
 

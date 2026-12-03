@@ -13,6 +13,8 @@ struct FixtureFollowScreen: View {
 
     @State private var reply = "The reply starts here."
     @State private var typed = ""
+    /// As the session records it: the newest message's sequence when the reply started.
+    @State private var streamStart: Int64 = 30
     @State private var grown = 0
     @State private var session: ConversationSession?
     @State private var messages = (0..<30).map { Self.message($0, "Message \($0), long enough that it takes up more than a single line of the screen.") }
@@ -36,7 +38,8 @@ struct FixtureFollowScreen: View {
             .padding(6)
             ConversationTranscriptView(
                 messages: messages, toolIndex: [:], streamingText: reply,
-                streamingRequestId: "fixture-follow", outboxSession: session)
+                streamingRequestId: "fixture-follow", outboxSession: session,
+                streamStartSequence: streamStart)
         }
         .navigationTitle("Follow")
         .navigationBarTitleDisplayMode(.inline)
@@ -80,11 +83,12 @@ struct FixtureFollowScreen: View {
         let index = messages.count
         messages.append(Self.message(index, "Arrived \(index - 29), \(reply)"))
         grown = 0
+        streamStart = Int64(messages.count)
         reply = "The next reply starts here."
     }
 
     /// A message that does not end the reply, such as one sent from another device: as
-    /// in the app, it is drawn above the reply that still streams (tasks/42014).
+    /// in the app, it is drawn below the reply that still streams.
     private func steer() {
         let index = messages.count
         messages.append(try! JSONDecoder().decode(Message.self, from: Data(

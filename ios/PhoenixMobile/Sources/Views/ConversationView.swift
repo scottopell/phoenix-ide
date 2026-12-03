@@ -155,6 +155,7 @@ struct ConversationView: View {
                     streamingText: session.streamingText,
                     streamingRequestId: session.streamingRequestId,
                     outboxSession: session,
+                    streamStartSequence: session.streamStartSequence,
                     jump: jump)
                     .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
                         if !session.startNote(on: $0) {
@@ -242,6 +243,8 @@ struct ConversationTranscriptView: View {
     let streamingText: String
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
+    /// While a reply streams: the newest message's sequence when it started.
+    var streamStartSequence: Int64?
     /// A passage to bring into view: its message's row is brought in here, and the
     /// passage's text centres it.
     var jump: MarkdownJump?
@@ -295,6 +298,16 @@ struct ConversationTranscriptView: View {
         }
     }
 
+    /// REQ-IOS-028: while a reply streams, a message that arrived after it started,
+    /// which does not end it, is drawn below it, so that nothing is inserted above a
+    /// reader inside it. Once the reply ends, every message is in sequence order.
+    static func rows(
+        _ messages: [Message], streaming: Bool, startedAfter start: Int64?
+    ) -> (above: [Message], below: [Message]) {
+        guard streaming, let start else { return (messages, []) }
+        return (messages.filter { $0.sequence_id <= start }, messages.filter { $0.sequence_id > start })
+    }
+
     private var queuedIds: [String] {
         outboxSession?.outbox.visibleEntries.map(\.localId) ?? []
     }
@@ -307,7 +320,8 @@ struct ConversationTranscriptView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Self.spacing) {
-                    ForEach(messages) { message in
+                    let rows = Self.rows(messages, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
+                    ForEach(rows.above) { message in
                         MessageView(message: message, toolIndex: toolIndex)
                             .id(message.message_id)
                     }
@@ -328,6 +342,10 @@ struct ConversationTranscriptView: View {
                                 seen.withQueue = withQueue
                             })
                         .id("streaming")
+                    }
+                    ForEach(rows.below) { message in
+                        MessageView(message: message, toolIndex: toolIndex)
+                            .id(message.message_id)
                     }
                     if let outboxSession, !queuedIds.isEmpty {
                         VStack(alignment: .leading, spacing: Self.spacing) {

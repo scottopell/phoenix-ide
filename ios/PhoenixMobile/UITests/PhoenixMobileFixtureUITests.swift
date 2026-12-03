@@ -739,12 +739,29 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let top = reply.frame.minY
         element("fixture.follow.steer").tap()
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
-        // Not strict: SwiftUI compensates on some machines.
-        let options = XCTExpectedFailure.Options()
-        options.isStrict = false
-        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
-            XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "the reply did not move")
-        }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "the reply did not move: \(reply.frame.minY - top)")
+    }
+
+    /// REQ-IOS-028: a message that arrives during a reply is drawn below it, and once the
+    /// reply ends, in sequence order: above the reply's message.
+    func testAMessageThatArrivesDuringAReplyIsBelowItUntilItEnds() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        element("fixture.follow.grow").tap()
+        element("fixture.follow.steer").tap()
+        let steer = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS 'Steered' OR value CONTAINS 'Steered'")).firstMatch
+        let streaming = element("message.streaming")
+        XCTAssertTrue(steer.waitForExistence(timeout: 5))
+        XCTAssertTrue(streaming.exists)
+        XCTAssertGreaterThan(steer.frame.minY, streaming.frame.minY, "below the reply while it streams")
+        element("fixture.follow.arrive").tap()
+        let arrived = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label BEGINSWITH 'Arrived' OR value BEGINSWITH 'Arrived'")).firstMatch
+        XCTAssertTrue(arrived.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertLessThan(steer.frame.minY, arrived.frame.minY, "above the reply once it ended, in sequence order")
     }
 
     /// Drags the transcript back, slowly.

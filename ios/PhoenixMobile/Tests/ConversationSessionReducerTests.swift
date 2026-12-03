@@ -272,4 +272,33 @@ final class ConversationSessionReducerTests: XCTestCase {
         session.receive(.agentDone(seq: 8))
         XCTAssertFalse(isOpen(MarkdownExpansion.streamingID("reducer-r3")))
     }
+
+    /// REQ-IOS-028: a reply records where it started, a message that arrives while it
+    /// streams is drawn below it, and once the reply ends all are in sequence order.
+    @MainActor
+    func testAMessageArrivingDuringAReplyIsDrawnBelowItUntilItEnds() throws {
+        let session = makeSession()
+        func arrive(_ id: String, _ type: String, _ seq: Int64) throws {
+            let json = #"{"message_id":"\#(id)","sequence_id":\#(seq),"message_type":"\#(type)","content":{"text":"x"}}"#
+            session.receive(.message(seq: seq, message: try JSONDecoder().decode(Message.self, from: Data(json.utf8))))
+        }
+        try arrive("before", "user", 1)
+        session.receive(.stateChange(
+            seq: 2, state: .string("llm_requesting"), presentationMode: "working", stateUpdatedAt: nil))
+        session.receive(.token(seq: 3, text: "streaming", requestId: "reducer-below"))
+        XCTAssertEqual(session.streamStartSequence, 1)
+        try arrive("steer", "user", 4)
+        XCTAssertFalse(session.streamingText.isEmpty, "a message that is not the reply's does not end it")
+        var rows = ConversationTranscriptView.rows(
+            session.messages, streaming: true, startedAfter: session.streamStartSequence)
+        XCTAssertEqual(rows.above.map(\.message_id), ["before"])
+        XCTAssertEqual(rows.below.map(\.message_id), ["steer"])
+        try arrive("reply", "agent", 5)
+        XCTAssertTrue(session.streamingText.isEmpty)
+        XCTAssertNil(session.streamStartSequence)
+        rows = ConversationTranscriptView.rows(
+            session.messages, streaming: !session.streamingText.isEmpty, startedAfter: session.streamStartSequence)
+        XCTAssertEqual(rows.above.map(\.message_id), ["before", "steer", "reply"], "in sequence order")
+        XCTAssertEqual(rows.below.map(\.message_id), [])
+    }
 }
