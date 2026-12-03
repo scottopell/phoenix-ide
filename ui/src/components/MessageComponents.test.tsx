@@ -3570,7 +3570,10 @@ describe('SubAgentStatus inline activity', () => {
     expect(screen.queryByText(/Another live sub-agent stream/)).not.toBeInTheDocument();
   });
 
-  it('preserves expanded state when a pending sub-agent completes', async () => {
+  it.each([false, true])('preserves expanded state and child address when a pending sub-agent completes (continued=%s)', async (continued) => {
+    const identity = continued
+      ? { agent_id: 'child-run-2', child_id: 'agent-1' }
+      : { agent_id: 'agent-1' };
     (api.getConversation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       conversation: baseConversation,
       messages: [],
@@ -3587,14 +3590,14 @@ describe('SubAgentStatus inline activity', () => {
 
     const pendingState: ConversationState = {
       type: 'awaiting_sub_agents',
-      pending: [{ agent_id: 'agent-1', task: 'Review telescope config' }],
+      pending: [{ ...identity, task: 'Review telescope config' }],
       completed_results: [],
     };
     const completedState: ConversationState = {
       type: 'awaiting_sub_agents',
       pending: [],
       completed_results: [{
-        agent_id: 'agent-1',
+        ...identity,
         task: 'Review telescope config',
         outcome: { type: 'success', result: 'Done without collapsing.' },
       }],
@@ -3608,6 +3611,8 @@ describe('SubAgentStatus inline activity', () => {
 
     fireEvent.click(screen.getByText(/Review telescope config/));
     await waitFor(() => expect(screen.getByRole('button', { expanded: true })).toBeInTheDocument());
+    expect(api.getConversation).toHaveBeenCalledWith('agent-1');
+    expect(document.querySelector(`[data-fragment-id="subagent-card:${identity.agent_id}"]`)).not.toBeNull();
     fireEvent.click(screen.getByText('Delegated task'));
     const taskDetails = screen.getByText('Delegated task').closest('details');
     expect(taskDetails).toHaveAttribute('open');
@@ -3619,6 +3624,7 @@ describe('SubAgentStatus inline activity', () => {
     );
 
     expect(screen.getByRole('button', { expanded: true })).toBeInTheDocument();
+    expect(api.getConversation).not.toHaveBeenCalledWith('child-run-2');
     expect(await screen.findByText('final outcome')).toBeInTheDocument();
     expect(screen.getByText(/Done without collapsing/)).toBeInTheDocument();
     expect(screen.getAllByText('Delegated task')).toHaveLength(1);

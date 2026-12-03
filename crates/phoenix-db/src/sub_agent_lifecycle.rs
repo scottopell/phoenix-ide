@@ -906,6 +906,7 @@ impl Database {
                AND child.parent_conversation_id = parent.id
                AND child.archived = 0 AND parent.archived = 0
                AND parent.continued_in_conv_id IS NULL
+               AND (child.work_scope_id IS NULL OR scope.lifecycle = 'active')
                AND r.parent_accepted_at_unix_micros IS NOT NULL
                AND r.superseded_terminal_state IS NULL
                AND (child.work_scope_id IS parent.work_scope_id OR (
@@ -1831,12 +1832,19 @@ impl Database {
         run_id: &str,
         claimed_at: DateTime<Utc>,
     ) -> SubAgentInitialDispatchAuthority {
+        let mut wrote_claim = false;
         match self
-            .claim_sub_agent_initial_dispatch_inner(run_id, claimed_at)
+            .claim_sub_agent_initial_dispatch_inner(run_id, claimed_at, &mut wrote_claim)
             .await
         {
             Ok(dispatch) => SubAgentInitialDispatchAuthority::Established(dispatch),
-            Err(error) => match self.classify_sub_agent_initial_dispatch(run_id).await {
+            Err(error) => match self
+                .classify_sub_agent_initial_dispatch(
+                    run_id,
+                    wrote_claim.then(|| claimed_at.timestamp_micros()),
+                )
+                .await
+            {
                 Ok(Some(dispatch)) => SubAgentInitialDispatchAuthority::Established(dispatch),
                 Ok(None) => SubAgentInitialDispatchAuthority::Rejected(error.to_string()),
                 Err(classification_error) => {
@@ -1850,6 +1858,7 @@ impl Database {
     async fn classify_sub_agent_initial_dispatch(
         &self,
         run_id: &str,
+        owned_claim_at: Option<i64>,
     ) -> DbResult<Option<SubAgentInitialDispatch>> {
         let row = sqlx::query(
             "SELECT initial_dispatch_claimed_at_unix_micros,
@@ -1863,16 +1872,19 @@ impl Database {
         let Some(row) = row else {
             return Ok(None);
         };
+        let recorded_claim =
+            row.try_get::<Option<i64>, _>("initial_dispatch_claimed_at_unix_micros")?;
         let outcome = if row
             .try_get::<Option<i64>, _>("terminal_at_unix_micros")?
             .is_some()
         {
             SubAgentInitialDispatchOutcome::AlreadyTerminal
-        } else if row
-            .try_get::<Option<i64>, _>("initial_dispatch_claimed_at_unix_micros")?
-            .is_some()
-        {
-            SubAgentInitialDispatchOutcome::AlreadyClaimed
+        } else if let Some(recorded) = recorded_claim {
+            if Some(recorded) == owned_claim_at {
+                SubAgentInitialDispatchOutcome::Claimed
+            } else {
+                SubAgentInitialDispatchOutcome::AlreadyClaimed
+            }
         } else if row
             .try_get::<Option<i64>, _>("cancellation_requested_at_unix_micros")?
             .is_some()
@@ -1894,6 +1906,7 @@ impl Database {
         &self,
         run_id: &str,
         claimed_at: DateTime<Utc>,
+        wrote_claim: &mut bool,
     ) -> DbResult<SubAgentInitialDispatch> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = sqlx::query(
@@ -1909,7 +1922,8 @@ impl Database {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        let outcome = if changed == 1 {
+        *wrote_claim = changed == 1;
+        let outcome = if *wrote_claim {
             SubAgentInitialDispatchOutcome::Claimed
         } else {
             let row = sqlx::query(
@@ -2927,6 +2941,7 @@ mod tests {
             },
             previous_state: native_spawn_state(),
             members: vec![phoenix_core::domain::sm_state::PendingSubAgent {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "work".into(),
                 mode: phoenix_core::domain::sm_state::SubAgentMode::Work,
@@ -3370,15 +3385,164 @@ mod tests {
         let MessageContent::Tool(tool) = &receipt.content else {
             panic!("missing tool result")
         };
-        assert!(tool.content.contains("Run: second-run"));
+        assert!(tool.content().contains("Run: second-run"));
         assert!(tool
-            .content
+            .content()
             .contains("Sub-agent interrupted by server restart"));
         assert!(db
             .sub_agent_terminal_is_accepted("second-run")
             .await
             .unwrap());
         assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn malformed_parent_round_prevents_startup_continuation_settlement() {
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        db.admit_sub_agent_continuation(
+            &invocation,
+            &input,
+            scope.as_ref(),
+            false,
+            1000,
+            Utc::now(),
+            2,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        let mut parent_state = db.get_conversation("parent").await.unwrap().state;
+        let ConvState::ToolExecuting {
+            assistant_message, ..
+        } = &mut parent_state
+        else {
+            panic!("parent should still own the selected continuation");
+        };
+        assistant_message
+            .content
+            .push(assistant_message.content[0].clone());
+        db.update_conversation_state("parent", &parent_state)
+            .await
+            .unwrap();
+        assert!(db.reset_all_to_idle().await.is_err());
+        assert!(db
+            .sub_agent_terminal_outcome_for_run("second-run")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_conversation("parent").await.unwrap().state,
+            parent_state
+        );
+        assert!(matches!(
+            db.get_conversation("child").await.unwrap().state,
+            ConvState::Idle
+        ));
+        assert!(db.get_messages("parent").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_accepts_checkpointed_final_continuation_without_rewriting_result() {
+        use phoenix_core::domain::sm_state::SubAgentOutcome;
+        use phoenix_core::domain::sub_agent_result::continued_child_result;
+        use phoenix_core::domain::tool_result_identity::tool_result_message_id;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        db.admit_sub_agent_continuation(
+            &invocation,
+            &input,
+            scope.as_ref(),
+            false,
+            1000,
+            Utc::now(),
+            2,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        let now = Utc::now();
+        db.update_child_state_and_record_sub_agent_terminal(
+            "second-run",
+            &ConvState::Completed {
+                result: "Checked the edit.".into(),
+            },
+            now,
+            SubAgentTerminalCause::SubmitResult,
+            now,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        let ConvState::ToolExecuting {
+            assistant_message, ..
+        } = db.get_conversation("parent").await.unwrap().state
+        else {
+            panic!("selected continuation has no assistant round");
+        };
+        db.add_message(
+            &invocation.assistant_message_id,
+            "parent",
+            &MessageContent::agent(assistant_message.content),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let result = continued_child_result(
+            invocation.tool_use_id.clone(),
+            "child",
+            "second-run",
+            &SubAgentOutcome::Success {
+                result: "Checked the edit.".into(),
+            },
+        );
+        let canonical_id =
+            tool_result_message_id(&invocation.assistant_message_id, &invocation.tool_use_id);
+        let canonical = db
+            .add_message(
+                &canonical_id,
+                "parent",
+                &MessageContent::Tool(tool_result_transcript_content(&result)),
+                result.display_data(),
+                None,
+            )
+            .await
+            .unwrap();
+        db.update_conversation_state("parent", &ConvState::LlmRequesting { attempt: 1 })
+            .await
+            .unwrap();
+
+        db.reset_all_to_idle().await.unwrap();
+        let messages = db.get_messages("parent").await.unwrap();
+        assert_eq!(messages.len(), 2);
+        let received = messages
+            .iter()
+            .find(|message| message.message_id == canonical_id)
+            .unwrap();
+        assert_eq!(received.content, canonical.content);
+        assert_eq!(received.display_data, canonical.display_data);
+        assert_eq!(received.created_at, canonical.created_at);
+        assert!(db
+            .sub_agent_terminal_is_accepted("second-run")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

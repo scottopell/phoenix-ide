@@ -23,7 +23,8 @@ ordinary start/channel/token/generation/context/metrics resources. An immutable
 runtime/assistant/call origin guards acceptance; only its private cleared proof
 reaches resource admission. Denial becomes a paired ordinary completion without
 an invocation or outcome forwarder. A fixed class of internal calls (`spawn_agents`,
-`propose_task`, `ask_user_question`, `submit_result`, `submit_error`) never reach
+`continue_subagent`, `propose_task`, `ask_user_question`, `submit_result`, `submit_partial`,
+`submit_error`) never reach
 the gate and is gated by typed transitions instead. Layer 0 seeds with the three
 existing bash rules (blind `git add`, force push, dangerous `rm`), behaviour and
 `command_safety_rejected` wire shape unchanged, relocated from inside the bash
@@ -39,7 +40,7 @@ tool.
 | **REQ-PERM-004:** Layer 0 deterministic deny | Partially implemented | No-resource denial is implemented in task 75010. Focused and owning checks prove unchanged generation, no start or metrics owner, no execution, and ordinary denial/continue behavior. The integrated 257-case owning selection passes; final replacement default, fresh review and hosted qualification remain pending. |
 | **REQ-PERM-005:** Denials as tool results | ✅ Delivered | Deny-and-continue via exact selected-call ordinary completion |
 | **REQ-PERM-006:** Counting + escalation | ⬜ Planned (phase 2) | 3 consecutive OR 20 total → human; needs a net-new state-machine halt state |
-| **REQ-PERM-007:** Typed internal exception | Continuation coverage pending | Existing internal calls retain their own typed validation and never enter generic `ToolExecutor::execute` or arbitrary `Tool::run`. Apply the same boundary to `continue_subagent` and `submit_partial`. |
+| **REQ-PERM-007:** Typed internal exception | Implemented | Internal calls retain their own typed validation and never enter generic `ToolExecutor::execute` or arbitrary `Tool::run`. `continue_subagent` uses native admission and `submit_partial` uses the grace reducer. |
 
 **Progress:** 5 of 7 delivered; REQ-PERM-004 resource ordering is implemented with focused and owning coverage, awaiting full qualification. REQ-PERM-006 (counting + escalation) is planned.
 

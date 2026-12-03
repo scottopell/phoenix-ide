@@ -594,7 +594,7 @@ THE SYSTEM SHALL wait for the single new run and answer the originating call wit
 WHEN sub-agent is executing
 THE SYSTEM SHALL maintain completely independent state from parent
 AND prevent sub-agents from spawning their own sub-agents
-AND provide only the result submission tool plus standard tools
+AND provide the tools permitted by the child's authority and the submission tools defined by REQ-SA-003 and REQ-SA-010
 
 WHEN sub-agent conversation exists
 THE SYSTEM SHALL track it as non-user-initiated

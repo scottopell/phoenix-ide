@@ -1740,6 +1740,7 @@ fn arb_sub_agent_outcome() -> impl Strategy<Value = SubAgentOutcome> {
 /// Helper to create `PendingSubAgent` from id string
 fn pending_agent(id: &str) -> PendingSubAgent {
     PendingSubAgent {
+        child_id: None,
         agent_id: id.to_string(),
         task: format!("Task for {id}"),
         mode: SubAgentMode::Explore,
@@ -1978,11 +1979,13 @@ fn test_tool_complete_with_pending_agents_goes_to_awaiting() {
         completed_results: vec![],
         pending_sub_agents: vec![
             PendingSubAgent {
+                child_id: None,
                 agent_id: "agent-1".to_string(),
                 task: "Task 1".to_string(),
                 mode: SubAgentMode::Explore,
             },
             PendingSubAgent {
+                child_id: None,
                 agent_id: "agent-2".to_string(),
                 task: "Task 2".to_string(),
                 mode: SubAgentMode::Explore,
@@ -2028,6 +2031,7 @@ fn test_spawn_agents_complete_accumulates_ids() {
         )],
         completed_results: vec![],
         pending_sub_agents: vec![PendingSubAgent {
+            child_id: None,
             agent_id: "existing-agent".to_string(),
             task: "Existing task".to_string(),
             mode: SubAgentMode::Explore,
@@ -2040,11 +2044,13 @@ fn test_spawn_agents_complete_accumulates_ids() {
         result: ToolResult::success("spawn-1".to_string(), "Spawned 2 agents".to_string()),
         spawned: vec![
             PendingSubAgent {
+                child_id: None,
                 agent_id: "new-agent-1".to_string(),
                 task: "New task 1".to_string(),
                 mode: SubAgentMode::Explore,
             },
             PendingSubAgent {
+                child_id: None,
                 agent_id: "new-agent-2".to_string(),
                 task: "New task 2".to_string(),
                 mode: SubAgentMode::Explore,

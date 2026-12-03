@@ -17143,6 +17143,7 @@ mod tests {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
+            (199, "subagent_continuation"),
             (198, "suggest_capability_credentials"),
             (197, "retire_fork_proposals"),
             (196, "drop_close_attempts"),

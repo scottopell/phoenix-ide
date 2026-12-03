@@ -448,15 +448,14 @@ impl<'de> Deserialize<'de> for ToolInput {
     where
         D: serde::Deserializer<'de>,
     {
-        let mut value = Value::deserialize(deserializer)?;
-        let Some(obj) = value.as_object_mut() else {
+        let Value::Object(mut obj) = Value::deserialize(deserializer)? else {
             return Err(serde::de::Error::custom("tool input must be an object"));
         };
         let tool_name = obj
             .remove("_tool")
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "unknown".to_string());
-        let payload = Value::Object(obj.clone());
+        let payload = Value::Object(obj);
 
         if tool_name == "unknown" {
             if let (Some(name), Some(input)) = (
@@ -518,43 +517,10 @@ impl<'de> Deserialize<'de> for ToolInput {
                     |error| malformed_known_input("bash", payload, error),
                     ToolInput::Bash,
                 ),
-            "think" => parse_tool_input_or_malformed::<ThinkInput>("think", payload),
-            "patch" => parse_tool_input_or_malformed::<PatchInput>("patch", payload),
-            "keyword_search" => {
-                parse_tool_input_or_malformed::<KeywordSearchInput>("keyword_search", payload)
-            }
-            "present_svg" => {
-                parse_tool_input_or_malformed::<PresentSvgInput>("present_svg", payload)
-            }
             "coordinator_present_svg" => {
-                parse_tool_input_or_malformed::<CoordinatorPresentSvgInput>("present_svg", payload)
+                Self::from_name_and_value_with_work_scope_target("present_svg", payload)
             }
-            "read_image" => parse_tool_input_or_malformed::<ReadImageInput>("read_image", payload),
-            "spawn_agents" => {
-                parse_tool_input_or_malformed::<SpawnAgentsInput>("spawn_agents", payload)
-            }
-            "continue_subagent" => {
-                parse_tool_input_or_malformed::<ContinueSubagentInput>("continue_subagent", payload)
-            }
-            "submit_result" => {
-                parse_tool_input_or_malformed::<SubmitResultInput>("submit_result", payload)
-            }
-            "submit_partial" => {
-                parse_tool_input_or_malformed::<SubmitPartialInput>("submit_partial", payload)
-            }
-            "submit_error" => {
-                parse_tool_input_or_malformed::<SubmitErrorInput>("submit_error", payload)
-            }
-            "propose_task" => {
-                parse_tool_input_or_malformed::<ProposeTaskInput>("propose_task", payload)
-            }
-            "ask_user_question" => {
-                parse_tool_input_or_malformed::<AskUserQuestionInput>("ask_user_question", payload)
-            }
-            other => ToolInput::Unknown {
-                name: other.to_string(),
-                input: payload,
-            },
+            other => Self::from_name_and_value(other, payload),
         })
     }
 }
@@ -735,16 +701,6 @@ impl ToolInput {
         value: Value,
         contract: ToolInputContract,
     ) -> Self {
-        fn parse<T>(name: &str, value: Value) -> ToolInput
-        where
-            T: serde::de::DeserializeOwned,
-            ToolInput: From<T>,
-        {
-            match serde_json::from_value::<T>(value.clone()) {
-                Ok(parsed) => ToolInput::from(parsed),
-                Err(err) => malformed_known_input(name, value, err.to_string()),
-            }
-        }
         match name {
             "bash" if matches!(contract, ToolInputContract::WorkScopeTarget) => {
                 BashInvocation::from_with_work_scope_target(value.clone()).map_or_else(
@@ -759,21 +715,25 @@ impl ToolInput {
                     |error| malformed_known_input(name, value, error),
                     ToolInput::Bash,
                 ),
-            "think" => parse::<ThinkInput>(name, value),
-            "patch" => parse::<PatchInput>(name, value),
-            "keyword_search" => parse::<KeywordSearchInput>(name, value),
-            "read_image" => parse::<ReadImageInput>(name, value),
+            "think" => parse_tool_input_or_malformed::<ThinkInput>(name, value),
+            "patch" => parse_tool_input_or_malformed::<PatchInput>(name, value),
+            "keyword_search" => parse_tool_input_or_malformed::<KeywordSearchInput>(name, value),
+            "read_image" => parse_tool_input_or_malformed::<ReadImageInput>(name, value),
             "present_svg" if matches!(contract, ToolInputContract::WorkScopeTarget) => {
-                parse::<CoordinatorPresentSvgInput>(name, value)
+                parse_tool_input_or_malformed::<CoordinatorPresentSvgInput>(name, value)
             }
-            "present_svg" => parse::<PresentSvgInput>(name, value),
-            "spawn_agents" => parse::<SpawnAgentsInput>(name, value),
-            "continue_subagent" => parse::<ContinueSubagentInput>(name, value),
-            "submit_result" => parse::<SubmitResultInput>(name, value),
-            "submit_partial" => parse::<SubmitPartialInput>(name, value),
-            "submit_error" => parse::<SubmitErrorInput>(name, value),
-            "propose_task" => parse::<ProposeTaskInput>(name, value),
-            "ask_user_question" => parse::<AskUserQuestionInput>(name, value),
+            "present_svg" => parse_tool_input_or_malformed::<PresentSvgInput>(name, value),
+            "spawn_agents" => parse_tool_input_or_malformed::<SpawnAgentsInput>(name, value),
+            "continue_subagent" => {
+                parse_tool_input_or_malformed::<ContinueSubagentInput>(name, value)
+            }
+            "submit_result" => parse_tool_input_or_malformed::<SubmitResultInput>(name, value),
+            "submit_partial" => parse_tool_input_or_malformed::<SubmitPartialInput>(name, value),
+            "submit_error" => parse_tool_input_or_malformed::<SubmitErrorInput>(name, value),
+            "propose_task" => parse_tool_input_or_malformed::<ProposeTaskInput>(name, value),
+            "ask_user_question" => {
+                parse_tool_input_or_malformed::<AskUserQuestionInput>(name, value)
+            }
             _ => ToolInput::Unknown {
                 name: name.to_string(),
                 input: value,
@@ -2907,6 +2867,10 @@ pub enum SubAgentOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingSubAgent {
     pub agent_id: String,
+    // owned: before continuation, the run identity also identified the transcript.
+    // None retains that meaning for a child's initial run.
+    #[serde(default)]
+    pub child_id: Option<String>,
     pub task: String,
     pub mode: SubAgentMode,
 }
@@ -2915,6 +2879,10 @@ pub struct PendingSubAgent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubAgentResult {
     pub agent_id: String,
+    // owned: before continuation, the run identity also identified the transcript.
+    // None retains that meaning for a child's initial run.
+    #[serde(default)]
+    pub child_id: Option<String>,
     pub task: String,
     pub outcome: SubAgentOutcome,
 }

@@ -1,7 +1,7 @@
 use super::{ConvState, Database, DbError, DbResult, MessageContent};
 use crate::workflow::LocalAuthorityResult;
 use chrono::{DateTime, Utc};
-use phoenix_core::domain::sm_state::SubAgentOutcome;
+use phoenix_core::domain::sub_agent_result::continued_child_result;
 use phoenix_core::domain::tool_result_identity::tool_result_message_id;
 
 #[derive(Clone, Debug)]
@@ -12,24 +12,6 @@ pub struct ContinuedChildReceipt {
     pub transcript_generation: i64,
 }
 
-pub fn render_continued_child_result(
-    child_id: &str,
-    run_id: &str,
-    outcome: &SubAgentOutcome,
-) -> String {
-    let result = match outcome {
-        SubAgentOutcome::Success { result } => format!("Completed: {result}"),
-        SubAgentOutcome::ImplicitCompletion { result } => format!("Completed implicitly: {result}"),
-        SubAgentOutcome::BudgetExhausted { report } => match report.as_deref() {
-            Some(report) => format!("Turn budget exhausted. {report}"),
-            None => "Turn budget exhausted. No progress report was submitted.".into(),
-        },
-        SubAgentOutcome::Failure { error, .. } => format!("Failed: {error}"),
-        SubAgentOutcome::TimedOut => "Timed out.".into(),
-    };
-    format!("Child: {child_id}\nRun: {run_id}\n{result}")
-}
-
 impl Database {
     pub async fn persist_continued_child_result(
         &self,
@@ -38,30 +20,68 @@ impl Database {
         state_updated_at: DateTime<Utc>,
         run_id: &str,
         accepted_at: DateTime<Utc>,
-    ) -> LocalAuthorityResult<DbResult<ContinuedChildReceipt>> {
-        let input = async {
-            let origin = self.sub_agent_continuation_origin(run_id).await?
+    ) -> LocalAuthorityResult<DbResult<Option<ContinuedChildReceipt>>> {
+        let inputs = async {
+            let origin = self
+                .sub_agent_continuation_origin(run_id)
+                .await?
                 .filter(|origin| origin.parent_conversation_id == parent_id)
-                .ok_or_else(|| DbError::Serialization("continuation result belongs to a different call".into()))?;
-            let outcome = self.sub_agent_terminal_outcome_for_run(run_id).await?
-                .ok_or_else(|| DbError::Serialization("continuation has no terminal outcome".into()))?;
-            let message_id = tool_result_message_id(&origin.assistant_message_id, &origin.tool_use_id);
-            let text = render_continued_child_result(&origin.child_conversation_id, run_id, &outcome);
-            let content = MessageContent::tool(&origin.tool_use_id, &text, false);
-            let display_data = serde_json::json!({
-                "type": "subagent_summary",
-                "results": [{"agent_id": origin.child_conversation_id, "task": "Continue sub-agent", "outcome": outcome}],
-            });
-            let encoded = serde_json::to_string(&content.to_stored_json())
-                .map_err(|error| DbError::Serialization(error.to_string()))?;
-            let display = serde_json::to_string(&display_data)
-                .map_err(|error| DbError::Serialization(error.to_string()))?;
-            Ok::<_, DbError>((message_id, content, display_data, encoded, display))
-        }.await;
-        let (message_id, content, display_data, encoded, display) = match input {
-            Ok(input) => input,
+                .ok_or_else(|| {
+                    DbError::Serialization("continuation result belongs to a different call".into())
+                })?;
+            let outcome = self
+                .sub_agent_terminal_outcome_for_run(run_id)
+                .await?
+                .ok_or_else(|| {
+                    DbError::Serialization("continuation has no terminal outcome".into())
+                })?;
+            Ok::<_, DbError>((origin, outcome))
+        }
+        .await;
+        let (origin, outcome) = match inputs {
+            Ok(inputs) => inputs,
             Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error)),
         };
+        let result = continued_child_result(
+            origin.tool_use_id.clone(),
+            &origin.child_conversation_id,
+            run_id,
+            &outcome,
+        );
+        if let ConvState::ToolExecuting {
+            completed_results,
+            assistant_message,
+            ..
+        } = state
+        {
+            if assistant_message.message_id != origin.assistant_message_id
+                || !completed_results
+                    .iter()
+                    .any(|entry| entry.finalized() == Some(&result))
+            {
+                return LocalAuthorityResult::DurableFactEstablished(Err(DbError::Serialization(
+                    "retained continuation result differs from its exact call".into(),
+                )));
+            }
+            return self
+                .update_parent_state_and_accept_sub_agent(
+                    parent_id,
+                    state,
+                    state_updated_at,
+                    run_id,
+                    accepted_at,
+                )
+                .await
+                .map_established(|_| None);
+        }
+        let message_id = tool_result_message_id(&origin.assistant_message_id, &origin.tool_use_id);
+        let content = MessageContent::tool(&origin.tool_use_id, result.output(), false);
+        let display_data = result
+            .display_data()
+            .expect("continuation result carries display data")
+            .clone();
+        let encoded = content.to_stored_json().to_string();
+        let display = display_data.to_string();
         let (mut tx, _) = match self
             .prepare_parent_state_and_sub_agent_acceptance(
                 parent_id,
@@ -116,7 +136,9 @@ impl Database {
         let failure = match write {
             Ok(generation) => match tx.commit().await {
                 Ok(()) => {
-                    return LocalAuthorityResult::DurableFactEstablished(Ok(receipt(generation)))
+                    return LocalAuthorityResult::DurableFactEstablished(Ok(Some(receipt(
+                        generation,
+                    ))))
                 }
                 Err(error) => error.into(),
             },
@@ -144,7 +166,7 @@ impl Database {
         .await;
         match classification {
             Ok((Some(_), generation, true)) => {
-                LocalAuthorityResult::DurableFactEstablished(Ok(receipt(generation)))
+                LocalAuthorityResult::DurableFactEstablished(Ok(Some(receipt(generation))))
             }
             Ok((None, _, false)) => LocalAuthorityResult::DurableFactEstablished(Err(failure)),
             _ => LocalAuthorityResult::DurableFactUnclassified,

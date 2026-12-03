@@ -520,6 +520,7 @@ export interface Project {
 
 export interface PendingSubAgent {
   agent_id: string;
+  child_id?: string | null;
   task: string;
 }
 
@@ -532,6 +533,7 @@ export type SubAgentOutcome =
 
 export interface SubAgentResult {
   agent_id: string;
+  child_id?: string | null;
   task: string;
   outcome: SubAgentOutcome;
 }

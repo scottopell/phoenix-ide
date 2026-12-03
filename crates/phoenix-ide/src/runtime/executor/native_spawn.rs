@@ -16,9 +16,11 @@ type NativeSubmissionFuture =
 
 fn continuation_member(
     run_id: String,
+    child_id: String,
     mode: phoenix_core::domain::sm_state::SubAgentMode,
 ) -> phoenix_core::domain::sm_state::PendingSubAgent {
     phoenix_core::domain::sm_state::PendingSubAgent {
+        child_id: Some(child_id),
         agent_id: run_id,
         task: "Continue sub-agent".into(),
         mode,
@@ -174,6 +176,12 @@ where
             {
                 Ok(Some(Event::ToolAborted { tool_use_id })) if tool_use_id == expected_tool => {
                     NativeSpawnCutoff::Reconciled
+                }
+                Ok(Some(event @ Event::SubAgentResult { .. })) => {
+                    if let Err(error) = Box::pin(self.process_event(event)).await {
+                        tracing::error!(%error, "continuation cancellation could not settle");
+                    }
+                    NativeSpawnCutoff::Stop
                 }
                 Ok(_) => NativeSpawnCutoff::Stop,
                 Err(error) => {
@@ -395,18 +403,16 @@ where
                     replayed,
                     outcome,
                 } => {
+                    let child = self.continuation_input(&origin)?.child_id;
                     if replayed {
-                        let child = self.continuation_input(&origin)?.child_id;
                         self.native_spawn_handoff = None;
                         if let Some(outcome) = outcome {
                             if self.storage.sub_agent_terminal_is_accepted(&run_id).await? {
                                 return Ok(Some(Event::ToolComplete {
                                     tool_use_id: origin.tool_use_id.clone(),
-                                    result: ToolResult::success(
+                                    result: phoenix_core::domain::sub_agent_result::continued_child_result(
                                         origin.tool_use_id,
-                                        phoenix_db::render_continued_child_result(
-                                            &child, &run_id, &outcome,
-                                        ),
+                                        &child, &run_id, &outcome,
                                     ),
                                 }));
                             }
@@ -421,13 +427,13 @@ where
                                 origin.tool_use_id,
                                 "Waiting for sub-agent".into(),
                             ),
-                            spawned: vec![continuation_member(run_id, mode)],
+                            spawned: vec![continuation_member(run_id, child, mode)],
                         }));
                     }
                     self.native_spawn_handoff
                         .as_mut()
                         .expect("origin retained")
-                        .members = vec![continuation_member(run_id, mode)];
+                        .members = vec![continuation_member(run_id, child, mode)];
                     self.native_sub_agent_admitted(origin)
                 }
                 SubAgentAdmissionResponse::Rejected(error) => {
@@ -484,7 +490,11 @@ where
                             handoff.members = terminals
                                 .iter()
                                 .map(|terminal| {
-                                    continuation_member(terminal.run_id.clone(), terminal.mode)
+                                    continuation_member(
+                                        terminal.run_id.clone(),
+                                        terminal.child_conversation_id.clone(),
+                                        terminal.mode,
+                                    )
                                 })
                                 .collect();
                         }
@@ -557,7 +567,14 @@ where
                     return Ok(None);
                 }
                 self.native_spawn_handoff = None;
-                if matches!(self.state, ConvState::CancellingTool { .. }) {
+                if self.selected_continued_run().is_some() {
+                    let result = self
+                        .drain_buffer_for_round()
+                        .into_iter()
+                        .next()
+                        .ok_or("continuation closure omitted the exact run outcome")?;
+                    Ok(Some(result))
+                } else if matches!(self.state, ConvState::CancellingTool { .. }) {
                     Ok(Some(Event::ToolAborted {
                         tool_use_id: origin.tool_use_id,
                     }))

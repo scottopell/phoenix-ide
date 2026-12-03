@@ -88,9 +88,13 @@ only the architectural seams.
   enters `awaiting_sub_agents`; `max_turns` (per-mode default 20/50) is
   the primary budget.
 - **Grace dispatch** narrows the callable request surface to
-  `submit_result` / `submit_error` while retaining completed ordinary-tool
-  history for synthesis. The admission guard remains a malformed-response
-  backstop.
+  `submit_result`, `submit_partial`, and `submit_error` while retaining
+  completed ordinary-tool history. A budget-exhausted outcome carries
+  optional progress and can be continued by the owning parent.
+- **Continuation** preserves the child transcript and exact execution
+  environment. The selected tool stays pending until the exact run settles.
+  The previous run's acceptance and the continuation's receipt remain
+  separately addressable.
 - **Spawn execution** uses an optional tier or exact model/connection selector,
   independently of an optional named worker. Worker candidates provide defaults;
   generic omission inherits the parent's model, connection, and effort. Exact
@@ -122,9 +126,9 @@ only the architectural seams.
 | **REQ-SA-007:** Model Selection | ✅ Complete | `generic_omission_inherits_parent_execution`, `override_replaces_execution_and_keeps_persona`, and `explicit_connection_is_exact_and_never_falls_back`; persisted selection verified by `unattached_sub_agent_persists_selection_without_parent_effort_leak` |
 | **REQ-SA-008:** Context Injection via Read-First | ❌ Not Started | `read_first` field not yet on `SubAgentTask`; deferred |
 | **REQ-SA-009:** Retired Wake Handle Contract | Retired | Historical traceability only; REQ-WAKE-RETIRE-001–005 replace wake execution obligations without changing normal fan-in. Candidate removal verification ongoing. |
-| **REQ-SA-010:** Turn-Limit Grace Prompt Integrity | Continuation implementation pending | Terminal-only grace exists. The typed partial report, text fallback, and resumable budget outcome are specified. |
+| **REQ-SA-010:** Turn-Limit Grace Prompt Integrity | Implemented | Grace-only partial submissions and fresh grace text settle as budget exhaustion. Reducer and provider-request tests cover the admission boundary. |
 | **REQ-SA-011:** Spawn Override Defaults and Path Base | ✅ Complete | `omitted_execution_and_blank_cwd_use_defaults`, `relative_cwd_resolves_from_parent_working_directory`, and `advertised_model_removed_from_live_registry_is_rejected` |
-| **REQ-SA-012:** Parent Continues a Child | Specified | Qualify budget exhaustion after a real edit, targeted follow-up after completion, duplicate and stale calls, cancellation, and restart settlement. |
+| **REQ-SA-012:** Parent Continues a Child | Implemented | Coverage includes native same-transcript continuation, exact replay and stale cancellation, serial tool ordering, and startup cuts at admission and result settlement. |
 
 ## Open product questions
 

@@ -2016,8 +2016,10 @@ fn render_sub_agent_summary(results: &[SubAgentResult]) -> String {
         .iter()
         .map(|r| {
             let outcome = match &r.outcome {
-                SubAgentOutcome::Success { result }
-                | SubAgentOutcome::ImplicitCompletion { result } => format!("Result: {result}"),
+                SubAgentOutcome::Success { result } => format!("Completed: {result}"),
+                SubAgentOutcome::ImplicitCompletion { result } => {
+                    format!("Completed implicitly: {result}")
+                }
                 SubAgentOutcome::Failure { error, .. } => format!("Failed: {error}"),
                 SubAgentOutcome::BudgetExhausted { report } => {
                     let report = report
@@ -4454,8 +4456,10 @@ where
         }
 
         // Check if this is a SubAgentResult that needs buffering
-        if let Event::SubAgentResult { .. } = &event {
-            if !self.can_handle_sub_agent_result() {
+        if let Event::SubAgentResult { agent_id, .. } = &event {
+            if !self.can_handle_sub_agent_result()
+                && self.selected_continued_run().as_deref() != Some(agent_id.as_str())
+            {
                 tracing::debug!("Buffering SubAgentResult, parent not in AwaitingSubAgents");
                 self.sub_agent_result_buffer.push(event);
                 return Ok(());
@@ -4660,6 +4664,13 @@ where
     /// `sub_agent_round_gen` tags the entering round for observability in the
     /// discard log; correctness comes from the pending-set membership test.
     fn drain_buffer_for_round(&mut self) -> Vec<Event> {
+        if let Some(run_id) = self.selected_continued_run() {
+            let (matched, other) = std::mem::take(&mut self.sub_agent_result_buffer)
+                .into_iter()
+                .partition(|event| matches!(event, Event::SubAgentResult { agent_id, .. } if agent_id == &run_id));
+            self.sub_agent_result_buffer = other;
+            return matched;
+        }
         self.sub_agent_round_gen = self.sub_agent_round_gen.wrapping_add(1);
         let round_gen = self.sub_agent_round_gen;
         let round_pending: std::collections::HashSet<&str> = match &self.state {
@@ -5081,7 +5092,7 @@ where
         );
 
         // Drain buffer when entering AwaitingSubAgents.
-        if entering_awaiting {
+        if entering_awaiting || self.selected_continued_run().is_some() {
             generated_events.extend(self.drain_buffer_for_round());
         }
 
@@ -5932,15 +5943,17 @@ where
                 return Err("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: continuation result".into());
             }
         };
-        let _ = self
-            .broadcast_tx
-            .admitted_publication(admitted)
-            .message_updated(
-                receipt.message_id,
-                Some(receipt.transcript_generation),
-                receipt.display_data,
-                receipt.content,
-            );
+        if let Some(receipt) = receipt {
+            let _ = self
+                .broadcast_tx
+                .admitted_publication(admitted)
+                .message_updated(
+                    receipt.message_id,
+                    Some(receipt.transcript_generation),
+                    receipt.display_data,
+                    receipt.content,
+                );
+        }
         if let Some(scope) = &mut self.required_settlement_authority {
             scope.record_child_acceptance(run_id);
         }
@@ -6628,8 +6641,36 @@ where
             | ConvState::CancellingSubAgents { pending, .. } => {
                 pending.iter().any(|child| child.agent_id == agent_id)
             }
-            _ => false,
+            _ => self.selected_continued_run().as_deref() == Some(agent_id),
         }
+    }
+
+    fn selected_continued_run(&self) -> Option<String> {
+        let (tool_use_id, assistant_message, pending) = match &self.state {
+            ConvState::ToolExecuting {
+                current_tool,
+                assistant_message,
+                pending_sub_agents,
+                ..
+            } if matches!(current_tool.input, ToolInput::ContinueSubagent(_)) => {
+                (&current_tool.id, assistant_message, pending_sub_agents)
+            }
+            ConvState::CancellingTool {
+                tool_use_id,
+                assistant_message,
+                pending_sub_agents,
+                ..
+            } => (tool_use_id, assistant_message, pending_sub_agents),
+            _ => return None,
+        };
+        let run_id = phoenix_core::domain::sub_agent_result::continued_child_run_id(
+            &assistant_message.message_id,
+            tool_use_id,
+        );
+        pending
+            .iter()
+            .any(|member| member.agent_id == run_id)
+            .then_some(run_id)
     }
 
     /// Handle the `AwaitingSubAgents` completion timeout (REQ-SA-006) by routing
@@ -7114,6 +7155,11 @@ where
             }
         }
 
+        if let Some(run_id) = self.selected_continued_run() {
+            self.settle_continuation_cancellation_cutoff(run_id).await;
+            return;
+        }
+
         tracing::warn!(
             conv_id = %self.context.conversation_id,
             tool_id = %tool_use_id,
@@ -7139,6 +7185,48 @@ where
             .await
         {
             tracing::warn!(error = %e, "Failed to process cancellation backstop ToolCancellationRetired");
+        }
+    }
+
+    async fn settle_continuation_cancellation_cutoff(&mut self, run_id: String) {
+        use phoenix_db::{workflow::LocalAuthorityResult, SubAgentTerminalCause};
+        let ConvState::CancellingTool { cause, .. } = &self.state else {
+            return;
+        };
+        let cause = match cause {
+            crate::state_machine::event::CancelCause::Timeout => SubAgentTerminalCause::TimedOut,
+            crate::state_machine::event::CancelCause::UserRequested => {
+                SubAgentTerminalCause::Cancelled
+            }
+        };
+        let Ok(admitted) = self.admit_authoritative_effect() else {
+            return;
+        };
+        let result = self
+            .storage
+            .terminalize_sub_agent_cancellation_backstop(&run_id, cause, Utc::now())
+            .await;
+        drop(admitted);
+        match result {
+            LocalAuthorityResult::DurableFactEstablished(Ok(outcome)) => {
+                if let Err(error) = Box::pin(self.process_event(Event::SubAgentResult {
+                    agent_id: run_id,
+                    outcome,
+                }))
+                .await
+                {
+                    tracing::error!(%error, "continuation cutoff outcome could not settle");
+                }
+            }
+            LocalAuthorityResult::DurableFactEstablished(Err(error)) => {
+                if let Err(settlement_error) = self.fail_native_spawn(error).await {
+                    tracing::error!(%settlement_error, "continuation cutoff refusal could not settle");
+                }
+            }
+            LocalAuthorityResult::DurableFactUnclassified => {
+                self.fatal_local_authority_fence
+                    .close("continuation_cancellation_cutoff");
+            }
         }
     }
 
@@ -7555,6 +7643,7 @@ where
         let members = specs
             .iter()
             .map(|spec| PendingSubAgent {
+                child_id: None,
                 agent_id: spec.agent_id.clone(),
                 task: spec.task.clone(),
                 mode: spec.mode,
@@ -7653,11 +7742,19 @@ where
         if self.native_spawn_handoff.is_some() {
             return Err("native spawn origin already has an unresolved handoff".into());
         }
+        let batch_id = if matches!(kind, crate::runtime::SubAgentAdmissionKind::Continue(_)) {
+            phoenix_core::domain::sub_agent_result::continued_child_run_id(
+                &assistant_message_id,
+                &tool_use_id,
+            )
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
         let invocation = phoenix_db::SubAgentSpawnInvocation {
             parent_conversation_id: context.conversation_id.clone(),
             assistant_message_id,
             tool_use_id: tool_use_id.clone(),
-            batch_id: uuid::Uuid::new_v4().to_string(),
+            batch_id,
         };
         let control = Arc::new(crate::runtime::NativeSpawnControl::new(
             invocation.clone(),
@@ -10672,11 +10769,7 @@ where
             phoenix_core::domain::sm_state::ConversationExecutionEnvironment::NoFilesystem => {
                 ToolContext::new_without_filesystem(
                     cancel_token.clone(),
-                    if context.is_sub_agent {
-                        context.sub_agent_run_id().to_string()
-                    } else {
-                        context.conversation_id.clone()
-                    },
+                    context.conversation_id.clone(),
                     self.browser_sessions.clone(),
                     self.bash_handles.clone(),
                     self.llm_registry.clone(),
@@ -11025,9 +11118,9 @@ where
         summary_message_id: String,
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<SubAgentResultPersistence, String> {
-        let mut continued_source = None;
+        let mut continuation_present = false;
         let mut spawn_results = Vec::with_capacity(results.len());
-        let mut committed_continuation = false;
+        let mut committed_continuation = None;
         let mut spawn_tool_id = spawn_tool_id;
         for result in results {
             let Some(origin) = self
@@ -11038,11 +11131,11 @@ where
                 spawn_results.push(result);
                 continue;
             };
-            if spawn_tool_id.as_deref() == Some(&origin.tool_use_id) {
+            if spawn_tool_id.as_deref() == Some(origin.tool_use_id.as_str()) {
                 spawn_tool_id = None;
             }
-            continued_source = Some(origin.assistant_message_id);
-            if self.pending_sub_agent_acceptance.as_deref() == Some(&result.agent_id) {
+            continuation_present = true;
+            if self.pending_sub_agent_acceptance.as_deref() == Some(result.agent_id.as_str()) {
                 if self.context.is_coordinator {
                     super::retire_inline_child_bash_controller(
                         &self.bash_handles,
@@ -11052,33 +11145,15 @@ where
                 }
                 self.accept_continued_child(&result.agent_id, admitted)
                     .await?;
-                committed_continuation = true;
+                committed_continuation = Some(result.agent_id);
             }
         }
-        if spawn_results.is_empty() && continued_source.is_some() {
-            return Ok(if committed_continuation {
+        if spawn_results.is_empty() && continuation_present {
+            return Ok(if committed_continuation.is_some() {
                 SubAgentResultPersistence::ParentAcceptanceCommitted
             } else {
                 SubAgentResultPersistence::TranscriptEstablished
             });
-        }
-        if let Some(source) = continued_source.filter(|_| spawn_tool_id.is_none()) {
-            let messages = self
-                .storage
-                .get_messages(&self.context.conversation_id)
-                .await?;
-            spawn_tool_id = messages
-                .iter()
-                .find(|message| message.message_id == source)
-                .and_then(|message| match &message.content {
-                    MessageContent::Agent(blocks) => blocks.iter().find_map(|block| match block {
-                        ContentBlock::ToolUse { id, name, .. } if name == "spawn_agents" => {
-                            Some(id.clone())
-                        }
-                        _ => None,
-                    }),
-                    _ => None,
-                });
         }
         let results = spawn_results;
         // Build the display_data for subagent results
@@ -11192,9 +11267,13 @@ where
                 usage_data: None,
                 created_at: Utc::now(),
             };
-            let child_id = self.pending_sub_agent_acceptance.clone().ok_or_else(|| {
-                "standalone sub-agent summary has no exact parent acceptance owner".to_string()
-            })?;
+            let child_id = self
+                .pending_sub_agent_acceptance
+                .clone()
+                .or(committed_continuation)
+                .ok_or_else(|| {
+                    "standalone sub-agent summary has no exact parent acceptance owner".to_string()
+                })?;
             if self.context.is_coordinator {
                 super::retire_inline_child_bash_controller(&self.bash_handles, &child_id).await;
             }
@@ -19290,6 +19369,7 @@ mod authoritative_user_message_effect_tests {
         let result = crate::state_machine::transition::TransitionResult::new(ConvState::Idle)
             .with_effect(Effect::PersistSubAgentResults {
                 results: vec![SubAgentResult {
+                    child_id: None,
                     agent_id: "a".to_string(),
                     task: "investigate".to_string(),
                     outcome: SubAgentOutcome::TimedOut,
@@ -22259,6 +22339,7 @@ mod steer_drain_detector_tests {
     fn mk_awaiting_sub_agents() -> ConvState {
         ConvState::AwaitingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "sub-1".to_string(),
                 task: "do thing".to_string(),
                 mode: SubAgentMode::Work,
@@ -22498,6 +22579,7 @@ mod steer_drain_detector_tests {
         {
             for id in ["child-a", "child-b"] {
                 pending_sub_agents.push(PendingSubAgent {
+                    child_id: None,
                     agent_id: id.into(),
                     task: id.into(),
                     mode: SubAgentMode::Work,
@@ -23115,6 +23197,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "admitted-child".into(),
                 task: "owed work".into(),
                 mode: SubAgentMode::Work,
@@ -23730,6 +23813,7 @@ mod steer_drain_detector_tests {
             } = &mut initial
             {
                 pending_sub_agents.push(PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".into(),
                     task: "authentic work".into(),
                     mode: SubAgentMode::Explore,
@@ -24319,6 +24403,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "task".into(),
                 mode: SubAgentMode::Explore,
@@ -24435,6 +24520,7 @@ mod steer_drain_detector_tests {
         {
             for child in ["child-a", "child-b"] {
                 pending_sub_agents.push(PendingSubAgent {
+                    child_id: None,
                     agent_id: child.into(),
                     task: "task".into(),
                     mode: SubAgentMode::Work,
@@ -24507,6 +24593,7 @@ mod steer_drain_detector_tests {
                 } = &mut initial
                 {
                     pending_sub_agents.push(PendingSubAgent {
+                        child_id: None,
                         agent_id: "child".into(),
                         task: "task".into(),
                         mode: SubAgentMode::Explore,
@@ -24633,6 +24720,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "task".into(),
                 mode: SubAgentMode::Explore,
@@ -24723,6 +24811,7 @@ mod steer_drain_detector_tests {
         } = &mut initial
         {
             pending_sub_agents.push(PendingSubAgent {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "task".into(),
                 mode: SubAgentMode::Work,
@@ -26294,6 +26383,7 @@ mod steer_drain_detector_tests {
         } = &mut second
         {
             completed_results.push(SubAgentResult {
+                child_id: None,
                 agent_id: "completed".to_string(),
                 task: "completed task".to_string(),
                 outcome: SubAgentOutcome::Success {
@@ -26314,6 +26404,7 @@ mod steer_drain_detector_tests {
 
         let cancelling_first = ConvState::CancellingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "sub-1".to_string(),
                 task: "task".to_string(),
                 mode: SubAgentMode::Work,
@@ -27460,6 +27551,7 @@ mod steer_drain_detector_tests {
         let mut admitted = rt.admit_authoritative_effect().unwrap();
         rt.persist_sub_agent_results(
             vec![SubAgentResult {
+                child_id: None,
                 agent_id: "child".into(),
                 task: "work".into(),
                 outcome: SubAgentOutcome::TimedOut,
@@ -27503,6 +27595,7 @@ mod steer_drain_detector_tests {
         );
 
         let results = vec![SubAgentResult {
+            child_id: None,
             agent_id: "a".to_string(),
             task: "investigate".to_string(),
             outcome: SubAgentOutcome::TimedOut,
@@ -27541,6 +27634,7 @@ mod steer_drain_detector_tests {
             "conv-missing-fan-in",
             ConvState::AwaitingSubAgents {
                 pending: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".to_string(),
                     task: "work".to_string(),
                     mode: SubAgentMode::Explore,
@@ -27575,6 +27669,7 @@ mod steer_drain_detector_tests {
             mk_awaiting_with_pending("child"),
             ConvState::CancellingSubAgents {
                 pending: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".to_string(),
                     task: "task child".to_string(),
                     mode: SubAgentMode::Work,
@@ -27621,6 +27716,7 @@ mod steer_drain_detector_tests {
         let conversation_id = "conv-cancel-persist-first";
         let awaiting = ConvState::AwaitingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: "child".to_string(),
                 task: "work".to_string(),
                 mode: SubAgentMode::Work,
@@ -27669,6 +27765,7 @@ mod steer_drain_detector_tests {
                 remaining_tools: vec![],
                 completed_results: vec![],
                 pending_sub_agents: vec![PendingSubAgent {
+                    child_id: None,
                     agent_id: "child".to_string(),
                     task: "work".to_string(),
                     mode: SubAgentMode::Work,
@@ -27786,6 +27883,7 @@ mod steer_drain_detector_tests {
     fn mk_awaiting_with_pending(agent_id: &str) -> ConvState {
         ConvState::AwaitingSubAgents {
             pending: vec![PendingSubAgent {
+                child_id: None,
                 agent_id: agent_id.to_string(),
                 task: "do thing".to_string(),
                 mode: SubAgentMode::Work,
@@ -27919,6 +28017,7 @@ mod steer_drain_detector_tests {
             pending: agent_ids
                 .iter()
                 .map(|id| PendingSubAgent {
+                    child_id: None,
                     agent_id: (*id).to_string(),
                     task: format!("task {id}"),
                     mode: SubAgentMode::Work,
@@ -30837,6 +30936,7 @@ mod goal_report_cancellation_checkpoint_tests {
     async fn cancelled_current_and_skipped_goal_reports_checkpoint_subagent_cancellation_in_real_database(
     ) {
         cancellation_checkpoint(vec![PendingSubAgent {
+            child_id: None,
             agent_id: "pending-child".into(),
             task: "independent work".into(),
             mode: SubAgentMode::Work,

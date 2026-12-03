@@ -404,6 +404,20 @@ describe('typed semantic display projections', () => {
     });
   });
 
+  it('matches the run card even when its child transcript has a different ID', () => {
+    const [fragment] = buildSubAgentCardFragments({
+      type: 'subagent_summary',
+      results: [{ agent_id: 'run-2', child_id: 'child-1', task: 'Continue test', outcome: { type: 'success', result: 'Test passed' } }],
+    }, 'continue-1');
+    expect(fragment?.semanticText).toBe('Continue test\nTest passed');
+    expect(fragment?.revealTarget).toEqual({
+      kind: 'subagent-card',
+      toolUseId: 'continue-1',
+      agentId: 'run-2',
+      fragmentId: 'subagent-card:run-2',
+    });
+  });
+
   it('indexes visible fallback labels for result-less sub-agent outcomes', () => {
     const fragments = buildSubAgentCardFragments({
       type: 'subagent_summary',

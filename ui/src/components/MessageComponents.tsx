@@ -3454,13 +3454,15 @@ function ChildConversationActivity({ agentId, task, expanded, running, finalResu
 }
 
 function SubAgentActivityCard({
-  agentId,
+  runId,
+  childId,
   task,
   outcome,
   revealRequest = null,
   activeHighlight = null,
 }: {
-  agentId: string;
+  runId: string;
+  childId: string;
   task: string;
   outcome: SubAgentResult['outcome'] | null;
   revealRequest?: AgentTextRevealRequest | null;
@@ -3472,12 +3474,12 @@ function SubAgentActivityCard({
   const running = status === 'running';
   const resultText = outcome ? getOutcomeText(outcome) : '';
   const resultDetail = outcome?.type === 'budget_exhausted' ? outcome.report : resultText;
-  const fragmentId = `subagent-card:${agentId}`;
+  const fragmentId = `subagent-card:${runId}`;
   const isActive = activeHighlight?.fragmentId === fragmentId;
   useEffect(() => {
-    if (revealRequest?.revealTarget.kind !== 'subagent-card' || revealRequest.revealTarget.agentId !== agentId) return;
+    if (revealRequest?.revealTarget.kind !== 'subagent-card' || revealRequest.revealTarget.agentId !== runId) return;
     setExpanded(true);
-  }, [agentId, revealRequest]);
+  }, [runId, revealRequest]);
   const semanticText = [task, resultText].filter(Boolean).join('\n');
 
   return (
@@ -3500,14 +3502,14 @@ function SubAgentActivityCard({
           <span className={`subagent-status ${statusClass}`}>{getStatusLabel(status)}</span>
           <span className="subagent-expand-toggle">{expanded ? <ChevronUpIcon /> : <ChevronDownIcon />}</span>
         </button>
-        <OpenConversationButton agentId={agentId} task={task} />
+        <OpenConversationButton agentId={childId} task={task} />
       </div>
       {!isActive && resultDetail && !expanded && (
         <div className="subagent-result preview">{truncate(resultDetail, 180)}</div>
       )}
       {!isActive && (
         <ChildConversationActivity
-          agentId={agentId}
+          agentId={childId}
           task={task}
           expanded={expanded}
           running={running}
@@ -3538,7 +3540,8 @@ function isSubAgentSummaryData(data: unknown): data is SubAgentSummaryData {
 function SubAgentSummaryRow({ result, revealRequest, activeHighlight }: { result: SubAgentResult; revealRequest?: AgentTextRevealRequest | null; activeHighlight?: AgentTextHighlight | null }) {
   return (
     <SubAgentActivityCard
-      agentId={result.agent_id}
+      runId={result.agent_id}
+      childId={result.child_id ?? result.agent_id}
       task={result.task}
       outcome={result.outcome}
       {...(revealRequest !== undefined ? { revealRequest } : {})}
@@ -3592,8 +3595,7 @@ const ExternalLinkIcon = () => (
 
 /**
  * Resolves a sub-agent's slug and navigates to its full conversation page.
- * Sub-agent `agent_id` is the child conversation_id by construction
- * (runtime/executor.rs invariant); the route is keyed by slug, so resolve via
+ * The caller supplies the child transcript ID. The route is keyed by slug, so resolve via
  * cacheDB (populated by the sidebar poll + SSE) with a REST fallback for the
  * rare cache miss. Hides itself only on a 404 (conversation deleted).
  *
@@ -3694,12 +3696,14 @@ function SubAgentStatusImpl({ stateData }: { stateData: AwaitingSubAgentsState }
   const total = pending.length + completed.length;
   const agents = [
     ...completed.map((result) => ({
-      agentId: result.agent_id,
+      runId: result.agent_id,
+      childId: result.child_id ?? result.agent_id,
       task: result.task,
       outcome: result.outcome,
     })),
     ...pending.map((agent) => ({
-      agentId: agent.agent_id,
+      runId: agent.agent_id,
+      childId: agent.child_id ?? agent.agent_id,
       task: agent.task,
       outcome: null,
     })),
@@ -3716,8 +3720,9 @@ function SubAgentStatusImpl({ stateData }: { stateData: AwaitingSubAgentsState }
       <div className="subagent-list">
         {agents.map((agent) => (
           <SubAgentActivityCard
-            key={agent.agentId}
-            agentId={agent.agentId}
+            key={agent.runId}
+            runId={agent.runId}
+            childId={agent.childId}
             task={agent.task}
             outcome={agent.outcome}
           />

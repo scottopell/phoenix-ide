@@ -1161,6 +1161,12 @@ impl phoenix_llm::LlmService for ContinuationLlm {
 
 #[tokio::test]
 async fn continued_child_uses_original_transcript_and_answers_the_exact_call() {
+    check_child_continuation(false).await;
+    check_child_continuation(true).await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn check_child_continuation(explicit_completion: bool) {
     use crate::runtime::SubAgentAdmissionKind;
     use phoenix_core::domain::sm_state::{ContinueSubagentInput, SubAgentSpec};
 
@@ -1208,18 +1214,49 @@ async fn continued_child_uses_original_transcript_and_answers_the_exact_call() {
         )
         .await
         .unwrap();
-    let now = chrono::Utc::now();
-    let prior_state = ConvState::Failed {
-        error: String::new(),
-        error_kind: crate::db::ErrorKind::TurnLimitExhausted,
+    let (prior_state, prior_cause, prior_outcome) = if explicit_completion {
+        db.add_message(
+            "original-submission",
+            &child_id,
+            &crate::db::MessageContent::Agent(vec![ContentBlock::tool_use(
+                "original-submission-call",
+                "submit_result",
+                serde_json::json!({"result": "original done"}),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        (
+            ConvState::Completed {
+                result: "original done".into(),
+            },
+            phoenix_db::SubAgentTerminalCause::SubmitResult,
+            SubAgentOutcome::Success {
+                result: "original done".into(),
+            },
+        )
+    } else {
+        (
+            ConvState::Failed {
+                error: String::new(),
+                error_kind: crate::db::ErrorKind::TurnLimitExhausted,
+            },
+            phoenix_db::SubAgentTerminalCause::TurnLimit,
+            SubAgentOutcome::BudgetExhausted { report: None },
+        )
     };
+    let now = chrono::Utc::now();
+    let next_sequence = db.get_last_sequence_id(&child_id).await.unwrap() + 1;
     assert!(matches!(
-        db.update_child_state_and_record_sub_agent_terminal(
+        db.record_sub_agent_terminal_with_receipt(
             &child_id,
             &prior_state,
             now,
-            phoenix_db::SubAgentTerminalCause::TurnLimit,
+            prior_cause,
             now,
+            &|| next_sequence,
         )
         .await,
         phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(_))
@@ -1318,7 +1355,7 @@ async fn continued_child_uses_original_transcript_and_answers_the_exact_call() {
         db.sub_agent_terminal_outcome_for_run(&child_id)
             .await
             .unwrap(),
-        Some(SubAgentOutcome::BudgetExhausted { report: None })
+        Some(prior_outcome)
     );
     let request = llm.0.lock().unwrap().take().unwrap();
     let model_context = format!("{:?}", request.messages);

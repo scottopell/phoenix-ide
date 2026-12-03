@@ -4798,9 +4798,14 @@ impl RuntimeManager {
             {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    tracing::warn!(run_id = %admission.run_id, %error,
-                        "Detached continuation replay outcome lookup failed");
-                    None
+                    control.activated();
+                    let _ = response_tx.send(SubAgentAdmissionReceipt {
+                        invocation,
+                        outcome: SubAgentAdmissionResponse::Rejected(format!(
+                            "Could not read continuation outcome: {error}"
+                        )),
+                    });
+                    return;
                 }
             }
         } else {
@@ -5320,6 +5325,24 @@ impl RuntimeManager {
         run_id: &str,
         parent_turn_link: opentelemetry::trace::SpanContext,
     ) -> Result<(), String> {
+        if let Some(origin) = self
+            .db
+            .sub_agent_continuation_origin(run_id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let parent = self
+                .db
+                .get_conversation(&origin.parent_conversation_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.validate_continued_child_environment(
+                &origin.parent_conversation_id,
+                child_id,
+                parent.attached_work_scope_id.as_ref(),
+            )
+            .await?;
+        }
         let conversation = self
             .db
             .get_conversation(child_id)
@@ -5471,6 +5494,20 @@ impl RuntimeManager {
             }
         }
         authority.classified();
+        let child_id = self
+            .db
+            .sub_agent_child_for_run(run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if self.try_get_handle(&child_id).await.is_some_and(|handle| {
+            handle
+                .sub_agent_run
+                .as_ref()
+                .is_some_and(|run| run.id == run_id)
+        }) {
+            self.evict_runtime(&child_id, EvictionReason::SubAgentTerminalBeforeDispatch)
+                .await;
+        }
         let parent_id = self
             .db
             .sub_agent_parent_conversation_id(run_id)
@@ -11230,6 +11267,7 @@ mod scope_liveness_tests {
                 .unwrap();
             let parent_state = ConvState::CancellingSubAgents {
                 pending: vec![phoenix_core::domain::sm_state::PendingSubAgent {
+                    child_id: None,
                     agent_id: child_id.into(),
                     task: "durable research".into(),
                     mode: SubAgentMode::Explore,

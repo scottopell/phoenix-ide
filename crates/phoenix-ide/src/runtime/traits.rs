@@ -305,8 +305,9 @@ pub trait MessageStore: Send + Sync {
         _state_updated_at: DateTime<Utc>,
         _run_id: &str,
         _accepted_at: DateTime<Utc>,
-    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<phoenix_db::ContinuedChildReceipt, String>>
-    {
+    ) -> phoenix_db::workflow::LocalAuthorityResult<
+        Result<Option<phoenix_db::ContinuedChildReceipt>, String>,
+    > {
         phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Err(
             "continuation receipts are unavailable in this message store".into(),
         ))
@@ -979,8 +980,9 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         state_updated_at: DateTime<Utc>,
         run_id: &str,
         accepted_at: DateTime<Utc>,
-    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<phoenix_db::ContinuedChildReceipt, String>>
-    {
+    ) -> phoenix_db::workflow::LocalAuthorityResult<
+        Result<Option<phoenix_db::ContinuedChildReceipt>, String>,
+    > {
         (**self)
             .persist_continued_child_result(parent_id, state, state_updated_at, run_id, accepted_at)
             .await
@@ -2277,8 +2279,9 @@ impl MessageStore for DatabaseStorage {
         state_updated_at: DateTime<Utc>,
         run_id: &str,
         accepted_at: DateTime<Utc>,
-    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<phoenix_db::ContinuedChildReceipt, String>>
-    {
+    ) -> phoenix_db::workflow::LocalAuthorityResult<
+        Result<Option<phoenix_db::ContinuedChildReceipt>, String>,
+    > {
         use phoenix_db::workflow::LocalAuthorityResult;
         match self
             .db
