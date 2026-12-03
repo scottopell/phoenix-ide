@@ -3449,6 +3449,137 @@ mod tests {
         assert!(db.get_messages("parent").await.unwrap().is_empty());
     }
 
+    async fn completed_continuation_fixture(
+        db: &Database,
+        input: &ContinueSubagentInput,
+        now: DateTime<Utc>,
+        child_result: &str,
+    ) -> SubAgentSpawnInvocation {
+        let (invocation, scope) = continuation_fixture(db, input.clone()).await;
+        db.admit_sub_agent_continuation(&invocation, input, scope.as_ref(), false, 1000, now, 2)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        db.update_child_state_and_record_sub_agent_terminal(
+            &invocation.batch_id,
+            &ConvState::Completed {
+                result: child_result.to_string(),
+            },
+            now,
+            SubAgentTerminalCause::SubmitResult,
+            now,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        invocation
+    }
+
+    #[tokio::test]
+    async fn canonical_checkpoint_commits_continuation_result_and_acceptance_together() {
+        use phoenix_core::domain::db_schema::FinalizedToolResult;
+        use phoenix_core::domain::sm_state::SubAgentOutcome;
+        use phoenix_core::domain::sub_agent_result::continued_child_result;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let now = Utc::now();
+        let child_result = "Checked the edit.";
+        let invocation = completed_continuation_fixture(&db, &input, now, child_result).await;
+        let parent_id = &invocation.parent_conversation_id;
+        let run_id = &invocation.batch_id;
+        let ConvState::ToolExecuting {
+            assistant_message, ..
+        } = db.get_conversation(parent_id).await.unwrap().state
+        else {
+            panic!("selected continuation has no assistant round");
+        };
+        let assistant = Message {
+            message_id: invocation.assistant_message_id.clone(),
+            conversation_id: parent_id.clone(),
+            sequence_id: 1,
+            message_type: MessageType::Agent,
+            content: MessageContent::agent(assistant_message.content),
+            display_data: None,
+            usage_data: None,
+            origin: InputOrigin::SystemGenerated,
+            created_at: now,
+        };
+        let result = FinalizedToolResult::new(
+            &assistant.message_id,
+            parent_id,
+            2,
+            now,
+            &continued_child_result(
+                invocation.tool_use_id,
+                &input.child_id,
+                run_id,
+                &SubAgentOutcome::Success {
+                    result: child_result.into(),
+                },
+            ),
+        );
+        let state = ConvState::LlmRequesting { attempt: 1 };
+        let checkpoint = || {
+            db.persist_tool_round_and_state(
+                parent_id,
+                &assistant,
+                std::slice::from_ref(&result),
+                &state,
+                now,
+            )
+        };
+        let refuse_acceptance = "CREATE TRIGGER refuse_continuation_acceptance
+            BEFORE UPDATE OF parent_accepted_at_unix_micros ON sub_agent_runs
+            WHEN OLD.batch_id = 'second-run'
+            BEGIN SELECT RAISE(ABORT, 'refused continuation acceptance'); END";
+        sqlx::query(refuse_acceptance)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let error = checkpoint().await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("refused continuation acceptance"));
+        assert!(db.get_messages(parent_id).await.unwrap().is_empty());
+        assert!(matches!(
+            db.get_conversation(parent_id).await.unwrap().state,
+            ConvState::ToolExecuting { .. }
+        ));
+        assert!(!db.sub_agent_terminal_is_accepted(run_id).await.unwrap());
+
+        sqlx::query("DROP TRIGGER refuse_continuation_acceptance")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        checkpoint().await.unwrap();
+        assert!(db.sub_agent_terminal_is_accepted(run_id).await.unwrap());
+        assert!(matches!(
+            db.get_conversation(parent_id).await.unwrap().state,
+            ConvState::LlmRequesting { attempt: 1 }
+        ));
+
+        sqlx::query(refuse_acceptance)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        checkpoint().await.unwrap();
+        let messages = db.get_messages(parent_id).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].message_id, assistant.message_id);
+        assert_eq!(messages[1].message_id, result.row().message_id);
+        assert_eq!(messages[1].content, result.row().content);
+        assert_eq!(messages[1].display_data, result.row().display_data);
+    }
+
     #[tokio::test]
     async fn startup_accepts_checkpointed_final_continuation_without_rewriting_result() {
         use phoenix_core::domain::sm_state::SubAgentOutcome;
@@ -3462,34 +3593,9 @@ mod tests {
             additional_turns: 15,
             instruction: None,
         };
-        let (invocation, scope) = continuation_fixture(&db, input.clone()).await;
-        db.admit_sub_agent_continuation(
-            &invocation,
-            &input,
-            scope.as_ref(),
-            false,
-            1000,
-            Utc::now(),
-            2,
-        )
-        .await
-        .established()
-        .unwrap()
-        .unwrap();
-        let now = Utc::now();
-        db.update_child_state_and_record_sub_agent_terminal(
-            "second-run",
-            &ConvState::Completed {
-                result: "Checked the edit.".into(),
-            },
-            now,
-            SubAgentTerminalCause::SubmitResult,
-            now,
-        )
-        .await
-        .established()
-        .unwrap()
-        .unwrap();
+        let child_result = "Checked the edit.";
+        let invocation =
+            completed_continuation_fixture(&db, &input, Utc::now(), child_result).await;
         let ConvState::ToolExecuting {
             assistant_message, ..
         } = db.get_conversation("parent").await.unwrap().state
@@ -3510,7 +3616,7 @@ mod tests {
             "child",
             "second-run",
             &SubAgentOutcome::Success {
-                result: "Checked the edit.".into(),
+                result: child_result.into(),
             },
         );
         let canonical_id =
