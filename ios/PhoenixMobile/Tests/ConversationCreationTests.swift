@@ -31,8 +31,9 @@ final class ConversationCreationTests: XCTestCase {
         var duringAsk: () -> Void = {}
         /// Set to hold each status answer until `release` is called.
         var holdsAnswers = false
-        private var held: [CheckedContinuation<Void, Never>] = []
-        func release() { held.forEach { $0.resume() }; held = [] }
+        /// The answers held, kept on the main actor, where the test waits and releases.
+        @MainActor private(set) var held: [CheckedContinuation<Void, Never>] = []
+        @MainActor func release() { held.forEach { $0.resume() }; held = [] }
         private(set) var cancelled: [String] = []
         private(set) var deleted: [String] = []
         /// Answers about a request nobody made.
@@ -66,7 +67,11 @@ final class ConversationCreationTests: XCTestCase {
         func productCreation(requestId: String) async throws -> CreationStatus {
             asked += 1
             await MainActor.run { duringAsk() }
-            if holdsAnswers { await withCheckedContinuation { held.append($0) } }
+            if holdsAnswers {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self.held.append(continuation) } }
+                }
+            }
             switch fault() {
             case .lostBefore, .lostAfter: throw lost
             case .http(let status): throw APIError.http(status: status, body: "")
@@ -395,9 +400,9 @@ final class ConversationCreationTests: XCTestCase {
         await creation.step(server)
         XCTAssertTrue(creation.canDiscard)
         server.holdsAnswers = true
-        let asked = server.asked
         let poll = Task { await creation.step(server) }
-        while server.asked == asked { await Task.yield() }
+        // Held, and so released below, before the discard.
+        while server.held.isEmpty { await Task.yield() }
         server.error = "an answer from before the discard"
         await creation.discard(server)
         XCTAssertEqual(server.cancelled, ["r-1"], "not held up by the status request")
