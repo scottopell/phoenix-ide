@@ -5,6 +5,8 @@ import SwiftUI
 /// gestures. The session never connects, and is shown as live.
 struct FixtureNotesScreen: View {
     static let longFlag = "-fixture-notes-long"
+    /// Notes already added: one mid-line, and two on one line.
+    static let markedFlag = "-fixture-notes-marked"
 
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
@@ -43,6 +45,17 @@ struct FixtureNotesScreen: View {
             presentationMode: "idle", lastSequenceId: 2,
             pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
         session.showLiveWithoutServer()
+        if ProcessInfo.processInfo.arguments.contains(Self.markedFlag), long == nil {
+            let first = "Ship the release on Friday at noon, after the migration has run on staging." as NSString
+            for (word, note) in [("release", "Which build is it?"), ("Friday", "A holiday here."), ("noon", "Which time zone?")] {
+                let range = first.range(of: word)
+                session.draft.startNote(at: DraftTextAnchor(
+                    message_id: "fixture-notes-agent", sequence_id: 2, block_index: 0,
+                    utf16_start: range.location, utf16_end: NSMaxRange(range), quotation: word))
+                session.draft.editUnfinishedNote(note)
+                session.draft.addUnfinishedNote()
+            }
+        }
         return session
     }
 }

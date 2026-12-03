@@ -747,6 +747,20 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// REQ-IOS-025: annotated passages are highlighted, with their numbers after them,
+    /// in each appearance. The screenshots are for review.
+    func testAnnotatedPassagesShowTheirNumbers() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, ["-fixture-notes-marked"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let paragraph = app.descendants(matching: .any).matching(
+                NSPredicate(format: "value BEGINSWITH 'Ship the release'")).firstMatch
+            XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+            attachScreenshot(named: "marks-\(name)")
+        }
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {

@@ -1,3 +1,4 @@
+import Accessibility
 import UIKit
 
 /// How VoiceOver reads a text view. UIKit drops the view's own label and traits
@@ -112,6 +113,32 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
             element.accessibilityValue = stop.value
             element.accessibilityTraits = stop.traits
             return element
+        }
+    }
+}
+
+/// The notes on annotated passages are spoken with the text they are on.
+extension MarkdownSpokenElement: AXCustomContentProvider {
+    var accessibilityCustomContent: [AXCustomContent]! {
+        get { view?.spokenNotes(in: range) ?? [] }
+        set {}
+    }
+}
+
+extension MarkdownTextView: AXCustomContentProvider {
+    var accessibilityCustomContent: [AXCustomContent]! {
+        get { spokenNotes(in: NSRange(location: 0, length: textStorage.length)) }
+        set {}
+    }
+
+    /// "Note 2", with its note, for each passage that ends within `range`.
+    func spokenNotes(in range: NSRange) -> [AXCustomContent] {
+        badges.filter { NSLocationInRange($0.end, range) }.flatMap { badge in
+            zip(badge.numbers, badge.notes).map { number, note in
+                let content = AXCustomContent(label: "Note \(number)", value: note)
+                content.importance = .high
+                return content
+            }
         }
     }
 }

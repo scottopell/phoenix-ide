@@ -135,8 +135,8 @@ final class MarkdownAddNoteTests: XCTestCase {
     func testAnnotatedPassagesAreHighlightedInTheirBlock() throws {
         let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Hello **world**.\n\nSecond paragraph.")])])
         let marks = [
-            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: NSRange(location: 7, length: 9), number: 1),
-            MarkdownAnnotationMark(messageID: "m-2", blockIndex: 0, range: NSRange(location: 0, length: 5), number: 2),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: NSRange(location: 7, length: 9), number: 1, note: "a"),
+            MarkdownAnnotationMark(messageID: "m-2", blockIndex: 0, range: NSRange(location: 0, length: 5), number: 2, note: "b"),
         ]
         let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
         XCTAssertEqual(views.count, 2)
@@ -151,5 +151,89 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertEqual(drawn.maxX, expected.maxX, accuracy: 1)
         XCTAssertEqual(views[1].text, "Second paragraph.")
         XCTAssertNil(views[1].textStorage.attribute(.backgroundColor, at: 7, effectiveRange: nil), "the text is not changed")
+    }
+
+    /// Every glyph's drawn rect in a text view.
+    private func glyphRects(_ view: MarkdownTextView) -> [CGRect] {
+        let layout = view.layoutManager
+        return (0..<layout.numberOfGlyphs).compactMap { glyph in
+            let character = layout.characterIndexForGlyph(at: glyph)
+            let scalar = (view.text as NSString).character(at: character)
+            guard let unicode = UnicodeScalar(scalar), !CharacterSet.whitespacesAndNewlines.contains(unicode) else { return nil }
+            return inked(view, character)
+        }
+    }
+
+    /// A character's rect without the room made after it.
+    private func inked(_ view: MarkdownTextView, _ character: Int) -> CGRect {
+        let layout = view.layoutManager
+        let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil)
+        var rect = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
+            .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
+        rect.size.width -= view.textStorage.attribute(.kern, at: character, effectiveRange: nil) as? CGFloat ?? 0
+        return rect
+    }
+
+    /// REQ-IOS-025: each passage's number is drawn after it, in room made in the line,
+    /// covering no text, with every number where passages end together; VoiceOver
+    /// speaks each number with its note.
+    func testNumbersAreDrawnBesideTheirPassagesWithoutCoveringText() throws {
+        let paragraph = "Ship the release on Friday at noon, after the migration has run on staging, and keep the old build for a day."
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(paragraph)])])
+        let text = paragraph as NSString
+        let marks = [
+            // Mid-line, two on one line, and two that end together.
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "release"), number: 1, note: "Which release?"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "Friday"), number: 2, note: "A holiday."),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "noon"), number: 3, note: "Too early."),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "at noon"), number: 4, note: "Time zone?"),
+        ]
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.text, paragraph, "the text is not changed")
+        XCTAssertEqual(view.badges.map(\.numbers), [[1], [2], [3, 4]])
+        let frames = view.badgeFrames
+        XCTAssertEqual(frames.count, 3)
+        let glyphs = glyphRects(view)
+        for frame in frames {
+            XCTAssertTrue(view.bounds.contains(frame), "\(frame) inside \(view.bounds)")
+            for glyph in glyphs { XCTAssertFalse(frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph), "\(frame) covers \(glyph)") }
+        }
+        for (first, second) in zip(frames, frames.dropFirst()) { XCTAssertFalse(first.intersects(second)) }
+        // Each number follows its passage on the same line.
+        for (badge, frame) in zip(view.badges, frames) {
+            let end = inked(view, badge.end)
+            XCTAssertEqual(frame.midY, end.midY, accuracy: 4)
+            XCTAssertGreaterThanOrEqual(frame.minX, end.maxX - 0.5)
+            XCTAssertLessThanOrEqual(frame.minX, end.maxX + MarkdownAnnotationBadge.spacing + 0.5)
+        }
+        let spoken = view.accessibilityCustomContent.map { "\($0.label): \($0.value)" }
+        XCTAssertEqual(spoken, ["Note 1: Which release?", "Note 2: A holiday.", "Note 3: Too early.", "Note 4: Time zone?"])
+        XCTAssertTrue(view.accessibilityCustomContent.allSatisfy { $0.importance == .high })
+    }
+
+    /// Wherever the lines break, a number stays inside the view and covers no text.
+    func testNumbersCoverNoTextAtAnyWidth() throws {
+        let paragraph = "Ship the release on Friday at noon, after the migration has run on staging, and keep the old build for a day."
+        let text = paragraph as NSString
+        let words = paragraph.split(separator: " ").map(String.init)
+        let marks = words.enumerated().map { index, word in
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: word), number: index + 1, note: word)
+        }
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(paragraph)])])
+        for width in stride(from: 160, through: 360, by: 25) {
+            let views = try drawn(AgentMessageView(messageID: "m-1", content: content).frame(width: CGFloat(width)), nil, marks: marks)
+            let view = try XCTUnwrap(views.first)
+            view.layoutIfNeeded()
+            let glyphs = glyphRects(view)
+            XCTAssertEqual(view.badgeFrames.count, view.badges.count)
+            for frame in view.badgeFrames {
+                XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "width \(width): \(frame) inside \(view.bounds)")
+                for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) {
+                    XCTFail("width \(width): \(frame) covers \(glyph)")
+                }
+            }
+        }
     }
 }

@@ -478,6 +478,9 @@ struct MarkdownCodeBlock: View {
     let label: String?
     var isTail = false
 
+    @Environment(\.markdownMessageID) private var messageID
+    @Environment(\.markdownAnnotationMarks) private var marks
+
     var body: some View {
         let role = MarkdownRole(kind: .code)
         if isTail {
@@ -493,7 +496,11 @@ struct MarkdownCodeBlock: View {
     }
 
     private func box(_ text: MarkdownText, whole: MarkdownText? = nil) -> some View {
-        let size = MarkdownCodeSize.size(text.string, metrics)
+        var size = MarkdownCodeSize.size(text.string, metrics)
+        // Room for the numbers of annotated passages, made in their lines.
+        size.width += MarkdownAnnotationBadge.badges(
+            marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string
+        ).reduce(0) { $0 + $1.width }
         return ScrollView(.horizontal) {
             block(text, size, whole: whole).padding(metrics.space(12))
         }
