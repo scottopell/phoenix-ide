@@ -478,6 +478,9 @@ struct MarkdownCodeBlock: View {
     let label: String?
     var isTail = false
 
+    @Environment(\.markdownMessageID) private var messageID
+    @Environment(\.markdownAnnotationMarks) private var marks
+
     var body: some View {
         let role = MarkdownRole(kind: .code)
         if isTail {
@@ -493,7 +496,11 @@ struct MarkdownCodeBlock: View {
     }
 
     private func box(_ text: MarkdownText, whole: MarkdownText? = nil) -> some View {
-        let size = MarkdownCodeSize.size(text.string, metrics)
+        var size = MarkdownCodeSize.size(text.string, metrics)
+        // Room for the numbers of annotated passages, made in their lines.
+        size.width += MarkdownAnnotationBadge.badges(
+            marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string, whole: whole?.string
+        ).reduce(0) { $0 + $1.width }
         return ScrollView(.horizontal) {
             block(text, size, whole: whole).padding(metrics.space(12))
         }
@@ -572,6 +579,7 @@ struct MarkdownSummaryRow: View {
 
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.markdownAddNote) private var addNote
+    @Environment(\.markdownAnnotationMarks) private var marks
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The button speaks at most this much of the summary. A longer one is also
@@ -618,6 +626,9 @@ struct MarkdownSummaryRow: View {
                     Button("Add note") { addNote(whole) }
                 }
             }
+            // The button speaks the summary, links or not, and so all its notes.
+            .modifier(SpokenNotes(notes: !isLong ? MarkdownAnnotationMark.drawn(
+                marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string) : []))
             VStack(alignment: .leading, spacing: 0) {
                 SelectableTextBlock(text: shown ?? text, role: role, whole: shown == nil ? nil : text, speaksOnlyLinks: !isLong)
                     .accessibilityHidden(textHidden)
@@ -630,5 +641,19 @@ struct MarkdownSummaryRow: View {
         // The button's own space stands in for the box's padding beside it.
         .padding(.leading, -metrics.space(12))
         .padding(.vertical, -metrics.space(6))
+    }
+}
+
+/// The notes on a passage that a control speaks in the text's place, spoken with it.
+private struct SpokenNotes: ViewModifier {
+    let notes: [MarkdownAnnotationMark]
+
+    func body(content: Content) -> some View {
+        var view = AnyView(content)
+        for note in notes.sorted(by: { $0.number < $1.number }) {
+            view = AnyView(view.accessibilityCustomContent(
+                Text("Note \(note.number)"), Text(note.note), importance: .high))
+        }
+        return view
     }
 }

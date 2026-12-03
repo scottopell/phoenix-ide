@@ -747,6 +747,41 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// REQ-IOS-025: annotated passages are highlighted, with their numbers after them,
+    /// in each appearance. The screenshots are for review.
+    func testAnnotatedPassagesShowTheirNumbers() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, ["-fixture-notes-marked"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let paragraph = app.descendants(matching: .any).matching(
+                NSPredicate(format: "value BEGINSWITH 'Ship the release'")).firstMatch
+            XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+            attachScreenshot(named: "marks-\(name)")
+        }
+    }
+
+    /// REQ-IOS-025: the note dock on a short and a long passage, empty and with a note
+    /// typed, in each appearance. The screenshots are for review.
+    func testTheDockOnShortAndLongPassages() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            for quote in ["short", "long"] {
+                app.terminate()
+                launchFixture(.notes, ["-fixture-notes-dock", quote], dark: dark)
+                XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+                XCTAssertTrue(element("noteDock").waitForExistence(timeout: 5))
+                XCTAssertFalse(element("noteDock.add").isEnabled, "nothing to add yet")
+                attachScreenshot(named: "dock-\(name)-\(quote)-1-empty")
+                let field = element("noteDock.note")
+                field.tap()
+                field.typeText("Friday is a holiday here; could we ship on Monday instead?")
+                XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+                XCTAssertTrue(element("noteDock.add").isEnabled)
+                attachScreenshot(named: "dock-\(name)-\(quote)-2-keyboard")
+            }
+        }
+    }
+
     private func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {

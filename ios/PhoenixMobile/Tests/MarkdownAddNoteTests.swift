@@ -1,3 +1,4 @@
+import Accessibility
 import SwiftUI
 import XCTest
 
@@ -9,9 +10,28 @@ import XCTest
 final class MarkdownAddNoteTests: XCTestCase {
     private var window: UIWindow?
 
+    /// SwiftUI builds no accessibility elements in a process that nothing inspects:
+    /// on, as for an assistive client, while each test runs.
+    private static let automation: (get: @convention(c) () -> Int32, set: @convention(c) (Int32) -> Void)? = {
+        guard let library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+              let get = dlsym(library, "_AXSAutomationEnabled"),
+              let set = dlsym(library, "_AXSSetAutomationEnabled")
+        else { return nil }
+        return (
+            unsafeBitCast(get, to: (@convention(c) () -> Int32).self),
+            unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self))
+    }()
+    private var previousAutomation: Int32 = 0
+
+    override func setUp() async throws {
+        previousAutomation = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+    }
+
     override func tearDown() async throws {
         window?.isHidden = true
         window = nil
+        Self.automation?.set(previousAutomation)
     }
 
     private func textViews(
@@ -21,9 +41,12 @@ final class MarkdownAddNoteTests: XCTestCase {
         return try drawn(AgentMessageView(messageID: "m-1", content: content), addNote)
     }
 
-    private func drawn(_ root: some View, _ addNote: ((MarkdownSelection) -> Void)?) throws -> [MarkdownTextView] {
+    private func drawn(
+        _ root: some View, _ addNote: ((MarkdownSelection) -> Void)?, marks: [MarkdownAnnotationMark] = []
+    ) throws -> [MarkdownTextView] {
         let view = root
             .environment(\.markdownAddNote, addNote)
+            .environment(\.markdownAnnotationMarks, marks)
             .frame(width: 360)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -35,6 +58,25 @@ final class MarkdownAddNoteTests: XCTestCase {
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
         return all(window).compactMap { $0 as? MarkdownTextView }
             .sorted { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
+    }
+
+    /// The accessibility element that matches. SwiftUI makes its elements when they are
+    /// first asked for, on a later pass of the run loop on a simulator, so it asks again.
+    private func accessible(_ matches: (NSObject) -> Bool) -> NSObject? {
+        func elements(_ object: NSObject) -> [NSObject] {
+            let children = (object as? UIView)?.subviews ?? []
+            var own = (object.accessibilityElements as? [NSObject]) ?? []
+            let count = object.accessibilityElementCount()
+            if own.isEmpty, count != NSNotFound, count > 0 {
+                own = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            return [object] + (own + children).flatMap { elements($0) }
+        }
+        for _ in 0..<20 {
+            if let window, let found = elements(window).first(where: { $0.isAccessibilityElement && matches($0) }) { return found }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        return nil
     }
 
     func testEachBlockOffersAddNoteForItsWholeText() throws {
@@ -90,14 +132,7 @@ final class MarkdownAddNoteTests: XCTestCase {
     func testADisclosureSummarySpokenByItsButtonOffersItsNote() throws {
         var chosen: [MarkdownSelection] = []
         _ = try textViews("<details><summary>Release steps</summary>\n\nbody\n\n</details>") { chosen.append($0) }
-        func elements(_ object: NSObject) -> [NSObject] {
-            let children = (object as? UIView)?.subviews ?? []
-            let own = (object.accessibilityElements as? [NSObject]) ?? []
-            return [object] + (own + children).flatMap { elements($0) }
-        }
-        let button = try XCTUnwrap(elements(try XCTUnwrap(window)).first {
-            $0.isAccessibilityElement && $0.accessibilityLabel == "Release steps"
-        })
+        let button = try XCTUnwrap(accessible { $0.accessibilityLabel == "Release steps" })
         let action = try XCTUnwrap(button.accessibilityCustomActions?.first { $0.name == "Add note" })
         if let handler = action.actionHandler { _ = handler(action) } else {
             _ = (action.target as? NSObject)?.perform(action.selector, with: action)
@@ -125,5 +160,232 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertTrue(heading.accessibilityCustomActions?.isEmpty ?? true)
         let note = try XCTUnwrap(views.first { $0.text.contains("The source") })
         XCTAssertNotNil(note.accessibilityCustomActions?.first { $0.name == "Add note" }, "a footnote is a block")
+    }
+
+    /// REQ-IOS-025: each annotated passage is drawn highlighted, in its own message's
+    /// block only, and the text is left as it was.
+    func testAnnotatedPassagesAreHighlightedInTheirBlock() throws {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Hello **world**.\n\nSecond paragraph.")])])
+        let marks = [
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: NSRange(location: 7, length: 9), number: 1, note: "a", quotation: "paragraph"),
+            MarkdownAnnotationMark(messageID: "m-2", blockIndex: 0, range: NSRange(location: 0, length: 5), number: 2, note: "b", quotation: "Hello"),
+        ]
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        XCTAssertEqual(views.count, 2)
+        XCTAssertEqual(views[0].highlighted, [], "another message's passage")
+        XCTAssertNil(views[0].highlightBounds)
+        XCTAssertEqual(views[1].highlighted, [NSRange(location: 7, length: 9)])
+        let word = try XCTUnwrap(views[1].position(from: views[1].beginningOfDocument, offset: 7)
+            .flatMap { start in views[1].position(from: start, offset: 9).flatMap { views[1].textRange(from: start, to: $0) } })
+        let expected = views[1].firstRect(for: word)
+        let drawn = try XCTUnwrap(views[1].highlightBounds)
+        XCTAssertEqual(drawn.minX, expected.minX, accuracy: 1)
+        XCTAssertEqual(drawn.maxX, expected.maxX, accuracy: 1)
+        XCTAssertEqual(views[1].text, "Second paragraph.")
+        XCTAssertNil(views[1].textStorage.attribute(.backgroundColor, at: 7, effectiveRange: nil), "the text is not changed")
+    }
+
+    /// Every glyph's drawn rect in a text view.
+    private func glyphRects(_ view: MarkdownTextView) -> [CGRect] {
+        let layout = view.layoutManager
+        return (0..<layout.numberOfGlyphs).compactMap { glyph in
+            let character = layout.characterIndexForGlyph(at: glyph)
+            let scalar = (view.text as NSString).character(at: character)
+            guard let unicode = UnicodeScalar(scalar), !CharacterSet.whitespacesAndNewlines.contains(unicode) else { return nil }
+            return inked(view, character)
+        }
+    }
+
+    /// A character's rect without the room made after it.
+    private func inked(_ view: MarkdownTextView, _ character: Int) -> CGRect {
+        let layout = view.layoutManager
+        let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil)
+        var rect = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
+            .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
+        // The room is on the glyph's right, in either direction.
+        rect.size.width -= view.textStorage.attribute(.kern, at: character, effectiveRange: nil) as? CGFloat ?? 0
+        return rect
+    }
+
+    /// REQ-IOS-025: each passage's number is drawn after it, in room made in the line,
+    /// covering no text, with every number where passages end together; VoiceOver
+    /// speaks each number with its note.
+    func testNumbersAreDrawnBesideTheirPassagesWithoutCoveringText() throws {
+        let paragraph = "Ship the release on Friday at noon, after the migration has run on staging, and keep the old build for a day."
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(paragraph)])])
+        let text = paragraph as NSString
+        let marks = [
+            // Mid-line, two on one line, and two that end together.
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "release"), number: 1, note: "Which release?", quotation: "release"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "Friday"), number: 2, note: "A holiday.", quotation: "Friday"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "noon"), number: 3, note: "Too early.", quotation: "noon"),
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: "at noon"), number: 4, note: "Time zone?", quotation: "at noon"),
+        ]
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.text, paragraph, "the text is not changed")
+        XCTAssertEqual(view.badges.map(\.numbers), [[1], [2], [3, 4]])
+        let frames = view.badgeFrames
+        XCTAssertEqual(frames.count, 3)
+        let glyphs = glyphRects(view)
+        for frame in frames {
+            XCTAssertTrue(view.bounds.contains(frame), "\(frame) inside \(view.bounds)")
+            for glyph in glyphs { XCTAssertFalse(frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph), "\(frame) covers \(glyph)") }
+        }
+        for (first, second) in zip(frames, frames.dropFirst()) { XCTAssertFalse(first.intersects(second)) }
+        // Each number follows its passage on the same line.
+        for (badge, frame) in zip(view.badges, frames) {
+            let end = inked(view, badge.end)
+            XCTAssertEqual(frame.midY, end.midY, accuracy: 4)
+            XCTAssertGreaterThanOrEqual(frame.minX, end.maxX - 0.5)
+            XCTAssertLessThanOrEqual(frame.minX, end.maxX + MarkdownAnnotationBadge.spacing + 0.5)
+        }
+        let spoken = view.accessibilityCustomContent.map { "\($0.label): \($0.value)" }
+        XCTAssertEqual(spoken, ["Note 1: Which release?", "Note 2: A holiday.", "Note 3: Too early.", "Note 4: Time zone?"])
+        XCTAssertTrue(view.accessibilityCustomContent.allSatisfy { $0.importance == .high })
+    }
+
+    /// Wherever the lines break, a number stays inside the view and covers no text.
+    func testNumbersCoverNoTextAtAnyWidth() throws {
+        let paragraph = "Ship the release on Friday at noon, after the migration has run on staging, and keep the old build for a day."
+        let text = paragraph as NSString
+        let words = paragraph.split(separator: " ").map(String.init)
+        let marks = words.enumerated().map { index, word in
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: word), number: index + 1, note: word, quotation: word)
+        }
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(paragraph)])])
+        for width in stride(from: 160, through: 360, by: 25) {
+            let views = try drawn(AgentMessageView(messageID: "m-1", content: content).frame(width: CGFloat(width)), nil, marks: marks)
+            let view = try XCTUnwrap(views.first)
+            view.layoutIfNeeded()
+            let glyphs = glyphRects(view)
+            XCTAssertEqual(view.badgeFrames.count, view.badges.count)
+            for frame in view.badgeFrames {
+                XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "width \(width): \(frame) inside \(view.bounds)")
+                for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) {
+                    XCTFail("width \(width): \(frame) covers \(glyph)")
+                }
+            }
+        }
+    }
+
+    /// A passage that is no longer the text at its range is drawn nowhere.
+    func testAPassageThatNoLongerMatchesIsNotDrawn() throws {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Second paragraph.")])])
+        let marks = [MarkdownAnnotationMark(
+            messageID: "m-1", blockIndex: 0, range: NSRange(location: 7, length: 9), number: 1, note: "a", quotation: "sentence!")]
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.highlighted, [])
+        XCTAssertEqual(view.badges, [])
+        XCTAssertEqual(view.text, "Second paragraph.")
+    }
+
+    /// A short summary is spoken by its disclosure button, which speaks its notes too.
+    func testADisclosureSummarySpokenByItsButtonSpeaksItsNotes() throws {
+        let marks = [MarkdownAnnotationMark(
+            messageID: "m-1", blockIndex: 0, range: NSRange(location: 0, length: 7), number: 5,
+            note: "Which steps?", quotation: "Release")]
+        _ = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("<details><summary>Release steps</summary>\n\nbody\n\n</details>")])])),
+            nil, marks: marks)
+        let button = try XCTUnwrap(accessible { $0.accessibilityLabel == "Release steps" })
+        // SwiftUI's element answers the selector without the Swift protocol.
+        let notes = button.value(forKey: "accessibilityCustomContent") as? [AXCustomContent] ?? []
+        XCTAssertEqual(notes.map { "\($0.label): \($0.value)" }, ["Note 5: Which steps?"])
+    }
+
+    /// In a table cell, room is made for each number in the cell's line, and the cell is
+    /// sized with it: numbers cover no text, inside the cell.
+    func testNumbersInATableCellCoverNoTextAndStayInTheCell() throws {
+        let cell = "Ship the release on Friday at noon after the migration has run on staging"
+        let text = cell as NSString
+        let words = cell.split(separator: " ").map(String.init)
+        let marks = words.enumerated().map { index, word in
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: text.range(of: word), number: index + 1, note: word, quotation: word)
+        }
+        let views = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("| When |\n| --- |\n| \(cell) |")])])),
+            nil, marks: marks)
+        let view = try XCTUnwrap(views.first { $0.text == cell })
+        view.layoutIfNeeded()
+        // Repeated words share their first occurrence's badge.
+        XCTAssertEqual(view.badges.count, Set(marks.map(\.range.location)).count)
+        let used = view.layoutManager.usedRect(for: view.textContainer)
+        XCTAssertLessThanOrEqual(used.maxY + view.textContainerInset.top, view.bounds.height + 0.5, "no line is cut off")
+        let glyphs = glyphRects(view)
+        for frame in view.badgeFrames {
+            XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(frame) inside \(view.bounds)")
+            for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) { XCTFail("\(frame) covers \(glyph)") }
+        }
+    }
+
+    /// A short summary with a link is spoken by its button, which speaks every note on
+    /// it; its link speaks none twice.
+    func testASummaryWithALinkSpeaksItsNotesOnItsButton() throws {
+        let summary = "c [d](https://x.y/a) e"
+        let marks = [MarkdownAnnotationMark(
+            messageID: "m-1", blockIndex: 0, range: NSRange(location: 4, length: 1), number: 1, note: "on e", quotation: "e")]
+        let views = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("<details><summary>\(summary)</summary>\n\nbody\n\n</details>")])])),
+            nil, marks: marks)
+        let button = try XCTUnwrap(accessible { $0.accessibilityLabel == "c d e" })
+        let notes = button.value(forKey: "accessibilityCustomContent") as? [AXCustomContent] ?? []
+        XCTAssertEqual(notes.map { "\($0.label): \($0.value)" }, ["Note 1: on e"])
+        let text = try XCTUnwrap(views.first { $0.text == "c d e" })
+        XCTAssertEqual(text.accessibilityCustomContent.count, 0, "spoken once, by the button")
+    }
+
+    /// Many passages ending together share one short badge; VoiceOver speaks them all.
+    func testManyNumbersOnOneCharacterMakeOneShortBadge() throws {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Ship it.")])])
+        let marks = (1...50).map {
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: NSRange(location: 5, length: 2), number: $0, note: "n\($0)", quotation: "it")
+        }
+        let views = try drawn(AgentMessageView(messageID: "m-1", content: content), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.badges.map(\.label), ["1+49"])
+        XCTAssertLessThan(try XCTUnwrap(view.badgeFrames.first).width, 60)
+        XCTAssertEqual(view.accessibilityCustomContent.count, 50)
+    }
+
+    /// In a right-to-left paragraph a number goes before its passage as it is read, on
+    /// the right of its first character, in room made there, and covers no text.
+    func testNumbersInARightToLeftParagraphGoOnItsSide() throws {
+        let paragraph = "שלום עולם"
+        let text = paragraph as NSString
+        let marks = ["שלום", "עולם"].enumerated().map { index, word in
+            MarkdownAnnotationMark(messageID: "m-1", blockIndex: 0, range: text.range(of: word), number: index + 1, note: word, quotation: word)
+        }
+        let views = try drawn(AgentMessageView(
+            messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string(paragraph)])])), nil, marks: marks)
+        let view = try XCTUnwrap(views.first)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.badges.count, 2)
+        // Hebrew glyphs' bounding rects are wider than what they draw and overlap their
+        // neighbours, so the room is measured from where the glyphs are placed: in a
+        // right-to-left run, a character's advance ends where the one before it begins,
+        // and the room made after it is the last part of that advance.
+        let layout = view.layoutManager
+        func x(_ character: Int) -> CGFloat {
+            let glyph = layout.glyphIndexForCharacter(at: character)
+            return layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minX
+                + layout.location(forGlyphAt: glyph).x + view.textContainerInset.left
+        }
+        let used = layout.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: nil)
+        for (first, second) in zip(view.badgeFrames, view.badgeFrames.dropFirst()) { XCTAssertFalse(first.intersects(second)) }
+        for (badge, frame) in zip(view.badges, view.badgeFrames) {
+            XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(frame) inside \(view.bounds)")
+            let roomEnd = badge.end > 0 ? x(badge.end - 1) : used.maxX + view.textContainerInset.left
+            let room = view.textStorage.attribute(.kern, at: badge.end, effectiveRange: nil) as? CGFloat ?? 0
+            XCTAssertGreaterThanOrEqual(frame.minX, roomEnd - room - 0.5, "\(frame) after the character's own advance")
+            XCTAssertLessThanOrEqual(frame.maxX, roomEnd + 0.5, "\(frame) before the next glyph")
+            XCTAssertTrue(badge.isRightToLeft)
+            XCTAssertEqual(badge.end, text.range(of: badge.notes[0]).location, "at the passage's first character")
+            XCTAssertGreaterThan(frame.minX, x(badge.end), "on the right of its first character, before it as it is read")
+        }
     }
 }
