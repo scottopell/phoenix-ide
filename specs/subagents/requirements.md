@@ -335,6 +335,7 @@ THE SYSTEM SHALL settle the run as budget-exhausted
 AND SHALL return the child and run identities even when no report is available
 AND SHALL preserve any admitted report verbatim in live and recovered results
 AND SHALL answer an accepted `submit_partial` call in the same transaction as the budget-exhausted outcome
+AND SHALL treat a blank or malformed `submit_partial` as an absent report without adding an unanswered call to the transcript
 
 WHEN a retryable provider failure occurs during the grace request
 THE SYSTEM SHALL retain the terminal-only tool surface on the retry

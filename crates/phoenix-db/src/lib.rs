@@ -16322,9 +16322,8 @@ fn sub_agent_submission<'a>(
                 error_kind: ErrorKind::TurnLimitExhausted,
             },
             "submit_partial",
-        ) if serde_json::from_value::<SubmitPartialInput>(input.clone()).is_ok_and(
-            |submitted| !submitted.report.trim().is_empty() && submitted.report == *error,
-        ) =>
+        ) if serde_json::from_value::<SubmitPartialInput>(input.clone())
+            .is_ok_and(|submitted| submitted.report() == error.as_str()) =>
         {
             "Sub-agent progress report recorded."
         }

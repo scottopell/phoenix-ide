@@ -86,7 +86,7 @@ impl Tool for SubmitPartialTool {
             "properties": {
                 "report": {
                     "type": "string",
-                    "description": "Progress, evidence, and what remains to do"
+                    "description": "A nonblank report of progress, evidence, and what remains to do"
                 }
             }
         })

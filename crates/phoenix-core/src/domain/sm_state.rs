@@ -108,7 +108,27 @@ pub struct SubmitResultInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitPartialInput {
-    pub report: String,
+    #[serde(deserialize_with = "deserialize_partial_report")]
+    report: String,
+}
+
+impl SubmitPartialInput {
+    #[must_use]
+    pub fn report(&self) -> &str {
+        &self.report
+    }
+}
+
+fn deserialize_partial_report<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let report = String::deserialize(deserializer)?;
+    if report.trim().is_empty() {
+        return Err(serde::de::Error::custom(
+            "progress report must not be blank",
+        ));
+    }
+    Ok(report)
 }
 
 /// Input for the `submit_error` tool (sub-agent only)

@@ -1266,6 +1266,20 @@ mod grace_response_admission_tests {
     }
 
     #[test]
+    fn rejects_blank_partial_before_the_tool_call_can_enter_the_transcript() {
+        for report in ["", "   \n\t", "\u{a0}"] {
+            let input = serde_json::json!({ "report": report });
+            let call = tool_call(ToolInput::from_name_and_value(
+                "submit_partial",
+                input.clone(),
+            ));
+            assert!(matches!(call.input, ToolInput::Malformed { .. }));
+            let block = ContentBlock::tool_use(&call.id, "submit_partial", input);
+            assert!(!grace_response_can_enter_reducer(&[block], &[call]));
+        }
+    }
+
+    #[test]
     fn rejects_server_tool_blocks_without_phoenix_tool_calls() {
         assert!(!grace_response_can_enter_reducer(
             &[ContentBlock::ServerToolUse {

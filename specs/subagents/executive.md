@@ -84,9 +84,10 @@ only the architectural seams.
   per-mode tool registry (`for_subagent_explore` /
   `for_subagent_work`); on runtime re-creation the registry is
   recovered from persisted WorkScope authority with an Explore-child restriction. Git-backed Work children persist a non-owning `AttachedWorkChild` marker; Work Bash is unsandboxed, while ordinary Explore Bash retains its read-only sandbox.
-- **Timeout** is a 20-minute wall-clock safety-net set when the parent
-  enters `awaiting_sub_agents`; `max_turns` (per-mode default 20/50) is
-  the primary budget.
+- **Timeout** is a 20-minute wall-clock limit scheduled for each exact run
+  after its dispatch claim and bootstrap. The parent waiting for a spawn
+  batch also has a fan-in backstop. The run's primary budget is `max_turns`
+  (per-mode default 20/50 for spawn).
 - **Grace dispatch** narrows the callable request surface to
   `submit_result`, `submit_partial`, and `submit_error` while retaining
   completed ordinary-tool history. A budget-exhausted outcome carries
@@ -122,7 +123,7 @@ only the architectural seams.
 | **REQ-SA-003:** Result Submission | ✅ Complete | Terminal evidence precedes addressed parent delivery; acceptance is idempotent and atomic with parent state persistence. Accepting a submission writes the result of its call in the same transaction (`write_submission_receipt_tx`, ADR-335). |
 | **REQ-SA-004:** Parent Fan-In | ✅ Complete | Live unactivated closure retains every exact child as owed, commits parent pending membership and drains authentic outcomes through normal atomic acceptance. Duplicates converge without a second result; interrupted/restart ownership remains unqualified |
 | **REQ-SA-005:** Cancellation Propagation | Qualification pending for concurrent rounds | Native admission/activation and exact parent acceptance remain authoritative. Child ordinary siblings share the aggregate drain and complete checkpoint before Failed + NotifyParent; final source qualification is pending |
-| **REQ-SA-006:** Timeout Enforcement | ✅ Complete | `DEFAULT_SUBAGENT_TIMEOUT = 20 min`; deadline races in executor `select!` |
+| **REQ-SA-006:** Timeout Enforcement | ✅ Complete | Dispatch schedules the 20-minute run deadline. Batch fan-in has a separate deadline in the executor. |
 | **REQ-SA-007:** Model Selection | ✅ Complete | `generic_omission_inherits_parent_execution`, `override_replaces_execution_and_keeps_persona`, and `explicit_connection_is_exact_and_never_falls_back`; persisted selection verified by `unattached_sub_agent_persists_selection_without_parent_effort_leak` |
 | **REQ-SA-008:** Context Injection via Read-First | ❌ Not Started | `read_first` field not yet on `SubAgentTask`; deferred |
 | **REQ-SA-009:** Retired Wake Handle Contract | Retired | Historical traceability only; REQ-WAKE-RETIRE-001–005 replace wake execution obligations without changing normal fan-in. Candidate removal verification ongoing. |

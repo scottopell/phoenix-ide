@@ -4415,7 +4415,7 @@ pub fn transition_sub_agent(
                     }
                     ToolInput::SubmitPartial(input) => {
                         let (state, outcome) =
-                            sub_agent_budget_exhausted(Some(input.report.clone()));
+                            sub_agent_budget_exhausted(Some(input.report().to_owned()));
                         Ok(SubAgentTransitionResult::new(state)
                             .with_effect(Effect::persist_agent_message(
                                 content,
@@ -6986,7 +6986,6 @@ mod tests {
 
     #[test]
     fn grace_partial_and_text_keep_the_assistant_message_and_pause_the_run() {
-        use crate::state::SubmitPartialInput;
         use phoenix_core::domain::db_schema::MessageContent;
 
         let mut context = sub_agent_context();
@@ -6994,9 +6993,10 @@ mod tests {
         let report = "Applied the patch; verification is pending.";
         let submission = ToolCall::new(
             "partial",
-            ToolInput::SubmitPartial(SubmitPartialInput {
-                report: report.into(),
-            }),
+            ToolInput::from_name_and_value(
+                "submit_partial",
+                serde_json::json!({ "report": report }),
+            ),
         );
         let submitted_tool = ContentBlock::tool_use(
             &submission.id,
@@ -7041,13 +7041,12 @@ mod tests {
 
     #[test]
     fn stale_partial_submission_answers_the_call_without_ending_work() {
-        use crate::state::SubmitPartialInput;
-
         let call = ToolCall::new(
             "stale-partial",
-            ToolInput::SubmitPartial(SubmitPartialInput {
-                report: "Still working".into(),
-            }),
+            ToolInput::from_name_and_value(
+                "submit_partial",
+                serde_json::json!({ "report": "Still working" }),
+            ),
         );
         let result = transition(
             &ConvState::LlmRequesting { attempt: 1 },

@@ -3962,8 +3962,8 @@ rule ModeChangeNotification {
 --   GraceResponseIsExplicitSuccessOrError(tool_calls) -> Boolean
 --       Exactly one valid submit_result or submit_error.
 --   grace_partial_report(content, tool_calls) -> String?
---       The report supplied by a sole valid submit_partial, or fresh text in a
---       text-only response. Every other response supplies no report.
+--       The nonblank report supplied by a sole valid submit_partial, or fresh
+--       text in a text-only response. Every other response supplies no report.
 --   exact_child_initial_dispatch_claimed(conversation, run_id) -> Boolean
 --       Live ownership of the exact successor's committed dispatch claim.
 --   exact_interrupted_continuation_found(conversation, assistant_message_id, tool_use_id, run_id)
