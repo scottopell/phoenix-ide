@@ -10,11 +10,12 @@ import { readReactionSelection } from './inlineReactionSelection';
 import { FilePathContextMenu } from './FilePathContextMenu';
 import { MessageContextMenu, OPEN_MESSAGE_VIEWER_EVENT } from './MessageContextMenu';
 import { StreamingMessageView } from './StreamingMessage';
-import { api, type ContentBlock, type ConversationState, type InputOrigin, type Message } from '../api';
+import { api, type ContentBlock, type ConversationState, type InputOrigin, type Message, type PendingSubAgent } from '../api';
 import { copyToClipboard } from '../utils/clipboard';
 import { createInitialAtom } from '../conversation/atom';
 import { buildRenderUnits } from '../conversation/renderUnits';
 import { buildAgentTextFragments, buildReadFileOutputProjection } from './viewer-find/searchProjections';
+import { parseConversationState } from '../utils';
 
 describe('subscription event UserMessage branch', () => {
   it('keeps original message identity and diagnostic text while rendering a compact fallback', () => {
@@ -3570,10 +3571,8 @@ describe('SubAgentStatus inline activity', () => {
     expect(screen.queryByText(/Another live sub-agent stream/)).not.toBeInTheDocument();
   });
 
-  it.each([false, true])('preserves expanded state and child address when a pending sub-agent completes (continued=%s)', async (continued) => {
-    const identity = continued
-      ? { agent_id: 'child-run-2', child_id: 'agent-1' }
-      : { agent_id: 'agent-1' };
+  it('preserves expanded state when a pending spawned sub-agent completes', async () => {
+    const identity = { agent_id: 'agent-1' };
     (api.getConversation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       conversation: baseConversation,
       messages: [],
@@ -3624,12 +3623,51 @@ describe('SubAgentStatus inline activity', () => {
     );
 
     expect(screen.getByRole('button', { expanded: true })).toBeInTheDocument();
-    expect(api.getConversation).not.toHaveBeenCalledWith('child-run-2');
     expect(await screen.findByText('final outcome')).toBeInTheDocument();
     expect(screen.getByText(/Done without collapsing/)).toBeInTheDocument();
     expect(screen.getAllByText('Delegated task')).toHaveLength(1);
     expect(screen.getByText('Delegated task').closest('details')).toBe(taskDetails);
     expect(taskDetails).toHaveAttribute('open');
+  });
+
+  it('opens the continued child transcript from the live tool round', async () => {
+    (api.getConversation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      conversation: baseConversation,
+      messages: [],
+      agent_working: true,
+      presentation_mode: 'working',
+      context_window_size: 0,
+    });
+    const continuation = { agent_id: 'child-run-2', child_id: 'agent-1', task: 'Review telescope config' };
+    const spawned = { agent_id: 'spawned-sibling', task: 'Review camera config' };
+    const state = {
+      type: 'tool_executing',
+      assistant_message: { message_id: 'assistant-1' },
+      current_tool: {
+        id: 'continue-1',
+        name: 'continue_subagent',
+        input: { _tool: 'continue_subagent', child_id: 'agent-1', after_run_id: 'agent-1', additional_turns: 15 },
+      },
+      remaining_tools: [],
+      completed_results: [],
+    };
+    const tailUnitsFor = (pending: PendingSubAgent[]) => buildRenderUnits({
+      messages: [],
+      pendingMessages: [],
+      convState: parseConversationState({ ...state, pending_sub_agents: pending }),
+      streamingHandle: null,
+    }).tailUnits;
+    expect(tailUnitsFor([spawned])).toEqual([]);
+    const [unit] = tailUnitsFor([spawned, continuation]);
+    if (unit?.kind !== 'sub_agent_status') throw new Error('Expected a live child status card');
+
+    render(<MemoryRouter><SubAgentStatus stateData={unit.state} /></MemoryRouter>);
+
+    expect(screen.queryByText(/Review camera config/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Review telescope config/));
+    await waitFor(() => expect(api.getConversation).toHaveBeenCalledWith('agent-1'));
+    expect(api.getConversation).not.toHaveBeenCalledWith('child-run-2');
+    expect(document.querySelector('[data-fragment-id="subagent-card:child-run-2"]')).not.toBeNull();
   });
 
   it('renders implicit completion as successful with its exact result', () => {

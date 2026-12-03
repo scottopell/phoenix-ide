@@ -29,9 +29,9 @@ import type { Components } from 'react-markdown';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { SyntaxHighlighter, oneDark, oneLight } from '../utils/syntaxHighlighter';
 import { api } from '../api';
-import type { Message, InputOrigin, ContentBlock, ToolResultContent, ConversationState, PendingSubAgent, SubAgentResult } from '../api';
+import type { Message, InputOrigin, ContentBlock, ToolResultContent, SubAgentResult } from '../api';
 import type { BashToolInput } from '../generated/sse';
-import { agentTurnsInHistoricalUnit, buildHistoricalUnits, type AgentTurnUnit } from '../conversation/renderUnits';
+import { agentTurnsInHistoricalUnit, buildHistoricalUnits, type AgentTurnUnit, type SubAgentStatusData } from '../conversation/renderUnits';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
 import { cacheDB } from '../cache';
 import type { PendingUserMessage } from '../hooks';
@@ -3686,13 +3686,10 @@ function OpenConversationButton({
   );
 }
 
-type AwaitingSubAgentsState = Extract<ConversationState, { type: 'awaiting_sub_agents' }>;
-
 export const SubAgentStatus = memo(SubAgentStatusImpl);
 
-function SubAgentStatusImpl({ stateData }: { stateData: AwaitingSubAgentsState }) {
-  const pending: PendingSubAgent[] = stateData.pending;
-  const completed: SubAgentResult[] = stateData.completed_results;
+function SubAgentStatusImpl({ stateData }: { stateData: SubAgentStatusData }) {
+  const { pending, completed_results: completed } = stateData;
   const total = pending.length + completed.length;
   const agents = [
     ...completed.map((result) => ({

@@ -108,7 +108,6 @@ mod sub_agent_continuation_receipt;
 mod sub_agent_lifecycle;
 mod sub_agent_summary;
 pub mod workflow;
-pub use sub_agent_continuation_receipt::ContinuedChildReceipt;
 pub use sub_agent_lifecycle::*;
 // The schema *types* (MessageContent, ToolResult, ConvState's persisted shape,
 // …) moved to the phoenix-core domain crate to break the db↔state_machine
@@ -12093,21 +12092,57 @@ impl Database {
     async fn interrupted_continued_children(
         &self,
     ) -> DbResult<Vec<InterruptedStartupContinuation>> {
-        let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
-            "SELECT run_id, child_conversation_id, cancellation_cause FROM sub_agent_runs
-             WHERE predecessor_run_id IS NOT NULL AND terminal_cause IS NULL",
+        use phoenix_core::domain::sm_event::CancelCause;
+
+        let rows = sqlx::query(
+            "SELECT r.run_id, r.child_conversation_id, r.cancellation_cause,
+                    b.origin_assistant_message_id, b.origin_tool_use_id,
+                    CASE WHEN parent.state_kind IN ('cancelling_tool', 'cancelling_sub_agents')
+                         THEN parent.state END AS cancelling_parent_state
+             FROM sub_agent_runs r
+             JOIN sub_agent_batches b ON b.batch_id = r.batch_id
+             JOIN conversations parent ON parent.id = b.parent_conversation_id
+             WHERE r.predecessor_run_id IS NOT NULL AND r.terminal_cause IS NULL",
         )
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(run_id, child_id, cancellation)| {
-                let (cause, error_kind, error) = match cancellation.as_deref() {
-                    Some("cancelled") => (
+            .map(|row| {
+                let run_id: String = row.try_get("run_id")?;
+                let child_id = row.try_get("child_conversation_id")?;
+                let cancellation: Option<String> = row.try_get("cancellation_cause")?;
+                let cancellation = match cancellation.as_deref() {
+                    Some("cancelled") => Some(CancelCause::UserRequested),
+                    Some("timed_out") => Some(CancelCause::Timeout),
+                    None => {
+                        let parent_state: Option<String> =
+                            row.try_get("cancelling_parent_state")?;
+                        parent_state
+                            .as_deref()
+                            .map(|state| {
+                                exact_continuation_parent_cancel_cause(
+                                    state,
+                                    &run_id,
+                                    row.try_get("origin_assistant_message_id")?,
+                                    row.try_get("origin_tool_use_id")?,
+                                )
+                            })
+                            .transpose()?
+                            .flatten()
+                    }
+                    Some(other) => {
+                        return Err(DbError::Serialization(format!(
+                            "Unexpected continuation cancellation cause {other}"
+                        )))
+                    }
+                };
+                let (cause, error_kind, error) = match cancellation {
+                    Some(CancelCause::UserRequested) => (
                         SubAgentTerminalCause::Cancelled,
                         ErrorKind::Cancelled,
                         "Sub-agent cancelled",
                     ),
-                    Some("timed_out") => (
+                    Some(CancelCause::Timeout) => (
                         SubAgentTerminalCause::TimedOut,
                         ErrorKind::TimedOut,
                         "Sub-agent timed out",
@@ -12117,11 +12152,6 @@ impl Database {
                         ErrorKind::SubAgentError,
                         "Sub-agent interrupted by server restart",
                     ),
-                    Some(other) => {
-                        return Err(DbError::Serialization(format!(
-                            "Unexpected continuation cancellation cause {other}"
-                        )))
-                    }
                 };
                 Ok(InterruptedStartupContinuation {
                     run_id,
@@ -12476,6 +12506,7 @@ impl Database {
         Ok(plans)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn persist_in_flight_tool_rounds(
         &self,
         now: &DateTime<Utc>,
@@ -15839,6 +15870,38 @@ struct NormalizedRound {
     completed_results: Vec<ToolResult>,
     interrupted_tool_ids: Vec<String>,
     pending_sub_agents: Vec<phoenix_core::domain::sm_state::PendingSubAgent>,
+}
+
+fn exact_continuation_parent_cancel_cause(
+    state: &str,
+    run_id: &str,
+    assistant_message_id: &str,
+    tool_use_id: &str,
+) -> DbResult<Option<phoenix_core::domain::sm_event::CancelCause>> {
+    let state: ConvState =
+        serde_json::from_str(state).map_err(|error| DbError::Serialization(error.to_string()))?;
+    if let ConvState::CancellingTool {
+        tool_use_id: cancelling_tool,
+        assistant_message,
+        pending_sub_agents,
+        cause,
+        ..
+    } = state
+    {
+        return Ok(((assistant_message.message_id == assistant_message_id
+            && cancelling_tool == tool_use_id)
+            || pending_sub_agents
+                .iter()
+                .any(|pending| pending.agent_id == run_id))
+        .then_some(cause));
+    }
+    if let ConvState::CancellingSubAgents { pending, cause, .. } = state {
+        return Ok(pending
+            .iter()
+            .any(|pending| pending.agent_id == run_id)
+            .then_some(cause));
+    }
+    Ok(None)
 }
 
 type StartupChildOutcomes =

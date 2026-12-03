@@ -3546,6 +3546,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_uses_exact_parent_stop_for_run_without_cancel_acknowledgement() {
+        use phoenix_core::domain::sm_event::CancelCause;
+        use phoenix_core::domain::sm_state::SubAgentOutcome;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        db.admit_sub_agent_continuation(
+            &invocation,
+            &input,
+            scope.as_ref(),
+            false,
+            1000,
+            Utc::now(),
+            2,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        let ConvState::ToolExecuting {
+            assistant_message, ..
+        } = db.get_conversation("parent").await.unwrap().state
+        else {
+            panic!("selected continuation has no assistant round");
+        };
+        let parent = ConvState::CancellingTool {
+            tool_use_id: invocation.tool_use_id.clone(),
+            cause: CancelCause::UserRequested,
+            skipped_tools: vec![],
+            completed_results: vec![],
+            assistant_message,
+            pending_sub_agents: vec![],
+        };
+        db.update_conversation_state("parent", &parent)
+            .await
+            .unwrap();
+        let cancelled = serde_json::to_string(&parent).unwrap();
+        assert_eq!(
+            exact_continuation_parent_cancel_cause(
+                &cancelled,
+                "second-run",
+                "different-assistant",
+                &invocation.tool_use_id,
+            )
+            .unwrap(),
+            None,
+        );
+        assert_eq!(
+            exact_continuation_parent_cancel_cause(
+                &cancelled,
+                "second-run",
+                &invocation.assistant_message_id,
+                "different-tool",
+            )
+            .unwrap(),
+            None,
+        );
+
+        db.reset_all_to_idle().await.unwrap();
+        assert_eq!(
+            db.sub_agent_terminal_outcome_for_run("second-run")
+                .await
+                .unwrap(),
+            Some(SubAgentOutcome::Failure {
+                error_kind: ErrorKind::Cancelled,
+                error: "Sub-agent cancelled".into(),
+            }),
+        );
+        assert!(db
+            .sub_agent_terminal_is_accepted("second-run")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
     async fn coordinator_research_admission_persists_no_filesystem_or_scope() {
         for with_home in [false, true] {
             let db = Database::open_in_memory().await.unwrap();

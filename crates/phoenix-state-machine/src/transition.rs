@@ -1629,7 +1629,26 @@ fn settle_cancelled_continuation(
             tool_use_id: finished,
             ..
         } if finished == tool_use_id => Ok(CoreTransitionResult::new(state.clone())),
-        _ => Err(TransitionError::InvalidTransition {
+        CoreEvent::UserMessage { .. }
+        | CoreEvent::AuthoritativeUserMessage { .. }
+        | CoreEvent::UserCancel { .. }
+        | CoreEvent::LlmResponse { .. }
+        | CoreEvent::LlmError { .. }
+        | CoreEvent::ServerOverloaded { .. }
+        | CoreEvent::ContinuationServerOverloaded { .. }
+        | CoreEvent::OverloadRetryDeadlineExpired
+        | CoreEvent::RetryTimeout { .. }
+        | CoreEvent::ToolComplete { .. }
+        | CoreEvent::ToolAborted { .. }
+        | CoreEvent::ToolCancellationRetired { .. }
+        | CoreEvent::ToolRoundComplete { .. }
+        | CoreEvent::SpawnAgentsComplete { .. }
+        | CoreEvent::SubAgentResult { .. }
+        | CoreEvent::ContinuationResponse { .. }
+        | CoreEvent::ContinuationFailed { .. }
+        | CoreEvent::ContinuationError { .. }
+        | CoreEvent::UserTriggerContinuation { .. }
+        | CoreEvent::SteerDrainedUserMessages { .. } => Err(TransitionError::InvalidTransition {
             state: state.variant_name(),
             event: event.variant_name(),
         }),
@@ -6807,7 +6826,7 @@ mod tests {
         let outcome = SubAgentOutcome::Success {
             result: "Done".into(),
         };
-        let deliver = |state, agent: &PendingSubAgent| {
+        let deliver = |state: &ConvState, agent: &PendingSubAgent| {
             transition(
                 state,
                 &ctx,

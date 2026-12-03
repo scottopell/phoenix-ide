@@ -21,8 +21,8 @@
 --
 -- Self-contained: this spec does not `use` any other spec. External
 --                 types (Message content blocks, ConversationState
---                 variants beyond awaiting_sub_agents) are treated
---                 opaquely.
+--                 payloads beyond the live child projections) are
+--                 treated opaquely.
 
 ------------------------------------------------------------
 -- Value Types
@@ -50,13 +50,13 @@ value QueuedMessage {
     status: String
 }
 
--- The conversation phase as seen by the transform. Only the
--- discriminator is inspected; awaiting_sub_agents carries pending +
--- completed lists used to populate a tail unit.
+-- The conversation phase as seen by the transform.
 value ConvState {
     type: String
     -- pending and completed_results are present when type =
-    -- 'awaiting_sub_agents'; opaque otherwise.
+    -- 'awaiting_sub_agents'.
+    -- Set during tool_executing once its continue_subagent call admits a child run.
+    active_continued_run: String?
 }
 
 -- The streaming buffer's identity-stable handle. The transform reads
@@ -129,7 +129,7 @@ entity HistoricalUnit {
 entity TailUnit {
     kind: TailKind
     key: String
-    -- sub_agent_status carries a ConvState reference; streaming_agent
+    -- sub_agent_status carries the visible child activities; streaming_agent
     -- carries the streaming key only (buffer is subscribed via atom
     -- at the leaf).
 }
@@ -494,7 +494,7 @@ rule AppendPendingHistoricalUnits {
 -- Rules — tail assembly (phase = tail_assembly)
 ------------------------------------------------------------
 
--- Awaiting sub-agents → singleton sub_agent_status tail unit. Key is
+-- Waiting on initial or continued child work emits a singleton status unit. Key is
 -- a constant; the React reconciler uses it to preserve the inner
 -- component identity across re-derivations.
 rule AppendSubAgentStatusTailUnit {
@@ -502,17 +502,23 @@ rule AppendSubAgentStatusTailUnit {
 
     requires: b.phase = "tail_assembly"
     requires: b.conv_state.type = "awaiting_sub_agents"
+        or (b.conv_state.type = "tool_executing" and b.conv_state.active_continued_run != null)
 
     ensures: b.tail = append(b.tail, sub_agent_status_unit(b.conv_state))
     ensures: b.phase = "tail_assembly"
+
+    @guidance
+        -- The waiting state shows pending and completed activities in that group.
+        -- A blocking continuation shows just its admitted pending run. The card
+        -- identifies that run and opens the existing child transcript.
 }
 
--- Not awaiting sub-agents → no sub_agent_status unit emitted.
-rule SkipSubAgentStatusWhenIdle {
+rule SkipSubAgentStatusWithoutActiveChildWait {
     when: BuilderStep(b)
 
     requires: b.phase = "tail_assembly"
     requires: b.conv_state.type != "awaiting_sub_agents"
+    requires: b.conv_state.type != "tool_executing" or b.conv_state.active_continued_run = null
 
     ensures: b.tail = b.tail
     ensures: b.phase = "tail_assembly"

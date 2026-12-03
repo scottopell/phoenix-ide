@@ -40,9 +40,9 @@ task 60410 when virtuoso took over windowing:
 
 import type { Message, QueuedMessage, ConversationState } from '../api';
 
-export type AwaitingSubAgentsState = Extract<
-  ConversationState,
-  { type: 'awaiting_sub_agents' }
+export type SubAgentStatusData = Pick<
+  Extract<ConversationState, { type: 'awaiting_sub_agents' }>,
+  'pending' | 'completed_results'
 >;
 
 /** Units that live in the virtualized historical list. */
@@ -59,7 +59,7 @@ export type HistoricalUnit =
 
 /** Units pinned to the tail; never collapsed by the window. */
 export type TailUnit =
-  | { kind: 'sub_agent_status'; key: string; state: AwaitingSubAgentsState }
+  | { kind: 'sub_agent_status'; key: string; state: SubAgentStatusData }
   | { kind: 'streaming_agent';  key: string };
 
 export type RenderUnit = HistoricalUnit | TailUnit;
@@ -169,11 +169,14 @@ export function buildRenderUnits(inputs: BuildInputs): RenderUnits {
 
   const tailUnits: TailUnit[] = [];
 
-  if (convState.type === 'awaiting_sub_agents') {
+  // The waiting state exposes its group. An admitted blocking continuation
+  // exposes only its current child from the tool-executing state.
+  const childActivity = projectVisibleSubAgentStatus(convState);
+  if (childActivity) {
     tailUnits.push({
       kind: 'sub_agent_status',
       key: 'sub-agent-status',
-      state: convState,
+      state: childActivity,
     });
   }
 
@@ -436,8 +439,8 @@ notice their messages disappearing.
 11. System with text → emitted
 12. Unknown type → skipped, debug logged
 13. Pending messages → appended to tail units in order
-14. `convState.type === 'awaiting_sub_agents'` → tail unit emitted with
-    that state
+14. Awaiting sub-agents or executing an admitted `continue_subagent` call →
+    tail unit emitted with the corresponding child activity
 15. `isStreaming = true` → `streaming_agent` tail unit emitted
 
 **Virtuoso behavioral tests** are out of scope for unit-test coverage:

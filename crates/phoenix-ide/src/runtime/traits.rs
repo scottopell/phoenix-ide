@@ -298,16 +298,14 @@ pub trait MessageStore: Send + Sync {
         Ok(None)
     }
 
-    async fn persist_continued_child_result(
+    async fn accept_held_continued_child_result(
         &self,
         _parent_id: &str,
         _state: &ConvState,
         _state_updated_at: DateTime<Utc>,
         _run_id: &str,
         _accepted_at: DateTime<Utc>,
-    ) -> phoenix_db::workflow::LocalAuthorityResult<
-        Result<Option<phoenix_db::ContinuedChildReceipt>, String>,
-    > {
+    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<(), String>> {
         phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Err(
             "continuation receipts are unavailable in this message store".into(),
         ))
@@ -973,18 +971,22 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         (**self).sub_agent_continuation_origin(run_id).await
     }
 
-    async fn persist_continued_child_result(
+    async fn accept_held_continued_child_result(
         &self,
         parent_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
         run_id: &str,
         accepted_at: DateTime<Utc>,
-    ) -> phoenix_db::workflow::LocalAuthorityResult<
-        Result<Option<phoenix_db::ContinuedChildReceipt>, String>,
-    > {
+    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<(), String>> {
         (**self)
-            .persist_continued_child_result(parent_id, state, state_updated_at, run_id, accepted_at)
+            .accept_held_continued_child_result(
+                parent_id,
+                state,
+                state_updated_at,
+                run_id,
+                accepted_at,
+            )
             .await
     }
 
@@ -2272,20 +2274,24 @@ impl MessageStore for DatabaseStorage {
             .map_err(|error| error.to_string())
     }
 
-    async fn persist_continued_child_result(
+    async fn accept_held_continued_child_result(
         &self,
         parent_id: &str,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
         run_id: &str,
         accepted_at: DateTime<Utc>,
-    ) -> phoenix_db::workflow::LocalAuthorityResult<
-        Result<Option<phoenix_db::ContinuedChildReceipt>, String>,
-    > {
+    ) -> phoenix_db::workflow::LocalAuthorityResult<Result<(), String>> {
         use phoenix_db::workflow::LocalAuthorityResult;
         match self
             .db
-            .persist_continued_child_result(parent_id, state, state_updated_at, run_id, accepted_at)
+            .accept_held_continued_child_result(
+                parent_id,
+                state,
+                state_updated_at,
+                run_id,
+                accepted_at,
+            )
             .await
         {
             LocalAuthorityResult::DurableFactEstablished(result) => {

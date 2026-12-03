@@ -5919,15 +5919,11 @@ where
         Ok(())
     }
 
-    async fn accept_continued_child(
-        &mut self,
-        run_id: &str,
-        admitted: &mut crate::runtime::AdmittedOperation,
-    ) -> Result<(), String> {
+    async fn accept_continued_child(&mut self, run_id: &str) -> Result<(), String> {
         use phoenix_db::workflow::LocalAuthorityResult;
-        let receipt = match self
+        match self
             .storage
-            .persist_continued_child_result(
+            .accept_held_continued_child_result(
                 &self.context.conversation_id,
                 &self.state,
                 self.state_updated_at,
@@ -5943,22 +5939,33 @@ where
                 return Err("FATAL_LOCAL_AUTHORITY_UNCLASSIFIED: continuation result".into());
             }
         };
-        if let Some(receipt) = receipt {
-            let _ = self
-                .broadcast_tx
-                .admitted_publication(admitted)
-                .message_updated(
-                    receipt.message_id,
-                    Some(receipt.transcript_generation),
-                    receipt.display_data,
-                    receipt.content,
-                );
-        }
         if let Some(scope) = &mut self.required_settlement_authority {
             scope.record_child_acceptance(run_id);
         }
         self.pending_sub_agent_acceptance = None;
         Ok(())
+    }
+
+    fn note_continuation_checkpoint(&mut self, assistant: &crate::db::Message) {
+        let Some(run) = self.pending_sub_agent_acceptance.as_deref() else {
+            return;
+        };
+        let MessageContent::Agent(blocks) = &assistant.content else {
+            return;
+        };
+        let matches = blocks.iter().any(|block| {
+            matches!(block, ContentBlock::ToolUse { id, name, .. }
+                if name == "continue_subagent"
+                    && phoenix_core::domain::sub_agent_result::continued_child_run_id(
+                        &assistant.message_id, id
+                    ) == run)
+        });
+        if matches {
+            if let Some(scope) = &mut self.required_settlement_authority {
+                scope.record_child_acceptance(run);
+            }
+            self.pending_sub_agent_acceptance = None;
+        }
     }
 
     /// Persist the current state to the DB. When `broadcast` is true, also
@@ -5987,7 +5994,7 @@ where
                 .await?
                 .is_some()
             {
-                self.accept_continued_child(&run_id, admitted).await?;
+                self.accept_continued_child(&run_id).await?;
             } else {
                 self.storage
                     .update_state_and_accept_sub_agent(
@@ -10946,6 +10953,7 @@ where
                 return Err(error);
             }
         }
+        self.note_continuation_checkpoint(&agent_msg);
         merge_trusted_tool_results(&mut self.pending_trusted_tool_results, new_trusted_results);
         let _ = self
             .broadcast_tx
@@ -11058,6 +11066,7 @@ where
                     }
                 };
                 self.await_ordinary_batch_commit(write).await?;
+                self.note_continuation_checkpoint(&agent_msg);
 
                 merge_trusted_tool_results(
                     &mut self.pending_trusted_tool_results,
@@ -11118,44 +11127,6 @@ where
         summary_message_id: String,
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<SubAgentResultPersistence, String> {
-        let mut continuation_present = false;
-        let mut spawn_results = Vec::with_capacity(results.len());
-        let mut committed_continuation = None;
-        let mut spawn_tool_id = spawn_tool_id;
-        for result in results {
-            let Some(origin) = self
-                .storage
-                .sub_agent_continuation_origin(&result.agent_id)
-                .await?
-            else {
-                spawn_results.push(result);
-                continue;
-            };
-            if spawn_tool_id.as_deref() == Some(origin.tool_use_id.as_str()) {
-                spawn_tool_id = None;
-            }
-            continuation_present = true;
-            if self.pending_sub_agent_acceptance.as_deref() == Some(result.agent_id.as_str()) {
-                if self.context.is_coordinator {
-                    super::retire_inline_child_bash_controller(
-                        &self.bash_handles,
-                        &result.agent_id,
-                    )
-                    .await;
-                }
-                self.accept_continued_child(&result.agent_id, admitted)
-                    .await?;
-                committed_continuation = Some(result.agent_id);
-            }
-        }
-        if spawn_results.is_empty() && continuation_present {
-            return Ok(if committed_continuation.is_some() {
-                SubAgentResultPersistence::ParentAcceptanceCommitted
-            } else {
-                SubAgentResultPersistence::TranscriptEstablished
-            });
-        }
-        let results = spawn_results;
         // Build the display_data for subagent results
         let display_data = serde_json::json!({
             "type": "subagent_summary",
@@ -11267,13 +11238,9 @@ where
                 usage_data: None,
                 created_at: Utc::now(),
             };
-            let child_id = self
-                .pending_sub_agent_acceptance
-                .clone()
-                .or(committed_continuation)
-                .ok_or_else(|| {
-                    "standalone sub-agent summary has no exact parent acceptance owner".to_string()
-                })?;
+            let child_id = self.pending_sub_agent_acceptance.clone().ok_or_else(|| {
+                "standalone sub-agent summary has no exact parent acceptance owner".to_string()
+            })?;
             if self.context.is_coordinator {
                 super::retire_inline_child_bash_controller(&self.bash_handles, &child_id).await;
             }
