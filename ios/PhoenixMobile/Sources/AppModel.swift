@@ -361,6 +361,10 @@ final class AppModel {
         }
         notificationRouter.model = self
         UNUserNotificationCenter.current().delegate = notificationRouter
+        ComposerDraft.knownRelation = { [weak self] rowId in
+            self?.listStore.serverAggregateId(forTranscriptRowId: rowId)
+                .map { DraftRelation(product_conversation_id: $0, source: .list) }
+        }
     }
 
     private func rebuildAPI() {

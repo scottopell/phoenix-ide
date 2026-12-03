@@ -162,7 +162,8 @@ final class DraftStoreTests: XCTestCase {
         let empty = ComposerDraft.shared(rowId: "empty")
         ComposerDraft.supply(["a": "pc-1", "empty": "pc-1", "other": "pc-2"], source: .list)
         XCTAssertEqual(a.relation, DraftRelation(product_conversation_id: "pc-1", source: .list))
-        XCTAssertNil(empty.relation, "an empty draft keeps nothing")
+        XCTAssertEqual(empty.relation?.product_conversation_id, "pc-1", "an empty draft keeps it in memory")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("empty").path), "with no file")
         ComposerDraft.supply(["a": "pc-1"], source: .productHistory)
         XCTAssertEqual(a.relation?.source, .productHistory, "the newer one")
         ComposerDraft.supply(["b": "pc-3"], source: .list)
@@ -202,5 +203,19 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(old.text, "older")
         XCTAssertFalse(old.isCoordinator)
         XCTAssertNil(old.relation)
+    }
+
+    /// A draft made while its relation is known starts with it, and keeps it once text
+    /// is typed: the list may have loaded before the composer opened.
+    func testADraftStartsWithTheRelationAlreadyKnown() async {
+        ComposerDraft.knownRelation = { $0 == "a" ? DraftRelation(product_conversation_id: "pc-1", source: .list) : nil }
+        defer { ComposerDraft.knownRelation = { _ in nil } }
+        let a = ComposerDraft.shared(rowId: "a")
+        XCTAssertEqual(a.relation?.product_conversation_id, "pc-1")
+        a.text = "typed after the list loaded"
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        ComposerDraft.knownRelation = { _ in nil }
+        XCTAssertEqual(ComposerDraft.shared(rowId: "a").relation?.product_conversation_id, "pc-1")
     }
 }

@@ -153,8 +153,14 @@ final class ComposerDraft {
         if let draft = live[key] { return draft }
         let draft = ComposerDraft(rowId: rowId)
         live[key] = draft
+        // A draft starts with the relation already known for its row (ios_draft.allium).
+        if draft.stored.relation == nil, let known = knownRelation(rowId) { draft.supply(known) }
         return draft
     }
+
+    /// The relation the server has supplied for a row, as far as the app knows it: set
+    /// by the app model from its list.
+    static var knownRelation: (String) -> DraftRelation? = { _ in nil }
 
     /// Rows whose stored draft an in-memory one stands in for, for the rest of the process.
     private static var standIns: Set<String> = []
@@ -196,7 +202,7 @@ final class ComposerDraft {
     var isCoordinator: Bool { stored.coordinator == true }
 
     /// A list, Product History or a lookup named this row: the newest relation is kept.
-    /// An empty draft has no file to keep it in.
+    /// An empty draft keeps it in memory, with no file.
     func supply(_ relation: DraftRelation) {
         guard stored.relation != relation else { return }
         change { $0.relation = relation }
@@ -208,18 +214,16 @@ final class ComposerDraft {
     }
 
     /// Records the relations a list or Product History supplied, by row, on every
-    /// stored or open draft that is not empty. A row the response does not name keeps
-    /// what it has.
+    /// stored or open draft. A row the response does not name keeps what it has.
     static func supply(_ placed: [String: String], source: DraftRelation.Source) {
         guard !placed.isEmpty else { return }
         let prefix = fileName(rowId: "")
         let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
-        let open = live.values.filter { !$0.stored.isEmpty }.map(\.rowId)
+        // An open draft keeps it in memory while it is empty, and so has it once it is not.
+        let open = live.values.map(\.rowId)
         for rowId in Set(stored + open) {
             guard let identity = placed[rowId] else { continue }
-            let draft = shared(rowId: rowId)
-            guard !draft.stored.isEmpty else { continue }
-            draft.supply(DraftRelation(product_conversation_id: identity, source: source))
+            shared(rowId: rowId).supply(DraftRelation(product_conversation_id: identity, source: source))
         }
     }
 
