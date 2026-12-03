@@ -7,6 +7,8 @@ struct FixtureNotesScreen: View {
     static let longFlag = "-fixture-notes-long"
     /// Notes already added: one mid-line, and two on one line.
     static let markedFlag = "-fixture-notes-marked"
+    /// The dock already open on a short passage, or with `long` after it, a long one.
+    static let dockFlag = "-fixture-notes-dock"
 
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
@@ -45,6 +47,15 @@ struct FixtureNotesScreen: View {
             presentationMode: "idle", lastSequenceId: 2,
             pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
         session.showLiveWithoutServer()
+        let arguments = ProcessInfo.processInfo.arguments
+        if let flag = arguments.firstIndex(of: Self.dockFlag), long == nil {
+            let first = "Ship the release on Friday at noon, after the migration has run on staging." as NSString
+            let isLong = arguments.indices.contains(flag + 1) && arguments[flag + 1] == "long"
+            let range = isLong ? NSRange(location: 0, length: first.length) : first.range(of: "the")
+            session.draft.startNote(at: DraftTextAnchor(
+                message_id: "fixture-notes-agent", sequence_id: 2, block_index: 0,
+                utf16_start: range.location, utf16_end: NSMaxRange(range), quotation: first.substring(with: range)))
+        }
         if ProcessInfo.processInfo.arguments.contains(Self.markedFlag), long == nil {
             let first = "Ship the release on Friday at noon, after the migration has run on staging." as NSString
             for (word, note) in [("release", "Which build is it?"), ("Friday", "A holiday here."), ("noon", "Which time zone?")] {
