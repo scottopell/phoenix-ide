@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AnnotationDraftStore, formatAnnotatedMessage } from './AnnotationDraftStore';
 
@@ -81,5 +83,33 @@ describe('annotation draft ownership', () => {
     draft.add({ source: { ...source, quote: '```ts\nconst a = 1;\n```' }, body: 'Keep\nthese details.' });
     const text = formatAnnotatedMessage('General feedback', draft.beginSubmission().annotations);
     expect(text).toBe('General feedback\n\nRegarding message #2 (history:answer):\n\n````text\n```ts\nconst a = 1;\n```\n````\n\nKeep\nthese details.');
+  });
+});
+
+/** Shared with the iOS client: the same vectors check its port of this formatter. */
+describe('annotated message format vectors', () => {
+  interface Vector {
+    name: string;
+    text: string;
+    annotations: { number: number; message_id: string; sequence_id: number; quotation: string; note: string }[];
+    expected: string;
+  }
+  const vectors: Vector[] = JSON.parse(readFileSync(
+    resolve(import.meta.dirname, '../../../ios/PhoenixMobile/Tests/Fixtures/annotation-format-vectors.json'), 'utf8'));
+
+  it('has vectors to check', () => {
+    expect(vectors.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it.each(vectors.map(vector => [vector.name, vector] as const))('%s', (_, vector) => {
+    const annotations = vector.annotations.map(annotation => ({
+      id: String(annotation.number),
+      number: annotation.number,
+      submission: null,
+      body: annotation.note,
+      source: { messageId: annotation.message_id, sequenceId: annotation.sequence_id, quote: annotation.quotation },
+    }));
+    // The composer trims the draft text before formatting.
+    expect(formatAnnotatedMessage(vector.text.trim(), annotations)).toBe(vector.expected);
   });
 });

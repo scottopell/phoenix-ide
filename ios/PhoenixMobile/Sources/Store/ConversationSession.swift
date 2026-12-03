@@ -420,6 +420,7 @@ final class ConversationSession {
         let draft = self.draft
         guard draft.submission == nil else { return false }
         guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.images.isEmpty
+            || !draft.annotations.isEmpty
         else { return false }
         guard outbox.isReadable else {
             lastErrorToast = "Queued messages here can't be read, so this can't be sent. Your draft is kept."
@@ -485,7 +486,7 @@ final class ConversationSession {
         if draft.submissionStage == .queued {
             let durable = await outbox.enqueueDurably(
                 localId: submission.local_id,
-                text: submission.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                text: AnnotationFormat.message(text: submission.text, annotations: submission.annotations),
                 images: submission.images,
                 fromRecordedDraft: !draft.submissionIsMemoryOnly)
             guard durable else {

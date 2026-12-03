@@ -183,6 +183,67 @@ final class ComposerDraft {
         }
     }
 
+    // MARK: - Annotations (REQ-IOS-025, ios_draft.allium "editing")
+
+    var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
+    var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
+
+    /// Starts a note on a passage. Refused while the dock holds note text, which is
+    /// added or discarded first.
+    @discardableResult
+    func startNote(at anchor: DraftTextAnchor) -> Bool {
+        guard !anchor.quotation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if let unfinished = stored.unfinished_note,
+           !unfinished.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return false
+        }
+        change { $0.unfinished_note = DraftUnfinishedNote(anchor: anchor, note: "") }
+        return true
+    }
+
+    func editUnfinishedNote(_ note: String) {
+        guard stored.unfinished_note != nil else { return }
+        change { $0.unfinished_note?.note = note }
+    }
+
+    func discardUnfinishedNote() {
+        change { $0.unfinished_note = nil }
+    }
+
+    /// Adds the unfinished note as an annotation with the next number; nil when there
+    /// is none, or its note is blank.
+    @discardableResult
+    func addUnfinishedNote() -> Int? {
+        guard let unfinished = stored.unfinished_note,
+              !unfinished.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        let number = nextAnnotationNumber
+        change {
+            $0.annotations.append(DraftAnnotation(number: number, anchor: unfinished.anchor, note: unfinished.note))
+            $0.highest_annotation_number = number
+            $0.unfinished_note = nil
+        }
+        return number
+    }
+
+    func editAnnotation(number: Int, note: String) {
+        change {
+            guard let index = $0.annotations.firstIndex(where: { $0.number == number }) else { return }
+            $0.annotations[index].note = note
+        }
+    }
+
+    func removeAnnotation(number: Int) {
+        change { $0.annotations.removeAll { $0.number == number } }
+    }
+
+    /// Numbers are not reused while the draft holds an annotation or a submission.
+    private var nextAnnotationNumber: Int {
+        let holdsAny = !stored.annotations.isEmpty || stored.submission != nil
+        return holdsAny ? stored.highest_annotation_number + 1 : 1
+    }
+
     // MARK: - Submission (ios_draft.allium, handoff to the queue)
 
     /// Where a send's handoff stands. Not stored: a submission loaded from disk
