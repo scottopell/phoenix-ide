@@ -571,6 +571,7 @@ struct MarkdownSummaryRow: View {
     let metrics: MarkdownMetrics
 
     @Environment(\.markdownMessageID) private var messageID
+    @Environment(\.markdownAddNote) private var addNote
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The button speaks at most this much of the summary. A longer one is also
@@ -592,6 +593,11 @@ struct MarkdownSummaryRow: View {
 
     var body: some View {
         let open = MarkdownExpansion.shared.isOpen(key, by: opensInSource)
+        let role = MarkdownRole(kind: .summary)
+        let shown = MarkdownBounds.prefix(text, role, metrics, column: column)
+        let isLong = MarkdownBounds.prefix(text, units: Self.spokenLimit) != nil
+        // The button speaks the text in its place, and so offers its actions.
+        let textHidden = !isLong && MarkdownSpoken(label: nil, text: shown ?? text, isHeading: false).links.isEmpty
         HStack(alignment: .top, spacing: 0) {
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
@@ -607,14 +613,14 @@ struct MarkdownSummaryRow: View {
             .accessibilityLabel(Self.spoken(text))
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("markdown.disclosure")
-            let role = MarkdownRole(kind: .summary)
-            let shown = MarkdownBounds.prefix(text, role, metrics, column: column)
-            let isLong = MarkdownBounds.prefix(text, units: Self.spokenLimit) != nil
+            .accessibilityActions {
+                if textHidden, let addNote, let whole = MarkdownSelection.whole(text, messageID: messageID) {
+                    Button("Add note") { addNote(whole) }
+                }
+            }
             VStack(alignment: .leading, spacing: 0) {
-                SelectableTextBlock(text: shown ?? text, role: role, speaksOnlyLinks: !isLong)
-                    .accessibilityHidden(
-                        !isLong && MarkdownSpoken(
-                            label: nil, text: shown ?? text, isHeading: false).links.isEmpty)
+                SelectableTextBlock(text: shown ?? text, role: role, whole: shown == nil ? nil : text, speaksOnlyLinks: !isLong)
+                    .accessibilityHidden(textHidden)
                 if shown != nil { MarkdownShowAllButton(text: text, role: role) }
             }
             // Lines the first line up with the middle of the button.

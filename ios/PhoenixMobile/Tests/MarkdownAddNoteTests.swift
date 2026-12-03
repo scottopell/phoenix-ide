@@ -85,4 +85,24 @@ final class MarkdownAddNoteTests: XCTestCase {
         XCTAssertTrue(view.accessibilityCustomActions?.isEmpty ?? true)
         XCTAssertNil(view.delegate?.textView?(view, editMenuForTextIn: NSRange(location: 0, length: 5), suggestedActions: []))
     }
+
+    /// A short summary is spoken by its disclosure button, which offers its note.
+    func testADisclosureSummarySpokenByItsButtonOffersItsNote() throws {
+        var chosen: [MarkdownSelection] = []
+        _ = try textViews("<details><summary>Release steps</summary>\n\nbody\n\n</details>") { chosen.append($0) }
+        func elements(_ object: NSObject) -> [NSObject] {
+            let children = (object as? UIView)?.subviews ?? []
+            let own = (object.accessibilityElements as? [NSObject]) ?? []
+            return [object] + (own + children).flatMap { elements($0) }
+        }
+        let button = try XCTUnwrap(elements(try XCTUnwrap(window)).first {
+            $0.isAccessibilityElement && $0.accessibilityLabel == "Release steps"
+        })
+        let action = try XCTUnwrap(button.accessibilityCustomActions?.first { $0.name == "Add note" })
+        if let handler = action.actionHandler { _ = handler(action) } else {
+            _ = (action.target as? NSObject)?.perform(action.selector, with: action)
+        }
+        XCTAssertEqual(chosen.map(\.text), ["Release steps"])
+        XCTAssertEqual(chosen.map(\.range), [NSRange(location: 0, length: 13)])
+    }
 }

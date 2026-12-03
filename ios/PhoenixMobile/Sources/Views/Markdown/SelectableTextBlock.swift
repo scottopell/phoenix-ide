@@ -85,6 +85,16 @@ struct MarkdownSelection: Equatable {
     var text: String
 }
 
+extension MarkdownSelection {
+    /// All of a block, for the action that adds a note to the whole of it.
+    static func whole(_ text: MarkdownText, messageID: String) -> MarkdownSelection? {
+        guard let index = text.blockIndex, !text.string.isEmpty else { return nil }
+        return MarkdownSelection(
+            messageID: messageID, blockIndex: index,
+            range: NSRange(location: 0, length: text.string.utf16.count), text: text.string)
+    }
+}
+
 private struct MarkdownAddNoteKey: EnvironmentKey {
     static let defaultValue: ((MarkdownSelection) -> Void)? = nil
 }
@@ -260,11 +270,9 @@ struct SelectableTextBlock: UIViewRepresentable {
         coordinator.messageID = messageID
         coordinator.addNote = addNote
         if let addNote {
-            let block = (whole ?? text).string
-            view.blockActions = [UIAccessibilityCustomAction(name: "Add note") { [weak coordinator] _ in
-                guard let whole = coordinator?.selection(
-                    NSRange(location: 0, length: block.utf16.count), in: block)
-                else { return false }
+            let block = whole ?? text
+            view.blockActions = [UIAccessibilityCustomAction(name: "Add note") { _ in
+                guard let whole = MarkdownSelection.whole(block, messageID: messageID) else { return false }
                 addNote(whole)
                 return true
             }]
