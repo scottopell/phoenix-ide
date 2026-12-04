@@ -48,7 +48,7 @@ pass/fail for positively and negatively authorized HTTP, SSE, and WebSocket
 admissions. Keep browser-origin and public-profile startup verification as
 separate gates rather than inferring them from route classification.
 
-### Rung 1 evidence at `f3e44b52d` — partial
+### Rung 1 evidence at `f3e44b52d` — verified on macOS loopback
 
 - **30 focused Rust tests passed:** 22 owner auth (including assembled-route
   inventory and password rotation), 5 federation gates, and 3 shared-stream
@@ -61,10 +61,21 @@ separate gates rather than inferring them from route classification.
   admitted. An unknown share token was rejected. The listener was stopped
   after the checks. Server binary SHA-256:
   `c098a9b077dd1eb54d7213c300a23215d313752f0538259b99b3548759fb9adc`.
-- **Still needed on a running build:** fixture-backed owner writes and
-  successful WebSocket admission, valid and revoked share admissions, and
-  peer credential separation. No browser, HTTPS, proxy, or production claims
-  follow from this run.
+- **42 additional live checks passed** against the same binary, using
+  synthetic conversations: 18 over HTTP and 24 over HTTPS. The owner renamed
+  a conversation and opened terminal and browser-view WebSockets; no terminal
+  input was sent and no browser was launched. Anonymous rename and browser
+  upgrades were denied. A valid share could read and open SSE but not rename;
+  deleting the share token in the disposable database blocked new reads and
+  streams. Owner and peer bearers were not interchangeable. Revoking the peer
+  through the owner API blocked its next request.
+- **HTTPS scope:** Native TLS with verification against a temporary certificate
+  for `127.0.0.1`. Login set `Secure` and the session cookie authenticated a
+  private read. The test does not establish browser-origin isolation, public
+  reachability, proxy behavior, or what happens to already-open streams.
+
+**Next (rung 2):** Verify the browser boundary and safe startup on a
+production-like listener. This loopback result is not a public-exposure claim.
 
 ## Status
 
