@@ -1,6 +1,7 @@
 //! One list reader per lifecycle per process, shared by every connected list
 //! stream. It runs only while a stream is connected, and reads the list at
-//! most once per settling interval however many writes land in it.
+//! most once per settling interval however many writes land in it. Each
+//! stream decides whether a list it reads differs from the last it sent.
 
 use super::{list_value, read_list_snapshot, ListLifecycle, LIST_CHANGE_SETTLE};
 use crate::api::wire::ProductConversationsSnapshot;
@@ -84,25 +85,19 @@ async fn read_on_change(
     latest: watch::Sender<Latest>,
     mut changes: watch::Receiver<u64>,
 ) {
-    changes.borrow_and_update();
+    // `changes` was subscribed in `join`; a write between then and this
+    // task's first poll is still unseen here, so it is read.
     while changes.changed().await.is_ok() {
         tokio::time::sleep(LIST_CHANGE_SETTLE).await;
         if hubs.leave_if_unwatched(lifecycle, &latest) {
             return;
         }
         match read_list_snapshot(&db, lifecycle, &mut changes).await {
+            // Sent even when unchanged: a stream that joined since the last
+            // read may hold an older list, and each stream compares for itself.
             Ok(snapshot) => {
                 let value = list_value(&snapshot);
-                latest.send_if_modified(|current| {
-                    if current
-                        .as_ref()
-                        .is_some_and(|current| current.value == value)
-                    {
-                        return false;
-                    }
-                    *current = Some(Arc::new(SharedList { snapshot, value }));
-                    true
-                });
+                latest.send_replace(Some(Arc::new(SharedList { snapshot, value })));
             }
             Err(error) => {
                 // Dropping the last sender ends every stream on it; each
@@ -148,6 +143,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while hubs.running() > 0 {
+                // test-timing-allow: the reader leaves only after its settling interval, and reports nothing when it does; this polls at that interval for the removal.
                 tokio::time::sleep(LIST_CHANGE_SETTLE).await;
             }
         })

@@ -5479,7 +5479,7 @@ impl Database {
         let intent_json = serde_json::to_string(&job.intent)
             .map_err(|e| DbError::Serialization(e.to_string()))?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO conversation_creation_jobs (
                 id, conversation_id, message_id, status, stage, attempt, generation,
                 intent_json, error, accepted_at, provisioning_started_at, completed_at,
@@ -5608,7 +5608,7 @@ impl Database {
             }
         }
 
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO conversation_creation_jobs (
                 id, conversation_id, message_id, status, stage, attempt, generation,
                 intent_json, error, accepted_at, provisioning_started_at, completed_at,
@@ -5831,7 +5831,7 @@ impl Database {
             return Ok(CreationClaimOutcome::NoEligibleJob);
         };
 
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'claimed',
                  attempt = CASE
@@ -5932,7 +5932,7 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         };
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'cancelling', generation = generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL,
@@ -6013,7 +6013,7 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         };
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'deletion_pending', generation = generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL,
@@ -6069,7 +6069,7 @@ impl Database {
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         let now = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'ready', stage = 'finalize', completed_at = ?1, updated_at = ?1,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL
@@ -6144,7 +6144,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(None);
         };
-        let claimed = sqlx::query(
+        let claimed = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until = ?3
@@ -6191,7 +6191,7 @@ impl Database {
         cleanup: &CreationCleanupJob,
         next_attempt_at: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET updated_at = ?1, cleanup_worker_id = NULL, cleanup_token = NULL,
                  cleanup_lease_until = NULL
@@ -6305,7 +6305,7 @@ impl Database {
             ));
         }
         if cleanup.status == "cancelling" {
-            let updated = sqlx::query(
+            let updated = crate::list_write::query(
                 "UPDATE conversation_creation_jobs
                  SET status = 'cancelled', cancelled_at = ?1, updated_at = ?1,
                      cleanup_worker_id = NULL, cleanup_token = NULL,
@@ -6355,7 +6355,7 @@ impl Database {
                 Self::delete_work_scope_if_empty(&mut tx, work_scope_id).await?;
             }
         } else if cleanup.status == "failed" {
-            sqlx::query(
+            crate::list_write::query(
                 "UPDATE conversation_creation_jobs
                  SET cleanup_worker_id = NULL, cleanup_token = NULL,
                      cleanup_lease_until = NULL
@@ -6522,7 +6522,7 @@ impl Database {
     ) -> DbResult<CreationCasOutcome> {
         let now_str = now.to_rfc3339();
         let lease_until = (now + lease_duration).to_rfc3339();
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET lease_until = ?1, updated_at = ?2
              WHERE id = ?3 AND status = 'claimed' AND generation = ?4
@@ -6557,7 +6557,7 @@ impl Database {
         next_attempt_at: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
         let now = now.to_rfc3339();
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'retry_scheduled', error = ?1, next_attempt_at = ?2,
                  updated_at = ?3, claim_worker_id = NULL, claim_token = NULL,
@@ -6595,7 +6595,7 @@ impl Database {
         next: CreationStage,
         now: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET stage = ?1, updated_at = ?2
              WHERE id = ?3 AND status = 'claimed' AND stage = ?4
@@ -6639,7 +6639,7 @@ impl Database {
         .map_err(|serialization_error| DbError::Serialization(serialization_error.to_string()))?;
         let now = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'failed', error = ?1, updated_at = ?2, failed_at = ?2,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL
@@ -6737,7 +6737,7 @@ impl Database {
         .to_string();
         let now = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'ready', intent_json = ?1, updated_at = ?2, completed_at = ?2,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL
@@ -11084,7 +11084,7 @@ impl Database {
                     .execute(&mut *tx)
                     .await?;
 
-                    let stage_updated = sqlx::query(
+                    let stage_updated = crate::list_write::query(
                         "UPDATE conversation_creation_jobs SET stage = ?1, updated_at = ?2
                          WHERE id = ?3 AND status = 'claimed' AND generation = ?4
                            AND claim_worker_id = ?5 AND claim_token = ?6
@@ -16854,7 +16854,7 @@ async fn update_claimed_creation_job_ready(
     cleared_intent: &str,
     now: &str,
 ) -> DbResult<u64> {
-    let result = sqlx::query(
+    let result = crate::list_write::query(
         "UPDATE conversation_creation_jobs
          SET status = 'ready', intent_json = ?1, updated_at = ?2, completed_at = ?2,
              claim_worker_id = NULL, claim_token = NULL, lease_until = NULL

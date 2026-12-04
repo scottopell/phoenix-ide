@@ -33,7 +33,8 @@ class ListWritesRuleTests(unittest.TestCase):
     def test_flags_each_write_form_on_each_list_table(self):
         tables = ("conversations", "product_conversations", "product_conversation_read_state",
                   "messages", "coordinator_watches", "coordinator_watch_events",
-                  "work_scope_pr_associations")
+                  "work_scope_pr_associations", "product_creation_jobs",
+                  "conversation_creation_jobs")
         verbs = ("INSERT INTO {}", "insert or ignore into {}", "UPDATE {} SET",
                  "UPDATE OR IGNORE {} SET", "DELETE FROM {}", "REPLACE INTO {}")
         for table in tables:

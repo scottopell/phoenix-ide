@@ -12,7 +12,7 @@ rule:
     - any:
         - kind: string_literal
         - kind: raw_string_literal
-    - regex: '(?is)\b(insert(\s+or\s+\w+)?\s+into|update(\s+or\s+\w+)?|delete\s+from|replace\s+into)\s+(conversations|product_conversations|product_conversation_read_state|messages|coordinator_watches|coordinator_watch_events|work_scope_pr_associations)\b'
+    - regex: '(?is)\b(insert(\s+or\s+\w+)?\s+into|update(\s+or\s+\w+)?|delete\s+from|replace\s+into)\s+(conversations|product_conversations|product_conversation_read_state|messages|coordinator_watches|coordinator_watch_events|work_scope_pr_associations|product_creation_jobs|conversation_creation_jobs)\b'
     - not:
         inside:
           kind: call_expression

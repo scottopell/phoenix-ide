@@ -1,4 +1,4 @@
-# ADR-356: List writes go through one path
+# ADR-359: List writes go through one path
 
 - **Status:** Accepted
 - **Date:** 2026-12-03
@@ -6,14 +6,14 @@
 
 ## Context
 
-ADR-355 made the list stream send the list first, but nothing told the stream when the list changed afterwards: iOS showed another device's create, close or rename only after a pull to refresh, and the web read the list every 5 seconds. A list row is read from seven tables (`conversations`, `product_conversations`, `product_conversation_read_state`, `messages`, `coordinator_watches`, `coordinator_watch_events`, `work_scope_pr_associations`), written by about 110 production statements across 17 files, most inside larger transactions. The database layer has no shared write helper to hang a notification on.
+ADR-358 made the list stream send the list first, but nothing told the stream when the list changed afterwards: iOS showed another device's create, close or rename only after a pull to refresh, and the web read the list every 5 seconds. A list row is read from nine tables (`conversations`, `product_conversations`, `product_conversation_read_state`, `messages`, `coordinator_watches`, `coordinator_watch_events`, `work_scope_pr_associations`, and the creation jobs that decide whether a new root is listed yet, `product_creation_jobs` and `conversation_creation_jobs`), written by about 150 production statements across 17 files, most inside larger transactions. The database layer has no shared write helper to hang a notification on.
 
 ## Options considered
 
 1. **Publish from each writer.** A call at each write site. A missed or future writer leaves the list stale with no failure.
 2. **SQLite update and commit hooks** on each pool connection. Catches every writer, but couples the product contract to driver hooks and fires inside transactions that later roll back.
 3. **Read the list on a server timer while a client is connected.** No write-side change; a read every second whether or not anything changed, and up to a second of delay.
-4. **One write path, checked mechanically.** Every statement that writes one of the seven tables runs through `phoenix_db::list_write`, which counts the write after it executes. An ast-grep rule rejects such SQL elsewhere in production code. The stream waits for the count to move, lets writes settle for 250 ms, takes and releases SQLite's write lock so any transaction open at the count has ended, then reads the list and sends it if it differs. One such reader per lifecycle serves every connected stream in the process.
+4. **One write path, checked mechanically.** Every statement that writes one of the nine tables runs through `phoenix_db::list_write`, which counts the write after it executes. An ast-grep rule rejects such SQL elsewhere in production code. The stream waits for the count to move, lets writes settle for 250 ms, takes and releases SQLite's write lock so any transaction open at the count has ended, then reads the list and sends it if it differs. One such reader per lifecycle serves every connected stream in the process.
 
 ## Decision
 
@@ -27,6 +27,6 @@ Option 4. Module privacy cannot hide `sqlx` from the rest of the workspace, so t
 
 ## References
 
-- ADR-355
+- ADR-358
 - `phoenix_db::list_write`, `Database::settle_list_writes`, `list_snapshots`
 - `ast-grep-rules/rust-list-writes-through-list-write.yml`, `tests/devpy/test_list_writes_rule.py`

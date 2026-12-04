@@ -1,4 +1,4 @@
-# ADR-355: The list stream sends the list first
+# ADR-358: The list stream sends the list first
 
 - **Status:** Accepted
 - **Date:** 2026-12-03
@@ -29,4 +29,4 @@ Option 2. Subscribing before the read means a change is either in the list or de
 - `stream_aggregate_events`, `AggregateBroadcaster::subscribe`, `ProductConversationsSnapshot`
 - `stream_conversation` (the per-conversation pattern)
 - ADR-346
-- ADR-356 (the list is sent again when list writes change it)
+- ADR-359 (the list is sent again when list writes change it)
