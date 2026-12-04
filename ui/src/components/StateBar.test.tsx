@@ -250,8 +250,8 @@ describe('StateBar conversation extension', () => {
 
 describe('ordinary compact conversation status', () => {
   it.each([
-    [{ type: 'llm_requesting', attempt: 1 } as const, 'awaiting LLM response'],
-    [{ type: 'awaiting_task_approval', title: 'Approve task', priority: 'P1', plan: 'Proceed' } as const, 'awaiting approval'],
+    [{ type: 'llm_requesting', attempt: 1 } as const, 'model wait'],
+    [{ type: 'awaiting_task_approval', title: 'Approve task', priority: 'P1', plan: 'Proceed' } as const, 'needs approval'],
     [{ type: 'error', message: 'failed', error_kind: 'server_error' } as const, 'error'],
   ])('preserves the derived connected status for %j', (convState, label) => {
     setMobileViewport(true);
@@ -270,18 +270,23 @@ describe('ordinary compact conversation status', () => {
     expect(screen.getAllByText('ready')).toHaveLength(1);
   });
 
-  it('keeps long ordinary reconnect status bounded with actions visible', () => {
+  it('keeps the reconnect label short and discloses the frozen activity in the drawer', () => {
     setMobileViewport(true);
     const { container } = renderStateBar({
       connectionState: 'reconnecting',
       connectionAttempt: 12,
       convState: { type: 'llm_requesting', attempt: 1 },
+      phaseStateUpdatedAt: Date.now() - 12_000,
     });
 
     const status = container.querySelector('.statebar-mobile-status');
     expect(status).not.toHaveClass('statebar-mobile-status--transport');
-    expect(status).toHaveTextContent('reconnecting (12)');
-    expect(document.querySelector('.statebar-chevron')).toBeVisible();
+    expect(status).toHaveTextContent(/^reconnecting$/);
+    expect(status?.querySelector('.state-text__elapsed')).toBeNull();
+    fireEvent.click(document.querySelector('.statebar-chevron')!);
+    expect(screen.getByRole('region', { name: 'Runtime and context' })).toHaveTextContent(
+      /reconnecting \(12\).*last: awaiting LLM response 1\ds/,
+    );
   });
 
   it('preserves the ordinary disconnected status', () => {
@@ -1757,17 +1762,17 @@ describe('StateBar working-phase indicators', () => {
       },
     });
 
-    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
+    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('model wait');
     act(() => vi.advanceTimersByTime(36_000));
     const degraded = document.querySelector('.statebar-mobile-status .state-text');
     expect(degraded).toBeVisible();
-    expect(degraded).toHaveTextContent(/no signal from server for 36s/i);
+    expect(degraded).toHaveTextContent(/no signal 36s/i);
     expect(degraded!.querySelector('.state-text__elapsed')).toBeVisible();
     expect(document.querySelector('.statebar-mobile-status .dot')).toHaveClass('degraded');
 
     lastEventRef.current = Date.now();
     act(() => vi.advanceTimersByTime(1_000));
-    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
+    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('model wait');
     expect(statusText()).not.toMatch(/no signal from server/i);
   });
 

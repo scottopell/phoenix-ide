@@ -871,6 +871,18 @@
     max-width: 48vw;
   }
 
+  .statebar-mobile-collapsed .statebar-mobile-status {
+    max-width: none;
+  }
+
+  .statebar-mobile-collapsed .state-text__reason {
+    max-width: 90px;
+  }
+
+  .statebar-mobile-collapsed .state-text__elapsed {
+    min-width: 50px;
+  }
+
   .statebar-mobile-status .state-text,
   .statebar-mobile-runtime .state-text {
     font-size: 12px;
@@ -898,6 +910,10 @@
       display: none;
     }
 
+    .statebar-mobile-metrics .statebar-reminder--glyph > span {
+      display: none;
+    }
+
     .statebar-mobile-primary--coordinator .statebar-mobile-slug {
       flex: 0 0 auto;
       max-width: 30%;
@@ -909,31 +925,24 @@
     }
   }
 
-  /* Below this width the wake time truncates, after the title and the state
-     reason, rather than pushing the row past the screen edge. */
   @media (width < 390px) {
     .statebar-mobile-slug {
       min-width: 28px;
     }
+  }
+
+  @media (width <= 360px) {
+    .statebar-mobile-primary {
+      gap: 4px;
+      padding-inline: 6px;
+    }
 
     .statebar-mobile-status {
-      flex-shrink: 10000;
+      gap: 4px;
     }
 
-    .statebar-mobile-metrics {
-      flex-shrink: 1;
-    }
-
-    .statebar-mobile-metrics .statebar-reminder--glyph:has(> span) {
-      flex-shrink: 1;
-      min-width: 28px;
-      overflow: hidden;
-    }
-
-    .statebar-mobile-metrics .statebar-reminder--glyph > span {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
+    .statebar-mobile-slug {
+      min-width: 12px;
     }
   }
 

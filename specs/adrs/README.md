@@ -80,6 +80,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [354](354_retire-terminal-command-suggestion.md) | Retire terminal command suggestion | Accepted | REQ-CSUG-001–008, REQ-API-013, REQ-AUTH-006/009/011, REQ-TERM-002, REQ-TPANEL-009/010, REQ-TMUX-015 |
 | [355](355_the-wake-badge-follows-reminder-acceptance.md) | The wake badge follows reminder acceptance | Accepted | REQ-REM-008, REQ-CONV-007 |
 | [356](356_ember-keeps-one-compact-status-row.md) | Ember keeps one compact status row | Accepted; partially supersedes ADR-355 | REQ-REM-008, REQ-CONV-007 |
+| [357](357_compact-status-labels-use-a-width-budget.md) | Compact status labels use a width budget | Accepted | REQ-CONV-007, REQ-WPV-003/005/007, REQ-REM-008 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |

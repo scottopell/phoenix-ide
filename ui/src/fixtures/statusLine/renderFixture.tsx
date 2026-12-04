@@ -75,7 +75,7 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
     const settle = () => {
       if (!document.querySelector('.statebar-reminder, .statebar-mobile-section--reminders')) return;
       // The frozen snapshot reaches the DOM on the render after the connection drops.
-      if (scenario === 'reconnecting' && !document.querySelector('.state-text__elapsed')) return;
+      if (scenario === 'reconnecting' && !document.querySelector('.state-text[title*="last:"]')) return;
       observer.disconnect();
       document.documentElement.dataset['statusLineFixtureReady'] = scenario;
     };

@@ -132,10 +132,11 @@ value LastKnownActivity {
     retry:                 llm_retry/RetryContext?
 }
 
--- The fully-composed text + visual treatment shown in the StateBar.
+-- The detailed text and visual treatment shown in the StateBar.
+-- REQ-WPV-003 and REQ-WPV-005 govern compact disclosure of these same facts.
 -- Produced by the derivation rules below from the entity inputs.
 value DisplayedActivity {
-    text:        String      -- the user-visible string
+    text:        String      -- the detailed activity string
     dot_class:   DotClass    -- visual treatment of the state dot
     has_timer:   Boolean     -- whether `text` contains a live elapsed
                              -- counter that should re-render each second

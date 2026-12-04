@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatGitShaForDisplay, getStateDescription, parseConversationState, isAgentWorking } from './utils';
+import { COMPACT_STATE_LABEL_MAX_CHARS, formatGitShaForDisplay, getCompactStateDescription, getStateDescription, parseConversationState, isAgentWorking } from './utils';
 import { isTerminalConversationState } from './api';
 import type { ConvStateKind } from './generated/ConvStateKind';
 
@@ -75,6 +75,7 @@ describe('every state the server sends', () => {
     const state = parseConversationState({ type, ...fields });
     expect(state.type).toBe(type);
     expect(getStateDescription(state)).not.toBe('');
+    expect(getCompactStateDescription(state).length).toBeLessThanOrEqual(COMPACT_STATE_LABEL_MAX_CHARS);
   });
 
   it('treats an ended sub-agent as ended, and keeps why it failed', () => {
