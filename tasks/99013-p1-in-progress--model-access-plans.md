@@ -561,3 +561,22 @@ Unknown fields are rejected everywhere (`deny_unknown_fields`).
 - Per-plan usage aggregates on the Usage overview (this task records and shows per-turn plan only).
 - An optional `connection` in TOML candidates meaning "use the routing default".
 - Persisting listings to disk across restarts.
+
+## Reviewer confirmations and required edge cases
+
+Decisions 1–5 are confirmed as recommended. These edge cases must be implemented and tested:
+
+1. **Switching back to the default plan on the same model.** On `upgrade-model` the UI always
+   sends `access_plan` whenever the selected plan differs from the conversation's current plan
+   (omission only applies to *create*, where it means "routing default"). Test
+   `(model, default) -> (model, alt) -> (model, default)` in both UI and API tests.
+2. **Capacity-conflict replan on a same-model plan switch.** `upgrade_conversation_model` runs
+   `replan_continuation_failure` when the model *or* the access plan changed (e.g. Codex 272K
+   context -> direct 1M context).
+3. **Listings that prefix IDs with `models/`.** Google's OpenAI-compatible `/v1beta/openai/models`
+   returns IDs like `models/gemini-4-neon`. Matching strips a leading `models/` from listed IDs
+   before comparing, so the home `[access.google]` example filters accurately instead of hitting
+   the unhelpful-listing fallback. Mock-server unit test required.
+4. **ADR-301 direct-Google tool-result images.** Direct-Google detection
+   (`generativelanguage.googleapis.com` host) must still recognise an `[access.google]` plan's
+   endpoint and deliver tool-result images per ADR-301. Test it through a declared plan.
