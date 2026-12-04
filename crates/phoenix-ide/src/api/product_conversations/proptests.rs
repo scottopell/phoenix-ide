@@ -321,15 +321,25 @@ fn list_json(list: &crate::api::types::ProductConversationListResponse) -> serde
     serde_json::to_value(list).unwrap()
 }
 
-async fn connect(state: &AppState) -> (ListStream, serde_json::Value) {
+struct Connected {
+    stream: ListStream,
+    latest: serde_json::Value,
+    sequence_id: i64,
+}
+
+async fn connect(state: &AppState) -> Connected {
     let changes = crate::db::list_write::subscribe();
     let mut stream: ListStream = Box::pin(
         list_snapshots(state.clone(), ListLifecycle::All, changes)
             .await
             .unwrap(),
     );
-    let first = list_json(&stream.next().await.unwrap().list);
-    (stream, first)
+    let first = stream.next().await.unwrap();
+    Connected {
+        stream,
+        latest: list_json(&first.list),
+        sequence_id: first.sequence_id,
+    }
 }
 
 /// Each step with whether the streams are checked after it. Unchecked steps
@@ -362,26 +372,37 @@ async fn run(steps: Vec<(Step, bool)>) {
                 .unwrap(),
         );
         if matches!(applied, Applied::RolledBack) && !unchecked {
-            let (first, _) = &mut streams[0];
-            let quiet = tokio::time::timeout(super::LIST_CHANGE_SETTLE * 10, first.next()).await;
+            let quiet =
+                tokio::time::timeout(super::LIST_CHANGE_SETTLE * 10, streams[0].stream.next())
+                    .await;
             assert!(
                 quiet.is_err(),
                 "a rolled-back write sent a list after {step:?}"
             );
-            for (stream, _) in &mut streams[1..] {
+            for connected in &mut streams[1..] {
                 assert!(
-                    stream.next().now_or_never().is_none(),
+                    connected.stream.next().now_or_never().is_none(),
                     "a rolled-back write sent a list after {step:?}"
                 );
             }
         }
-        for (index, (stream, latest)) in streams.iter_mut().enumerate() {
-            while *latest != expected {
-                let snapshot = tokio::time::timeout(Duration::from_secs(3), stream.next())
-                    .await
-                    .unwrap_or_else(|_| panic!("stream {index} got no fresh list after {step:?}"))
-                    .expect("the stream stays open");
-                *latest = list_json(&snapshot.list);
+        for (index, connected) in streams.iter_mut().enumerate() {
+            while connected.latest != expected {
+                let snapshot =
+                    tokio::time::timeout(Duration::from_secs(3), connected.stream.next())
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("stream {index} got no fresh list after {step:?}")
+                        })
+                        .expect("the stream stays open");
+                assert!(
+                    snapshot.sequence_id > connected.sequence_id,
+                    "stream {index} sent sequence {} after {}",
+                    snapshot.sequence_id,
+                    connected.sequence_id
+                );
+                connected.sequence_id = snapshot.sequence_id;
+                connected.latest = list_json(&snapshot.list);
             }
         }
         unchecked = false;

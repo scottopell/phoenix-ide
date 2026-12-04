@@ -436,7 +436,10 @@ pub(crate) async fn list_snapshots(
         loop {
             let latest = hub.borrow_and_update().clone();
             if let Some(latest) = latest {
-                if latest.snapshot.sequence_id >= sent.0 && latest.value != sent.1 {
+                // Strictly later: a list read at the count this stream's last
+                // list was stamped with may be older than it. A write that
+                // list lacks was counted later, so a later read covers it.
+                if latest.snapshot.sequence_id > sent.0 && latest.value != sent.1 {
                     sent = (latest.snapshot.sequence_id, latest.value.clone());
                     return Some((latest.snapshot.clone(), (hub, sent)));
                 }
@@ -4275,6 +4278,58 @@ mod tests {
             .map(str::to_string)
             .collect();
         assert_eq!(read, covered);
+    }
+
+    /// A stream's first list can be newer than the shared reader's last one
+    /// at the same count (a write that lands between taking the count and
+    /// reading the list); the stream does not then send the older list.
+    #[tokio::test]
+    async fn list_stream_never_sends_an_older_list_at_its_own_count() {
+        use futures::FutureExt as _;
+        use futures::StreamExt as _;
+        let (state, _) = list_stream_fixture("counted").await;
+        let mut first = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        first.next().await.unwrap();
+        // A counted write, so the shared reader holds a list at that count.
+        state
+            .db
+            .create_conversation("second", "second", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let cached = first.next().await.unwrap();
+        // A write the count does not yet show, as if it landed between the
+        // next stream taking its count and reading the list.
+        sqlx::query("UPDATE conversations SET title = 'newer' WHERE id = 'counted'")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let mut joined = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        let fresh = joined.next().await.unwrap();
+        assert_eq!(fresh.sequence_id, cached.sequence_id);
+        assert_eq!(
+            list_row_json(&fresh, "counted").unwrap()["canonical_root"]["title"],
+            "newer"
+        );
+        assert!(
+            joined.next().now_or_never().is_none(),
+            "the older list at the same count must not follow the fresh one"
+        );
     }
 
     /// A stream that connects between two writes the shared reader has not
