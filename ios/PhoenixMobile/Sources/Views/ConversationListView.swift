@@ -167,7 +167,6 @@ struct ConversationListView: View {
             }
             .task {
                 consumePendingNavigation()
-                await model.refreshList()
             }
             .onChange(of: model.pendingOpenConversationId) {
                 consumePendingNavigation()

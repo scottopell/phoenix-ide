@@ -368,8 +368,6 @@ struct NewConversationView: View {
                 NewChatDraft.clear(server: model.serverURLString)
                 model.pendingOpenConversationId = row
                 dismiss()
-                // Not in this task: it ends with the sheet, and with what it waited for.
-                Task { await model.refreshList() }
                 return
             }
             guard creation.state.isWaiting else { return }

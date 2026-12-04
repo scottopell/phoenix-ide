@@ -61,7 +61,7 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertGreaterThan(
             server.listRequests, before,
             """
-            reconciliation never fetched the list; online \(model.connectivity.isOnline), \
+            the list stream never sent the list; online \(model.connectivity.isOnline), \
             events task \(model.aggregateEventStreamOwnedForTesting), \
             reconciling \(model.aggregateReconciliationId != nil), \
             reconciliations started \(model.aggregateReconciliationStartsForTesting), client \(model.isConfigured), \
@@ -212,6 +212,19 @@ final class ReconciliationIdentityTests: XCTestCase {
         await reconcile(model, products: [("product-X", "Y", "X")])
     }
 
+    /// A list from the stream can be older than one read since: a conversation it
+    /// lacks is removed only once the server answers that it has none.
+    func testAConversationTheServerStillHasIsNotRemoved() async throws {
+        let model = makeModel()
+        await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
+        model.foregrounded()
+        try await queue("kept", in: model, row: "A")
+        server.existing = ["product-A"]
+        await reconcile(model, products: [("product-B", "B", "B")])
+        XCTAssertEqual(Outbox.storedContents(conversationId: "A"), .hasVisibleEntries)
+        XCTAssertFalse(model.deletedProductHistoryIds.contains("product-A"))
+    }
+
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
         let model = makeModel()
         await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
@@ -224,13 +237,20 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 }
 
-/// Answers the product list; every other request fails as unavailable.
+/// Answers the list stream with the product list, and closes it; a conversation
+/// that is not in `existing` as not found; every other request as unavailable.
 private final class StubServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "stub-server")
     private let lock = NSLock()
     private var storedProducts: [(id: String, row: String, root: String)] = []
     private var storedRequests = 0
+    private var storedExisting: Set<String> = []
+
+    var existing: Set<String> {
+        get { lock.withLock { storedExisting } }
+        set { lock.withLock { storedExisting = newValue } }
+    }
 
     var products: [(id: String, row: String, root: String)] {
         get { lock.withLock { storedProducts } }
@@ -270,17 +290,32 @@ private final class StubServer: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
             guard let self, let data else { return connection.cancel() }
             let line = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n")[0]
-            let isList = line.hasPrefix("GET /api/product-conversations HTTP")
-            let body = isList ? self.listBody() : "{}"
-            let status = isList ? "200 OK" : "503 Service Unavailable"
-            let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
-                + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            let isList = line.hasPrefix("GET /api/product-conversations/events HTTP")
+            let product = line.hasPrefix("GET /api/product-conversations/") && !isList
+                ? line.dropFirst("GET /api/product-conversations/".count).prefix { $0 != "?" && $0 != " " }
+                : nil
+            if let product {
+                let body = self.existing.contains(String(product)) ? Self.snapshot : "{}"
+                let status = self.existing.contains(String(product)) ? "200 OK" : "404 Not Found"
+                let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                return connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+            }
+            let response = isList
+                ? "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    + "event: product_conversations_snapshot\ndata: {\"sequence_id\":1,\"list\":\(self.listBody())}\n\n"
+                : "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                 if isList { self.lock.withLock { self.storedRequests += 1 } }
                 connection.cancel()
             })
         }
     }
+
+    private static let snapshot = #"{"product_conversation_id":"pc-1","close":null,"canonical_route":"/product-conversations/pc-1","requested_transcript_row_id":"latest-1","canonical_root":{"transcript_row_id":"root-1","slug":"root-1","title":"Root"},"ordinary_lifecycle":"open","latest_transcript_row_id":"latest-1","writable_transcript_row_id":"latest-1","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"Root","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[{"segment_ordinal":0,"transcript_row_id":"latest-1","slug":"root-1","title":"Root","messages":[],"handoff":null}],"before":null,"has_older":false}"#
 
     private func listBody() -> String {
         let rows = products.map { product in

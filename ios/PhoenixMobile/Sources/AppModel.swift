@@ -312,8 +312,12 @@ final class AppModel {
     private var apiGeneration = 0
     private var aggregateEventTask: Task<Void, Never>?
     private var aggregateEventTaskId: UUID?
-    private var aggregateReconciliationTask: Task<Bool, Never>?
+    /// The list being applied from the list stream.
     private(set) var aggregateReconciliationId: UUID?
+    /// How long a list stream attempt after a return, a move or a new client waits
+    /// for the list; each later attempt without one waits twice as long.
+    private var listStreamFirstDeadline: TimeInterval = 10
+    private static let listStreamMaximumDeadline: TimeInterval = 60
     /// Set while sessions may not deliver, until a list has been applied.
     private var deliveryAwaitsList = false
     #if DEBUG
@@ -376,8 +380,8 @@ final class AppModel {
         for session in sessions.values { session.replaceAPI(rebuiltAPI) }
         for session in drainSessions.values { session.replaceAPI(rebuiltAPI) }
         if isForeground {
+            holdDeliveryForList()
             startAggregateEventStream(api: rebuiltAPI, generation: apiGeneration)
-            startAggregateReconciliation()
         }
     }
 
@@ -474,21 +478,21 @@ final class AppModel {
         // Delivery waits for the list from now, not from when the stream's task first
         // runs: an open conversation reconnects in the same moment, and nothing of its
         // queue goes out before the list is read.
+        holdDeliveryForList()
+        api.abandonConnections()
+        startAggregateEventStream(api: api, generation: apiGeneration)
+    }
+
+    /// Until the list stream's next first list is applied (REQ-IOS-005).
+    private func holdDeliveryForList() {
         deliveryAwaitsList = true
         for session in sessions.values { session.suspendDeliveryForReconciliation() }
         for session in drainSessions.values { session.suspendDeliveryForReconciliation() }
-        api.abandonConnections()
-        startAggregateEventStream(
-            api: api,
-            generation: apiGeneration,
-            reconcileOnOpen: true)
     }
 
-    private func startAggregateEventStream(
-        api: PhoenixAPI,
-        generation: Int,
-        reconcileOnOpen: Bool = false
-    ) {
+    /// The list stream (REQ-IOS-005): each connection's first event is the list,
+    /// and each later one the list again once it has changed.
+    private func startAggregateEventStream(api: PhoenixAPI, generation: Int) {
         guard aggregateEventTask == nil else { return }
         let taskId = UUID()
         aggregateEventTaskId = taskId
@@ -500,77 +504,98 @@ final class AppModel {
                 }
             }
             var backoff = AggregateEventStreamBackoff()
-            var reconciliationRequired = reconcileOnOpen
-            var isFirstAttempt = true
+            var deadline = self?.listStreamFirstDeadline ?? 0
             while !Task.isCancelled {
                 guard let self, self.apiGeneration == generation, self.isForeground else { return }
                 if !self.connectivity.isOnline {
                     try? await Task.sleep(for: .seconds(30))
                     continue
                 }
-                var streamWasHealthy = false
-                do {
-                    // After a return or a move the list does not wait for the stream,
-                    // whose first byte can be as late as the server's keep-alive:
-                    // delivery waits for it. A stream that does not open is no reason
-                    // to start it over.
-                    let startsNow = isFirstAttempt && reconcileOnOpen
-                        || self.deliveryAwaitsList && self.aggregateReconciliationTask == nil
-                    isFirstAttempt = false
-                    let started = startsNow ? self.startAggregateReconciliation() : nil
-                    let bytes = try await api.openProductConversationEventStream()
-                    defer { bytes.task.cancel() }
-                    if Task.isCancelled { return }
-                    if reconciliationRequired {
-                        // A list that was asked for before this stream may lack what
-                        // came in between. It is let finish, and another one read.
-                        if started == nil { _ = await self.aggregateReconciliationTask?.value }
-                        // What runs now may be a successor's, started by a move or a return.
-                        if Task.isCancelled { return }
-                        guard let reconciliation = started ?? self.startAggregateReconciliation(),
-                              await reconciliation.value
-                        else { throw AggregateReconciliationIncomplete() }
-                        if Task.isCancelled { return }
-                        reconciliationRequired = false
-                    }
-                    var parser = SSEParser()
-                    var previousByteWasNewline = false
-                    for try await byte in bytes {
-                        if Task.isCancelled { return }
-                        if byte == 0x0A {
-                            if previousByteWasNewline {
-                                streamWasHealthy = true
-                            }
-                            previousByteWasNewline = true
-                        } else if byte != 0x0D {
-                            previousByteWasNewline = false
-                        }
-                        if let frame = parser.consume(byte) {
-                            if let deletion = ProductConversationDeletionEvent.decode(frame: frame) {
-                                await self.handleAggregateHardDeleted(
-                                    deletion,
-                                    generation: generation)
-                            }
-                        }
-                    }
-                    reconciliationRequired = true
-                } catch let error as APIError where error.isPermanentStreamAuthenticationFailure {
+                let (listArrived, failure) = await self.readListStream(
+                    api: api, generation: generation, within: deadline)
+                if Task.isCancelled { return }
+                if !listArrived, let failure { self.listStore.recordListFailure(failure) }
+                switch failure {
+                case let error as APIError where error.isPermanentStreamAuthenticationFailure:
                     return
-                } catch is CancellationError {
+                case let error as APIError where !error.isRetryableAggregateReconciliationFailure:
                     return
-                } catch let error as APIError {
-                    guard error.isRetryableAggregateReconciliationFailure else { return }
-                    reconciliationRequired = true
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    reconciliationRequired = true
+                default:
+                    break
+                }
+                if listArrived {
+                    deadline = self.listStreamFirstDeadline
+                } else {
+                    deadline = min(deadline * 2, Self.listStreamMaximumDeadline)
                 }
                 let retryDelay = backoff.delayAfterDisconnect(
-                    streamWasHealthy: streamWasHealthy,
+                    streamWasHealthy: listArrived,
                     jitterFraction: Double.random(in: 0...1))
                 try? await Task.sleep(for: .seconds(retryDelay))
             }
         }
+    }
+
+    /// One connection of the list stream. `URLSession.bytes` returns with the first
+    /// byte of the body, which is the list's: the attempt ends if none has come
+    /// within `deadline`.
+    private func readListStream(
+        api: PhoenixAPI,
+        generation: Int,
+        within deadline: TimeInterval
+    ) async -> (listArrived: Bool, failure: Error?) {
+        var listArrived = false
+        do {
+            let bytes = try await api.openProductConversationEventStream(within: deadline)
+            defer { bytes.task.cancel() }
+            var parser = SSEParser()
+            var lastSequence: Int64?
+            for try await byte in bytes {
+                if Task.isCancelled { return (listArrived, CancellationError()) }
+                guard let frame = parser.consume(byte) else { continue }
+                if let deletion = ProductConversationDeletionEvent.decode(frame: frame) {
+                    await handleAggregateHardDeleted(deletion, generation: generation)
+                    continue
+                }
+                guard let snapshot = ProductConversationsSnapshotEvent.decode(frame: frame) else {
+                    continue
+                }
+                if let lastSequence, snapshot.sequence_id <= lastSequence { continue }
+                let isFirst = lastSequence == nil
+                lastSequence = snapshot.sequence_id
+                if isFirst { listArrived = true }
+                guard await applyStreamList(
+                    api.conversationListPage(snapshot.list),
+                    generation: generation,
+                    isFirst: isFirst)
+                else { return (listArrived, AggregateReconciliationIncomplete()) }
+            }
+            // Closed before its list: as unanswered as a refused one.
+            return (listArrived, listArrived ? nil : APIError.transport(underlying: URLError(.networkConnectionLost)))
+        } catch {
+            return (listArrived, error)
+        }
+    }
+
+    /// A connection's first list is reconciled with what is kept here, and
+    /// delivery waits for it; a later one is applied as it comes.
+    private func applyStreamList(
+        _ page: PhoenixAPI.ConversationListPage,
+        generation: Int,
+        isFirst: Bool
+    ) async -> Bool {
+        guard apiGeneration == generation, isForeground else { return false }
+        if isFirst { holdDeliveryForList() }
+        let id = UUID()
+        aggregateReconciliationId = id
+        #if DEBUG
+        aggregateReconciliationStartsForTesting += 1
+        #endif
+        let reconciled = await reconcileList(page, reconciliationId: id, resumingDelivery: isFirst)
+        guard aggregateReconciliationId == id else { return false }
+        aggregateReconciliationId = nil
+        if reconciled, isFirst { deliveryAwaitsList = false }
+        return reconciled
     }
 
     private func handleAggregateHardDeleted(
@@ -1572,6 +1597,14 @@ final class AppModel {
         rebuildAPI()
     }
 
+    func drainSessionForTesting(_ conversationId: String) -> ConversationSession? {
+        drainSessions[conversationId]
+    }
+
+    func setListStreamFirstDeadlineForTesting(_ deadline: TimeInterval) {
+        listStreamFirstDeadline = deadline
+    }
+
     var aggregateEventStreamOwnedForTesting: Bool {
         aggregateEventTask != nil
     }
@@ -1750,13 +1783,11 @@ final class AppModel {
         isForeground = true
         if let api {
             if returned {
+                holdDeliveryForList()
                 api.abandonConnections()
                 for session in sessions.values { session.resumeReading() }
             }
-            startAggregateEventStream(
-                api: api,
-                generation: apiGeneration,
-                reconcileOnOpen: true)
+            startAggregateEventStream(api: api, generation: apiGeneration)
         }
     }
 
@@ -1831,65 +1862,8 @@ final class AppModel {
         return locallyOwned.subtracting(authoritativeIds).subtracting(preservedIds)
     }
 
-    @discardableResult
-    private func startAggregateReconciliation() -> Task<Bool, Never>? {
-        guard isForeground, connectivity.isOnline, api != nil else { return nil }
-        aggregateReconciliationTask?.cancel()
-        #if DEBUG
-        aggregateReconciliationStartsForTesting += 1
-        #endif
-        deliveryAwaitsList = true
-        for session in sessions.values { session.suspendDeliveryForReconciliation() }
-        for session in drainSessions.values { session.suspendDeliveryForReconciliation() }
-        let id = UUID()
-        aggregateReconciliationId = id
-        let task = Task { [weak self] in
-            guard let self else { return false }
-            let reconciled = await self.reconcileListThenResumeAndDrain(reconciliationId: id)
-            guard self.aggregateReconciliationId == id else { return false }
-            self.aggregateReconciliationTask = nil
-            self.aggregateReconciliationId = nil
-            if reconciled { self.deliveryAwaitsList = false }
-            if reconciled, let api = self.api, self.isForeground, self.connectivity.isOnline {
-                self.startAggregateEventStream(api: api, generation: self.apiGeneration)
-            }
-            return reconciled
-        }
-        aggregateReconciliationTask = task
-        return task
-    }
-
     private func cancelAggregateReconciliation() {
-        aggregateReconciliationTask?.cancel()
-        aggregateReconciliationTask = nil
         aggregateReconciliationId = nil
-    }
-
-    static func fetchApplicableAggregateList(
-        attempt: () async throws -> [Conversation]?,
-        canContinue: () -> Bool,
-        waitBeforeRetry: () async throws -> Void
-    ) async -> [Conversation]? {
-        while canContinue(), !Task.isCancelled {
-            do {
-                if let fresh = try await attempt() {
-                    guard canContinue(), !Task.isCancelled else { return nil }
-                    return fresh
-                }
-            } catch is CancellationError {
-                return nil
-            } catch let error as APIError where !error.isRetryableAggregateReconciliationFailure {
-                return nil
-            } catch {
-                guard canContinue(), !Task.isCancelled else { return nil }
-            }
-            do {
-                try await waitBeforeRetry()
-            } catch {
-                return nil
-            }
-        }
-        return nil
     }
 
     private func applyAggregateListForReconciliation(
@@ -1919,7 +1893,8 @@ final class AppModel {
             fresh,
             preserving: provisioningShells,
             annotations: page,
-            startedAt: token)
+            startedAt: token,
+            supersedingRefresh: true)
     }
 
     private func seedForegroundAttention() {
@@ -1929,37 +1904,27 @@ final class AppModel {
             preservingAggregateIds: rememberedCoordinatorAggregateIds())
     }
 
-    private func reconcileListThenResumeAndDrain(reconciliationId: UUID) async -> Bool {
+    private func reconcileList(
+        _ page: PhoenixAPI.ConversationListPage,
+        reconciliationId: UUID,
+        resumingDelivery: Bool
+    ) async -> Bool {
         guard let api, connectivity.isOnline, isForeground else { return false }
         let startedGeneration = apiGeneration
-        let locallyOwned = locallyOwnedOrdinaryAggregates()
-        var retryDelay = 1.0
-        guard let fresh = await Self.fetchApplicableAggregateList(
-            attempt: { [weak self] in
-                guard let self else { return nil }
-                let token = self.listStore.externalRefreshToken()
-                let page = try await api.listConversationPage()
-                let fresh = page.conversations
-                guard await self.applyAggregateListForReconciliation(
-                    fresh,
-                    annotations: page,
-                    startedAt: token,
-                    startedGeneration: startedGeneration,
-                    reconciliationId: reconciliationId)
-                else { return nil }
-                return fresh
-            },
-            canContinue: { [weak self] in
-                guard let self else { return false }
-                return self.aggregateReconciliationId == reconciliationId
-                    && self.apiGeneration == startedGeneration
-                    && self.connectivity.isOnline
-                    && self.isForeground
-            },
-            waitBeforeRetry: {
-                try await Task.sleep(for: .seconds(retryDelay))
-                retryDelay = min(retryDelay * 2, 30)
-            })
+        let fresh = page.conversations
+        // Between a connection's lists, only a row that leaves the list can have
+        // local data to remove; reading what is kept on disk waits for one.
+        let freshIds = Set(fresh.map(\.aggregateIdentity))
+        let leavesList = listStore.conversations.contains { row in
+            row.serverIdentity.map { !freshIds.contains($0) } ?? false
+        }
+        let locallyOwned = resumingDelivery || leavesList ? locallyOwnedOrdinaryAggregates() : [:]
+        guard await applyAggregateListForReconciliation(
+            fresh,
+            annotations: page,
+            startedAt: listStore.externalRefreshToken(),
+            startedGeneration: startedGeneration,
+            reconciliationId: reconciliationId)
         else { return false }
 
         let removed = Self.removedAggregateIds(
@@ -1969,8 +1934,18 @@ final class AppModel {
                 ConversationState.parse(row.state).isProvisioningCreationShell
                     ? row.aggregateIdentity : nil
             }))
-        let surviving = rowsInSurvivingAggregates(fresh)
+        let surviving = removed.isEmpty ? [] : rowsInSurvivingAggregates(fresh)
         for aggregateId in removed.sorted() where !surviving.contains(aggregateId) {
+            // A list from the stream can be older than one read over HTTP since; only
+            // the server's own answer that it has no such conversation removes it.
+            do {
+                _ = try await api.getProductConversation(reference: aggregateId, messageLimit: 1)
+                continue
+            } catch let error as APIError where error.isNotFound {
+            } catch {
+                return false
+            }
+            guard apiGeneration == startedGeneration, !Task.isCancelled else { return false }
             guard await removeProductHistoryLocally(
                 productConversationId: aggregateId,
                 transcriptIds: locallyOwned[aggregateId] ?? [],
@@ -1989,10 +1964,9 @@ final class AppModel {
               apiGeneration == startedGeneration
         else { return false }
         seedForegroundAttention()
-        if isForeground {
-            for session in sessions.values { session.resyncAfterForeground() }
-            for session in drainSessions.values { session.resyncAfterForeground() }
-        }
+        guard resumingDelivery else { return true }
+        for session in sessions.values { session.resyncAfterForeground() }
+        for session in drainSessions.values { session.resyncAfterForeground() }
         drainPersistedOutboxes()
         return true
     }

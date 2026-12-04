@@ -20,6 +20,20 @@ struct ProductConversationDeletionEvent: Decodable, Equatable, Sendable {
     }
 }
 
+/// An event of the list stream: the whole list, and the count of list writes it
+/// reflects, which grows from one event of a connection to the next.
+struct ProductConversationsSnapshotEvent: Decodable, Sendable {
+    var sequence_id: Int64
+    var list: ProductConversationListResponse
+
+    static func decode(frame: SSEFrame) -> Self? {
+        guard frame.event == "product_conversations_snapshot",
+              let data = frame.data.data(using: .utf8)
+        else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
 /// Incremental SSE frame parser. Byte-based rather than line-convenience
 /// APIs because frame boundaries are *empty* lines, which line sequences
 /// tend to swallow.

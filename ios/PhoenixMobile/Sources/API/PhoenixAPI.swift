@@ -315,8 +315,13 @@ struct PhoenixAPI: Sendable {
     }
 
     func listConversationPage() async throws -> ConversationListPage {
-        let response = try await listProductConversations()
-        return ConversationListPage(
+        conversationListPage(try await listProductConversations())
+    }
+
+    func conversationListPage(
+        _ response: ProductConversationListResponse
+    ) -> ConversationListPage {
+        ConversationListPage(
             conversations: response.product_conversations.map(productConversationListRowToConversation),
             readStates: Dictionary(
                 response.product_conversations.map { ($0.product_conversation_id, $0.read_state) },
@@ -627,12 +632,6 @@ struct PhoenixAPI: Sendable {
 
     // MARK: - SSE
 
-    /// A server that has not answered by then is tried again on a new connection.
-    /// `URLSession.bytes` returns with the first byte of the body, not with the
-    /// headers: a conversation's stream starts with its snapshot, the events
-    /// stream with a keep-alive after 15 s.
-    static let eventStreamOpenDeadline: TimeInterval = 25
-
     /// Requests from now on use new connections: the network has changed, or may have
     /// while the app was suspended, and an idle connection does not notice.
     func abandonConnections() {
@@ -656,13 +655,17 @@ struct PhoenixAPI: Sendable {
         }
     }
 
-    func openProductConversationEventStream() async throws -> URLSession.AsyncBytes {
+    /// The list stream, whose first event is the list (REQ-IOS-005).
+    func openProductConversationEventStream(
+        within deadline: TimeInterval
+    ) async throws -> URLSession.AsyncBytes {
         var req = try request(path: "api/product-conversations/events")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 45
+        // Also the limit between bytes once it streams, so not below that one.
+        req.timeoutInterval = max(45, deadline)
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
-            (bytes, response) = try await openBytes(for: req, within: Self.eventStreamOpenDeadline)
+            (bytes, response) = try await openBytes(for: req, within: deadline)
         } catch {
             if hasCertificatePinMismatch { throw APIError.certificatePinMismatch }
             throw APIError.transport(underlying: error)

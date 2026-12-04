@@ -18,3 +18,7 @@ Use the pattern the per-conversation stream already uses (`stream_conversation`:
 - REQ-IOS-005 and the relevant web spec state the snapshot-first contract.
 
 Order: after the iOS annotations chain (42003 b, 42005). Server PR first, then one client PR each.
+
+## Outcome
+
+Server: #1394 (list first), #1398 (list again on change), #1406 (`attention`). Web: #1404. iOS: each list stream connection's first event is the list, applied with the reconciliation that the separate list read used to feed; delivery waits for it after a launch, a return or a move. Later lists are applied as they come, and one whose sequence is not above the last applied on its connection is ignored. An attempt that brings no list within its deadline (10 s, doubling to 60 s) ends and another starts. Pull to refresh and the close flow still read the list over HTTP.
