@@ -113,6 +113,16 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertFalse(server.log.contains("GET /api/product-conversations"), "\(server.timeline)")
     }
 
+    /// A failure that ends the stream for good is still shown with the list.
+    func testAListStreamRefusedForGoodReportsWhy() async throws {
+        server.eventsFailStatus = "401 Unauthorized"
+        server.eventsFail = true
+        model.startAggregateEventStreamForTesting()
+        await eventually("reported") { self.model.listStore.lastError != nil }
+        await eventually("ended") { !self.model.aggregateEventStreamOwnedForTesting }
+        XCTAssertEqual(server.count("/events"), 1, "\(server.timeline)")
+    }
+
     /// A list that has not come in time ends the attempt.
     func testAListThatIsLateEndsTheAttempt() async throws {
         let session = try await open()
@@ -140,6 +150,42 @@ final class ForegroundReconnectTests: XCTestCase {
         server.push(sequence: 2, title: "renamed")
         await eventually("renamed") { self.model.listStore.conversations.map(\.title) == ["renamed"] }
         XCTAssertEqual(server.count("/events"), 1, "\(server.timeline)")
+    }
+
+    /// A list read over HTTP that a stream list overtakes neither holds that list
+    /// back nor replaces it.
+    func testAListReadThatAStreamListOvertakesIsDropped() async throws {
+        _ = try await open()
+        model.startAggregateEventStreamForTesting()
+        await eventually("listed") { self.model.listStore.conversations.map(\.title) == ["X"] }
+        server.holdsHTTPList = true
+        let refresh = Task { await self.model.refreshList() }
+        await eventually("read") { self.server.log.contains("GET /api/product-conversations") }
+        server.push(sequence: 2, title: "renamed")
+        await eventually("renamed", within: 5) {
+            self.model.listStore.conversations.map(\.title) == ["renamed"]
+        }
+        server.holdsHTTPList = false
+        await refresh.value
+        XCTAssertEqual(model.listStore.conversations.map(\.title), ["renamed"])
+        XCTAssertEqual(server.count("/events"), 1, "\(server.timeline)")
+    }
+
+    /// Queued messages of a conversation that is not open wait for the list again
+    /// after a return, as an open one's do.
+    func testAReturnHoldsDeliveryOfAConversationThatIsNotOpen() async throws {
+        let outbox = Outbox(conversationId: "Y")
+        _ = await outbox.enqueue(text: "queued")
+        model.startAggregateEventStreamForTesting()
+        await eventually("sent") { self.server.count("/chat") > 0 }
+        let drain = try XCTUnwrap(model.drainSessionForTesting("Y"))
+        XCTAssertTrue(drain.isDeliveryAllowedForTesting)
+        model.backgrounded()
+        server.holdsList = true
+        model.foregrounded()
+        XCTAssertFalse(drain.isDeliveryAllowedForTesting)
+        server.holdsList = false
+        await eventually("allowed again") { drain.isDeliveryAllowedForTesting }
     }
 
     /// The attempt that waited for its list is left, and the move's list lets
@@ -364,9 +410,13 @@ private final class StreamServer: @unchecked Sendable {
     private var storedHoldsList = false
     private var heldLists: [NWConnection] = []
     private var listStreams: [NWConnection] = []
+    private var title = "X"
+    private var storedHoldsHTTPList = false
+    private var heldReads: [(NWConnection, String)] = []
     private var storedStalls = 0
     private var storedDelay = 0.0
     private var storedEventsFail = false
+    private var storedEventsFailStatus = "503 Service Unavailable"
     private var storedListStatus = "200 OK"
 
     var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
@@ -387,6 +437,11 @@ private final class StreamServer: @unchecked Sendable {
     var eventsFail: Bool {
         get { lock.withLock { storedEventsFail } }
         set { lock.withLock { storedEventsFail = newValue } }
+    }
+
+    var eventsFailStatus: String {
+        get { lock.withLock { storedEventsFailStatus } }
+        set { lock.withLock { storedEventsFailStatus = newValue } }
     }
 
     var snapshotDelay: Double {
@@ -411,10 +466,27 @@ private final class StreamServer: @unchecked Sendable {
         }
     }
 
-    /// Sends the list again on each open list stream.
+    /// Renames the conversation, and sends the list again on each open list stream.
     func push(sequence: Int, title: String) {
-        let streams = lock.withLock { listStreams }
+        let streams = lock.withLock {
+            self.title = title
+            return listStreams
+        }
         for connection in streams { send(connection, snapshot(sequence: sequence, title: title)) }
+    }
+
+    /// Holds the answers to `GET /api/product-conversations`, each with the list as
+    /// it was when asked for.
+    var holdsHTTPList: Bool {
+        get { lock.withLock { storedHoldsHTTPList } }
+        set {
+            let held: [(NWConnection, String)] = lock.withLock {
+                storedHoldsHTTPList = newValue
+                defer { if !newValue { heldReads = [] } }
+                return newValue ? [] : heldReads
+            }
+            for (connection, body) in held { answer(connection, body) }
+        }
     }
 
     private init() throws { listener = try loopbackListener() }
@@ -455,17 +527,20 @@ private final class StreamServer: @unchecked Sendable {
         }
     }
 
-    private func list(title: String = "X") -> String {
+    private func list(title: String) -> String {
         #"{"product_conversations":[{"product_conversation_id":"product-X","canonical_route":"/product-conversations/product-X","canonical_root":{"transcript_row_id":"X","slug":null,"title":"\#(title)"},"latest_transcript_row_id":"X","updated_at":"2026-01-01T00:00:00Z","lifecycle":{"state":"open","close_action":{"availability":"available"}},"presentation":{"kind":"state","display_name":"X","presentation_mode":"idle"},"read_state":{"state":"read"},"cached_pr":null}],"coordinator":null}"#
     }
 
-    private func snapshot(sequence: Int, title: String = "X") -> String {
+    private func snapshot(sequence: Int, title: String) -> String {
         "event: product_conversations_snapshot\ndata: {\"sequence_id\":\(sequence),\"list\":\(list(title: title))}\n\n"
     }
 
     private func openListStream(_ connection: NWConnection) {
-        lock.withLock { listStreams.append(connection) }
-        send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + snapshot(sequence: 1))
+        let title = lock.withLock {
+            listStreams.append(connection)
+            return self.title
+        }
+        send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + snapshot(sequence: 1, title: title))
     }
 
     private func route(_ connection: NWConnection, _ request: String) {
@@ -474,7 +549,7 @@ private final class StreamServer: @unchecked Sendable {
             storedTimes.append(Date().timeIntervalSince(started))
         }
         if request.hasSuffix("/api/product-conversations/events") {
-            if eventsFail { return answer(connection, "{}", "503 Service Unavailable") }
+            if eventsFail { return answer(connection, "{}", eventsFailStatus) }
             let held: Bool = lock.withLock {
                 if storedHoldsList { heldLists.append(connection) }
                 return storedHoldsList
@@ -490,7 +565,12 @@ private final class StreamServer: @unchecked Sendable {
             let delay = snapshotDelay
             queue.asyncAfter(deadline: .now() + delay) { self.send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: init\ndata: \(start)\n\n") }
         } else if request == "GET /api/product-conversations" {
-            answer(connection, list(), listStatus)
+            let (body, held): (String, Bool) = lock.withLock {
+                let body = list(title: title)
+                if storedHoldsHTTPList { heldReads.append((connection, body)) }
+                return (body, storedHoldsHTTPList)
+            }
+            if !held { answer(connection, body, listStatus) }
         } else if request.hasSuffix("/chat") {
             answer(connection, #"{"queued":true}"#)
         } else {

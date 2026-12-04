@@ -134,6 +134,21 @@ final class ConversationListStoreTests: XCTestCase {
         XCTAssertEqual(store.conversations.first?.title, "SSE update")
     }
 
+    @MainActor
+    func testAListReadBeforeAnAppliedListCannotReplaceIt() throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-list-tests-\(UUID().uuidString)")
+        let store = ConversationListStore()
+        let token = store.externalRefreshToken()
+        XCTAssertTrue(store.applyExternal(
+            [try conversation(id: "one", title: "stream")],
+            startedAt: store.externalRefreshToken(),
+            supersedingRefresh: true))
+        XCTAssertFalse(store.applyExternal(
+            [try conversation(id: "one", title: "older read")], startedAt: token))
+        XCTAssertEqual(store.conversations.first?.title, "stream")
+    }
+
     /// An open conversation that is busy would otherwise keep every list out.
     @MainActor
     func testALiveUpdateOfAListedRowDoesNotMakeAListStale() throws {

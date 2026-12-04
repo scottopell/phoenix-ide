@@ -514,6 +514,7 @@ final class AppModel {
                 let (listArrived, failure) = await self.readListStream(
                     api: api, generation: generation, within: deadline)
                 if Task.isCancelled { return }
+                if !listArrived, let failure { self.listStore.recordListFailure(failure) }
                 switch failure {
                 case let error as APIError where error.isPermanentStreamAuthenticationFailure:
                     return
@@ -526,7 +527,6 @@ final class AppModel {
                     deadline = self.listStreamFirstDeadline
                 } else {
                     deadline = min(deadline * 2, Self.listStreamMaximumDeadline)
-                    if let failure { self.listStore.recordListFailure(failure) }
                 }
                 let retryDelay = backoff.delayAfterDisconnect(
                     streamWasHealthy: listArrived,
@@ -1596,6 +1596,10 @@ final class AppModel {
         rebuildAPI()
     }
 
+    func drainSessionForTesting(_ conversationId: String) -> ConversationSession? {
+        drainSessions[conversationId]
+    }
+
     func setListStreamFirstDeadlineForTesting(_ deadline: TimeInterval) {
         listStreamFirstDeadline = deadline
     }
@@ -1888,7 +1892,8 @@ final class AppModel {
             fresh,
             preserving: provisioningShells,
             annotations: page,
-            startedAt: token)
+            startedAt: token,
+            supersedingRefresh: true)
     }
 
     private func seedForegroundAttention() {
@@ -1928,7 +1933,7 @@ final class AppModel {
                 ConversationState.parse(row.state).isProvisioningCreationShell
                     ? row.aggregateIdentity : nil
             }))
-        let surviving = rowsInSurvivingAggregates(fresh)
+        let surviving = removed.isEmpty ? [] : rowsInSurvivingAggregates(fresh)
         for aggregateId in removed.sorted() where !surviving.contains(aggregateId) {
             guard await removeProductHistoryLocally(
                 productConversationId: aggregateId,
