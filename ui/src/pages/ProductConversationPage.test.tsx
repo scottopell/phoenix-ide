@@ -42,6 +42,7 @@ import { ChainProvider } from '../chain';
 import { ApiResponseError, type ChainView, type Message, type ProductConversationHistorySnapshotView as ProductConversationSnapshotView } from '../api';
 import type { CoordinatorConversationSnapshotView } from '../generated/CoordinatorConversationSnapshotView';
 import type { ConversationHistorySegmentView } from '../generated/ConversationHistorySegmentView';
+import { productConversationStream } from '../conversation/productConversationStream';
 import type { ProductConversationHandoffView } from '../generated/ProductConversationHandoffView';
 import {
   notifyCloseSnapshotChanged,
@@ -519,6 +520,9 @@ function emitLatestProjection(overrides: Partial<Record<string, unknown>> = {}) 
 }
 
 beforeEach(() => {
+  // These tests are about the page; the list stream stays silent, so the
+  // page's own reads are all that runs.
+  productConversationStream.open = () => () => {};
   onHistoryLayoutCommit = null;
   conversationStore = new ConversationStore();
   actualHistory.enabled = false;

@@ -3,7 +3,7 @@ import { ConversationContext } from './ConversationContext';
 import { DraftContext } from './DraftContext';
 import type { ConversationStore } from './ConversationStore';
 import { api } from '../api';
-import type { Conversation, ProductConversationListResponse } from '../api';
+import type { Conversation } from '../api';
 import { cacheDB } from '../cache';
 import { clearLastViewer } from '../storage/lastViewerStorage';
 import { clearTerminalPaneStorage } from '../storage/terminalPaneStorage';
@@ -12,8 +12,8 @@ import {
   notifyProductConversationDeleted,
   notifyProductConversationListMayHaveChanged,
   notifyProductConversationSnapshotChanged,
-  notifyProductConversationsReconciled,
 } from '../notifications';
+import { subscribeProductConversationList } from './productConversationList';
 
 const POLL_INTERVAL_MS = 5000;
 /** Longest a poll reuses the archived rows it already holds. */
@@ -27,108 +27,6 @@ interface LoadedRows {
   /** When the archived answer arrived; null when a poll may not reuse it. */
   archivedAt: number | null;
 }
-const AGGREGATE_EVENT_RETRY_MAX_MS = 30_000;
-
-/**
- * The open conversations and the Coordinator. Asking for closed ones here would
- * list every conversation on each connect; a page showing a closed one rereads
- * itself instead, because it finds its identity absent.
- */
-function authoritativeIdentities(response: ProductConversationListResponse): ReadonlySet<string> {
-  const identities = new Set(response.product_conversations.map((row) => row.product_conversation_id));
-  if (response.coordinator) identities.add(response.coordinator.product_conversation_id);
-  return identities;
-}
-
-export function subscribeToAggregateDeletionEvents(): () => void {
-  let source: EventSource | null = null;
-  let retryTimer: number | null = null;
-  let retryDelayMs = 1_000;
-  let stopped = false;
-
-  const connect = () => {
-    if (stopped || !navigator.onLine || typeof EventSource === 'undefined') return;
-    const openedSource = new EventSource('/api/product-conversations/events');
-    source = openedSource;
-    openedSource.onopen = () => {
-      void api.listProductConversations()
-        .then((response) => {
-          if (stopped) return;
-          notifyProductConversationsReconciled(authoritativeIdentities(response));
-          notifyProductConversationListMayHaveChanged();
-        })
-        .catch(() => {
-          if (source !== openedSource) return;
-          openedSource.close();
-          source = null;
-          retryDelayMs = Math.min(retryDelayMs * 2, AGGREGATE_EVENT_RETRY_MAX_MS);
-          scheduleReconciliation();
-        });
-    };
-    openedSource.addEventListener('conversation_hard_deleted', (event) => {
-      retryDelayMs = 1_000;
-      let payload: unknown;
-      try {
-        payload = JSON.parse((event as MessageEvent<string>).data);
-      } catch {
-        return;
-      }
-      if (
-        typeof payload !== 'object' || payload === null
-        || typeof (payload as { conversation_id?: unknown }).conversation_id !== 'string'
-        || !Array.isArray((payload as { deleted_conversation_ids?: unknown }).deleted_conversation_ids)
-        || !(payload as { deleted_conversation_ids: unknown[] }).deleted_conversation_ids.every(
-          (id) => typeof id === 'string',
-        )
-      ) return;
-      const data = payload as { conversation_id: string; deleted_conversation_ids: string[] };
-      window.dispatchEvent(new CustomEvent('phoenix:conversation-hard-deleted', {
-        detail: {
-          conversationId: data.conversation_id,
-          deletedConversationIds: data.deleted_conversation_ids,
-        },
-      }));
-    });
-    openedSource.onerror = () => {
-      openedSource.close();
-      if (source !== openedSource) return;
-      source = null;
-      retryDelayMs = Math.min(retryDelayMs * 2, AGGREGATE_EVENT_RETRY_MAX_MS);
-      scheduleReconciliation();
-    };
-  };
-
-  const scheduleReconciliation = () => {
-    if (stopped || retryTimer !== null) return;
-    retryTimer = window.setTimeout(() => {
-      retryTimer = null;
-      void api.listProductConversations()
-        .then((response) => {
-          if (stopped) return;
-          notifyProductConversationsReconciled(authoritativeIdentities(response));
-          notifyProductConversationListMayHaveChanged();
-          connect();
-        })
-        .catch(() => {
-          retryDelayMs = Math.min(retryDelayMs * 2, AGGREGATE_EVENT_RETRY_MAX_MS);
-          scheduleReconciliation();
-        });
-    }, retryDelayMs);
-  };
-
-  const handleOnline = () => {
-    if (!stopped && source === null && retryTimer === null) scheduleReconciliation();
-  };
-  window.addEventListener('online', handleOnline);
-  connect();
-  return () => {
-    stopped = true;
-    source?.close();
-    if (retryTimer !== null) window.clearTimeout(retryTimer);
-    window.removeEventListener('online', handleOnline);
-  };
-}
-
 /**
  * Pure refresh implementation. Reconciles the store with the cache and
  * the server's `listConversations` / `listArchivedConversations`
@@ -346,7 +244,8 @@ export function useConversationsRefreshDriver(): void {
     return () => window.clearInterval(interval);
   }, []);
 
-  useEffect(() => subscribeToAggregateDeletionEvents(), []);
+  // The list stream sends the list on connect and on every change.
+  useEffect(() => subscribeProductConversationList(() => {}), []);
 
   // REQ-BED-032: hard-delete cascade. The per-conversation SSE channel
   // emits this after the row is gone server-side. Remove the atom

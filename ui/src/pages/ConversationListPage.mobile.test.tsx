@@ -3,7 +3,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProductConversationListRow } from '../api';
 import { api } from '../api';
-import { __testing, refreshProductConversationList } from '../conversation/productConversationList';
+import { __testing } from '../conversation/productConversationList';
 import { ConversationListPage } from './ConversationListPage';
 
 function deferred<T>() {
@@ -120,8 +120,8 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     await waitFor(() => expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('all'));
     pageMocks.isDesktop = true;
     rerender(page());
-    await act(async () => { await refreshProductConversationList(); });
-    expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('open');
+    // The list stream reconnects for open conversations only.
+    await waitFor(() => expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('open'));
   });
 
   it('does not claim to show closed conversations it never loaded', async () => {

@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ConflictError, api, type ProductConversationListRow } from '../api';
 import {
-  refreshProductConversationList,
   updateProductConversationRows,
 } from '../conversation/productConversationList';
 import {
@@ -127,7 +126,6 @@ export function useProductConversationActions(
       notifyProductConversationClosed(productId);
       setCloseTarget((current) => current?.product_conversation_id === productId ? null : current);
       onAfterMutate?.();
-      void refreshProductConversationList();
       notifyProductConversationListMayHaveChanged();
       notifyProductConversationSnapshotChanged(productId);
       setCloseErrorState((current) => current?.productId === productId ? null : current);
