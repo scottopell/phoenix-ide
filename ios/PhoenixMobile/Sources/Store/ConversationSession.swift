@@ -323,10 +323,11 @@ final class ConversationSession {
         resumeLiveTasks()
     }
 
+    /// Reading starts over at once; delivery waits for the app's list, which allows it
+    /// again (`resyncAfterForeground`).
     private func connectivityRestored() {
         guard !isHardDeleted else { return }
         restartReading()
-        drainOutbox()
     }
 
     private func connectivityLost() {
