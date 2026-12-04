@@ -123,6 +123,13 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertEqual(server.count("/events"), 1, "\(server.timeline)")
     }
 
+    /// A stream that ends before its list is reported as a list that failed.
+    func testAListStreamClosedBeforeItsListReportsIt() async throws {
+        server.eventsCloseEmpty = true
+        model.startAggregateEventStreamForTesting()
+        await eventually("reported") { self.model.listStore.lastError != nil }
+    }
+
     /// A list that has not come in time ends the attempt.
     func testAListThatIsLateEndsTheAttempt() async throws {
         let session = try await open()
@@ -416,6 +423,7 @@ private final class StreamServer: @unchecked Sendable {
     private var storedStalls = 0
     private var storedDelay = 0.0
     private var storedEventsFail = false
+    private var storedEventsCloseEmpty = false
     private var storedEventsFailStatus = "503 Service Unavailable"
     private var storedListStatus = "200 OK"
 
@@ -442,6 +450,11 @@ private final class StreamServer: @unchecked Sendable {
     var eventsFailStatus: String {
         get { lock.withLock { storedEventsFailStatus } }
         set { lock.withLock { storedEventsFailStatus = newValue } }
+    }
+
+    var eventsCloseEmpty: Bool {
+        get { lock.withLock { storedEventsCloseEmpty } }
+        set { lock.withLock { storedEventsCloseEmpty = newValue } }
     }
 
     var snapshotDelay: Double {
@@ -550,6 +563,11 @@ private final class StreamServer: @unchecked Sendable {
         }
         if request.hasSuffix("/api/product-conversations/events") {
             if eventsFail { return answer(connection, "{}", eventsFailStatus) }
+            if eventsCloseEmpty {
+                return send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: open\n\n") {
+                    connection.cancel()
+                }
+            }
             let held: Bool = lock.withLock {
                 if storedHoldsList { heldLists.append(connection) }
                 return storedHoldsList

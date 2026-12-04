@@ -570,7 +570,8 @@ final class AppModel {
                     isFirst: isFirst)
                 else { return (listArrived, AggregateReconciliationIncomplete()) }
             }
-            return (listArrived, nil)
+            // Closed before its list: as unanswered as a refused one.
+            return (listArrived, listArrived ? nil : APIError.transport(underlying: URLError(.networkConnectionLost)))
         } catch {
             return (listArrived, error)
         }
@@ -1935,6 +1936,16 @@ final class AppModel {
             }))
         let surviving = removed.isEmpty ? [] : rowsInSurvivingAggregates(fresh)
         for aggregateId in removed.sorted() where !surviving.contains(aggregateId) {
+            // A list from the stream can be older than one read over HTTP since; only
+            // the server's own answer that it has no such conversation removes it.
+            do {
+                _ = try await api.getProductConversation(reference: aggregateId, messageLimit: 1)
+                continue
+            } catch let error as APIError where error.isNotFound {
+            } catch {
+                return false
+            }
+            guard apiGeneration == startedGeneration, !Task.isCancelled else { return false }
             guard await removeProductHistoryLocally(
                 productConversationId: aggregateId,
                 transcriptIds: locallyOwned[aggregateId] ?? [],
