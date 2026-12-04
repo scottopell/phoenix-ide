@@ -2137,6 +2137,7 @@ mod tests {
             "google/gemini-4-hydrogen",
             "google/gemini-4-carbon",
             "google/gemini-4-argon",
+            "google/gemini-3.8-flash",
         ] {
             assert!(without_endpoint.get(model).is_none());
             assert!(openai_endpoint.get(model).is_none());

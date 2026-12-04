@@ -57,7 +57,7 @@ THE built-in OpenAI Responses catalog SHALL contain `gpt-5.6-luna`, `gpt-5.6-sol
 AND SHALL NOT contain `gpt-5.4-mini`, `gpt-5.4`, or `gpt-5.5`
 AND provider discovery SHALL NOT introduce a model that is absent from both the built-in and operator-configured catalogs
 
-THE built-in Google gateway catalog SHALL include `google/gemini-4-neon`, `google/gemini-4-hydrogen`, `google/gemini-4-carbon`, and `google/gemini-4-argon`
+THE built-in Google gateway catalog SHALL include `google/gemini-4-neon`, `google/gemini-4-hydrogen`, `google/gemini-4-carbon`, `google/gemini-4-argon`, and `google/gemini-3.8-flash`
 AND SHALL use an explicitly configured OpenAI Chat Completions-compatible endpoint with Google provider-family metadata
 AND SHALL NOT register these gateway models against the default OpenAI API endpoint
 
