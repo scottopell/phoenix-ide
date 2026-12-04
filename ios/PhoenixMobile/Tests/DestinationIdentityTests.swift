@@ -326,7 +326,7 @@ private final class ConversationServer: @unchecked Sendable {
 
     var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
 
-    private init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    private init() throws { listener = try loopbackListener() }
 
     static func start() async throws -> ConversationServer {
         let server = try ConversationServer()
@@ -430,4 +430,12 @@ private final class ConversationServer: @unchecked Sendable {
         }
         return "{\"product_conversations\":[\(rows.joined(separator: ","))],\"coordinator\":null}"
     }
+}
+
+/// A listener on 127.0.0.1, where the test's client connects: a port free there, so
+/// that a listener left from an earlier test on another address family cannot answer.
+private func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    return try NWListener(using: parameters)
 }

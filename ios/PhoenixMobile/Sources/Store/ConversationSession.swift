@@ -308,6 +308,7 @@ final class ConversationSession {
         connection = .live
     }
 
+    var isDeliveryAllowedForTesting: Bool { deliveryAllowed }
     var isDrainingForTesting: Bool { drainTask != nil }
 
     func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {
@@ -323,10 +324,11 @@ final class ConversationSession {
         resumeLiveTasks()
     }
 
+    /// Reading starts over at once; delivery waits for the app's list, which allows it
+    /// again (`resyncAfterForeground`).
     private func connectivityRestored() {
         guard !isHardDeleted else { return }
         restartReading()
-        drainOutbox()
     }
 
     private func connectivityLost() {

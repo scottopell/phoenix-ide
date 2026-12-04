@@ -282,6 +282,21 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("sent") { self.server.count("/chat") > 0 }
     }
 
+    /// A move suspends delivery in the same callback that reports it, before any task
+    /// runs: an observer added after the app model and the session finds it suspended.
+    func testAMoveSuspendsDeliveryAtOnce() async throws {
+        let session = try await open()
+        _ = await session.flushSnapshotPersistence()
+        await eventually("delivery allowed") { session.isDeliveryAllowedForTesting }
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        var allowedAtTheMove: Bool?
+        let token = model.connectivity.addRestoreObserver { allowedAtTheMove = session.isDeliveryAllowedForTesting }
+        defer { model.connectivity.removeRestoreObserver(token) }
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("moved") { allowedAtTheMove != nil }
+        XCTAssertEqual(allowedAtTheMove, false)
+    }
+
     /// The stream is accepted and never answered.
     func testReconnectNowLeavesAnUnansweredAttempt() async throws {
         let session = try await open()
@@ -427,7 +442,7 @@ private final class StreamServer: @unchecked Sendable {
         }
     }
 
-    private init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    private init() throws { listener = try loopbackListener() }
 
     static func start() async throws -> StreamServer {
         let server = try StreamServer()
@@ -509,4 +524,12 @@ private final class StreamServer: @unchecked Sendable {
     private func send(_ connection: NWConnection, _ text: String, then: @escaping @Sendable () -> Void = {}) {
         connection.send(content: Data(text.utf8), completion: .contentProcessed { _ in then() })
     }
+}
+
+/// A listener on 127.0.0.1, where the test's client connects: a port free there, so
+/// that a listener left from an earlier test on another address family cannot answer.
+private func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    return try NWListener(using: parameters)
 }

@@ -471,6 +471,12 @@ final class AppModel {
         aggregateEventTask = nil
         aggregateEventTaskId = nil
         guard let api, isForeground else { return }
+        // Delivery waits for the list from now, not from when the stream's task first
+        // runs: an open conversation reconnects in the same moment, and nothing of its
+        // queue goes out before the list is read.
+        deliveryAwaitsList = true
+        for session in sessions.values { session.suspendDeliveryForReconciliation() }
+        for session in drainSessions.values { session.suspendDeliveryForReconciliation() }
         api.abandonConnections()
         startAggregateEventStream(
             api: api,
