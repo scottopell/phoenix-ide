@@ -153,6 +153,35 @@ describe('useConversationsRefreshDriver requests', () => {
     expect(counts()[0]).toBe(3);
   });
 
+  it('keeps changed rows owed through a failed read, retries with growing delays, then stops', async () => {
+    active.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'));
+    serveList([listRow('a'), listRow('b')]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()[0]).toBe(3);
+    await advance(1_000);
+    expect(counts()[0]).toBe(4);
+    await advance(1_000);
+    expect(counts()[0]).toBe(4);
+    await advance(1_000);
+    expect(counts()[0]).toBe(5);
+    await advance(120_000);
+    expect(counts()[0]).toBe(5);
+  });
+
+  it('settles owed rows with the next signal\'s read after a failure', async () => {
+    active.mockRejectedValueOnce(new Error('offline'));
+    serveList([listRow('a'), listRow('b')]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    serveList([listRow('a'), listRow('b'), listRow('c')]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()[0]).toBe(4);
+    await advance(120_000);
+    expect(counts()[0]).toBe(4);
+  });
+
   it.each([
     ['coming online', () => { window.dispatchEvent(new Event('online')); }],
     ['a deletion', () => {

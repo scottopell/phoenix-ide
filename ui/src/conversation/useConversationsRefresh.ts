@@ -15,6 +15,8 @@ import {
 } from '../notifications';
 import { subscribeProductConversationList, subscribeTranscriptRowsMayHaveChanged } from './productConversationList';
 
+const TRANSCRIPT_RETRY_FIRST_MS = 1_000;
+const TRANSCRIPT_RETRY_MAX_MS = 30_000;
 /** Longest a stream-triggered read reuses the archived rows it already holds. */
 const ARCHIVED_REUSE_MS = 60_000;
 
@@ -58,7 +60,8 @@ interface LoadedRows {
  * trailing fire ran. (Today no caller awaits, but the contract should
  * hold by default.)
  */
-async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full'): Promise<void> {
+/** Resolves true when the server's rows were read and applied. */
+async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full'): Promise<boolean> {
   // Flags live on the store so they're shared across every consumer
   // that might trigger a refresh (the driver, post-mutation pokes from
   // ConversationListPage handlers, the onConversationCreated callback
@@ -68,14 +71,14 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     __refreshPending?: boolean;
     __refreshPendingKind?: RefreshKind;
     __refreshLoaded?: LoadedRows;
-    __refreshPendingPromise?: Promise<void> | undefined;
-    __refreshPendingResolve?: (() => void) | undefined;
+    __refreshPendingPromise?: Promise<boolean> | undefined;
+    __refreshPendingResolve?: ((read: boolean) => void) | undefined;
   };
   if (f.__refreshInFlight) {
     if (kind === 'full' || f.__refreshPendingKind === undefined) f.__refreshPendingKind = kind;
     if (!f.__refreshPending) {
       f.__refreshPending = true;
-      f.__refreshPendingPromise = new Promise<void>((resolve) => {
+      f.__refreshPendingPromise = new Promise<boolean>((resolve) => {
         f.__refreshPendingResolve = resolve;
       });
     }
@@ -83,6 +86,7 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     return f.__refreshPendingPromise!;
   }
   f.__refreshInFlight = true;
+  let read = false;
   // Survives a failed or offline full refresh, so a later read completes it.
   if (kind === 'full' && f.__refreshLoaded) f.__refreshLoaded = { ...f.__refreshLoaded, archivedAt: null };
   try {
@@ -98,13 +102,14 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
       }
     }
 
-    if (!navigator.onLine) return;
+    if (!navigator.onLine) return false;
 
     const { freshActive, freshArchived, archivedRead, loaded } = await loadRows(f.__refreshLoaded, (rows) => {
       store.upsertSnapshots(rows, { allowEqualTimestampSlugMove: true });
     });
     if (archivedRead) store.upsertSnapshots(freshArchived, { allowEqualTimestampSlugMove: true });
     f.__refreshLoaded = loaded;
+    read = true;
     try {
       await cacheDB.syncConversations([...freshActive, ...freshArchived]);
     } catch {
@@ -129,9 +134,10 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
       // not when it starts. A failed trailing fire still resolves (the
       // outer try/catch swallows network errors), so awaiters never
       // hang on a transient outage.
-      void refreshOnce(store, pendingKind).then(() => pendingResolve?.());
+      void refreshOnce(store, pendingKind).then((trailingRead) => pendingResolve?.(trailingRead));
     }
   }
+  return read;
 }
 
 /**
@@ -200,7 +206,7 @@ export function useConversationsRefresh(): {
   refresh: () => Promise<void>;
 } {
   const store = useStoreFromContext('useConversationsRefresh');
-  const refresh = useCallback(() => refreshOnce(store), [store]);
+  const refresh = useCallback(async () => { await refreshOnce(store); }, [store]);
   return { refresh };
 }
 
@@ -231,16 +237,58 @@ export function useConversationsRefreshDriver(): void {
 
   // Initial load (from the cache too, offline), then a read whenever the
   // list stream says transcript rows may have changed. The open
-  // conversation's own stream keeps its row current between reads.
+  // conversation's own stream keeps its row current between reads. Rows the
+  // list said changed stay owed until a read succeeds: a failed read is
+  // retried with growing delays, and again on the next signal or online.
   useEffect(() => {
-    void refreshRef.current();
+    let stopped = false;
+    /** Reads asked for (the initial load is the first); a count, not a time. */
+    let owed = 1;
+    /** The highest `owed` a successful read has covered. */
+    let applied = 0;
+    let retryTimer: number | null = null;
+    let retryDelayMs = TRANSCRIPT_RETRY_FIRST_MS;
+    const clearRetry = () => {
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      retryTimer = null;
+    };
+    const read = (kind: RefreshKind) => {
+      const covers = owed;
+      void refreshRef.current(kind).then((succeeded) => {
+        if (stopped) return;
+        if (succeeded) applied = Math.max(applied, covers);
+        if (applied >= owed) {
+          retryDelayMs = TRANSCRIPT_RETRY_FIRST_MS;
+          clearRetry();
+          return;
+        }
+        if (succeeded || retryTimer !== null) return;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          if (applied < owed) read('changed');
+        }, retryDelayMs);
+        retryDelayMs = Math.min(retryDelayMs * 2, TRANSCRIPT_RETRY_MAX_MS);
+      });
+    };
+    read('full');
     const stopTranscriptChanges = subscribeTranscriptRowsMayHaveChanged(() => {
-      void refreshRef.current('changed');
+      owed += 1;
+      read('changed');
     });
     const stopList = subscribeProductConversationList(() => {});
+    // Online → read at once (catches up after a sleep or a network outage).
+    const handleOnline = () => {
+      retryDelayMs = TRANSCRIPT_RETRY_FIRST_MS;
+      clearRetry();
+      read('full');
+    };
+    window.addEventListener('online', handleOnline);
     return () => {
+      stopped = true;
+      clearRetry();
       stopTranscriptChanges();
       stopList();
+      window.removeEventListener('online', handleOnline);
     };
   }, []);
 
@@ -288,14 +336,4 @@ export function useConversationsRefreshDriver(): void {
       window.removeEventListener('phoenix:conversation-hard-deleted', handler);
     };
   }, [store, draftStore]);
-
-  // Online → immediately reconcile (catches up after a sleep / network
-  // outage).
-  useEffect(() => {
-    const handler = () => {
-      void refreshRef.current();
-    };
-    window.addEventListener('online', handler);
-    return () => window.removeEventListener('online', handler);
-  }, []);
 }
