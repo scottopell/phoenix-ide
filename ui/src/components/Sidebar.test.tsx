@@ -74,6 +74,7 @@ const makeProductConversation = (id: string, overrides: Partial<ProductConversat
   cached_pr: null,
   monitored: false,
   question_with_coordinator_since: null,
+  attention: null,
   ...overrides,
 });
 
@@ -312,6 +313,7 @@ describe('Sidebar — ProductConversation navigation', () => {
       cached_pr: null,
       monitored: false,
       question_with_coordinator_since: null,
+      attention: null,
     });
     apiMock.renameProductConversation.mockResolvedValue({
       ...row,
@@ -321,6 +323,7 @@ describe('Sidebar — ProductConversation navigation', () => {
       cached_pr: null,
       monitored: false,
       question_with_coordinator_since: null,
+      attention: null,
     });
     const listRevisionListener = vi.fn();
     const unsubscribe = subscribeProductConversationListRevision(listRevisionListener);

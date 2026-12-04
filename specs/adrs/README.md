@@ -83,6 +83,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [357](357_compact-status-labels-use-a-width-budget.md) | Compact status labels use a width budget | Accepted | REQ-CONV-007, REQ-WPV-003/005/007, REQ-REM-008 |
 | [358](358_list-stream-sends-the-list-first.md) | The list stream sends the list first | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
 | [359](359_list-writes-go-through-one-path.md) | List writes go through one path | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
+| [360](360_list-rows-name-what-they-wait-for.md) | List rows name what they wait for | Accepted | REQ-API-035, REQ-CONV-001 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -539,3 +540,5 @@ iOS does not delete local data on a not-found response: [346](346_ios-does-not-d
 The product-conversation list stream sends the list as its first event, after subscribing: [358](358_list-stream-sends-the-list-first.md), implementing REQ-API-035, REQ-IOS-005 and REQ-CONV-001.
 
 Every write to a table the product-conversation list is read from runs through `phoenix_db::list_write`, enforced by an ast-grep rule, so the list stream re-sends the list when it changes: [359](359_list-writes-go-through-one-path.md), implementing REQ-API-035.
+
+Each product-conversation list row names what its latest transcript row waits on the user for, so a switch between kinds of waiting changes the list: [360](360_list-rows-name-what-they-wait-for.md), implementing REQ-API-035.

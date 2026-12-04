@@ -18,6 +18,25 @@ use proptest::prelude::*;
 use std::time::Duration;
 use tower::ServiceExt as _;
 
+pub(super) fn awaiting_approval() -> ConvState {
+    ConvState::AwaitingTaskApproval {
+        task_file: "tasks/x.md".into(),
+        title: "t".into(),
+        priority: phoenix_core::task_source::Priority::P1,
+        plan: "plan".into(),
+        reviewed_proposal: None,
+    }
+}
+
+pub(super) fn awaiting_question() -> ConvState {
+    ConvState::AwaitingUserResponse {
+        ask_message_id: None,
+        questions: vec![],
+        tool_use_id: "t1".into(),
+        request_authority: phoenix_core::domain::sm_state::QuestionRequestAuthority::new(),
+    }
+}
+
 enum Applied {
     Write,
     RolledBack,
@@ -38,6 +57,8 @@ enum Step {
     MarkUnread(usize),
     MarkRead(usize),
     Working(usize),
+    AwaitApproval(usize),
+    AwaitQuestion(usize),
     Idle(usize),
     Message(usize),
     Continue(usize),
@@ -57,6 +78,8 @@ fn step() -> impl Strategy<Value = Step> {
         any::<usize>().prop_map(Step::MarkUnread),
         any::<usize>().prop_map(Step::MarkRead),
         any::<usize>().prop_map(Step::Working),
+        any::<usize>().prop_map(Step::AwaitApproval),
+        any::<usize>().prop_map(Step::AwaitQuestion),
         any::<usize>().prop_map(Step::Idle),
         any::<usize>().prop_map(Step::Message),
         any::<usize>().prop_map(Step::Continue),
@@ -279,6 +302,16 @@ impl Fixture {
                         &self.root(*at).id,
                         &ConvState::LlmRequesting { attempt: 1 },
                     )
+                    .await;
+            }
+            Step::AwaitApproval(at) => {
+                let _ = db
+                    .update_conversation_state(&self.root(*at).id, &awaiting_approval())
+                    .await;
+            }
+            Step::AwaitQuestion(at) => {
+                let _ = db
+                    .update_conversation_state(&self.root(*at).id, &awaiting_question())
                     .await;
             }
             Step::Idle(at) => {

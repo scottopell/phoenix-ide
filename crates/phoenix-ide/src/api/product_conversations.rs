@@ -1042,6 +1042,44 @@ pub(crate) fn list_row(
         question_with_coordinator_since: monitored.and_then(|monitored| {
             question_with_coordinator_since(monitored, &projection.latest_state)
         }),
+        attention: attention(
+            &projection.latest_state,
+            projection.latest_continued_in_conv_id.is_some(),
+        ),
+    }
+}
+
+fn attention(
+    latest_state: &crate::state_machine::ConvState,
+    latest_has_successor: bool,
+) -> Option<super::types::ProductConversationAttentionView> {
+    use super::types::ProductConversationAttentionView as Attention;
+    use crate::state_machine::ConvState;
+    match latest_state {
+        ConvState::AwaitingTaskApproval { .. } => Some(Attention::TaskApproval),
+        ConvState::AwaitingUserResponse { .. } => Some(Attention::Question),
+        ConvState::ContextExhausted { .. } => {
+            (!latest_has_successor).then_some(Attention::ContextExhausted)
+        }
+        ConvState::Idle
+        | ConvState::LlmRequesting { .. }
+        | ConvState::ServerOverloadRetrying { .. }
+        | ConvState::SeededLlmRequesting { .. }
+        | ConvState::Provisioning { .. }
+        | ConvState::CreationCancelled { .. }
+        | ConvState::ToolExecuting { .. }
+        | ConvState::CancellingTool { .. }
+        | ConvState::AwaitingSubAgents { .. }
+        | ConvState::CancellingSubAgents { .. }
+        | ConvState::Completed { .. }
+        | ConvState::Failed { .. }
+        | ConvState::CreationFailed { .. }
+        | ConvState::Error { .. }
+        | ConvState::AwaitingRecovery { .. }
+        | ConvState::AwaitingContinuation { .. }
+        | ConvState::RecoverableContinuationFailure { .. }
+        | ConvState::HandedOff { .. }
+        | ConvState::Terminal => None,
     }
 }
 
@@ -4330,6 +4368,73 @@ mod tests {
             joined.next().now_or_never().is_none(),
             "the older list at the same count must not follow the fresh one"
         );
+    }
+
+    #[test]
+    fn attention_names_what_the_latest_row_waits_for() {
+        use super::super::types::ProductConversationAttentionView as Attention;
+        let exhausted = ConvState::ContextExhausted {
+            summary: "s".into(),
+        };
+        assert_eq!(
+            attention(&proptests::awaiting_approval(), false),
+            Some(Attention::TaskApproval)
+        );
+        assert_eq!(
+            attention(&proptests::awaiting_question(), false),
+            Some(Attention::Question)
+        );
+        assert_eq!(
+            attention(&exhausted, false),
+            Some(Attention::ContextExhausted)
+        );
+        assert_eq!(attention(&exhausted, true), None);
+        assert_eq!(attention(&ConvState::Idle, false), None);
+        assert_eq!(
+            attention(&ConvState::LlmRequesting { attempt: 1 }, false),
+            None
+        );
+    }
+
+    /// Each kind of waiting is its own list value, so a conversation that
+    /// switches from waiting on an approval to waiting on an answer sends a
+    /// fresh list.
+    #[tokio::test]
+    async fn list_stream_sends_a_switch_between_kinds_of_waiting() {
+        use futures::StreamExt as _;
+        let (state, _) = list_stream_fixture("waiting").await;
+        let attention = |snapshot: &super::super::wire::ProductConversationsSnapshot| {
+            list_row_json(snapshot, "waiting").unwrap()["attention"].clone()
+        };
+        let mut stream = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(attention(&stream.next().await.unwrap()).is_null());
+        for (next, expected) in [
+            (proptests::awaiting_approval(), "task_approval"),
+            (proptests::awaiting_question(), "question"),
+        ] {
+            state
+                .db
+                .update_conversation_state("waiting", &next)
+                .await
+                .unwrap();
+            let snapshot = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+                .await
+                .expect("a fresh list after the switch")
+                .unwrap();
+            assert_eq!(attention(&snapshot), expected);
+            assert_eq!(
+                list_row_json(&snapshot, "waiting").unwrap()["presentation"]["presentation_mode"],
+                "needs_action"
+            );
+        }
     }
 
     /// A stream that connects between two writes the shared reader has not
