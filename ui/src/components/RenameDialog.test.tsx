@@ -57,9 +57,8 @@ describe('RenameDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /generate with ai/i }));
-    fireEvent.keyDown(document, { key: 'Escape' });
-    fireEvent.mouseDown(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
-    fireEvent.click(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    fireEvent.mouseDown(screen.getByRole('dialog'));
     fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
 
     expect(screen.getByRole('button', { name: /cancel/i })).toBeDisabled();
@@ -86,10 +85,9 @@ describe('RenameDialog', () => {
 
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'renamed' } });
     fireEvent.click(screen.getByRole('button', { name: /^rename$/i }));
-    fireEvent.keyDown(document, { key: 'Escape' });
-    fireEvent.mouseDown(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
-    fireEvent.click(screen.getByText('Rename Conversation').closest('.modal-overlay')!);
-    fireEvent.submit(screen.getByRole('button', { name: /^rename$/i }).closest('form')!);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    fireEvent.mouseDown(screen.getByRole('dialog'));
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
 
     expect(onRename).toHaveBeenCalledOnce();
     expect(onCancel).not.toHaveBeenCalled();
@@ -139,7 +137,7 @@ describe('RenameDialog', () => {
 
     expect(onGenerate).toHaveBeenCalledOnce();
     expect(screen.getByRole('button', { name: /generating/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /rename/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^rename$/i })).toBeDisabled();
     expect(screen.getByRole('textbox')).toBeDisabled();
 
     resolveGenerate();

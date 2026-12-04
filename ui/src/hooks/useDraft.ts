@@ -218,15 +218,19 @@ export function useDraftLifecycle(slug: string, productScope?: { legacyTranscrip
     }, DEBOUNCE_MS);
   }, [conversationId, draft, isProductScope, lifetime, slug, store]);
 
-  // Flush any pending write on unmount (page close, navigation away).
   useEffect(() => {
     const pending = pendingRef.current;
-    return () => {
+    const flushPending = () => {
       if (pending.timer !== null) {
         window.clearTimeout(pending.timer);
         pending.timer = null;
         pending.flush?.();
       }
+    };
+    window.addEventListener('pagehide', flushPending);
+    return () => {
+      window.removeEventListener('pagehide', flushPending);
+      flushPending();
     };
   }, []);
 }

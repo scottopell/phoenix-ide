@@ -284,7 +284,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     const cancel = screen.getByRole('button', { name: 'Cancel' });
     expect(cancel).toHaveFocus();
     fireEvent.click(cancel);
-    expect(trigger).toHaveFocus();
+    await waitFor(() => expect(trigger).toHaveFocus());
     expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
     expect(api.closeProductConversation).not.toHaveBeenCalled();
   });

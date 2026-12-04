@@ -38,7 +38,7 @@ function productDraftWrapper(drafts: DraftStore, conversations: ConversationStor
 const payload = { id: 'one', text: 'raw', images: [], files: [], error: 'missing' };
 
 describe('product composer draft lifecycle', () => {
-  it.each(['unmount', 'timer'] as const)('does not resurrect a hard-deleted product draft from its pending %s flush', mode => {
+  it.each(['unmount', 'pagehide', 'timer'] as const)('does not resurrect a hard-deleted product draft from its pending %s flush', mode => {
     vi.useFakeTimers();
     localStorage.clear();
     localStorage.setItem('phoenix:draft:product:pc-1', 'persisted draft');
@@ -53,6 +53,7 @@ describe('product composer draft lifecycle', () => {
         clearDraftStorage('product:pc-1');
         drafts.remove('product:pc-1');
         if (mode === 'unmount') unmount();
+        else if (mode === 'pagehide') window.dispatchEvent(new Event('pagehide'));
       });
       act(() => vi.runAllTimers());
       expect(localStorage.getItem('phoenix:draft:product:pc-1')).toBeNull();
@@ -64,7 +65,7 @@ describe('product composer draft lifecycle', () => {
     expect(localStorage.getItem('phoenix:draft:product:pc-1')).toBeNull();
   });
 
-  it.each(['unmount', 'timer'] as const)('does not overwrite a replacement draft with a retired %s writer', mode => {
+  it.each(['unmount', 'pagehide', 'timer'] as const)('does not overwrite a replacement draft with a retired %s writer', mode => {
     vi.useFakeTimers();
     localStorage.clear();
     const drafts = new DraftStore();
@@ -80,6 +81,7 @@ describe('product composer draft lifecycle', () => {
         drafts.dispatch('product:pc-1', { type: 'set_draft', text: 'replacement draft' });
         localStorage.setItem('phoenix:draft:product:pc-1', 'replacement draft');
         if (mode === 'unmount') unmount();
+        else if (mode === 'pagehide') window.dispatchEvent(new Event('pagehide'));
       });
       act(() => vi.runAllTimers());
       expect(localStorage.getItem('phoenix:draft:product:pc-1')).toBe('replacement draft');
@@ -91,7 +93,7 @@ describe('product composer draft lifecycle', () => {
     expect(localStorage.getItem('phoenix:draft:product:pc-1')).toBe('replacement draft');
   });
 
-  it.each(['unmount', 'timer'] as const)('persists a current product draft through its %s flush in StrictMode', mode => {
+  it.each(['unmount', 'pagehide', 'timer'] as const)('persists a current product draft through its %s flush in StrictMode', mode => {
     vi.useFakeTimers();
     localStorage.clear();
     const drafts = new DraftStore();
@@ -101,6 +103,7 @@ describe('product composer draft lifecycle', () => {
     try {
       act(() => drafts.dispatch('product:pc-1', { type: 'set_draft', text: 'current draft' }));
       if (mode === 'unmount') unmount();
+      else if (mode === 'pagehide') window.dispatchEvent(new Event('pagehide'));
       else act(() => vi.runAllTimers());
       expect(localStorage.getItem('phoenix:draft:product:pc-1')).toBe('current draft');
     } finally {
