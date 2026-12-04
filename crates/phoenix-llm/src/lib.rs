@@ -271,6 +271,22 @@ pub trait LlmService: Send + Sync {
     fn continuation_request_limits(&self) -> ContinuationRequestLimits {
         ContinuationRequestLimits::TokenWindowOnly
     }
+
+    /// Outbound wire identity for the legacy golden route table.
+    #[cfg(test)]
+    fn route_wire_snapshot(&self) -> Option<RouteWireSnapshot> {
+        None
+    }
+}
+
+/// Endpoint, auth header style, headers and tags a service sends.
+#[cfg(test)]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteWireSnapshot {
+    pub endpoint: Option<String>,
+    pub auth_style: String,
+    pub headers: Vec<(String, String)>,
+    pub request_tags: std::collections::BTreeMap<String, String>,
 }
 
 /// Logging wrapper for LLM services
@@ -620,6 +636,11 @@ impl LlmService for LoggingService {
 
     fn continuation_request_limits(&self) -> ContinuationRequestLimits {
         self.inner.continuation_request_limits()
+    }
+
+    #[cfg(test)]
+    fn route_wire_snapshot(&self) -> Option<RouteWireSnapshot> {
+        self.inner.route_wire_snapshot()
     }
 }
 

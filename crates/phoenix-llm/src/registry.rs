@@ -121,6 +121,11 @@ impl LlmAuth {
     pub async fn invalidate(&self) -> bool {
         self.source.invalidate().await
     }
+
+    #[cfg(test)]
+    pub(crate) const fn style(&self) -> AuthStyle {
+        self.style
+    }
 }
 
 impl std::fmt::Debug for LlmAuth {
@@ -2112,6 +2117,9 @@ pub struct CodexReloadOutcome {
 }
 
 #[cfg(test)]
+mod legacy_golden_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{EffortCapabilities, NativeDefault, ServiceTierCapabilities};
@@ -3079,7 +3087,7 @@ mod tests {
 
     /// Helper: build a `CodexCredential` pointing at a freshly-written valid
     /// auth.json file so `try_create_model` can complete the codex branch.
-    fn fake_codex_credential(dir: &tempfile::TempDir) -> Arc<crate::CodexCredential> {
+    pub(super) fn fake_codex_credential(dir: &tempfile::TempDir) -> Arc<crate::CodexCredential> {
         let path = dir.path().join("auth.json");
         std::fs::write(
             &path,

@@ -363,6 +363,21 @@ impl LlmService for LlmServiceImpl {
             super::ContinuationRequestLimits::TokenWindowOnly
         }
     }
+
+    #[cfg(test)]
+    fn route_wire_snapshot(&self) -> Option<super::RouteWireSnapshot> {
+        let endpoint = match self.spec.backend.api_format() {
+            ApiFormat::Anthropic => self.anthropic_base_url.clone(),
+            ApiFormat::OpenAIResponses => self.openai_responses_base_url.clone(),
+            ApiFormat::OpenAIChatCompletions => self.openai_chat_completions_base_url.clone(),
+        };
+        Some(super::RouteWireSnapshot {
+            request_tags: self.effective_request_tags(endpoint.as_deref()).clone(),
+            endpoint,
+            auth_style: format!("{:?}", self.auth.style()),
+            headers: self.headers_for_provider(),
+        })
+    }
 }
 
 impl LlmServiceImpl {
