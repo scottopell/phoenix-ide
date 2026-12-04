@@ -2,13 +2,13 @@
 import type { ProductConversationListResponse } from "./ProductConversationListResponse";
 
 /**
- * First event on the product-conversation list stream
- * (`GET /api/product-conversations/events`). Later events on that stream are
- * [`SseWireEvent`]s.
+ * An event on the product-conversation list stream
+ * (`GET /api/product-conversations/events`): the whole list. The first is
+ * sent at once; each later one when the list has changed.
  */
 export type ProductConversationsSnapshot = { 
 /**
- * Every list change with this sequence or a lower one is reflected in
- * `list`; later changes carry higher sequences.
+ * Count of list writes run before `list` was read; every one of them is
+ * reflected in `list`. Grows from one event to the next.
  */
 sequence_id: number, list: ProductConversationListResponse, };

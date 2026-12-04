@@ -21,7 +21,7 @@ Option 4. Module privacy cannot hide `sqlx` from the rest of the workspace, so t
 
 ## Consequences
 
-- **Positive:** a new writer to a list table fails `./dev.py check` until it goes through the path; clients can stop polling; one test per kind of change proves the list is re-sent.
+- **Positive:** a new writer to a list table fails `./dev.py check` until it goes through the path; clients can stop polling; a property test over random sequences of list writes, through the real write paths and including rolled-back transactions, checks the stream against the list read.
 - **Negative:** every list write bumps a counter, and each connected client briefly takes the write lock and re-reads the list at most every 250 ms while writes continue, as during an agent turn. SQL built at runtime from fragments the rule cannot see, and test code, are outside the check.
 - **Neutral:** the list event's sequence is the write count the list covers; it grows on a connection but is not dense.
 
