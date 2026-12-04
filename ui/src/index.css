@@ -4332,7 +4332,7 @@ html * {
   align-items: center;
   gap: 4px;
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   border: none;
   padding: 6px 10px;
   border-radius: 16px;
@@ -4374,7 +4374,7 @@ html * {
   margin-top: 8px;
   padding: 8px 16px;
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   border: none;
   border-radius: 6px;
   cursor: pointer;
@@ -7238,7 +7238,7 @@ html * {
 
 .task-approval-btn--approve {
   background: var(--accent-green);
-  color: #fff;
+  color: var(--bg-primary);
 }
 
 .task-approval-btn--approve:hover {
@@ -7257,7 +7257,7 @@ html * {
 
 .task-approval-btn--feedback {
   background: var(--accent-blue);
-  color: #fff;
+  color: var(--bg-primary);
 }
 
 .task-approval-btn--feedback:hover:not(:disabled) {
@@ -7287,21 +7287,17 @@ html * {
 
 @media (width <= 640px) {
   .task-approval-actions {
-    justify-content: stretch;
-    gap: 8px;
+    align-items: stretch;
     padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
   }
 
   .task-approval-btn {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     justify-content: center;
-    min-width: 0;
     min-height: 44px;
-    padding: 8px 10px;
+    padding: 8px;
     text-align: center;
     line-height: 1.2;
-    overflow-wrap: anywhere;
-    white-space: normal;
   }
 
   .task-approval-btn-label-full {
