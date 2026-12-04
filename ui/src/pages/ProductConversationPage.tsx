@@ -1634,8 +1634,10 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
     const fallbackSlug = productConversationId;
     return (
       <main className="product-conversation-page" ref={coordinator || inheritedJourney ? undefined : journey.attach}>
-        <div role="alert">{error ?? 'Unable to open this product conversation.'} Showing cached row if available.</div>
-        <button className="btn-secondary" type="button" onClick={() => setSnapshotRetry((retry) => retry + 1)}>Retry</button>
+        <div className="product-conversation-page__status product-conversation-page__status--opening">
+          <div role="alert">{error ?? 'Unable to open this product conversation.'} Showing cached row if available.</div>
+          <button className="btn-secondary" type="button" onClick={() => setSnapshotRetry((retry) => retry + 1)}>Retry</button>
+        </div>
         {fallbackSlug && (
           <EmbeddedConversationPage
             slug={fallbackSlug}
