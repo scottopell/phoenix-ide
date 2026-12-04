@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { Ellipsis } from 'lucide-react';
 import { useLocation, useParams } from 'react-router-dom';
 import { decodedRouteReference } from '../transcriptReference';
 import { ConversationNavStack } from '../components/ConversationNavStack';
@@ -27,7 +28,7 @@ import { OPEN_MESSAGE_VIEWER_EVENT, type OpenMessageViewerEventDetail } from '..
 import { useReaderNavigationKey, useViewerSlot } from '../contexts/ViewerSlotContext';
 import { ConversationMarginSlotProvider } from '../contexts/ConversationMarginSlotContext';
 import { ReviewNotesProvider } from '../contexts/ReviewNotesContext';
-import { useIsWideDesktop } from '../hooks/useMediaQuery';
+import { useIsCompactLayout, useIsWideDesktop } from '../hooks/useMediaQuery';
 import { useResizablePane } from '../hooks';
 import {
   VIEWER_PANE_MAX,
@@ -834,13 +835,38 @@ function ProductConversationHeader({
   recallDisabled: boolean;
 }) {
   const source = snapshot.source;
+  const compact = useIsCompactLayout();
   return (
     <header className="product-conversation-page__header">
       <h1 className="product-conversation-page__title" title={snapshot.presentation.display_name}>
         {snapshot.presentation.display_name}
       </h1>
       {snapshot.ordinary_lifecycle !== 'history' && (
-        <MarkUnreadButton productConversationId={productConversationId} className="product-conversation-page__mark-unread" />
+        compact ? (
+          <details
+            key={productConversationId}
+            className="product-conversation-page__actions"
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || !event.currentTarget.open) return;
+              event.preventDefault();
+              event.stopPropagation();
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector('summary')?.focus();
+            }}
+          >
+            <summary aria-label="Conversation actions">
+              <Ellipsis aria-hidden="true" size={18} />
+            </summary>
+            <div className="product-conversation-page__action-panel">
+              <MarkUnreadButton productConversationId={productConversationId} />
+            </div>
+          </details>
+        ) : (
+          <MarkUnreadButton productConversationId={productConversationId} className="product-conversation-page__mark-unread" />
+        )
       )}
       <div className="product-conversation-page__context">
         {source?.status === 'present' && (
