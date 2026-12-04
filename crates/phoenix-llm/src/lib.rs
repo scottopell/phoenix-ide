@@ -64,7 +64,7 @@ pub use codex_credential::{
     CodexCredential, CODEX_BACKEND_URL, CODEX_BRIDGE_CONTEXT_WINDOW, CODEX_USAGE_URL,
 };
 pub use credential_helper::{CredentialHelper, CredentialStatus};
-pub use discovery::{discover_codex_models, discover_models, DiscoveredModels, DiscoveryConfig};
+pub use discovery::discover_codex_models;
 pub use error::{LlmAttemptReason, LlmError, LlmErrorKind};
 pub use retry_guidance::RetryAfter;
 // AutoRetryPolicy / UserResumePolicy live in phoenix-core
@@ -84,8 +84,9 @@ pub use rate_limit::{CreditsSnapshot, QuotaDetails, RateLimitWindow};
 // CredentialSource + ResolvedAuth + AuthStyle: public API for downstream consumers
 pub use registry::{
     legacy_model_replacement, resolve_plan_credentials, validate_user_config_file,
-    AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExecutionRoute, LlmAuth,
-    LlmConfig, ModelRegistry, PlanCredential, ResolvedAuth, RouteId,
+    AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExecutionRoute,
+    ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential, ResolvedAuth,
+    RouteId,
 };
 pub use service::{LlmAttemptDeadline, LlmServiceImpl};
 // `types` (ContentBlock, Usage, ImageSource, …) live in phoenix-core. Alias

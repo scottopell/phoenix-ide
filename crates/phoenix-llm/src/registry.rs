@@ -4,9 +4,8 @@ use super::access::{AccessPlanName, DeclaredAccess};
 use super::codex_credential::AccountBoundCodexCredential;
 use super::models::RequestModelName;
 use super::{
-    all_models, codex_credential, discover_models, merge_model_specs, CodexCredential,
-    DiscoveredModels, DiscoveryConfig, LlmService, LlmServiceImpl, LlmTransport, LoggingService,
-    ModelBackend, ModelInfo, ModelSource,
+    all_models, codex_credential, merge_model_specs, CodexCredential, LlmService, LlmServiceImpl,
+    LlmTransport, LoggingService, ModelBackend, ModelInfo, ModelSource,
 };
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -606,32 +605,6 @@ impl LlmConfig {
     }
 }
 
-fn discovery_auth_headers(
-    backend: ModelBackend,
-    helper_token: Option<&str>,
-    static_key: Option<&str>,
-    auth_style: AuthStyle,
-) -> Option<Vec<(String, String)>> {
-    let helper_token = helper_token.filter(|value| !value.is_empty());
-    let static_key = static_key.filter(|value| !value.is_empty());
-    let (credential, _from_helper) = helper_token
-        .map(|token| (token, true))
-        .or_else(|| static_key.map(|key| (key, false)))?;
-    let headers = match backend {
-        ModelBackend::Anthropic => match auth_style {
-            AuthStyle::ApiKey => vec![("x-api-key".to_string(), credential.to_string())],
-            AuthStyle::PlainBearer => {
-                vec![("Authorization".to_string(), format!("Bearer {credential}"))]
-            }
-        },
-        ModelBackend::OpenAIResponses | ModelBackend::OpenAIChatCompletions => {
-            vec![("Authorization".to_string(), format!("Bearer {credential}"))]
-        }
-        ModelBackend::Mock => return None,
-    };
-    Some(headers)
-}
-
 fn endpoint_env_or_toml(name: &str, toml_value: Option<String>) -> Option<String> {
     let url = std::env::var(name)
         .ok()
@@ -957,6 +930,8 @@ pub struct ModelRegistry {
     current_codex_credential: std::sync::RwLock<Option<Arc<CodexCredential>>>,
     codex_reload: tokio::sync::Mutex<()>,
     unavailable_plans: std::sync::RwLock<BTreeMap<AccessPlanName, String>>,
+    listing_sources: listing::ListingSources,
+    listings: std::sync::RwLock<listing::ListingStates>,
     /// Config template kept for rebuilding bridge services on reload. The
     /// `codex_credential` / `codex_credential_path` fields are ignored on
     /// reload — we always re-resolve those from the filesystem.
@@ -998,6 +973,8 @@ impl ModelRegistry {
             current_codex_credential: std::sync::RwLock::new(None),
             codex_reload: tokio::sync::Mutex::new(()),
             unavailable_plans: std::sync::RwLock::new(BTreeMap::new()),
+            listing_sources: BTreeMap::new(),
+            listings: std::sync::RwLock::new(BTreeMap::new()),
             config: Arc::new(LlmConfig::default()),
         }
     }
@@ -1349,6 +1326,8 @@ impl ModelRegistry {
         specs: HashMap<String, super::ModelSpec>,
     ) -> Self {
         let default_model = Self::pick_default_model(&routes, config);
+        let listing_sources = listing::listing_sources(config, &routes);
+        let listings = listing::initial_states(&listing_sources);
         Self {
             routes: std::sync::RwLock::new(routes),
             specs: std::sync::RwLock::new(specs),
@@ -1358,6 +1337,8 @@ impl ModelRegistry {
             current_codex_credential: std::sync::RwLock::new(config.codex_credential.clone()),
             codex_reload: tokio::sync::Mutex::new(()),
             unavailable_plans: std::sync::RwLock::new(BTreeMap::new()),
+            listing_sources,
+            listings: std::sync::RwLock::new(listings),
             config: Arc::new(config.clone()),
         }
     }
@@ -1400,196 +1381,24 @@ impl ModelRegistry {
             .unwrap_or_else(|| "claude-sonnet-5".to_string())
     }
 
-    /// Create registry with model discovery using credential-helper auth and base URL overrides.
+    /// Create a registry and complete one listing pass before returning.
     ///
-    /// Discovery validates which configured models are available at direct model-listing
-    /// endpoints derived from `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`. Falls back
-    /// to the configured model list if discovery is unavailable or unhelpful.
+    /// For one-shot flows that want a listing-filtered registry immediately;
+    /// servers use [`Self::new`] plus [`Self::spawn_listing_refresh`].
     pub async fn new_with_discovery(config: &LlmConfig) -> Self {
-        if config.access.is_some() {
-            return Self::new_with_codex_catalog(config, None);
-        }
-        let Some(discovery) = Self::build_discovery_config(config).await else {
+        let registry = if config.access.is_some() {
+            Self::new(config)
+        } else {
             let codex_catalog = Self::discover_codex_catalog(config).await;
-            return Self::new_with_codex_catalog(config, codex_catalog.as_ref());
+            Self::new_with_codex_catalog(config, codex_catalog.as_ref())
         };
-
-        tracing::info!("Discovering models from configured base URL endpoints");
-        let discovered = discover_models(&discovery).await;
-
-        if !discovered.any_listed() {
-            tracing::warn!(
-                "Model discovery returned no models, falling back to configured model list"
-            );
-            let codex_catalog = Self::discover_codex_catalog(config).await;
-            return Self::new_with_codex_catalog(config, codex_catalog.as_ref());
-        }
-
-        tracing::info!("Discovered {} models", discovered.len());
-
-        let codex_catalog = Self::discover_codex_catalog(config).await;
-        let configured_specs = Self::model_specs(config);
-        let fallback_backends =
-            Self::discovery_fallback_backends(&configured_specs, &discovered, config);
-
-        let mut routes = RouteMap::new();
-        let mut specs: HashMap<String, super::ModelSpec> = HashMap::new();
-
-        for spec in configured_specs {
-            let uses_codex_bridge = config.use_codex_auth
-                && spec.backend == ModelBackend::OpenAIResponses
-                && spec.source == ModelSource::BuiltIn;
-            let listed_backend_match = discovered.was_listed(spec.backend)
-                && Self::spec_matches_discovered_model(&spec, &discovered, config);
-            let should_filter = !uses_codex_bridge
-                && discovered.was_listed(spec.backend)
-                && !fallback_backends.contains(&spec.backend);
-            if should_filter && !listed_backend_match {
-                continue;
-            }
-            if let Some(service) =
-                Self::try_create_model_with_codex_catalog(&spec, config, codex_catalog.as_ref())
-            {
-                let (id, route) = Self::legacy_route(&spec, service);
-                routes.insert(id, route);
-                specs.insert(spec.id.clone(), spec);
-            }
-        }
-
-        if routes.is_empty() {
-            tracing::warn!(
-                discovered = discovered.len(),
-                "No configured known models found in discovery; falling back to configured model list"
-            );
-            return Self::new_with_codex_catalog(config, codex_catalog.as_ref());
-        }
-
-        tracing::info!("Registered {} discovered configured models", specs.len());
-
-        Self::from_parts(config, routes, specs)
+        registry.refresh_listings().await;
+        registry
     }
 
     /// Return built-in model specs plus valid external additions from config.
     fn model_specs(config: &LlmConfig) -> Vec<super::ModelSpec> {
         merge_model_specs(all_models(), &config.external_models)
-    }
-
-    fn discovery_fallback_backends(
-        specs: &[super::ModelSpec],
-        discovered: &DiscoveredModels,
-        config: &LlmConfig,
-    ) -> HashSet<ModelBackend> {
-        [
-            ModelBackend::Anthropic,
-            ModelBackend::OpenAIResponses,
-            ModelBackend::OpenAIChatCompletions,
-        ]
-        .into_iter()
-        .filter(|backend| {
-            discovered.was_listed(*backend)
-                && !specs.iter().any(|spec| {
-                    spec.backend == *backend
-                        && Self::spec_matches_discovered_model(spec, discovered, config)
-                })
-        })
-        .collect()
-    }
-
-    fn spec_matches_discovered_model(
-        spec: &super::ModelSpec,
-        discovered: &DiscoveredModels,
-        config: &LlmConfig,
-    ) -> bool {
-        let name = config.request_models.resolve(spec, config.use_codex_auth);
-        crate::access::listing_id_matches(
-            discovered.ids_for_backend(spec.backend),
-            spec,
-            &name,
-            spec.backend,
-        )
-    }
-
-    /// Build a `DiscoveryConfig` from credential-helper auth and base URL overrides.
-    ///
-    /// Returns `None` when no model-listing URL can be derived or no helper
-    /// credential is already cached. It never starts or waits for the helper;
-    /// interactive auth must happen after the server is serving the auth UI.
-    async fn build_discovery_config(config: &LlmConfig) -> Option<DiscoveryConfig> {
-        let anthropic_models_url = config
-            .anthropic_base_url
-            .as_deref()
-            .and_then(derive_models_url);
-        let openai_responses_models_url = config
-            .openai_responses_base_url
-            .as_deref()
-            .and_then(derive_models_url);
-        let openai_chat_completions_models_url = config
-            .openai_chat_completions_base_url
-            .as_deref()
-            .and_then(derive_models_url);
-        if anthropic_models_url.is_none()
-            && openai_responses_models_url.is_none()
-            && openai_chat_completions_models_url.is_none()
-        {
-            return None;
-        }
-
-        let helper_token = match config.credential_helper.as_ref() {
-            Some(helper) => helper.cached_credential().await,
-            None => None,
-        };
-        let auth_style = config.auth_style;
-        let anthropic_auth_headers = if anthropic_models_url.is_some() {
-            discovery_auth_headers(
-                ModelBackend::Anthropic,
-                helper_token.as_deref(),
-                config.anthropic_api_key.as_deref(),
-                auth_style,
-            )
-        } else {
-            None
-        };
-        let openai_responses_auth_headers = if openai_responses_models_url.is_some() {
-            discovery_auth_headers(
-                ModelBackend::OpenAIResponses,
-                helper_token.as_deref(),
-                config.openai_api_key.as_deref(),
-                auth_style,
-            )
-        } else {
-            None
-        };
-        let openai_chat_completions_auth_headers = if openai_chat_completions_models_url.is_some() {
-            discovery_auth_headers(
-                ModelBackend::OpenAIChatCompletions,
-                helper_token.as_deref(),
-                config.openai_api_key.as_deref(),
-                auth_style,
-            )
-        } else {
-            None
-        };
-        if anthropic_auth_headers.is_none()
-            && openai_responses_auth_headers.is_none()
-            && openai_chat_completions_auth_headers.is_none()
-        {
-            return None;
-        }
-
-        Some(DiscoveryConfig {
-            anthropic_models_url: anthropic_auth_headers.as_ref().and(anthropic_models_url),
-            openai_responses_models_url: openai_responses_auth_headers
-                .as_ref()
-                .and(openai_responses_models_url),
-            openai_chat_completions_models_url: openai_chat_completions_auth_headers
-                .as_ref()
-                .and(openai_chat_completions_models_url),
-            anthropic_auth_headers: anthropic_auth_headers.unwrap_or_default(),
-            openai_responses_auth_headers: openai_responses_auth_headers.unwrap_or_default(),
-            openai_chat_completions_auth_headers: openai_chat_completions_auth_headers
-                .unwrap_or_default(),
-            custom_headers: config.custom_headers.clone(),
-        })
     }
 
     async fn fetch_codex_catalog(
@@ -1860,7 +1669,7 @@ impl ModelRegistry {
     /// has a route.
     #[must_use]
     pub fn default_route_for(&self, model: &str) -> Option<RouteId> {
-        let routes = self.routes.read().ok()?;
+        let routes = self.advertised_routes();
         let specs = self.specs.read().ok()?;
         Self::default_route_in(self.config.access.as_ref(), &routes, &specs, model)
             .map(|(id, _)| id.clone())
@@ -1874,7 +1683,8 @@ impl ModelRegistry {
     /// Plans with a route for `model`, in routing order.
     #[must_use]
     pub fn plans_for_model(&self, model: &str) -> Vec<AccessPlanName> {
-        let (Ok(routes), Ok(specs)) = (self.routes.read(), self.specs.read()) else {
+        let routes = self.advertised_routes();
+        let Ok(specs) = self.specs.read() else {
             return Vec::new();
         };
         let Some(spec) = specs.get(model) else {
@@ -2099,7 +1909,7 @@ impl ModelRegistry {
     /// # Panics
     /// Panics if the internal routes lock is poisoned.
     pub fn available_models(&self) -> Vec<String> {
-        let routes = self.routes.read().expect("routes lock poisoned");
+        let routes = self.advertised_routes();
         let mut models: Vec<_> = routes.keys().map(|id| id.model.clone()).collect();
         models.dedup();
         models
@@ -2111,7 +1921,7 @@ impl ModelRegistry {
     /// Panics if a registry lock is poisoned.
     #[must_use]
     pub fn available_execution_routes(&self) -> Vec<ExecutionRoute> {
-        let routes = self.routes.read().expect("routes lock poisoned");
+        let routes = self.advertised_routes();
         let specs = self.specs.read().expect("specs lock poisoned");
         let mut models: Vec<&super::ModelSpec> = specs.values().collect();
         models.sort_by(|left, right| left.id.cmp(&right.id));
@@ -2205,7 +2015,7 @@ impl ModelRegistry {
     /// # Panics
     /// Panics if the internal services or specs lock is poisoned.
     pub fn available_model_info(&self) -> Vec<ModelInfo> {
-        let routes = self.routes.read().expect("routes lock poisoned");
+        let routes = self.advertised_routes();
         let specs = self.specs.read().expect("specs lock poisoned");
         let mut model_infos = Vec::new();
         for (model_id, spec) in specs.iter() {
@@ -2274,7 +2084,7 @@ impl ModelRegistry {
 
     /// Check if any models are available
     pub fn has_models(&self) -> bool {
-        self.routes.read().is_ok_and(|map| !map.is_empty())
+        !self.advertised_routes().is_empty()
     }
 
     /// Path the **currently-loaded** Codex/ChatGPT credential was constructed
@@ -2316,6 +2126,8 @@ impl ModelRegistry {
             current_codex_credential: std::sync::RwLock::new(None),
             codex_reload: tokio::sync::Mutex::new(()),
             unavailable_plans: std::sync::RwLock::new(BTreeMap::new()),
+            listing_sources: BTreeMap::new(),
+            listings: std::sync::RwLock::new(BTreeMap::new()),
             config: Arc::new(LlmConfig::default()),
         }
     }
@@ -2418,7 +2230,7 @@ impl ModelRegistry {
             ModelBackend::Mock => return "mock".to_string(),
         };
 
-        let routes = self.routes.read().expect("routes lock poisoned");
+        let routes = self.advertised_routes();
         candidates
             .iter()
             .find(|id| routes.keys().any(|route| route.model == **id))
@@ -2687,7 +2499,9 @@ impl ModelRegistry {
             current_path.clone_from(&new_path);
             *current_credential = cred_with_account.map(|(credential, _)| Arc::clone(credential));
             if let Ok(mut default_model) = self.default_model.write() {
-                *default_model = Self::pick_default_model(&routes, &self.config);
+                let states = self.listings.read().expect("listings lock poisoned");
+                let advertised = listing::advertise(&routes, &specs, &states).routes;
+                *default_model = Self::pick_default_model(&advertised, &self.config);
             }
             prev
         };
@@ -2818,10 +2632,15 @@ pub struct CodexReloadOutcome {
     pub credential_loaded: bool,
 }
 
+mod listing;
+pub use listing::{ListingState, ListingStatus};
+
 #[cfg(test)]
 mod access_plan_tests;
 #[cfg(test)]
 mod legacy_golden_tests;
+#[cfg(test)]
+mod listing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3308,7 +3127,7 @@ mod tests {
         assert_eq!(tags.get("query"), Some(&"a=b=c".to_string()));
     }
 
-    fn external_gateway_model() -> super::super::ModelSpec {
+    pub(super) fn external_gateway_model() -> super::super::ModelSpec {
         parse_external_models(
             r#"[{"id":"gateway-provider/example-org/Chat-Model","backend":"anthropic","description":"Gateway-hosted chat model POC","context_window":262000,"max_output_tokens":32000,"recommended":false,"supports_tool_search":false}]"#,
         )
@@ -3360,186 +3179,6 @@ mod tests {
         assert_eq!(info.provider, "Anthropic");
         assert_eq!(info.context_window, 262_000);
         assert!(!info.recommended);
-    }
-
-    #[test]
-    fn discovery_matcher_allows_configured_model_id_and_backend_prefix() {
-        let model = external_gateway_model();
-        let discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::from([
-                "anthropic/gateway-provider/example-org/Chat-Model".to_string()
-            ]),
-            openai_responses_listed: false,
-            openai_responses: HashSet::new(),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-    }
-
-    #[test]
-    fn discovery_matcher_uses_resolved_request_name_on_matching_backend() {
-        let model = all_models()
-            .into_iter()
-            .find(|model| model.id == "claude-sonnet-5")
-            .unwrap();
-        let config = LlmConfig {
-            request_models: RequestModelOverrides::parse(
-                r#"{"anthropic":{"claude-sonnet-5":"gateway/sonnet-alias"}}"#,
-                &all_models(),
-            )
-            .unwrap(),
-            ..Default::default()
-        };
-        let mut discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::from(["gateway/sonnet-alias".to_owned()]),
-            openai_responses_listed: true,
-            openai_responses: HashSet::new(),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-        assert!(ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &config
-        ));
-        discovered.anthropic.clear();
-        discovered
-            .openai_responses
-            .insert("gateway/sonnet-alias".to_owned());
-        assert!(!ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &config
-        ));
-    }
-
-    #[test]
-    fn discovery_matcher_allows_openai_prefixed_wire_name() {
-        let model = all_models()
-            .into_iter()
-            .find(|model| model.id == "gpt-5.6-sol")
-            .expect("gpt-5.6-sol built-in model exists");
-        let discovered = DiscoveredModels {
-            anthropic_listed: false,
-            anthropic: HashSet::new(),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from(["openai/gpt-5.6-sol".to_string()]),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-    }
-
-    #[test]
-    fn pruned_builtins_cannot_be_reintroduced_by_discovery() {
-        let configured = ModelRegistry::model_specs(&LlmConfig::default());
-        let discovered = DiscoveredModels {
-            anthropic_listed: false,
-            anthropic: HashSet::new(),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from([
-                "gpt-5.4-mini".to_string(),
-                "gpt-5.4".to_string(),
-                "gpt-5.5".to_string(),
-            ]),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(configured
-            .iter()
-            .all(|spec| !discovered.ids_for_backend(spec.backend).contains(&spec.id)));
-        assert!(ModelRegistry::discovery_fallback_backends(
-            &configured,
-            &discovered,
-            &LlmConfig::default()
-        )
-        .contains(&ModelBackend::OpenAIResponses));
-        for retired in ["gpt-5.4-mini", "gpt-5.4", "gpt-5.5"] {
-            assert!(configured.iter().all(|spec| spec.id != retired));
-        }
-    }
-
-    #[test]
-    fn discovery_matcher_strips_a_leading_models_segment_from_listed_ids() {
-        let model = all_models()
-            .into_iter()
-            .find(|model| model.id == "google/gemini-4-neon")
-            .unwrap();
-        let mut discovered = DiscoveredModels {
-            anthropic_listed: false,
-            anthropic: HashSet::new(),
-            openai_responses_listed: false,
-            openai_responses: HashSet::new(),
-            openai_chat_completions_listed: true,
-            openai_chat_completions: HashSet::from(["models/google/gemini-4-neon".to_owned()]),
-        };
-        assert!(ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-        discovered.openai_chat_completions = HashSet::from(["models/gemini-4-carbon".to_owned()]);
-        assert!(!ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-    }
-
-    #[test]
-    fn discovery_matcher_does_not_cross_backend_boundaries() {
-        let model = external_gateway_model();
-        let discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::new(),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from(
-                ["gateway-provider/example-org/Chat-Model".to_string()],
-            ),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(!ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-    }
-
-    #[test]
-    fn discovery_fallback_is_backend_specific() {
-        let specs = vec![external_gateway_model(), external_openai_model()];
-        let discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::from(["unmatched-anthropic".to_string()]),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from(["openai-compatible/custom".to_string()]),
-            openai_chat_completions_listed: true,
-            openai_chat_completions: HashSet::from([
-                "gateway-provider/example-org/Code-Model".to_string()
-            ]),
-        };
-
-        let fallback =
-            ModelRegistry::discovery_fallback_backends(&specs, &discovered, &LlmConfig::default());
-
-        assert!(fallback.contains(&ModelBackend::Anthropic));
-        assert!(!fallback.contains(&ModelBackend::OpenAIResponses));
     }
 
     #[test]
@@ -3632,166 +3271,6 @@ mod tests {
     async fn test_static_credential() {
         let cred = StaticCredential::new("test-key");
         assert_eq!(cred.get().await, Some("test-key".to_string()));
-    }
-
-    #[tokio::test]
-    async fn discovery_config_does_not_start_idle_credential_helper() {
-        let helper =
-            crate::CredentialHelper::new("echo test-token".to_string(), Duration::from_hours(1));
-        let config = LlmConfig {
-            credential_helper: Some(helper.clone()),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        assert!(ModelRegistry::build_discovery_config(&config)
-            .await
-            .is_none());
-        assert_eq!(
-            helper.credential_status().await,
-            crate::CredentialStatus::Idle
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_uses_cached_credential_helper_token() {
-        let helper =
-            crate::CredentialHelper::new("echo test-token".to_string(), Duration::from_hours(1));
-        assert!(helper.get().await.is_none());
-        helper.wait_for_settlement().await;
-        let config = LlmConfig {
-            credential_helper: Some(helper),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("cached helper token should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![("x-api-key".to_string(), "test-token".to_string())]
-        );
-        assert_eq!(
-            discovery.anthropic_models_url.as_deref(),
-            Some("https://proxy.example/v1/models")
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_uses_static_provider_keys() {
-        let config = LlmConfig {
-            anthropic_api_key: Some("anthropic-key".to_string()),
-            openai_api_key: Some("openai-key".to_string()),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            openai_responses_base_url: Some("https://proxy.example/v1/responses".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("static keys should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![("x-api-key".to_string(), "anthropic-key".to_string())]
-        );
-        assert_eq!(
-            discovery.openai_responses_auth_headers,
-            vec![("Authorization".to_string(), "Bearer openai-key".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_keeps_backend_with_available_credentials() {
-        let config = LlmConfig {
-            anthropic_base_url: Some("https://stale.example/v1/messages".to_string()),
-            openai_api_key: Some("openai-key".to_string()),
-            openai_responses_base_url: Some("https://proxy.example/v1/responses".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("OpenAI credentials should keep OpenAI discovery enabled");
-
-        assert!(discovery.anthropic_models_url.is_none());
-        assert_eq!(
-            discovery.openai_responses_models_url.as_deref(),
-            Some("https://proxy.example/v1/models")
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_prefers_cached_helper_over_static_key() {
-        let helper =
-            crate::CredentialHelper::new("echo helper-token".to_string(), Duration::from_hours(1));
-        assert!(helper.get().await.is_none());
-        helper.wait_for_settlement().await;
-        let config = LlmConfig {
-            credential_helper: Some(helper),
-            anthropic_api_key: Some("static-key".to_string()),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("cached helper token should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![("x-api-key".to_string(), "helper-token".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_preserves_bearer_for_cached_helper_token() {
-        let helper =
-            crate::CredentialHelper::new("echo bearer-token".to_string(), Duration::from_hours(1));
-        assert!(helper.get().await.is_none());
-        helper.wait_for_settlement().await;
-        let config = LlmConfig {
-            credential_helper: Some(helper),
-            auth_style: AuthStyle::PlainBearer,
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("cached helper token should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![(
-                "Authorization".to_string(),
-                "Bearer bearer-token".to_string()
-            )]
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_preserves_bearer_for_static_anthropic_key() {
-        let config = LlmConfig {
-            anthropic_api_key: Some("bearer-token".to_string()),
-            auth_style: AuthStyle::PlainBearer,
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("static bearer key should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![(
-                "Authorization".to_string(),
-                "Bearer bearer-token".to_string()
-            )]
-        );
     }
 
     #[test]
@@ -3887,7 +3366,7 @@ mod tests {
         );
     }
 
-    fn external_openai_model() -> super::super::ModelSpec {
+    pub(super) fn external_openai_model() -> super::super::ModelSpec {
         parse_external_models(
             r#"[{"id":"openai-compatible/custom","backend":"openai_responses","description":"OpenAI-compatible POC","context_window":128000,"max_output_tokens":32000,"recommended":false,"supports_tool_search":false}]"#,
         )
@@ -3897,7 +3376,7 @@ mod tests {
         .unwrap()
     }
 
-    fn external_chat_completions_model() -> super::super::ModelSpec {
+    pub(super) fn external_chat_completions_model() -> super::super::ModelSpec {
         parse_external_models(
             r#"[{"id":"gateway-provider/example-org/Code-Model","backend":"openai_chat_completions","description":"Code model via gateway","context_window":128000,"max_output_tokens":32000,"recommended":false,"supports_tool_search":false}]"#,
         )
@@ -4515,34 +3994,6 @@ mod tests {
         assert!(registry
             .get("gateway-provider/example-org/Code-Model")
             .is_some());
-    }
-
-    #[tokio::test]
-    async fn chat_base_url_builds_backend_scoped_discovery() {
-        let config = LlmConfig {
-            openai_api_key: Some("gateway-token".to_string()),
-            openai_chat_completions_base_url: Some(
-                "https://gateway.example/v1/chat/completions".to_string(),
-            ),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("chat endpoint should produce discovery config");
-
-        assert!(discovery.openai_responses_models_url.is_none());
-        assert_eq!(
-            discovery.openai_chat_completions_models_url.as_deref(),
-            Some("https://gateway.example/v1/models")
-        );
-        assert_eq!(
-            discovery.openai_chat_completions_auth_headers,
-            vec![(
-                "Authorization".to_string(),
-                "Bearer gateway-token".to_string()
-            )]
-        );
     }
 
     #[test]

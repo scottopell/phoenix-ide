@@ -1,30 +1,8 @@
-//! Dynamic model discovery from provider-compatible model listing endpoints.
-//!
-//! Queries `/v1/models` endpoints derived from configured base URLs to validate
-//! which configured models are available.
+//! Model listing fetchers: the `/v1/models` shape used by provider plans and
+//! the ChatGPT/Codex account catalog.
 
-use crate::ModelBackend;
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::sync::OnceLock;
-
-/// Configuration for model discovery
-pub struct DiscoveryConfig {
-    /// URL for Anthropic models endpoint
-    pub anthropic_models_url: Option<String>,
-    /// URL for the `OpenAI` Responses models endpoint.
-    pub openai_responses_models_url: Option<String>,
-    /// URL for the `OpenAI` Chat Completions models endpoint.
-    pub openai_chat_completions_models_url: Option<String>,
-    /// Auth headers to send to the Anthropic models endpoint.
-    pub anthropic_auth_headers: Vec<(String, String)>,
-    /// Auth headers to send to the `OpenAI` Responses models endpoint.
-    pub openai_responses_auth_headers: Vec<(String, String)>,
-    /// Auth headers to send to the `OpenAI` Chat Completions models endpoint.
-    pub openai_chat_completions_auth_headers: Vec<(String, String)>,
-    /// Custom headers to inject on discovery requests
-    pub custom_headers: Vec<(String, String)>,
-}
 
 /// `/v1/models` response — works for both Anthropic and `OpenAI`.
 #[derive(Debug, Deserialize)]
@@ -45,127 +23,6 @@ struct CodexModelsResponse {
 #[derive(Debug, Deserialize)]
 struct CodexModelData {
     slug: String,
-}
-
-#[derive(Debug, Default)]
-pub struct DiscoveredModels {
-    pub anthropic_listed: bool,
-    pub anthropic: HashSet<String>,
-    pub openai_responses_listed: bool,
-    pub openai_responses: HashSet<String>,
-    pub openai_chat_completions_listed: bool,
-    pub openai_chat_completions: HashSet<String>,
-}
-
-fn empty_ids() -> &'static HashSet<String> {
-    static EMPTY: OnceLock<HashSet<String>> = OnceLock::new();
-    EMPTY.get_or_init(HashSet::new)
-}
-
-impl DiscoveredModels {
-    #[must_use]
-    pub fn any_listed(&self) -> bool {
-        self.anthropic_listed || self.openai_responses_listed || self.openai_chat_completions_listed
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.anthropic.is_empty()
-            && self.openai_responses.is_empty()
-            && self.openai_chat_completions.is_empty()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.anthropic.len() + self.openai_responses.len() + self.openai_chat_completions.len()
-    }
-
-    #[must_use]
-    pub fn was_listed(&self, backend: ModelBackend) -> bool {
-        match backend {
-            ModelBackend::Anthropic => self.anthropic_listed,
-            ModelBackend::OpenAIResponses => self.openai_responses_listed,
-            ModelBackend::OpenAIChatCompletions => self.openai_chat_completions_listed,
-            ModelBackend::Mock => false,
-        }
-    }
-
-    #[must_use]
-    pub fn ids_for_backend(&self, backend: ModelBackend) -> &HashSet<String> {
-        match backend {
-            ModelBackend::Anthropic => &self.anthropic,
-            ModelBackend::OpenAIResponses => &self.openai_responses,
-            ModelBackend::OpenAIChatCompletions => &self.openai_chat_completions,
-            ModelBackend::Mock => empty_ids(),
-        }
-    }
-}
-
-/// Discover available model IDs from configured model-listing endpoints.
-///
-/// Returns backend-scoped model IDs that the endpoints report as available.
-pub async fn discover_models(config: &DiscoveryConfig) -> DiscoveredModels {
-    let mut models = DiscoveredModels::default();
-
-    if let Some(ref url) = config.anthropic_models_url {
-        match discover_provider(
-            url,
-            "anthropic",
-            config.anthropic_auth_headers.as_slice(),
-            &config.custom_headers,
-            &[("anthropic-version", "2023-06-01")],
-        )
-        .await
-        {
-            Ok(m) => {
-                models.anthropic_listed = true;
-                models.anthropic.extend(m);
-            }
-            Err(e) => tracing::warn!(provider = "anthropic", error = %e, "Discovery failed"),
-        }
-    }
-
-    if let Some(ref url) = config.openai_responses_models_url {
-        match discover_provider(
-            url,
-            "openai",
-            config.openai_responses_auth_headers.as_slice(),
-            &config.custom_headers,
-            &[],
-        )
-        .await
-        {
-            Ok(m) => {
-                models.openai_responses_listed = true;
-                models.openai_responses.extend(m);
-            }
-            Err(e) => {
-                tracing::warn!(provider = "openai", backend = "responses", error = %e, "Discovery failed");
-            }
-        }
-    }
-
-    if let Some(ref url) = config.openai_chat_completions_models_url {
-        match discover_provider(
-            url,
-            "openai",
-            config.openai_chat_completions_auth_headers.as_slice(),
-            &config.custom_headers,
-            &[],
-        )
-        .await
-        {
-            Ok(m) => {
-                models.openai_chat_completions_listed = true;
-                models.openai_chat_completions.extend(m);
-            }
-            Err(e) => {
-                tracing::warn!(provider = "openai", backend = "chat_completions", error = %e, "Discovery failed");
-            }
-        }
-    }
-
-    models
 }
 
 /// Discover the model catalog available to one ChatGPT/Codex account.
@@ -205,45 +62,27 @@ fn codex_model_slugs(models: CodexModelsResponse) -> HashSet<String> {
     models.models.into_iter().map(|model| model.slug).collect()
 }
 
-/// Discover model IDs from a single provider endpoint.
-async fn discover_provider(
+/// GET one `{ "data": [{ "id": ... }] }` model listing (`OpenAI` and
+/// Anthropic shape), sending `headers` in order.
+///
+/// # Errors
+///
+/// Returns a description of the transport, status or parse failure.
+pub async fn fetch_model_listing(
     url: &str,
-    provider_name: &str,
-    auth_headers: &[(String, String)],
-    custom_headers: &[(String, String)],
-    extra_headers: &[(&str, &str)],
-) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
-    let client = reqwest::Client::new();
-    let mut request = client
-        .get(url)
-        .header("provider", provider_name)
-        .timeout(std::time::Duration::from_secs(5));
-
-    for &(key, value) in extra_headers {
-        request = request.header(key, value);
-    }
-    for (key, value) in auth_headers {
+    headers: &[(String, String)],
+    timeout: std::time::Duration,
+) -> Result<HashSet<String>, String> {
+    let mut request = reqwest::Client::new().get(url).timeout(timeout);
+    for (key, value) in headers {
         request = request.header(key.as_str(), value.as_str());
     }
-    for (key, value) in custom_headers {
-        request = request.header(key.as_str(), value.as_str());
-    }
-
-    let response = request.send().await?;
-
+    let response = request.send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {
-        return Err(format!(
-            "{provider_name} models endpoint returned {}",
-            response.status()
-        )
-        .into());
+        return Err(format!("models endpoint returned {}", response.status()));
     }
-
-    let models_response: ModelsResponse = response.json().await?;
-    let ids: HashSet<String> = models_response.data.into_iter().map(|m| m.id).collect();
-
-    tracing::info!("Discovered {} {} models", ids.len(), provider_name);
-    Ok(ids)
+    let models: ModelsResponse = response.json().await.map_err(|e| e.to_string())?;
+    Ok(models.data.into_iter().map(|m| m.id).collect())
 }
 
 #[cfg(test)]

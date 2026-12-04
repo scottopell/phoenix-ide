@@ -723,11 +723,13 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::warn!(error = %e, "chain_qa startup sweep failed"),
     }
 
-    // Initialize LLM registry with model discovery
+    // Model listings refresh in the background; startup never waits on them.
     startup.enter("llm_model_discovery");
     let llm_config = LlmConfig::from_env(runtime_env.clone());
     let credential_helper = llm_config.credential_helper.clone();
-    let llm_registry = Arc::new(ModelRegistry::new_with_discovery(&llm_config).await);
+    let llm_registry = Arc::new(ModelRegistry::new(&llm_config));
+    // Detached: the loop holds a Weak and ends when the registry is dropped.
+    drop(llm_registry.spawn_listing_refresh());
 
     if llm_registry.has_models() {
         tracing::info!(
