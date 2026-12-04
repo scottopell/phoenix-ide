@@ -34,6 +34,7 @@ function row(id: string): ProductConversationListRow {
     cached_pr: null,
     monitored: false,
     question_with_coordinator_since: null,
+    attention: null,
   };
 }
 

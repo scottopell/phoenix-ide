@@ -475,6 +475,9 @@ AND SHALL reflect in it every list write made before it was read
 
 THE SYSTEM SHALL stamp each list event with a sequence that grows from one event to the next on a connection
 
+THE SYSTEM SHALL name in each list row what its latest transcript row waits on the user for, when it waits: a task approval, an answer to a question, or a successor for used-up context
+AND SHALL give each of these its own value, so that a switch between two of them changes the list
+
 THE SYSTEM SHALL run every write to a table the list is read from through one write path that records the change, and SHALL reject such a write elsewhere in production code at check time
 
 WHEN the list cannot be read for a connected client
