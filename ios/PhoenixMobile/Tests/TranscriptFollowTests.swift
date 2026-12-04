@@ -402,6 +402,12 @@ final class TranscriptFollowTests: XCTestCase {
             settle(0.03)
         }
         settle()
+        // Back down as a reader does, in steps, the last of which puts the reply's end
+        // at the edge: each is a move at the tail, not only the last.
+        while below(view) > 10 {
+            view.contentOffset.y += 10
+            settle(0.05)
+        }
         view.contentOffset.y += below(view)
         settle()
         XCTAssertEqual(below(view), 0, accuracy: 2)
