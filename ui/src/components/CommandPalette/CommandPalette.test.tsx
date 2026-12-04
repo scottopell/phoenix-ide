@@ -143,6 +143,7 @@ describe('CommandPalette lifecycle availability', () => {
       await settle();
       expect(mocks.listProductConversations.mock.calls.map((call) => call[1])).toEqual(['open']);
       fireEvent.keyDown(window, { key: 'p', metaKey: true });
+      await settle();
       expect(mocks.listProductConversations.mock.lastCall![1]).toBe('all');
     });
 

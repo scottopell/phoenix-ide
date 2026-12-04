@@ -3,7 +3,7 @@ import { ConversationContext } from './ConversationContext';
 import { DraftContext } from './DraftContext';
 import type { ConversationStore } from './ConversationStore';
 import { api } from '../api';
-import type { Conversation, ProductConversationListResponse } from '../api';
+import type { Conversation } from '../api';
 import { cacheDB } from '../cache';
 import { clearLastViewer } from '../storage/lastViewerStorage';
 import { clearTerminalPaneStorage } from '../storage/terminalPaneStorage';
@@ -12,123 +12,22 @@ import {
   notifyProductConversationDeleted,
   notifyProductConversationListMayHaveChanged,
   notifyProductConversationSnapshotChanged,
-  notifyProductConversationsReconciled,
 } from '../notifications';
+import { subscribeProductConversationList, subscribeTranscriptRowsMayHaveChanged } from './productConversationList';
 
-const POLL_INTERVAL_MS = 5000;
-/** Longest a poll reuses the archived rows it already holds. */
+const TRANSCRIPT_RETRY_FIRST_MS = 1_000;
+const TRANSCRIPT_RETRY_MAX_MS = 30_000;
+/** Longest a stream-triggered read reuses the archived rows it already holds. */
 const ARCHIVED_REUSE_MS = 60_000;
 
-/** A poll may reuse archived rows; every other refresh reads them. */
-type RefreshKind = 'poll' | 'full';
+/** A stream-triggered read may reuse archived rows; every other refresh reads them. */
+type RefreshKind = 'changed' | 'full';
 interface LoadedRows {
   activeIds: ReadonlySet<string>;
   archived: Conversation[];
-  /** When the archived answer arrived; null when a poll may not reuse it. */
+  /** When the archived answer arrived; null when a stream-triggered read may not reuse it. */
   archivedAt: number | null;
 }
-const AGGREGATE_EVENT_RETRY_MAX_MS = 30_000;
-
-/**
- * The open conversations and the Coordinator. Asking for closed ones here would
- * list every conversation on each connect; a page showing a closed one rereads
- * itself instead, because it finds its identity absent.
- */
-function authoritativeIdentities(response: ProductConversationListResponse): ReadonlySet<string> {
-  const identities = new Set(response.product_conversations.map((row) => row.product_conversation_id));
-  if (response.coordinator) identities.add(response.coordinator.product_conversation_id);
-  return identities;
-}
-
-export function subscribeToAggregateDeletionEvents(): () => void {
-  let source: EventSource | null = null;
-  let retryTimer: number | null = null;
-  let retryDelayMs = 1_000;
-  let stopped = false;
-
-  const connect = () => {
-    if (stopped || !navigator.onLine || typeof EventSource === 'undefined') return;
-    const openedSource = new EventSource('/api/product-conversations/events');
-    source = openedSource;
-    openedSource.onopen = () => {
-      void api.listProductConversations()
-        .then((response) => {
-          if (stopped) return;
-          notifyProductConversationsReconciled(authoritativeIdentities(response));
-          notifyProductConversationListMayHaveChanged();
-        })
-        .catch(() => {
-          if (source !== openedSource) return;
-          openedSource.close();
-          source = null;
-          retryDelayMs = Math.min(retryDelayMs * 2, AGGREGATE_EVENT_RETRY_MAX_MS);
-          scheduleReconciliation();
-        });
-    };
-    openedSource.addEventListener('conversation_hard_deleted', (event) => {
-      retryDelayMs = 1_000;
-      let payload: unknown;
-      try {
-        payload = JSON.parse((event as MessageEvent<string>).data);
-      } catch {
-        return;
-      }
-      if (
-        typeof payload !== 'object' || payload === null
-        || typeof (payload as { conversation_id?: unknown }).conversation_id !== 'string'
-        || !Array.isArray((payload as { deleted_conversation_ids?: unknown }).deleted_conversation_ids)
-        || !(payload as { deleted_conversation_ids: unknown[] }).deleted_conversation_ids.every(
-          (id) => typeof id === 'string',
-        )
-      ) return;
-      const data = payload as { conversation_id: string; deleted_conversation_ids: string[] };
-      window.dispatchEvent(new CustomEvent('phoenix:conversation-hard-deleted', {
-        detail: {
-          conversationId: data.conversation_id,
-          deletedConversationIds: data.deleted_conversation_ids,
-        },
-      }));
-    });
-    openedSource.onerror = () => {
-      openedSource.close();
-      if (source !== openedSource) return;
-      source = null;
-      retryDelayMs = Math.min(retryDelayMs * 2, AGGREGATE_EVENT_RETRY_MAX_MS);
-      scheduleReconciliation();
-    };
-  };
-
-  const scheduleReconciliation = () => {
-    if (stopped || retryTimer !== null) return;
-    retryTimer = window.setTimeout(() => {
-      retryTimer = null;
-      void api.listProductConversations()
-        .then((response) => {
-          if (stopped) return;
-          notifyProductConversationsReconciled(authoritativeIdentities(response));
-          notifyProductConversationListMayHaveChanged();
-          connect();
-        })
-        .catch(() => {
-          retryDelayMs = Math.min(retryDelayMs * 2, AGGREGATE_EVENT_RETRY_MAX_MS);
-          scheduleReconciliation();
-        });
-    }, retryDelayMs);
-  };
-
-  const handleOnline = () => {
-    if (!stopped && source === null && retryTimer === null) scheduleReconciliation();
-  };
-  window.addEventListener('online', handleOnline);
-  connect();
-  return () => {
-    stopped = true;
-    source?.close();
-    if (retryTimer !== null) window.clearTimeout(retryTimer);
-    window.removeEventListener('online', handleOnline);
-  };
-}
-
 /**
  * Pure refresh implementation. Reconciles the store with the cache and
  * the server's `listConversations` / `listArchivedConversations`
@@ -148,9 +47,9 @@ export function subscribeToAggregateDeletionEvents(): () => void {
  * triggers exactly one trailing re-fire after the in-flight call
  * settles. Any number of pokes during one in-flight collapse to that
  * single re-fire — without this, a sidebar mutation (rename / archive /
- * delete) that lands while the 5s driver tick is mid-flight would be
- * silently dropped and the sidebar would reflect pre-mutation state
- * until the next tick.
+ * delete) that lands while a stream-triggered read is mid-flight would
+ * be silently dropped and the sidebar would reflect pre-mutation state
+ * until the next read.
  *
  * Await semantics: callers who `await refresh()` get a promise that
  * resolves only after a refresh attempt that observed their poke has
@@ -161,7 +60,8 @@ export function subscribeToAggregateDeletionEvents(): () => void {
  * trailing fire ran. (Today no caller awaits, but the contract should
  * hold by default.)
  */
-async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full'): Promise<void> {
+/** Resolves true when the server's rows were read and applied. */
+async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full'): Promise<boolean> {
   // Flags live on the store so they're shared across every consumer
   // that might trigger a refresh (the driver, post-mutation pokes from
   // ConversationListPage handlers, the onConversationCreated callback
@@ -171,14 +71,14 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     __refreshPending?: boolean;
     __refreshPendingKind?: RefreshKind;
     __refreshLoaded?: LoadedRows;
-    __refreshPendingPromise?: Promise<void> | undefined;
-    __refreshPendingResolve?: (() => void) | undefined;
+    __refreshPendingPromise?: Promise<boolean> | undefined;
+    __refreshPendingResolve?: ((read: boolean) => void) | undefined;
   };
   if (f.__refreshInFlight) {
     if (kind === 'full' || f.__refreshPendingKind === undefined) f.__refreshPendingKind = kind;
     if (!f.__refreshPending) {
       f.__refreshPending = true;
-      f.__refreshPendingPromise = new Promise<void>((resolve) => {
+      f.__refreshPendingPromise = new Promise<boolean>((resolve) => {
         f.__refreshPendingResolve = resolve;
       });
     }
@@ -186,7 +86,8 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     return f.__refreshPendingPromise!;
   }
   f.__refreshInFlight = true;
-  // Survives a failed or offline full refresh, so a later poll completes it.
+  let read = false;
+  // Survives a failed or offline full refresh, so a later read completes it.
   if (kind === 'full' && f.__refreshLoaded) f.__refreshLoaded = { ...f.__refreshLoaded, archivedAt: null };
   try {
     // The cache can hold older reused rows, so it only seeds a store no read has filled.
@@ -201,13 +102,14 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
       }
     }
 
-    if (!navigator.onLine) return;
+    if (!navigator.onLine) return false;
 
     const { freshActive, freshArchived, archivedRead, loaded } = await loadRows(f.__refreshLoaded, (rows) => {
       store.upsertSnapshots(rows, { allowEqualTimestampSlugMove: true });
     });
     if (archivedRead) store.upsertSnapshots(freshArchived, { allowEqualTimestampSlugMove: true });
     f.__refreshLoaded = loaded;
+    read = true;
     try {
       await cacheDB.syncConversations([...freshActive, ...freshArchived]);
     } catch {
@@ -215,7 +117,7 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     }
   } catch {
     // Network failure leaves the store untouched. Live atoms still
-    // reflect SSE state; the next successful poll reconciles.
+    // reflect SSE state; the next successful read reconciles.
   } finally {
     f.__refreshInFlight = false;
     if (f.__refreshPending) {
@@ -232,9 +134,10 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
       // not when it starts. A failed trailing fire still resolves (the
       // outer try/catch swallows network errors), so awaiters never
       // hang on a transient outage.
-      void refreshOnce(store, pendingKind).then(() => pendingResolve?.());
+      void refreshOnce(store, pendingKind).then((trailingRead) => pendingResolve?.(trailingRead));
     }
   }
+  return read;
 }
 
 /**
@@ -264,7 +167,7 @@ async function loadRows(
   }
   const freshArchived = await api.listArchivedConversations();
   const archivedIds = new Set(freshArchived.map((row) => row.id));
-  // A row in neither answer moved between the reads or was deleted: the next poll looks again.
+  // A row in neither answer moved between the reads or was deleted: the next read looks again.
   const settled = gone.every((id) => archivedIds.has(id));
   return {
     freshActive, freshArchived, archivedRead: true,
@@ -291,7 +194,7 @@ function useStoreFromContext(label: string): ConversationStore {
 /**
  * Side-effect-free accessor: returns `{ refresh }` for callers that
  * want to trigger a manual reconcile (e.g. after a mutation API call).
- * Does NOT mount any pollers or listeners — only the driver does that.
+ * Does NOT mount any listeners — only the driver does that.
  *
  * Mount the driver exactly once per app — see
  * {@link useConversationsRefreshDriver}, which `ConversationProvider`
@@ -303,18 +206,18 @@ export function useConversationsRefresh(): {
   refresh: () => Promise<void>;
 } {
   const store = useStoreFromContext('useConversationsRefresh');
-  const refresh = useCallback(() => refreshOnce(store), [store]);
+  const refresh = useCallback(async () => { await refreshOnce(store); }, [store]);
   return { refresh };
 }
 
 /**
- * Owns the periodic refresh + online + hard-delete listeners. Mount
+ * Owns the stream-triggered refresh + online + hard-delete listeners. Mount
  * this exactly once per app — `ConversationProvider` already does so.
  * Other consumers should use {@link useConversationsRefresh}.
  *
  * Why split: pre-split, both the provider's driver and any consumer
- * that wanted `refresh` would mount duplicate intervals + listeners,
- * causing 2× polling and 2× reactions to every cascade event
+ * that wanted `refresh` would mount duplicate listeners, causing 2×
+ * reads and 2× reactions to every cascade event
  * (Codex review on PR #26). The accessor / driver split makes the
  * side-effect surface explicit at the call site.
  */
@@ -332,26 +235,67 @@ export function useConversationsRefreshDriver(): void {
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
-  // Initial load + periodic refresh.
+  // Initial load (from the cache too, offline), then a read whenever the
+  // list stream says transcript rows may have changed. The open
+  // conversation's own stream keeps its row current between reads. Rows the
+  // list said changed stay owed until a read succeeds: a failed read is
+  // retried with growing delays, and again on the next signal or online.
   useEffect(() => {
-    void refreshRef.current();
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
-        void refreshRef.current('poll');
-        // Read state (including the Global conversation's) lives on the
-        // product list, which ordinary snapshot changes alone don't refresh.
-        notifyProductConversationListMayHaveChanged();
-      }
-    }, POLL_INTERVAL_MS);
-    return () => window.clearInterval(interval);
+    let stopped = false;
+    /** Reads asked for (the initial load is the first); a count, not a time. */
+    let owed = 1;
+    /** The highest `owed` a successful read has covered. */
+    let applied = 0;
+    let retryTimer: number | null = null;
+    let retryDelayMs = TRANSCRIPT_RETRY_FIRST_MS;
+    const clearRetry = () => {
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      retryTimer = null;
+    };
+    const read = (kind: RefreshKind) => {
+      const covers = owed;
+      void refreshRef.current(kind).then((succeeded) => {
+        if (stopped) return;
+        if (succeeded) applied = Math.max(applied, covers);
+        if (applied >= owed) {
+          retryDelayMs = TRANSCRIPT_RETRY_FIRST_MS;
+          clearRetry();
+          return;
+        }
+        if (succeeded || retryTimer !== null) return;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          if (applied < owed) read('changed');
+        }, retryDelayMs);
+        retryDelayMs = Math.min(retryDelayMs * 2, TRANSCRIPT_RETRY_MAX_MS);
+      });
+    };
+    read('full');
+    const stopTranscriptChanges = subscribeTranscriptRowsMayHaveChanged(() => {
+      owed += 1;
+      read('changed');
+    });
+    const stopList = subscribeProductConversationList(() => {});
+    // Online → read at once (catches up after a sleep or a network outage).
+    const handleOnline = () => {
+      retryDelayMs = TRANSCRIPT_RETRY_FIRST_MS;
+      clearRetry();
+      read('full');
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      stopped = true;
+      clearRetry();
+      stopTranscriptChanges();
+      stopList();
+      window.removeEventListener('online', handleOnline);
+    };
   }, []);
-
-  useEffect(() => subscribeToAggregateDeletionEvents(), []);
 
   // REQ-BED-032: hard-delete cascade. The per-conversation SSE channel
   // emits this after the row is gone server-side. Remove the atom
   // directly so the sidebar updates immediately rather than waiting
-  // for the next poll tick.
+  // for the next read.
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{
@@ -383,7 +327,7 @@ export function useConversationsRefreshDriver(): void {
         }
         clearDraftStorage(conversationId);
       }
-      // Always re-poll — the deleted row may have been part of a chain
+      // Always reread — the deleted row may have been part of a chain
       // whose other members' counts are now stale.
       void refreshRef.current();
     };
@@ -392,14 +336,4 @@ export function useConversationsRefreshDriver(): void {
       window.removeEventListener('phoenix:conversation-hard-deleted', handler);
     };
   }, [store, draftStore]);
-
-  // Online → immediately reconcile (catches up after a sleep / network
-  // outage).
-  useEffect(() => {
-    const handler = () => {
-      void refreshRef.current();
-    };
-    window.addEventListener('online', handler);
-    return () => window.removeEventListener('online', handler);
-  }, []);
 }

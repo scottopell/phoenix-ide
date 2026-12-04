@@ -6,7 +6,7 @@ import {
 } from '../notifications';
 import { act, render, fireEvent, waitFor } from '@testing-library/react';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
-import { refreshProductConversationList } from '../conversation/productConversationList';
+import { sendListAgain } from '../conversation/productConversationStreamDouble';
 import { ConflictError } from '../api';
 import type { Conversation, ProductConversationListRow } from '../api';
 
@@ -207,7 +207,6 @@ describe('Sidebar — ProductConversation navigation', () => {
         <RouteHarness />
       </MemoryRouter>,
     );
-    const signal = apiMock.listProductConversations.mock.calls[0]![0] as AbortSignal;
 
     expect(getByRole('button', { name: /Open …/ })).toBeInTheDocument();
     expect(getByRole('button', { name: /History …/ })).toBeInTheDocument();
@@ -219,8 +218,8 @@ describe('Sidebar — ProductConversation navigation', () => {
     expect(getByRole('button', { name: /History …/ })).toBeInTheDocument();
     expect(getByRole('list', { name: '' })).toHaveTextContent('Loading conversations');
     expect(queryByText('No Open conversations')).toBeNull();
-    expect(apiMock.listProductConversations).toHaveBeenCalledTimes(1);
-    expect(signal.aborted).toBe(false);
+    // One connection across the route change: the list was read once.
+    await waitFor(() => expect(apiMock.listProductConversations).toHaveBeenCalledTimes(1));
 
     await act(async () => {
       resolveList({ product_conversations: [], coordinator: null, history_count: 0 });
@@ -462,7 +461,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     apiMock.getProductConversationSnapshot.mockReturnValue(new Promise(() => {}));
     act(() => { notifyProductConversationListMayHaveChanged(); });
     await waitFor(() => expect(apiMock.getProductConversationSnapshot.mock.calls.length).toBeGreaterThan(reads));
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     expect(shownRow()).not.toBeNull();
     expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all');
   });
@@ -507,7 +506,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     await waitFor(() => expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'true'));
     rerender(sidebar(null));
     await waitFor(() => expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'false'));
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('open');
   });
 
@@ -533,9 +532,9 @@ describe('Sidebar — ProductConversation navigation', () => {
     apiMock.getProductConversationSnapshot.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
     apiMock.listProductConversations.mockClear();
     rerender(sidebar('middle-of-open'));
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     await act(async () => answer({ product_conversation_id: 'pc-open', ordinary_lifecycle: 'open', segments: [] }));
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
   });
 
@@ -547,7 +546,7 @@ describe('Sidebar — ProductConversation navigation', () => {
         <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[row]} archivedConversations={[row]} activeSlug="row-both" onConversationCreated={vi.fn()} />
       </MemoryRouter>,
     );
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     expect(getByRole('button', { name: /History/ })).toHaveAttribute('aria-pressed', 'false');
     expect(apiMock.listProductConversations.mock.calls.map((call) => call[1])).not.toContain('all');
   });
@@ -589,7 +588,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     const observer = new MutationObserver(() => pressed.push(tab.getAttribute('aria-pressed')));
     observer.observe(tab, { attributes: true, attributeFilter: ['aria-pressed'] });
     rerender(sidebar('pc-open'));
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     observer.disconnect();
     expect(pressed).toEqual([]);
     expect(getByRole('button', { name: /^Open \d/ })).toHaveAttribute('aria-pressed', 'true');
@@ -629,7 +628,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     const { rerender } = render(sidebar(false));
     await waitFor(() => expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('all'));
     rerender(sidebar(true));
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     expect(apiMock.listProductConversations.mock.lastCall?.[1]).toBe('open');
   });
 
@@ -683,7 +682,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     const snapshotListener = vi.fn();
     const unsubscribe = subscribeProductConversationSnapshotChanged('pc-rename', snapshotListener);
 
-    const { getByRole, findByRole, findByText } = render(
+    const { getByRole, findByRole, findByText, queryByText } = render(
       <MemoryRouter initialEntries={['/product-conversations/pc-rename']}>
         <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="pc-rename" onConversationCreated={vi.fn()} />
       </MemoryRouter>,
@@ -694,8 +693,11 @@ describe('Sidebar — ProductConversation navigation', () => {
     fireEvent.change(getByRole('textbox'), { target: { value: 'New Product' } });
     fireEvent.click(getByRole('button', { name: 'Rename' }));
 
+    await waitFor(() => expect(snapshotListener).toHaveBeenCalledTimes(1));
+    // The rename's response leaves the list alone; the stream sends the row.
+    expect(queryByText('New Product')).toBeNull();
+    await act(async () => { await sendListAgain(); });
     expect(await findByText('New Product')).toBeInTheDocument();
-    expect(snapshotListener).toHaveBeenCalledTimes(1);
     unsubscribe();
   });
 
@@ -759,7 +761,7 @@ describe('Sidebar — ProductConversation navigation', () => {
       </MemoryRouter>,
     );
 
-    await act(async () => { await refreshProductConversationList(); });
+    await act(async () => { await sendListAgain(); });
     await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-newer"]')).not.toBeNull());
     resolveFirst({ product_conversations: [makeProductConversation('pc-older')] });
 
@@ -769,34 +771,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     });
   });
 
-  it('coalesces product-list refresh triggers from visibility, focus, and online without request loops', async () => {
-    const { container } = render(
-      <MemoryRouter initialEntries={['/c/cached-slug']}>
-        <Sidebar
-          collapsed={false}
-          onToggle={vi.fn()}
-          conversations={[makeConv('cached-id', 'cached-slug')]}
-          archivedConversations={[]}
-          activeSlug="cached-slug"
-          onConversationCreated={vi.fn()}
-        />
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-open"]')).not.toBeNull());
-    apiMock.listProductConversations.mockResolvedValueOnce({
-      product_conversations: [makeProductConversation('pc-refreshed')],
-    });
-
-    document.dispatchEvent(new Event('visibilitychange'));
-    window.dispatchEvent(new Event('focus'));
-    window.dispatchEvent(new Event('online'));
-
-    await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-refreshed"]')).not.toBeNull());
-    expect(apiMock.listProductConversations).toHaveBeenCalledTimes(2);
-  });
-
-  it('coalesces product-list refresh triggers from conversation store mutations without request loops', async () => {
+  it('shows the list the server sends after a change, and reads nothing on focus or revisions', async () => {
     const { container } = render(
       <MemoryRouter initialEntries={['/c/cached-slug']}>
         <Sidebar
@@ -815,12 +790,17 @@ describe('Sidebar — ProductConversation navigation', () => {
       product_conversations: [makeProductConversation('pc-updated')],
     });
 
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+    const revisionPublished = new Promise<void>((resolve) => {
+      const stop = subscribeProductConversationListRevision(() => { stop(); resolve(); });
+    });
     notifyProductConversationListMayHaveChanged();
-    notifyProductConversationListMayHaveChanged();
-    notifyProductConversationListMayHaveChanged();
+    await act(async () => { await revisionPublished; });
+    expect(apiMock.listProductConversations).toHaveBeenCalledTimes(1);
 
-    await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-updated"]')).not.toBeNull());
-    expect(apiMock.listProductConversations).toHaveBeenCalledTimes(2);
+    await act(async () => { await sendListAgain(); });
+    expect(container.querySelector('[data-product-conversation-id="pc-updated"]')).not.toBeNull();
   });
 
   it('labels the global nav entry as Ember', async () => {

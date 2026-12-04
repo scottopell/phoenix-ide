@@ -13,7 +13,7 @@ import {
   ConversationProvider,
   ConversationStore,
 } from './';
-import { subscribeToAggregateDeletionEvents, useConversationsRefresh } from './useConversationsRefresh';
+import { useConversationsRefresh } from './useConversationsRefresh';
 import { ConversationContext } from './ConversationContext';
 import { DraftContext } from './DraftContext';
 import type { DraftStore } from './DraftStore';
@@ -23,8 +23,8 @@ import {
 } from '../storage/lastViewerStorage';
 import { terminalPaneStorageKey } from '../storage/terminalPaneStorage';
 import { api, type Conversation, type ProductConversationListRow } from '../api';
+import { sendListAgain } from './productConversationStreamDouble';
 import {
-  subscribeProductConversationsReconciled,
   subscribeProductConversationListRevision,
   subscribeProductConversationSnapshotChanged,
 } from '../notifications';
@@ -75,130 +75,30 @@ function CaptureStore({
   return null;
 }
 
-describe('aggregate deletion event subscription', () => {
-  const originalEventSource = globalThis.EventSource;
-
-  afterEach(() => {
-    globalThis.EventSource = originalEventSource;
-    vi.useRealTimers();
-  });
-
-  it('forwards the aggregate member set and closes on cleanup', () => {
-    const listeners = new Map<string, EventListener>();
-    const close = vi.fn();
-    class FakeEventSource {
-      onerror: (() => void) | null = null;
-      constructor(public url: string) {}
-      addEventListener(type: string, listener: EventListener) { listeners.set(type, listener); }
-      close = close;
-    }
-    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
-    const received = vi.fn();
-    window.addEventListener('phoenix:conversation-hard-deleted', received, { once: true });
-
-    const unsubscribe = subscribeToAggregateDeletionEvents();
-    listeners.get('conversation_hard_deleted')?.(new MessageEvent('conversation_hard_deleted', {
-      data: JSON.stringify({
-        sequence_id: 0,
-        conversation_id: 'product-id',
-        deleted_conversation_ids: ['root-id', 'leaf-id'],
-      }),
-    }));
-
-    expect(received).toHaveBeenCalledOnce();
-    expect((received.mock.calls[0]![0] as CustomEvent).detail).toEqual({
-      conversationId: 'product-id',
-      deletedConversationIds: ['root-id', 'leaf-id'],
-    });
-    unsubscribe();
-    expect(close).toHaveBeenCalledOnce();
-  });
-
-  it.each(['open', 'retry'])('reports the Coordinator as authoritative on %s', async (via) => {
-    vi.useFakeTimers();
-    const instances: Array<{ onopen: (() => void) | null; onerror: (() => void) | null }> = [];
-    class FakeEventSource {
-      onerror: (() => void) | null = null;
-      onopen: (() => void) | null = null;
-      close = vi.fn();
-      constructor() { instances.push(this); }
-      addEventListener() {}
-    }
-    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
-    vi.mocked(api.listProductConversations).mockResolvedValueOnce({
-      product_conversations: [{ product_conversation_id: 'ordinary' } as ProductConversationListRow],
-      coordinator: { product_conversation_id: 'ember', read_state: { state: 'read' } },
-    });
-    const reconciled = vi.fn();
-    const stop = subscribeProductConversationsReconciled(reconciled);
-    const unsubscribe = subscribeToAggregateDeletionEvents();
-    if (via === 'open') instances[0]!.onopen!();
-    else instances[0]!.onerror!();
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect([...reconciled.mock.calls[0]![0] as Set<string>]).toEqual(['ordinary', 'ember']);
-    unsubscribe();
-    stop();
-    // The list notification is module state: let it fire before real timers return.
-    await vi.runOnlyPendingTimersAsync();
-  });
-
-  it('keeps exponential stream backoff across successful REST reconciliation', async () => {
-    vi.useFakeTimers();
-    const delays: number[] = [];
-    const originalSetTimeout = window.setTimeout;
-    const timeoutSpy = vi.spyOn(window, 'setTimeout').mockImplementation(((handler: TimerHandler, timeout?: number) => {
-      if ((timeout ?? 0) >= 1_000) delays.push(timeout ?? 0);
-      return originalSetTimeout(handler, timeout);
-    }) as typeof window.setTimeout);
-    const instances: Array<{ onerror: (() => void) | null; onopen: (() => void) | null }> = [];
-    class FakeEventSource {
-      onerror: (() => void) | null = null;
-      onopen: (() => void) | null = null;
-      close = vi.fn();
-      constructor() { instances.push(this); }
-      addEventListener() {}
-    }
-    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
-
-    const unsubscribe = subscribeToAggregateDeletionEvents();
-    instances[0]!.onerror?.();
-    await vi.advanceTimersByTimeAsync(2_000);
-    instances[1]!.onerror?.();
-    await vi.advanceTimersByTimeAsync(4_000);
-
-    expect(delays.slice(0, 2)).toEqual([2_000, 4_000]);
-    unsubscribe();
-    await vi.runAllTimersAsync();
-    timeoutSpy.mockRestore();
-  });
-
-  it('bounds reconnect delay and cleanup cancels the pending retry', () => {
-    vi.useFakeTimers();
-    const instances: Array<{ onerror: (() => void) | null; close: ReturnType<typeof vi.fn> }> = [];
-    class FakeEventSource {
-      onerror: (() => void) | null = null;
-      close = vi.fn();
-      constructor() { instances.push(this); }
-      addEventListener() {}
-    }
-    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
-
-    const unsubscribe = subscribeToAggregateDeletionEvents();
-    instances[0]!.onerror?.();
-    unsubscribe();
-    vi.runAllTimers();
-
-    expect(instances).toHaveLength(1);
-    expect(instances[0]!.close).toHaveBeenCalledOnce();
-  });
-});
-
 describe('useConversationsRefreshDriver requests', () => {
   const active = vi.mocked(api.listConversations);
   const archived = vi.mocked(api.listArchivedConversations);
+  const products = vi.mocked(api.listProductConversations);
   const counts = () => [active.mock.calls.length, archived.mock.calls.length];
   const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-  const visibility = { value: 'visible' as DocumentVisibilityState };
+  const listRow = (id: string, overrides: Partial<ProductConversationListRow> = {}): ProductConversationListRow => ({
+    product_conversation_id: id,
+    canonical_route: `/c/${id}`,
+    canonical_root: { transcript_row_id: `root-${id}`, slug: id, title: id },
+    lifecycle: { state: 'open', close_action: { availability: 'available' } },
+    latest_transcript_row_id: `root-${id}`,
+    updated_at: '2026-12-01T00:00:00Z',
+    presentation: { kind: 'state', display_name: id, presentation_mode: 'idle' },
+    read_state: { state: 'read' },
+    cached_pr: null,
+    monitored: false,
+    question_with_coordinator_since: null,
+    attention: null,
+    ...overrides,
+  });
+  const serveList = (rows: ProductConversationListRow[]) => {
+    products.mockImplementation(() => Promise.resolve({ product_conversations: rows, coordinator: null, history_count: 0 }));
+  };
   let refresh: () => Promise<void>;
 
   function Capture() {
@@ -208,13 +108,14 @@ describe('useConversationsRefreshDriver requests', () => {
 
   beforeEach(async () => {
     vi.useFakeTimers();
-    visibility.value = 'visible';
-    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility.value);
     active.mockClear();
     archived.mockClear();
+    serveList([listRow('a')]);
     render(<ConversationProvider><Capture /></ConversationProvider>);
     await advance(0);
-    expect(counts()).toEqual([1, 1]);
+    // The initial load, then a read for the list stream's first list,
+    // which reuses the archived rows just read.
+    expect(counts()).toEqual([2, 1]);
   });
   afterEach(async () => {
     cleanup();
@@ -222,21 +123,63 @@ describe('useConversationsRefreshDriver requests', () => {
     vi.restoreAllMocks();
     active.mockImplementation(() => Promise.resolve([]));
     archived.mockImplementation(() => Promise.resolve([]));
-    vi.mocked(api.listProductConversations).mockImplementation(() => Promise.resolve({ product_conversations: [], coordinator: null }));
+    products.mockImplementation(() => Promise.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     vi.useRealTimers();
   });
 
-  it('polls active rows every 5 seconds and archived rows once a minute', async () => {
-    await advance(55_000);
-    expect(counts()).toEqual([12, 1]);
-    await advance(5_000);
-    expect(counts()).toEqual([13, 2]);
+  it('reads nothing on a timer', async () => {
+    await advance(120_000);
+    expect(counts()).toEqual([2, 1]);
   });
 
-  it('does not poll while hidden', async () => {
-    visibility.value = 'hidden';
-    await advance(60_000);
-    expect(counts()).toEqual([1, 1]);
+  it('reads nothing when a list changes only what it says about reading, PRs or watching', async () => {
+    serveList([listRow('a', { read_state: { state: 'unread', reason: 'new_activity' }, monitored: true, updated_at: '2026-12-02T00:00:00Z' })]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()).toEqual([2, 1]);
+  });
+
+  it.each([
+    ['a new conversation', [listRow('a'), listRow('b')]],
+    ['a continuation', [listRow('a', { latest_transcript_row_id: 'successor-a' })]],
+    ['a rename', [listRow('a', { canonical_root: { transcript_row_id: 'root-a', slug: 'renamed', title: 'Renamed' } })]],
+    ['a close', [listRow('a', { lifecycle: { state: 'history' } })]],
+    ['a state change', [listRow('a', { presentation: { kind: 'state', display_name: 'a', presentation_mode: 'needs_action' } })]],
+    ['a switch between kinds of waiting', [listRow('a', { attention: 'question' })]],
+  ])('reads transcript rows after a list with %s', async (_, rows) => {
+    serveList(rows);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()[0]).toBe(3);
+  });
+
+  it('keeps changed rows owed through a failed read, retries with growing delays, then stops', async () => {
+    active.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'));
+    serveList([listRow('a'), listRow('b')]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()[0]).toBe(3);
+    await advance(1_000);
+    expect(counts()[0]).toBe(4);
+    await advance(1_000);
+    expect(counts()[0]).toBe(4);
+    await advance(1_000);
+    expect(counts()[0]).toBe(5);
+    await advance(120_000);
+    expect(counts()[0]).toBe(5);
+  });
+
+  it('settles owed rows with the next signal\'s read after a failure', async () => {
+    active.mockRejectedValueOnce(new Error('offline'));
+    serveList([listRow('a'), listRow('b')]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    serveList([listRow('a'), listRow('b'), listRow('c')]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()[0]).toBe(4);
+    await advance(120_000);
+    expect(counts()[0]).toBe(4);
   });
 
   it.each([
@@ -246,8 +189,6 @@ describe('useConversationsRefreshDriver requests', () => {
     }],
     ['an explicit refresh', () => { void refresh(); }],
   ])('reads both after %s', async (_, trigger) => {
-    await advance(5_000);
-    expect(counts()).toEqual([2, 1]);
     act(trigger);
     await advance(0);
     expect(counts()).toEqual([3, 2]);

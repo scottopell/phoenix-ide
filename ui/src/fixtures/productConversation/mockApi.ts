@@ -1,3 +1,4 @@
+import { serveProductConversationStreamFromListRead } from '../../conversation/productConversationStreamDouble';
 import { api, ApiResponseError, type Conversation, type Message, type ProductConversationHistorySnapshotView } from '../../api';
 import { coordinatorSnapshot } from './scenarios';
 import type { ProductConversationScenario } from './types';
@@ -42,6 +43,7 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
   const originalResolveCoordinatorRoute = api.resolveCoordinatorRoute;
   const originalEnsureGlobalCoordinator = api.ensureGlobalCoordinator;
   const originalListProductConversations = api.listProductConversations;
+  const restoreListStream = serveProductConversationStreamFromListRead();
   const originalGetProductAutomaticContinuation = api.getProductConversationAutomaticContinuation;
   const originalGetCoordinatorAutomaticContinuation = api.getCoordinatorAutomaticContinuation;
   const originalListConversations = api.listConversations;
@@ -731,6 +733,7 @@ export function installProductConversationFixtureApi(scenario: ProductConversati
     api.resolveCoordinatorRoute = originalResolveCoordinatorRoute;
     api.getCoordinatorAutomaticContinuation = originalGetCoordinatorAutomaticContinuation;
     api.listProductConversations = originalListProductConversations;
+    restoreListStream();
     api.getProductConversationAutomaticContinuation = originalGetProductAutomaticContinuation;
   api.ensureGlobalCoordinator = originalEnsureGlobalCoordinator;
     api.listConversations = originalListConversations;
