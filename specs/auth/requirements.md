@@ -44,12 +44,12 @@ should not impose friction.
 
 WHEN a request presents a session-token cookie
 THE SYSTEM SHALL grant access if the token is a currently-valid
-server-issued session token
+server-issued session token and the request satisfies REQ-AUTH-012
 
 WHEN a request presents a password via the `Authorization: Bearer` header
 THE SYSTEM SHALL compare it against `PHOENIX_PASSWORD` using constant-time
 string comparison
-AND grant access if the values match
+AND grant access if the values match and the request satisfies REQ-AUTH-012
 
 WHERE `PHOENIX_PASSWORD` begins with `phx_peer_` but does not have the complete receiver-issued peer bearer shape
 THE SYSTEM SHALL admit it as an owner password and SHALL apply the same exact-match login and Bearer behavior
@@ -72,8 +72,11 @@ clients.
 
 ### REQ-AUTH-003: Login Flow
 
-WHEN an unauthenticated user navigates to any page
+WHEN an unauthenticated user opens the owner web app in a secure browser context
 THE SYSTEM SHALL display a single-field password prompt instead of the app
+
+WHEN the owner web app requires password authentication and the browser reports an insecure context
+THE SYSTEM SHALL explain that HTTPS or loopback development access is required instead of displaying a password prompt or opening the owner app.
 
 WHEN the user submits the correct password
 THE SYSTEM SHALL mint a session token, store it server-side, set it in a
@@ -92,13 +95,15 @@ each token is valid until its expiry (matching the cookie lifetime).
 
 ### REQ-AUTH-004: Share Token Creation
 
-WHEN an authenticated owner navigates to `/share/c/{slug}`
+WHEN an authenticated owner navigates to `/share/c/{slug}` with GET
 THE SYSTEM SHALL look up the conversation by slug
 AND if no share token exists, generate a random unguessable token and persist it
 AND redirect to `/s/{token}`
 
-WHEN a share token already exists for that conversation
+WHEN a share token already exists for that conversation and the owner navigates to that URL with GET
 THE SYSTEM SHALL redirect to `/s/{existing-token}`
+
+THE SYSTEM SHALL NOT issue a share token in response to HEAD.
 
 **Rationale:** The owner's workflow is: copy the conversation URL, change
 `/c/` to `/share/c/`, and send the resulting URL to coworkers. The redirect
@@ -204,3 +209,26 @@ THE SYSTEM SHALL apply the owner and peer authentication rules of REQ-AUTH-001 a
 WHEN upgrading a Phoenix database that contains a legacy command suggestion token or its associated password fingerprint
 THE SYSTEM SHALL discard those credential records
 AND SHALL preserve credentials for other capabilities.
+
+---
+
+### REQ-AUTH-012: Owner Browser Origin Isolation
+
+WHERE an owner password is configured
+THE SYSTEM SHALL reject an authenticated owner request or login request with HTTP 403 when Fetch Metadata identifies a cross-origin request or a present `Origin` is malformed, ambiguous or opaque
+AND SHALL apply the same check to HTTP requests, SSE admissions, and WebSocket upgrades.
+
+WHEN granting owner access through a session cookie
+THE SYSTEM SHALL require browser metadata identifying a same-origin request or a user-initiated direct GET navigation without an `Origin` that is not an upgrade
+AND SHALL NOT interpret missing browser metadata as same-origin.
+
+WHEN Fetch Metadata identifies a same-origin request
+THE SYSTEM SHALL use that browser-facing relationship even if the backend address differs.
+
+WHEN Fetch Metadata is absent and a valid `Origin` is present
+THE SYSTEM SHALL require that origin to match the request authority and native listener scheme.
+
+WHEN a non-browser client submits the login password or presents an explicit owner bearer without browser metadata
+THE SYSTEM SHALL apply ordinary owner credential checks without requiring a browser origin.
+
+THE SYSTEM SHALL NOT derive browser origin trust from client-supplied forwarding headers.
