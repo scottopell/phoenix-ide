@@ -870,7 +870,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             default_request_name: "google/gemini-3.8-flash".into(),
             backend: ModelBackend::OpenAIChatCompletions,
             family: "Google".into(),
-            description: "Gemini 3.8 Flash (fast, efficient agentic work)".into(),
+            description: "Gemini 3.8 Flash (fast, low-latency agentic work)".into(),
             context_window: 1_048_576,
             max_output_tokens: 65_536,
             recommended: true,
