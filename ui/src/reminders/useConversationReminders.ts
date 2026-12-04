@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiResponseError } from '../api';
 import type { Reminder } from '../generated/Reminder';
+import type { ReminderOverview } from '../generated/ReminderOverview';
 import { useReminderRefresh } from './useReminderRefresh';
 import { normalizeReminderLocalInput, reminderLocalInput, reminderLocalTimeHasUniqueInstant } from './reminderTime';
 
@@ -14,7 +15,7 @@ export type ConfirmedReminderChange = 'cancel' | 'reschedule';
 export type ReminderWake =
   | { kind: 'none' }
   | { kind: 'unknown' }
-  | { kind: 'active'; dueCount: number; next: Reminder | null };
+  | { kind: 'active'; awaitingAdmission: number; next: Reminder | null };
 
 export interface ConversationReminders {
   /** Server rows, `null` until the first successful read. */
@@ -51,7 +52,7 @@ function sameRows(a: Reminder[] | null, b: Reminder[]): boolean {
  */
 export function useConversationReminders(conversationId: string | null): ConversationReminders {
   const [ownerId, setOwnerId] = useState(conversationId);
-  const [reminders, setReminders] = useState<Reminder[] | null>(null);
+  const [overview, setOverview] = useState<ReminderOverview | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>(EMPTY);
   const [unconfirmed, setUnconfirmed] = useState<Record<string, UnconfirmedMutation>>(EMPTY);
@@ -65,7 +66,7 @@ export function useConversationReminders(conversationId: string | null): Convers
   const [refreshVersion, setRefreshVersion] = useState(0);
   if (ownerId !== conversationId) {
     setOwnerId(conversationId);
-    setReminders(null);
+    setOverview(null);
     setLoadError(null);
     setErrors(EMPTY);
     setUnconfirmed(EMPTY);
@@ -77,15 +78,17 @@ export function useConversationReminders(conversationId: string | null): Convers
     const epoch = refreshVersion;
     const owner = conversationId!;
     try {
-      return { rows: await api.listReminders(owner, signal), epoch, owner };
+      return { overview: await api.listReminders(owner, signal), epoch, owner };
     } catch (failure) {
       throw new OwnedLoadFailure(owner, failure);
     }
   }, [conversationId, refreshVersion]);
-  const receive = useCallback(({ rows, epoch, owner }: { rows: Reminder[]; epoch: number; owner: string }) => {
+  const receive = useCallback(({ overview, epoch, owner }: { overview: ReminderOverview; epoch: number; owner: string }) => {
     if (owner !== ownerRef.current || epoch !== changeEpoch.current) return;
+    const rows = overview.reminders;
     // Functional no-op updates let React bail out of the 5s poll when nothing changed.
-    setReminders((previous) => (sameRows(previous, rows) ? previous : rows));
+    setOverview((previous) => (previous?.awaiting_admission === overview.awaiting_admission
+      && sameRows(previous.reminders, rows) ? previous : overview));
     setLoadError(null);
     setConfirmedChanges((previous) => (Object.keys(previous).length === 0 ? previous : EMPTY));
     setUnconfirmed((previous) => {
@@ -154,11 +157,12 @@ export function useConversationReminders(conversationId: string | null): Convers
     }
   };
 
+  const reminders = overview?.reminders ?? null;
   const current = (reminders ?? []).filter((reminder) => !confirmedChanges[reminder.id]);
-  const dueCount = current.filter((reminder) => reminder.state.kind === 'due').length;
+  const awaitingAdmission = overview?.awaiting_admission ?? 0;
   const next = current.filter((reminder) => reminder.state.kind === 'scheduled')
     .reduce<Reminder | null>((soonest, reminder) => (soonest && soonest.due_at_us <= reminder.due_at_us ? soonest : reminder), null);
-  const wake: ReminderWake = dueCount > 0 || next ? { kind: 'active', dueCount, next }
+  const wake: ReminderWake = awaitingAdmission > 0 || next ? { kind: 'active', awaitingAdmission, next }
     : loadError !== null ? { kind: 'unknown' }
       : { kind: 'none' };
   const hasPendingOutcome = Object.keys(errors).length > 0 || Object.keys(unconfirmed).length > 0

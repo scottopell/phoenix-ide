@@ -122,10 +122,10 @@ runSurfaceCapture({
       await wakeItem(page).waitFor({ state: 'visible' });
       assert.match(await wakeLabel(page, viewport), COMBINED, 'due reminders stay discoverable next to the next wake');
       await openReminders(page, viewport);
-      await page.getByText('Reminder due').waitFor({ state: 'visible' });
+      await page.getByText('Deadline reached').waitFor({ state: 'visible' });
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await retry.waitFor({ state: 'visible' });
-      await page.getByText('Reminder due').waitFor({ state: 'visible' });
+      await page.getByText('Deadline reached').waitFor({ state: 'visible' });
       await page.getByText('Check the release candidate').waitFor({ state: 'visible' });
       journey.push('loaded due/upcoming reminders → focus refresh failure retains both with stale warning');
     } else if (id.startsWith('compact-')) {
@@ -210,10 +210,10 @@ runSurfaceCapture({
     } else if (id === 'retry-mutation-rejection') {
       await wakeItem(page).waitFor({ state: 'visible' });
       const list = await openReminders(page, viewport);
-      await page.getByText('Reminder due').waitFor({ state: 'visible' });
+      await page.getByText('Deadline reached').waitFor({ state: 'visible' });
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await retry.waitFor({ state: 'visible' });
-      await page.getByText('Reminder due').waitFor({ state: 'visible' });
+      await page.getByText('Deadline reached').waitFor({ state: 'visible' });
       await page.screenshot({ path: path.join(outDir, `${id}--${viewport.name}--loaded-stale.png`), fullPage: false });
       await retry.focus();
       assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Retry reminders');

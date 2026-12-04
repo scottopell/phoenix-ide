@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { ConversationPrStatusHandle } from '../hooks/useConversationPrStatus';
 import { StateBar } from './StateBar';
 import type { Reminder } from '../generated/Reminder';
+import type { ReminderOverview } from '../generated/ReminderOverview';
 import { formatReminderWakeTime } from '../reminders/reminderTime';
 import { useGlobalKeyboardShortcuts } from '../hooks/useKeyboardNav';
 import { FocusScopeProvider } from '../hooks/useFocusScope';
@@ -57,7 +58,7 @@ beforeAll(() => {
     own: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
     total: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
   });
-  (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+  (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue(overview([]));
   (api.manageReminder as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 });
 
@@ -249,8 +250,8 @@ describe('StateBar conversation extension', () => {
 
 describe('ordinary compact conversation status', () => {
   it.each([
-    [{ type: 'llm_requesting', attempt: 1 } as const, 'awaiting LLM response'],
-    [{ type: 'awaiting_task_approval', title: 'Approve task', priority: 'P1', plan: 'Proceed' } as const, 'awaiting approval'],
+    [{ type: 'llm_requesting', attempt: 1 } as const, 'model wait'],
+    [{ type: 'awaiting_task_approval', title: 'Approve task', priority: 'P1', plan: 'Proceed' } as const, 'needs approval'],
     [{ type: 'error', message: 'failed', error_kind: 'server_error' } as const, 'error'],
   ])('preserves the derived connected status for %j', (convState, label) => {
     setMobileViewport(true);
@@ -269,18 +270,23 @@ describe('ordinary compact conversation status', () => {
     expect(screen.getAllByText('ready')).toHaveLength(1);
   });
 
-  it('keeps long ordinary reconnect status bounded with actions visible', () => {
+  it('keeps the reconnect label short and discloses the frozen activity in the drawer', () => {
     setMobileViewport(true);
     const { container } = renderStateBar({
       connectionState: 'reconnecting',
       connectionAttempt: 12,
       convState: { type: 'llm_requesting', attempt: 1 },
+      phaseStateUpdatedAt: Date.now() - 12_000,
     });
 
     const status = container.querySelector('.statebar-mobile-status');
     expect(status).not.toHaveClass('statebar-mobile-status--transport');
-    expect(status).toHaveTextContent('reconnecting (12)');
-    expect(document.querySelector('.statebar-chevron')).toBeVisible();
+    expect(status).toHaveTextContent(/^reconnecting$/);
+    expect(status?.querySelector('.state-text__elapsed')).toBeNull();
+    fireEvent.click(document.querySelector('.statebar-chevron')!);
+    expect(screen.getByRole('region', { name: 'Runtime and context' })).toHaveTextContent(
+      /reconnecting \(12\).*last: awaiting LLM response 1\ds/,
+    );
   });
 
   it('preserves the ordinary disconnected status', () => {
@@ -319,6 +325,10 @@ describe('mobile terminal launcher', () => {
   });
 });
 
+function overview(reminders: Reminder[], awaiting_admission = 0): ReminderOverview {
+  return { reminders, awaiting_admission };
+}
+
 describe('StateBar next-wake reminder item', () => {
   const NOW = Date.parse('2030-01-01T12:00:00Z');
   function reminder(overrides: Partial<Reminder> = {}): Reminder {
@@ -340,11 +350,11 @@ describe('StateBar next-wake reminder item', () => {
     beforeEach(() => { setMobileViewport(mobile); });
 
     it('shows the next wake time when a reminder is scheduled', async () => {
-      listReminders().mockResolvedValue([
+      listReminders().mockResolvedValue(overview([
         reminder({ id: 'later', due_at_us: Date.parse('2030-01-01T21:00:00Z') * 1000 }),
         reminder(),
         reminder({ id: 'gone', due_at_us: Date.parse('2030-01-01T13:00:00Z') * 1000, state: { kind: 'cancelled', cancelled_at_us: 2 } }),
-      ]);
+      ]));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       if (mobile) {
         await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
@@ -365,7 +375,7 @@ describe('StateBar next-wake reminder item', () => {
     });
 
     it('renders nothing when no reminder is scheduled or due', async () => {
-      listReminders().mockResolvedValue([reminder({ state: { kind: 'cancelled', cancelled_at_us: 2 } })]);
+      listReminders().mockResolvedValue(overview([reminder({ state: { kind: 'cancelled', cancelled_at_us: 2 } })]));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       await waitFor(() => expect(api.listReminders).toHaveBeenCalledWith('conv-1', expect.anything()));
       await act(async () => {});
@@ -377,32 +387,40 @@ describe('StateBar next-wake reminder item', () => {
     });
 
     it('combines due reminders and the next wake into one item', async () => {
-      listReminders().mockResolvedValue([
+      listReminders().mockResolvedValue(overview([
         reminder({ id: 'd1', state: { kind: 'due', occurred_at_us: 2 } }),
         reminder({ id: 'd2', text: 'Second', state: { kind: 'due', occurred_at_us: 3 } }),
         reminder({ id: 's1' }),
-      ]);
+      ], 51));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       if (mobile) {
-        await waitFor(() => expect(glyph()).toHaveTextContent(`2 due · ${WAKE()}`));
+        await waitFor(() => expect(glyph()).toHaveTextContent(`51 due · ${WAKE()}`));
       } else {
-        expect(await screen.findByRole('button', { name: `2 due · next wake ${WAKE()}` })).toHaveClass('statebar-reminder--due');
+        expect(await screen.findByRole('button', { name: `51 due · next wake ${WAKE()}` })).toHaveClass('statebar-reminder--due');
       }
       expect(document.querySelectorAll('.statebar-reminder')).toHaveLength(1);
     });
 
-    it('keeps already-fired due reminders visible when nothing is scheduled', async () => {
-      listReminders().mockResolvedValue([reminder({ state: { kind: 'due', occurred_at_us: 2 } })]);
+    it('keeps accepted occurrences in reminder history without reporting a wake', async () => {
+      const history = Array.from({ length: 50 }, (_, i) => reminder({ id: `past-${i}`, state: { kind: 'due', occurred_at_us: 2 } }));
+      listReminders().mockResolvedValue(overview(history));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       if (mobile) {
-        await waitFor(() => expect(glyph()).toHaveTextContent('1 due'));
+        await waitFor(() => expect(api.listReminders).toHaveBeenCalled());
+        await act(async () => {});
+        expect(glyph()).toBeNull();
+        fireEvent.click(document.querySelector('.statebar-chevron')!);
+        expect(within(screen.getByRole('region', { name: 'Reminders' })).getAllByText('Deadline reached')).toHaveLength(50);
       } else {
-        expect(await screen.findByRole('button', { name: '1 due' })).toBeInTheDocument();
+        const historyButton = await screen.findByRole('button', { name: 'Reminder history' });
+        expect(historyButton).not.toHaveClass('statebar-reminder--due');
+        fireEvent.click(historyButton);
+        expect(within(screen.getByRole('dialog', { name: 'Reminders' })).getAllByText('Deadline reached')).toHaveLength(50);
       }
     });
 
     it('lists reminders read-only with cancel disabled', async () => {
-      listReminders().mockResolvedValue([reminder()]);
+      listReminders().mockResolvedValue(overview([reminder()]));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: true } });
       if (mobile) {
         await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
@@ -427,7 +445,7 @@ describe('StateBar next-wake reminder item', () => {
 
   it('places the mobile reminder list beside the terminal launcher', async () => {
     setMobileViewport(true);
-    listReminders().mockResolvedValue([reminder()]);
+    listReminders().mockResolvedValue(overview([reminder()]));
     renderStateBar({
       reminders: { conversationId: 'conv-1', readOnly: false },
       terminalLauncher: { status: { activity: 'idle', unreadLines: 0, cwd: '/repo' }, onOpen: vi.fn(), buttonRef: { current: null } },
@@ -440,7 +458,7 @@ describe('StateBar next-wake reminder item', () => {
 
   it('moves focus into the popover, closes on Escape from inside it, and cancels through it', async () => {
     const later = reminder({ id: 'rem-2', text: 'Later one', due_at_us: reminder().due_at_us + 3_600_000_000 });
-    listReminders().mockResolvedValueOnce([reminder(), later]).mockResolvedValue([later]);
+    listReminders().mockResolvedValueOnce(overview([reminder(), later])).mockResolvedValue(overview([later]));
     renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
     const item = await screen.findByRole('button', { name: `next wake ${WAKE()}` });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -466,7 +484,7 @@ describe('StateBar next-wake reminder item', () => {
   });
 
   it('ignores Escape outside the popover and closes when focus moves elsewhere', async () => {
-    listReminders().mockResolvedValue([reminder()]);
+    listReminders().mockResolvedValue(overview([reminder()]));
     render(<MemoryRouter><input aria-label="elsewhere" />
       <StateBar conversation={makeConversation()} convState={{ type: 'idle' }} connectionState="connected" connectionAttempt={0}
         nextRetryIn={null} contextWindowUsed={0} modelContextWindow={200_000} reminders={{ conversationId: 'conv-1', readOnly: false }} />
@@ -482,7 +500,7 @@ describe('StateBar next-wake reminder item', () => {
   });
 
   it('leaves the global Escape-to-list shortcut working while the popover is closed', async () => {
-    listReminders().mockResolvedValue([reminder()]);
+    listReminders().mockResolvedValue(overview([reminder()]));
     function Location() { return <output data-testid="path">{useLocation().pathname}</output>; }
     function Shortcuts() { useGlobalKeyboardShortcuts(); return null; }
     render(<FocusScopeProvider><MemoryRouter initialEntries={['/c/track-pr-status']}>
@@ -519,7 +537,7 @@ describe('StateBar next-wake reminder item', () => {
 
   it('keeps the mobile glyph visible while only an action outcome is pending', async () => {
     setMobileViewport(true);
-    listReminders().mockResolvedValueOnce([reminder()]).mockRejectedValue(new Error('Load failed'));
+    listReminders().mockResolvedValueOnce(overview([reminder()])).mockRejectedValue(new Error('Load failed'));
     renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
     await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
     fireEvent.click(document.querySelector('.statebar-chevron')!);
@@ -1294,7 +1312,7 @@ describe('StateBar status line priorities', () => {
 
   beforeEach(() => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
-    (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue([wake]);
+    (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue(overview([wake]));
   });
   afterEach(() => { vi.mocked(Date.now).mockRestore(); });
 
@@ -1344,6 +1362,31 @@ describe('StateBar status line priorities', () => {
     expect(document.querySelector('.context-menu')).toBeNull();
     expect(api.getConversationUsage).not.toHaveBeenCalled();
     expect(document.querySelector('.statebar-mobile-section--runtime .context-indicator')).toBeVisible();
+  });
+
+  it('uses an icon for Ember’s wake and opens Files from the compact drawer', async () => {
+    setMobileViewport(true);
+    const onOpenFiles = vi.fn();
+    renderStateBar({
+      ...working,
+      onOpenFiles,
+      conversationExtension: { summary: <span>Watching 3</span>, details: <div>Extension details</div> },
+    });
+    const summary = `next wake ${formatReminderWakeTime(wake, NOW)}`;
+    const icon = await screen.findByTitle(summary);
+    expect(icon).toHaveAccessibleName(summary);
+    expect(icon.textContent).toBe('');
+    expect(icon.querySelector('svg')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Browse project files' })).not.toBeInTheDocument();
+
+    fireEvent.click(icon);
+
+    expect(within(screen.getByRole('region', { name: 'Reminders' })).getByText(summary)).toBeVisible();
+    const files = screen.getByRole('button', { name: 'Browse project files' });
+    expect(files).toBeVisible();
+    expect(files.closest('.statebar-mobile-details')).not.toBeNull();
+    fireEvent.click(files);
+    expect(onOpenFiles).toHaveBeenCalledOnce();
   });
 
   it('uses one Coordinator details control that absorbs the summary and the model control', () => {
@@ -1719,17 +1762,17 @@ describe('StateBar working-phase indicators', () => {
       },
     });
 
-    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
+    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('model wait');
     act(() => vi.advanceTimersByTime(36_000));
     const degraded = document.querySelector('.statebar-mobile-status .state-text');
     expect(degraded).toBeVisible();
-    expect(degraded).toHaveTextContent(/no signal from server for 36s/i);
+    expect(degraded).toHaveTextContent(/no signal 36s/i);
     expect(degraded!.querySelector('.state-text__elapsed')).toBeVisible();
     expect(document.querySelector('.statebar-mobile-status .dot')).toHaveClass('degraded');
 
     lastEventRef.current = Date.now();
     act(() => vi.advanceTimersByTime(1_000));
-    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
+    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('model wait');
     expect(statusText()).not.toMatch(/no signal from server/i);
   });
 

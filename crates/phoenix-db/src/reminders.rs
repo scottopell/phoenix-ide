@@ -136,6 +136,41 @@ fn changed_state(current: Reminder, expected: ReminderRevision) -> Option<Remind
 const ELIGIBLE: &str =
     "((p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open') OR p.kind = 'coordinator')";
 
+const AWAITING_ADMISSION: &str =
+    "NOT EXISTS (SELECT 1 FROM durable_turns t JOIN reminder_owners owner ON owner.id = t.conversation_id
+      WHERE owner.product_conversation_id = r.product_conversation_id
+        AND t.client_turn_key = 'reminder:' || r.id || ':' || r.revision
+        AND t.origin_kind = 'scheduled_reminder' AND t.origin_reminder_id = r.id)
+     AND NOT EXISTS (SELECT 1 FROM steering_acceptance_receipts receipt
+      JOIN reminder_owners owner ON owner.id = receipt.conversation_id
+      WHERE owner.product_conversation_id = r.product_conversation_id
+        AND receipt.message_id = 'reminder:' || r.id || ':' || r.revision
+        AND receipt.origin_reminder_id = r.id AND receipt.request_fingerprint IS NOT NULL)";
+
+async fn list_owner_reminders(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner: &ProductConversationId,
+    per_state_limit: u32,
+) -> DbResult<Vec<Reminder>> {
+    let rows = sqlx::query(
+        "SELECT * FROM (
+            SELECT * FROM reminders WHERE product_conversation_id = ?1 AND state = 'scheduled'
+            ORDER BY due_at_us, id LIMIT ?2
+         ) UNION ALL SELECT * FROM (
+            SELECT * FROM reminders WHERE product_conversation_id = ?1 AND state = 'due'
+            ORDER BY occurred_at_us DESC, id LIMIT ?2
+         ) UNION ALL SELECT * FROM (
+            SELECT * FROM reminders WHERE product_conversation_id = ?1 AND state = 'cancelled'
+            ORDER BY cancelled_at_us DESC, id LIMIT ?2
+         )",
+    )
+    .bind(owner.as_str())
+    .bind(i64::from(per_state_limit.clamp(1, 100)))
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(decode).collect()
+}
+
 impl Database {
     /// Read an existing create receipt before resolving a retried relative deadline.
     /// # Errors
@@ -260,25 +295,37 @@ impl Database {
     ) -> DbResult<Vec<Reminder>> {
         let mut tx = self.pool.begin().await?;
         let owner = owner_tx(&mut tx, transcript_id).await?;
-        let rows = sqlx::query(
-            "SELECT * FROM (
-                SELECT * FROM reminders WHERE product_conversation_id = ?1 AND state = 'scheduled'
-                ORDER BY due_at_us, id LIMIT ?2
-             ) UNION ALL SELECT * FROM (
-                SELECT * FROM reminders WHERE product_conversation_id = ?1 AND state = 'due'
-                ORDER BY occurred_at_us DESC, id LIMIT ?2
-             ) UNION ALL SELECT * FROM (
-                SELECT * FROM reminders WHERE product_conversation_id = ?1 AND state = 'cancelled'
-                ORDER BY cancelled_at_us DESC, id LIMIT ?2
-             )",
-        )
-        .bind(owner.as_str())
-        .bind(i64::from(per_state_limit.clamp(1, 100)))
-        .fetch_all(&mut *tx)
-        .await?;
-        let reminders = rows.iter().map(decode).collect::<DbResult<Vec<_>>>()?;
+        let reminders = list_owner_reminders(&mut tx, &owner, per_state_limit).await?;
         tx.commit().await?;
         Ok(reminders)
+    }
+
+    /// Read the bounded list and exact count awaiting admission in one snapshot.
+    /// # Errors
+    /// Returns owner validation or database errors.
+    pub async fn reminder_overview(
+        &self,
+        transcript_id: &str,
+        per_state_limit: u32,
+    ) -> DbResult<(Vec<Reminder>, u32)> {
+        let mut tx = self.pool.begin().await?;
+        let owner = owner_tx(&mut tx, transcript_id).await?;
+        let sql = format!(
+            "WITH reminder_owners AS MATERIALIZED (
+                SELECT id, product_conversation_id FROM conversations WHERE product_conversation_id = ?1
+             )
+             SELECT count(*) FROM reminders r
+             JOIN product_conversations p ON p.id = r.product_conversation_id
+             WHERE r.product_conversation_id = ?1 AND r.state = 'due'
+               AND {ELIGIBLE} AND {AWAITING_ADMISSION}"
+        );
+        let awaiting_admission = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(owner.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+        let reminders = list_owner_reminders(&mut tx, &owner, per_state_limit).await?;
+        tx.commit().await?;
+        Ok((reminders, awaiting_admission))
     }
 
     /// Replace a scheduled deadline under its observed revision.
@@ -384,7 +431,8 @@ impl Database {
         limit: u32,
     ) -> DbResult<Vec<DueReminder>> {
         let sql = format!(
-            "SELECT r.*, c.id AS current_transcript_id FROM reminders r
+            "WITH reminder_owners AS NOT MATERIALIZED (SELECT id, product_conversation_id FROM conversations)
+             SELECT r.*, c.id AS current_transcript_id FROM reminders r
              JOIN product_conversations p ON p.id = r.product_conversation_id
              JOIN conversations c ON c.product_conversation_id = p.id
                AND c.parent_conversation_id IS NULL AND c.continued_in_conv_id IS NULL
@@ -392,14 +440,7 @@ impl Database {
                  OR (p.kind = 'coordinator' AND c.runtime_role = 'coordinator' AND c.coordinator_head = 1))
              WHERE r.state = 'due' AND {ELIGIBLE}
                AND (?1 IS NULL OR (r.due_at_us, r.id) > (?1, ?2))
-               AND NOT EXISTS (SELECT 1 FROM durable_turns t JOIN conversations owner ON owner.id = t.conversation_id
-                 WHERE owner.product_conversation_id = r.product_conversation_id
-                   AND t.client_turn_key = 'reminder:' || r.id || ':' || r.revision
-                   AND t.origin_kind = 'scheduled_reminder' AND t.origin_reminder_id = r.id)
-               AND NOT EXISTS (SELECT 1 FROM steering_acceptance_receipts receipt JOIN conversations owner ON owner.id = receipt.conversation_id
-                 WHERE owner.product_conversation_id = r.product_conversation_id
-                   AND receipt.message_id = 'reminder:' || r.id || ':' || r.revision
-                   AND receipt.origin_reminder_id = r.id AND receipt.request_fingerprint IS NOT NULL)
+               AND {AWAITING_ADMISSION}
              ORDER BY r.due_at_us, r.id LIMIT ?3"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))

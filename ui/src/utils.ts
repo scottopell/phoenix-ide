@@ -177,6 +177,46 @@ export function getStateDescription(state: ConversationState): string {
   }
 }
 
+export const COMPACT_STATE_LABEL_MAX_CHARS = 14;
+
+const compactStateLabels = {
+  awaiting_llm: 'preparing',
+  llm_requesting: 'model wait',
+  server_overload_retrying: 'model retry',
+  seeded_llm_requesting: 'starting',
+  tool_executing: 'tools pending',
+  awaiting_sub_agents: 'sub-agents',
+  awaiting_continuation: 'compacting',
+  cancelling: 'cancelling',
+  cancelling_tool: 'cancelling',
+  cancelling_sub_agents: 'cancelling',
+  idle: 'ready',
+  terminal: 'completed',
+  completed: 'completed',
+  failed: 'failed',
+  provisioning: 'setting up',
+  creation_failed: 'setup failed',
+  creation_cancelled: 'setup stopped',
+  handed_off: 'handed off',
+  awaiting_task_approval: 'needs approval',
+  awaiting_user_response: 'your reply',
+  client_decode_error: 'unreadable',
+  error: 'error',
+  recoverable_continuation_failure: 'compact failed',
+  awaiting_recovery: 'authenticating',
+  context_exhausted: 'context full',
+} satisfies Record<ConversationState['type'], string>;
+
+export function getCompactStateDescription(state: ConversationState): string {
+  if (state.type === 'awaiting_sub_agents') {
+    const completed = state.completed_results.length;
+    const progress = `agents ${completed}/${state.pending.length + completed}`;
+    if (progress.length <= COMPACT_STATE_LABEL_MAX_CHARS) return progress;
+  }
+  if (state.type === 'tool_executing' && unresolvedTools(state).length === 1) return 'tool pending';
+  return compactStateLabels[state.type];
+}
+
 function stringOr(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value : fallback;
 }

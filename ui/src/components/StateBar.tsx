@@ -25,7 +25,7 @@ import {
 import type { ConversationPrStatusHandle } from "../hooks/useConversationPrStatus";
 import type { ConnectionState } from "../hooks";
 import { useIsCompactLayout } from "../hooks";
-import { getStateDescription, isAgentWorking } from "../utils";
+import { getCompactStateDescription, getStateDescription, isAgentWorking } from "../utils";
 import {
   getConversationIdentity,
 } from '../utils/conversationIdentity';
@@ -267,7 +267,9 @@ function formatElapsed(seconds: number): string {
  *  ellipsized, `elapsed` never is. */
 interface StatusLabel {
   reason: string;
+  compactReason?: string | undefined;
   elapsed?: string | undefined;
+  elapsedInDetailsOnly?: true;
   modifier?: string | undefined;
 }
 
@@ -275,12 +277,12 @@ function statusLabelText({ reason, elapsed, modifier }: StatusLabel): string {
   return [reason, elapsed, modifier].filter(Boolean).join(' ');
 }
 
-function StatusLabelText({ id, label }: { id?: string; label: StatusLabel }) {
+function StatusLabelText({ id, label, compact = false }: { id?: string; label: StatusLabel; compact?: boolean }) {
   return (
     <span id={id} className="state-text" title={statusLabelText(label)}>
-      <span className="state-text__reason">{label.reason}</span>
-      {label.elapsed && <>{' '}<span className="state-text__elapsed">{label.elapsed}</span></>}
-      {label.modifier && <>{' '}<span className="state-text__modifier">{label.modifier}</span></>}
+      <span className="state-text__reason">{compact ? label.compactReason ?? label.reason : label.reason}</span>
+      {label.elapsed && !(compact && label.elapsedInDetailsOnly) && <>{' '}<span className="state-text__elapsed">{label.elapsed}</span></>}
+      {!compact && label.modifier && <>{' '}<span className="state-text__modifier">{label.modifier}</span></>}
     </span>
   );
 }
@@ -338,7 +340,7 @@ export function StateBar({
   const reminderItems = reminders ? {
     announcement: <ReminderAnnouncement handle={reminderHandle} />,
     status: <ReminderWakeStatus key={reminders.conversationId} handle={reminderHandle} readOnly={remindersReadOnly} />,
-    glyph: <ReminderWakeGlyph handle={reminderHandle} />,
+    glyph: <ReminderWakeGlyph handle={reminderHandle} iconOnly={conversationExtension !== undefined} />,
     drawer: <ReminderDrawerSection handle={reminderHandle} readOnly={remindersReadOnly} />,
   } : null;
   const [mobileExpanded, setMobileExpanded] = useState(false);
@@ -561,6 +563,7 @@ export function StateBar({
 
   let dotClass = "dot";
   let status: StatusLabel = { reason: "" };
+  const phaseStatus = (reason: string): StatusLabel => ({ reason, compactReason: getCompactStateDescription(convState) });
 
   // REQ-WPV-003 / REQ-LRV-001: when a retry has fired this turn, append
   // "(retry K/N after <reason>)" to the base reason.
@@ -586,16 +589,18 @@ export function StateBar({
     return {
       // Working-phase descriptions end in an ellipsis the counter replaces.
       reason: getStateDescription(phase).replace(/\.{3}$/, ""),
+      compactReason: getCompactStateDescription(phase),
       elapsed: elapsedSeconds > 0 ? formatElapsed(elapsedSeconds) : undefined,
       modifier,
     };
   };
   const lastKnownStatus = (
     connectionLabel: string,
+    compactReason: string,
     snap: NonNullable<typeof lastKnownActivityRef.current>,
   ): StatusLabel => {
     const activity = workingStatus(snap.phase, snap.elapsedSecondsAtDisconnect, snap.wasStreaming);
-    return { ...activity, reason: `${connectionLabel} — last: ${activity.reason}` };
+    return { ...activity, reason: `${connectionLabel} — last: ${activity.reason}`, compactReason, elapsedInDetailsOnly: true };
   };
 
   if (!conversation) {
@@ -606,7 +611,7 @@ export function StateBar({
     // state message. The user needs to know the channel is suspect
     // before they trust further detail.
     dotClass += " degraded";
-    status = { reason: "no signal from server for", elapsed: formatElapsed(watchdogSeconds) };
+    status = { reason: "no signal from server for", compactReason: "no signal", elapsed: formatElapsed(watchdogSeconds) };
   } else {
     // Determine dot and text based on connection state first.
     switch (connectionState) {
@@ -629,9 +634,9 @@ export function StateBar({
         dotClass += " reconnecting";
         const snap = lastKnownActivityRef.current;
         if (snap) {
-          status = lastKnownStatus(`reconnecting (${connectionAttempt})`, snap);
+          status = lastKnownStatus(`reconnecting (${connectionAttempt})`, "reconnecting", snap);
         } else {
-          status = { reason: `reconnecting (${connectionAttempt})...` };
+          status = { reason: `reconnecting (${connectionAttempt})...`, compactReason: "reconnecting" };
         }
         break;
       }
@@ -643,7 +648,7 @@ export function StateBar({
         dotClass += " offline";
         const snap = lastKnownActivityRef.current;
         if (snap) {
-          status = lastKnownStatus("offline", snap);
+          status = lastKnownStatus("offline", "offline", snap);
         } else {
           status = { reason: "offline" };
         }
@@ -660,22 +665,22 @@ export function StateBar({
         switch (convState.type) {
           case "idle":
             dotClass += " idle";
-            status = { reason: "ready" };
+            status = phaseStatus("ready");
             break;
           case "terminal":
           case "completed":
           case "handed_off":
           case "creation_cancelled":
             dotClass += " terminal";
-            status = { reason: convState.type === "handed_off"
+            status = phaseStatus(convState.type === "handed_off"
               ? "handed off"
               : convState.type === "creation_cancelled"
                 ? "creation cancelled"
-                : "completed" };
+                : "completed");
             break;
           case 'awaiting_task_approval':
                   dotClass += ' approval';
-            status = { reason: 'awaiting approval' };
+            status = phaseStatus('awaiting approval');
             break;
           case "awaiting_user_response":
             dotClass += " approval";
@@ -683,31 +688,31 @@ export function StateBar({
             // (the llm_requesting label). Both surface in the same
             // StateBar slot; the prose has to make clear who the user
             // is waiting on.
-            status = { reason: "awaiting your reply" };
+            status = phaseStatus("awaiting your reply");
             break;
           case "failed":
             dotClass += " error";
-            status = { reason: "failed" };
+            status = phaseStatus("failed");
             break;
           case "client_decode_error":
             dotClass += " error";
-            status = { reason: "unreadable state" };
+            status = phaseStatus("unreadable state");
             break;
           case "error":
             dotClass += " error";
-            status = { reason: "error" };
+            status = phaseStatus("error");
             break;
           case "recoverable_continuation_failure":
             dotClass += " error";
-            status = { reason: "continuation failed" };
+            status = phaseStatus("continuation failed");
             break;
           case "creation_failed":
             dotClass += " error";
-            status = { reason: "creation failed" };
+            status = phaseStatus("creation failed");
             break;
           case "context_exhausted":
             dotClass += " error";
-            status = { reason: "context full" };
+            status = phaseStatus("context full");
             break;
           case "awaiting_llm":
           case "llm_requesting":
@@ -748,7 +753,7 @@ export function StateBar({
               // taken so long?".
               status = { reason: "streaming", modifier: effectiveRetrySuffix };
             } else if (convState.type === 'server_overload_retrying' && overloadRetrySeconds != null) {
-              status = { reason: "model overloaded — retrying in", elapsed: `${overloadRetrySeconds}s`, modifier: effectiveRetrySuffix };
+              status = { reason: "model overloaded — retrying in", compactReason: "LLM retry in", elapsed: `${overloadRetrySeconds}s`, modifier: effectiveRetrySuffix };
             } else {
               status = workingStatus(convState, phaseElapsedSeconds);
             }
@@ -1243,7 +1248,7 @@ export function StateBar({
           onClick={!mobileExpanded ? () => setMobileExpanded(true) : undefined}
           onKeyDown={!mobileExpanded ? handleCollapsedKey : undefined}
         >
-          <div className="statebar-mobile-primary">
+          <div className={`statebar-mobile-primary${conversationExtension ? " statebar-mobile-primary--coordinator" : ""}`}>
             {conversation ? (
               <Link
                 to="/"
@@ -1263,15 +1268,17 @@ export function StateBar({
             >
               <span className={dotClass}></span>
               {(!mobileExpanded || conversationExtension) && (
-                <StatusLabelText label={status} />
+                <StatusLabelText label={status} compact />
               )}
             </div>
-            {!mobileExpanded && contextWindowUsed > 0 && (
-              <ContextReadout used={contextWindowUsed} max={maxTokens} />
+            {!mobileExpanded && (
+              <div className="statebar-mobile-metrics">
+                {contextWindowUsed > 0 && <ContextReadout used={contextWindowUsed} max={maxTokens} />}
+                {reminderItems?.glyph}
+              </div>
             )}
-            {!mobileExpanded && reminderItems?.glyph}
             <div className="statebar-mobile-actions">
-              {renderFilesButton()}
+              {!conversationExtension && renderFilesButton()}
               <button
                 ref={detailsToggleRef}
                 type="button"
@@ -1302,6 +1309,14 @@ export function StateBar({
                   </div>
                   {conversationExtension.details}
                 </section>
+              )}
+              {mobileExpanded && conversationExtension && onOpenFiles && (
+                <div className="statebar-mobile-section statebar-mobile-section--launcher">
+                  <button type="button" className="statebar-drawer-launcher" onClick={onOpenFiles}>
+                    <FolderTree size={20} aria-hidden="true" />
+                    <span>Browse project files</span>
+                  </button>
+                </div>
               )}
               {mobileExpanded && conversation && (
                 <>
@@ -1378,13 +1393,13 @@ export function StateBar({
 
               {terminalLauncher && (
                 <section
-                  className="statebar-mobile-section statebar-mobile-section--terminal"
+                  className="statebar-mobile-section statebar-mobile-section--launcher"
                   aria-label="Terminal"
                 >
                   <button
                     ref={terminalLauncher.buttonRef}
                     type="button"
-                    className="statebar-terminal-launcher"
+                    className="statebar-drawer-launcher"
                     onClick={(event) => {
                       event.stopPropagation();
                       terminalLauncher.onOpen();

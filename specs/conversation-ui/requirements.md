@@ -265,8 +265,9 @@ THE SYSTEM SHALL show the activity indicator (yellow pulsing dot) in the StateBa
 AND display current state description with an explicit label for every possible state
 AND NOT use a catch-all or generic label for unrecognized states
 
-WHEN state is `llm_requesting`
-THE SYSTEM SHALL show "thinking..." with retry attempt number if retrying
+WHEN state is `llm_requesting` before the first streamed token
+THE SYSTEM SHALL show "model wait" in the collapsed compact StateBar and "awaiting LLM response" in the detailed activity display
+AND SHALL surface retry details as specified by REQ-WPV-003
 
 WHEN state is `tool_executing`
 THE SYSTEM SHALL show the representative unresolved tool and the count of other unresolved calls
@@ -279,10 +280,11 @@ AND SHALL correlate activity and output by the owning assistant message and tool
 AND SHALL keep a later assistant round with a reused provider tool ID separate.
 
 WHEN state is `awaiting_sub_agents`
-THE SYSTEM SHALL show sub-agent progress: "sub-agents (2/3 done)"
+THE SYSTEM SHALL show sub-agent progress in the detailed activity display
+AND SHALL use the compact count when it fits the compact label budget
 
 WHEN state is `cancelling`, `cancelling_tool`, or `cancelling_sub_agents`
-THE SYSTEM SHALL show "cancelling..."
+THE SYSTEM SHALL show "cancelling"
 
 WHEN the desktop StateBar is displayed
 THE SYSTEM SHALL order its status items as run state, context used and limit, then next reminder wake
@@ -290,7 +292,11 @@ AND SHALL keep PR identity and the active-PR selector on the primary lines
 AND SHALL place model, effort, and speed, and on the Coordinator the watch, running-command, and automatic-continuation activity, behind one details control
 
 WHEN the compact StateBar is collapsed
-THE SYSTEM SHALL show run state, a non-interactive context usage readout, and the next reminder wake on the collapsed row
+THE SYSTEM SHALL show run state, a non-interactive context usage readout, and any next reminder wake in the collapsed StateBar
+AND SHALL limit the run-state label to 14 characters including spaces, with a 90 CSS pixel width budget and a separate elapsed or countdown slot of at least 50 CSS pixels when a timer is present
+AND SHALL prioritize the reason and timer over the conversation title text and use a reminder icon at phone widths
+AND SHALL keep the Coordinator identity, run state, context usage and any reminder icon on one row
+AND SHALL place the Coordinator's available project files action in the expanded status drawer
 AND SHALL treat a tap on any of those as expanding the StateBar
 
 WHEN a new backend state variant is added

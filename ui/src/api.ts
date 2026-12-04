@@ -1,4 +1,4 @@
-import type { Reminder } from './generated/Reminder';
+import type { ReminderOverview } from './generated/ReminderOverview';
 import type { ReminderFeedResponse } from './generated/ReminderFeedResponse';
 import type { ReminderFeedCursor } from './generated/ReminderFeedCursor';
 import { observeViewResponse, type ViewResponseObserver } from './hooks/conversationViewResponse';
@@ -1550,8 +1550,8 @@ export const api = {
     }
   },
 
-  async listReminders(id: string, signal?: AbortSignal): Promise<Reminder[]> {
-    const response = await fetch(`/api/conversations/${encodeURIComponent(id)}/reminders`, { signal: signal ?? null });
+  async listReminders(id: string, signal?: AbortSignal): Promise<ReminderOverview> {
+    const response = await fetch(`/api/conversations/${encodeURIComponent(id)}/reminders/overview`, { signal: signal ?? null });
     if (!response.ok) throw new Error('Failed to load reminders');
     return response.json();
   },

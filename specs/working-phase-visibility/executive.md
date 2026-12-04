@@ -20,7 +20,9 @@ entirely during reconnects. This spec adds:
   signal is at the point of expectation rather than only in a header.
 - A **StateBar derivation rule**: one base reason from the phase + optional
   retry-modifier from `specs/llm-retry-visibility/`, with exactly one live
-  timer on screen at a time (no layered counters).
+  timer on screen at a time. The collapsed compact row uses labels of up to
+  14 characters. The expanded runtime section shows the full reason, retries
+  and frozen activity during reconnect.
 - A **heartbeat watchdog**: if no SSE event of any kind (including
   server-typed `ping` events) arrives for 35 seconds during a working phase,
   surface `"no signal from server for Ns"` so wedged-server hangs become
