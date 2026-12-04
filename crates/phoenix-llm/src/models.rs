@@ -865,6 +865,24 @@ pub fn all_models() -> Vec<ModelSpec> {
             ]),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
+        ModelSpec {
+            id: "google/gemini-3.8-flash".into(),
+            default_request_name: "google/gemini-3.8-flash".into(),
+            backend: ModelBackend::OpenAIChatCompletions,
+            family: "Google".into(),
+            description: "Gemini 3.8 Flash (fast, efficient agentic work)".into(),
+            context_window: 1_048_576,
+            max_output_tokens: 65_536,
+            recommended: true,
+            supports_tool_search: false,
+            source: ModelSource::BuiltIn,
+            effort_capabilities: EffortCapabilities::supported_unknown(&[
+                ModelEffort::Low,
+                ModelEffort::Medium,
+                ModelEffort::High,
+            ]),
+            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
+        },
         // OpenAI models
         // Context windows here are the platform-API ceilings. The codex bridge
         // caps every built-in OpenAI Responses model at 272K regardless — that
