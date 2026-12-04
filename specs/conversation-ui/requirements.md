@@ -68,6 +68,10 @@ THE SYSTEM SHALL show its number, state, and feedback status as a badge on that 
 WHEN the conversation list cannot be refreshed from the server
 THE SYSTEM SHALL keep rendering the last successfully loaded list and indicate that it is cached
 
+WHEN the conversation list stream connects or reconnects
+THE SYSTEM SHALL reconcile the list from the stream's first event, without a separate list request
+AND SHALL ignore a later list change whose sequence is at or below that event's
+
 **Rationale:** Users need to find and resume conversations. Deep links enable sharing and bookmarking. On mobile, the list is often used as a rapid switching surface; if scrolling belongs to the wrong container, users cannot reliably reach older conversations or select one without fighting the page.
 
 ---

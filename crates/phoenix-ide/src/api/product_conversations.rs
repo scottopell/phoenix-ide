@@ -402,7 +402,16 @@ pub async fn list_product_conversations(
     State(state): State<AppState>,
     Query(query): Query<ProductConversationListQuery>,
 ) -> Result<Json<ProductConversationListResponse>, AppError> {
-    let scope = match query.lifecycle {
+    read_product_conversation_list(&state, query.lifecycle)
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn read_product_conversation_list(
+    state: &AppState,
+    lifecycle: ListLifecycle,
+) -> Result<ProductConversationListResponse, AppError> {
+    let scope = match lifecycle {
         ListLifecycle::All => phoenix_db::ProductConversationListScope::All,
         ListLifecycle::Open => phoenix_db::ProductConversationListScope::Open,
     };
@@ -436,7 +445,7 @@ pub async fn list_product_conversations(
             .iter()
             .map(|entry| (entry.product_conversation_id.as_str(), entry.read_state))
             .collect();
-    let cached_prs = cached_prs_for_projections(&state, &projections).await?;
+    let cached_prs = cached_prs_for_projections(state, &projections).await?;
     let monitored = state
         .db
         .monitored_product_conversations()
@@ -461,11 +470,11 @@ pub async fn list_product_conversations(
             )
         })
         .collect();
-    Ok(Json(ProductConversationListResponse {
+    Ok(ProductConversationListResponse {
         product_conversations: rows,
         coordinator,
         history_count,
-    }))
+    })
 }
 
 fn work_scope_key(scope: &phoenix_core::work_scope::WorkScopeId) -> String {

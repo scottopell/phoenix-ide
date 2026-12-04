@@ -5286,8 +5286,29 @@ async fn read_stream_init_messages_with_tail(
     ))
 }
 
-async fn stream_aggregate_events(State(state): State<AppState>) -> impl IntoResponse {
-    super::sse::aggregate_event_stream(state.db.clone(), state.runtime.subscribe_aggregate_events())
+async fn stream_aggregate_events(
+    State(state): State<AppState>,
+    Query(query): Query<super::product_conversations::ProductConversationListQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let subscription = state.runtime.subscribe_aggregate_events();
+    aggregate_events_after_subscribe(&state, query.lifecycle, subscription).await
+}
+
+async fn aggregate_events_after_subscribe(
+    state: &AppState,
+    lifecycle: super::product_conversations::ListLifecycle,
+    subscription: crate::runtime::aggregate_events::AggregateSubscription,
+) -> Result<impl IntoResponse, AppError> {
+    let snapshot = super::wire::ProductConversationsSnapshot {
+        sequence_id: subscription.floor_sequence_id,
+        list: super::product_conversations::read_product_conversation_list(state, lifecycle)
+            .await?,
+    };
+    Ok(super::sse::aggregate_event_stream(
+        state.db.clone(),
+        &snapshot,
+        subscription.receiver,
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -9769,6 +9790,166 @@ mod conversation_cwd_validation_tests {
         .into_response();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The SSE frames of a response, as (event, data) pairs, until `count`.
+    async fn sse_frames(response: Response, count: usize) -> Vec<(String, serde_json::Value)> {
+        use futures::StreamExt as _;
+        let mut body = response.into_body().into_data_stream();
+        let mut text = String::new();
+        let mut frames = Vec::new();
+        while frames.len() < count {
+            let chunk = body.next().await.expect("frame").expect("bytes");
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+            while let Some(end) = text.find("\n\n") {
+                let frame: String = text.drain(..end + 2).collect();
+                let event = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event: "))
+                    .expect("event line");
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .expect("data line");
+                frames.push((event.to_string(), serde_json::from_str(data).unwrap()));
+            }
+        }
+        frames
+    }
+
+    fn listed_ids(list: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = list["product_conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row["latest_transcript_row_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    async fn move_to_history(state: &AppState, conversation_id: &str) {
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+             WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = ?1)",
+        )
+        .bind(conversation_id)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    }
+
+    fn hard_deleted_event(sequence_id: i64, id: &str) -> crate::runtime::SseEvent {
+        crate::runtime::SseEvent::ConversationHardDeleted {
+            sequence_id,
+            conversation_id: id.to_string(),
+            deleted_conversation_ids: vec![id.to_string()],
+        }
+    }
+
+    #[tokio::test]
+    async fn list_stream_snapshot_reflects_changes_between_subscribe_and_first_event() {
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        for id in ["stays-open", "leaves-list"] {
+            state
+                .db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+        }
+        let broadcaster = crate::runtime::aggregate_events::AggregateBroadcaster::new(8);
+        broadcaster.send_seq(|seq| hard_deleted_event(seq, "before-subscribe"));
+        let subscription = broadcaster.subscribe();
+
+        // Both land after the subscription and before the first event.
+        move_to_history(&state, "leaves-list").await;
+        state
+            .db
+            .create_conversation("created-later", "created-later", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        broadcaster.send_seq(|seq| hard_deleted_event(seq, "after-subscribe"));
+
+        let response = aggregate_events_after_subscribe(
+            &state,
+            super::super::product_conversations::ListLifecycle::Open,
+            subscription,
+        )
+        .await
+        .expect("list stream")
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let frames = sse_frames(response, 2).await;
+
+        let (event, snapshot) = &frames[0];
+        assert_eq!(event, "product_conversations_snapshot");
+        assert_eq!(snapshot["sequence_id"], 1);
+        assert_eq!(
+            listed_ids(&snapshot["list"]),
+            ["created-later", "stays-open"]
+        );
+        assert_eq!(snapshot["list"]["history_count"], 1);
+
+        let (event, change) = &frames[1];
+        assert_eq!(event, "conversation_hard_deleted");
+        assert_eq!(change["sequence_id"], 2);
+        assert_eq!(change["conversation_id"], "after-subscribe");
+    }
+
+    #[tokio::test]
+    async fn list_stream_snapshot_matches_list_read_for_each_lifecycle() {
+        use tower::ServiceExt as _;
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        for id in ["parity-open", "parity-closed"] {
+            state
+                .db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+        }
+        move_to_history(&state, "parity-closed").await;
+        state
+            .db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let get = |uri: String| {
+            create_router(state.clone()).oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+        for query in ["", "?lifecycle=all", "?lifecycle=open"] {
+            let list = get(format!("/api/product-conversations{query}"))
+                .await
+                .unwrap();
+            assert_eq!(list.status(), StatusCode::OK, "{query}");
+            let list: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(list.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let stream = get(format!("/api/product-conversations/events{query}"))
+                .await
+                .unwrap();
+            assert_eq!(stream.status(), StatusCode::OK, "{query}");
+            let frames = sse_frames(stream, 1).await;
+            assert_eq!(frames[0].0, "product_conversations_snapshot", "{query}");
+            assert_eq!(frames[0].1["sequence_id"], 0, "{query}");
+            assert_eq!(frames[0].1["list"], list, "{query}");
+        }
+        let bad = get("/api/product-conversations/events?lifecycle=history".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 }
 
