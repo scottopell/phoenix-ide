@@ -136,7 +136,7 @@ AND its owning repository directory under Phoenix's worktree layout (`<repo>/.ph
 THE SYSTEM SHALL treat the worktree and its Git worktree registration as already gone and continue retirement
 
 WHEN a registered worktree is missing from both paths
-AND its path is not under Phoenix's worktree layout, or its owning repository directory still exists on disk and cannot be resolved as a Git repository root, or inspecting the worktree path or registration fails with an error other than `NotFound`
+AND its path is not under Phoenix's worktree layout, or its owning repository directory still exists on disk and cannot be resolved as a Git repository or common Git directory root, or inspecting the worktree path or registration fails with an error other than `NotFound`
 THE SYSTEM SHALL treat that as an incomplete-inspection blocker rather than as absence
 
 WHEN Stop is requested for a Close before it renames any worktree

@@ -311,61 +311,101 @@ fn worktree_target(scope: &str, original: &Path) -> Result<WorktreeTarget, Block
     })
 }
 
-fn admin_dir(original: &Path, retirement: &Path) -> Result<Option<PathBuf>, String> {
-    for location in [original, retirement] {
-        let metadata = match location.symlink_metadata() {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("stat {}: {error}", location.display())),
-        };
-        if !metadata.is_dir() {
-            return Err(format!(
-                "{} is not a worktree directory",
-                location.display()
-            ));
+enum LocationProbe {
+    Absent,
+    ValidWorktree(PathBuf),
+    Invalid(String),
+}
+
+fn probe_location(location: &Path) -> LocationProbe {
+    let metadata = match location.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return LocationProbe::Absent;
         }
-        let dot_git = location.join(".git");
-        let dot_git_meta = dot_git.symlink_metadata().map_err(|error| {
-            format!(
+        Err(error) => {
+            return LocationProbe::Invalid(format!("stat {}: {error}", location.display()));
+        }
+    };
+    if !metadata.is_dir() {
+        return LocationProbe::Invalid(format!(
+            "{} is not a worktree directory",
+            location.display()
+        ));
+    }
+    let dot_git = location.join(".git");
+    let dot_git_meta = match dot_git.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            return LocationProbe::Invalid(format!(
                 "{} is not a linked worktree (stat {}: {error})",
                 location.display(),
                 dot_git.display()
-            )
-        })?;
-        if !dot_git_meta.is_file() {
-            return Err(format!(
-                "{} is not a linked worktree; Close never deletes a repository checkout",
-                location.display()
             ));
         }
-        let (_, bytes) = phoenix_core::git::read_worktree_registration_file(&dot_git)
-            .map_err(|error| format!("read {}: {error}", dot_git.display()))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|error| format!("decode {}: {error}", dot_git.display()))?;
-        let Some(dir) = text.trim().strip_prefix("gitdir: ") else {
-            return Err(format!("{} does not name a gitdir", dot_git.display()));
-        };
-        if dir.is_empty() || dir.contains(['\n', '\r']) {
-            return Err(format!(
-                "{} does not name a valid gitdir",
-                dot_git.display()
-            ));
+    };
+    if !dot_git_meta.is_file() {
+        return LocationProbe::Invalid(format!(
+            "{} is not a linked worktree; Close never deletes a repository checkout",
+            location.display()
+        ));
+    }
+    let (_, bytes) = match phoenix_core::git::read_worktree_registration_file(&dot_git) {
+        Ok(read) => read,
+        Err(error) => {
+            return LocationProbe::Invalid(format!("read {}: {error}", dot_git.display()));
         }
-        let dir = PathBuf::from(dir);
-        return Ok(Some(if dir.is_absolute() {
-            dir
-        } else {
-            location.join(dir)
-        }));
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            return LocationProbe::Invalid(format!("decode {}: {error}", dot_git.display()));
+        }
+    };
+    let Some(dir) = text.trim().strip_prefix("gitdir: ") else {
+        return LocationProbe::Invalid(format!("{} does not name a gitdir", dot_git.display()));
+    };
+    if dir.is_empty() || dir.contains(['\n', '\r']) {
+        return LocationProbe::Invalid(format!(
+            "{} does not name a valid gitdir",
+            dot_git.display()
+        ));
     }
-    let admin = registration_naming(original)?;
-    if admin.is_none() {
-        tracing::debug!(
-            worktree = %original.display(),
-            "missing worktree has no Git registration"
-        );
+    let dir = PathBuf::from(dir);
+    // Canonicalize relative gitdir paths while `location` still exists on disk
+    // so `..` segments through `location` survive moving and deleting it.
+    let resolved = if dir.is_absolute() {
+        dir
+    } else {
+        super::inspect::canonical_location(&location.join(dir))
+    };
+    LocationProbe::ValidWorktree(resolved)
+}
+
+fn admin_dir(original: &Path, retirement: &Path) -> Result<Option<PathBuf>, String> {
+    match (probe_location(original), probe_location(retirement)) {
+        // If `original` was recreated as a non-worktree occupant while the real
+        // worktree sits at `retirement`, return `retirement`'s admin dir so
+        // `inspect_targets` reports both `RetirementPathOccupied` and the
+        // occupant's inspection blocker instead of hiding `retirement`.
+        (LocationProbe::ValidWorktree(admin), _)
+        | (
+            LocationProbe::Absent | LocationProbe::Invalid(_),
+            LocationProbe::ValidWorktree(admin),
+        ) => Ok(Some(admin)),
+        (LocationProbe::Invalid(error), _)
+        | (LocationProbe::Absent, LocationProbe::Invalid(error)) => Err(error),
+        (LocationProbe::Absent, LocationProbe::Absent) => {
+            let admin = registration_naming(original)?;
+            if admin.is_none() {
+                tracing::debug!(
+                    worktree = %original.display(),
+                    "missing worktree has no Git registration"
+                );
+            }
+            Ok(admin)
+        }
     }
-    Ok(admin)
 }
 
 /// Extract `<repo>` from Phoenix's allocated worktree layout

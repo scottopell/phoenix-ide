@@ -73,6 +73,31 @@ fn incomplete(scope: &str, path: &Path, error: String) -> Vec<Blocker> {
 
 /// Every blocker in the worktree at `path`, never only the first.
 pub(crate) fn inspect_worktree(scope: &str, path: &Path) -> Vec<Blocker> {
+    let dot_git = path.join(".git");
+    match dot_git.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return incomplete(
+                scope,
+                path,
+                format!(
+                    "{} is not a linked worktree; Close never deletes a repository checkout",
+                    path.display()
+                ),
+            );
+        }
+        Err(error) => {
+            return incomplete(
+                scope,
+                path,
+                format!(
+                    "{} is not a linked worktree (stat {}: {error})",
+                    path.display(),
+                    dot_git.display()
+                ),
+            );
+        }
+    }
     let status = match git(
         path,
         &[
@@ -269,24 +294,26 @@ pub(super) fn canonical_location(path: &Path) -> PathBuf {
     }
 }
 
-/// The common Git directory of the repository rooted at `repository`.
-/// Rejects subdirectories of an enclosing Git repository so a non-Git directory
-/// still present on disk cannot silently walk up to an unrelated ancestor repo.
+/// The common Git directory of the repository or Git dir rooted at `repository`.
+/// Accepts worktree roots (normal checkouts and linked worktrees) as well as
+/// direct Git directories (bare repos, `--separate-git-dir`, and submodule
+/// common dirs under `.git/modules/`), while rejecting subdirectories of an
+/// enclosing Git repository so a non-Git directory cannot silently walk up.
 pub(super) fn common_dir(repository: &Path) -> Result<PathBuf, String> {
     let output = git(
         repository,
         &[
             "rev-parse",
             "--path-format=absolute",
-            "--show-toplevel",
+            "--git-dir",
             "--git-common-dir",
         ],
     )?;
     let text = String::from_utf8_lossy(&output);
     let mut lines = text.lines();
-    let toplevel = lines.next().ok_or_else(|| {
+    let git_dir = lines.next().ok_or_else(|| {
         format!(
-            "git rev-parse returned no toplevel for {}",
+            "git rev-parse returned no git-dir for {}",
             repository.display()
         )
     })?;
@@ -296,7 +323,17 @@ pub(super) fn common_dir(repository: &Path) -> Result<PathBuf, String> {
             repository.display()
         )
     })?;
-    if canonical_location(Path::new(toplevel)) != canonical_location(repository) {
+    let canonical_repo = canonical_location(repository);
+    if canonical_location(Path::new(git_dir)) == canonical_repo {
+        return Ok(PathBuf::from(common));
+    }
+    let toplevel = git(
+        repository,
+        &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+    )?;
+    let toplevel = String::from_utf8_lossy(&toplevel);
+    let toplevel = toplevel.trim();
+    if canonical_location(Path::new(toplevel)) != canonical_repo {
         return Err(format!(
             "{} is not a Git repository root (enclosing repository is {})",
             repository.display(),
