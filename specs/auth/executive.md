@@ -94,10 +94,41 @@ production-like listener. This loopback result is not a public-exposure claim.
   deployment. Source review found no handshake timeout or concurrent
   handshake cap in the native TLS accept loop. No load test was run.
 
-**Next change:** Define and enforce the expected browser origin for owner
-requests that can change state and for owner WebSocket upgrades. Add regression
-coverage that preserves same-origin sessions and non-browser clients. Treat
-startup policy and bounded connection admission as separate follow-ups.
+### Rung 2 evidence at `7d6c04daa` — browser-origin control implemented; rung still partial
+
+- **Owner admission:** The shared gate enforces browser origin for password
+  login and owner requests, including SSE and WebSocket upgrades. Explicit
+  non-browser bearer authentication still works without browser metadata.
+  Direct owner `GET` navigation can still create a share; `HEAD` returns
+  `405` without issuing a token.
+- **Rust API tests:** 997 passed, 1 ignored (`cargo test -p phoenix_ide --lib
+  api::`). The assembled-router regression uses synthetic headers and covers
+  login, owner reads and mutation, aggregate SSE, share creation, and both
+  terminal and browser-view upgrade admission paths. The positive upgrade
+  cases reached the WebSocket extractor (`426`), not a live handshake.
+- **Live browser:** On macOS arm64, a fresh Chromium session signed in using
+  the password form through the loopback HTTP Vite proxy, confirmed the
+  authenticated session, read the private conversation list (`200`), and
+  opened the aggregate `EventSource` and received its `ping` event. Both
+  processes listened only on `127.0.0.1` and were stopped after the test.
+  Debug server SHA-256:
+  `dabf05d428e7a2beedb40b7e11ecbf9ae5d379119c1fc3774a897022b555f6ab`.
+- **Compatibility checks:** 93 JavaScript history-opening self-tests and the
+  focused Python session-login/SSE fixture passed. Rust formatting passed.
+  Allium reported zero errors and the same 18 warnings as the parent with
+  the same Bedrock dependency (exit `1` on both). The broader Python suite
+  was not green: 83 tests, 1 failure and 12 errors, including missing Git
+  fixture inputs, missing `opentelemetry`, and a CI workflow assertion.
+
+**Still open:** Real-browser origin isolation and live WebSocket handshakes
+were not verified on this build. The positive browser check used development
+HTTP, not native HTTPS or a production proxy. Native TLS results above apply
+only to the earlier artifact. Rung 2 still needs a startup profile that
+requires both password and TLS, verification of supported launch paths and
+socket activation, and bounded unauthenticated connection admission. Qualify
+any supported production proxy separately. Rung 3 still requires independent
+review of an exact release artifact. Phoenix is not qualified for public
+exposure.
 
 ## Status
 
@@ -114,6 +145,7 @@ startup policy and bounded connection admission as separate follow-ups.
 | REQ-AUTH-009 | Federation Enrollment Authority | Implemented | `OwnerPassword` and `PeerBearerCredential` are disjoint typed credential domains. `peer_auth_middleware` admits active peer verifiers without granting owner authority. `federation_enrollment_requires_owner_and_replaces_peer_credential` covers owner-only issuance, credential replacement, and revocation. `credential_guard_is_table_and_column_specific` covers verifier denial. Remote-query transport, provenance, and resource coverage is tracked in `specs/remote-query-database/executive.md`. |
 | REQ-AUTH-010 | Federation Requires an Owner Password | Implemented | `FederationEnabled` exists only with a configured owner password; `FederationOwnerAuthenticated` guards enrollment, import, revocation and owner subscription routes; `peer_auth_middleware` refuses before credential lookup; `remote_query_client` and `ResolvedPeer` require the proof for every outbound peer request. Tests: `passwordless_owner_federation_routes_refuse`, `owner_federation_routes_require_owner_auth_and_serve_with_password`, `passwordless_peer_route_refuses_active_peer_before_credential_lookup`, passwordless remote tool and `sync_once` refusals, and `route_auth_inventory_exempts_only_allowlisted_owner_routes`. Deployment not verified. |
 | REQ-AUTH-011 | Retire Command Suggestion Credentials | Implemented | Migration 200 drops `suggest_capability`. `suggest_capability_is_retired_by_forward_migration` covers the upgrade. |
+| REQ-AUTH-012 | Owner Browser Origin Isolation | Implemented | `auth_middleware` and `auth_login` share the origin policy. `owner_browser_boundary_is_applied_by_the_assembled_router` covers admission; the [rung 2 evidence](#rung-2-evidence-at-7d6c04daa--browser-origin-control-implemented-rung-still-partial) distinguishes router coverage from live browser verification. |
 
 **Coverage:** REQ-AUTH-001 through REQ-AUTH-008 retain their auth/share status above; REQ-AUTH-010 refuses federation without an owner password; REQ-AUTH-009 has directional federation enrollment implementation and focused regression coverage. These statuses do not claim deployment or live enrollment verification.
 
