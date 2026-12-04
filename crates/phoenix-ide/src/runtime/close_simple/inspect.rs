@@ -269,60 +269,101 @@ pub(super) fn canonical_location(path: &Path) -> PathBuf {
     }
 }
 
-/// The common Git directory of the repository containing `repository`.
+/// The common Git directory of the repository rooted at `repository`.
+/// Rejects subdirectories of an enclosing Git repository so a non-Git directory
+/// still present on disk cannot silently walk up to an unrelated ancestor repo.
 pub(super) fn common_dir(repository: &Path) -> Result<PathBuf, String> {
     let output = git(
         repository,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
     )?;
-    Ok(PathBuf::from(String::from_utf8_lossy(&output).trim()))
+    let text = String::from_utf8_lossy(&output);
+    let mut lines = text.lines();
+    let toplevel = lines.next().ok_or_else(|| {
+        format!(
+            "git rev-parse returned no toplevel for {}",
+            repository.display()
+        )
+    })?;
+    let common = lines.next().ok_or_else(|| {
+        format!(
+            "git rev-parse returned no common dir for {}",
+            repository.display()
+        )
+    })?;
+    if canonical_location(Path::new(toplevel)) != canonical_location(repository) {
+        return Err(format!(
+            "{} is not a Git repository root (enclosing repository is {})",
+            repository.display(),
+            toplevel
+        ));
+    }
+    Ok(PathBuf::from(common))
 }
 
 fn registered_worktree_path(admin_dir: &Path) -> Option<PathBuf> {
     let (_, bytes) =
         phoenix_core::git::read_worktree_registration_file(&admin_dir.join("gitdir")).ok()?;
-    let dot_git = PathBuf::from(String::from_utf8(bytes).ok()?.trim());
+    let recorded = PathBuf::from(String::from_utf8(bytes).ok()?.trim());
+    let dot_git = if recorded.is_absolute() {
+        recorded
+    } else {
+        admin_dir.join(recorded)
+    };
     dot_git.parent().map(Path::to_path_buf)
 }
 
 /// REQ-WL-002c: a worktree missing from both locations loses nothing unless its
 /// registered HEAD commit is unreachable.
 pub(super) fn missing_worktree(target: &WorktreeTarget) -> Vec<Blocker> {
-    if target.admin_dir.symlink_metadata().is_err() {
+    let Some(admin_dir) = &target.admin_dir else {
         return Vec::new();
+    };
+    match super::path_exists(admin_dir) {
+        Ok(false) => return Vec::new(),
+        Err(error) => {
+            return incomplete(
+                &target.scope,
+                admin_dir,
+                format!("stat registration: {error}"),
+            );
+        }
+        Ok(true) => {}
     }
-    let head =
-        match phoenix_core::git::read_worktree_registration_file(&target.admin_dir.join("HEAD")) {
-            Ok((_, bytes)) => String::from_utf8_lossy(&bytes).trim().to_string(),
-            Err(error) => {
-                return incomplete(
-                    &target.scope,
-                    &target.admin_dir,
-                    format!("read HEAD: {error}"),
-                );
-            }
-        };
+    let head = match phoenix_core::git::read_worktree_registration_file(&admin_dir.join("HEAD")) {
+        Ok((_, bytes)) => String::from_utf8_lossy(&bytes).trim().to_string(),
+        Err(error) => {
+            return incomplete(&target.scope, admin_dir, format!("read HEAD: {error}"));
+        }
+    };
     let commit = match head.strip_prefix("ref: ") {
-        Some(reference) => match git(
-            &target.admin_dir,
-            &["rev-parse", "--verify", "--quiet", reference],
-        ) {
+        Some(reference) => match git(admin_dir, &["rev-parse", "--verify", "--quiet", reference]) {
             Ok(commit) => String::from_utf8_lossy(&commit).trim().to_string(),
             // A branch that no longer resolves has no commit to lose.
             Err(_) => return Vec::new(),
         },
         None => head,
     };
-    unreachable(&target.scope, &target.admin_dir, &commit)
+    unreachable(&target.scope, admin_dir, &commit)
 }
 
 /// Remove the exact registration of `target`, only when it still names the
 /// target's original path.
 pub(super) fn remove_registration(target: &WorktreeTarget) -> Result<(), String> {
-    if target.admin_dir.symlink_metadata().is_err() {
+    let Some(admin_dir) = &target.admin_dir else {
         return Ok(());
+    };
+    match super::path_exists(admin_dir) {
+        Ok(false) => return Ok(()),
+        Err(error) => return Err(format!("stat registration: {error}")),
+        Ok(true) => {}
     }
-    let registered = registered_worktree_path(&target.admin_dir)
+    let registered = registered_worktree_path(admin_dir)
         .ok_or_else(|| "worktree registration has no readable gitdir".to_string())?;
     if canonical_location(&registered) != canonical_location(&target.original) {
         return Err(format!(
@@ -331,6 +372,5 @@ pub(super) fn remove_registration(target: &WorktreeTarget) -> Result<(), String>
             target.original.display()
         ));
     }
-    std::fs::remove_dir_all(&target.admin_dir)
-        .map_err(|error| format!("remove registration: {error}"))
+    std::fs::remove_dir_all(admin_dir).map_err(|error| format!("remove registration: {error}"))
 }

@@ -412,12 +412,18 @@ invariant CloseNeverCreatesRecoveryArtifacts {
 --       HEAD or detached commit unreachable from refs/heads, refs/remotes,
 --       refs/tags or refs/stash; incomplete inspection; any registered
 --       resource whose identity cannot be proven (including tmux, REQ-WL-002d).
---       A worktree missing from both paths contributes unreachable_commit only
---       when its registered HEAD is unreachable. Also participant_turn_running
---       for each participant, other than the transcript whose tool call
---       requested Close, that has a running turn; a terminal participant has
---       none, whatever turn record remains. No repository metadata grants
---       discard permission. Returns the complete set, never the first found.
+--       A worktree missing from both paths contributes unreachable_commit when
+--       a Git registration still exists and its registered HEAD is unreachable,
+--       and inspection_incomplete when the worktree path, an unrecognized
+--       layout, or a still-present owning repository cannot be inspected; when
+--       both the worktree and its owning repository directory under
+--       <repo>/.phoenix/worktrees/<name> are absent from disk (NotFound), no
+--       registration remains and retirement continues without a blocker. Also
+--       participant_turn_running for each participant, other than the
+--       transcript whose tool call requested Close, that has a running turn; a
+--       terminal participant has none, whatever turn record remains. No
+--       repository metadata grants discard permission. Returns the complete
+--       set, never the first found.
 --
 --   moved_worktree_blockers(product_conversation) -> Set<Blocker>
 --       current_blockers evaluated against the moved copies, plus

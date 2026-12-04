@@ -25,8 +25,9 @@ pub(crate) struct WorktreeTarget {
     pub original: PathBuf,
     /// Phoenix-private location on the same filesystem as `original`.
     pub retirement: PathBuf,
-    /// The worktree's administrative directory (`<common>/worktrees/<name>`).
-    pub admin_dir: PathBuf,
+    /// The worktree's administrative directory (`<common>/worktrees/<name>`),
+    /// when present on disk or named by the worktree's `.git` file.
+    pub admin_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -69,7 +70,9 @@ pub(crate) struct RunningOwnedProcess {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CloseOutcome {
-    Closed,
+    Closed {
+        deleted_worktrees: usize,
+    },
     Blocked {
         blockers: Vec<Blocker>,
         running_owned_processes: Vec<RunningOwnedProcess>,
@@ -103,13 +106,31 @@ enum Location {
     Missing,
 }
 
-fn locate(target: &WorktreeTarget) -> Location {
-    if target.original.symlink_metadata().is_ok() {
-        Location::Original
-    } else if target.retirement.symlink_metadata().is_ok() {
-        Location::Retirement
+/// Distinguish genuine absence (`NotFound`) from inaccessible or ambiguous paths
+/// (`PermissionDenied`, `NotADirectory`, I/O errors) without following a final symlink.
+pub(super) fn path_exists(path: &Path) -> Result<bool, std::io::Error> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn locate(target: &WorktreeTarget) -> Result<Location, Blocker> {
+    let incomplete = |path: &Path, error: std::io::Error| Blocker {
+        scope: target.scope.clone(),
+        kind: BlockerKind::InspectionIncomplete,
+        item: path.display().to_string(),
+        detail: Some(format!("stat worktree: {error}")),
+    };
+    if path_exists(&target.original).map_err(|error| incomplete(&target.original, error))? {
+        Ok(Location::Original)
+    } else if path_exists(&target.retirement)
+        .map_err(|error| incomplete(&target.retirement, error))?
+    {
+        Ok(Location::Retirement)
     } else {
-        Location::Missing
+        Ok(Location::Missing)
     }
 }
 
@@ -144,7 +165,7 @@ pub(crate) fn close_worktrees(
     }
     if !blockers.is_empty() {
         for target in &moved {
-            if target.original.symlink_metadata().is_err()
+            if matches!(path_exists(&target.original), Ok(false))
                 && std::fs::rename(&target.retirement, &target.original).is_ok()
             {
                 continue;
@@ -154,9 +175,10 @@ pub(crate) fn close_worktrees(
         return blocked(blockers);
     }
 
+    let deleted_worktrees = moved.len();
     let residual = delete_moved(targets, &moved);
     if residual.is_empty() {
-        CloseOutcome::Closed
+        CloseOutcome::Closed { deleted_worktrees }
     } else {
         blocked(residual)
     }
@@ -166,16 +188,24 @@ fn inspect_targets(targets: &[WorktreeTarget]) -> Vec<Blocker> {
     let mut blockers = Vec::new();
     for target in targets {
         match locate(target) {
-            Location::Original => {
-                if target.retirement.symlink_metadata().is_ok() {
-                    blockers.push(occupied(target));
+            Ok(Location::Original) => {
+                match path_exists(&target.retirement) {
+                    Ok(true) => blockers.push(occupied(target)),
+                    Ok(false) => {}
+                    Err(error) => blockers.push(Blocker {
+                        scope: target.scope.clone(),
+                        kind: BlockerKind::InspectionIncomplete,
+                        item: target.retirement.display().to_string(),
+                        detail: Some(format!("stat retirement path: {error}")),
+                    }),
                 }
                 blockers.extend(inspect_worktree(&target.scope, &target.original));
             }
-            Location::Retirement => {
+            Ok(Location::Retirement) => {
                 blockers.extend(inspect_worktree(&target.scope, &target.retirement));
             }
-            Location::Missing => blockers.extend(inspect::missing_worktree(target)),
+            Ok(Location::Missing) => blockers.extend(inspect::missing_worktree(target)),
+            Err(blocker) => blockers.push(blocker),
         }
     }
     blockers
@@ -186,7 +216,7 @@ fn move_aside(targets: &[WorktreeTarget]) -> (Vec<&WorktreeTarget>, Vec<Blocker>
     let mut moved = Vec::new();
     for target in targets {
         match locate(target) {
-            Location::Original => {
+            Ok(Location::Original) => {
                 if let Err(error) = std::fs::rename(&target.original, &target.retirement) {
                     let blocker = Blocker {
                         scope: target.scope.clone(),
@@ -198,8 +228,9 @@ fn move_aside(targets: &[WorktreeTarget]) -> (Vec<&WorktreeTarget>, Vec<Blocker>
                 }
                 moved.push(target);
             }
-            Location::Retirement => moved.push(target),
-            Location::Missing => {}
+            Ok(Location::Retirement) => moved.push(target),
+            Ok(Location::Missing) => {}
+            Err(blocker) => return (moved, vec![blocker]),
         }
     }
     (moved, Vec::new())
@@ -242,7 +273,12 @@ fn delete_moved(targets: &[WorktreeTarget], moved: &[&WorktreeTarget]) -> Vec<Bl
             residual.push(Blocker {
                 scope: target.scope.clone(),
                 kind: BlockerKind::InspectionIncomplete,
-                item: target.admin_dir.display().to_string(),
+                item: target
+                    .admin_dir
+                    .as_deref()
+                    .unwrap_or(&target.original)
+                    .display()
+                    .to_string(),
                 detail: Some(error),
             });
         }

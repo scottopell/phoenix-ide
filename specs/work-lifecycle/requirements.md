@@ -131,6 +131,14 @@ THE SYSTEM SHALL check that the registered HEAD commit is reachable under REQ-WL
 AND SHALL remove the stale Git worktree registration and continue retirement when it is
 AND SHALL report a blocker naming the commit when it is not
 
+WHEN a registered worktree is missing from both its original path and its retirement path
+AND its owning repository directory under Phoenix's worktree layout (`<repo>/.phoenix/worktrees/<name>`) is also absent from disk (`NotFound`)
+THE SYSTEM SHALL treat the worktree and its Git worktree registration as already gone and continue retirement
+
+WHEN a registered worktree is missing from both paths
+AND its path is not under Phoenix's worktree layout, or its owning repository directory still exists on disk and cannot be resolved as a Git repository root, or inspecting the worktree path or registration fails with an error other than `NotFound`
+THE SYSTEM SHALL treat that as an incomplete-inspection blocker rather than as absence
+
 WHEN Stop is requested for a Close before it renames any worktree
 THE SYSTEM SHALL end that Close with no further effect
 
