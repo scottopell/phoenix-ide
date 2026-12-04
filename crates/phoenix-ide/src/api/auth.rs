@@ -772,11 +772,10 @@ pub async fn auth_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt as _;
 
     #[tokio::test]
     async fn owner_browser_boundary_is_applied_by_the_assembled_router() {
-        use tower::ServiceExt as _;
-
         let state =
             crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
         let password = state.password.as_ref().unwrap().expose().to_owned();
@@ -819,6 +818,12 @@ mod tests {
             .next()
             .unwrap();
 
+        assert_owner_endpoints(&app, cookie).await;
+        assert_share_issuance(&app, cookie, &db, &conversation.id).await;
+        assert_owner_credentials(&app, cookie, &password).await;
+    }
+
+    async fn assert_owner_endpoints(app: &axum::Router, cookie: &str) {
         for (method, path, body, upgrade, admitted_status) in [
             ("GET", "/api/conversations", "", false, StatusCode::OK),
             (
@@ -883,8 +888,15 @@ mod tests {
                 }
             }
         }
+    }
 
-        let conversation = db.get_conversation(&conversation.id).await.unwrap();
+    async fn assert_share_issuance(
+        app: &axum::Router,
+        cookie: &str,
+        db: &phoenix_db::Database,
+        conversation_id: &str,
+    ) {
+        let conversation = db.get_conversation(conversation_id).await.unwrap();
         let share_path = format!("/share/c/{}", conversation.slug.as_deref().unwrap());
         for (method, site, expected) in [
             ("GET", "same-site", StatusCode::FORBIDDEN),
@@ -917,7 +929,9 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
 
+    async fn assert_owner_credentials(app: &axum::Router, cookie: &str, password: &str) {
         for (name, value, expected) in [
             ("sec-fetch-site", "same-origin", StatusCode::OK),
             ("origin", "http://phoenix.test", StatusCode::OK),
@@ -960,6 +974,7 @@ mod tests {
             assert_eq!(response.status(), expected);
         }
         let response = app
+            .clone()
             .oneshot(
                 Request::get("/api/conversations")
                     .header(header::AUTHORIZATION, format!("Bearer {password}"))

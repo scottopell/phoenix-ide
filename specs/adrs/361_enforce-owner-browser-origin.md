@@ -11,6 +11,17 @@ cookie protects HTTP, SSE, and terminal/browser WebSocket admissions. CORS
 controls response sharing, not request admission. `SameSite=Lax` is not a
 same-origin check. In particular, the share-issuance link uses a GET.
 
+## Options considered
+
+1. **Rely on `SameSite=Lax` and CORS.** No additional admission logic, but
+   neither establishes that a request came from the owner UI's origin.
+2. **Compare every browser request with the backend's authority.** Simple for
+   direct HTTPS, but normal same-origin reads may omit `Origin`, and a proxy
+   can legitimately present a different authority to the backend.
+3. **Prefer Fetch Metadata and use a strict native-origin fallback.** Covers
+   ordinary browser reads and proxy authority rewrites without trusting
+   forwarding headers, at the cost of requiring origin evidence for cookies.
+
 ## Decision
 
 Apply a browser check at the shared owner middleware, including login. Prefer
