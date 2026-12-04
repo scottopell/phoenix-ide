@@ -210,7 +210,7 @@ fn missing_worktree_registration_is_found_in_the_repository() {
     );
     std::fs::remove_dir_all(&worktree).unwrap();
     let target = worktree_target("scope", &worktree).unwrap();
-    assert_eq!(target.admin_dir, repo.join(".git/worktrees/gone"));
+    assert_eq!(target.admin_dir, Some(repo.join(".git/worktrees/gone")));
 }
 
 #[tokio::test]
@@ -264,12 +264,413 @@ async fn close_waits_for_a_participant_accepting_a_message() {
     );
 }
 
+#[tokio::test]
+async fn close_succeeds_when_worktree_and_owning_repository_were_deleted() {
+    let h = harness("host-deleted-repo").await;
+    h.manager
+        .db()
+        .update_conversation_state("host-deleted-repo", &ConvState::Terminal)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&h.repo).unwrap();
+    assert!(!h.repo.exists());
+    assert!(!h.worktree.exists());
+
+    assert_eq!(
+        h.manager
+            .close_product_conversation("coordinator", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::Closed {
+            deleted_worktrees: 0
+        }
+    );
+    assert!(
+        h.manager
+            .db()
+            .get_conversation("host-deleted-repo")
+            .await
+            .unwrap()
+            .archived
+    );
+    let lifecycle: String = sqlx::query_scalar(
+        "SELECT lifecycle FROM work_scopes WHERE id = (
+            SELECT work_scope_id FROM conversations WHERE id = 'host-deleted-repo'
+        )",
+    )
+    .fetch_one(h.manager.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(lifecycle, "retired");
+    assert_eq!(
+        h.manager
+            .close_product_conversation("coordinator", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::AlreadyClosed
+    );
+}
+
+#[tokio::test]
+async fn missing_worktree_with_pruned_registration_in_existing_repo_closes() {
+    let h = harness("host-pruned-missing").await;
+    std::fs::remove_dir_all(&h.worktree).unwrap();
+    run(&h.repo, &["worktree", "prune"]);
+    assert!(!h.repo.join(".git/worktrees/wt").exists());
+
+    assert_eq!(
+        h.manager
+            .close_product_conversation("coordinator", &h.product)
+            .await
+            .unwrap(),
+        CloseResult::Closed {
+            deleted_worktrees: 0
+        }
+    );
+}
+
+#[tokio::test]
+async fn missing_worktree_in_existing_repo_with_unreachable_head_still_blocks() {
+    let h = harness("host-unreachable-missing").await;
+    std::fs::write(h.worktree.join("notes.txt"), "unpushed work\n").unwrap();
+    run(&h.worktree, &["add", "notes.txt"]);
+    run(&h.worktree, &["commit", "-q", "-m", "detached commit"]);
+    let head_output = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&h.worktree)
+        .output()
+        .unwrap();
+    assert!(head_output.status.success());
+    let head = String::from_utf8_lossy(&head_output.stdout)
+        .trim()
+        .to_string();
+
+    std::fs::remove_dir_all(&h.worktree).unwrap();
+    assert!(h.repo.exists());
+    assert!(!h.worktree.exists());
+
+    let result = h
+        .manager
+        .close_product_conversation("coordinator", &h.product)
+        .await
+        .unwrap();
+    let CloseResult::Blocked { blockers, .. } = result else {
+        panic!("expected blocked, got {result:?}");
+    };
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].kind, BlockerKind::UnreachableCommit);
+    assert_eq!(blockers[0].item, head);
+    assert!(h.repo.join(".git/worktrees/wt").exists());
+    assert!(
+        !h.manager
+            .db()
+            .get_conversation("host-unreachable-missing")
+            .await
+            .unwrap()
+            .archived
+    );
+}
+
 #[test]
-fn missing_worktree_in_an_unresolvable_repository_is_a_blocker() {
+fn missing_worktree_in_existing_non_git_directory_fails_closed() {
     let tmp = tempfile::tempdir().unwrap();
-    let worktree = tmp.path().join("gone/.phoenix/worktrees/wt");
+    let repo = tmp.path().join("not-a-repo");
+    std::fs::create_dir(&repo).unwrap();
+    let worktree = repo.join(".phoenix/worktrees/wt");
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+}
+
+#[test]
+fn missing_worktree_in_non_git_subdir_of_ancestor_repo_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let outer = root.join("outer");
+    std::fs::create_dir(&outer).unwrap();
+    run(&outer, &["init", "-q", "-b", "main"]);
+    let sub = outer.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let worktree = sub.join(".phoenix/worktrees/wt");
+    let blocker = worktree_target("scope", &worktree).unwrap_err();
+    assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+    assert!(blocker
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("not a Git repository root"));
+}
+
+#[test]
+fn missing_worktree_in_regular_file_repository_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("file-repo");
+    std::fs::write(&repo, "not a directory").unwrap();
+    let worktree = repo.join(".phoenix/worktrees/wt");
+    let blocker = worktree_target("scope", &worktree).unwrap_err();
+    assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_worktree_in_dangling_symlink_repository_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_link = tmp.path().join("repo-link");
+    std::os::unix::fs::symlink(tmp.path().join("deleted-target"), &repo_link).unwrap();
+    let worktree = repo_link.join(".phoenix/worktrees/wt");
+    let blocker = worktree_target("scope", &worktree).unwrap_err();
+    assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+}
+
+#[test]
+fn missing_worktree_outside_phoenix_layout_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worktree = tmp.path().join("gone/custom/path/wt");
+    let blocker = worktree_target("scope", &worktree).unwrap_err();
+    assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+    assert!(blocker
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("not under a Phoenix worktree layout"));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_worktree_in_unreadable_repository_fails_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("locked-repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let dac_override = std::fs::read_dir(&repo).is_ok();
+    if !dac_override {
+        let worktree = repo.join(".phoenix/worktrees/wt");
+        let blocker = worktree_target("scope", &worktree).unwrap_err();
+        assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+    }
+
+    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_worktree_under_unreadable_repository_parent_fails_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("locked-parent");
+    let repo = parent.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let dac_override = repo.symlink_metadata().is_ok();
+    if !dac_override {
+        let worktree = repo.join(".phoenix/worktrees/wt");
+        let blocker = worktree_target("scope", &worktree).unwrap_err();
+        assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+    }
+
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_worktree_with_unreadable_registration_gitdir_fails_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let worktree = repo.join(".phoenix/worktrees/gone");
+    run(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_dir_all(&worktree).unwrap();
+    let gitdir_file = repo.join(".git/worktrees/gone/gitdir");
+    std::fs::set_permissions(&gitdir_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let dac_override = std::fs::read(&gitdir_file).is_ok();
+    if !dac_override {
+        let blocker = worktree_target("scope", &worktree).unwrap_err();
+        assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+    }
+
+    std::fs::set_permissions(&gitdir_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn existing_worktree_without_dot_git_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let worktree = repo.join(".phoenix/worktrees/broken");
+    run(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_file(worktree.join(".git")).unwrap();
+    let blocker = worktree_target("scope", &worktree).unwrap_err();
+    assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
+    assert!(blocker
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("not a linked worktree"));
+}
+
+#[test]
+fn missing_worktree_registration_is_found_under_bare_repo_common_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let seed = root.join("seed");
+    std::fs::create_dir(&seed).unwrap();
+    run(&seed, &["init", "-q", "-b", "main"]);
+    run(&seed, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+    let bare = root.join("repo.git");
+    run(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let worktree = bare.join(".phoenix/worktrees/gone");
+    run(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_dir_all(&worktree).unwrap();
+    let target = worktree_target("scope", &worktree).unwrap();
+    assert_eq!(target.admin_dir, Some(bare.join("worktrees/gone")));
+}
+
+#[tokio::test]
+async fn occupied_original_with_non_worktree_dir_reports_retirement_path_occupied() {
+    let h = harness("host-occupied-ret").await;
+    let retirement = h.worktree.parent().unwrap().join(".wt.closing");
+    std::fs::rename(&h.worktree, &retirement).unwrap();
+    std::fs::create_dir(&h.worktree).unwrap();
+
+    let result = h
+        .manager
+        .close_product_conversation("coordinator", &h.product)
+        .await
+        .unwrap();
+    let CloseResult::Blocked { blockers, .. } = result else {
+        panic!("expected blocked, got {result:?}");
+    };
+    assert!(
+        blockers.iter().any(|b| {
+            b.kind == BlockerKind::RetirementPathOccupied
+                && b.item == retirement.display().to_string()
+        }),
+        "expected RetirementPathOccupied naming retirement path; got {blockers:?}"
+    );
+    assert!(
+        blockers.iter().any(|b| {
+            b.kind == BlockerKind::InspectionIncomplete
+                && b.item == h.worktree.display().to_string()
+        }),
+        "expected InspectionIncomplete for non-worktree occupant; got {blockers:?}"
+    );
+    assert!(retirement.join(".git").exists(), "retirement untouched");
+    assert!(h.worktree.exists(), "occupant untouched");
+}
+
+#[tokio::test]
+async fn relative_worktree_gitdir_drops_registration_on_close() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let worktree = repo.join(".phoenix/worktrees/relwt");
+    run(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    // Write Git 2.48+ relative worktree pointers directly so the test exercises
+    // relative gitdir handling even on hosts running older Git versions.
+    std::fs::write(
+        worktree.join(".git"),
+        "gitdir: ../../../.git/worktrees/relwt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".git/worktrees/relwt/gitdir"),
+        "../../../.phoenix/worktrees/relwt/.git\n",
+    )
+    .unwrap();
+
+    let manager = Arc::new(crate::runtime::scope_liveness_tests::test_manager().await);
+    let conversation = manager
+        .db()
+        .create_conversation("host-rel", "host-rel", "/tmp", true, None, None)
+        .await
+        .unwrap();
+    let scope = conversation.attached_work_scope_id.clone().unwrap();
+    sqlx::query(
+        "UPDATE work_scopes SET environment_kind = 'allocated_worktree', cwd = ?2, worktree_path = ?2
+         WHERE id = ?1",
+    )
+    .bind(scope.as_str())
+    .bind(worktree.to_str().unwrap())
+    .execute(manager.db().pool())
+    .await
+    .unwrap();
+
+    assert_eq!(
+        manager
+            .close_product_conversation("coordinator", &conversation.product_conversation_id)
+            .await
+            .unwrap(),
+        CloseResult::Closed {
+            deleted_worktrees: 1
+        }
+    );
+    assert!(!worktree.exists());
+    assert!(
+        !repo.join(".git/worktrees/relwt").exists(),
+        "relative gitdir registration must be removed on Close"
+    );
 }
 
 #[tokio::test]
