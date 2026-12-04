@@ -11,6 +11,7 @@
 
 export type { SseWireEvent } from './SseWireEvent';
 export type { ChainSseWireEvent } from './ChainSseWireEvent';
+export type { ProductConversationsSnapshot } from './ProductConversationsSnapshot';
 export type { EnrichedMessage } from './EnrichedMessage';
 export type { QueuedSteeringMessage } from './QueuedSteeringMessage';
 export type { MessageType } from './MessageType';

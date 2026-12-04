@@ -321,11 +321,28 @@ fn aggregate_broadcast_events(
     })
 }
 
+fn aggregate_events(
+    db: crate::db::Database,
+    snapshot: &super::wire::ProductConversationsSnapshot,
+    broadcast_rx: tokio::sync::broadcast::Receiver<SseEvent>,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> {
+    let data = serde_json::to_string(snapshot)
+        .expect("ProductConversationsSnapshot is always serializable");
+    let first = Event::default()
+        .event(super::wire::ProductConversationsSnapshot::EVENT_TYPE)
+        .data(data);
+    futures::stream::once(std::future::ready(Ok(first)))
+        .chain(aggregate_broadcast_events(db, broadcast_rx))
+}
+
+/// The list snapshot, then the changes `broadcast_rx` yields. The caller
+/// subscribes before reading the snapshot.
 pub(crate) fn aggregate_event_stream(
     db: crate::db::Database,
+    snapshot: &super::wire::ProductConversationsSnapshot,
     broadcast_rx: tokio::sync::broadcast::Receiver<SseEvent>,
 ) -> impl IntoResponse {
-    let sse = Sse::new(aggregate_broadcast_events(db, broadcast_rx))
+    let sse = Sse::new(aggregate_events(db, snapshot, broadcast_rx))
         .keep_alive(conversation_keep_alive());
     let mut headers = HeaderMap::new();
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));

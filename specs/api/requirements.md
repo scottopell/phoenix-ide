@@ -460,3 +460,21 @@ Work is observed as database steps and rows visited, compared between history si
 The `handoff_metadata` projection reads the summaries it returns and is exempt from the content rule for them.
 
 **Rationale:** History only grows, so a read whose cost follows its messages gets slower for the people who use it most. Bounding the response does not prevent this, because a bounded response can come from an unbounded read. A member costs a small fixed row, which keeps every boundary selectable without a second read.
+
+---
+
+### REQ-API-035: Product Conversation List Stream
+
+WHEN a client connects to the product-conversation list stream
+THE SYSTEM SHALL subscribe the client to list changes before reading the list
+AND SHALL send the list as the first event, `product_conversations_snapshot`, in the shape the list read returns for the same `lifecycle` query
+AND SHALL stamp that event with the highest list-change sequence sent before the subscription
+AND SHALL then forward each list change with a strictly greater sequence
+
+WHEN the client falls too far behind for the server to keep its undelivered changes
+THE SYSTEM SHALL close the stream, so that the reconnect sends the list again
+
+WHEN the `lifecycle` query is not one the list read accepts
+THE SYSTEM SHALL refuse the stream as the list read refuses the request
+
+**Rationale:** A list read separate from the stream misses any change between the read and the subscription. Subscribing first means a change is either in the list or delivered after it, and the first event shows the client that the stream is open.

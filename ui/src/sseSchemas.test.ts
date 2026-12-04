@@ -20,7 +20,7 @@ import type { Dispatch } from 'react';
 import { parseEvent } from './hooks/useConnection';
 import type { SSEAction } from './conversation/atom';
 import type { MessageType } from './generated/MessageType';
-import { InputOriginSchema, MESSAGE_TYPE_OPTIONS, QueuedSteeringMessageSchema } from './sseSchemas';
+import { InputOriginSchema, MESSAGE_TYPE_OPTIONS, ProductConversationsSnapshotSchema, QueuedSteeringMessageSchema } from './sseSchemas';
 import {
   SseInitDataSchema,
   SseMessageDataSchema,
@@ -999,5 +999,34 @@ describe('question_resolution on the wire', () => {
 
   it.each([{ ask_message_id: 'a', outcome: 'pending' }, { outcome: 'answered' }, { ask_message_id: 1, outcome: 'answered' }, 'answered'])('rejects %j', (value) => {
     expect(v.safeParse(SseMessageDataSchema, event(value)).success).toBe(false);
+  });
+});
+
+describe('product_conversations_snapshot', () => {
+  const snapshot = (overrides: Record<string, unknown> = {}) => ({
+    sequence_id: 3,
+    list: {
+      product_conversations: [{ product_conversation_id: 'p1' }],
+      coordinator: { product_conversation_id: 'c1', read_state: { state: 'unread', reason: 'new_activity' } },
+      history_count: 2,
+      ...overrides,
+    },
+  });
+
+  it('accepts the list with its sequence', () => {
+    const parsed = v.parse(ProductConversationsSnapshotSchema, snapshot());
+    expect(parsed.sequence_id).toBe(3);
+    expect(parsed.list.history_count).toBe(2);
+    expect(v.parse(ProductConversationsSnapshotSchema, snapshot({ coordinator: null })).list.coordinator).toBeNull();
+  });
+
+  it.each([
+    ['a missing sequence', { list: snapshot().list }],
+    ['a string sequence', { ...snapshot(), sequence_id: '3' }],
+    ['a non-object row', snapshot({ product_conversations: ['p1'] })],
+    ['an unknown read state', snapshot({ coordinator: { product_conversation_id: 'c1', read_state: { state: 'seen' } } })],
+    ['a missing history count', { sequence_id: 3, list: { product_conversations: [], coordinator: null } }],
+  ])('rejects %s', (_label, value) => {
+    expect(v.safeParse(ProductConversationsSnapshotSchema, value).success).toBe(false);
   });
 });
