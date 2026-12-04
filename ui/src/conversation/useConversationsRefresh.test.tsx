@@ -93,6 +93,7 @@ describe('useConversationsRefreshDriver requests', () => {
     cached_pr: null,
     monitored: false,
     question_with_coordinator_since: null,
+    attention: null,
     ...overrides,
   });
   const serveList = (rows: ProductConversationListRow[]) => {
@@ -144,6 +145,7 @@ describe('useConversationsRefreshDriver requests', () => {
     ['a rename', [listRow('a', { canonical_root: { transcript_row_id: 'root-a', slug: 'renamed', title: 'Renamed' } })]],
     ['a close', [listRow('a', { lifecycle: { state: 'history' } })]],
     ['a state change', [listRow('a', { presentation: { kind: 'state', display_name: 'a', presentation_mode: 'needs_action' } })]],
+    ['a switch between kinds of waiting', [listRow('a', { attention: 'question' })]],
   ])('reads transcript rows after a list with %s', async (_, rows) => {
     serveList(rows);
     await act(async () => { await sendListAgain(); });

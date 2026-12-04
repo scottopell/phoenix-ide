@@ -208,10 +208,14 @@ describe('useProductConversationList', () => {
     expect(signals).toHaveBeenCalledTimes(1);
     send([{ ...row('a'), presentation: { kind: 'state', display_name: 'a', presentation_mode: 'working' } }]);
     expect(signals).toHaveBeenCalledTimes(2);
+    const waiting = { kind: 'state' as const, display_name: 'a', presentation_mode: 'needs_action' };
+    send([{ ...row('a'), presentation: waiting, attention: 'task_approval' }]);
+    send([{ ...row('a'), presentation: waiting, attention: 'question' }]);
+    expect(signals).toHaveBeenCalledTimes(4);
     fail('the connection to the server was lost');
     act(() => { vi.advanceTimersByTime(1_000); });
     send([{ ...row('a'), presentation: { kind: 'state', display_name: 'a', presentation_mode: 'working' } }]);
-    expect(signals).toHaveBeenCalledTimes(3);
+    expect(signals).toHaveBeenCalledTimes(5);
     stop();
   });
 

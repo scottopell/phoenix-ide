@@ -152,8 +152,8 @@ function listedIdentities(response: ProductConversationListResponse): ReadonlySe
 /**
  * What a list row says about its transcript rows (the `/api/conversations`
  * rows the conversation store holds): which rows exist, which is latest, the
- * root's slug and title, the lifecycle, and the presentation, which follows
- * the latest row's state.
+ * root's slug and title, the lifecycle, and the presentation and attention,
+ * which follow the latest row's state.
  */
 function transcriptSignature(rows: readonly ProductConversationListRow[]): string {
   return JSON.stringify(rows
@@ -163,6 +163,7 @@ function transcriptSignature(rows: readonly ProductConversationListRow[]): strin
       row.canonical_root,
       row.lifecycle,
       row.presentation,
+      row.attention,
     ])
     .sort(([a], [b]) => String(a).localeCompare(String(b))));
 }
