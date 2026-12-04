@@ -3316,7 +3316,10 @@ async fn create_conversation_with_id(
     };
 
     let intent = crate::db::ConversationCreationIntent {
-        access_plan: None,
+        access_plan: state
+            .llm_registry
+            .default_plan_for(&selected_model)
+            .map(|plan| plan.as_str().to_owned()),
         cwd: effective_cwd.clone(),
         model: intent_model,
         effort: req.effort,

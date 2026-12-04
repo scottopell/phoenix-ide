@@ -6485,10 +6485,60 @@ impl RuntimeManager {
                 .unwrap_or_else(|| self.llm_registry.default_model_id());
             self.llm_registry.resolve_model_id(&stored_model_id)?
         };
-        let context_window = self.llm_registry.context_window(&model_id);
+        let access_plan = match self
+            .db
+            .get_conversation_access_plan(conversation_id)
+            .await
+            .map_err(|error| format!("Failed to load the conversation access plan: {error}"))?
+        {
+            Some(plan) => Some(plan),
+            // A continuation successor keeps its predecessor's plan; other
+            // unpinned rows take the model's default route. With no plan for
+            // the model the row stays unpinned and requests fail as unavailable.
+            None => {
+                let inherited = self
+                    .db
+                    .get_predecessor_access_plan(conversation_id)
+                    .await
+                    .map_err(|error| {
+                        format!("Failed to load the predecessor access plan: {error}")
+                    })?
+                    .filter(|plan| {
+                        self.llm_registry
+                            .get_execution_service(&model_id, plan)
+                            .is_some()
+                    });
+                let chosen = inherited.or_else(|| {
+                    self.llm_registry
+                        .default_plan_for(&model_id)
+                        .map(|plan| plan.as_str().to_owned())
+                });
+                match chosen {
+                    Some(plan) => self
+                        .db
+                        .pin_conversation_access_plan_if_unset(conversation_id, &plan)
+                        .await
+                        .map_err(|error| {
+                            format!("Failed to pin the conversation access plan: {error}")
+                        })?,
+                    None => None,
+                }
+            }
+        };
+        let route = access_plan
+            .as_deref()
+            .and_then(|plan| phoenix_llm::AccessPlanName::parse(plan).ok())
+            .map(|plan| phoenix_llm::RouteId::new(model_id.clone(), plan))
+            .filter(|route| self.llm_registry.context_window_for_route(route).is_some());
+        let context_window = route
+            .as_ref()
+            .and_then(|route| self.llm_registry.context_window_for_route(route))
+            .unwrap_or_else(|| self.llm_registry.context_window(&model_id));
         let output_budget = usize::try_from(
-            self.llm_registry
-                .output_token_limit(&model_id)
+            route
+                .as_ref()
+                .and_then(|route| self.llm_registry.output_token_limit_for_route(route))
+                .or_else(|| self.llm_registry.output_token_limit(&model_id))
                 .ok_or_else(|| {
                     format!("Model '{model_id}' has no declared output-token maximum")
                 })?,
@@ -6513,9 +6563,16 @@ impl RuntimeManager {
                 context_window,
                 output_budget,
                 root_id,
+                access_plan.clone(),
             )
         } else if is_coordinator {
-            ConvContext::coordinator(&conv.id, &model_id, context_window, output_budget)
+            ConvContext::coordinator(
+                &conv.id,
+                &model_id,
+                context_window,
+                output_budget,
+                access_plan.clone(),
+            )
         } else {
             ConvContext::new(
                 &conv.id,
@@ -6526,6 +6583,7 @@ impl RuntimeManager {
                 &model_id,
                 context_window,
                 output_budget,
+                access_plan.clone(),
             )
         };
         if let Some((run_id, max_turns)) = sub_agent_execution {
@@ -6560,11 +6618,21 @@ impl RuntimeManager {
         context.resource_authority = authority_resolution.authority;
         context.mode_context = Some(mode_context);
         context.effort = conv.effort;
-        context.service_tier = self
-            .llm_registry
-            .effective_service_tier(&model_id, conv.service_tier)
-            .into();
-        context.effective_effort = self.llm_registry.effective_effort(&model_id, conv.effort);
+        context.service_tier = match route.as_ref() {
+            Some(route) => self
+                .llm_registry
+                .effective_service_tier_for_route(route, conv.service_tier),
+            None => self
+                .llm_registry
+                .effective_service_tier(&model_id, conv.service_tier),
+        }
+        .into();
+        context.effective_effort = match route.as_ref() {
+            Some(route) => self
+                .llm_registry
+                .effective_effort_for_route(route, conv.effort),
+            None => self.llm_registry.effective_effort(&model_id, conv.effort),
+        };
         context.explore_bash = ExploreToolPolicy::from_platform(&self.platform).bash();
         context.mode = match &conv.conv_mode {
             ConvMode::Direct => ModeKind::Direct,
@@ -6628,16 +6696,8 @@ impl RuntimeManager {
 
         // Create production adapters
         let storage = DatabaseStorage::new(self.db.clone());
-        let pinned_connection = if is_sub_agent {
-            self.db
-                .get_conversation_access_plan(conversation_id)
-                .await
-                .map_err(|error| error.to_string())?
-        } else {
-            None
-        };
-        let llm_client = RegistryLlmClient::new(self.llm_registry.clone(), model_id)
-            .with_connection(pinned_connection);
+        let llm_client =
+            RegistryLlmClient::new(self.llm_registry.clone(), model_id, access_plan.clone());
 
         let agent_config = if is_sub_agent {
             phoenix_agents::AgentConfig::default()
@@ -6962,7 +7022,12 @@ impl RuntimeManager {
             .with_state_updated_at(initial_state_updated_at)
             .with_active_direct_turn(active_direct_turn)
             .with_spawn_channels(self.spawn_tx.clone(), self.cancel_tx.clone())
-            .with_credential_helper(self.credential_helper.clone())
+            .with_credential_helper(
+                access_plan
+                    .as_deref()
+                    .and_then(|plan| self.llm_registry.credential_helper_for_plan(plan))
+                    .or_else(|| self.credential_helper.clone()),
+            )
             .with_agent_config(agent_config);
         let runtime = if !is_sub_agent && !is_coordinator {
             runtime.with_previous_transcripts(
@@ -12231,6 +12296,68 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
+    async fn runtime_build_pins_null_access_plan_once_and_never_reroutes() {
+        let llm = Arc::new(RecordingLlm {
+            requests: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let manager = Arc::new(test_manager_with_recording_llm(llm).await);
+        let conversation_id = "lazy-access-plan-pin";
+        manager
+            .db()
+            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
+            .await
+            .expect("create conversation");
+        assert_eq!(
+            manager
+                .db()
+                .get_conversation_access_plan(conversation_id)
+                .await
+                .unwrap(),
+            None
+        );
+        let default_plan = manager
+            .llm_registry
+            .default_plan_for("claude-sonnet-5")
+            .expect("fixture model has a default route");
+
+        manager
+            .get_or_create(conversation_id)
+            .await
+            .expect("first runtime build");
+        assert_eq!(
+            manager
+                .db()
+                .get_conversation_access_plan(conversation_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(default_plan.as_str())
+        );
+
+        // A plan stored before this build is kept even when routing would
+        // choose another one; the build never reroutes a pinned conversation.
+        manager.runtimes.write().await.remove(conversation_id);
+        sqlx::query("UPDATE conversations SET access_plan = 'other-plan' WHERE id = ?1")
+            .bind(conversation_id)
+            .execute(manager.db().pool())
+            .await
+            .unwrap();
+        manager
+            .get_or_create(conversation_id)
+            .await
+            .expect("second runtime build");
+        assert_eq!(
+            manager
+                .db()
+                .get_conversation_access_plan(conversation_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("other-plan")
+        );
+    }
+
+    #[tokio::test]
     async fn send_event_requires_runtime_settlement() {
         let manager = Arc::new(test_manager().await);
         let conversation_id = "send-event-settlement";
@@ -13660,12 +13787,7 @@ mod scope_liveness_tests {
                 failure.request.attempt,
                 phoenix_core::domain::retry_policy::GENERIC_MAX_ATTEMPTS
             );
-            assert!(
-                failure
-                    .message
-                    .contains("is unavailable through its selected connection"),
-                "{failure:?}"
-            );
+            assert!(failure.message.contains(" is unavailable"), "{failure:?}");
         }
         let runtimes = manager.runtimes.read().await;
         assert!(runtimes.contains_key("awaiting-continuation"));

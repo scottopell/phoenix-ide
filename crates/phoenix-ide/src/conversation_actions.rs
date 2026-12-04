@@ -289,7 +289,7 @@ fn resolve_intent(
             req.cwd.clone()
         };
         return Ok(ProductCreationIntent {
-            access_plan: None,
+            access_plan: existing.intent.access_plan.clone(),
             cwd,
             objective: req.objective.clone(),
             origin,
@@ -365,8 +365,9 @@ fn resolve_intent(
         )));
     }
     let effort = req.effort;
+    let access_plan = creation_access_plan(registry, &model, None, effort)?;
     Ok(ProductCreationIntent {
-        access_plan: None,
+        access_plan,
         cwd,
         objective: req.objective.clone(),
         origin,
@@ -375,6 +376,26 @@ fn resolve_intent(
         llm_language: req.llm_language.unwrap_or(default_llm_language),
         images: requested_images(req),
     })
+}
+
+/// Plan a new conversation is pinned to at creation: an explicitly requested
+/// plan must be an advertised route for the model; otherwise the model's
+/// default plan. Plans are instance-local, so federated creation also lands here.
+fn creation_access_plan(
+    registry: &phoenix_llm::ModelRegistry,
+    model: &str,
+    requested: Option<&str>,
+    effort: Option<phoenix_core::domain::llm_types::ModelEffort>,
+) -> Result<Option<String>, DbError> {
+    match requested {
+        Some(plan) => registry
+            .validate_execution_route(model, plan, effort)
+            .map(|route| Some(route.connection))
+            .map_err(invalid),
+        None => Ok(registry
+            .default_plan_for(model)
+            .map(|plan| plan.as_str().to_owned())),
+    }
 }
 
 struct CreationCwdPreparation {
@@ -717,6 +738,17 @@ mod tests {
         .unwrap();
         assert_eq!(intent.model, req.model);
         assert!(intent.effort.is_none());
+        let registry = manager.model_registry();
+        let default_plan = registry
+            .default_plan_for("gpt-5.6-sol")
+            .map(|plan| plan.as_str().to_owned());
+        assert!(default_plan.is_some());
+        assert_eq!(intent.access_plan, default_plan);
+        assert_eq!(
+            creation_access_plan(registry, "gpt-5.6-sol", default_plan.as_deref(), None).unwrap(),
+            default_plan
+        );
+        assert!(creation_access_plan(registry, "gpt-5.6-sol", Some("unadvertised"), None).is_err());
         assert_eq!(
             intent.llm_language,
             phoenix_core::llm_language::LlmLanguage::Caveman

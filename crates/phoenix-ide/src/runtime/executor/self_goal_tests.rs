@@ -140,7 +140,14 @@ async fn terminal_self_tool(
     });
     let last_sequence = db.get_last_sequence_id(transcript).await.unwrap();
     let mut runtime = ConversationRuntime::new(
-        ConvContext::new(transcript, cwd.to_path_buf(), "test-model", 200_000, 16_384),
+        ConvContext::new(
+            transcript,
+            cwd.to_path_buf(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        ),
         initial,
         DatabaseStorage::new(db.clone()),
         llm.clone(),
@@ -552,6 +559,7 @@ async fn database_runtime_mixed_self_goal_round_refuses_both_intents_in_either_o
                     "test-model",
                     200_000,
                     16_384,
+                    Some("anthropic".into()),
                 ),
                 initial,
                 DatabaseStorage::new(db.clone()),

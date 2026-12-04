@@ -82,6 +82,7 @@ impl Session {
             &fixture.model,
             200_000,
             MAX_OUTPUT,
+            Some("anthropic".into()),
         );
         context.is_coordinator = true;
         context.llm_language = phoenix_core::llm_language::LlmLanguage::PhoenixNative;
@@ -1061,7 +1062,13 @@ async fn run_case(
         json!({"case":case,"requests":[],"request_debug_bytes":0,"turns":[],"qualification":"recorded_not_accepted"}),
     ));
     let client = Arc::new(ForegroundClient {
-        inner: Arc::new(RegistryLlmClient::new(registry.clone(), MODEL.into())),
+        inner: Arc::new(RegistryLlmClient::new(
+            registry.clone(),
+            MODEL.into(),
+            registry
+                .default_plan_for(MODEL)
+                .map(|plan| plan.as_str().to_owned()),
+        )),
         model: MODEL.into(),
         expected_system: case["system_debug_sha256"].as_str().unwrap().into(),
         expected_tools: case["tool_definitions_sha256"].as_str().unwrap().into(),

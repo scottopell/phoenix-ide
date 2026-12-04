@@ -26,6 +26,7 @@ pub(crate) fn test_context() -> ConvContext {
         "test-model",
         200_000,
         16_384,
+        Some("anthropic".into()),
     )
 }
 

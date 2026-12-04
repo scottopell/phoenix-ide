@@ -40,6 +40,34 @@ fn scanner_route_accepts_exact_official_low_effort_service() {
 }
 
 #[test]
+fn scanner_route_skips_ineligible_plan_and_picks_later_eligible_plan() {
+    let proxy = ModelRegistry::new(&LlmConfig {
+        openai_api_key: Some("offline-not-dispatched".into()),
+        openai_responses_base_url: Some("https://proxy.invalid/v1/responses".into()),
+        ..LlmConfig::default()
+    });
+    let official = ModelRegistry::new(&LlmConfig {
+        openai_api_key: Some("offline-not-dispatched".into()),
+        ..LlmConfig::default()
+    });
+    let services = [
+        ("first", proxy.get(model::MODEL).unwrap()),
+        ("second", official.get(model::MODEL).unwrap()),
+    ];
+    let service_for = |plan: &str| {
+        services
+            .iter()
+            .find(|(name, _)| *name == plan)
+            .map(|(_, s)| s.clone())
+    };
+    let plans = || ["first".to_string(), "second".to_string()];
+
+    let picked = model::first_eligible_plan(plans(), |_| true, service_for).unwrap();
+    assert!(picked.uses_official_openai_responses());
+    assert!(model::first_eligible_plan(plans(), |plan| plan == "first", service_for).is_none());
+}
+
+#[test]
 fn scanner_request_bounds_full_serialized_content_and_contains_no_tools() {
     let input = json!({"text":"🦊".repeat(100)});
     let encoded_input_bytes = serde_json::to_vec(&input).unwrap().len();

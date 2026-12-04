@@ -14,7 +14,14 @@ async fn runtime(
     id: &str,
     llm: Arc<MockLlmClient>,
 ) -> Runtime {
-    let mut context = ConvContext::new(id, PathBuf::from("/tmp"), "test-model", 200_000, 16_384);
+    let mut context = ConvContext::new(
+        id,
+        PathBuf::from("/tmp"),
+        "test-model",
+        200_000,
+        16_384,
+        Some("anthropic".into()),
+    );
     context.is_coordinator = true;
     let (tx, rx) = mpsc::channel(16);
     let max = sqlx::query_scalar::<_, i64>(
@@ -610,8 +617,14 @@ mod live {
                 "tracking_eval_turn_start source={source} prompt_bytes={}",
                 prompt.len()
             );
-            let mut context =
-                ConvContext::new(source, self.cwd.clone(), &self.model, 200_000, 2048);
+            let mut context = ConvContext::new(
+                source,
+                self.cwd.clone(),
+                &self.model,
+                200_000,
+                2048,
+                Some("anthropic".into()),
+            );
             context.is_coordinator = true;
             let conversation = self.db.get_conversation(source).await.unwrap();
             context.effort = conversation.effort;
@@ -1189,7 +1202,13 @@ mod live {
         );
         let budget = Arc::new(Budget::default());
         let client = Arc::new(BoundedClient {
-            inner: Arc::new(RegistryLlmClient::new(registry.clone(), model.clone())),
+            inner: Arc::new(RegistryLlmClient::new(
+                registry.clone(),
+                model.clone(),
+                registry
+                    .default_plan_for(&model)
+                    .map(|plan| plan.as_str().to_owned()),
+            )),
             model: model.clone(),
             budget: budget.clone(),
         });
@@ -1366,6 +1385,7 @@ async fn tracking_observation_reservation_blocks_concurrent_input_sequence_alloc
         "test-model",
         200_000,
         16_384,
+        Some("anthropic".into()),
     );
     context.is_coordinator = true;
     let (tx, rx) = mpsc::channel(8);
@@ -1452,6 +1472,7 @@ async fn tracking_observation_cancelled_before_classification_closes_local_autho
         "test-model",
         200_000,
         16_384,
+        Some("anthropic".into()),
     );
     context.is_coordinator = true;
     let (tx, rx) = mpsc::channel(8);

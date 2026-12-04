@@ -387,6 +387,7 @@ mod state_machine_props {
             200_000,
             16_384,
             "test-root",
+            Some("anthropic".into()),
         )
     }
 
@@ -1071,8 +1072,7 @@ mod random_walk {
                 "test-model",
                 200_000,
                 16_384,
-                "test-root",
-            );
+                "test-root", Some("anthropic".into()));
             let mut state = ConvState::Idle;
 
             for _step in 0..200 {
@@ -1103,8 +1103,7 @@ mod random_walk {
                 PathBuf::from("/tmp"),
                 "test-model",
                 200_000,
-                16_384,
-            );
+                16_384, Some("anthropic".into()));
             ctx.mode = ModeKind::Direct;
             let mut state = ConvState::Idle;
 

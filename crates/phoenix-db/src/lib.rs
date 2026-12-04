@@ -3894,6 +3894,25 @@ impl Database {
     ///
     /// Returns [`DbError::ConversationNotFound`] when the conversation does not
     /// exist, or a [`DbError`] if the underlying database operation fails.
+    /// Access plan of the conversation this one continues (the predecessor
+    /// whose `continued_in_conv_id` points here), if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn get_predecessor_access_plan(
+        &self,
+        conversation_id: &str,
+    ) -> DbResult<Option<String>> {
+        Ok(sqlx::query_scalar::<_, Option<String>>(
+            "SELECT access_plan FROM conversations WHERE continued_in_conv_id = ?1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
     pub async fn get_conversation_access_plan(
         &self,
         conversation_id: &str,
@@ -5652,6 +5671,14 @@ impl Database {
                 }
                 Err(e) => return Err(DbError::Sqlx(e)),
             }
+        }
+
+        if let Some(access_plan) = job.intent.access_plan.as_deref() {
+            sqlx::query("UPDATE conversations SET access_plan = ?1 WHERE id = ?2")
+                .bind(access_plan)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
         }
 
         crate::list_write::query(
@@ -21567,6 +21594,7 @@ mod tests {
                 "test-model",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             ),
             Event::LlmResponse {
                 content: vec![ContentBlock::text("threshold response")],
@@ -29041,6 +29069,40 @@ mod tests {
 
         let error = db.continue_conversation(&parent.id).await.unwrap_err();
         assert!(matches!(error, DbError::ProductConversationUnavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn continuation_successor_reads_predecessor_access_plan() {
+        let db = Database::open_in_memory().await.unwrap();
+        let parent = setup_exhausted_parent(
+            &db,
+            "planned-continuation-parent",
+            "planned-continuation-parent",
+            "/tmp",
+            &ConvMode::Direct,
+        )
+        .await;
+        sqlx::query("UPDATE conversations SET access_plan = 'codex' WHERE id = ?1")
+            .bind(&parent.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let ContinueOutcome::Created(successor) =
+            db.continue_conversation(&parent.id).await.unwrap()
+        else {
+            panic!("continuation must create a successor");
+        };
+        assert_eq!(
+            db.get_predecessor_access_plan(&successor.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.get_predecessor_access_plan(&parent.id).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
