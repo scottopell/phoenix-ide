@@ -323,6 +323,11 @@ final class ConversationListStore {
     /// Apply an externally fetched list (background attention check) so a
     /// cold open renders fresher data. Skipped while a foreground refresh
     /// is in flight; the generation guard semantics match refresh().
+    /// The list stream ended an attempt without a list.
+    func recordListFailure(_ error: Error) {
+        lastError = (error as? APIError)?.errorDescription ?? error.localizedDescription
+    }
+
     struct ExternalRefreshToken: Equatable {
         fileprivate let generation: Int
         fileprivate let readStateGeneration: Int

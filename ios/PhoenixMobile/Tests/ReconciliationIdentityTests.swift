@@ -61,7 +61,7 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertGreaterThan(
             server.listRequests, before,
             """
-            reconciliation never fetched the list; online \(model.connectivity.isOnline), \
+            the list stream never sent the list; online \(model.connectivity.isOnline), \
             events task \(model.aggregateEventStreamOwnedForTesting), \
             reconciling \(model.aggregateReconciliationId != nil), \
             reconciliations started \(model.aggregateReconciliationStartsForTesting), client \(model.isConfigured), \
@@ -224,7 +224,8 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 }
 
-/// Answers the product list; every other request fails as unavailable.
+/// Answers the list stream with the product list, and closes it; every other
+/// request fails as unavailable.
 private final class StubServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "stub-server")
@@ -270,11 +271,12 @@ private final class StubServer: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
             guard let self, let data else { return connection.cancel() }
             let line = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n")[0]
-            let isList = line.hasPrefix("GET /api/product-conversations HTTP")
-            let body = isList ? self.listBody() : "{}"
-            let status = isList ? "200 OK" : "503 Service Unavailable"
-            let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
-                + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            let isList = line.hasPrefix("GET /api/product-conversations/events HTTP")
+            let response = isList
+                ? "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    + "event: product_conversations_snapshot\ndata: {\"sequence_id\":1,\"list\":\(self.listBody())}\n\n"
+                : "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                 if isList { self.lock.withLock { self.storedRequests += 1 } }
                 connection.cancel()
