@@ -789,8 +789,11 @@ describe('Sidebar — ProductConversation navigation', () => {
 
     document.dispatchEvent(new Event('visibilitychange'));
     window.dispatchEvent(new Event('focus'));
+    const revisionPublished = new Promise<void>((resolve) => {
+      const stop = subscribeProductConversationListRevision(() => { stop(); resolve(); });
+    });
     notifyProductConversationListMayHaveChanged();
-    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 0)); });
+    await act(async () => { await revisionPublished; });
     expect(apiMock.listProductConversations).toHaveBeenCalledTimes(1);
 
     await act(async () => { await sendListAgain(); });
