@@ -1,6 +1,7 @@
 //! The list stream against random sequences of list writes made through the
-//! real write paths: after each step settles, the latest list the stream sent
-//! equals the list read, and a write rolled back sends nothing.
+//! real write paths, with more streams connecting along the way: once the
+//! writes settle, the latest list each stream sent equals the list read, and
+//! a write rolled back sends nothing.
 
 use super::{
     close_product_conversation, list_snapshots, read_product_conversation_list, ListLifecycle,
@@ -17,12 +18,21 @@ use proptest::prelude::*;
 use std::time::Duration;
 use tower::ServiceExt as _;
 
+enum Applied {
+    Write,
+    RolledBack,
+    Connect,
+}
+
 type ListStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = ProductConversationsSnapshot> + Send>>;
 
 #[derive(Debug, Clone)]
 enum Step {
     Create,
+    CreatePending,
+    CompleteCreation,
+    Connect,
     Close(usize),
     Rename(usize, u8),
     MarkUnread(usize),
@@ -39,6 +49,9 @@ enum Step {
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         Just(Step::Create),
+        Just(Step::CreatePending),
+        Just(Step::CompleteCreation),
+        Just(Step::Connect),
         any::<usize>().prop_map(Step::Close),
         (any::<usize>(), any::<u8>()).prop_map(|(at, title)| Step::Rename(at, title)),
         any::<usize>().prop_map(Step::MarkUnread),
@@ -81,8 +94,9 @@ impl Fixture {
     }
 
     async fn send(&self, method: &str, uri: String, body: Body) {
-        // A refusal (a closed conversation, say) is a step that changes nothing.
-        let _ = create_router(self.state.clone())
+        // A refusal (a closed conversation, say) is a step that changes
+        // nothing; a malformed request would be a broken step.
+        let response = create_router(self.state.clone())
             .oneshot(
                 Request::builder()
                     .method(method)
@@ -93,6 +107,11 @@ impl Fixture {
             )
             .await
             .unwrap();
+        assert!(
+            !matches!(response.status().as_u16(), 400 | 415 | 422),
+            "malformed step request: {}",
+            response.status()
+        );
     }
 
     async fn continue_root(&mut self, at: usize) {
@@ -151,11 +170,81 @@ impl Fixture {
             .await;
     }
 
-    /// Applies `step`; true when it is a write that was rolled back.
-    async fn apply(&mut self, step: &Step) -> bool {
+    /// A root whose creation job is still pending, so the list leaves it out.
+    async fn create_pending(&mut self) {
+        let id = self.fresh_id("pending");
+        let message = self.fresh_id("pending-message");
+        self.state
+            .db
+            .create_conversation(&id, &id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        self.state
+            .db
+            .insert_conversation_creation_job(&crate::db::InsertConversationCreationJob {
+                id: format!("job-{id}"),
+                conversation_id: id.clone(),
+                message_id: Some(message.clone()),
+                intent: crate::db::ConversationCreationIntent {
+                    cwd: "/tmp".to_string(),
+                    model: None,
+                    effort: None,
+                    text: "pending".to_string(),
+                    expansion_preflighted: false,
+                    llm_text: None,
+                    skill_invocation: None,
+                    message_id: message,
+                    images: vec![],
+                    files: vec![],
+                    mode: None,
+                    base_branch: None,
+                    checkout_ref: None,
+                    seed_parent_id: None,
+                    seed_label: None,
+                    approved_task: None,
+                },
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Completes one pending creation job, which lists its root.
+    async fn complete_creation(&self) {
+        use phoenix_core::domain::creation_protocol::{
+            CreationClaimToken, CreationStatus, CreationWorkerId,
+        };
+        let claimed = self
+            .state
+            .db
+            .claim_next_conversation_creation_job(
+                &CreationWorkerId("proptest".into()),
+                &CreationClaimToken("proptest".into()),
+                chrono::Utc::now(),
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        let crate::db::CreationClaimOutcome::Claimed(job) = claimed else {
+            return;
+        };
+        let CreationStatus::Claimed(claim) = job.protocol.status else {
+            return;
+        };
+        let _ = self
+            .state
+            .db
+            .complete_conversation_creation_job(&job.id, &claim, chrono::Utc::now())
+            .await;
+    }
+
+    /// Applies `step`.
+    async fn apply(&mut self, step: &Step) -> Applied {
         let db = self.state.db.clone();
         match step {
             Step::Create => self.create().await,
+            Step::CreatePending => self.create_pending().await,
+            Step::CompleteCreation => self.complete_creation().await,
+            Step::Connect => return Applied::Connect,
             Step::Close(at) => {
                 let id = self.root(*at).id.clone();
                 let _ = close_product_conversation(State(self.state.clone()), Path(id)).await;
@@ -172,15 +261,15 @@ impl Fixture {
             }
             Step::MarkUnread(at) | Step::MarkRead(at) => {
                 let product = self.root(*at).product_conversation_id.clone();
-                let action = if matches!(step, Step::MarkUnread(_)) {
-                    "unread"
+                let (action, body) = if matches!(step, Step::MarkUnread(_)) {
+                    ("unread", "")
                 } else {
-                    "read"
+                    ("read", r#"{"kind":"acknowledged"}"#)
                 };
                 self.send(
                     "POST",
                     format!("/api/product-conversations/{}/{action}", product.as_str()),
-                    Body::empty(),
+                    Body::from(body),
                 )
                 .await;
             }
@@ -221,10 +310,10 @@ impl Fixture {
                 .await
                 .unwrap();
                 tx.rollback().await.unwrap();
-                return true;
+                return Applied::RolledBack;
             }
         }
-        false
+        Applied::Write
     }
 }
 
@@ -232,7 +321,22 @@ fn list_json(list: &crate::api::types::ProductConversationListResponse) -> serde
     serde_json::to_value(list).unwrap()
 }
 
-async fn run(steps: Vec<Step>) {
+async fn connect(state: &AppState) -> (ListStream, serde_json::Value) {
+    let changes = crate::db::list_write::subscribe();
+    let mut stream: ListStream = Box::pin(
+        list_snapshots(state.clone(), ListLifecycle::All, changes)
+            .await
+            .unwrap(),
+    );
+    let first = list_json(&stream.next().await.unwrap().list);
+    (stream, first)
+}
+
+/// Each step with whether the streams are checked after it. Unchecked steps
+/// land within one settling interval of the next, so a stream can connect
+/// between two writes the shared reader has not read yet.
+async fn run(steps: Vec<(Step, bool)>) {
+    use futures::FutureExt as _;
     let mut fixture = Fixture {
         state: make_test_state().await,
         roots: Vec::new(),
@@ -240,36 +344,47 @@ async fn run(steps: Vec<Step>) {
     };
     fixture.create().await;
     fixture.create().await;
-    let changes = crate::db::list_write::subscribe();
-    let mut stream: ListStream = Box::pin(
-        list_snapshots(fixture.state.clone(), ListLifecycle::All, changes)
-            .await
-            .unwrap(),
-    );
-    let mut latest = list_json(&stream.next().await.unwrap().list);
-    for step in &steps {
-        let rolled_back = fixture.apply(step).await;
+    let mut streams = vec![connect(&fixture.state).await];
+    let mut unchecked = false;
+    let last = steps.len() - 1;
+    for (at, (step, checked)) in steps.iter().enumerate() {
+        let applied = fixture.apply(step).await;
+        if matches!(applied, Applied::Connect) {
+            streams.push(connect(&fixture.state).await);
+        }
+        if !checked && at != last {
+            unchecked = true;
+            continue;
+        }
         let expected = list_json(
             &read_product_conversation_list(&fixture.state.db, ListLifecycle::All)
                 .await
                 .unwrap(),
         );
-        if rolled_back {
-            let quiet = tokio::time::timeout(super::LIST_CHANGE_SETTLE * 10, stream.next()).await;
+        if matches!(applied, Applied::RolledBack) && !unchecked {
+            let (first, _) = &mut streams[0];
+            let quiet = tokio::time::timeout(super::LIST_CHANGE_SETTLE * 10, first.next()).await;
             assert!(
                 quiet.is_err(),
                 "a rolled-back write sent a list after {step:?}"
             );
-        } else {
-            while latest != expected {
-                let snapshot = tokio::time::timeout(Duration::from_secs(3), stream.next())
-                    .await
-                    .unwrap_or_else(|_| panic!("no fresh list after {step:?}"))
-                    .expect("the stream stays open");
-                latest = list_json(&snapshot.list);
+            for (stream, _) in &mut streams[1..] {
+                assert!(
+                    stream.next().now_or_never().is_none(),
+                    "a rolled-back write sent a list after {step:?}"
+                );
             }
         }
-        assert_eq!(latest, expected, "after {step:?}");
+        for (index, (stream, latest)) in streams.iter_mut().enumerate() {
+            while *latest != expected {
+                let snapshot = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                    .await
+                    .unwrap_or_else(|_| panic!("stream {index} got no fresh list after {step:?}"))
+                    .expect("the stream stays open");
+                *latest = list_json(&snapshot.list);
+            }
+        }
+        unchecked = false;
     }
 }
 
@@ -277,7 +392,9 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 12, max_shrink_iters: 16, ..ProptestConfig::default() })]
 
     #[test]
-    fn list_stream_tracks_list_writes(steps in proptest::collection::vec(step(), 1..10)) {
+    fn list_stream_tracks_list_writes(
+        steps in proptest::collection::vec((step(), any::<bool>()), 1..12)
+    ) {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

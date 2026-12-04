@@ -23,10 +23,11 @@ Option 4. Module privacy cannot hide `sqlx` from the rest of the workspace, so t
 
 - **Positive:** a new writer to a list table fails `./dev.py check` until it goes through the path; clients can stop polling; a property test over random sequences of list writes, through the real write paths and including rolled-back transactions, checks the stream against the list read.
 - **Negative:** every list write bumps a counter; while writes continue, as during an agent turn, the process reads the list at most once per 250 ms per lifecycle, shared by every connected stream, and briefly takes the write lock each time. Each stream that connects reads the list once more for its first event. With no stream connected nothing is read. SQL built at runtime from fragments the rule cannot see, and test code, are outside the check.
+- **Keeping the table set in sync:** the rule's table list is checked against the list read itself. A test runs the list read under SQLite's authorizer, which reports every table a statement reads, and requires that set to equal the rule's. A read that joins a new table fails it until the rule, and that table's writers, follow.
 - **Neutral:** the list event's sequence is the write count the list covers; it grows on a connection but is not dense.
 
 ## References
 
 - ADR-358
 - `phoenix_db::list_write`, `Database::settle_list_writes`, `list_snapshots`
-- `ast-grep-rules/rust-list-writes-through-list-write.yml`, `tests/devpy/test_list_writes_rule.py`
+- `ast-grep-rules/rust-list-writes-through-list-write.yml`, `tests/devpy/test_list_writes_rule.py`, `list_write_rule_covers_every_table_the_list_reads`

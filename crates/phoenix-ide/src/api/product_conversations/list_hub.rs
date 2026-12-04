@@ -119,6 +119,20 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_write_before_the_reader_first_runs_is_read() {
+        let db = phoenix_db::Database::open_in_memory().await.unwrap();
+        let hubs = Arc::new(ListSnapshotHubs::default());
+        let mut latest = hubs.join(&db, ListLifecycle::Open);
+        // The reader task is spawned but has not run on this
+        // single-threaded runtime when the write is counted.
+        crate::db::list_write::count_write_for_test();
+        tokio::time::timeout(std::time::Duration::from_secs(5), latest.changed())
+            .await
+            .expect("the reader reads the write counted before it first ran")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn streams_share_one_reader_that_stops_when_none_is_connected() {
         let db = phoenix_db::Database::open_in_memory().await.unwrap();
         let hubs = Arc::new(ListSnapshotHubs::default());

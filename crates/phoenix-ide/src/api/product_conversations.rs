@@ -4249,6 +4249,103 @@ mod tests {
         (state, conversation)
     }
 
+    /// The tables the list write rule covers are exactly the tables the list
+    /// read reads, as the `SQLite` authorizer reports them.
+    #[tokio::test]
+    async fn list_write_rule_covers_every_table_the_list_reads() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        db.create_conversation("read-tables", "read-tables", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let recorder = db.record_tables_read().await;
+        for lifecycle in [ListLifecycle::All, ListLifecycle::Open] {
+            read_product_conversation_list(&db, lifecycle)
+                .await
+                .unwrap();
+        }
+        let read = recorder.finish().await;
+        let rule =
+            include_str!("../../../../ast-grep-rules/rust-list-writes-through-list-write.yml");
+        let (_, tables) = rule
+            .split_once("(conversations|")
+            .expect("the rule names the list tables");
+        let (tables, _) = tables.split_once(')').expect("the table list closes");
+        let covered: std::collections::BTreeSet<String> = std::iter::once("conversations")
+            .chain(tables.split('|'))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(read, covered);
+    }
+
+    /// A stream that connects between two writes the shared reader has not
+    /// read yet holds a newer list than the reader's last one; the reader's
+    /// next list, equal to that older one, still reaches it.
+    #[tokio::test]
+    async fn list_stream_joining_mid_burst_receives_a_revert() {
+        use futures::StreamExt as _;
+        let (state, conversation) = list_stream_fixture("flips").await;
+        let product = conversation.product_conversation_id.as_str().to_string();
+        let mark = |action: &'static str| {
+            let state = state.clone();
+            let product = product.clone();
+            async move {
+                let body = if action == "read" {
+                    r#"{"kind":"acknowledged"}"#
+                } else {
+                    ""
+                };
+                let response = create_router(state)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/product-conversations/{product}/{action}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+        let read_state = |snapshot: &super::super::wire::ProductConversationsSnapshot| {
+            list_row_json(snapshot, "flips").unwrap()["read_state"]["state"].clone()
+        };
+        let mut first = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(read_state(&first.next().await.unwrap()), "read");
+        // The shared reader reads once, so it holds a list to compare with.
+        mark("unread").await;
+        assert_eq!(read_state(&first.next().await.unwrap()), "unread");
+        mark("read").await;
+        assert_eq!(read_state(&first.next().await.unwrap()), "read");
+
+        mark("unread").await;
+        let mut joined = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(read_state(&joined.next().await.unwrap()), "unread");
+        mark("read").await;
+        let next = tokio::time::timeout(std::time::Duration::from_secs(3), joined.next())
+            .await
+            .expect("the revert reaches the stream that joined")
+            .unwrap();
+        assert_eq!(read_state(&next), "read");
+    }
+
     #[tokio::test]
     async fn list_stream_first_list_reflects_writes_after_subscribe() {
         use futures::StreamExt as _;

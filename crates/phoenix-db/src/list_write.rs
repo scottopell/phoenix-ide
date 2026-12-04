@@ -23,6 +23,13 @@ pub fn subscribe() -> watch::Receiver<u64> {
     LIST_CHANGES.subscribe()
 }
 
+/// Counts a list write without running one, for tests that need a write to
+/// land at an exact point between two awaits.
+#[cfg(any(test, feature = "test-support"))]
+pub fn count_write_for_test() {
+    list_may_have_changed();
+}
+
 /// Records the change even when the statement fails: a statement that fails
 /// inside a transaction may follow one that succeeded, and an extra re-read
 /// of an unchanged list costs only the read.
@@ -159,6 +166,104 @@ impl ListQueryBuilder {
         E: Executor<'c, Database = Sqlite>,
     {
         counted(self.0.build().execute(executor)).await
+    }
+}
+
+/// Records the name of every table that statements prepared on the database's
+/// connection read, from [`crate::Database::record_tables_read`] until
+/// [`TablesRead::finish`]. For a database with one pooled connection, such as
+/// [`crate::Database::open_in_memory`].
+#[cfg(any(test, feature = "test-support"))]
+pub struct TablesRead {
+    db: crate::Database,
+    tables: Option<Box<std::sync::Mutex<std::collections::BTreeSet<String>>>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+unsafe extern "C" fn record_table_read(
+    tables: *mut std::ffi::c_void,
+    action: std::ffi::c_int,
+    table: *const std::ffi::c_char,
+    _column: *const std::ffi::c_char,
+    _database: *const std::ffi::c_char,
+    _trigger: *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    if action == libsqlite3_sys::SQLITE_READ && !table.is_null() {
+        // SAFETY: `tables` is the boxed set `TablesRead` keeps alive until the
+        // authorizer is removed, and `table` is a NUL-terminated name SQLite
+        // owns for this call.
+        let (tables, table) = unsafe {
+            (
+                &*tables.cast::<std::sync::Mutex<std::collections::BTreeSet<String>>>(),
+                std::ffi::CStr::from_ptr(table),
+            )
+        };
+        tables
+            .lock()
+            .expect("tables-read mutex")
+            .insert(table.to_string_lossy().into_owned());
+    }
+    libsqlite3_sys::SQLITE_OK
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl crate::Database {
+    /// # Panics
+    /// When the pool has more than one connection, or `SQLite` refuses the
+    /// authorizer.
+    pub async fn record_tables_read(&self) -> TablesRead {
+        use sqlx::Connection as _;
+        assert_eq!(self.pool.options().get_max_connections(), 1);
+        let tables = Box::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let mut connection = self.pool.acquire().await.expect("connection");
+        connection
+            .clear_cached_statements()
+            .await
+            .expect("clear statements");
+        let mut handle = connection.lock_handle().await.expect("handle");
+        // SAFETY: the box outlives the authorizer: `finish` removes it before
+        // dropping the box, and dropping `TablesRead` without `finish` leaks it.
+        let installed = unsafe {
+            libsqlite3_sys::sqlite3_set_authorizer(
+                handle.as_raw_handle().as_ptr(),
+                Some(record_table_read),
+                std::ptr::from_ref(tables.as_ref()).cast_mut().cast(),
+            )
+        };
+        assert_eq!(installed, libsqlite3_sys::SQLITE_OK);
+        TablesRead {
+            db: self.clone(),
+            tables: Some(tables),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TablesRead {
+    /// # Panics
+    /// When the connection cannot be acquired.
+    pub async fn finish(mut self) -> std::collections::BTreeSet<String> {
+        let mut connection = self.db.pool.acquire().await.expect("connection");
+        let mut handle = connection.lock_handle().await.expect("handle");
+        // SAFETY: removing the authorizer on the connection it was set on.
+        unsafe {
+            libsqlite3_sys::sqlite3_set_authorizer(
+                handle.as_raw_handle().as_ptr(),
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+        let tables = self.tables.take().expect("tables");
+        tables.into_inner().expect("tables-read mutex")
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for TablesRead {
+    fn drop(&mut self) {
+        if let Some(tables) = self.tables.take() {
+            Box::leak(tables);
+        }
     }
 }
 
