@@ -48,9 +48,15 @@ pub(crate) fn is_official_responses_route(base_url_override: Option<&str>) -> bo
     base_url_override.is_none_or(|url| url == "https://api.openai.com/v1/responses")
 }
 
+pub(crate) const OFFICIAL_CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
+
+pub(crate) fn is_official_chat_completions_route(base_url_override: Option<&str>) -> bool {
+    base_url_override.is_none_or(|url| url == OFFICIAL_CHAT_COMPLETIONS_URL)
+}
+
 fn resolve_chat_endpoint(base_url_override: Option<&str>) -> String {
     base_url_override.map_or_else(
-        || "https://api.openai.com/v1/chat/completions".to_string(),
+        || OFFICIAL_CHAT_COMPLETIONS_URL.to_string(),
         std::string::ToString::to_string,
     )
 }

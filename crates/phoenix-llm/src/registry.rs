@@ -326,6 +326,9 @@ pub struct LlmConfig {
     /// re-resolves the active auth path against the same authority instead of
     /// re-reading `$HOME`.
     pub runtime_env: Arc<PhoenixRuntimeEnvironment>,
+    /// Declared `[access]` / `[routing]`. `None` is legacy mode: the fields
+    /// above are the only routing source.
+    pub access: Option<super::DeclaredAccess>,
 }
 
 impl std::fmt::Debug for LlmConfig {
@@ -357,6 +360,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("codex_credential", &self.codex_credential.is_some())
             .field("codex_credential_path", &self.codex_credential_path)
             .field("runtime_env", &self.runtime_env)
+            .field("access", &self.access)
             .finish()
     }
 }
@@ -381,6 +385,7 @@ impl Clone for LlmConfig {
             codex_credential: self.codex_credential.as_ref().map(Arc::clone),
             codex_credential_path: self.codex_credential_path.clone(),
             runtime_env: self.runtime_env.clone(),
+            access: self.access.clone(),
         }
     }
 }
@@ -405,6 +410,7 @@ impl Default for LlmConfig {
             codex_credential: None,
             codex_credential_path: None,
             runtime_env: Arc::new(PhoenixRuntimeEnvironment::detect()),
+            access: None,
         }
     }
 }
@@ -417,7 +423,8 @@ impl LlmConfig {
     /// validate (unknown route/model, backend mismatch, blank name, or
     /// duplicate keys). The map is rejected atomically before any
     /// request can use it, so a malformed override must fail startup rather
-    /// than silently fall back to defaults.
+    /// than silently fall back to defaults. Also panics when `[access]` is
+    /// declared while a legacy routing environment variable is set.
     #[allow(clippy::too_many_lines)]
     pub fn from_env(runtime_env: Arc<PhoenixRuntimeEnvironment>) -> Self {
         let user_config_path = phoenix_agents::config_path_for(&runtime_env)
@@ -429,6 +436,16 @@ impl LlmConfig {
         .unwrap_or_else(|error| panic!("Cannot load Phoenix config: {error}"));
         let external_models = user_config.external_models;
         let toml_llm = user_config.llm.unwrap_or_default();
+        let access = user_config.access;
+        if access.is_some() {
+            let conflicts = crate::access::legacy_env_conflicts(|name| std::env::var(name).ok());
+            assert!(
+                conflicts.is_empty(),
+                "{}: {}",
+                user_config_path.display(),
+                crate::access::format_legacy_env_conflicts(&conflicts)
+            );
+        }
 
         let helper_command = std::env::var("LLM_API_KEY_HELPER")
             .ok()
@@ -553,7 +570,13 @@ impl LlmConfig {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-                .or(toml_llm.default_model),
+                .or(toml_llm.default_model)
+                .or_else(|| {
+                    access
+                        .as_ref()
+                        .and_then(|access| access.routing().default_model())
+                        .map(str::to_owned)
+                }),
             credential_helper,
             anthropic_base_url,
             openai_base_url,
@@ -568,6 +591,7 @@ impl LlmConfig {
             codex_credential,
             codex_credential_path,
             runtime_env,
+            access,
         }
     }
 }
@@ -611,8 +635,10 @@ fn endpoint_env_or_toml(name: &str, toml_value: Option<String>) -> Option<String
 }
 
 /// Validate a shared Phoenix user `config.toml` file (agents, tiers, external
-/// models, `[llm]`, and `[llm.request_models]` against the effective model
-/// catalog) without starting the server.
+/// models, `[llm]`, `[llm.request_models]`, `[access]` and `[routing]` against
+/// the effective model catalog, and in access mode every worker `connection`
+/// against the declared plans) without starting the server. Environment-variable
+/// presence is not checked.
 ///
 /// # Errors
 /// Returns a path-specific diagnostic when the file cannot be read, fails TOML
@@ -628,9 +654,13 @@ pub fn validate_user_config_file(
             error.kind()
         )
     })?;
-    phoenix_agents::parse_config(&content)
+    let workers = phoenix_agents::parse_config(&content)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let user_config = super::model_config::load_user_config(path, environment_models)?;
+    if let Some(access) = user_config.access.as_ref() {
+        validate_worker_connections(&workers, access)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
     if let Some(routes) = user_config.llm.and_then(|llm| llm.request_models) {
         let all_specs = merge_model_specs(all_models(), &user_config.external_models);
         RequestModelOverrides::from_entries(
@@ -640,6 +670,41 @@ pub fn validate_user_config_file(
             &all_specs,
         )
         .map_err(|error| format!("{}: llm.request_models: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// In declared access mode every `[agents.*]` / `[tiers.*]` candidate
+/// `connection` must name a declared plan or `mock`.
+fn validate_worker_connections(
+    workers: &phoenix_agents::AgentConfig,
+    access: &super::DeclaredAccess,
+) -> Result<(), String> {
+    let agents = workers.agents.iter().filter_map(|agent| {
+        agent
+            .execution
+            .as_ref()
+            .map(|candidates| (format!("agents.{}", agent.name), candidates))
+    });
+    let tiers = workers
+        .tiers
+        .iter()
+        .map(|(name, candidates)| (format!("tiers.{name}"), candidates));
+    for (field, candidates) in agents.chain(tiers) {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if !access.accepts_connection(&candidate.connection) {
+                let declared: Vec<&str> = access
+                    .plans()
+                    .keys()
+                    .map(super::AccessPlanName::as_str)
+                    .collect();
+                return Err(format!(
+                    "{field}.execution[{index}].connection: '{}' is not a declared access plan (declared: {}; or 'mock')",
+                    candidate.connection.chars().take(80).flat_map(char::escape_default).collect::<String>(),
+                    declared.join(", ")
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -667,7 +732,7 @@ fn openai_config_is_chat_only(config: &LlmConfig) -> bool {
                 .is_some_and(|url| url.contains("/chat/completions")))
 }
 
-fn warn_if_endpoint_url_has_no_path(name: &str, url: &str) {
+pub(crate) fn warn_if_endpoint_url_has_no_path(name: &str, url: &str) {
     let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     let has_path = without_scheme
         .split_once('/')
@@ -1015,21 +1080,13 @@ impl ModelRegistry {
         discovered: &DiscoveredModels,
         config: &LlmConfig,
     ) -> bool {
-        let ids = discovered.ids_for_backend(spec.backend);
         let name = config.request_models.resolve(spec, config.use_codex_auth);
-        let request = name.as_str();
-        let backend_provider = spec.backend.header_value();
-        let backend_prefixed_id = format!("{backend_provider}/{}", spec.id);
-        let backend_prefixed_request = format!("{backend_provider}/{request}");
-        // Preserve explicitly prefixed ID aliases, without inferring a provider header.
-        let route_prefixed_id = request
-            .split_once('/')
-            .map(|(prefix, _)| format!("{prefix}/{}", spec.id));
-        ids.contains(&spec.id)
-            || ids.contains(request)
-            || ids.contains(&backend_prefixed_id)
-            || ids.contains(&backend_prefixed_request)
-            || route_prefixed_id.is_some_and(|alias| ids.contains(&alias))
+        crate::access::listing_id_matches(
+            discovered.ids_for_backend(spec.backend),
+            spec,
+            &name,
+            spec.backend,
+        )
     }
 
     /// Build a `DiscoveryConfig` from credential-helper auth and base URL overrides.
@@ -2767,6 +2824,33 @@ mod tests {
         for retired in ["gpt-5.4-mini", "gpt-5.4", "gpt-5.5"] {
             assert!(configured.iter().all(|spec| spec.id != retired));
         }
+    }
+
+    #[test]
+    fn discovery_matcher_strips_a_leading_models_segment_from_listed_ids() {
+        let model = all_models()
+            .into_iter()
+            .find(|model| model.id == "google/gemini-4-neon")
+            .unwrap();
+        let mut discovered = DiscoveredModels {
+            anthropic_listed: false,
+            anthropic: HashSet::new(),
+            openai_responses_listed: false,
+            openai_responses: HashSet::new(),
+            openai_chat_completions_listed: true,
+            openai_chat_completions: HashSet::from(["models/google/gemini-4-neon".to_owned()]),
+        };
+        assert!(ModelRegistry::spec_matches_discovered_model(
+            &model,
+            &discovered,
+            &LlmConfig::default()
+        ));
+        discovered.openai_chat_completions = HashSet::from(["models/gemini-4-carbon".to_owned()]);
+        assert!(!ModelRegistry::spec_matches_discovered_model(
+            &model,
+            &discovered,
+            &LlmConfig::default()
+        ));
     }
 
     #[test]

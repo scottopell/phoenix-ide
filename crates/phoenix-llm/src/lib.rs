@@ -36,6 +36,7 @@
 //! chunk-boundary splits, bare `\r` line endings, and multi-line `data:` fields.
 //!
 
+pub mod access;
 mod anthropic;
 #[cfg(feature = "test-support")]
 pub use anthropic::render_anthropic_request_for_test;
@@ -58,6 +59,7 @@ mod retry_guidance;
 mod service;
 pub(crate) mod sse;
 
+pub use access::{AccessPlanName, DeclaredAccess};
 pub use codex_credential::{
     CodexCredential, CODEX_BACKEND_URL, CODEX_BRIDGE_CONTEXT_WINDOW, CODEX_USAGE_URL,
 };
