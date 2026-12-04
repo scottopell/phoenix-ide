@@ -1174,3 +1174,19 @@ pub fn listing_id_matches<S: std::hash::BuildHasher>(
 mod proptests;
 #[cfg(test)]
 mod tests;
+
+/// Parse an `[access]`/`[routing]` TOML document against the built-in catalog.
+#[cfg(test)]
+pub(crate) fn parse_declared_access_for_test(content: &str) -> Result<DeclaredAccess, String> {
+    #[derive(Deserialize)]
+    struct Doc {
+        access: Option<BTreeMap<String, RawPlan>>,
+        routing: Option<RawRouting>,
+    }
+    let doc: Doc = toml::from_str(content).map_err(|error| error.message().to_owned())?;
+    validate_declared_access(
+        doc.access.unwrap_or_default(),
+        doc.routing,
+        &crate::all_models(),
+    )
+}

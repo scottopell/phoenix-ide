@@ -3689,7 +3689,7 @@ pub async fn complete_streaming_chat(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChatRoute {
+pub(crate) enum ChatRoute {
     OpenAi,
     GeminiGateway,
     GeminiDirect,
@@ -3699,7 +3699,7 @@ enum ChatRoute {
 const GOOGLE_GEMINI_API_HOST: &str = "generativelanguage.googleapis.com";
 
 impl ChatRoute {
-    fn for_model(spec: &ModelSpec, endpoint: Option<&str>) -> Self {
+    pub(crate) fn for_model(spec: &ModelSpec, endpoint: Option<&str>) -> Self {
         let Some(url) = endpoint.filter(|url| *url != "https://api.openai.com/v1/chat/completions")
         else {
             return Self::OpenAi;

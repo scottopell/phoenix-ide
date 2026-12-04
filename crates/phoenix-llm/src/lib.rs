@@ -75,16 +75,17 @@ pub use retry_guidance::RetryAfter;
 // and the executor mapper. CreditsSnapshot / RateLimitWindow live behind it,
 // accessed via the `rate_limit` submodule.
 pub use models::{
-    all_models, merge_model_specs, parse_external_models, EffortCapabilities, ModelBackend,
-    ModelInfo, ModelSource, ModelSpec, NativeDefault,
+    all_models, merge_model_specs, parse_external_models, EffortCapabilities, ModelAccessRoute,
+    ModelBackend, ModelInfo, ModelSource, ModelSpec, NativeDefault,
 };
 #[allow(unused_imports)]
 pub use rate_limit::{CreditsSnapshot, QuotaDetails, RateLimitWindow};
 #[allow(unused_imports)]
 // CredentialSource + ResolvedAuth + AuthStyle: public API for downstream consumers
 pub use registry::{
-    legacy_model_replacement, validate_user_config_file, AuthStyle, CredentialSource,
-    ExecutionRoute, LlmAuth, LlmConfig, ModelRegistry, ResolvedAuth,
+    legacy_model_replacement, resolve_plan_credentials, validate_user_config_file,
+    AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExecutionRoute, LlmAuth,
+    LlmConfig, ModelRegistry, PlanCredential, ResolvedAuth, RouteId,
 };
 pub use service::{LlmAttemptDeadline, LlmServiceImpl};
 // `types` (ContentBlock, Usage, ImageSource, …) live in phoenix-core. Alias
@@ -251,6 +252,12 @@ pub trait LlmService: Send + Sync {
     /// True if this service routes through the ChatGPT-backend codex bridge.
     /// Consumed by [`crate::ModelSpec::context_window_for`] to apply the
     /// bridge's 272K cap regardless of the model's platform-API ceiling.
+    /// Configured route fields, for registry tests.
+    #[cfg(test)]
+    fn route_debug(&self) -> Option<crate::service::RouteDebug> {
+        None
+    }
+
     /// Default `false` covers Anthropic, mock, and direct `OpenAI`.
     fn uses_codex_bridge(&self) -> bool {
         false
@@ -622,6 +629,11 @@ impl LlmService for LoggingService {
 
     fn continuation_route_key(&self) -> String {
         self.inner.continuation_route_key()
+    }
+
+    #[cfg(test)]
+    fn route_debug(&self) -> Option<crate::service::RouteDebug> {
+        self.inner.route_debug()
     }
 
     fn uses_codex_bridge(&self) -> bool {
