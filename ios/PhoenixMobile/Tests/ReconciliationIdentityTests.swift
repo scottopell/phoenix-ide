@@ -24,6 +24,14 @@ final class ReconciliationIdentityTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
     }
 
+    /// The host's own network would otherwise report over the test: a path change on
+    /// the machine abandons the client's connections and starts reconciliation over.
+    private func makeModel() -> AppModel {
+        let model = AppModel()
+        model.connectivity.stopObservingForTesting()
+        return model
+    }
+
     private func row(
         _ id: String, product: String? = nil, state: String? = nil
     ) throws -> Conversation {
@@ -55,7 +63,8 @@ final class ReconciliationIdentityTests: XCTestCase {
             """
             reconciliation never fetched the list; online \(model.connectivity.isOnline), \
             events task \(model.aggregateEventStreamOwnedForTesting), \
-            reconciling \(model.aggregateReconciliationId != nil), client \(model.isConfigured), \
+            reconciling \(model.aggregateReconciliationId != nil), \
+            reconciliations started \(model.aggregateReconciliationStartsForTesting), client \(model.isConfigured), \
             server \(model.serverURLString)
             """)
         try? await Task.sleep(for: .milliseconds(500))
@@ -75,7 +84,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testCreatedIdleRowKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "X", "X")])
@@ -83,7 +92,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testRowThatLeftProvisioningKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "provisioning"))
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
@@ -92,7 +101,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testProvisioningRowThatTheListNamesIsListedOnceAndKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "provisioning"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "X", "X")])
@@ -100,7 +109,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testStampedStandInKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", product: "X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "X", "X")])
@@ -108,7 +117,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testLiveUpdateDoesNotStampAStandIn() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.installAPIForTesting()
         let created = try row("X", state: "idle")
         model.listStore.upsert(created)
@@ -126,14 +135,14 @@ final class ReconciliationIdentityTests: XCTestCase {
         for product in [nil, "X"] as [String?] {
             DiskStore.baseDirectory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("phoenix-reconciliation-relaunch-\(UUID().uuidString)")
-            let first = AppModel()
+            let first = makeModel()
             first.listStore.upsert(try row("X", product: product, state: "idle"))
             first.installAPIForTesting()
             try await queue("queued words", in: first, row: "X")
             try await Task.sleep(for: .milliseconds(300))
 
             UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
-            let model = AppModel()
+            let model = makeModel()
             XCTAssertEqual(model.listStore.conversations.map(\.id), ["X"])
             await reconcile(model, products: [("product-X", "X", "X")])
             assertKept(model, row: "X", product: "product-X")
@@ -141,7 +150,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testStandInThatContinuedIntoAnotherRowKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "Y", "X")])
@@ -149,7 +158,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testStandInTheServerDoesNotNameKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [])
@@ -158,7 +167,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testMigratedRootWhoseIdentityEqualsItsRowIsKeptWhileListed() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("R", "R", "R")])
         model.foregrounded()
         try await queue("queued words", in: model, row: "R")
@@ -167,7 +176,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testMigratedRootIsRemovedOnceTheServerDeletesIt() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("R", "R", "R")])
         model.foregrounded()
         try await queue("queued words", in: model, row: "R")
@@ -177,19 +186,19 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testMigratedRootDeletedWhileTheAppWasClosedIsRemovedAfterRelaunch() async throws {
-        let first = AppModel()
+        let first = makeModel()
         await reconcile(first, products: [("R", "R", "R")])
         try await queue("queued words", in: first, row: "R")
         try await Task.sleep(for: .milliseconds(300))
 
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [])
         XCTAssertEqual(Outbox.storedContents(conversationId: "R"), .empty)
     }
 
     func testRowUpsertedAfterTheListNamedItJoinsThatConversation() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("product-X", "X", "X")])
         model.listStore.upsert(try row("X", state: "idle"))
         XCTAssertEqual(model.listStore.conversations.map(\.aggregateIdentity), ["product-X"])
@@ -204,7 +213,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
         model.foregrounded()
         try await queue("deleted", in: model, row: "A")

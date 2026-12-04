@@ -282,23 +282,19 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("sent") { self.server.count("/chat") > 0 }
     }
 
-    /// After a move, nothing is sent before the list is read, even while the events
-    /// stream that reads it has not opened: the session does not deliver on its own.
-    func testAfterAMoveNothingIsSentWhileTheEventsStreamOpens() async throws {
+    /// A move suspends delivery in the same callback that reports it, before any task
+    /// runs: an observer added after the app model and the session finds it suspended.
+    func testAMoveSuspendsDeliveryAtOnce() async throws {
         let session = try await open()
         _ = await session.flushSnapshotPersistence()
-        await eventually("drained") { !session.isDrainingForTesting }
+        await eventually("delivery allowed") { session.isDeliveryAllowedForTesting }
         model.connectivity.setInterfaceForTesting("pdp_ip0")
-        server.answersEvents = false
-        server.holdsList = true
-        server.forget()
-        _ = await session.outbox.enqueue(text: "waiting")
+        var allowedAtTheMove: Bool?
+        let token = model.connectivity.addRestoreObserver { allowedAtTheMove = session.isDeliveryAllowedForTesting }
+        defer { model.connectivity.removeRestoreObserver(token) }
         model.connectivity.setInterfaceForTesting("en0")
-        // The move settles after 1.5 s; the stream of the conversation reconnects.
-        await eventually("reconnected") { self.server.count("/stream") > 0 }
-        await settle(1.5)
-        XCTAssertEqual(server.count("/chat"), 0, "\(server.timeline)")
-        XCTAssertEqual(session.outbox.entries.map(\.attemptCount), [0])
+        await eventually("moved") { allowedAtTheMove != nil }
+        XCTAssertEqual(allowedAtTheMove, false)
     }
 
     /// The stream is accepted and never answered.

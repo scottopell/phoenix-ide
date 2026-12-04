@@ -19,8 +19,10 @@ final class ConnectivityMonitor {
     /// another interface while online.
     /// Weakly-held observation would be nicer, but the set of listeners is
     /// tiny (list store + active session) and they unregister on teardown.
-    private var onRestore: [UUID: () -> Void] = [:]
-    private var onLoss: [UUID: () -> Void] = [:]
+    /// In the order they were added: the app model, added first, acts before the
+    /// sessions it owns.
+    private var onRestore: [(token: UUID, callback: () -> Void)] = []
+    private var onLoss: [(token: UUID, callback: () -> Void)] = []
 
     private let monitor = NWPathMonitor()
 
@@ -47,9 +49,9 @@ final class ConnectivityMonitor {
         if nowOnline != wasOnline { settle(on: nil) }
         if nowOnline && !wasOnline {
             interface = nowInterface ?? interface
-            for callback in onRestore.values { callback() }
+            for observer in onRestore { observer.callback() }
         } else if wasOnline && !nowOnline {
-            for callback in onLoss.values { callback() }
+            for observer in onLoss { observer.callback() }
         } else if nowOnline, let nowInterface {
             // Cellular to Wi-Fi need not pass through offline, and what was
             // connected over the first does not move to the second. At the edge
@@ -70,7 +72,7 @@ final class ConnectivityMonitor {
             guard !Task.isCancelled, let self else { return }
             settlingInterface = nil
             interface = next
-            for callback in onRestore.values { callback() }
+            for observer in onRestore { observer.callback() }
         }
     }
 
@@ -79,26 +81,26 @@ final class ConnectivityMonitor {
         onLoss loss: @escaping () -> Void
     ) -> UUID {
         let token = UUID()
-        onRestore[token] = restore
-        onLoss[token] = loss
+        onRestore.append((token, restore))
+        onLoss.append((token, loss))
         return token
     }
 
     func removePathObserver(_ token: UUID) {
-        onRestore[token] = nil
-        onLoss[token] = nil
+        onRestore.removeAll { $0.token == token }
+        onLoss.removeAll { $0.token == token }
     }
 
     /// Register a connectivity-restored callback. Returns a token; call
     /// `removeRestoreObserver` with it when the owner goes away.
     func addRestoreObserver(_ callback: @escaping () -> Void) -> UUID {
         let token = UUID()
-        onRestore[token] = callback
+        onRestore.append((token, callback))
         return token
     }
 
     func removeRestoreObserver(_ token: UUID) {
-        onRestore[token] = nil
+        onRestore.removeAll { $0.token == token }
     }
 
     #if DEBUG

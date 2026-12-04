@@ -308,6 +308,7 @@ final class ConversationSession {
         connection = .live
     }
 
+    var isDeliveryAllowedForTesting: Bool { deliveryAllowed }
     var isDrainingForTesting: Bool { drainTask != nil }
 
     func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {
