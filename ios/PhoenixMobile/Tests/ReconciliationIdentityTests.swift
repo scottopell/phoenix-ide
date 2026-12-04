@@ -249,7 +249,7 @@ private final class StubServer: @unchecked Sendable {
     private init(listener: NWListener) { self.listener = listener }
 
     static func start() async throws -> StubServer {
-        let server = StubServer(listener: try NWListener(using: .tcp, on: .any))
+        let server = StubServer(listener: try loopbackListener())
         server.listener.newConnectionHandler = { [weak server] in server?.serve($0) }
         await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
             server.listener.stateUpdateHandler = { state in
@@ -295,4 +295,12 @@ private final class StubServer: @unchecked Sendable {
         }
         return "{\"product_conversations\":[\(rows.joined(separator: ","))],\"coordinator\":null}"
     }
+}
+
+/// A listener on 127.0.0.1, where the test's client connects: a port free there, so
+/// that a listener left from an earlier test on another address family cannot answer.
+private func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    return try NWListener(using: parameters)
 }

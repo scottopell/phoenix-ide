@@ -442,7 +442,7 @@ private final class StreamServer: @unchecked Sendable {
         }
     }
 
-    private init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    private init() throws { listener = try loopbackListener() }
 
     static func start() async throws -> StreamServer {
         let server = try StreamServer()
@@ -524,4 +524,12 @@ private final class StreamServer: @unchecked Sendable {
     private func send(_ connection: NWConnection, _ text: String, then: @escaping @Sendable () -> Void = {}) {
         connection.send(content: Data(text.utf8), completion: .contentProcessed { _ in then() })
     }
+}
+
+/// A listener on 127.0.0.1, where the test's client connects: a port free there, so
+/// that a listener left from an earlier test on another address family cannot answer.
+private func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    return try NWListener(using: parameters)
 }
