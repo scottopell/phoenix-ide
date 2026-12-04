@@ -280,6 +280,12 @@ pub struct BoundedReadMessage {
     pub image_count: usize,
 }
 
+/// How a new conversation's access plan is chosen at creation.
+enum CreationAccessPlan<'a> {
+    Root(Option<&'a str>),
+    SubAgent(SubAgentExecution<'a>),
+}
+
 /// Resolved spawn settings written in the child's creation transaction.
 pub struct SubAgentExecution<'a> {
     pub connection: &'a str,
@@ -3882,22 +3888,54 @@ impl Database {
         Ok(())
     }
 
-    /// Read a sub-agent's connection; pre-feature conversations have no row.
+    /// Read a conversation's pinned access plan; `None` when unpinned.
     ///
     /// # Errors
     ///
-    /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn get_sub_agent_execution_connection(
+    /// Returns [`DbError::ConversationNotFound`] when the conversation does not
+    /// exist, or a [`DbError`] if the underlying database operation fails.
+    pub async fn get_conversation_access_plan(
         &self,
         conversation_id: &str,
     ) -> DbResult<Option<String>> {
-        sqlx::query_scalar(
-            "SELECT connection FROM sub_agent_execution_routes WHERE conversation_id = ?1",
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT access_plan FROM conversations WHERE id = ?1",
         )
         .bind(conversation_id)
         .fetch_optional(&self.pool)
-        .await
-        .map_err(DbError::from)
+        .await?
+        .ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))
+    }
+
+    /// Pin `access_plan` on a conversation that has none, then return the
+    /// stored plan. Concurrent pins converge on the first write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::ConversationNotFound`] when the conversation does not
+    /// exist, or a [`DbError`] if the underlying database operation fails.
+    pub async fn pin_conversation_access_plan_if_unset(
+        &self,
+        conversation_id: &str,
+        access_plan: &str,
+    ) -> DbResult<Option<String>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE conversations SET access_plan = ?1 WHERE id = ?2 AND access_plan IS NULL",
+        )
+        .bind(access_plan)
+        .bind(conversation_id)
+        .execute(&mut *tx)
+        .await?;
+        let stored = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT access_plan FROM conversations WHERE id = ?1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))?;
+        tx.commit().await?;
+        Ok(stored)
     }
 
     /// Read a sub-agent conversation's persisted persona, if any.
@@ -4440,6 +4478,7 @@ impl Database {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
     }
@@ -4468,6 +4507,7 @@ impl Database {
         seed_parent_id: Option<&str>,
         seed_label: Option<&str>,
         llm_language: phoenix_core::llm_language::LlmLanguage,
+        access_plan: Option<&str>,
     ) -> DbResult<Conversation> {
         self.create_conversation_with_project_inner(
             id,
@@ -4483,7 +4523,7 @@ impl Database {
             seed_label,
             llm_language,
             ExpectedParentScope::NotChecked,
-            None,
+            CreationAccessPlan::Root(access_plan),
         )
         .await
     }
@@ -4519,7 +4559,7 @@ impl Database {
             None,
             llm_language,
             ExpectedParentScope::Snapshot(parent_scope),
-            Some(execution),
+            CreationAccessPlan::SubAgent(execution),
         )
         .await
     }
@@ -4540,8 +4580,14 @@ impl Database {
         seed_label: Option<&str>,
         llm_language: phoenix_core::llm_language::LlmLanguage,
         expected_parent_scope: ExpectedParentScope<'_>,
-        sub_agent_execution: Option<SubAgentExecution<'_>>,
+        creation_access_plan: CreationAccessPlan<'_>,
     ) -> DbResult<Conversation> {
+        let (access_plan, sub_agent_execution) = match creation_access_plan {
+            CreationAccessPlan::Root(access_plan) => (access_plan, None),
+            CreationAccessPlan::SubAgent(execution) => {
+                (Some(execution.connection), Some(execution))
+            }
+        };
         let now = Utc::now();
         let idle_state = serde_json::to_string(&ConvState::Idle).unwrap();
         let cm = conv_mode_columns(conv_mode);
@@ -4692,14 +4738,14 @@ impl Database {
 
             match result {
                 Ok(_) => {
+                    if let Some(access_plan) = access_plan {
+                        sqlx::query("UPDATE conversations SET access_plan = ?1 WHERE id = ?2")
+                            .bind(access_plan)
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
                     if let Some(execution) = &sub_agent_execution {
-                        sqlx::query(
-                            "INSERT INTO sub_agent_execution_routes (conversation_id, connection) VALUES (?1, ?2)",
-                        )
-                        .bind(id)
-                        .bind(execution.connection)
-                        .execute(&mut *tx)
-                        .await?;
                         if let Some(persona) = execution.persona {
                             sqlx::query(
                                 "INSERT INTO sub_agent_personas (conversation_id, persona) VALUES (?1, ?2)",
@@ -10734,27 +10780,19 @@ impl Database {
             record_initial_execution_outcome_tx(&mut tx, id, &next_state).await?;
         }
         let result = crate::list_write::query(
-            "UPDATE conversations SET model = ?1, effort = ?2, service_tier = ?3, updated_at = ?4 WHERE id = ?5",
+            "UPDATE conversations SET model = ?1, effort = ?2, service_tier = ?3, updated_at = ?4, access_plan = ?6 WHERE id = ?5",
         )
         .bind(model)
         .bind(effort.map(ModelEffort::as_wire_name))
         .bind(service_tier.as_wire_name())
         .bind(now.to_rfc3339())
         .bind(id)
+        .bind(connection)
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::ConversationNotFound(id.to_string()));
         }
-        sqlx::query(
-            "INSERT INTO sub_agent_execution_routes (conversation_id, connection)
-             SELECT id, ?1 FROM conversations WHERE id = ?2 AND parent_conversation_id IS NOT NULL
-             ON CONFLICT(conversation_id) DO UPDATE SET connection = excluded.connection",
-        )
-        .bind(connection)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
         sqlx::query("DELETE FROM active_responses_replay_sets WHERE conversation_id = ?1")
             .bind(id)
             .execute(&mut *tx)
@@ -14672,15 +14710,19 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error when `SQLite` cannot persist the metrics row.
-    pub async fn upsert_llm_request_metrics(&self, metrics: &LlmAttemptMetrics) -> DbResult<()> {
+    pub async fn upsert_llm_request_metrics(
+        &self,
+        metrics: &LlmAttemptMetrics,
+        access_plan: Option<&str>,
+    ) -> DbResult<()> {
         let now_str = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO llm_request_metrics (\
              capacity_plan_id, request_id, retry_attempt, conversation_id, root_conversation_id, provider, model, transport, total_duration_ms, \
              dispatch_to_first_provider_event_ms, dispatch_to_first_generation_event_ms, dispatch_to_first_visible_text_ms, \
              provider_event_count, generation_event_count, visible_text_event_count, max_provider_gap_ms, max_generation_gap_ms, \
-             output_kind, stream_completed, outcome, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) \
+             output_kind, stream_completed, outcome, created_at, access_plan) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22) \
              ON CONFLICT(request_id, retry_attempt) DO NOTHING"
         )
         .bind(&metrics.capacity_plan_id)
@@ -14704,6 +14746,7 @@ impl Database {
         .bind(metrics.stream.completed)
         .bind(llm_attempt_outcome_db(&metrics.outcome))
         .bind(&now_str)
+        .bind(access_plan)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -14776,14 +14819,15 @@ impl Database {
         usage: &phoenix_core::domain::llm_types::Usage,
         first_byte_at: Option<DateTime<Utc>>,
         attempt: Option<&phoenix_core::domain::llm_types::UsageAttempt>,
+        access_plan: Option<&str>,
     ) -> DbResult<()> {
         let now_str = Utc::now().to_rfc3339();
         let first_byte_str = first_byte_at.map(|t| t.to_rfc3339());
         sqlx::query(
             "INSERT INTO turn_usage \
              (conversation_id, root_conversation_id, model, effort_source, effort_level, service_tier, \
-              input_tokens, output_tokens, reasoning_tokens, cache_creation_tokens, cache_read_tokens, created_at, first_byte_at, capacity_plan_id, request_id, retry_attempt, input_total_observed, output_observed, cache_write_observed, cache_read_observed) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) ON CONFLICT(request_id, retry_attempt) WHERE request_id IS NOT NULL DO NOTHING",
+              input_tokens, output_tokens, reasoning_tokens, cache_creation_tokens, cache_read_tokens, created_at, first_byte_at, capacity_plan_id, request_id, retry_attempt, input_total_observed, output_observed, cache_write_observed, cache_read_observed, access_plan) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) ON CONFLICT(request_id, retry_attempt) WHERE request_id IS NOT NULL DO NOTHING",
         )
         .bind(conversation_id)
         .bind(root_conversation_id)
@@ -14805,6 +14849,7 @@ impl Database {
         .bind(attempt.map(|a| a.observation.output))
         .bind(attempt.map(|a| a.observation.cache_write))
         .bind(attempt.map(|a| a.observation.cache_read))
+        .bind(access_plan)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -17312,6 +17357,7 @@ mod tests {
             conversation_id: conversation_id.to_string(),
             message_id: Some(format!("message-{job_id}")),
             intent: ConversationCreationIntent {
+                access_plan: None,
                 cwd: "/tmp".to_string(),
                 model: None,
                 effort: None,
@@ -20963,6 +21009,7 @@ mod tests {
             &usage,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -20975,6 +21022,7 @@ mod tests {
             ServiceTier::Fast,
             &usage,
             Some(observed),
+            None,
             None,
         )
         .await
@@ -21151,6 +21199,7 @@ mod tests {
             EffectiveEffort::native_unknown(),
             ServiceTier::Standard,
             &usage,
+            None,
             None,
             None,
         )
@@ -28273,7 +28322,7 @@ mod tests {
         assert_eq!(child.effort, None);
         assert_eq!(db.get_conversation(&child.id).await.unwrap().effort, None);
         assert_eq!(
-            db.get_sub_agent_execution_connection(&child.id)
+            db.get_conversation_access_plan(&child.id)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -28303,9 +28352,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            db.get_sub_agent_execution_connection(&parent.id)
-                .await
-                .unwrap(),
+            db.get_conversation_access_plan(&parent.id).await.unwrap(),
             None
         );
         let result = db
@@ -28342,16 +28389,14 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert_eq!(
-            db.get_sub_agent_execution_connection("invalid-route-child")
-                .await
-                .unwrap(),
-            None
-        );
+        assert!(matches!(
+            db.get_conversation_access_plan("invalid-route-child").await,
+            Err(DbError::ConversationNotFound(_))
+        ));
     }
 
     #[tokio::test]
-    async fn child_model_upgrade_updates_connection_atomically_without_pinning_parent() {
+    async fn model_upgrade_writes_access_plan_atomically_for_root_and_child() {
         let db = Database::open_in_memory().await.unwrap();
         let parent = db
             .get_or_create_coordinator(
@@ -28393,10 +28438,11 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            db.get_sub_agent_execution_connection(&parent.id)
+            db.get_conversation_access_plan(&parent.id)
                 .await
-                .unwrap(),
-            None
+                .unwrap()
+                .as_deref(),
+            Some("anthropic")
         );
         assert!(db
             .update_conversation_model_and_effort(
@@ -28413,7 +28459,7 @@ mod tests {
         assert_eq!(child.effort, Some(ModelEffort::Low));
         assert_eq!(child.service_tier, ServiceTier::Standard);
         assert_eq!(
-            db.get_sub_agent_execution_connection(&child.id)
+            db.get_conversation_access_plan(&child.id)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -28438,7 +28484,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            db.get_sub_agent_execution_connection("legacy-child")
+            db.get_conversation_access_plan("legacy-child")
                 .await
                 .unwrap(),
             None
@@ -28455,18 +28501,85 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            db.get_sub_agent_execution_connection("legacy-child")
+            db.get_conversation_access_plan("legacy-child")
                 .await
                 .unwrap()
                 .as_deref(),
             Some("anthropic")
         );
         assert_eq!(
-            db.get_sub_agent_execution_connection("legacy-parent")
+            db.get_conversation_access_plan("legacy-parent")
                 .await
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn root_creation_persists_explicit_access_plan() {
+        let db = Database::open_in_memory().await.unwrap();
+        let conv = db
+            .create_conversation_with_project(
+                "planned-root",
+                "planned-root",
+                "/tmp",
+                true,
+                None,
+                Some("gpt-5.4"),
+                None,
+                &ConvMode::Explore {
+                    worktree_path: None,
+                    next_taskmd_id_hint: None,
+                },
+                None,
+                None,
+                None,
+                phoenix_core::llm_language::LlmLanguage::default(),
+                Some("codex"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_conversation_access_plan(&conv.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_access_plan_if_unset_is_conditional() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.create_conversation("pin-root", "pin-root", "/tmp", true, None, Some("gpt-5.4"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.pin_conversation_access_plan_if_unset("pin-root", "codex")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.pin_conversation_access_plan_if_unset("pin-root", "openai")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.get_conversation_access_plan("pin-root")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert!(matches!(
+            db.pin_conversation_access_plan_if_unset("missing", "codex")
+                .await,
+            Err(DbError::ConversationNotFound(_))
+        ));
     }
 
     async fn open_file_backed_test_db(name: &str) -> (tempfile::TempDir, Database) {
@@ -28495,6 +28608,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28571,6 +28685,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28650,6 +28765,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28668,6 +28784,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28873,6 +28990,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();
@@ -29386,6 +29504,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();
@@ -30512,6 +30631,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30560,6 +30680,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30600,6 +30721,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30747,6 +30869,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30797,8 +30920,8 @@ mod tests {
             outcome: LlmAttemptOutcome::TimedOut,
         };
 
-        db.upsert_llm_request_metrics(&metric).await.unwrap();
-        db.upsert_llm_request_metrics(&metric).await.unwrap();
+        db.upsert_llm_request_metrics(&metric, None).await.unwrap();
+        db.upsert_llm_request_metrics(&metric, None).await.unwrap();
 
         let rows = db
             .llm_request_metrics_for_request("req-timeout")
@@ -30830,10 +30953,10 @@ mod tests {
             stream: ProviderStreamTelemetry::non_streaming(),
             outcome: LlmAttemptOutcome::TimedOut,
         };
-        db.upsert_llm_request_metrics(&first).await.unwrap();
+        db.upsert_llm_request_metrics(&first, None).await.unwrap();
         first.outcome = LlmAttemptOutcome::Success;
         first.total_duration_ms = 1;
-        db.upsert_llm_request_metrics(&first).await.unwrap();
+        db.upsert_llm_request_metrics(&first, None).await.unwrap();
 
         let rows = db
             .llm_request_metrics_for_request("req-first-wins")
@@ -30851,56 +30974,62 @@ mod tests {
         db.create_conversation("conv-ttft", "slug-ttft", "/tmp", true, None, None)
             .await
             .unwrap();
-        db.upsert_llm_request_metrics(&LlmAttemptMetrics {
-            capacity_plan_id: None,
-            conversation_id: "conv-ttft".to_string(),
-            root_conversation_id: "conv-ttft".to_string(),
-            request_id: "req-1".to_string(),
-            retry_attempt: 1,
-            provider: "anthropic".to_string(),
-            model: "claude-sonnet-5".to_string(),
-            transport: LlmTransport::HttpSse,
-            total_duration_ms: 4_000,
-            stream: ProviderStreamTelemetry {
-                dispatch_to_first_provider_event_ms: Some(100),
-                dispatch_to_first_generation_event_ms: Some(900),
-                dispatch_to_first_visible_text_ms: Some(950),
-                provider_event_count: 1,
-                generation_event_count: 1,
-                visible_text_event_count: 1,
-                max_provider_gap_ms: Some(100),
-                max_generation_gap_ms: Some(100),
-                output_kind: StreamTelemetryOutputKind::Text,
-                completed: true,
+        db.upsert_llm_request_metrics(
+            &LlmAttemptMetrics {
+                capacity_plan_id: None,
+                conversation_id: "conv-ttft".to_string(),
+                root_conversation_id: "conv-ttft".to_string(),
+                request_id: "req-1".to_string(),
+                retry_attempt: 1,
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-5".to_string(),
+                transport: LlmTransport::HttpSse,
+                total_duration_ms: 4_000,
+                stream: ProviderStreamTelemetry {
+                    dispatch_to_first_provider_event_ms: Some(100),
+                    dispatch_to_first_generation_event_ms: Some(900),
+                    dispatch_to_first_visible_text_ms: Some(950),
+                    provider_event_count: 1,
+                    generation_event_count: 1,
+                    visible_text_event_count: 1,
+                    max_provider_gap_ms: Some(100),
+                    max_generation_gap_ms: Some(100),
+                    output_kind: StreamTelemetryOutputKind::Text,
+                    completed: true,
+                },
+                outcome: LlmAttemptOutcome::Success,
             },
-            outcome: LlmAttemptOutcome::Success,
-        })
+            None,
+        )
         .await
         .unwrap();
-        db.upsert_llm_request_metrics(&LlmAttemptMetrics {
-            capacity_plan_id: None,
-            conversation_id: "conv-ttft".to_string(),
-            root_conversation_id: "conv-ttft".to_string(),
-            request_id: "req-2".to_string(),
-            retry_attempt: 2,
-            provider: "openai".to_string(),
-            model: "gpt-5.6-sol".to_string(),
-            transport: LlmTransport::HttpJson,
-            total_duration_ms: 8_000,
-            stream: ProviderStreamTelemetry {
-                dispatch_to_first_provider_event_ms: Some(150),
-                dispatch_to_first_generation_event_ms: None,
-                dispatch_to_first_visible_text_ms: None,
-                provider_event_count: 1,
-                generation_event_count: 0,
-                visible_text_event_count: 0,
-                max_provider_gap_ms: Some(150),
-                max_generation_gap_ms: None,
-                output_kind: StreamTelemetryOutputKind::None,
-                completed: false,
+        db.upsert_llm_request_metrics(
+            &LlmAttemptMetrics {
+                capacity_plan_id: None,
+                conversation_id: "conv-ttft".to_string(),
+                root_conversation_id: "conv-ttft".to_string(),
+                request_id: "req-2".to_string(),
+                retry_attempt: 2,
+                provider: "openai".to_string(),
+                model: "gpt-5.6-sol".to_string(),
+                transport: LlmTransport::HttpJson,
+                total_duration_ms: 8_000,
+                stream: ProviderStreamTelemetry {
+                    dispatch_to_first_provider_event_ms: Some(150),
+                    dispatch_to_first_generation_event_ms: None,
+                    dispatch_to_first_visible_text_ms: None,
+                    provider_event_count: 1,
+                    generation_event_count: 0,
+                    visible_text_event_count: 0,
+                    max_provider_gap_ms: Some(150),
+                    max_generation_gap_ms: None,
+                    output_kind: StreamTelemetryOutputKind::None,
+                    completed: false,
+                },
+                outcome: LlmAttemptOutcome::ServerError,
             },
-            outcome: LlmAttemptOutcome::ServerError,
-        })
+            None,
+        )
         .await
         .unwrap();
 
@@ -30928,7 +31057,9 @@ mod tests {
             },
             outcome: LlmAttemptOutcome::Success,
         };
-        db.upsert_llm_request_metrics(&replacement).await.unwrap();
+        db.upsert_llm_request_metrics(&replacement, None)
+            .await
+            .unwrap();
 
         let rows = db
             .usage_recent_llm_metrics("1970-01-01T00:00:00+00:00")
@@ -31690,6 +31821,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -31816,6 +31948,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -31926,6 +32059,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();

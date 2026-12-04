@@ -2452,6 +2452,7 @@ mod temporary_creation_branch_tests {
             job_id: "job".to_string(),
             conversation_id: "conversation-id".to_string(),
             intent: phoenix_core::domain::db_schema::ConversationCreationIntent {
+                access_plan: None,
                 cwd: "/tmp".to_string(),
                 model: None,
                 effort: None,
@@ -2598,6 +2599,7 @@ mod product_creation_delivery_replay_tests {
         db.accept_product_creation(
             "later-stage",
             &ProductCreationIntent {
+                access_plan: None,
                 origin: phoenix_db::ProductCreationOrigin::UserApi,
                 cwd: "/tmp/later-stage".to_string(),
                 objective: "inspect".to_string(),
@@ -2689,6 +2691,7 @@ mod product_creation_delivery_replay_tests {
         db.accept_product_creation(
             request_id,
             &ProductCreationIntent {
+                access_plan: None,
                 origin: phoenix_db::ProductCreationOrigin::UserApi,
                 cwd: cwd.to_string_lossy().into_owned(),
                 objective: "inspect".to_string(),
@@ -3024,6 +3027,7 @@ mod product_creation_delivery_replay_tests {
         db.accept_product_creation(
             "direct-stages",
             &ProductCreationIntent {
+                access_plan: None,
                 origin: phoenix_db::ProductCreationOrigin::UserApi,
                 cwd: cwd.to_string_lossy().into_owned(),
                 objective: "inspect".to_string(),
@@ -3093,6 +3097,7 @@ mod product_creation_delivery_replay_tests {
         db.accept_product_creation(
             "no-request-wake",
             &ProductCreationIntent {
+                access_plan: None,
                 origin: phoenix_db::ProductCreationOrigin::UserApi,
                 cwd: unusable_cwd.to_string_lossy().into_owned(),
                 objective: "inspect".to_string(),
@@ -3137,6 +3142,7 @@ mod product_creation_delivery_replay_tests {
         db.accept_product_creation(
             "expired-product-claim",
             &ProductCreationIntent {
+                access_plan: None,
                 origin: phoenix_db::ProductCreationOrigin::UserApi,
                 cwd: unusable_cwd.to_string_lossy().into_owned(),
                 objective: "inspect".to_string(),
@@ -3193,6 +3199,7 @@ mod product_creation_delivery_replay_tests {
         chrono::DateTime<chrono::Utc>,
     ) {
         let intent = ProductCreationIntent {
+            access_plan: None,
             origin: phoenix_db::ProductCreationOrigin::UserApi,
             cwd: cwd.to_string(),
             objective: objective.to_string(),
@@ -4119,6 +4126,7 @@ mod product_creation_delivery_replay_tests {
         db.accept_product_creation(
             "historical-origin-job",
             &ProductCreationIntent {
+                access_plan: None,
                 origin: crate::db::ProductCreationOrigin::UserApi,
                 cwd: root.path().to_string_lossy().into_owned(),
                 objective: "Read @notes.md".into(),
@@ -4218,6 +4226,7 @@ mod product_creation_delivery_replay_tests {
     async fn exact_fingerprint_replay_with_stale_delivery_claim_remains_pending() {
         let db = Database::open_in_memory().await.unwrap();
         let intent = ProductCreationIntent {
+            access_plan: None,
             origin: phoenix_db::ProductCreationOrigin::UserApi,
             cwd: "/repo/a".to_string(),
             objective: "deliver objective".to_string(),

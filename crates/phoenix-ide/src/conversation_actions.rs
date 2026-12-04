@@ -289,6 +289,7 @@ fn resolve_intent(
             req.cwd.clone()
         };
         return Ok(ProductCreationIntent {
+            access_plan: None,
             cwd,
             objective: req.objective.clone(),
             origin,
@@ -365,6 +366,7 @@ fn resolve_intent(
     }
     let effort = req.effort;
     Ok(ProductCreationIntent {
+        access_plan: None,
         cwd,
         objective: req.objective.clone(),
         origin,
@@ -1225,6 +1227,7 @@ mod tests {
         };
         let mut req = request("/no-longer-present-project");
         let frozen = ProductCreationIntent {
+            access_plan: None,
             cwd: req.cwd.clone(),
             objective: req.objective.clone(),
             model: Some("removed-model".into()),
@@ -1318,6 +1321,7 @@ mod tests {
         )
         .unwrap();
         let frozen = ProductCreationIntent {
+            access_plan: None,
             cwd,
             objective: req.objective.clone(),
             origin: ProductCreationOrigin::UserApi,

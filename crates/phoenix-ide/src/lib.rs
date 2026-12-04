@@ -1572,6 +1572,7 @@ mod reconcile_worktrees_tests {
             None,
             None,
             llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();

@@ -422,6 +422,9 @@ pub struct ConversationCreationIntent {
     // owned: pre-feature creation jobs had no effort; None correctly follows the model default.
     #[serde(default)]
     pub effort: Option<crate::domain::llm_types::ModelEffort>,
+    // owned: pre-feature rows had no access plan; None is correct, no migration owed
+    #[serde(default)]
+    pub access_plan: Option<String>,
     pub text: String,
     // owned: pre-feature rows had no accepted expansion status; false correctly re-expands.
     #[serde(default)]

@@ -6630,7 +6630,7 @@ impl RuntimeManager {
         let storage = DatabaseStorage::new(self.db.clone());
         let pinned_connection = if is_sub_agent {
             self.db
-                .get_sub_agent_execution_connection(conversation_id)
+                .get_conversation_access_plan(conversation_id)
                 .await
                 .map_err(|error| error.to_string())?
         } else {
@@ -8837,6 +8837,7 @@ mod browser_scope_event_authority_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("approved conversation");
@@ -9800,6 +9801,7 @@ mod scope_liveness_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create work conv");
@@ -10395,6 +10397,7 @@ mod scope_liveness_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -18592,6 +18595,7 @@ mod scope_liveness_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();

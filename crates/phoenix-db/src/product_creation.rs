@@ -349,6 +349,7 @@ pub struct ProductCreationIntent<I = Vec<ProductCreationImage>> {
     pub origin: ProductCreationOrigin,
     pub model: Option<String>,
     pub effort: Option<ModelEffort>,
+    pub access_plan: Option<String>,
     pub llm_language: LlmLanguage,
     pub images: I,
 }
@@ -401,6 +402,7 @@ impl ProductCreationIntent<StoredProductCreationImages> {
             && self.objective == retry.objective
             && self.model == retry.model
             && self.effort == retry.effort
+            && self.access_plan == retry.access_plan
             && self.llm_language == retry.llm_language
             && match &self.images {
                 StoredProductCreationImages::Live(images) => images == &retry.images,
@@ -426,6 +428,7 @@ impl ProductCreationIntent<StoredProductCreationImages> {
             origin: self.origin.clone(),
             model: self.model.clone(),
             effort: self.effort,
+            access_plan: self.access_plan.clone(),
             llm_language: self.llm_language,
             images: images.clone(),
         })
@@ -875,6 +878,7 @@ fn parse_product_creation_job_row(row: SqliteRow) -> Result<ProductCreationJobRe
             objective: row.try_get("objective")?,
             origin: ProductCreationOrigin::from_row(&row)?,
             model: row.try_get("model")?,
+            access_plan: row.try_get("access_plan")?,
             effort: row
                 .try_get::<Option<String>, _>("effort")?
                 .map(|value| {
@@ -995,7 +999,7 @@ impl Database {
         request_id: &str,
     ) -> DbResult<Option<ProductCreationJobRecord>> {
         sqlx::query(
-            "SELECT j.request_id, j.product_conversation_id, j.cwd, j.objective, j.objective_origin, j.objective_slack_request_id, j.objective_source_instance_id, j.objective_source_product_conversation_id, j.objective_source_transcript_id, j.objective_source_message_id, j.objective_source_tool_use_id, j.model, j.effort, j.llm_language, j.status,
+            "SELECT j.request_id, j.product_conversation_id, j.cwd, j.objective, j.objective_origin, j.objective_slack_request_id, j.objective_source_instance_id, j.objective_source_product_conversation_id, j.objective_source_transcript_id, j.objective_source_message_id, j.objective_source_tool_use_id, j.model, j.effort, j.access_plan, j.llm_language, j.status,
                     j.provisioning_stage, j.stage_updated_at_unix_micros,
                     j.accepted_at_unix_micros, j.updated_at_unix_micros, j.attempt_count,
                     j.claim_generation, j.claim_worker_id, j.claim_token,
@@ -1377,8 +1381,8 @@ impl Database {
                 objective_source_product_conversation_id, objective_source_transcript_id,
                 objective_source_message_id, objective_source_tool_use_id, objective_source_instance_id,
                 model, effort, llm_language, status,
-                accepted_at_unix_micros, updated_at_unix_micros, stage_updated_at_unix_micros
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?14, ?6, ?7, ?8, ?9, ?15, ?10, ?11, ?12, 'accepted', ?13, ?13, ?13)",
+                accepted_at_unix_micros, updated_at_unix_micros, stage_updated_at_unix_micros, access_plan
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?14, ?6, ?7, ?8, ?9, ?15, ?10, ?11, ?12, 'accepted', ?13, ?13, ?13, ?16)",
         )
         .bind(request_id)
         .bind(conversation_id.as_str())
@@ -1419,6 +1423,7 @@ impl Database {
         .bind(now)
         .bind(intent.origin.input_origin().slack_request_id())
         .bind(creation_source_instance_id(&intent.origin).map(|id| id.to_string()))
+        .bind(&intent.access_plan)
         .execute(&mut *connection)
         .await?
         .rows_affected();
@@ -1661,7 +1666,7 @@ impl Database {
                  OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?1)
              ) AND (published_conversation_id IS NULL OR EXISTS (
                  SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id
-             )) RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort,
+             )) RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan,
                  llm_language, status, provisioning_stage, stage_updated_at_unix_micros,
                  accepted_at_unix_micros, updated_at_unix_micros,
                  attempt_count, claim_generation, claim_worker_id, claim_token,
@@ -1736,7 +1741,7 @@ impl Database {
                           accepted_at_unix_micros ASC, request_id ASC
                  LIMIT 1
              )
-             RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort,
+             RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan,
                  llm_language, status, provisioning_stage, stage_updated_at_unix_micros,
                  accepted_at_unix_micros, updated_at_unix_micros,
                  attempt_count, claim_generation, claim_worker_id, claim_token,
@@ -2204,6 +2209,15 @@ impl Database {
         )
         .await?;
         insert_conversation_tx(&mut tx, &input.conversation).await?;
+        sqlx::query(
+            "UPDATE conversations SET access_plan = (
+                 SELECT access_plan FROM product_creation_jobs WHERE request_id = ?1
+             ) WHERE id = ?2",
+        )
+        .bind(&input.request_id)
+        .bind(&input.conversation.id)
+        .execute(&mut *tx)
+        .await?;
         let commit_now = unix_micros_now();
         let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
@@ -2409,7 +2423,7 @@ impl Database {
         cursor: Option<(i64, String)>,
     ) -> DbResult<Vec<ProductCreationRecoveryJobRecord>> {
         sqlx::query(
-            "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, llm_language, status,
+            "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
                     CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation' AND EXISTS (
                       SELECT 1 FROM product_conversations product
@@ -2462,6 +2476,7 @@ impl Database {
                     objective: row.try_get("objective")?,
                     origin: ProductCreationOrigin::from_row(&row)?,
                     model: row.try_get("model")?,
+                    access_plan: row.try_get("access_plan")?,
                     effort: row
                         .try_get::<Option<String>, _>("effort")?
                         .map(|value| {
@@ -2887,7 +2902,7 @@ impl Database {
         let lease_until = now + lease_duration;
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, llm_language, status,
+            "SELECT request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, llm_language, status,
                     provisioning_stage, stage_updated_at_unix_micros,
                     accepted_at_unix_micros, updated_at_unix_micros, attempt_count,
                     claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros,
@@ -4470,8 +4485,39 @@ mod product_creation_tests {
         ));
     }
 
+    #[test]
+    fn retry_identity_includes_access_plan() {
+        let stored_with = |access_plan: Option<&str>| {
+            let live = intent("/repo", "objective");
+            ProductCreationIntent {
+                cwd: live.cwd,
+                objective: live.objective,
+                origin: live.origin,
+                model: live.model,
+                effort: live.effort,
+                access_plan: access_plan.map(String::from),
+                llm_language: live.llm_language,
+                images: StoredProductCreationImages::Live(live.images),
+            }
+        };
+        let mut retry = intent("/repo", "objective");
+        retry.access_plan = Some("codex".to_string());
+        assert!(stored_with(Some("codex")).matches_retry(&retry));
+        assert!(!stored_with(Some("openai")).matches_retry(&retry));
+        assert!(!stored_with(None).matches_retry(&retry));
+        assert_eq!(
+            stored_with(Some("codex"))
+                .live_intent()
+                .unwrap()
+                .access_plan
+                .as_deref(),
+            Some("codex")
+        );
+    }
+
     fn intent(request_cwd: &str, objective: &str) -> ProductCreationIntent {
         ProductCreationIntent {
+            access_plan: None,
             origin: ProductCreationOrigin::UserApi,
             cwd: request_cwd.to_string(),
             objective: objective.to_string(),
@@ -7216,6 +7262,7 @@ mod product_creation_tests {
     async fn product_creation_accept_allocates_server_owned_product_id_and_allows_image_only() {
         let db = Database::open_in_memory().await.unwrap();
         let image_only = ProductCreationIntent {
+            access_plan: None,
             origin: ProductCreationOrigin::UserApi,
             cwd: "/repo/img".to_string(),
             objective: "   ".to_string(),
@@ -7262,6 +7309,7 @@ mod product_creation_tests {
             .accept_product_creation(
                 "req-empty",
                 &ProductCreationIntent {
+                    access_plan: None,
                     origin: ProductCreationOrigin::UserApi,
                     cwd: "/repo/empty".to_string(),
                     objective: " ".to_string(),
@@ -9674,6 +9722,7 @@ mod product_creation_tests {
                 None,
                 None,
                 LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();

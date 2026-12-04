@@ -3326,6 +3326,7 @@ impl StateStore for DatabaseStorage {
                 usage,
                 first_byte_at,
                 attempt,
+                None,
             )
             .await
             .map_err(|e| e.to_string())
@@ -3346,7 +3347,7 @@ impl StateStore for DatabaseStorage {
         metrics: &phoenix_llm::LlmAttemptMetrics,
     ) -> Result<(), String> {
         self.db
-            .upsert_llm_request_metrics(metrics)
+            .upsert_llm_request_metrics(metrics, None)
             .await
             .map_err(|e| e.to_string())
     }

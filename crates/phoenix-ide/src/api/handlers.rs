@@ -3316,6 +3316,7 @@ async fn create_conversation_with_id(
     };
 
     let intent = crate::db::ConversationCreationIntent {
+        access_plan: None,
         cwd: effective_cwd.clone(),
         model: intent_model,
         effort: req.effort,
@@ -9554,6 +9555,7 @@ mod conversation_cwd_validation_tests {
                 conversation_id: conv_id.clone(),
                 message_id: Some("msg-existing-shell".to_string()),
                 intent: crate::db::ConversationCreationIntent {
+                    access_plan: None,
                     cwd: tmp.path().to_string_lossy().to_string(),
                     model: None,
                     effort: None,
@@ -9603,6 +9605,7 @@ mod conversation_cwd_validation_tests {
                 conversation_id: conv_id.clone(),
                 message_id: Some("msg-original".to_string()),
                 intent: crate::db::ConversationCreationIntent {
+                    access_plan: None,
                     cwd: "/tmp".to_string(),
                     model: None,
                     effort: None,
@@ -12434,6 +12437,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create conversation");
@@ -13039,6 +13043,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create actor conversation");
@@ -13943,6 +13948,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -13986,6 +13992,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14065,6 +14072,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14133,6 +14141,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14193,6 +14202,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14245,6 +14255,7 @@ pub(crate) mod hard_delete_cascade_tests {
                     conversation_id: id.clone(),
                     message_id: Some(format!("message-{index}")),
                     intent: crate::db::ConversationCreationIntent {
+                        access_plan: None,
                         cwd: "/tmp".into(),
                         model: None,
                         effort: None,
@@ -14748,6 +14759,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create conv");
@@ -15039,6 +15051,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -15901,7 +15914,7 @@ mod upgrade_model_state_guard_tests {
         assert_eq!(
             state
                 .db
-                .get_sub_agent_execution_connection(&child.id)
+                .get_conversation_access_plan(&child.id)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -16644,6 +16657,7 @@ mod attachment_storage_tests {
         .expect("create conversation");
         let stored_path = "/tmp/phoenix-creation-job-attachment.txt".to_string();
         let intent = crate::db::ConversationCreationIntent {
+            access_plan: None,
             cwd: "/tmp".to_string(),
             model: Some("mock".to_string()),
             effort: None,
@@ -20191,6 +20205,7 @@ mod retired_disk_cleanup_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();

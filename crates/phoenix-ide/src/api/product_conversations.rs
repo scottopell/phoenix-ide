@@ -2172,6 +2172,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -2205,6 +2206,7 @@ mod tests {
             .accept_product_creation(
                 "req-accepted",
                 &crate::db::ProductCreationIntent {
+                    access_plan: None,
                     origin: phoenix_db::ProductCreationOrigin::UserApi,
                     cwd: "/repo/accepted".to_string(),
                     objective: "accepted objective".to_string(),
@@ -2221,6 +2223,7 @@ mod tests {
             .accept_product_creation(
                 "req-failed",
                 &crate::db::ProductCreationIntent {
+                    access_plan: None,
                     origin: phoenix_db::ProductCreationOrigin::UserApi,
                     cwd: "/repo/failed".to_string(),
                     objective: "failed objective".to_string(),

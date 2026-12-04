@@ -207,6 +207,7 @@ pub async fn run(request: DriveTurnRequest) -> Result<DriveTurnResult, DriveTurn
         None,
         None,
         default_language,
+        None,
     )
     .await
     .map_err(|error| DriveTurnError::Database(error.to_string()))?;
@@ -646,6 +647,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();

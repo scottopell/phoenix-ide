@@ -169,7 +169,7 @@ pub(crate) async fn read_topology_tx(
                 e.worktree_path AS env_worktree_path, e.base_branch AS env_base_branch,
                 c.cm_task_id, c.cm_task_title, c.cm_next_taskmd_id_hint,
                 c.seed_parent_id, c.seed_label, c.continued_in_conv_id,
-                c.llm_language, c.spawned_from_conversation_id,
+                c.llm_language, c.spawned_from_conversation_id, c.access_plan,
                 (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
                 forward.depth AS close_depth,
                 CASE

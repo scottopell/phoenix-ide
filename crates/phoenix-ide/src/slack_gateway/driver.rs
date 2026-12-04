@@ -835,6 +835,7 @@ async fn admit(state: &AppState, c: &Config, request: &SlackRequest) -> Result<(
         } else {
             let home = state.runtime_env.home().to_string_lossy().into_owned();
             let intent = ProductCreationIntent {
+                access_plan: None,
                 cwd: home,
                 objective: assignment(request),
                 origin: ProductCreationOrigin::SlackGateway {

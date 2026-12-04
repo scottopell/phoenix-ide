@@ -21587,6 +21587,7 @@ mod approve_task_failure_effect_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30412,6 +30413,7 @@ mod goal_report_cancellation_checkpoint_tests {
         let id = "initial-cancel-conversation";
         let cwd = "/tmp";
         let intent = ProductCreationIntent {
+            access_plan: None,
             origin: ProductCreationOrigin::UserApi,
             cwd: cwd.into(),
             objective: "inspect repository".into(),

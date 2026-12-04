@@ -1205,7 +1205,9 @@ mod tests {
                  REFERENCES product_conversations(id) ON DELETE CASCADE;
              ALTER TABLE conversations DROP COLUMN chain_name;
              ALTER TABLE conversations ADD COLUMN name_revision INTEGER NOT NULL DEFAULT 0
-                 CHECK (typeof(name_revision) = 'integer' AND name_revision >= 0);",
+                 CHECK (typeof(name_revision) = 'integer' AND name_revision >= 0);
+             ALTER TABLE conversations ADD COLUMN access_plan TEXT
+                 CHECK (access_plan IS NULL OR length(trim(access_plan)) > 0);",
         )
         .execute(&upgraded)
         .await
