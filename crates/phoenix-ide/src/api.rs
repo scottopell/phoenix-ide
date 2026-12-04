@@ -19,6 +19,7 @@ mod git_handlers;
 pub(crate) mod global_read;
 mod goal_commands;
 pub(crate) use goal_commands::GoalCommandService;
+pub(crate) use product_conversations::list_hub;
 pub(crate) mod handlers;
 mod installation_ownership;
 mod lifecycle_handlers;

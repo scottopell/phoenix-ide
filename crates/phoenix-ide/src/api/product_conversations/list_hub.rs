@@ -1,0 +1,157 @@
+//! One list reader per lifecycle per process, shared by every connected list
+//! stream. It runs only while a stream is connected, and reads the list at
+//! most once per settling interval however many writes land in it.
+
+use super::{list_value, read_list_snapshot, ListLifecycle, LIST_CHANGE_SETTLE};
+use crate::api::wire::ProductConversationsSnapshot;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+
+pub(crate) struct SharedList {
+    pub(crate) snapshot: ProductConversationsSnapshot,
+    pub(crate) value: serde_json::Value,
+}
+
+type Latest = Option<Arc<SharedList>>;
+
+#[derive(Default)]
+pub(crate) struct ListSnapshotHubs {
+    hubs: Mutex<HashMap<ListLifecycle, watch::Sender<Latest>>>,
+}
+
+impl ListSnapshotHubs {
+    /// A receiver of the latest list the shared reader for `lifecycle` read,
+    /// starting that reader if none runs. The reader is subscribed to list
+    /// writes before this returns.
+    pub(crate) fn join(
+        self: &Arc<Self>,
+        db: &phoenix_db::Database,
+        lifecycle: ListLifecycle,
+    ) -> watch::Receiver<Latest> {
+        let mut hubs = self.hubs.lock().expect("list hub mutex");
+        if let Some(latest) = hubs.get(&lifecycle) {
+            return latest.subscribe();
+        }
+        let (latest, receiver) = watch::channel(None);
+        hubs.insert(lifecycle, latest.clone());
+        tokio::spawn(read_on_change(
+            Arc::clone(self),
+            db.clone(),
+            lifecycle,
+            latest,
+            crate::db::list_write::subscribe(),
+        ));
+        receiver
+    }
+
+    /// Removes the reader for `lifecycle` if it is `latest` and no stream
+    /// receives from it; true when it was removed.
+    fn leave_if_unwatched(&self, lifecycle: ListLifecycle, latest: &watch::Sender<Latest>) -> bool {
+        let mut hubs = self.hubs.lock().expect("list hub mutex");
+        if latest.receiver_count() > 0 {
+            return false;
+        }
+        if hubs
+            .get(&lifecycle)
+            .is_some_and(|current| current.same_channel(latest))
+        {
+            hubs.remove(&lifecycle);
+        }
+        true
+    }
+
+    fn remove(&self, lifecycle: ListLifecycle, latest: &watch::Sender<Latest>) {
+        let mut hubs = self.hubs.lock().expect("list hub mutex");
+        if hubs
+            .get(&lifecycle)
+            .is_some_and(|current| current.same_channel(latest))
+        {
+            hubs.remove(&lifecycle);
+        }
+    }
+
+    #[cfg(test)]
+    fn running(&self) -> usize {
+        self.hubs.lock().expect("list hub mutex").len()
+    }
+}
+
+async fn read_on_change(
+    hubs: Arc<ListSnapshotHubs>,
+    db: phoenix_db::Database,
+    lifecycle: ListLifecycle,
+    latest: watch::Sender<Latest>,
+    mut changes: watch::Receiver<u64>,
+) {
+    changes.borrow_and_update();
+    while changes.changed().await.is_ok() {
+        tokio::time::sleep(LIST_CHANGE_SETTLE).await;
+        if hubs.leave_if_unwatched(lifecycle, &latest) {
+            return;
+        }
+        match read_list_snapshot(&db, lifecycle, &mut changes).await {
+            Ok(snapshot) => {
+                let value = list_value(&snapshot);
+                latest.send_if_modified(|current| {
+                    if current
+                        .as_ref()
+                        .is_some_and(|current| current.value == value)
+                    {
+                        return false;
+                    }
+                    *current = Some(Arc::new(SharedList { snapshot, value }));
+                    true
+                });
+            }
+            Err(error) => {
+                // Dropping the last sender ends every stream on it; each
+                // client reconnects and reads the list again.
+                tracing::warn!(
+                    ?error,
+                    ?lifecycle,
+                    "shared list read failed; closing list streams"
+                );
+                hubs.remove(lifecycle, &latest);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streams_share_one_reader_that_stops_when_none_is_connected() {
+        let db = phoenix_db::Database::open_in_memory().await.unwrap();
+        let hubs = Arc::new(ListSnapshotHubs::default());
+        let mut first = hubs.join(&db, ListLifecycle::Open);
+        let mut second = hubs.join(&db, ListLifecycle::Open);
+        assert_eq!(hubs.running(), 1, "one reader per lifecycle");
+
+        db.create_conversation("shared", "shared", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        first.changed().await.unwrap();
+        second.changed().await.unwrap();
+        assert!(Arc::ptr_eq(
+            first.borrow().as_ref().unwrap(),
+            second.borrow().as_ref().unwrap()
+        ));
+
+        drop(first);
+        drop(second);
+        db.create_conversation("unwatched", "unwatched", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while hubs.running() > 0 {
+                tokio::time::sleep(LIST_CHANGE_SETTLE).await;
+            }
+        })
+        .await
+        .expect("the reader stops once no stream is connected");
+    }
+}

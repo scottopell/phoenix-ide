@@ -250,7 +250,7 @@ async fn run(steps: Vec<Step>) {
     for step in &steps {
         let rolled_back = fixture.apply(step).await;
         let expected = list_json(
-            &read_product_conversation_list(&fixture.state, ListLifecycle::All)
+            &read_product_conversation_list(&fixture.state.db, ListLifecycle::All)
                 .await
                 .unwrap(),
         );

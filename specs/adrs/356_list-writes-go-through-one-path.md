@@ -13,7 +13,7 @@ ADR-355 made the list stream send the list first, but nothing told the stream wh
 1. **Publish from each writer.** A call at each write site. A missed or future writer leaves the list stale with no failure.
 2. **SQLite update and commit hooks** on each pool connection. Catches every writer, but couples the product contract to driver hooks and fires inside transactions that later roll back.
 3. **Read the list on a server timer while a client is connected.** No write-side change; a read every second whether or not anything changed, and up to a second of delay.
-4. **One write path, checked mechanically.** Every statement that writes one of the seven tables runs through `phoenix_db::list_write`, which counts the write after it executes. An ast-grep rule rejects such SQL elsewhere in production code. The stream waits for the count to move, lets writes settle for 250 ms, takes and releases SQLite's write lock so any transaction open at the count has ended, then reads the list and sends it if it differs.
+4. **One write path, checked mechanically.** Every statement that writes one of the seven tables runs through `phoenix_db::list_write`, which counts the write after it executes. An ast-grep rule rejects such SQL elsewhere in production code. The stream waits for the count to move, lets writes settle for 250 ms, takes and releases SQLite's write lock so any transaction open at the count has ended, then reads the list and sends it if it differs. One such reader per lifecycle serves every connected stream in the process.
 
 ## Decision
 
@@ -22,7 +22,7 @@ Option 4. Module privacy cannot hide `sqlx` from the rest of the workspace, so t
 ## Consequences
 
 - **Positive:** a new writer to a list table fails `./dev.py check` until it goes through the path; clients can stop polling; a property test over random sequences of list writes, through the real write paths and including rolled-back transactions, checks the stream against the list read.
-- **Negative:** every list write bumps a counter, and each connected client briefly takes the write lock and re-reads the list at most every 250 ms while writes continue, as during an agent turn. SQL built at runtime from fragments the rule cannot see, and test code, are outside the check.
+- **Negative:** every list write bumps a counter; while writes continue, as during an agent turn, the process reads the list at most once per 250 ms per lifecycle, shared by every connected stream, and briefly takes the write lock each time. Each stream that connects reads the list once more for its first event. With no stream connected nothing is read. SQL built at runtime from fragments the rule cannot see, and test code, are outside the check.
 - **Neutral:** the list event's sequence is the write count the list covers; it grows on a connection but is not dense.
 
 ## References

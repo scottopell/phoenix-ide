@@ -384,7 +384,7 @@ pub async fn put_coordinator_automatic_continuation(
 }
 
 /// Closed conversations are listed unless the client asks for open ones only.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ListLifecycle {
     #[default]
@@ -402,7 +402,7 @@ pub async fn list_product_conversations(
     State(state): State<AppState>,
     Query(query): Query<ProductConversationListQuery>,
 ) -> Result<Json<ProductConversationListResponse>, AppError> {
-    read_product_conversation_list(&state, query.lifecycle)
+    read_product_conversation_list(&state.db, query.lifecycle)
         .await
         .map(Json)
 }
@@ -414,8 +414,9 @@ const LIST_CHANGE_SETTLE: std::time::Duration = std::time::Duration::from_millis
 #[cfg(test)]
 const LIST_CHANGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// The list, then the list again each time it may have changed and differs
-/// from the last one sent. `changes` must be subscribed before this is called.
+/// The list, then the list again each time the process's shared reader for
+/// `lifecycle` finds it changed from the last one sent. `changes` must be
+/// subscribed before this is called.
 pub(crate) async fn list_snapshots(
     state: AppState,
     lifecycle: ListLifecycle,
@@ -425,32 +426,24 @@ pub(crate) async fn list_snapshots(
     AppError,
 > {
     use futures::StreamExt as _;
-    let first = read_list_snapshot(&state, lifecycle, &mut changes).await?;
-    let sent = list_value(&first);
-    let later = futures::stream::unfold(
-        (state, changes, sent),
-        move |(state, mut changes, mut sent)| async move {
-            loop {
-                changes.changed().await.ok()?;
-                tokio::time::sleep(LIST_CHANGE_SETTLE).await;
-                let snapshot = match read_list_snapshot(&state, lifecycle, &mut changes).await {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        tracing::warn!(
-                            ?error,
-                            "list stream read failed; closing so the client reconnects"
-                        );
-                        return None;
-                    }
-                };
-                let value = list_value(&snapshot);
-                if value != sent {
-                    sent = value;
-                    return Some((snapshot, (state, changes, sent)));
+    let hub = state
+        .runtime
+        .list_snapshot_hubs()
+        .join(&state.db, lifecycle);
+    let first = read_list_snapshot(&state.db, lifecycle, &mut changes).await?;
+    let sent = (first.sequence_id, list_value(&first));
+    let later = futures::stream::unfold((hub, sent), |(mut hub, mut sent)| async move {
+        loop {
+            let latest = hub.borrow_and_update().clone();
+            if let Some(latest) = latest {
+                if latest.snapshot.sequence_id >= sent.0 && latest.value != sent.1 {
+                    sent = (latest.snapshot.sequence_id, latest.value.clone());
+                    return Some((latest.snapshot.clone(), (hub, sent)));
                 }
             }
-        },
-    );
+            hub.changed().await.ok()?;
+        }
+    });
     Ok(futures::stream::once(std::future::ready(first)).chain(later))
 }
 
@@ -460,38 +453,35 @@ fn list_value(snapshot: &super::wire::ProductConversationsSnapshot) -> serde_jso
 }
 
 async fn read_list_snapshot(
-    state: &AppState,
+    db: &phoenix_db::Database,
     lifecycle: ListLifecycle,
     changes: &mut tokio::sync::watch::Receiver<u64>,
 ) -> Result<super::wire::ProductConversationsSnapshot, AppError> {
     let counted = *changes.borrow_and_update();
-    state.db.settle_list_writes().await.map_err(db_to_app)?;
+    db.settle_list_writes().await.map_err(db_to_app)?;
     Ok(super::wire::ProductConversationsSnapshot {
         sequence_id: i64::try_from(counted).unwrap_or(i64::MAX),
-        list: read_product_conversation_list(state, lifecycle).await?,
+        list: read_product_conversation_list(db, lifecycle).await?,
     })
 }
 
 pub(crate) async fn read_product_conversation_list(
-    state: &AppState,
+    db: &phoenix_db::Database,
     lifecycle: ListLifecycle,
 ) -> Result<ProductConversationListResponse, AppError> {
     let scope = match lifecycle {
         ListLifecycle::All => phoenix_db::ProductConversationListScope::All,
         ListLifecycle::Open => phoenix_db::ProductConversationListScope::Open,
     };
-    let history_count = state
-        .db
+    let history_count = db
         .count_history_product_conversations()
         .await
         .map_err(db_to_app)?;
-    let projections = state
-        .db
+    let projections = db
         .list_ordinary_product_conversation_projections(scope)
         .await
         .map_err(db_to_app)?;
-    let read_states = state
-        .db
+    let read_states = db
         .list_product_conversation_read_states(scope)
         .await
         .map_err(db_to_app)?;
@@ -510,9 +500,8 @@ pub(crate) async fn read_product_conversation_list(
             .iter()
             .map(|entry| (entry.product_conversation_id.as_str(), entry.read_state))
             .collect();
-    let cached_prs = cached_prs_for_projections(state, &projections).await?;
-    let monitored = state
-        .db
+    let cached_prs = cached_prs_for_projections(db, &projections).await?;
+    let monitored = db
         .monitored_product_conversations()
         .await
         .map_err(db_to_app)?;
@@ -547,15 +536,14 @@ fn work_scope_key(scope: &phoenix_core::work_scope::WorkScopeId) -> String {
 }
 
 async fn cached_prs_for_projections(
-    state: &AppState,
+    db: &phoenix_db::Database,
     projections: &[ProductConversationListProjection],
 ) -> Result<std::collections::HashMap<String, ProductConversationPrView>, AppError> {
     let scopes: Vec<_> = projections
         .iter()
         .filter_map(|projection| projection.latest_work_scope_id.clone())
         .collect();
-    Ok(state
-        .db
+    Ok(db
         .primary_work_scope_pr_associations(&scopes)
         .await
         .map_err(db_to_app)?
@@ -572,7 +560,8 @@ async fn single_list_row(
     projection: &ProductConversationListProjection,
 ) -> Result<ProductConversationListRow, AppError> {
     let read_state = product_read_state(state, &projection.product_conversation_id).await?;
-    let cached_prs = cached_prs_for_projections(state, std::slice::from_ref(projection)).await?;
+    let cached_prs =
+        cached_prs_for_projections(&state.db, std::slice::from_ref(projection)).await?;
     let cached_pr = projection
         .latest_work_scope_id
         .as_ref()
@@ -1548,6 +1537,7 @@ pub(crate) fn db_to_app(error: DbError) -> AppError {
     }
 }
 
+pub(crate) mod list_hub;
 #[cfg(test)]
 mod proptests;
 

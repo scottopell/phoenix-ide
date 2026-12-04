@@ -785,6 +785,7 @@ pub struct RuntimeManager {
     /// it. Without inheritance the clients would sit on a dead channel until
     /// the axum keep-alive ping eventually expired or the user refreshed.
     evicted_broadcasters: RwLock<HashMap<String, SseBroadcaster>>,
+    list_snapshot_hubs: Arc<crate::api::list_hub::ListSnapshotHubs>,
     startup_obligated_conversations: RwLock<HashSet<String>>,
     /// Pending model-configuration evictions; each value records whether an
     /// admitted model switch occurred before runtime recreation.
@@ -2727,6 +2728,7 @@ impl RuntimeManager {
             remote_goal_apply_arrivals: AsyncMutex::new(HashMap::new()),
             steering_projection: ConversationMutexGates::default(),
             evicted_broadcasters: RwLock::new(HashMap::new()),
+            list_snapshot_hubs: Arc::default(),
             startup_obligated_conversations: RwLock::new(HashSet::new()),
             evicted_model_upgrades: RwLock::new(HashMap::new()),
             spawn_tx,
@@ -8151,6 +8153,10 @@ impl RuntimeManager {
             .write()
             .await
             .remove(conversation_id)
+    }
+
+    pub(crate) fn list_snapshot_hubs(&self) -> &Arc<crate::api::list_hub::ListSnapshotHubs> {
+        &self.list_snapshot_hubs
     }
 
     /// Determine the resume state for a conversation.
