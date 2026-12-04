@@ -5,6 +5,7 @@ import { notifyProductConversationListMayHaveChanged, subscribeProductConversati
 import {
   __testing,
   retryProductConversationList,
+  subscribeTranscriptRowsMayHaveChanged,
   updateProductConversationRows,
   useProductConversationHistory,
   useProductConversationList,
@@ -192,6 +193,24 @@ describe('useProductConversationList', () => {
     send([row('a')], { coordinator });
     send([row('a'), row('b')], { coordinator });
     expect(reconciled).toEqual([['a', 'coordinator']]);
+    stop();
+  });
+
+  it('says transcript rows may have changed on each connection\'s first list and when rows say something new about them', () => {
+    vi.useFakeTimers();
+    const signals = vi.fn();
+    const stop = subscribeTranscriptRowsMayHaveChanged(signals);
+    renderHook(() => useProductConversationList());
+    send([row('a')]);
+    expect(signals).toHaveBeenCalledTimes(1);
+    send([{ ...row('a'), read_state: { state: 'unread', reason: 'marked' }, cached_pr: null, monitored: true }]);
+    expect(signals).toHaveBeenCalledTimes(1);
+    send([{ ...row('a'), presentation: { kind: 'state', display_name: 'a', presentation_mode: 'working' } }]);
+    expect(signals).toHaveBeenCalledTimes(2);
+    fail('the connection to the server was lost');
+    act(() => { vi.advanceTimersByTime(1_000); });
+    send([{ ...row('a'), presentation: { kind: 'state', display_name: 'a', presentation_mode: 'working' } }]);
+    expect(signals).toHaveBeenCalledTimes(3);
     stop();
   });
 

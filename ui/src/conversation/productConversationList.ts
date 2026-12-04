@@ -149,6 +149,36 @@ function listedIdentities(response: ProductConversationListResponse): ReadonlySe
   return identities;
 }
 
+/**
+ * What a list row says about its transcript rows (the `/api/conversations`
+ * rows the conversation store holds): which rows exist, which is latest, the
+ * root's slug and title, the lifecycle, and the presentation, which follows
+ * the latest row's state.
+ */
+function transcriptSignature(rows: readonly ProductConversationListRow[]): string {
+  return JSON.stringify(rows
+    .map((row) => [
+      row.product_conversation_id,
+      row.latest_transcript_row_id,
+      row.canonical_root,
+      row.lifecycle,
+      row.presentation,
+    ])
+    .sort(([a], [b]) => String(a).localeCompare(String(b))));
+}
+
+let sentTranscriptSignature: string | null = null;
+const transcriptListeners = new Set<() => void>();
+
+/**
+ * Called when the transcript rows may have changed: on each connection's
+ * first list, and when a list changes what its rows say about them.
+ */
+export function subscribeTranscriptRowsMayHaveChanged(listener: () => void): () => void {
+  transcriptListeners.add(listener);
+  return () => { transcriptListeners.delete(listener); };
+}
+
 function applyList(response: ProductConversationListResponse, history: boolean, connected: boolean): void {
   const listed = new Set(response.product_conversations.map((row) => row.product_conversation_id));
   const list: CachedList = {
@@ -166,6 +196,11 @@ function applyList(response: ProductConversationListResponse, history: boolean, 
   // A connection's first list may lack conversations deleted while it was
   // down; later lists follow from changes this page also receives.
   if (connected) notifyProductConversationsReconciled(listedIdentities(response));
+  const signature = transcriptSignature(response.product_conversations);
+  if (connected || signature !== sentTranscriptSignature) {
+    sentTranscriptSignature = signature;
+    transcriptListeners.forEach((listener) => listener());
+  }
 }
 
 function disconnect(): void {
@@ -304,6 +339,8 @@ function resetForTests(): void {
   disconnect();
   reconnectDelayMs = RECONNECT_FIRST_MS;
   historyDemand = 0;
+  sentTranscriptSignature = null;
+  transcriptListeners.clear();
   try { localStorage.removeItem(CACHE_KEY); } catch { /* ignore */ }
   snapshot = initialSnapshot();
 }

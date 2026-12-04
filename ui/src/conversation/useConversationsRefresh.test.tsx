@@ -22,7 +22,8 @@ import {
   setLastViewer,
 } from '../storage/lastViewerStorage';
 import { terminalPaneStorageKey } from '../storage/terminalPaneStorage';
-import { api, type Conversation } from '../api';
+import { api, type Conversation, type ProductConversationListRow } from '../api';
+import { sendListAgain } from './productConversationStreamDouble';
 import {
   subscribeProductConversationListRevision,
   subscribeProductConversationSnapshotChanged,
@@ -77,9 +78,26 @@ function CaptureStore({
 describe('useConversationsRefreshDriver requests', () => {
   const active = vi.mocked(api.listConversations);
   const archived = vi.mocked(api.listArchivedConversations);
+  const products = vi.mocked(api.listProductConversations);
   const counts = () => [active.mock.calls.length, archived.mock.calls.length];
   const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-  const visibility = { value: 'visible' as DocumentVisibilityState };
+  const listRow = (id: string, overrides: Partial<ProductConversationListRow> = {}): ProductConversationListRow => ({
+    product_conversation_id: id,
+    canonical_route: `/c/${id}`,
+    canonical_root: { transcript_row_id: `root-${id}`, slug: id, title: id },
+    lifecycle: { state: 'open', close_action: { availability: 'available' } },
+    latest_transcript_row_id: `root-${id}`,
+    updated_at: '2026-12-01T00:00:00Z',
+    presentation: { kind: 'state', display_name: id, presentation_mode: 'idle' },
+    read_state: { state: 'read' },
+    cached_pr: null,
+    monitored: false,
+    question_with_coordinator_since: null,
+    ...overrides,
+  });
+  const serveList = (rows: ProductConversationListRow[]) => {
+    products.mockImplementation(() => Promise.resolve({ product_conversations: rows, coordinator: null, history_count: 0 }));
+  };
   let refresh: () => Promise<void>;
 
   function Capture() {
@@ -89,13 +107,14 @@ describe('useConversationsRefreshDriver requests', () => {
 
   beforeEach(async () => {
     vi.useFakeTimers();
-    visibility.value = 'visible';
-    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility.value);
     active.mockClear();
     archived.mockClear();
+    serveList([listRow('a')]);
     render(<ConversationProvider><Capture /></ConversationProvider>);
     await advance(0);
-    expect(counts()).toEqual([1, 1]);
+    // The initial load, then a read for the list stream's first list,
+    // which reuses the archived rows just read.
+    expect(counts()).toEqual([2, 1]);
   });
   afterEach(async () => {
     cleanup();
@@ -103,21 +122,33 @@ describe('useConversationsRefreshDriver requests', () => {
     vi.restoreAllMocks();
     active.mockImplementation(() => Promise.resolve([]));
     archived.mockImplementation(() => Promise.resolve([]));
-    vi.mocked(api.listProductConversations).mockImplementation(() => Promise.resolve({ product_conversations: [], coordinator: null }));
+    products.mockImplementation(() => Promise.resolve({ product_conversations: [], coordinator: null, history_count: 0 }));
     vi.useRealTimers();
   });
 
-  it('polls active rows every 5 seconds and archived rows once a minute', async () => {
-    await advance(55_000);
-    expect(counts()).toEqual([12, 1]);
-    await advance(5_000);
-    expect(counts()).toEqual([13, 2]);
+  it('reads nothing on a timer', async () => {
+    await advance(120_000);
+    expect(counts()).toEqual([2, 1]);
   });
 
-  it('does not poll while hidden', async () => {
-    visibility.value = 'hidden';
-    await advance(60_000);
-    expect(counts()).toEqual([1, 1]);
+  it('reads nothing when a list changes only what it says about reading, PRs or watching', async () => {
+    serveList([listRow('a', { read_state: { state: 'unread', reason: 'new_activity' }, monitored: true, updated_at: '2026-12-02T00:00:00Z' })]);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()).toEqual([2, 1]);
+  });
+
+  it.each([
+    ['a new conversation', [listRow('a'), listRow('b')]],
+    ['a continuation', [listRow('a', { latest_transcript_row_id: 'successor-a' })]],
+    ['a rename', [listRow('a', { canonical_root: { transcript_row_id: 'root-a', slug: 'renamed', title: 'Renamed' } })]],
+    ['a close', [listRow('a', { lifecycle: { state: 'history' } })]],
+    ['a state change', [listRow('a', { presentation: { kind: 'state', display_name: 'a', presentation_mode: 'needs_action' } })]],
+  ])('reads transcript rows after a list with %s', async (_, rows) => {
+    serveList(rows);
+    await act(async () => { await sendListAgain(); });
+    await advance(0);
+    expect(counts()[0]).toBe(3);
   });
 
   it.each([
@@ -127,8 +158,6 @@ describe('useConversationsRefreshDriver requests', () => {
     }],
     ['an explicit refresh', () => { void refresh(); }],
   ])('reads both after %s', async (_, trigger) => {
-    await advance(5_000);
-    expect(counts()).toEqual([2, 1]);
     act(trigger);
     await advance(0);
     expect(counts()).toEqual([3, 2]);

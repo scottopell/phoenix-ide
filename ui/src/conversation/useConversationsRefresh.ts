@@ -13,18 +13,17 @@ import {
   notifyProductConversationListMayHaveChanged,
   notifyProductConversationSnapshotChanged,
 } from '../notifications';
-import { subscribeProductConversationList } from './productConversationList';
+import { subscribeProductConversationList, subscribeTranscriptRowsMayHaveChanged } from './productConversationList';
 
-const POLL_INTERVAL_MS = 5000;
-/** Longest a poll reuses the archived rows it already holds. */
+/** Longest a stream-triggered read reuses the archived rows it already holds. */
 const ARCHIVED_REUSE_MS = 60_000;
 
-/** A poll may reuse archived rows; every other refresh reads them. */
-type RefreshKind = 'poll' | 'full';
+/** A stream-triggered read may reuse archived rows; every other refresh reads them. */
+type RefreshKind = 'changed' | 'full';
 interface LoadedRows {
   activeIds: ReadonlySet<string>;
   archived: Conversation[];
-  /** When the archived answer arrived; null when a poll may not reuse it. */
+  /** When the archived answer arrived; null when a stream-triggered read may not reuse it. */
   archivedAt: number | null;
 }
 /**
@@ -46,9 +45,9 @@ interface LoadedRows {
  * triggers exactly one trailing re-fire after the in-flight call
  * settles. Any number of pokes during one in-flight collapse to that
  * single re-fire — without this, a sidebar mutation (rename / archive /
- * delete) that lands while the 5s driver tick is mid-flight would be
- * silently dropped and the sidebar would reflect pre-mutation state
- * until the next tick.
+ * delete) that lands while a stream-triggered read is mid-flight would
+ * be silently dropped and the sidebar would reflect pre-mutation state
+ * until the next read.
  *
  * Await semantics: callers who `await refresh()` get a promise that
  * resolves only after a refresh attempt that observed their poke has
@@ -84,7 +83,7 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     return f.__refreshPendingPromise!;
   }
   f.__refreshInFlight = true;
-  // Survives a failed or offline full refresh, so a later poll completes it.
+  // Survives a failed or offline full refresh, so a later read completes it.
   if (kind === 'full' && f.__refreshLoaded) f.__refreshLoaded = { ...f.__refreshLoaded, archivedAt: null };
   try {
     // The cache can hold older reused rows, so it only seeds a store no read has filled.
@@ -113,7 +112,7 @@ async function refreshOnce(store: ConversationStore, kind: RefreshKind = 'full')
     }
   } catch {
     // Network failure leaves the store untouched. Live atoms still
-    // reflect SSE state; the next successful poll reconciles.
+    // reflect SSE state; the next successful read reconciles.
   } finally {
     f.__refreshInFlight = false;
     if (f.__refreshPending) {
@@ -162,7 +161,7 @@ async function loadRows(
   }
   const freshArchived = await api.listArchivedConversations();
   const archivedIds = new Set(freshArchived.map((row) => row.id));
-  // A row in neither answer moved between the reads or was deleted: the next poll looks again.
+  // A row in neither answer moved between the reads or was deleted: the next read looks again.
   const settled = gone.every((id) => archivedIds.has(id));
   return {
     freshActive, freshArchived, archivedRead: true,
@@ -189,7 +188,7 @@ function useStoreFromContext(label: string): ConversationStore {
 /**
  * Side-effect-free accessor: returns `{ refresh }` for callers that
  * want to trigger a manual reconcile (e.g. after a mutation API call).
- * Does NOT mount any pollers or listeners — only the driver does that.
+ * Does NOT mount any listeners — only the driver does that.
  *
  * Mount the driver exactly once per app — see
  * {@link useConversationsRefreshDriver}, which `ConversationProvider`
@@ -206,13 +205,13 @@ export function useConversationsRefresh(): {
 }
 
 /**
- * Owns the periodic refresh + online + hard-delete listeners. Mount
+ * Owns the stream-triggered refresh + online + hard-delete listeners. Mount
  * this exactly once per app — `ConversationProvider` already does so.
  * Other consumers should use {@link useConversationsRefresh}.
  *
  * Why split: pre-split, both the provider's driver and any consumer
- * that wanted `refresh` would mount duplicate intervals + listeners,
- * causing 2× polling and 2× reactions to every cascade event
+ * that wanted `refresh` would mount duplicate listeners, causing 2×
+ * reads and 2× reactions to every cascade event
  * (Codex review on PR #26). The accessor / driver split makes the
  * side-effect surface explicit at the call site.
  */
@@ -230,27 +229,25 @@ export function useConversationsRefreshDriver(): void {
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
-  // Initial load + periodic refresh.
+  // Initial load (from the cache too, offline), then a read whenever the
+  // list stream says transcript rows may have changed. The open
+  // conversation's own stream keeps its row current between reads.
   useEffect(() => {
     void refreshRef.current();
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
-        void refreshRef.current('poll');
-        // Read state (including the Global conversation's) lives on the
-        // product list, which ordinary snapshot changes alone don't refresh.
-        notifyProductConversationListMayHaveChanged();
-      }
-    }, POLL_INTERVAL_MS);
-    return () => window.clearInterval(interval);
+    const stopTranscriptChanges = subscribeTranscriptRowsMayHaveChanged(() => {
+      void refreshRef.current('changed');
+    });
+    const stopList = subscribeProductConversationList(() => {});
+    return () => {
+      stopTranscriptChanges();
+      stopList();
+    };
   }, []);
-
-  // The list stream sends the list on connect and on every change.
-  useEffect(() => subscribeProductConversationList(() => {}), []);
 
   // REQ-BED-032: hard-delete cascade. The per-conversation SSE channel
   // emits this after the row is gone server-side. Remove the atom
   // directly so the sidebar updates immediately rather than waiting
-  // for the next poll tick.
+  // for the next read.
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{
@@ -282,7 +279,7 @@ export function useConversationsRefreshDriver(): void {
         }
         clearDraftStorage(conversationId);
       }
-      // Always re-poll — the deleted row may have been part of a chain
+      // Always reread — the deleted row may have been part of a chain
       // whose other members' counts are now stale.
       void refreshRef.current();
     };
