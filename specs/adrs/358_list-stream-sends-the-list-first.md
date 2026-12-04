@@ -29,3 +29,4 @@ Option 2. Subscribing before the read means a change is either in the list or de
 - `stream_aggregate_events`, `AggregateBroadcaster::subscribe`, `ProductConversationsSnapshot`
 - `stream_conversation` (the per-conversation pattern)
 - ADR-346
+- ADR-359 (the list is sent again when list writes change it)

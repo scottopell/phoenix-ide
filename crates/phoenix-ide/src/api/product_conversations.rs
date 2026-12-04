@@ -384,7 +384,7 @@ pub async fn put_coordinator_automatic_continuation(
 }
 
 /// Closed conversations are listed unless the client asks for open ones only.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ListLifecycle {
     #[default]
@@ -402,31 +402,89 @@ pub async fn list_product_conversations(
     State(state): State<AppState>,
     Query(query): Query<ProductConversationListQuery>,
 ) -> Result<Json<ProductConversationListResponse>, AppError> {
-    read_product_conversation_list(&state, query.lifecycle)
+    read_product_conversation_list(&state.db, query.lifecycle)
         .await
         .map(Json)
 }
 
+/// How long the list stream lets list writes accumulate before it reads the
+/// list again.
+#[cfg(not(test))]
+const LIST_CHANGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(test)]
+const LIST_CHANGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The list, then the list again each time the process's shared reader for
+/// `lifecycle` finds it changed from the last one sent. `changes` must be
+/// subscribed before this is called.
+pub(crate) async fn list_snapshots(
+    state: AppState,
+    lifecycle: ListLifecycle,
+    mut changes: tokio::sync::watch::Receiver<u64>,
+) -> Result<
+    impl futures::Stream<Item = super::wire::ProductConversationsSnapshot> + Send + 'static,
+    AppError,
+> {
+    use futures::StreamExt as _;
+    let hub = state
+        .runtime
+        .list_snapshot_hubs()
+        .join(&state.db, lifecycle);
+    let first = read_list_snapshot(&state.db, lifecycle, &mut changes).await?;
+    let sent = (first.sequence_id, list_value(&first));
+    let later = futures::stream::unfold((hub, sent), |(mut hub, mut sent)| async move {
+        loop {
+            let latest = hub.borrow_and_update().clone();
+            if let Some(latest) = latest {
+                // Strictly later: a list read at the count this stream's last
+                // list was stamped with may be older than it. A write that
+                // list lacks was counted later, so a later read covers it.
+                if latest.snapshot.sequence_id > sent.0 && latest.value != sent.1 {
+                    sent = (latest.snapshot.sequence_id, latest.value.clone());
+                    return Some((latest.snapshot.clone(), (hub, sent)));
+                }
+            }
+            hub.changed().await.ok()?;
+        }
+    });
+    Ok(futures::stream::once(std::future::ready(first)).chain(later))
+}
+
+fn list_value(snapshot: &super::wire::ProductConversationsSnapshot) -> serde_json::Value {
+    serde_json::to_value(&snapshot.list)
+        .expect("ProductConversationListResponse is always serializable")
+}
+
+async fn read_list_snapshot(
+    db: &phoenix_db::Database,
+    lifecycle: ListLifecycle,
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<super::wire::ProductConversationsSnapshot, AppError> {
+    let counted = *changes.borrow_and_update();
+    db.settle_list_writes().await.map_err(db_to_app)?;
+    Ok(super::wire::ProductConversationsSnapshot {
+        sequence_id: i64::try_from(counted).unwrap_or(i64::MAX),
+        list: read_product_conversation_list(db, lifecycle).await?,
+    })
+}
+
 pub(crate) async fn read_product_conversation_list(
-    state: &AppState,
+    db: &phoenix_db::Database,
     lifecycle: ListLifecycle,
 ) -> Result<ProductConversationListResponse, AppError> {
     let scope = match lifecycle {
         ListLifecycle::All => phoenix_db::ProductConversationListScope::All,
         ListLifecycle::Open => phoenix_db::ProductConversationListScope::Open,
     };
-    let history_count = state
-        .db
+    let history_count = db
         .count_history_product_conversations()
         .await
         .map_err(db_to_app)?;
-    let projections = state
-        .db
+    let projections = db
         .list_ordinary_product_conversation_projections(scope)
         .await
         .map_err(db_to_app)?;
-    let read_states = state
-        .db
+    let read_states = db
         .list_product_conversation_read_states(scope)
         .await
         .map_err(db_to_app)?;
@@ -445,9 +503,8 @@ pub(crate) async fn read_product_conversation_list(
             .iter()
             .map(|entry| (entry.product_conversation_id.as_str(), entry.read_state))
             .collect();
-    let cached_prs = cached_prs_for_projections(state, &projections).await?;
-    let monitored = state
-        .db
+    let cached_prs = cached_prs_for_projections(db, &projections).await?;
+    let monitored = db
         .monitored_product_conversations()
         .await
         .map_err(db_to_app)?;
@@ -482,15 +539,14 @@ fn work_scope_key(scope: &phoenix_core::work_scope::WorkScopeId) -> String {
 }
 
 async fn cached_prs_for_projections(
-    state: &AppState,
+    db: &phoenix_db::Database,
     projections: &[ProductConversationListProjection],
 ) -> Result<std::collections::HashMap<String, ProductConversationPrView>, AppError> {
     let scopes: Vec<_> = projections
         .iter()
         .filter_map(|projection| projection.latest_work_scope_id.clone())
         .collect();
-    Ok(state
-        .db
+    Ok(db
         .primary_work_scope_pr_associations(&scopes)
         .await
         .map_err(db_to_app)?
@@ -507,7 +563,8 @@ async fn single_list_row(
     projection: &ProductConversationListProjection,
 ) -> Result<ProductConversationListRow, AppError> {
     let read_state = product_read_state(state, &projection.product_conversation_id).await?;
-    let cached_prs = cached_prs_for_projections(state, std::slice::from_ref(projection)).await?;
+    let cached_prs =
+        cached_prs_for_projections(&state.db, std::slice::from_ref(projection)).await?;
     let cached_pr = projection
         .latest_work_scope_id
         .as_ref()
@@ -1482,6 +1539,10 @@ pub(crate) fn db_to_app(error: DbError) -> AppError {
         error => error.into(),
     }
 }
+
+pub(crate) mod list_hub;
+#[cfg(test)]
+mod proptests;
 
 #[cfg(test)]
 mod tests {
@@ -4164,5 +4225,212 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
+    }
+
+    fn list_row_json(
+        snapshot: &super::super::wire::ProductConversationsSnapshot,
+        conversation_id: &str,
+    ) -> Option<serde_json::Value> {
+        snapshot
+            .list
+            .product_conversations
+            .iter()
+            .find(|row| {
+                row.latest_transcript_row_id == conversation_id
+                    || row.canonical_root.transcript_row_id == conversation_id
+            })
+            .map(|row| serde_json::to_value(row).unwrap())
+    }
+
+    async fn list_stream_fixture(id: &str) -> (AppState, crate::db::Conversation) {
+        let state = make_test_state().await;
+        let conversation = state
+            .db
+            .create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        (state, conversation)
+    }
+
+    /// The tables the list write rule covers are exactly the tables the list
+    /// read reads, as the `SQLite` authorizer reports them.
+    #[tokio::test]
+    async fn list_write_rule_covers_every_table_the_list_reads() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        db.create_conversation("read-tables", "read-tables", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let recorder = db.record_tables_read().await;
+        for lifecycle in [ListLifecycle::All, ListLifecycle::Open] {
+            read_product_conversation_list(&db, lifecycle)
+                .await
+                .unwrap();
+        }
+        let read = recorder.finish().await;
+        let rule =
+            include_str!("../../../../ast-grep-rules/rust-list-writes-through-list-write.yml");
+        let (_, tables) = rule
+            .split_once("(conversations|")
+            .expect("the rule names the list tables");
+        let (tables, _) = tables.split_once(')').expect("the table list closes");
+        let covered: std::collections::BTreeSet<String> = std::iter::once("conversations")
+            .chain(tables.split('|'))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(read, covered);
+    }
+
+    /// A stream's first list can be newer than the shared reader's last one
+    /// at the same count (a write that lands between taking the count and
+    /// reading the list); the stream does not then send the older list.
+    #[tokio::test]
+    async fn list_stream_never_sends_an_older_list_at_its_own_count() {
+        use futures::FutureExt as _;
+        use futures::StreamExt as _;
+        let (state, _) = list_stream_fixture("counted").await;
+        let mut first = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        first.next().await.unwrap();
+        // A counted write, so the shared reader holds a list at that count.
+        state
+            .db
+            .create_conversation("second", "second", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let cached = first.next().await.unwrap();
+        // A write the count does not yet show, as if it landed between the
+        // next stream taking its count and reading the list.
+        sqlx::query("UPDATE conversations SET title = 'newer' WHERE id = 'counted'")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let mut joined = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        let fresh = joined.next().await.unwrap();
+        assert_eq!(fresh.sequence_id, cached.sequence_id);
+        assert_eq!(
+            list_row_json(&fresh, "counted").unwrap()["canonical_root"]["title"],
+            "newer"
+        );
+        assert!(
+            joined.next().now_or_never().is_none(),
+            "the older list at the same count must not follow the fresh one"
+        );
+    }
+
+    /// A stream that connects between two writes the shared reader has not
+    /// read yet holds a newer list than the reader's last one; the reader's
+    /// next list, equal to that older one, still reaches it.
+    #[tokio::test]
+    async fn list_stream_joining_mid_burst_receives_a_revert() {
+        use futures::StreamExt as _;
+        let (state, conversation) = list_stream_fixture("flips").await;
+        let product = conversation.product_conversation_id.as_str().to_string();
+        let mark = |action: &'static str| {
+            let state = state.clone();
+            let product = product.clone();
+            async move {
+                let body = if action == "read" {
+                    r#"{"kind":"acknowledged"}"#
+                } else {
+                    ""
+                };
+                let response = create_router(state)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/product-conversations/{product}/{action}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+        let read_state = |snapshot: &super::super::wire::ProductConversationsSnapshot| {
+            list_row_json(snapshot, "flips").unwrap()["read_state"]["state"].clone()
+        };
+        let mut first = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(read_state(&first.next().await.unwrap()), "read");
+        // The shared reader reads once, so it holds a list to compare with.
+        mark("unread").await;
+        assert_eq!(read_state(&first.next().await.unwrap()), "unread");
+        mark("read").await;
+        assert_eq!(read_state(&first.next().await.unwrap()), "read");
+
+        mark("unread").await;
+        let mut joined = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(read_state(&joined.next().await.unwrap()), "unread");
+        mark("read").await;
+        let next = tokio::time::timeout(std::time::Duration::from_secs(3), joined.next())
+            .await
+            .expect("the revert reaches the stream that joined")
+            .unwrap();
+        assert_eq!(read_state(&next), "read");
+    }
+
+    #[tokio::test]
+    async fn list_stream_first_list_reflects_writes_after_subscribe() {
+        use futures::StreamExt as _;
+        let (state, _) = list_stream_fixture("leaves-list").await;
+        let changes = crate::db::list_write::subscribe();
+        let floor = *changes.borrow();
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+             WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = 'leaves-list')",
+        )
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        state
+            .db
+            .create_conversation("created-later", "created-later", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let mut stream = Box::pin(
+            list_snapshots(state.clone(), ListLifecycle::Open, changes)
+                .await
+                .unwrap(),
+        );
+        let first = stream.next().await.unwrap();
+        assert!(
+            first.sequence_id > i64::try_from(floor).unwrap(),
+            "the creation was counted"
+        );
+        assert!(list_row_json(&first, "created-later").is_some());
+        assert!(list_row_json(&first, "leaves-list").is_none());
+        assert_eq!(first.list.history_count, 1);
     }
 }

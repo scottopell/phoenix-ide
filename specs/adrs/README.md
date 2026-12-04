@@ -81,6 +81,8 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [355](355_the-wake-badge-follows-reminder-acceptance.md) | The wake badge follows reminder acceptance | Accepted | REQ-REM-008, REQ-CONV-007 |
 | [356](356_ember-keeps-one-compact-status-row.md) | Ember keeps one compact status row | Accepted; partially supersedes ADR-355 | REQ-REM-008, REQ-CONV-007 |
 | [357](357_compact-status-labels-use-a-width-budget.md) | Compact status labels use a width budget | Accepted | REQ-CONV-007, REQ-WPV-003/005/007, REQ-REM-008 |
+| [358](358_list-stream-sends-the-list-first.md) | The list stream sends the list first | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
+| [359](359_list-writes-go-through-one-path.md) | List writes go through one path | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -535,3 +537,5 @@ Exact installed predecessor retention with same-transaction verified database re
 iOS does not delete local data on a not-found response: [346](346_ios-does-not-delete-on-a-not-found-response.md), implementing REQ-IOS-005.
 
 The product-conversation list stream sends the list as its first event, after subscribing: [358](358_list-stream-sends-the-list-first.md), implementing REQ-API-035, REQ-IOS-005 and REQ-CONV-001.
+
+Every write to a table the product-conversation list is read from runs through `phoenix_db::list_write`, enforced by an ast-grep rule, so the list stream re-sends the list when it changes: [359](359_list-writes-go-through-one-path.md), implementing REQ-API-035.

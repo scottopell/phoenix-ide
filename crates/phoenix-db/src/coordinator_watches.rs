@@ -163,7 +163,7 @@ impl Database {
         if !eligible {
             return Err(DbError::ProductConversationUnavailable(product_id.clone()));
         }
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO coordinator_watches(source_product_conversation_id, enrolled_at_us)
                      VALUES (?1, ?2) ON CONFLICT DO NOTHING",
         )
@@ -189,7 +189,7 @@ impl Database {
         product_id: &ProductConversationId,
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let ended = sqlx::query(
+        let ended = crate::list_write::query(
             "UPDATE coordinator_watches SET ended_at_us = ?2
                                    WHERE source_product_conversation_id = ?1 AND ended_at_us IS NULL",
         )
@@ -199,7 +199,7 @@ impl Database {
         .await?
         .rows_affected()
             != 0;
-        sqlx::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed'
+        crate::list_write::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed'
                      WHERE delivery_state = 'pending' AND watch_id IN
                        (SELECT id FROM coordinator_watches WHERE source_product_conversation_id = ?1 AND ended_at_us IS NOT NULL)")
             .bind(product_id.as_str()).execute(&mut *tx).await?;
@@ -211,7 +211,7 @@ impl Database {
     /// # Errors
     /// Returns a database error if suppression fails.
     pub async fn suppress_stale_watch_event(&self, event_id: &str) -> DbResult<()> {
-        sqlx::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed' WHERE event_id = ?1 AND route_kind = 'subscription' AND delivery_state = 'pending' AND NOT EXISTS (SELECT 1 FROM coordinator_watches w JOIN product_conversations p ON p.id = w.source_product_conversation_id WHERE w.id = coordinator_watch_events.watch_id AND w.ended_at_us IS NULL AND p.ordinary_lifecycle = 'open')")
+        crate::list_write::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed' WHERE event_id = ?1 AND route_kind = 'subscription' AND delivery_state = 'pending' AND NOT EXISTS (SELECT 1 FROM coordinator_watches w JOIN product_conversations p ON p.id = w.source_product_conversation_id WHERE w.id = coordinator_watch_events.watch_id AND w.ended_at_us IS NULL AND p.ordinary_lifecycle = 'open')")
             .bind(event_id).execute(self.pool()).await?;
         Ok(())
     }
@@ -581,7 +581,7 @@ pub(crate) async fn record_wait_entry_tx(
     .fetch_all(&mut **tx)
     .await?;
     for watch_id in watch_ids {
-        sqlx::query("INSERT INTO coordinator_watch_events
+        crate::list_write::query("INSERT INTO coordinator_watch_events
             (event_id, watch_id, source_occurrence_kind, source_occurrence_id,
              source_generation, source_transcript_id, terminal_kind, terminal_reason, occurred_at_us)
             VALUES (?1, ?2, ?6, ?3, 0, ?4, ?7, ?6, ?5)
@@ -738,7 +738,7 @@ async fn record_watch_event_with_response_tx(
     }
     let occurred_at_us = Utc::now().timestamp_micros();
     let event_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO coordinator_watch_events
+    crate::list_write::query("INSERT INTO coordinator_watch_events
         (event_id, watch_id, source_occurrence_kind, source_occurrence_id,
          source_generation, source_transcript_id, terminal_kind, terminal_reason,
          occurred_at_us, continuation_state)

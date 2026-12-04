@@ -461,7 +461,7 @@ impl Database {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| DbError::Serialization(error.to_string()))?;
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )
         .bind(message_id)
@@ -492,7 +492,7 @@ impl Database {
                 .bind(conversation_id).bind(message_id).execute(&mut *tx).await?;
         }
         crate::message_attachments::insert(&mut tx, message_id, content).await?;
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
@@ -500,7 +500,7 @@ impl Database {
         crate::coordinator_watches::record_wait_entry_tx(&mut tx, conversation_id, state).await?;
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
-        sqlx::query("UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3 WHERE id = ?4")
+        crate::list_write::query("UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3 WHERE id = ?4")
             .bind(state_json)
             .bind(crate::conv_state_kind(state))
             .bind(state_updated_at.to_rfc3339())

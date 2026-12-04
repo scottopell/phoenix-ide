@@ -581,7 +581,7 @@ async fn fixture(
                 case.id, message.message_id
             )
         });
-        sqlx::query("UPDATE messages SET created_at=? WHERE message_id=?")
+        crate::db::list_write::query("UPDATE messages SET created_at=? WHERE message_id=?")
             .bind(&message.created_at)
             .bind(&actual_message_id)
             .execute(db.pool())

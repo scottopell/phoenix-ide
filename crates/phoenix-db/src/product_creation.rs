@@ -1371,7 +1371,7 @@ impl Database {
                 "historical internal creation provenance cannot be used for a new request".into(),
             ));
         }
-        let inserted = sqlx::query(
+        let inserted = crate::list_write::query(
             "INSERT OR IGNORE INTO product_creation_jobs (
                 request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id,
                 objective_source_product_conversation_id, objective_source_transcript_id,
@@ -1650,7 +1650,7 @@ impl Database {
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
         let now_str = datetime_to_unix_micros(now);
         let lease_until = datetime_to_unix_micros(now + lease_duration);
-        let job = sqlx::query(
+        let job = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'claimed', claim_generation = claim_generation + 1,
                  claim_worker_id = ?2, claim_token = ?3, claim_lease_until_unix_micros = ?4,
@@ -1687,9 +1687,10 @@ impl Database {
         .bind(token)
         .bind(lease_until)
         .bind(request_id)
-        .try_map(parse_product_creation_job_row)
         .fetch_optional(&self.pool)
-        .await?;
+        .await?
+        .map(parse_product_creation_job_row)
+        .transpose()?;
         let Some(job) = job else {
             return Ok(None);
         };
@@ -1714,7 +1715,7 @@ impl Database {
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
         let now_str = datetime_to_unix_micros(now);
         let lease_until = datetime_to_unix_micros(now + lease_duration);
-        let job = sqlx::query(
+        let job = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'claimed',
                  claim_generation = claim_generation + 1,
@@ -1760,9 +1761,10 @@ impl Database {
         .bind(token)
         .bind(lease_until)
         .bind(now_str)
-        .try_map(parse_product_creation_job_row)
         .fetch_optional(&self.pool)
-        .await?;
+        .await?
+        .map(parse_product_creation_job_row)
+        .transpose()?;
         let Some(job) = job else {
             return Ok(None);
         };
@@ -1802,7 +1804,7 @@ impl Database {
             return Ok(ProductCreationPinOutcome::Conflict(existing));
         }
         let now = unix_micros_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET pin_exact_checkout_oid = ?2,
                  pin_logical_base = ?3,
@@ -1849,7 +1851,7 @@ impl Database {
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = self.product_creation_fence_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET stage_updated_at_unix_micros = CASE
                      WHEN provisioning_stage = ?1 THEN stage_updated_at_unix_micros ELSE ?2 END,
@@ -1928,7 +1930,7 @@ impl Database {
             return Ok(false);
         };
         let Some(retry_at) = next_product_creation_retry_at(current_attempt_count, now) else {
-            let updated = sqlx::query(
+            let updated = crate::list_write::query(
                 "UPDATE product_creation_jobs
                  SET status = 'failed', claim_worker_id = NULL, claim_token = NULL,
                      claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL,
@@ -1947,7 +1949,7 @@ impl Database {
             .await?;
             return Ok(updated.rows_affected() == 1);
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'retry_scheduled', attempt_count = attempt_count + 1,
                  claim_worker_id = NULL, claim_token = NULL,
@@ -2018,7 +2020,7 @@ impl Database {
         now: DateTime<Utc>,
         lease_duration: chrono::Duration,
     ) -> DbResult<bool> {
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET claim_lease_until_unix_micros = ?1,
                  updated_at_unix_micros = ?2
@@ -2064,7 +2066,7 @@ impl Database {
             3 => 10,
             _ => 30,
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET delivery_attempt_count = ?2,
                  status = CASE WHEN ?3 THEN 'delivery_failed' ELSE status END,
@@ -2104,7 +2106,7 @@ impl Database {
         cleanup_error: &str,
         now: DateTime<Utc>,
     ) -> DbResult<bool> {
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'cleanup_ambiguous', claim_worker_id = NULL, claim_token = NULL,
                  claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL,
@@ -2203,7 +2205,7 @@ impl Database {
         .await?;
         insert_conversation_tx(&mut tx, &input.conversation).await?;
         let commit_now = unix_micros_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'delivery_pending', retry_at_unix_micros = NULL, staging_path = ?2,
                  staging_repo_root = ?3, staging_exact_oid = ?4,
@@ -2267,7 +2269,7 @@ impl Database {
         repo_root: &str,
         exact_oid: &str,
     ) -> DbResult<bool> {
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET staging_path = ?1, staging_repo_root = ?2, staging_exact_oid = ?3,
                  updated_at_unix_micros = ?4
@@ -2316,7 +2318,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(None);
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET claim_generation = claim_generation + 1,
                  claim_worker_id = ?1,
@@ -2361,7 +2363,7 @@ impl Database {
 
     pub async fn retry_failed_product_creation_delivery(&self, request_id: &str) -> DbResult<bool> {
         let now = unix_micros_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'delivery_pending', delivery_attempt_count = 1,
                  delivery_retry_at_unix_micros = ?1, updated_at_unix_micros = ?1
@@ -2531,11 +2533,11 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        crate::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
             .bind(&published_conversation_id)
             .execute(&mut *tx)
             .await?;
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'published', claim_worker_id = NULL, claim_token = NULL,
                  claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL,
@@ -2769,7 +2771,7 @@ impl Database {
     ) -> DbResult<bool> {
         let now_micros = datetime_to_unix_micros(now);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let generation: Option<i64> = sqlx::query_scalar(
+        let generation: Option<i64> = crate::list_write::query_scalar(
             "UPDATE product_creation_jobs
              SET status = 'cancelling', claim_generation = claim_generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL,
@@ -2838,7 +2840,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'deletion_pending', claim_generation = claim_generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL,
@@ -2917,7 +2919,7 @@ impl Database {
         };
         let request_id: String = row.try_get("request_id")?;
         let generation: i64 = row.try_get("claim_generation")?;
-        let claimed = sqlx::query(
+        let claimed = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until_unix_micros = ?3
@@ -2965,7 +2967,7 @@ impl Database {
         cleanup_error: &str,
         now: DateTime<Utc>,
     ) -> DbResult<bool> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'cleanup_ambiguous', retry_at_unix_micros = NULL,
                  deletion_requested_at_unix_micros = NULL,
@@ -2993,7 +2995,7 @@ impl Database {
         cleanup: &ProductCreationCleanupJob,
         next_attempt_at: DateTime<Utc>,
     ) -> DbResult<bool> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET updated_at_unix_micros = ?1,
                  cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL
@@ -3166,7 +3168,7 @@ impl Database {
         }
         match cleanup.job.status.as_str() {
             "cancelling" => {
-                let updated = sqlx::query(
+                let updated = crate::list_write::query(
                     "UPDATE product_creation_jobs
                      SET status = 'cancelled', cancelled_at_unix_micros = ?1,
                          updated_at_unix_micros = ?1,
@@ -3189,7 +3191,7 @@ impl Database {
                 }
             }
             "deletion_pending" => {
-                let deleted = sqlx::query(
+                let deleted = crate::list_write::query(
                     "DELETE FROM product_creation_jobs
                      WHERE request_id = ?1 AND status = 'deletion_pending' AND claim_generation = ?2
                        AND cleanup_worker_id = ?3 AND cleanup_token = ?4

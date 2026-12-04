@@ -495,7 +495,7 @@ pub(crate) async fn apply_conversation_name_tx(
         return Ok(None);
     }
     let slug = crate::conversation_name::allocate_slug_tx(tx, title, root_id).await?;
-    let updated = sqlx::query("UPDATE conversations SET title = ?1, slug = ?2, updated_at = ?3, name_revision = name_revision + 1 WHERE id = ?4 AND product_conversation_id = ?5 AND name_revision = ?6")
+    let updated = crate::list_write::query("UPDATE conversations SET title = ?1, slug = ?2, updated_at = ?3, name_revision = name_revision + 1 WHERE id = ?4 AND product_conversation_id = ?5 AND name_revision = ?6")
         .bind(title).bind(&slug).bind(updated_at).bind(root_id).bind(owner.as_str()).bind(revision)
         .execute(&mut **tx).await?;
     if updated.rows_affected() != 1 {

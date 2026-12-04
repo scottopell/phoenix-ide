@@ -52,7 +52,7 @@ pub(crate) async fn write_preference_on(
     id: &ProductConversationId,
     preference: AutoContinueOnContextExhaustion,
 ) -> DbResult<()> {
-    let updated = sqlx::query(
+    let updated = crate::list_write::query(
         "UPDATE product_conversations SET auto_continue_on_context_exhaustion = ?1 WHERE id = ?2",
     )
     .bind(i64::from(bool::from(preference)))

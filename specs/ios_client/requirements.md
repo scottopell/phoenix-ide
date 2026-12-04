@@ -146,8 +146,10 @@ AND SHALL NOT make reading wait for the list, or for delivery to be allowed
 WHEN the list stream connects or reconnects
 THE SYSTEM SHALL apply its first event as the server list, without a separate
 list request
-AND SHALL ignore a later list change whose sequence is at or below that event's
 AND treat the stream as open when that event arrives
+
+WHEN the list stream sends a later list
+THE SYSTEM SHALL apply it as the server list
 
 WHEN the server does not answer a stream request within a bounded time
 THE SYSTEM SHALL abandon the attempt and reconnect as after a drop

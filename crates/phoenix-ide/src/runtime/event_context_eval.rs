@@ -180,7 +180,7 @@ async fn capture_occurrence(
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE messages SET origin_kind='user_api' WHERE message_id=?1")
+    crate::db::list_write::query("UPDATE messages SET origin_kind='user_api' WHERE message_id=?1")
         .bind(&input_id)
         .execute(db.pool())
         .await
@@ -293,7 +293,7 @@ async fn capture_occurrence(
         Mutation::EditTail { text } => {
             let content =
                 MessageContent::agent(vec![ContentBlock::text(format!("{prefix}{text}"))]);
-            sqlx::query("UPDATE messages SET content=?1 WHERE message_id=?2")
+            crate::db::list_write::query("UPDATE messages SET content=?1 WHERE message_id=?2")
                 .bind(serde_json::to_string(&content.to_stored_json()).unwrap())
                 .bind(&ending_id)
                 .execute(db.pool())
