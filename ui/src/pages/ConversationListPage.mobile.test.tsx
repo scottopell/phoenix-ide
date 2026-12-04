@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProductConversationListRow } from '../api';
 import { api } from '../api';
 import { __testing } from '../conversation/productConversationList';
+import { sendListAgain } from '../conversation/productConversationStreamDouble';
 import { ConversationListPage } from './ConversationListPage';
 
 function deferred<T>() {
@@ -259,6 +260,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
       'pc-mobile',
       'Renamed on Mobile',
     ));
+    await act(async () => { await sendListAgain(); });
     expect(await screen.findByText('Renamed on Mobile')).toBeInTheDocument();
   });
 

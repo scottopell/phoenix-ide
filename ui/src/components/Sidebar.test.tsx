@@ -679,7 +679,7 @@ describe('Sidebar — ProductConversation navigation', () => {
     const snapshotListener = vi.fn();
     const unsubscribe = subscribeProductConversationSnapshotChanged('pc-rename', snapshotListener);
 
-    const { getByRole, findByRole, findByText } = render(
+    const { getByRole, findByRole, findByText, queryByText } = render(
       <MemoryRouter initialEntries={['/product-conversations/pc-rename']}>
         <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="pc-rename" onConversationCreated={vi.fn()} />
       </MemoryRouter>,
@@ -690,8 +690,11 @@ describe('Sidebar — ProductConversation navigation', () => {
     fireEvent.change(getByRole('textbox'), { target: { value: 'New Product' } });
     fireEvent.click(getByRole('button', { name: 'Rename' }));
 
+    await waitFor(() => expect(snapshotListener).toHaveBeenCalledTimes(1));
+    // The rename's response leaves the list alone; the stream sends the row.
+    expect(queryByText('New Product')).toBeNull();
+    await act(async () => { await sendListAgain(); });
     expect(await findByText('New Product')).toBeInTheDocument();
-    expect(snapshotListener).toHaveBeenCalledTimes(1);
     unsubscribe();
   });
 

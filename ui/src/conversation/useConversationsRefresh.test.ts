@@ -176,7 +176,7 @@ describe('archived rows between polls', () => {
     store = new ConversationStore();
     serve([row('a'), row('b')]);
     listArchivedConversations.mockClear();
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(1);
     vi.mocked(cacheDB.syncConversations).mockClear();
   });
@@ -193,18 +193,18 @@ describe('archived rows between polls', () => {
   it('reuses them for a minute of polls and keeps them in the cache', async () => {
     for (let poll = 0; poll < 11; poll += 1) {
       vi.advanceTimersByTime(5_000);
-      await __testing.refreshOnce(store, 'poll');
+      await __testing.refreshOnce(store, 'changed');
     }
     expect(reads()).toBe(1);
     expect(vi.mocked(cacheDB.syncConversations).mock.lastCall![0].map((c) => c.id)).toEqual(['a', 'b', 'old']);
     vi.advanceTimersByTime(5_000);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(2);
   });
 
   it('rereads them when an active row disappears', async () => {
     serve([row('a')], [gone, { ...row('b'), archived: true, updated_at: '2026-11-02T00:00:00Z' }]);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(2);
     expect(store.getSnapshot('b').conversation?.archived).toBe(true);
   });
@@ -212,9 +212,9 @@ describe('archived rows between polls', () => {
   it('retries on the next poll when that reread fails', async () => {
     serve([row('a')]);
     listArchivedConversations.mockImplementation(() => Promise.reject(new Error('offline')));
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     serve([row('a')]);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(3);
   });
 
@@ -238,13 +238,13 @@ describe('archived rows between polls', () => {
     expect(store.getSnapshot('a').conversation?.updated_at).toBe('2026-11-02T00:00:00Z');
   });
 
-  it.each(['full', 'poll'] as const)('looks again on the next poll when a %s refresh found a row in neither answer', async (kind) => {
+  it.each(['full', 'changed'] as const)('looks again on the next poll when a %s refresh found a row in neither answer', async (kind) => {
     serve([row('a')], [gone]);
     await __testing.refreshOnce(store, kind);
     expect(reads()).toBe(2);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(3);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(3);
   });
 
@@ -255,14 +255,14 @@ describe('archived rows between polls', () => {
     onLine.mockRestore();
     expect(reads()).toBe(1);
     serve([row('a'), row('b')], []);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(2);
     expect(vi.mocked(cacheDB.syncConversations).mock.lastCall![0].map((c) => c.id)).toEqual(['a', 'b']);
   });
 
   it('rereads them when the clock was set back', async () => {
     vi.setSystemTime(Date.now() - 1);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(reads()).toBe(2);
   });
 
@@ -274,7 +274,7 @@ describe('archived rows between polls', () => {
     store.upsertSnapshot('old', {
       ...gone, cached_pr: { number: 2 },
     } as unknown as Parameters<typeof store.upsertSnapshot>[1]);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(store.getSnapshot('old').conversation?.cached_pr).toEqual({ number: 2 });
     expect(cacheDB.getAllConversations).not.toHaveBeenCalled();
     vi.mocked(cacheDB.getAllConversations).mockReset();
@@ -283,7 +283,7 @@ describe('archived rows between polls', () => {
 
   it('does not keep a row archived once it is active again', async () => {
     serve([row('a'), row('b'), row('old')]);
-    await __testing.refreshOnce(store, 'poll');
+    await __testing.refreshOnce(store, 'changed');
     expect(vi.mocked(cacheDB.syncConversations).mock.lastCall![0].map((c) => [c.id, c.archived])).toEqual([
       ['a', false], ['b', false], ['old', false],
     ]);
@@ -292,8 +292,8 @@ describe('archived rows between polls', () => {
   it('rereads them for every other refresh, including one queued behind a poll', async () => {
     await __testing.refreshOnce(store);
     expect(reads()).toBe(2);
-    const poll = __testing.refreshOnce(store, 'poll');
-    const queued = [__testing.refreshOnce(store, 'poll'), __testing.refreshOnce(store), __testing.refreshOnce(store, 'poll')];
+    const poll = __testing.refreshOnce(store, 'changed');
+    const queued = [__testing.refreshOnce(store, 'changed'), __testing.refreshOnce(store), __testing.refreshOnce(store, 'changed')];
     await Promise.all([poll, ...queued]);
     expect(reads()).toBe(3);
   });

@@ -81,8 +81,8 @@ export function useProductConversationActions(
       latestLocation.pathname, latestLocation.search, latestLocation.hash, renameTarget, renamed,
     );
     if (activeRoute) navigate(activeRoute, { replace: true, state: latestLocation.state });
-    updateProductConversationRows((rows) => rows.map((row) =>
-      row.product_conversation_id === renamed.product_conversation_id ? renamed : row));
+    // The list stream sends the renamed row; this response may already be
+    // older than a list the stream has sent, so it does not touch the list.
     notifyProductConversationSnapshotChanged(renamed.product_conversation_id);
     notifyProductConversationListMayHaveChanged();
     setRenameTarget(null);
