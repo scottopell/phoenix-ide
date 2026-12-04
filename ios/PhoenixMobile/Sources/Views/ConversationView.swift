@@ -287,6 +287,22 @@ struct ConversationTranscriptView: View {
             bridge.own(animated: animated) { proxy.scrollTo(target == .end ? "bottom" : "streaming", anchor: .bottom) }
         }
 
+        /// The reply's end at the bottom edge. A scroll to the bubble that also corrects
+        /// the lazy stack's estimate of the rows above it lands at the content's end, so
+        /// once that layout is done the offset is set from where the bubble was drawn. Set
+        /// during the layout, the offset is put back by it.
+        func showReplyEnd() {
+            show(.replyEnd)
+            RunLoop.main.perform { [self] in
+                guard let view = bridge.view, let replyEnd, !bridge.isMovedByReader,
+                      scroll.target(withQueue: withQueue) == .replyEnd
+                else { return }
+                let below = bridge.below(contentY: replyEnd)
+                guard abs(below) > 1 else { return }
+                bridge.own { view.contentOffset.y += below }
+            }
+        }
+
         /// The transcript's end, by this transcript: the reader follows it from here.
         func showEnd(animated: Bool = false) {
             scroll.apply(.shownEnd)
@@ -334,7 +350,8 @@ struct ConversationTranscriptView: View {
                             // Not under the reader's finger, nor while a flick coasts: where
                             // it ends decides.
                             follow: { [seen] target in
-                                if !seen.bridge.isMovedByReader { seen.show(target) }
+                                guard !seen.bridge.isMovedByReader else { return }
+                                if target == .replyEnd { seen.showReplyEnd() } else { seen.show(target) }
                             },
                             drawn: { [seen] viewport, below, withQueue in
                                 seen.viewport = viewport

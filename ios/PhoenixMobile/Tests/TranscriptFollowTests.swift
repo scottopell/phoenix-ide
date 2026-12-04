@@ -390,6 +390,27 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertEqual(below(view), 0, accuracy: 25, "the bubble's end, not the queue's")
     }
 
+    /// The reply's end exactly at the bottom edge: the first growth is followed to the
+    /// reply's end, not to the end of the queue below it.
+    func testWithATallQueueAReplyEndingAtTheEdgeIsFollowedAndNotPassed() async throws {
+        let session = session()
+        await queue(session, 14)
+        let model = Model("Start.")
+        let view = try transcript(model, session)
+        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
+            view.contentOffset.y -= 40
+            settle(0.03)
+        }
+        settle()
+        view.contentOffset.y += below(view)
+        settle()
+        XCTAssertEqual(below(view), 0, accuracy: 2)
+        for round in 0..<4 {
+            grow(model, 1)
+            XCTAssertEqual(below(view), 0, accuracy: 25, "round \(round): the bubble's end, not the queue's")
+        }
+    }
+
     func testReadingTheQueueBelowTheReplyIsNotMoved() async throws {
         let session = session()
         await queue(session, 40)
