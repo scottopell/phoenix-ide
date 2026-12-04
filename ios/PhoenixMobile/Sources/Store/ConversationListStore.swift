@@ -117,6 +117,8 @@ final class ConversationListStore {
                 preserving: missingProvisioningShells.merging(upsertsDuringRefresh) { _, upsert in upsert },
                 excluding: exclusionsDuringRefresh))
             adoptAnnotations(from: page)
+            // REQ-IOS-026: drafts keep the relations this list supplied.
+            ComposerDraft.supply(Self.rowsPlaced(by: fresh), source: .list)
             for (aggregateId, state) in readStatesDuringRefresh {
                 setReadState(state, forAggregateId: aggregateId)
             }
@@ -368,6 +370,7 @@ final class ConversationListStore {
             preservedByAggregate[row.aggregateIdentity] = listed.projecting(row)
         }
         apply(Self.merging(fresh, preserving: preservedByAggregate))
+        ComposerDraft.supply(Self.rowsPlaced(by: fresh), source: .list)
         if let page {
             let localChanges = readStateChangedAt
                 .filter { $0.value > token.readStateGeneration }

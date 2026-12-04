@@ -355,6 +355,10 @@ final class AppModel {
         }
         notificationRouter.model = self
         UNUserNotificationCenter.current().delegate = notificationRouter
+        ComposerDraft.knownRelation = { [weak self] rowId in
+            self?.listStore.serverAggregateId(forTranscriptRowId: rowId)
+                .map { DraftRelation(product_conversation_id: $0, source: .list) }
+        }
     }
 
     private func rebuildAPI() {
@@ -421,6 +425,7 @@ final class AppModel {
                 onHardDeleted: onHardDeleted)
         }
         sessions[conversationId] = session
+        if conversationId == coordinatorConversationId { session.draft.markCoordinator() }
         for aggregateId in closeAdmissionFencedProductConversationIds where sessionBelongsToAggregate(
             session,
             transcriptId: conversationId,
@@ -792,6 +797,23 @@ final class AppModel {
             latestTranscriptRowId: latestTranscriptRowId)
     }
 
+    /// A cached Product History, as it is shown: drafts of its rows that have no
+    /// relation take the one it supplies (REQ-IOS-026).
+    func shownCachedProductHistory(productConversationId: String) -> CachedProductHistory? {
+        let cached = cachedProductHistory(productConversationId: productConversationId)
+        if let cached { Self.supplyRelations(from: cached, productConversationId: productConversationId, onlyWhereMissing: true) }
+        return cached
+    }
+
+    static func supplyRelations(
+        from history: CachedProductHistory, productConversationId: String, onlyWhereMissing: Bool
+    ) {
+        ComposerDraft.supply(
+            Dictionary(history.snapshot.segments.map { ($0.transcript_row_id, productConversationId) },
+                       uniquingKeysWith: { first, _ in first }),
+            source: .productHistory, onlyWhereMissing: onlyWhereMissing)
+    }
+
     func cachedProductHistory(productConversationId: String) -> CachedProductHistory? {
         ProductHistorySnapshotStore.load(productConversationId: productConversationId)
     }
@@ -812,7 +834,7 @@ final class AppModel {
 
     func loadProductHistory(productConversationId: String) async throws -> CachedProductHistory {
         guard let api, connectivity.isOnline else {
-            if let cached = cachedProductHistory(productConversationId: productConversationId) {
+            if let cached = shownCachedProductHistory(productConversationId: productConversationId) {
                 return cached
             }
             throw APIError.transport(underlying: URLError(.notConnectedToInternet))
@@ -877,6 +899,7 @@ final class AppModel {
             throw ProductHistoryLoadError.staleServerGeneration
         }
         deletedProductHistoryIds.remove(productConversationId)
+        Self.supplyRelations(from: cached, productConversationId: productConversationId, onlyWhereMissing: false)
         return cached
     }
 
@@ -1033,6 +1056,7 @@ final class AppModel {
                 }
                 coordinatorConversationId = conversation.id
                 UserDefaults.standard.set(conversation.id, forKey: Self.coordinatorIdKey)
+                ComposerDraft.shared(rowId: conversation.id).markCoordinator()
                 listStore.upsert(conversation)
                 return conversation.id
             } catch {
@@ -2062,6 +2086,7 @@ final class AppModel {
         // Streams die in the background anyway; stop them cleanly and
         // persist snapshots. Outboxes are already disk-backed.
         for session in sessions.values { session.pauseForBackground() }
+        Task { await ComposerDraft.savePending() }
         if backgroundNudgesEnabled {
             BackgroundRefresh.scheduleNext()
         }
