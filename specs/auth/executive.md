@@ -48,6 +48,24 @@ pass/fail for positively and negatively authorized HTTP, SSE, and WebSocket
 admissions. Keep browser-origin and public-profile startup verification as
 separate gates rather than inferring them from route classification.
 
+### Rung 1 evidence at `f3e44b52d` — partial
+
+- **30 focused Rust tests passed:** 22 owner auth (including assembled-route
+  inventory and password rotation), 5 federation gates, and 3 shared-stream
+  or share-artifact tests.
+- **10 live checks passed** on local macOS arm64: a debug `phoenix_ide` binary
+  on `127.0.0.1` over HTTP with a temporary password and an empty disposable
+  database. The public version route was reachable. Anonymous owner reads,
+  writes, SSE, and terminal upgrades were denied. The owner could log in and
+  read with either a session cookie or a bearer; authenticated owner SSE was
+  admitted. An unknown share token was rejected. The listener was stopped
+  after the checks. Server binary SHA-256:
+  `c098a9b077dd1eb54d7213c300a23215d313752f0538259b99b3548759fb9adc`.
+- **Still needed on a running build:** fixture-backed owner writes and
+  successful WebSocket admission, valid and revoked share admissions, and
+  peer credential separation. No browser, HTTPS, proxy, or production claims
+  follow from this run.
+
 ## Status
 
 | Requirement | Title | Status | Notes |
