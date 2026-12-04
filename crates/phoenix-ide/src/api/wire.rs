@@ -789,14 +789,14 @@ impl From<ChainSseEvent> for ChainSseWireEvent {
 // `git diff --exit-code ui/src/generated/` so a developer who edits a
 // Rust type here without running tests will see the check fail.
 
-/// First event on the product-conversation list stream
-/// (`GET /api/product-conversations/events`). Later events on that stream are
-/// [`SseWireEvent`]s.
+/// An event on the product-conversation list stream
+/// (`GET /api/product-conversations/events`): the whole list. The first is
+/// sent at once; each later one when the list has changed.
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../../ui/src/generated/")]
 pub struct ProductConversationsSnapshot {
-    /// Every list change with this sequence or a lower one is reflected in
-    /// `list`; later changes carry higher sequences.
+    /// Count of list writes run before `list` was read; every one of them is
+    /// reflected in `list`. Grows from one event to the next.
     pub sequence_id: i64,
     pub list: super::types::ProductConversationListResponse,
 }

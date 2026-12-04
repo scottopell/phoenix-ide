@@ -3787,7 +3787,7 @@ async fn update_conversation_projection_tx(
 ) -> DbResult<()> {
     let state_json = serde_json::to_string(&projection.state)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
-    let updated = sqlx::query(
+    let updated = crate::list_write::query(
         "UPDATE conversations
          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
          WHERE id = ?4",
@@ -3812,7 +3812,7 @@ async fn update_conversation_state_for_adoption_tx(
 ) -> DbResult<()> {
     let state_json = serde_json::to_string(&input.accepted_state)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
-    let updated = sqlx::query(
+    let updated = crate::list_write::query(
         "UPDATE conversations
          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
          WHERE id = ?4",
@@ -3847,7 +3847,7 @@ async fn insert_canonical_message_tx(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| DbError::Serialization(e.to_string()))?;
-    sqlx::query(
+    crate::list_write::query(
         "INSERT INTO messages (
             message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at,
             origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id
@@ -3873,7 +3873,7 @@ async fn insert_canonical_message_tx(
     .await
     .map_err(map_constraint)?;
     crate::message_attachments::insert(&mut tx.tx, &canonical_message_id.0, &content).await?;
-    sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+    crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
         .bind(created_at_dt.to_rfc3339())
         .bind(&turn.conversation.0)
         .execute(&mut *tx.tx)

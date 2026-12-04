@@ -535,3 +535,5 @@ Exact installed predecessor retention with same-transaction verified database re
 iOS does not delete local data on a not-found response: [346](346_ios-does-not-delete-on-a-not-found-response.md), implementing REQ-IOS-005.
 
 The product-conversation list stream sends the list as its first event, after subscribing: [355](355_list-stream-sends-the-list-first.md), implementing REQ-API-035, REQ-IOS-005 and REQ-CONV-001.
+
+Every write to a table the product-conversation list is read from runs through `phoenix_db::list_write`, enforced by an ast-grep rule, so the list stream re-sends the list when it changes: [356](356_list-writes-go-through-one-path.md), implementing REQ-API-035.

@@ -10,7 +10,6 @@
 //! REQ-BED-009: Sub-Agent Isolation
 
 mod agent_execution;
-pub(crate) mod aggregate_events;
 mod cancellation_inbox;
 use cancellation_inbox::AcknowledgedEventSender;
 pub use cancellation_inbox::ConversationEventSender;
@@ -786,7 +785,6 @@ pub struct RuntimeManager {
     /// it. Without inheritance the clients would sit on a dead channel until
     /// the axum keep-alive ping eventually expired or the user refreshed.
     evicted_broadcasters: RwLock<HashMap<String, SseBroadcaster>>,
-    aggregate_events: aggregate_events::AggregateBroadcaster,
     startup_obligated_conversations: RwLock<HashSet<String>>,
     /// Pending model-configuration evictions; each value records whether an
     /// admitted model switch occurred before runtime recreation.
@@ -2729,7 +2727,6 @@ impl RuntimeManager {
             remote_goal_apply_arrivals: AsyncMutex::new(HashMap::new()),
             steering_projection: ConversationMutexGates::default(),
             evicted_broadcasters: RwLock::new(HashMap::new()),
-            aggregate_events: aggregate_events::AggregateBroadcaster::new(SSE_BROADCAST_CAPACITY),
             startup_obligated_conversations: RwLock::new(HashSet::new()),
             evicted_model_upgrades: RwLock::new(HashMap::new()),
             spawn_tx,
@@ -8154,10 +8151,6 @@ impl RuntimeManager {
             .write()
             .await
             .remove(conversation_id)
-    }
-
-    pub fn subscribe_aggregate_events(&self) -> aggregate_events::AggregateSubscription {
-        self.aggregate_events.subscribe()
     }
 
     /// Determine the resume state for a conversation.

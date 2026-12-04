@@ -466,15 +466,21 @@ The `handoff_metadata` projection reads the summaries it returns and is exempt f
 ### REQ-API-035: Product Conversation List Stream
 
 WHEN a client connects to the product-conversation list stream
-THE SYSTEM SHALL subscribe the client to list changes before reading the list
-AND SHALL send the list as the first event, `product_conversations_snapshot`, in the shape the list read returns for the same `lifecycle` query
-AND SHALL stamp that event with the highest list-change sequence sent before the subscription
-AND SHALL then forward each list change with a strictly greater sequence
+THE SYSTEM SHALL send the list as the first event, `product_conversations_snapshot`, in the shape the list read returns for the same `lifecycle` query
+AND SHALL reflect in it every list write made before the client connected
 
-WHEN the client falls too far behind for the server to keep its undelivered changes
-THE SYSTEM SHALL close the stream, so that the reconnect sends the list again
+WHEN a write changes a table the list is read from
+THE SYSTEM SHALL, within a bounded settling time, send each connected client the list again as a `product_conversations_snapshot` event, if it differs from the last list sent to that client
+AND SHALL reflect in it every list write made before it was read
+
+THE SYSTEM SHALL stamp each list event with a sequence that grows from one event to the next on a connection
+
+THE SYSTEM SHALL run every write to a table the list is read from through one write path that records the change, and SHALL reject such a write elsewhere in production code at check time
+
+WHEN the list cannot be read for a connected client
+THE SYSTEM SHALL close that client's stream, so that the reconnect sends the list again
 
 WHEN the `lifecycle` query is not one the list read accepts
 THE SYSTEM SHALL refuse the stream as the list read refuses the request
 
-**Rationale:** A list read separate from the stream misses any change between the read and the subscription. Subscribing first means a change is either in the list or delivered after it, and the first event shows the client that the stream is open.
+**Rationale:** A list read separate from the stream misses any change between the read and the subscription, and a client that only reads the list again on a timer or a gesture shows a stale list in between. Sending the whole list on each change keeps clients free of per-change merge logic while the list is small. One write path, checked mechanically, keeps a new writer from silently leaving the list stale.

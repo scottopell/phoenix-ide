@@ -407,6 +407,68 @@ pub async fn list_product_conversations(
         .map(Json)
 }
 
+/// How long the list stream lets list writes accumulate before it reads the
+/// list again.
+const LIST_CHANGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The list, then the list again each time it may have changed and differs
+/// from the last one sent. `changes` must be subscribed before this is called.
+pub(crate) async fn list_snapshots(
+    state: AppState,
+    lifecycle: ListLifecycle,
+    mut changes: tokio::sync::watch::Receiver<u64>,
+) -> Result<
+    impl futures::Stream<Item = super::wire::ProductConversationsSnapshot> + Send + 'static,
+    AppError,
+> {
+    use futures::StreamExt as _;
+    let first = read_list_snapshot(&state, lifecycle, &mut changes).await?;
+    let sent = list_value(&first);
+    let later = futures::stream::unfold(
+        (state, changes, sent),
+        move |(state, mut changes, mut sent)| async move {
+            loop {
+                changes.changed().await.ok()?;
+                tokio::time::sleep(LIST_CHANGE_SETTLE).await;
+                let snapshot = match read_list_snapshot(&state, lifecycle, &mut changes).await {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            "list stream read failed; closing so the client reconnects"
+                        );
+                        return None;
+                    }
+                };
+                let value = list_value(&snapshot);
+                if value != sent {
+                    sent = value;
+                    return Some((snapshot, (state, changes, sent)));
+                }
+            }
+        },
+    );
+    Ok(futures::stream::once(std::future::ready(first)).chain(later))
+}
+
+fn list_value(snapshot: &super::wire::ProductConversationsSnapshot) -> serde_json::Value {
+    serde_json::to_value(&snapshot.list)
+        .expect("ProductConversationListResponse is always serializable")
+}
+
+async fn read_list_snapshot(
+    state: &AppState,
+    lifecycle: ListLifecycle,
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<super::wire::ProductConversationsSnapshot, AppError> {
+    let counted = *changes.borrow_and_update();
+    state.db.settle_list_writes().await.map_err(db_to_app)?;
+    Ok(super::wire::ProductConversationsSnapshot {
+        sequence_id: i64::try_from(counted).unwrap_or(i64::MAX),
+        list: read_product_conversation_list(state, lifecycle).await?,
+    })
+}
+
 pub(crate) async fn read_product_conversation_list(
     state: &AppState,
     lifecycle: ListLifecycle,
@@ -4164,5 +4226,289 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
+    }
+
+    type ListStream = std::pin::Pin<
+        Box<dyn futures::Stream<Item = super::super::wire::ProductConversationsSnapshot> + Send>,
+    >;
+
+    async fn open_list_stream(
+        state: &AppState,
+        lifecycle: ListLifecycle,
+    ) -> (super::super::wire::ProductConversationsSnapshot, ListStream) {
+        use futures::StreamExt as _;
+        let changes = crate::db::list_write::subscribe();
+        let mut stream: ListStream = Box::pin(
+            list_snapshots(state.clone(), lifecycle, changes)
+                .await
+                .unwrap(),
+        );
+        let first = stream.next().await.expect("first list");
+        (first, stream)
+    }
+
+    async fn next_list(
+        stream: &mut ListStream,
+    ) -> super::super::wire::ProductConversationsSnapshot {
+        use futures::StreamExt as _;
+        tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("a fresh list after the change")
+            .expect("the stream stays open")
+    }
+
+    fn list_row_json(
+        snapshot: &super::super::wire::ProductConversationsSnapshot,
+        conversation_id: &str,
+    ) -> Option<serde_json::Value> {
+        snapshot
+            .list
+            .product_conversations
+            .iter()
+            .find(|row| {
+                row.latest_transcript_row_id == conversation_id
+                    || row.canonical_root.transcript_row_id == conversation_id
+            })
+            .map(|row| serde_json::to_value(row).unwrap())
+    }
+
+    async fn list_stream_fixture(id: &str) -> (AppState, crate::db::Conversation) {
+        let state = make_test_state().await;
+        let conversation = state
+            .db
+            .create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        (state, conversation)
+    }
+
+    #[tokio::test]
+    async fn list_stream_first_list_reflects_writes_after_subscribe() {
+        use futures::StreamExt as _;
+        let (state, _) = list_stream_fixture("leaves-list").await;
+        let changes = crate::db::list_write::subscribe();
+        let floor = *changes.borrow();
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+             WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = 'leaves-list')",
+        )
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        state
+            .db
+            .create_conversation("created-later", "created-later", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let mut stream = Box::pin(
+            list_snapshots(state.clone(), ListLifecycle::Open, changes)
+                .await
+                .unwrap(),
+        );
+        let first = stream.next().await.unwrap();
+        assert!(
+            first.sequence_id > i64::try_from(floor).unwrap(),
+            "the creation was counted"
+        );
+        assert!(list_row_json(&first, "created-later").is_some());
+        assert!(list_row_json(&first, "leaves-list").is_none());
+        assert_eq!(first.list.history_count, 1);
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_create() {
+        let (state, _) = list_stream_fixture("existing").await;
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        assert!(list_row_json(&first, "new-one").is_none());
+        state
+            .db
+            .create_conversation("new-one", "new-one", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let next = next_list(&mut stream).await;
+        assert!(next.sequence_id > first.sequence_id);
+        assert!(list_row_json(&next, "new-one").is_some());
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_close() {
+        let (state, _) = list_stream_fixture("closing").await;
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        assert!(list_row_json(&first, "closing").is_some());
+        assert!(
+            close_product_conversation(State(state.clone()), Path("closing".to_string()))
+                .await
+                .unwrap()
+                .success
+        );
+        let next = next_list(&mut stream).await;
+        assert!(list_row_json(&next, "closing").is_none());
+        assert_eq!(next.list.history_count, 1);
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_rename() {
+        let (state, conversation) = list_stream_fixture("renamed").await;
+        let (_, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        let response = create_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!(
+                        "/api/product-conversations/{}/title",
+                        conversation.product_conversation_id.as_str()
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"A new title"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let next = next_list(&mut stream).await;
+        assert_eq!(
+            list_row_json(&next, "renamed").unwrap()["canonical_root"]["title"],
+            "A new title"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_read_state_change() {
+        let (state, conversation) = list_stream_fixture("marked").await;
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        assert_eq!(
+            list_row_json(&first, "marked").unwrap()["read_state"]["state"],
+            "read"
+        );
+        let response = create_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/product-conversations/{}/unread",
+                        conversation.product_conversation_id.as_str()
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let next = next_list(&mut stream).await;
+        assert_eq!(
+            list_row_json(&next, "marked").unwrap()["read_state"]["state"],
+            "unread"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_state_change() {
+        let (state, _) = list_stream_fixture("working").await;
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        state
+            .db
+            .update_conversation_state("working", &ConvState::LlmRequesting { attempt: 1 })
+            .await
+            .unwrap();
+        let next = next_list(&mut stream).await;
+        assert_ne!(
+            list_row_json(&next, "working").unwrap()["presentation"],
+            list_row_json(&first, "working").unwrap()["presentation"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_new_message() {
+        let (state, _) = list_stream_fixture("messaged").await;
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        state
+            .db
+            .add_message(
+                "messaged-agent",
+                "messaged",
+                &MessageContent::agent(vec![]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let next = next_list(&mut stream).await;
+        assert_ne!(
+            list_row_json(&next, "messaged"),
+            list_row_json(&first, "messaged")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_continuation() {
+        let (state, root) = list_stream_fixture("continued-root").await;
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        let successor =
+            create_completed_continuation(&state, &root, "list-boundary", "list-opening").await;
+        let mut next = next_list(&mut stream).await;
+        while list_row_json(&next, "continued-root").unwrap()["latest_transcript_row_id"]
+            != successor.id.as_str()
+        {
+            next = next_list(&mut stream).await;
+        }
+        assert_ne!(
+            list_row_json(&next, "continued-root"),
+            list_row_json(&first, "continued-root")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_coordinator_watch() {
+        let (state, conversation) = list_stream_fixture("watched").await;
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        assert_eq!(
+            list_row_json(&first, "watched").unwrap()["monitored"],
+            false
+        );
+        state
+            .db
+            .watch_product_conversation(&conversation.product_conversation_id)
+            .await
+            .unwrap();
+        let next = next_list(&mut stream).await;
+        assert_eq!(list_row_json(&next, "watched").unwrap()["monitored"], true);
+    }
+
+    #[tokio::test]
+    async fn list_stream_resends_after_pr_observation() {
+        let (state, _) = list_stream_fixture("with-pr").await;
+        let scope: String =
+            sqlx::query_scalar("SELECT work_scope_id FROM conversations WHERE id = 'with-pr'")
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        let scope = phoenix_core::work_scope::WorkScopeId::parse(scope).unwrap();
+        let (first, mut stream) = open_list_stream(&state, ListLifecycle::Open).await;
+        assert!(list_row_json(&first, "with-pr").unwrap()["cached_pr"].is_null());
+        state
+            .db
+            .upsert_work_scope_pr_observations(
+                &scope,
+                &[crate::db::WorkScopePrObservation {
+                    repo_owner: "acme".to_string(),
+                    repo_name: "repo".to_string(),
+                    pr_number: 7,
+                    title: "A pull request".to_string(),
+                    url: "https://example.test/acme/repo/7".to_string(),
+                    state: "OPEN".to_string(),
+                    draft: false,
+                    display_state: crate::api::PrDisplayState::Open,
+                    base: "main".to_string(),
+                    head: "feature".to_string(),
+                    github_updated_at: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let next = next_list(&mut stream).await;
+        assert_eq!(
+            list_row_json(&next, "with-pr").unwrap()["cached_pr"]["number"],
+            7
+        );
     }
 }

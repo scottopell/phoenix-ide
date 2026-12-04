@@ -132,7 +132,7 @@ impl Database {
         tx: &mut Transaction<'_, Sqlite>,
         scope_id: &WorkScopeId,
     ) -> DbResult<()> {
-        sqlx::query("UPDATE conversations SET work_scope_id = ?1 WHERE runtime_role = 'coordinator' AND work_scope_id IS NOT ?1")
+        crate::list_write::query("UPDATE conversations SET work_scope_id = ?1 WHERE runtime_role = 'coordinator' AND work_scope_id IS NOT ?1")
             .bind(scope_id.as_str()).execute(&mut **tx).await?;
         Ok(())
     }

@@ -52,7 +52,7 @@ pub(crate) async fn migrate_name_authority(tx: &mut Transaction<'_, Sqlite>) -> 
     sqlx::query("ALTER TABLE conversations ADD COLUMN name_revision INTEGER NOT NULL DEFAULT 0 CHECK (typeof(name_revision) = 'integer' AND name_revision >= 0)")
         .execute(&mut **tx)
         .await?;
-    sqlx::query(
+    crate::list_write::query(
         "UPDATE conversations AS root
          SET title = COALESCE(NULLIF(root.chain_name, ''), NULLIF(root.title, ''),
                               NULLIF(root.slug, ''), 'Conversation')
@@ -80,14 +80,14 @@ pub(crate) async fn migrate_name_authority(tx: &mut Transaction<'_, Sqlite>) -> 
     .await?;
     // NULL releases every migrating root's former slug before deterministic allocation.
     for (id, _) in &roots {
-        sqlx::query("UPDATE conversations SET slug = NULL WHERE id = ?1")
+        crate::list_write::query("UPDATE conversations SET slug = NULL WHERE id = ?1")
             .bind(id)
             .execute(&mut **tx)
             .await?;
     }
     for (id, name) in roots {
         let slug = allocate_slug_tx(tx, &name, &id).await?;
-        sqlx::query("UPDATE conversations SET slug = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET slug = ?1 WHERE id = ?2")
             .bind(slug)
             .bind(id)
             .execute(&mut **tx)

@@ -2531,7 +2531,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        crate::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
             .bind(&published_conversation_id)
             .execute(&mut *tx)
             .await?;
