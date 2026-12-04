@@ -6,6 +6,48 @@ Single-user password authentication and read-only share mode for Phoenix
 IDE. Prevents unauthorized mutations in shared workspace environments and
 enables real-time conversation sharing for pair programming and demos.
 
+## HTTP listener claim ladder
+
+The [listener threat model](threat-model.md) sets the target. Each rung is
+cumulative; evidence applies only to the recorded revision, artifact and
+profiles tested. A skip or an unresolved finding that contradicts the claim
+blocks promotion. Report the actual claim, not just the rung number.
+
+| Rung | Claim we can make | Evidence required |
+|---|---|---|
+| 0 — Mapped | The target, trust boundaries, and known gaps are documented. | Review the startup, router, browser, and proxy boundaries against the threat model; record source revision and unchecked assumptions. |
+| 1 — Authorization verified | This build enforces the listener's authority boundaries in the tested profiles. | Exact-build regressions for public exceptions, private read/write, owner and share SSE, WebSocket admission, scoped credential separation, and revocation on new admissions. Include negative and positive controls and an inventory tied to the assembled router. |
+| 2 — Public HTTPS candidate | The direct HTTPS profile meets the listener model in a disposable, production-like deployment. | Exercise the real listener, supported OS/launch paths and IPv4/IPv6 exposure, startup refusals, certificate validation, session handling, browser-origin isolation, and bounded unauthenticated load. Cover proxy and forwarding assumptions separately before claiming the proxy profile. Record any untested combinations. |
+| 3 — Public release qualified | This release is qualified for direct public HTTPS when deployed using its documented profile. | Independent review against the threat model and exact release artifact; no unresolved findings that violate the claimed goals; publish deployment prerequisites, residual risks, and evidence. Requalify affected claims when a boundary, supported deployment assumption, or artifact changes. |
+
+A particular deployment is not verified by a release-level claim. Confirm its
+actual artifact, reachable sockets, TLS, and ingress configuration separately.
+
+### Baseline at `2b5c22adb` — rung 0
+
+- **Authorization:** `auth_middleware` and `peer_auth_middleware` separate owner
+  and peer admission. `route_auth_inventory_exempts_only_allowlisted_owner_routes`
+  and the federation gate tests provide regression anchors, not exact-build
+  evidence for all HTTP, SSE, and WebSocket cases. The retired terminal
+  command suggester is not a listener capability.
+- **Browser:** Password mode does not grant cross-origin CORS access. The
+  reviewed terminal and browser-view upgrades do not explicitly validate
+  browser origin. Do not credit CORS as evidence of origin isolation.
+- **Transport and proxy:** The non-loopback password guard has a deliberate
+  override, and a password is not a TLS requirement. A proxy-terminated HTTP
+  backend does not cause `auth_login` to add `Secure` to the browser cookie.
+  Socket activation can supersede bind environment settings. No deployed
+  configuration was inspected for this baseline.
+- **Abuse and revocation:** The login throttle is present, but does not prove
+  connection resource bounds. `shared_sse_stream` checks the token at admission;
+  immediate disconnection of existing streams is not established here.
+
+**Next gate:** Turn the route inventory into an exact-build authorization
+record for a disposable instance. Record the artifact, configuration, and
+pass/fail for positively and negatively authorized HTTP, SSE, and WebSocket
+admissions. Keep browser-origin and public-profile startup verification as
+separate gates rather than inferring them from route classification.
+
 ## Status
 
 | Requirement | Title | Status | Notes |
