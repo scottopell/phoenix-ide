@@ -77,6 +77,28 @@ separate gates rather than inferring them from route classification.
 **Next (rung 2):** Verify the browser boundary and safe startup on a
 production-like listener. This loopback result is not a public-exposure claim.
 
+### Rung 2 evidence at `f3e44b52d` — partial
+
+- **Native TLS passed on macOS loopback**, using the same binary as rung 1.
+  Both IPv4 and IPv6 served verified HTTPS. The client rejected an untrusted
+  certificate and a name mismatch. Neither TLS socket served plaintext HTTP.
+  Manual TLS startup exited without leaving a listener when the key setting
+  was omitted or the configured certificate and key files were absent.
+- **Browser isolation is not established.** Source review found no explicit
+  browser-origin check on the terminal or browser-view WebSocket admission
+  paths. Session cookie attributes and CORS are not proof that the listener
+  enforces this boundary. No browser verification was run.
+- **Public startup and resource limits remain open.** Startup does not have
+  a distinct public profile that mandates both a password and TLS; the
+  loopback tests did not exercise an Internet-facing or socket-activated
+  deployment. Source review found no handshake timeout or concurrent
+  handshake cap in the native TLS accept loop. No load test was run.
+
+**Next change:** Define and enforce the expected browser origin for owner
+requests that can change state and for owner WebSocket upgrades. Add regression
+coverage that preserves same-origin sessions and non-browser clients. Treat
+startup policy and bounded connection admission as separate follow-ups.
+
 ## Status
 
 | Requirement | Title | Status | Notes |
