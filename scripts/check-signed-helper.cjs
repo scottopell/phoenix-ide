@@ -25,7 +25,7 @@ function request(port, pathname, body, cookie, timeout = 10000) {
       host: '127.0.0.1', port, path: pathname, method: body ? 'POST' : 'GET',
       headers: {
         ...(body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}),
-        ...(cookie ? { cookie } : {}),
+        ...(cookie ? { cookie, origin: `http://127.0.0.1:${port}` } : {}),
       },
     }, res => {
       let text = '';

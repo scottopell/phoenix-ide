@@ -476,6 +476,63 @@ fn is_exempt_path(path: &str) -> bool {
     false
 }
 
+fn single_header<'a>(headers: &'a header::HeaderMap, name: &'static str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn browser_origin_allowed(req: &Request<Body>, native_tls: bool, allow_native: bool) -> bool {
+    let headers = req.headers();
+    let origin = single_header(headers, "origin");
+    if headers.contains_key(header::ORIGIN)
+        && !origin.is_some_and(|value| {
+            reqwest::Url::parse(value).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == value
+            })
+        })
+    {
+        return false;
+    }
+
+    if headers.contains_key("sec-fetch-site") {
+        return match single_header(headers, "sec-fetch-site") {
+            Some("same-origin") => true,
+            Some("none") => {
+                origin.is_none()
+                    && single_header(headers, "sec-fetch-mode") == Some("navigate")
+                    && req.method() == axum::http::Method::GET
+                    && !headers.contains_key(header::UPGRADE)
+            }
+            _ => false,
+        };
+    }
+
+    let Some(origin) = origin else {
+        return allow_native;
+    };
+    let host = req
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| single_header(headers, "host"));
+    let Some(host) = host.and_then(|host| host.parse::<axum::http::uri::Authority>().ok()) else {
+        return false;
+    };
+    let scheme = if native_tls { "https" } else { "http" };
+    reqwest::Url::parse(&format!("{scheme}://{host}"))
+        .is_ok_and(|url| url.origin().ascii_serialization() == origin)
+}
+
+fn browser_origin_denied() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "Browser request origin not allowed" })),
+    )
+        .into_response()
+}
+
 /// Axum middleware that enforces password auth when `PHOENIX_PASSWORD` is set.
 pub async fn auth_middleware(
     State(state): State<AppState>,
@@ -488,14 +545,21 @@ pub async fn auth_middleware(
         return next.run(req).await;
     };
 
-    // Exempt paths don't require auth
+    let native_tls = state.deployment.tls.enabled;
     if is_exempt_path(req.uri().path()) {
+        if req.uri().path() == "/api/auth/login" && !browser_origin_allowed(&req, native_tls, true)
+        {
+            return browser_origin_denied();
+        }
         return next.run(req).await;
     }
 
     // Session cookie wins and is never throttled — a legitimate browser must
     // not be locked out by Bearer brute-force from the same peer IP.
     if cookie_is_valid(req.headers(), &state.sessions).await {
+        if !browser_origin_allowed(&req, native_tls, false) {
+            return browser_origin_denied();
+        }
         req.extensions_mut().insert(OwnerAuthenticated);
         return next.run(req).await;
     }
@@ -505,6 +569,9 @@ pub async fn auth_middleware(
     let key = throttle_key(req.headers(), peer_from_extensions(&req));
     match check_bearer_password(&req, password.expose(), &state.login_throttle, &key) {
         BearerCheck::Valid => {
+            if !browser_origin_allowed(&req, native_tls, true) {
+                return browser_origin_denied();
+            }
             req.extensions_mut().insert(OwnerAuthenticated);
             next.run(req).await
         }
@@ -682,6 +749,244 @@ pub async fn auth_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn owner_browser_boundary_is_applied_by_the_assembled_router() {
+        use tower::ServiceExt as _;
+
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let password = state.password.as_ref().unwrap().expose().to_owned();
+        let db = state.db.clone();
+        let conversation = db
+            .create_conversation("origin-test", "Origin fixture", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let app = crate::api::handlers::create_router(state);
+        let login_request = |site: &'static str| {
+            Request::post("/api/auth/login")
+                .header("sec-fetch-site", site)
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(
+                    "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(
+                    serde_json::json!({"password": password}).to_string(),
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(login_request("cross-site"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let login = app
+            .clone()
+            .oneshot(login_request("same-origin"))
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+
+        for (method, path, body, upgrade, admitted_status) in [
+            ("GET", "/api/conversations", "", false, StatusCode::OK),
+            (
+                "GET",
+                "/api/product-conversations/events",
+                "",
+                false,
+                StatusCode::OK,
+            ),
+            (
+                "PATCH",
+                "/api/product-conversations/origin-test/title",
+                r#"{"title":"Updated"}"#,
+                false,
+                StatusCode::OK,
+            ),
+            (
+                "GET",
+                "/api/terminal/global",
+                "",
+                true,
+                StatusCode::UPGRADE_REQUIRED,
+            ),
+            (
+                "GET",
+                "/api/conversations/origin-test/browser-view",
+                "",
+                true,
+                StatusCode::UPGRADE_REQUIRED,
+            ),
+        ] {
+            for (site, expected) in [
+                ("same-site", StatusCode::FORBIDDEN),
+                ("same-origin", admitted_status),
+            ] {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::COOKIE, cookie)
+                    .header("sec-fetch-site", site);
+                if upgrade {
+                    request = request
+                        .header(header::CONNECTION, "upgrade")
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::SEC_WEBSOCKET_VERSION, "13")
+                        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
+                }
+                if !body.is_empty() {
+                    request = request.header(header::CONTENT_TYPE, "application/json");
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected, "{site} {method} {path}");
+                if site == "same-origin" && path.ends_with("/events") {
+                    assert_eq!(
+                        response.headers()[header::CONTENT_TYPE],
+                        "text/event-stream"
+                    );
+                }
+            }
+        }
+
+        let conversation = db.get_conversation(&conversation.id).await.unwrap();
+        let share_path = format!("/share/c/{}", conversation.slug.as_deref().unwrap());
+        for (method, site, expected) in [
+            ("GET", "same-site", StatusCode::FORBIDDEN),
+            ("HEAD", "same-origin", StatusCode::METHOD_NOT_ALLOWED),
+            ("GET", "none", StatusCode::SEE_OTHER),
+        ] {
+            assert!(db
+                .get_share_token_by_conversation(&conversation.id)
+                .await
+                .unwrap()
+                .is_none());
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&share_path)
+                        .header(header::COOKIE, cookie)
+                        .header("sec-fetch-site", site)
+                        .header("sec-fetch-mode", "navigate")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{site} {method} {share_path}");
+        }
+        assert!(db
+            .get_share_token_by_conversation(&conversation.id)
+            .await
+            .unwrap()
+            .is_some());
+
+        for (name, value, expected) in [
+            ("sec-fetch-site", "same-origin", StatusCode::OK),
+            ("origin", "http://phoenix.test", StatusCode::OK),
+            ("origin", "https://phoenix.test", StatusCode::FORBIDDEN),
+            ("origin", "null", StatusCode::FORBIDDEN),
+            ("x-forwarded-host", "phoenix.test", StatusCode::FORBIDDEN),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/conversations")
+                        .header(header::HOST, "phoenix.test:80")
+                        .header(header::COOKIE, cookie)
+                        .header(name, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{name}: {value}");
+        }
+        let response = app
+            .oneshot(
+                Request::get("/api/conversations")
+                    .header(header::AUTHORIZATION, format!("Bearer {password}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn fetch_metadata_describes_browser_origin_even_when_proxy_rewrites_authority() {
+        let mut req = Request::get("/api/terminal/global")
+            .header(header::HOST, "127.0.0.1:8031")
+            .header(header::ORIGIN, "https://phoenix.test")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        assert!(browser_origin_allowed(&req, false, false));
+        req.headers_mut().append(
+            header::ORIGIN,
+            header::HeaderValue::from_static("https://phoenix.test"),
+        );
+        assert!(!browser_origin_allowed(&req, false, false));
+        req.headers_mut().insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("https://phoenix.test/not-an-origin"),
+        );
+        assert!(!browser_origin_allowed(&req, false, false));
+        req.headers_mut().insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("https://phoenix.test"),
+        );
+        req.headers_mut().remove("sec-fetch-site");
+        req.headers_mut().insert(
+            "x-forwarded-host",
+            header::HeaderValue::from_static("phoenix.test"),
+        );
+        req.headers_mut().insert(
+            "x-forwarded-proto",
+            header::HeaderValue::from_static("https"),
+        );
+        assert!(!browser_origin_allowed(&req, false, false));
+        req.headers_mut().insert(
+            header::HOST,
+            header::HeaderValue::from_static("phoenix.test:443"),
+        );
+        assert!(browser_origin_allowed(&req, true, false));
+    }
+
+    #[test]
+    fn direct_navigation_is_not_websocket_admission() {
+        let mut req = Request::get("/share/c/example")
+            .header("sec-fetch-site", "none")
+            .header("sec-fetch-mode", "navigate")
+            .body(Body::empty())
+            .unwrap();
+        assert!(browser_origin_allowed(&req, true, false));
+        req.headers_mut().insert(
+            header::UPGRADE,
+            header::HeaderValue::from_static("websocket"),
+        );
+        assert!(!browser_origin_allowed(&req, true, false));
+        req.headers_mut().append(
+            "sec-fetch-site",
+            header::HeaderValue::from_static("same-origin"),
+        );
+        assert!(!browser_origin_allowed(&req, true, false));
+    }
 
     #[test]
     fn constant_time_eq_works() {

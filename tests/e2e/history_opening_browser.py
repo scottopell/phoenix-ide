@@ -190,6 +190,9 @@ def authenticate_fixture(client, password):
     if response.status_code != 200 or not client.cookies:
         raise ValueError("owned fixture session login failed")
     require_status(True)
+    # This client reuses the browser session only against the owned fixture.
+    base = client.base_url
+    client.headers["Origin"] = str(base.copy_with(path="/", query=None, fragment=None)).rstrip("/")
 
 
 class AuthenticatedHarness:

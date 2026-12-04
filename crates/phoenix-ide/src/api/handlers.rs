@@ -693,7 +693,10 @@ pub(crate) fn create_router_with_inventory(
             post(super::codex_login::signout),
         )
         // Share mode (REQ-AUTH-004 through REQ-AUTH-008)
-        .route("/share/c/{slug}", get(create_or_redirect_share))
+        .route(
+            "/share/c/{slug}",
+            get(create_or_redirect_share).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
         .route("/s/{token}", get(serve_share_page))
         .route(
             "/api/share/{token}/conversation",
