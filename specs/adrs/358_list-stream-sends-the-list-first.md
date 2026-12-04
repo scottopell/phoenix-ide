@@ -1,4 +1,4 @@
-# ADR-355: The list stream sends the list first
+# ADR-358: The list stream sends the list first
 
 - **Status:** Accepted
 - **Date:** 2026-12-03
