@@ -19,11 +19,12 @@ use phoenix_llm::{LlmConfig, LlmService, ModelRegistry};
 use serde_json::json;
 
 const REPORT_TOOL: &str = "mcp__numbers__report_number";
-const GEMINI_MODELS: [&str; 4] = [
+const GEMINI_MODELS: [&str; 5] = [
     "google/gemini-4-neon",
     "google/gemini-4-hydrogen",
     "google/gemini-4-carbon",
     "google/gemini-4-argon",
+    "google/gemini-3.8-flash",
 ];
 
 fn frozen_catalog() -> Vec<ToolDefinition> {

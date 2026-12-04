@@ -31693,6 +31693,7 @@ mod work_subagent_cwd_guard_tests {
             "google/gemini-4-hydrogen",
             "google/gemini-4-carbon",
             "google/gemini-4-argon",
+            "google/gemini-3.8-flash",
         ] {
             let worktree = TempDir::new().expect("worktree tempdir");
             let (spawn_tx, mut spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(1);
