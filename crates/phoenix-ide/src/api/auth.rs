@@ -482,7 +482,24 @@ fn single_header<'a>(headers: &'a header::HeaderMap, name: &'static str) -> Opti
     values.next().is_none().then_some(value)
 }
 
-fn browser_origin_allowed(req: &Request<Body>, native_tls: bool, allow_native: bool) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum BrowserOrigin {
+    Allowed,
+    Missing,
+    Denied,
+}
+
+impl BrowserOrigin {
+    fn from_allowed(allowed: bool) -> Self {
+        if allowed {
+            Self::Allowed
+        } else {
+            Self::Denied
+        }
+    }
+}
+
+fn browser_origin(req: &Request<Body>, native_tls: bool) -> BrowserOrigin {
     let headers = req.headers();
     let origin = single_header(headers, "origin");
     if headers.contains_key(header::ORIGIN)
@@ -493,11 +510,11 @@ fn browser_origin_allowed(req: &Request<Body>, native_tls: bool, allow_native: b
             })
         })
     {
-        return false;
+        return BrowserOrigin::Denied;
     }
 
     if headers.contains_key("sec-fetch-site") {
-        return match single_header(headers, "sec-fetch-site") {
+        return BrowserOrigin::from_allowed(match single_header(headers, "sec-fetch-site") {
             Some("same-origin") => true,
             Some("none") => {
                 origin.is_none()
@@ -506,11 +523,11 @@ fn browser_origin_allowed(req: &Request<Body>, native_tls: bool, allow_native: b
                     && !headers.contains_key(header::UPGRADE)
             }
             _ => false,
-        };
+        });
     }
 
     let Some(origin) = origin else {
-        return allow_native;
+        return BrowserOrigin::Missing;
     };
     let host = req
         .uri()
@@ -518,11 +535,13 @@ fn browser_origin_allowed(req: &Request<Body>, native_tls: bool, allow_native: b
         .map(|authority| authority.as_str())
         .or_else(|| single_header(headers, "host"));
     let Some(host) = host.and_then(|host| host.parse::<axum::http::uri::Authority>().ok()) else {
-        return false;
+        return BrowserOrigin::Denied;
     };
     let scheme = if native_tls { "https" } else { "http" };
-    reqwest::Url::parse(&format!("{scheme}://{host}"))
-        .is_ok_and(|url| url.origin().ascii_serialization() == origin)
+    BrowserOrigin::from_allowed(
+        reqwest::Url::parse(&format!("{scheme}://{host}"))
+            .is_ok_and(|url| url.origin().ascii_serialization() == origin),
+    )
 }
 
 fn browser_origin_denied() -> Response {
@@ -547,21 +566,25 @@ pub async fn auth_middleware(
 
     let native_tls = state.deployment.tls.enabled;
     if is_exempt_path(req.uri().path()) {
-        if req.uri().path() == "/api/auth/login" && !browser_origin_allowed(&req, native_tls, true)
+        if req.uri().path() == "/api/auth/login"
+            && browser_origin(&req, native_tls) == BrowserOrigin::Denied
         {
             return browser_origin_denied();
         }
         return next.run(req).await;
     }
 
-    // Session cookie wins and is never throttled — a legitimate browser must
-    // not be locked out by Bearer brute-force from the same peer IP.
+    let origin = browser_origin(&req, native_tls);
+    // An admissible session is never throttled.
     if cookie_is_valid(req.headers(), &state.sessions).await {
-        if !browser_origin_allowed(&req, native_tls, false) {
-            return browser_origin_denied();
+        match origin {
+            BrowserOrigin::Allowed => {
+                req.extensions_mut().insert(OwnerAuthenticated);
+                return next.run(req).await;
+            }
+            BrowserOrigin::Missing if bearer_token(&req).is_some() => {}
+            BrowserOrigin::Missing | BrowserOrigin::Denied => return browser_origin_denied(),
         }
-        req.extensions_mut().insert(OwnerAuthenticated);
-        return next.run(req).await;
     }
 
     // Bearer-password validation is throttled per peer IP, sharing the single
@@ -569,7 +592,7 @@ pub async fn auth_middleware(
     let key = throttle_key(req.headers(), peer_from_extensions(&req));
     match check_bearer_password(&req, password.expose(), &state.login_throttle, &key) {
         BearerCheck::Valid => {
-            if !browser_origin_allowed(&req, native_tls, true) {
+            if origin == BrowserOrigin::Denied {
                 return browser_origin_denied();
             }
             req.extensions_mut().insert(OwnerAuthenticated);
@@ -916,6 +939,26 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected, "{name}: {value}");
         }
+        for (request, expected) in [
+            (Request::get("/api/conversations"), StatusCode::OK),
+            (
+                Request::get("/api/conversations").header("sec-fetch-site", "cross-site"),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    request
+                        .header(header::COOKIE, cookie)
+                        .header(header::AUTHORIZATION, format!("Bearer {password}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
         let response = app
             .oneshot(
                 Request::get("/api/conversations")
@@ -936,17 +979,17 @@ mod tests {
             .header("sec-fetch-site", "same-origin")
             .body(Body::empty())
             .unwrap();
-        assert!(browser_origin_allowed(&req, false, false));
+        assert_eq!(browser_origin(&req, false), BrowserOrigin::Allowed);
         req.headers_mut().append(
             header::ORIGIN,
             header::HeaderValue::from_static("https://phoenix.test"),
         );
-        assert!(!browser_origin_allowed(&req, false, false));
+        assert_eq!(browser_origin(&req, false), BrowserOrigin::Denied);
         req.headers_mut().insert(
             header::ORIGIN,
             header::HeaderValue::from_static("https://phoenix.test/not-an-origin"),
         );
-        assert!(!browser_origin_allowed(&req, false, false));
+        assert_eq!(browser_origin(&req, false), BrowserOrigin::Denied);
         req.headers_mut().insert(
             header::ORIGIN,
             header::HeaderValue::from_static("https://phoenix.test"),
@@ -960,12 +1003,12 @@ mod tests {
             "x-forwarded-proto",
             header::HeaderValue::from_static("https"),
         );
-        assert!(!browser_origin_allowed(&req, false, false));
+        assert_eq!(browser_origin(&req, false), BrowserOrigin::Denied);
         req.headers_mut().insert(
             header::HOST,
             header::HeaderValue::from_static("phoenix.test:443"),
         );
-        assert!(browser_origin_allowed(&req, true, false));
+        assert_eq!(browser_origin(&req, true), BrowserOrigin::Allowed);
     }
 
     #[test]
@@ -975,17 +1018,17 @@ mod tests {
             .header("sec-fetch-mode", "navigate")
             .body(Body::empty())
             .unwrap();
-        assert!(browser_origin_allowed(&req, true, false));
+        assert_eq!(browser_origin(&req, true), BrowserOrigin::Allowed);
         req.headers_mut().insert(
             header::UPGRADE,
             header::HeaderValue::from_static("websocket"),
         );
-        assert!(!browser_origin_allowed(&req, true, false));
+        assert_eq!(browser_origin(&req, true), BrowserOrigin::Denied);
         req.headers_mut().append(
             "sec-fetch-site",
             header::HeaderValue::from_static("same-origin"),
         );
-        assert!(!browser_origin_allowed(&req, true, false));
+        assert_eq!(browser_origin(&req, true), BrowserOrigin::Denied);
     }
 
     #[test]

@@ -71,7 +71,8 @@ function RouteFallback({ viewRef }: { viewRef?: ((root: HTMLDivElement | null) =
 type AuthState =
   | { status: 'checking' }
   | { status: 'authenticated' }
-  | { status: 'login_required' };
+  | { status: 'login_required' }
+  | { status: 'secure_context_required' };
 
 // Wrapper component to use hooks inside router context
 function AppRoutes() {
@@ -313,7 +314,9 @@ function App() {
     let cancelled = false;
     api.authStatus().then((result) => {
       if (cancelled) return;
-      if (result.auth_required && !result.authenticated) {
+      if (result.auth_required && window.isSecureContext === false) {
+        setAuthState({ status: 'secure_context_required' });
+      } else if (result.auth_required && !result.authenticated) {
         setAuthState({ status: 'login_required' });
       } else {
         setAuthState({ status: 'authenticated' });
@@ -332,6 +335,17 @@ function App() {
 
   if (authState.status === 'checking') {
     return <ThemeProvider>{null}</ThemeProvider>;
+  }
+
+  if (authState.status === 'secure_context_required') {
+    return (
+      <ThemeProvider>
+        <main style={{ padding: '1.5rem' }}>
+          <h1>Phoenix needs a secure connection</h1>
+          <p>Open Phoenix over HTTPS to sign in. For local development, use a loopback address such as localhost.</p>
+        </main>
+      </ThemeProvider>
+    );
   }
 
   if (authState.status === 'login_required') {

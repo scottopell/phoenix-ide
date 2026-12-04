@@ -344,6 +344,11 @@ certificate on startup. `PHOENIX_TLS=manual` serves the cert/key paths exactly a
 configured; this is what `./dev.py tls install` writes for remote production
 hosts. See [TLS.md](TLS.md) for the complete trust and deployment workflow.
 
+For password-protected browser access from another machine, use HTTPS.
+Plain HTTP browser login is for loopback development only: browsers may omit
+origin metadata on non-loopback HTTP. Explicit bearer API clients do not need
+browser metadata; use HTTPS before sending credentials over a network.
+
 ### Tools and runtime
 
 | Variable | Purpose | Default |

@@ -72,8 +72,11 @@ clients.
 
 ### REQ-AUTH-003: Login Flow
 
-WHEN an unauthenticated user navigates to any page
+WHEN an unauthenticated user opens the owner web app in a secure browser context
 THE SYSTEM SHALL display a single-field password prompt instead of the app
+
+WHEN the owner web app requires password authentication and the browser reports an insecure context
+THE SYSTEM SHALL explain that HTTPS or loopback development access is required instead of displaying a password prompt or opening the owner app.
 
 WHEN the user submits the correct password
 THE SYSTEM SHALL mint a session token, store it server-side, set it in a
