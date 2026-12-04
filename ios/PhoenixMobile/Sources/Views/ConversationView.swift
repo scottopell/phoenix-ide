@@ -292,6 +292,9 @@ struct ConversationTranscriptView: View {
         /// once that layout is done the offset is set from where the bubble was drawn. Set
         /// during the layout, the offset is put back by it.
         func showReplyEnd() {
+            #if DEBUG
+            ConversationTranscriptView.replyEndFollowsForTesting += 1
+            #endif
             show(.replyEnd)
             RunLoop.main.perform { [self] in
                 guard let view = bridge.view, let replyEnd, !bridge.isMovedByReader,
@@ -299,6 +302,9 @@ struct ConversationTranscriptView: View {
                 else { return }
                 let below = bridge.below(contentY: replyEnd)
                 guard abs(below) > 1 else { return }
+                #if DEBUG
+                ConversationTranscriptView.replyEndCorrectionsForTesting += 1
+                #endif
                 bridge.own { view.contentOffset.y += below }
             }
         }
@@ -329,6 +335,11 @@ struct ConversationTranscriptView: View {
     }
 
     private static let spacing: CGFloat = 10
+
+    #if DEBUG
+    static var replyEndFollowsForTesting = 0
+    static var replyEndCorrectionsForTesting = 0
+    #endif
     /// The "New messages" control's height with the space below it.
     private static let offerHeight: CGFloat = 52
 
