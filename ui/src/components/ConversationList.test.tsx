@@ -146,6 +146,7 @@ const makeProductConversation = (id: string, overrides: Partial<ProductConversat
   cached_pr: null,
   monitored: false,
   question_with_coordinator_since: null,
+  attention: null,
   ...overrides,
 });
 

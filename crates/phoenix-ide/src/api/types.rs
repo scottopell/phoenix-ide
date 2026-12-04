@@ -459,6 +459,20 @@ pub struct ProductConversationListRow {
     /// (RFC 3339). Set only while a monitored conversation waits on a question
     /// the watch reported; the Coordinator answers it or asks the user.
     pub question_with_coordinator_since: Option<String>,
+    /// What the latest transcript row waits on the user for, when it does.
+    pub attention: Option<ProductConversationAttentionView>,
+}
+
+/// The user input a conversation's latest transcript row waits for. Each
+/// kind is its own value, so a switch between two of them changes the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub enum ProductConversationAttentionView {
+    TaskApproval,
+    Question,
+    /// Its context is used up and no successor continues it.
+    ContextExhausted,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

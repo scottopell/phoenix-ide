@@ -112,7 +112,7 @@ describe('CommandPalette lifecycle availability', () => {
       canonical_root: { transcript_row_id: 'root-closed', slug: 'closed-chat', title: 'Finished work' },
       lifecycle: { state: 'history' }, latest_transcript_row_id: 'latest-closed', updated_at: '2026-01-01T00:00:00Z',
       presentation: { kind: 'state', display_name: 'Finished work', presentation_mode: 'idle' },
-      read_state: { state: 'read' }, cached_pr: null, monitored: false, question_with_coordinator_since: null,
+      read_state: { state: 'read' }, cached_pr: null, monitored: false, question_with_coordinator_since: null, attention: null,
     } as ProductConversationListRow;
     function PaletteWithList() {
       const { rows } = useProductConversationList();
@@ -304,6 +304,7 @@ describe('CommandPalette lifecycle availability', () => {
               cached_pr: null,
               monitored: false,
               question_with_coordinator_since: null,
+              attention: null,
             }]}
             activeConversation={latest}
           />
@@ -332,6 +333,7 @@ describe('CommandPalette lifecycle availability', () => {
               cached_pr: null,
               monitored: false,
               question_with_coordinator_since: null,
+              attention: null,
             }]}
             activeConversation={latest}
           />
@@ -366,6 +368,7 @@ describe('CommandPalette lifecycle availability', () => {
               cached_pr: null,
               monitored: false,
               question_with_coordinator_since: null,
+              attention: null,
             }]}
             activeConversation={latest}
           />
@@ -400,6 +403,7 @@ describe('CommandPalette lifecycle availability', () => {
               cached_pr: null,
               monitored: false,
               question_with_coordinator_since: null,
+              attention: null,
             }]}
             activeConversation={latest}
           />
@@ -432,6 +436,7 @@ describe('CommandPalette lifecycle availability', () => {
               cached_pr: null,
               monitored: false,
               question_with_coordinator_since: null,
+              attention: null,
             }]}
             activeConversation={active}
           />
@@ -464,6 +469,7 @@ describe('CommandPalette lifecycle availability', () => {
               cached_pr: null,
               monitored: false,
               question_with_coordinator_since: null,
+              attention: null,
             }]}
             activeConversation={latest}
           />
@@ -492,6 +498,7 @@ describe('CommandPalette lifecycle availability', () => {
               cached_pr: null,
               monitored: false,
               question_with_coordinator_since: null,
+              attention: null,
             }]}
             activeConversation={latest}
           />

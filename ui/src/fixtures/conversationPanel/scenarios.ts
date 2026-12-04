@@ -155,6 +155,7 @@ function productRow(conversation: Conversation): ProductConversationListRow {
       : { kind: 'state', display_name: conversation.task_title ?? conversation.slug, presentation_mode: conversation.presentation_mode ?? 'idle' },
     monitored: false,
     question_with_coordinator_since: null,
+    attention: null,
     read_state: unreadFixtureIds.get(conversation.id) ?? { state: 'read' },
     cached_pr: conversation.cached_pr
       ? { ...conversation.cached_pr, feedback_status: conversation.cached_pr.feedback_status ?? 'open' }
