@@ -532,7 +532,7 @@ fn browser_origin(req: &Request<Body>, native_tls: bool) -> BrowserOrigin {
     let host = req
         .uri()
         .authority()
-        .map(|authority| authority.as_str())
+        .map(axum::http::uri::Authority::as_str)
         .or_else(|| single_header(headers, "host"));
     let Some(host) = host.and_then(|host| host.parse::<axum::http::uri::Authority>().ok()) else {
         return BrowserOrigin::Denied;
