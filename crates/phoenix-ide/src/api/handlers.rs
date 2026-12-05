@@ -1268,6 +1268,17 @@ async fn ensure_coordinator(
         .get_or_create_coordinator(Some(&state.llm_registry.default_model_id()), llm_language)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    let default_plan = conversation
+        .model
+        .as_deref()
+        .and_then(|model| state.llm_registry.default_plan_for(model));
+    if let Some(plan) = default_plan {
+        state
+            .db
+            .pin_conversation_access_plan_if_unset(&conversation.id, plan.as_str())
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+    }
     Ok(Json(ConversationResponse {
         conversation: conversation_to_json(&state, &conversation, None).await,
     }))
