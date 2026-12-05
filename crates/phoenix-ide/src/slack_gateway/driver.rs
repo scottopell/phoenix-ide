@@ -1291,7 +1291,7 @@ mod tests {
                         .find(|r| r.request_id == request.request_id)
                         .unwrap();
                     if !current.admitted {
-                        admit(&state, &c, &current).await.unwrap();
+                        Box::pin(admit(&state, &c, &current)).await.unwrap();
                     }
                     let count: i64 = sqlx::query_scalar(
                         "SELECT COUNT(*) FROM slack_gateway_return_coverage WHERE request_id=?1",
