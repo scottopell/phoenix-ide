@@ -12,6 +12,7 @@ import { svgArtifactFromResult, type SvgArtifact } from './svgArtifact';
 import type { BashToolProgress } from '../generated/sse';
 import { safePrefix } from '../utils/textBounds';
 import { bashResultLineTexts } from './bashResultLines';
+import { bashOperation } from './toolInputDisplay';
 
 export interface ToolStripItem {
   svgArtifact?: SvgArtifact | null;
@@ -346,7 +347,8 @@ export function deriveToolStripItems(
     const result = toolId ? toolResultsByUseId.get(toolId) : undefined;
     const resultContent = result?.content as ToolResultContent | undefined;
     const isError = !!(resultContent?.is_error || resultContent?.error);
-    const input = (block.input || {}) as Record<string, unknown>;
+    const rawInput = (block.input || {}) as Record<string, unknown>;
+    const input = name === 'bash' ? bashOperation(rawInput) ?? rawInput : rawInput;
     const bashCompact = name === 'bash'
       ? summarizeBashCompactCard(input, result, liveBashProgress[toolId]?.progress, block.display)
       : { commandIdentity: null, finalStatus: null, outputTail: null };

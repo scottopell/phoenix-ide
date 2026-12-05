@@ -474,9 +474,18 @@ pub fn compute_bash_display_data(blocks: &[ContentBlock], cwd: &Path) -> Option<
     for block in blocks {
         if let ContentBlock::ToolUse { id, name, input } = block {
             if name == "bash" {
+                let display_input = if input.get("request").is_some() {
+                    phoenix_core::domain::bash_types::BashInvocation::from_with_work_scope_target(
+                        input.clone(),
+                    )
+                    .map(|invocation| invocation.to_context_tool_value())
+                    .unwrap_or_else(|_| input.clone())
+                } else {
+                    input.clone()
+                };
                 let display = serde_json::from_value::<
                     phoenix_core::domain::bash_types::BashToolInput,
-                >(input.clone())
+                >(display_input)
                 .ok()
                 .and_then(|input| bash_input_display(&input, &cwd_str))
                 .or_else(|| legacy_bash_input_display(input, &cwd_str));
@@ -545,6 +554,19 @@ mod tests {
             input: serde_json::json!({ "command": "cd /repo && cargo test" }),
         }];
 
+        let display = compute_bash_display_data(&blocks, Path::new("/repo")).unwrap();
+        assert_eq!(display["bash"][0]["display"], "cargo test");
+    }
+
+    #[test]
+    fn scoped_bash_envelope_uses_the_existing_display_projection() {
+        let blocks = [ContentBlock::ToolUse {
+            id: "tool-1".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"request": {
+                "op": "run", "cmd": "cd /repo && cargo test", "work_scope_id": "scope"
+            }}),
+        }];
         let display = compute_bash_display_data(&blocks, Path::new("/repo")).unwrap();
         assert_eq!(display["bash"][0]["display"], "cargo test");
     }

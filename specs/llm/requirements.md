@@ -407,6 +407,10 @@ AND SHALL admit Codex routes only when their account identity is known
 AND SHALL retain complete Responses tool-round output envelopes, including returned assistant phase, until exchange settlement
 AND SHALL keep provider-specific controls and private data outside portable public messages
 
+WHEN a first-party Responses request declares Coordinator Bash or watch listing
+THE SYSTEM SHALL publish a strict-compatible object schema with closed operation variants nested under `request`
+AND SHALL enforce the selected WorkScope and saved peer through the normal execution admission rules.
+
 WHEN a provider switch settles or authoritatively abandons an exchange
 THE SYSTEM SHALL atomically retire its native continuation context with the selected-model settings
 AND SHALL preserve conversation tool policy and public history

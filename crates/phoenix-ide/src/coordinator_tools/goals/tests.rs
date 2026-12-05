@@ -1521,12 +1521,19 @@ async fn production_coordinator_registry_has_exact_instance_selector_contract() 
     assert_eq!(list.input_schema["required"], json!(["request"]));
     assert!(list.input_schema["properties"].get("instance").is_none());
     assert!(list.input_schema["properties"].get("after").is_none());
-    let branches = list.input_schema["properties"]["request"]["oneOf"]
+    let branches = list.input_schema["properties"]["request"]["anyOf"]
         .as_array()
         .unwrap();
-    assert_eq!(branches[0]["properties"], json!({"op":{"const":"local"}}));
+    assert_eq!(
+        branches[0]["properties"],
+        json!({"op":{"type":"string","enum":["local"]}})
+    );
     assert_eq!(branches[0]["additionalProperties"], false);
-    assert_eq!(branches[1]["required"], json!(["op", "instance"]));
+    let remote_fields = branches[1]["required"].as_array().unwrap();
+    assert_eq!(remote_fields.len(), 3);
+    for field in ["op", "instance", "after"] {
+        assert!(remote_fields.contains(&json!(field)));
+    }
     for name in ["read_automatic_continuation", "set_automatic_continuation"] {
         let definition = definitions
             .iter()
