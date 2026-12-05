@@ -2802,7 +2802,7 @@ mod tests {
         let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
         let id = state
             .db
-            .get_or_create_coordinator(None, Default::default())
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
             .await
             .unwrap()
             .id;
