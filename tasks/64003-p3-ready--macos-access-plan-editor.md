@@ -1,0 +1,1 @@
+Phoenix.app edits only the legacy `[llm]` table. Add an editor for `[access.<name>]` plans and `[routing]` (auth kind, endpoints, headers, names, filters, caps), validated with the bundled `--validate-user-config`, so macOS users can configure access plans without hand-editing `config.toml`. See ADR-362 and docs/agents-config.md.
