@@ -10,7 +10,7 @@ use phoenix_core::domain::tool_discovery::{
 
 use super::{
     InputMessageContent, InputMessagePart, InputMessageRole, LlmError, ModelSpec,
-    NativeToolSearchExecution, NonStrictFunctionSchema, ResponsesApiInputItem, ResponsesApiTool,
+    NativeToolSearchExecution, ResponsesApiInputItem, ResponsesApiTool,
 };
 
 #[cfg(test)]
@@ -69,24 +69,16 @@ pub(super) fn validate_mode(
     Ok(())
 }
 
-fn function(
-    tool: &ToolDefinition,
-    defer: bool,
-    strict: Option<NonStrictFunctionSchema>,
-) -> ResponsesApiTool {
+fn function(tool: &ToolDefinition, defer: bool) -> ResponsesApiTool {
     ResponsesApiTool::Function {
         name: tool.name.clone(),
         description: tool.description.clone(),
         parameters: tool.input_schema.clone(),
-        strict,
         defer_loading: (defer && tool.defer_loading).then_some(true),
     }
 }
 
-pub(super) fn request_tools(
-    request: &LlmRequest,
-    strict: Option<NonStrictFunctionSchema>,
-) -> Option<Vec<ResponsesApiTool>> {
+pub(super) fn request_tools(request: &LlmRequest) -> Option<Vec<ResponsesApiTool>> {
     let availability = &request.tool_availability;
     let mode = availability.discovery_mode();
     let mut tools: Vec<_> = availability
@@ -101,7 +93,7 @@ pub(super) fn request_tools(
                 true
             }
         })
-        .map(|tool| function(tool, mode == ToolDiscoveryMode::OpenAiHosted, strict))
+        .map(|tool| function(tool, mode == ToolDiscoveryMode::OpenAiHosted))
         .collect();
     match mode {
         ToolDiscoveryMode::OpenAiHosted
@@ -184,7 +176,7 @@ pub(super) fn translate_result(
         tools: result
             .tools
             .iter()
-            .map(|tool| function(tool, true, Some(NonStrictFunctionSchema)))
+            .map(|tool| function(tool, true))
             .collect(),
     }];
     if is_error {

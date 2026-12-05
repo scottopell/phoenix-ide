@@ -763,8 +763,7 @@ mod codex_request_shape {
                 "input": [
                     {"type":"additional_tools","role":"developer","tools":[{
                         "type":"function","name":"bash","description":"Run a command",
-                        "parameters":{"type":"object","properties":{"cmd":{"type":"string"}}},
-                        "strict":false
+                        "parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}
                     }]},
                     {"type":"message","role":"developer","content":[{"type":"input_text","text":"be exact"}]},
                     {"type":"message","role":"user","content":"first turn"}

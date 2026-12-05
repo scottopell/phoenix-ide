@@ -314,12 +314,6 @@ contract ResponsesToolContinuation {
         -- name alone. Settled native history uses canonical search items.
         -- These obligations are refined in tool-discovery.allium.
 
-    @invariant PhoenixFunctionSchemasUseExplicitNonStrictMode
-        -- REQ-LLM-004i: First-party Responses and Codex requests send authentic
-        -- Phoenix function parameters with strict: false. This applies to
-        -- top-level tools, Responses Lite additional_tools, and client-side
-        -- tool_search_output. Execution admission uses the authentic schema.
-
     @invariant ReasoningItemsContinuePrivately
         -- For reasoning models, reasoning items returned with function calls
         -- are passed back with the function outputs. Preserve the opaque items

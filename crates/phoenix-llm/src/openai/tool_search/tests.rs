@@ -1,7 +1,6 @@
 use super::*;
 use phoenix_core::domain::tool_availability::ToolAvailability;
 use phoenix_core::domain::tool_discovery::{tool_search_definition, ToolDiscoveryResult};
-use proptest::prelude::*;
 use serde_json::json;
 
 fn deferred() -> ToolDefinition {
@@ -83,7 +82,7 @@ fn hosted_and_codex_lite_place_native_search_in_their_own_wire_surfaces() {
     assert_eq!(
         wire["tools"],
         json!([
-            {"type":"function","name":"lookup_issue","description":"Find the requested issue","parameters":deferred().input_schema,"strict":false,"defer_loading":true},
+            {"type":"function","name":"lookup_issue","description":"Find the requested issue","parameters":deferred().input_schema,"defer_loading":true},
             {"type":"tool_search","execution":"server"}
         ])
     );
@@ -191,101 +190,6 @@ fn discovered_request() -> LlmRequest {
 }
 
 #[test]
-fn sol_eager_codex_preserves_coordinator_bash_conditions_without_strict_compilation() {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "op": {"enum": ["run", "peek", "wait", "kill"]},
-            "work_scope_id": {"type": "string", "minLength": 1},
-            "cmd": {"type": "string"},
-            "handle": {"type": "string"}
-        },
-        "required": ["op"],
-        "if": {"properties": {"op": {"const": "run"}}, "required": ["op"]},
-        "then": {"required": ["cmd", "work_scope_id"]},
-        "else": {"required": ["handle"], "not": {"required": ["work_scope_id"]}}
-    });
-    let mut request = request(ToolDiscoveryMode::Eager);
-    request.tool_availability = ToolAvailability::all(vec![ToolDefinition {
-        name: "bash".into(),
-        description: "Run in an explicit WorkScope or manage a Bash handle".into(),
-        input_schema: schema.clone(),
-        defer_loading: false,
-    }]);
-
-    let wire = serde_json::to_value(super::super::translate_to_backend_request(
-        "gpt-6.2-sol",
-        &request,
-        true,
-        true,
-    ))
-    .unwrap();
-    let declaration = &wire["input"][0]["tools"][0];
-    assert_eq!(wire["input"][0]["type"], "additional_tools");
-    assert_eq!(declaration["name"], "bash");
-    assert_eq!(declaration["parameters"], schema);
-    assert_eq!(declaration["strict"], false);
-}
-
-fn schema_fragment() -> impl Strategy<Value = Value> {
-    prop_oneof![
-        Just(json!({"type":"string"})),
-        any::<i16>().prop_map(|min| json!({"type":"integer","minimum":min})),
-        "[a-z]{1,12}".prop_map(|value| json!({"const":value})),
-    ]
-    .prop_recursive(4, 24, 3, |inner| {
-        prop_oneof![
-            inner
-                .clone()
-                .prop_map(|items| json!({"type":"array","items":items})),
-            proptest::collection::vec(inner.clone(), 1..4)
-                .prop_map(|choices| json!({"anyOf":choices})),
-            (inner.clone(), inner.clone(), inner).prop_map(|(when, then, otherwise)| {
-                json!({"if":when,"then":then,"else":otherwise})
-            }),
-        ]
-    })
-}
-
-proptest! {
-    #[test]
-    fn responses_function_wire_preserves_schemas_across_routes(field in schema_fragment()) {
-        let schema = json!({"type":"object","properties":{"subject":field}});
-        let tool = ToolDefinition { input_schema: schema.clone(), ..deferred() };
-        let mut eager = request(ToolDiscoveryMode::Eager);
-        eager.tool_availability = ToolAvailability::all(vec![tool.clone()]);
-        for (model, codex, official, pointer, expected_strict) in [
-            ("gpt-6.2-sol", true, true, "/input/0/tools/0", Some(json!(false))),
-            ("gpt-5.5", true, true, "/tools/0", Some(json!(false))),
-            ("gpt-6.2-sol", false, true, "/tools/0", Some(json!(false))),
-            ("gpt-6.2-sol", false, false, "/tools/0", None),
-        ] {
-            let wire = serde_json::to_value(super::super::translate_to_backend_request(
-                model, &eager, codex, official,
-            )).unwrap();
-            let declaration = wire.pointer(pointer).unwrap();
-            prop_assert_eq!(&declaration["parameters"], &schema);
-            prop_assert_eq!(declaration.get("strict"), expected_strict.as_ref());
-        }
-
-        let mut discovered = discovered_request();
-        let mut result = discovered.tool_availability.discovery_results()[0].clone();
-        result.tools = vec![tool.clone()];
-        discovered.tool_availability = ToolAvailability::all(vec![tool_search_definition(), tool])
-            .with_discovery(ToolDiscoveryMode::OpenAiClient, vec![result])
-            .unwrap();
-        let wire = serde_json::to_value(super::super::translate_to_backend_request(
-            "gpt-6.2-sol", &discovered, true, true,
-        )).unwrap();
-        let output = wire["input"].as_array().unwrap().iter()
-            .find(|item| item["type"] == "tool_search_output").unwrap();
-        let declaration = &output["tools"][0];
-        prop_assert_eq!(&declaration["parameters"], &schema);
-        prop_assert_eq!(declaration.get("strict"), Some(&json!(false)));
-    }
-}
-
-#[test]
 #[allow(clippy::too_many_lines)]
 fn nested_request_union_is_preserved_in_hosted_and_codex_discovery_declarations() {
     // Local wire regression only: this does not establish external provider acceptance.
@@ -387,7 +291,7 @@ fn nested_request_union_is_preserved_in_hosted_and_codex_discovery_declarations(
             declaration,
             &json!({
                 "type":"function", "name":tool.name, "description":tool.description,
-                "parameters":schema, "strict":false, "defer_loading":true
+                "parameters":schema, "defer_loading":true
             }),
             "codex={codex}"
         );
@@ -1034,7 +938,7 @@ async fn codex_websocket_native_search_continues_with_only_authenticated_result_
     assert_eq!(
         requests[1]["input"],
         json!([{"type":"tool_search_output","call_id":"search-call","execution":"client","status":"completed","tools":[{
-            "type":"function","name":"lookup_issue","description":deferred().description,"parameters":deferred().input_schema,"strict":false,"defer_loading":true
+            "type":"function","name":"lookup_issue","description":deferred().description,"parameters":deferred().input_schema,"defer_loading":true
         }]}])
     );
     assert_eq!(requests[2]["previous_response_id"], "r-function");
