@@ -15354,7 +15354,7 @@ mod dispatch_context_budget_tests {
         let storage = Arc::new(InMemoryStorage::new());
         let llm = Arc::new(MockLlmClient::new("test-model"));
         let playbook = playbook_fixture(&temp, &storage);
-        std::fs::write(playbook, "exclusive playbook sentinel").unwrap();
+        std::fs::write(&playbook, "exclusive playbook sentinel").unwrap();
         let mut coordinator = authority_runtime(
             "ember",
             temp.path(),
@@ -15408,6 +15408,22 @@ mod dispatch_context_budget_tests {
             );
             assert!(worker.coordinator_playbook.is_none());
         }
+        std::fs::write(playbook, "changed since preview").unwrap();
+        storage
+            .add_message(
+                "preview-live",
+                "ember",
+                &MessageContent::user("work"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        dispatch_authority_request(&mut coordinator, &llm).await;
+        let calls = llm.recorded_requests();
+        let system = &calls.last().unwrap().system[0].text;
+        assert!(system.contains("> changed since preview"));
+        assert!(!system.contains("exclusive playbook sentinel"));
     }
 
     #[cfg(unix)]
@@ -15462,10 +15478,18 @@ mod dispatch_context_budget_tests {
         let storage = Arc::new(InMemoryStorage::new());
         let llm = Arc::new(MockLlmClient::new("test-model"));
         let playbook = playbook_fixture(&temp, &storage);
+        let mut predecessor = playbook_successor("predecessor", &temp, &storage, &llm).await;
+        std::fs::write(&playbook, "predecessor playbook").unwrap();
+        dispatch_authority_request(&mut predecessor, &llm).await;
+        assert!(predecessor
+            .prepare_successor_overhead()
+            .await
+            .unwrap()
+            .0
+            .contains("> predecessor playbook"));
         for (id, text, rejected) in [
-            ("first", Some("first playbook"), "second playbook"),
-            ("second", Some("second playbook"), "first playbook"),
-            ("deleted", None, "second playbook"),
+            ("changed", Some("current playbook"), "predecessor playbook"),
+            ("deleted", None, "current playbook"),
         ] {
             if let Some(text) = text {
                 std::fs::write(&playbook, text).unwrap();
