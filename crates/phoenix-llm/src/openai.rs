@@ -2047,7 +2047,9 @@ fn translate_to_responses_request_for_model(
         }
     }
 
-    let tools = tool_search::request_tools(request);
+    let non_strict =
+        (official_openai_route || use_codex_backend).then_some(NonStrictFunctionSchema);
+    let tools = tool_search::request_tools(request, non_strict);
 
     let explicit_cache_supported =
         !use_codex_backend && official_openai_route && supports_explicit_prompt_cache(spec);
@@ -3205,6 +3207,8 @@ pub(crate) enum ResponsesApiTool {
         description: String,
         parameters: serde_json::Value,
         #[serde(skip_serializing_if = "Option::is_none")]
+        strict: Option<NonStrictFunctionSchema>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         defer_loading: Option<bool>,
     },
     #[serde(rename = "tool_search")]
@@ -3212,6 +3216,17 @@ pub(crate) enum ResponsesApiTool {
         #[serde(flatten)]
         execution: NativeToolSearchExecution,
     },
+}
+
+// REQ-LLM-004i: Phoenix declares general JSON Schema and owns tool admission.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(into = "bool")]
+pub(crate) struct NonStrictFunctionSchema;
+
+impl From<NonStrictFunctionSchema> for bool {
+    fn from(_: NonStrictFunctionSchema) -> Self {
+        false
+    }
 }
 
 #[derive(Debug, Serialize)]
