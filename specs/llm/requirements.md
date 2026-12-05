@@ -407,6 +407,10 @@ AND SHALL admit Codex routes only when their account identity is known
 AND SHALL retain complete Responses tool-round output envelopes, including returned assistant phase, until exchange settlement
 AND SHALL keep provider-specific controls and private data outside portable public messages
 
+WHEN preparing a first-party OpenAI Responses or Codex request
+THE SYSTEM SHALL send the authentic parameters of every Phoenix function declaration with an explicit non-strict schema mode, including eager and native client-discovered declarations
+AND SHALL keep execution admission independent of provider schema enforcement.
+
 WHEN a provider switch settles or authoritatively abandons an exchange
 THE SYSTEM SHALL atomically retire its native continuation context with the selected-model settings
 AND SHALL preserve conversation tool policy and public history
