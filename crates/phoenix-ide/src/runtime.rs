@@ -7319,14 +7319,6 @@ impl RuntimeManager {
         event_rx
     }
 
-    /// Evict an active runtime so it gets recreated with fresh config on next access.
-    /// Used after model upgrades to pick up the new model and context window.
-    ///
-    /// The old broadcaster is preserved in `evicted_broadcasters` so the new
-    /// runtime can inherit it — existing SSE clients remain subscribed to the
-    /// same channel without needing to reconnect. A `Shutdown` event is sent
-    /// to the old runtime so it exits cleanly and releases its broadcaster
-    /// clone, completing the hand-off.
     /// Plan an unpinned conversation takes when pinned: its continuation
     /// predecessor's plan, else the first registered route for the model.
     pub(crate) async fn unpinned_access_plan_choice(
@@ -7346,6 +7338,14 @@ impl RuntimeManager {
         }))
     }
 
+    /// Evict an active runtime so it gets recreated with fresh config on next access.
+    /// Used after model upgrades to pick up the new model and context window.
+    ///
+    /// The old broadcaster is preserved in `evicted_broadcasters` so the new
+    /// runtime can inherit it — existing SSE clients remain subscribed to the
+    /// same channel without needing to reconnect. A `Shutdown` event is sent
+    /// to the old runtime so it exits cleanly and releases its broadcaster
+    /// clone, completing the hand-off.
     pub async fn evict_runtime(&self, conversation_id: &str, reason: EvictionReason) {
         let old = {
             let mut runtimes = self.runtimes.write().await;

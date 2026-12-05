@@ -67,8 +67,8 @@ export function findModel(models: ModelsResponse | null | undefined, id: string 
 /**
  * Helper plan a credential panel should run. With one helper plan the server
  * picks it, so nothing is named. With several, prefer `preferred` (e.g. the
- * conversation's pinned plan) when it is a helper plan, then the first plan
- * needing sign-in, then the first helper plan.
+ * conversation's pinned plan) when it needs sign-in, then the first plan
+ * needing sign-in, then `preferred`, then the first helper plan.
  */
 export function helperPlanToRun(
   accessPlans: readonly AccessPlanInfo[] | null | undefined,
@@ -76,9 +76,9 @@ export function helperPlanToRun(
 ): string | undefined {
   const helpers = (accessPlans ?? []).filter((plan) => plan.auth_kind === 'helper');
   if (helpers.length <= 1) return undefined;
-  if (preferred && helpers.some((plan) => plan.name === preferred)) return preferred;
-  const needsSignIn = helpers.find(
-    (plan) => plan.credential_status !== 'valid' && plan.credential_status !== 'not_configured',
-  );
-  return (needsSignIn ?? helpers[0])?.name;
+  const needsSignIn = (plan: AccessPlanInfo) =>
+    plan.credential_status !== 'valid' && plan.credential_status !== 'not_configured';
+  const pinned = helpers.find((plan) => plan.name === preferred);
+  if (pinned && needsSignIn(pinned)) return pinned.name;
+  return (helpers.find(needsSignIn) ?? pinned ?? helpers[0])?.name;
 }

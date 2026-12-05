@@ -2433,6 +2433,7 @@ impl ModelRegistry {
                 .as_ref()
                 .and_then(|id| AccountBoundCodexCredential::new(Arc::clone(cred), id.clone()))
         });
+        let codex_bound = bound_cred.is_some();
         if cred_with_account.is_some() && bound_cred.is_none() {
             tracing::warn!("Codex account ID is unavailable; withholding account-scoped models");
         }
@@ -2511,22 +2512,18 @@ impl ModelRegistry {
                     .unavailable_plans
                     .write()
                     .expect("unavailable lock poisoned");
-                match cred_with_account {
-                    None => {
-                        unavailable.insert(
-                            codex_plan.clone(),
-                            "no Codex/ChatGPT credential is loaded".to_owned(),
-                        );
-                    }
-                    Some((_, None)) => {
-                        unavailable.insert(
-                            codex_plan.clone(),
-                            "Codex account ID is unavailable".to_owned(),
-                        );
-                    }
-                    Some((_, Some(_))) => {
-                        unavailable.remove(&codex_plan);
-                    }
+                if codex_bound {
+                    unavailable.remove(&codex_plan);
+                } else if cred_with_account.is_some() {
+                    unavailable.insert(
+                        codex_plan.clone(),
+                        "Codex account ID is unavailable".to_owned(),
+                    );
+                } else {
+                    unavailable.insert(
+                        codex_plan.clone(),
+                        "no Codex/ChatGPT credential is loaded".to_owned(),
+                    );
                 }
             }
 

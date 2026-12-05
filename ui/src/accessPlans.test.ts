@@ -58,10 +58,12 @@ describe('helperPlanToRun', () => {
     expect(helperPlanToRun([helper('gw', 'required')], 'gw')).toBeUndefined();
   });
 
-  it('prefers the pinned plan, then the plan needing sign-in', () => {
+  it('prefers a pinned plan that needs sign-in, then any plan that does', () => {
     const plans = [helper('a', 'valid'), helper('b', 'required')];
-    expect(helperPlanToRun(plans, 'a')).toBe('a');
+    expect(helperPlanToRun(plans, 'a')).toBe('b');
     expect(helperPlanToRun(plans, 'codex')).toBe('b');
     expect(helperPlanToRun(plans)).toBe('b');
+    expect(helperPlanToRun([helper('a', 'failed'), helper('b', 'required')], 'b')).toBe('b');
+    expect(helperPlanToRun([helper('a', 'valid'), helper('b', 'valid')], 'b')).toBe('b');
   });
 });
