@@ -69,6 +69,19 @@ fn conversation_route(
         .then_some(route)
 }
 
+/// The pinned route's limits, when the route resolves now. A route that was
+/// unavailable when the runtime was built may serve later (e.g. after sign-in).
+fn route_limits(registry: &ModelRegistry, context: &ConvContext) -> Option<(usize, usize)> {
+    let route = conversation_route(registry, context)?;
+    let window = registry.context_window_for_route(&route)?;
+    let output = registry
+        .output_token_limit_for_route(&route)
+        .map_or(usize::MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        });
+    Some((window, output))
+}
+
 #[cfg(test)]
 mod concurrent_tools_tests;
 mod continuation;
@@ -9782,6 +9795,10 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = std::time::Instant::now();
+        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
+            self.context.context_window = window;
+            self.context.output_budget = output;
+        }
         if self.conversation_is_in_history().await {
             return Ok(Some(Event::UserCancel {
                 reason: Some("conversation_in_history".to_string()),
@@ -12028,6 +12045,10 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = std::time::Instant::now();
+        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
+            self.context.context_window = window;
+            self.context.output_budget = output;
+        }
         let operation_id = request.operation_id;
         let rejected_tool_calls = request.rejected_tool_calls;
         let retry_attempt = request.attempt;

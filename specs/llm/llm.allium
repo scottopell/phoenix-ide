@@ -675,11 +675,14 @@ rule ConversationPinnedAtCreation {
 rule LegacyRowPinnedLazily {
     when: BuildRuntime(target, predecessor_plan?)
     requires: target.access_plan = null
-    ensures: target.access_plan = (if predecessor_plan != null and plan_serves(predecessor_plan, target.model): predecessor_plan else: default_route(target.model))
+    ensures: target.access_plan = (if predecessor_plan != null: predecessor_plan else: registered_default_route(target.model))
     @guidance
         -- Conditional write: only when the stored plan is still unset, so
         -- concurrent builds and later restarts converge on one plan.
-        -- predecessor_plan is present only for a continuation successor.
+        -- predecessor_plan is present only for a continuation successor; it
+        -- is kept even when it no longer serves the model, so the turn fails
+        -- honestly instead of rerouting. registered_default_route ignores
+        -- listings: a legacy row keeps the route it already ran on.
 }
 
 rule PinnedPlanUnavailable {

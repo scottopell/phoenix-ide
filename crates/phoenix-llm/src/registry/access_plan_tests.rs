@@ -107,10 +107,6 @@ fn home_example_routes_gpt_through_codex_then_openai() {
         registry.default_plan_for("gpt-6.2-sol"),
         Some(plan("codex"))
     );
-    assert_eq!(
-        registry.connection_for_model("gpt-6.2-sol").as_deref(),
-        Some("codex")
-    );
     assert!(registry.get("gpt-6.2-sol").unwrap().uses_codex_bridge());
     assert!(!registry
         .get_execution_service("gpt-6.2-sol", "openai")
@@ -353,13 +349,23 @@ fn codex_reload_in_declared_mode_only_touches_codex_plan() {
         registry.default_plan_for("gpt-6.2-sol"),
         Some(plan("openai"))
     );
-    // Re-login restores the codex plan as default.
+    let codex_reason = |registry: &ModelRegistry| {
+        registry
+            .plan_statuses()
+            .into_iter()
+            .find(|status| status.name.as_str() == "codex")
+            .unwrap()
+            .unavailable_reason
+    };
+    assert!(codex_reason(&registry).is_some());
+    // Re-login restores the codex plan as default and clears its status.
     let path = dir.path().join("auth.json");
     registry.reload_codex_credential_with(Some(path));
     assert_eq!(
         registry.default_plan_for("gpt-6.2-sol"),
         Some(plan("codex"))
     );
+    assert_eq!(codex_reason(&registry), None);
     assert!(registry
         .get_execution_service("google/gemini-4-neon", "google")
         .is_some());

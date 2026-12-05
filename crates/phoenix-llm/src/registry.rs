@@ -791,14 +791,6 @@ pub struct ExecutionRoute {
     pub supported_efforts: super::EffortCapabilities,
 }
 
-/// Registry of available LLM models.
-///
-/// Most state is frozen at construction. The Codex/ChatGPT bridge bits are
-/// interior-mutable (RwLock-protected) so [`Self::reload_codex_credential`]
-/// can swap the `OpenAI` bridge services in atomically after an in-app login —
-/// no Phoenix restart needed. Reads of the bridged services go through the
-/// same `services` map readers already use; the lock gates a per-OpenAI-model
-/// rebuild on the write side only.
 /// One (model, access plan) execution route.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteId {
@@ -910,6 +902,11 @@ const LEGACY_PLAN_ORDER: [&str; 5] = [
     "mock",
 ];
 
+/// Registry of available LLM routes, keyed by (model, access plan).
+///
+/// Routes are built at construction. The Codex OAuth plan's routes are
+/// interior-mutable (RwLock-protected) so [`ModelRegistry::reload_codex_credential`]
+/// can swap them in after an in-app login without a restart.
 pub struct ModelRegistry {
     routes: std::sync::RwLock<RouteMap>,
     specs: std::sync::RwLock<HashMap<String, super::ModelSpec>>,
@@ -1680,6 +1677,19 @@ impl ModelRegistry {
         self.default_route_for(model).map(|id| id.plan)
     }
 
+    /// First plan in routing order with a registered route for `model`,
+    /// whether or not a listing advertises it. Used to pin rows that predate
+    /// access plans to the route they already ran on.
+    #[must_use]
+    pub fn registered_default_plan_for(&self, model: &str) -> Option<AccessPlanName> {
+        let routes = self.routes.read().ok()?;
+        let specs = self.specs.read().ok()?;
+        let spec = specs.get(model)?;
+        Self::plan_order_for(self.config.access.as_ref(), spec)
+            .into_iter()
+            .find(|plan| routes.contains_key(&RouteId::new(model, plan.clone())))
+    }
+
     /// Plans with a route for `model`, in routing order.
     #[must_use]
     pub fn plans_for_model(&self, model: &str) -> Vec<AccessPlanName> {
@@ -1951,13 +1961,6 @@ impl ModelRegistry {
                     .map(|spec| spec.source == ModelSource::BuiltIn)
             })
             .unwrap_or(false)
-    }
-
-    /// Default route's plan name (compatibility shim).
-    #[must_use]
-    pub fn connection_for_model(&self, model: &str) -> Option<String> {
-        self.default_plan_for(model)
-            .map(|plan| plan.as_str().to_owned())
     }
 
     /// Exact (model, plan) route.
@@ -2274,23 +2277,11 @@ impl ModelRegistry {
     /// the next `OpenAI` request picks up the new account without a Phoenix
     /// restart.
     ///
-    /// On reload:
-    ///  - If the active path produces a credential, every `OpenAI` model spec
-    ///    gets a fresh `LlmServiceImpl::new_with_codex_backend` registered
-    ///    under its id (replacing any prior bridge entry or non-bridge
-    ///    direct-API-key entry).
-    ///  - If the active path is `None` (logout-equivalent: file deleted, env
-    ///    flag cleared), `OpenAI` bridge entries are removed. Direct `OpenAI`
-    ///    via `OPENAI_API_KEY` is *not* re-registered here — callers that
-    ///    need that should restart. Logging out is filed separately.
-    ///
+    /// Only the Codex OAuth plan's routes are rebuilt (in legacy mode the
+    /// built-in `OpenAI` Responses routes move to or from the `codex` plan).
     /// Returns the path swap so the caller can log "active credential
-    /// changed from X to Y" without re-reading the locks.
-    ///
-    /// Concurrency: holds write locks on `services` and
-    /// `current_codex_loaded_path` for the duration. Concurrent `get()` /
-    /// `available_models()` callers either see the prior state or the new
-    /// state — never a torn map.
+    /// changed from X to Y" without re-reading the locks. Concurrent readers
+    /// see either the prior or the new route map, never a torn one.
     pub async fn reload_codex_credential(&self) -> CodexReloadOutcome {
         let _reload = self.codex_reload.lock().await;
         let runtime_env = self.config.runtime_env.clone();
@@ -2515,6 +2506,29 @@ impl ModelRegistry {
                 specs.insert(id, spec);
             }
             specs.retain(|model, _| routes.keys().any(|route| &route.model == model));
+            if self.config.access.is_some() {
+                let mut unavailable = self
+                    .unavailable_plans
+                    .write()
+                    .expect("unavailable lock poisoned");
+                match cred_with_account {
+                    None => {
+                        unavailable.insert(
+                            codex_plan.clone(),
+                            "no Codex/ChatGPT credential is loaded".to_owned(),
+                        );
+                    }
+                    Some((_, None)) => {
+                        unavailable.insert(
+                            codex_plan.clone(),
+                            "Codex account ID is unavailable".to_owned(),
+                        );
+                    }
+                    Some((_, Some(_))) => {
+                        unavailable.remove(&codex_plan);
+                    }
+                }
+            }
 
             let prev = current_path.clone();
             current_path.clone_from(&new_path);
@@ -2915,7 +2929,10 @@ mod tests {
 
         assert_eq!(registry.resolve_model_id("gpt-5.5").unwrap(), "gpt-5.5");
         assert_eq!(
-            registry.connection_for_model("gpt-5.5").as_deref(),
+            registry
+                .default_plan_for("gpt-5.5")
+                .map(|plan| plan.to_string())
+                .as_deref(),
             Some("openai_responses")
         );
     }
@@ -3426,12 +3443,16 @@ mod tests {
             "OpenAI"
         );
         assert_eq!(
-            registry.connection_for_model("gpt-5.6-sol").as_deref(),
+            registry
+                .default_plan_for("gpt-5.6-sol")
+                .map(|plan| plan.to_string())
+                .as_deref(),
             Some("codex")
         );
         assert_eq!(
             registry
-                .connection_for_model("openai-compatible/custom")
+                .default_plan_for("openai-compatible/custom")
+                .map(|plan| plan.to_string())
                 .as_deref(),
             Some("openai_responses")
         );
@@ -3466,7 +3487,12 @@ mod tests {
         let routes = registry.available_execution_routes();
         assert!(!routes.is_empty());
         assert!(routes.iter().all(|route| route.connection != "anthropic"));
-        assert_eq!(registry.connection_for_model("claude-sonnet-4-6"), None);
+        assert_eq!(
+            registry
+                .default_plan_for("claude-sonnet-4-6")
+                .map(|plan| plan.to_string()),
+            None
+        );
         assert!(registry
             .validate_execution_route("gpt-5.6-sol", "codex", Some(ModelEffort::High))
             .is_ok());

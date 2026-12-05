@@ -191,6 +191,8 @@ async fn deletion_succeeds_over_an_unfinished_attempt() {
 async fn continuation_succeeds_over_a_sealed_attempt_with_a_captured_scope() {
     for phase in PHASES {
         let db = migrated(phase).await;
+        // Continuation is current code; it needs the current schema.
+        run_through_for_test(db.pool(), u32::MAX).await.unwrap();
         db.update_conversation_state(
             "root",
             &ConvState::AwaitingContinuation {

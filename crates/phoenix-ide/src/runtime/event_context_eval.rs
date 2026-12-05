@@ -829,7 +829,7 @@ async fn ember_event_eval() {
         .map(|case| 3 * if case.group == "control" { 3 } else { 1 })
         .sum();
     let mut manifest = json!({"mode":mode,"model":model,"effort":effort,
-        "connection":models.connection_for_model(&model),"endpoint_configuration_sha256":endpoint_hash,
+        "connection":models.default_plan_for(&model).map(|plan| plan.to_string()),"endpoint_configuration_sha256":endpoint_hash,
         "cases_sha256":digest(CASES),"expected_sha256":digest(EXPECTED),"expected_shown_to_model":false,
         "test_binary_sha256":std::env::var("PHOENIX_EVENT_EVAL_BINARY_SHA256").ok(),
         "limits":{"max_calls_per_trial":MAX_CALLS,"max_total_calls":MAX_TOTAL_CALLS,"max_output_tokens":1536,

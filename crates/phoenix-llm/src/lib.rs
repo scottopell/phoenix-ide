@@ -250,15 +250,15 @@ pub trait LlmService: Send + Sync {
         self.model_id().to_owned()
     }
 
-    /// True if this service routes through the ChatGPT-backend codex bridge.
-    /// Consumed by [`crate::ModelSpec::context_window_for`] to apply the
-    /// bridge's 272K cap regardless of the model's platform-API ceiling.
     /// Configured route fields, for registry tests.
     #[cfg(test)]
     fn route_debug(&self) -> Option<crate::service::RouteDebug> {
         None
     }
 
+    /// True if this service routes through the ChatGPT-backend codex bridge.
+    /// Consumed by [`crate::ModelSpec::context_window_for`] to apply the
+    /// bridge's 272K cap regardless of the model's platform-API ceiling.
     /// Default `false` covers Anthropic, mock, and direct `OpenAI`.
     fn uses_codex_bridge(&self) -> bool {
         false

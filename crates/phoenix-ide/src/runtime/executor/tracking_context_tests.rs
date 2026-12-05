@@ -1183,7 +1183,7 @@ mod live {
             &model,
             Some(effort),
             phoenix_core::domain::llm_types::ServiceTier::Standard,
-            &registry.connection_for_model(&model).unwrap(),
+            registry.default_plan_for(&model).unwrap().as_str(),
         )
         .await
         .unwrap();

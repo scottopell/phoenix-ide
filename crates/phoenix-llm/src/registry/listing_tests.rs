@@ -201,6 +201,37 @@ async fn failure_before_first_success_leaves_routes_advertised() {
 }
 
 #[tokio::test]
+async fn failed_listing_waits_before_retrying() {
+    let mock = MockListing::start("{}").await;
+    mock.set(500, "{}");
+    let registry = direct_registry(&mock);
+    registry.refresh_listings().await;
+    registry.refresh_listings().await;
+    assert_eq!(mock.request_count(), 1);
+    {
+        let mut states = registry.listings.write().unwrap();
+        let Some(ListingState::Failed {
+            last_good,
+            error,
+            at,
+        }) = states.remove("direct")
+        else {
+            panic!("failed");
+        };
+        states.insert(
+            plan("direct"),
+            ListingState::Failed {
+                last_good,
+                error,
+                at: at.checked_sub(Duration::from_secs(61)).unwrap(),
+            },
+        );
+    }
+    registry.refresh_listings().await;
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
 async fn failure_after_success_keeps_last_good_filtering() {
     let mock = MockListing::start(&listed(&["claude-sonnet-5", "google/gemini-4-neon"])).await;
     let registry = direct_registry(&mock);

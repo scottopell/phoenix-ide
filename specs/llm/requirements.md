@@ -955,9 +955,10 @@ WHEN a conversation is created
 THE SYSTEM SHALL pin it to the explicitly requested plan, validated against advertised routes, or otherwise to the model's default route
 AND SHALL reject an unknown or unadvertised plan with an error listing the plans that serve the model
 AND SHALL pin a sub-agent with no explicit route to its parent's exact model and plan
+AND SHALL pin a continuation successor to its predecessor's plan in the same transaction that creates it
 
 WHEN a conversation whose row predates plan persistence is first built into a runtime
-THE SYSTEM SHALL pin it with a conditional write, only if still unpinned, to its predecessor's plan when it is a continuation successor whose predecessor's plan still serves the model, and otherwise to the model's default route
+THE SYSTEM SHALL pin it with a conditional write, only if still unpinned, to its continuation predecessor's plan when it has one, and otherwise to the first plan in routing order with a registered route for the model, whether or not a listing advertises it
 AND SHALL use that plan on every later build, including after a restart during a turn
 
 WHEN a conversation's pinned plan no longer serves its model

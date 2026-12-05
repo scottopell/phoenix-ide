@@ -1505,7 +1505,8 @@ async fn list_conversations(
     let conversations = state.runtime.db().list_conversations().await?;
 
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
-    let access_plans = state.runtime.db().pinned_access_plans().await?;
+    let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
+    let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
         .map(|row| {
@@ -1530,7 +1531,8 @@ async fn list_archived_conversations(
     let conversations = state.runtime.db().list_archived_conversations().await?;
 
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
-    let access_plans = state.runtime.db().pinned_access_plans().await?;
+    let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
+    let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
         .map(|row| {
@@ -3154,8 +3156,16 @@ async fn create_conversation(
     create_conversation_with_id(state, req, Vec::new()).await
 }
 
-#[allow(clippy::too_many_lines)]
 async fn create_conversation_with_id(
+    state: AppState,
+    req: CreateConversationRequest,
+    raw_files: Vec<RawAttachmentPart>,
+) -> Result<Json<ConversationResponse>, AppError> {
+    Box::pin(create_conversation_with_id_inner(state, req, raw_files)).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_conversation_with_id_inner(
     state: AppState,
     mut req: CreateConversationRequest,
     raw_files: Vec<RawAttachmentPart>,
@@ -6100,17 +6110,14 @@ async fn upgrade_conversation_model(
         .model
         .clone()
         .unwrap_or_else(|| state.llm_registry.default_model_id());
-    let old_plan = state
-        .runtime
-        .db()
-        .get_conversation_access_plan(&id)
-        .await?
-        .or_else(|| {
-            state
-                .llm_registry
-                .default_plan_for(&old_effective_model)
-                .map(|plan| plan.as_str().to_owned())
-        });
+    let old_plan = match state.runtime.db().get_conversation_access_plan(&id).await? {
+        Some(plan) => Some(plan),
+        None => state
+            .runtime
+            .unpinned_access_plan_choice(&id, &old_effective_model)
+            .await
+            .map_err(AppError::Internal)?,
+    };
     let model_changed = old_effective_model != req.model;
     let target_plan = resolve_upgrade_access_plan(
         &state.llm_registry,
@@ -8315,6 +8322,7 @@ struct CredentialHelperQuery {
 }
 
 /// The helper a credential endpoint acts on: the named plan's, or the only one.
+#[allow(clippy::result_large_err)]
 fn select_credential_helper(
     registry: &phoenix_llm::ModelRegistry,
     plan: Option<&str>,

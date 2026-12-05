@@ -324,7 +324,8 @@ impl ModelRegistry {
     fn listing_is_due(&self, plan: &AccessPlanName, now: Instant) -> bool {
         let states = self.listings.read().expect("listings lock poisoned");
         match states.get(plan) {
-            Some(ListingState::Pending | ListingState::Failed { .. }) => true,
+            Some(ListingState::Pending) => true,
+            Some(ListingState::Failed { at, .. }) => now.duration_since(*at) >= IDLE_POLL,
             Some(ListingState::Listed { fetched_at, .. }) => {
                 now.duration_since(*fetched_at) >= LISTING_STALE_AFTER
             }

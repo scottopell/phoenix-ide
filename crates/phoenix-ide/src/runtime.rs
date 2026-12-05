@@ -5353,7 +5353,22 @@ impl RuntimeManager {
             .await
             .map_err(|error| error.to_string())?;
         if let Some(model) = conversation.model.as_ref() {
-            if self.llm_registry.get(model).is_none() {
+            let plan = self
+                .db
+                .get_conversation_access_plan(child_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let routed = match plan.as_deref() {
+                Some(plan) => self
+                    .llm_registry
+                    .get_execution_service(model, plan)
+                    .is_some(),
+                None => self
+                    .llm_registry
+                    .registered_default_plan_for(model)
+                    .is_some(),
+            };
+            if !routed {
                 return Err(format!(
                     "Admitted sub-agent model '{model}' is no longer available"
                 ));
@@ -6495,24 +6510,9 @@ impl RuntimeManager {
         let access_plan = if let Some(plan) = stored_plan {
             Some(plan)
         } else {
-            // A continuation successor keeps its predecessor's plan; other
-            // unpinned rows take the model's default route. With no plan for
-            // the model the row stays unpinned and requests fail as unavailable.
-            let inherited = self
-                .db
-                .get_predecessor_access_plan(conversation_id)
-                .await
-                .map_err(|error| format!("Failed to load the predecessor access plan: {error}"))?
-                .filter(|plan| {
-                    self.llm_registry
-                        .get_execution_service(&model_id, plan)
-                        .is_some()
-                });
-            let chosen = inherited.or_else(|| {
-                self.llm_registry
-                    .default_plan_for(&model_id)
-                    .map(|plan| plan.as_str().to_owned())
-            });
+            let chosen = self
+                .unpinned_access_plan_choice(conversation_id, &model_id)
+                .await?;
             match chosen {
                 Some(plan) => self
                     .db
@@ -7327,6 +7327,25 @@ impl RuntimeManager {
     /// same channel without needing to reconnect. A `Shutdown` event is sent
     /// to the old runtime so it exits cleanly and releases its broadcaster
     /// clone, completing the hand-off.
+    /// Plan an unpinned conversation takes when pinned: its continuation
+    /// predecessor's plan, else the first registered route for the model.
+    pub(crate) async fn unpinned_access_plan_choice(
+        &self,
+        conversation_id: &str,
+        model_id: &str,
+    ) -> Result<Option<String>, String> {
+        let inherited = self
+            .db
+            .get_predecessor_access_plan(conversation_id)
+            .await
+            .map_err(|error| format!("Failed to load the predecessor access plan: {error}"))?;
+        Ok(inherited.or_else(|| {
+            self.llm_registry
+                .registered_default_plan_for(model_id)
+                .map(|plan| plan.as_str().to_owned())
+        }))
+    }
+
     pub async fn evict_runtime(&self, conversation_id: &str, reason: EvictionReason) {
         let old = {
             let mut runtimes = self.runtimes.write().await;

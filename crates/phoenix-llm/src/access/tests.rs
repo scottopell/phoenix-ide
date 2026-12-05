@@ -365,16 +365,32 @@ fn env_and_helper_plans_require_endpoints_and_nonblank_values() {
 
 #[test]
 fn header_and_tag_keys_are_validated() {
-    for name in ["Authorization", "authorization", "X-API-KEY", "x-api-key"] {
+    for name in [
+        "Authorization",
+        "authorization",
+        "X-API-KEY",
+        "x-api-key",
+        "api-key",
+        "X-Goog-Api-Key",
+        "Proxy-Authorization",
+    ] {
         assert_err(
             &format!("{GATEWAY}headers = {{ \"{name}\" = \"v\" }}\n"),
-            &format!("access.gw.headers: '{name}' is set by the plan's auth"),
+            &format!("access.gw.headers: '{name}' carries a credential"),
         );
         assert_err(
             &format!("[access.c]\nauth = {{ kind = \"codex_oauth\" }}\nheaders = {{ \"{name}\" = \"v\" }}\n"),
-            "is set by the plan's auth",
+            "carries a credential",
         );
     }
+    assert_err(
+        &format!("{GATEWAY}headers = {{ \"X-Org\" = \"a\", \"x-org\" = \"b\" }}\n"),
+        "is set more than once",
+    );
+    assert_err(
+        &format!("{GATEWAY}headers = {{ \"bad header\" = \"v\" }}\n"),
+        "is not a valid header name",
+    );
     assert_err(
         &format!("{GATEWAY}headers = {{ \" \" = \"v\" }}\n"),
         "access.gw.headers: header keys must not be blank",
@@ -730,4 +746,12 @@ fn listing_matches_strip_a_leading_models_segment() {
         &request,
         backend
     ));
+}
+
+#[test]
+fn output_caps_must_name_a_model_the_plan_serves() {
+    assert_err(
+        "[access.c]\nauth = { kind = \"codex_oauth\" }\nmax_output_caps = { \"claude-opus-5-5\" = 1000 }\n",
+        "access.c.max_output_caps: the plan does not serve model 'claude-opus-5-5'",
+    );
 }

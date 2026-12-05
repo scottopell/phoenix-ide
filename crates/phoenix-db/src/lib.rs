@@ -3888,12 +3888,6 @@ impl Database {
         Ok(())
     }
 
-    /// Read a conversation's pinned access plan; `None` when unpinned.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::ConversationNotFound`] when the conversation does not
-    /// exist, or a [`DbError`] if the underlying database operation fails.
     /// Access plan of the conversation this one continues (the predecessor
     /// whose `continued_in_conv_id` points here), if any.
     ///
@@ -3930,14 +3924,20 @@ impl Database {
         .ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))
     }
 
-    /// Every pinned conversation's access plan, keyed by conversation id.
+    /// Pinned access plans of the given conversations, keyed by conversation id.
     ///
     /// # Errors
     /// Returns a database error.
-    pub async fn pinned_access_plans(&self) -> DbResult<std::collections::HashMap<String, String>> {
+    pub async fn pinned_access_plans(
+        &self,
+        conversation_ids: &[&str],
+    ) -> DbResult<std::collections::HashMap<String, String>> {
+        let ids = serde_json::to_string(conversation_ids).unwrap_or_else(|_| "[]".to_owned());
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, access_plan FROM conversations WHERE access_plan IS NOT NULL",
+            "SELECT id, access_plan FROM conversations
+             WHERE access_plan IS NOT NULL AND id IN (SELECT value FROM json_each(?1))",
         )
+        .bind(ids)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().collect())
@@ -9735,6 +9735,16 @@ impl Database {
                 Err(e) => return Err(DbError::Sqlx(e)),
             }
         };
+
+        sqlx::query(
+            "UPDATE conversations
+             SET access_plan = (SELECT access_plan FROM conversations WHERE id = ?1)
+             WHERE id = ?2",
+        )
+        .bind(parent_id)
+        .bind(&new_id)
+        .execute(&mut **tx)
+        .await?;
 
         sqlx::query(
             "DELETE FROM product_continuation_reservations
@@ -29093,7 +29103,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continuation_successor_reads_predecessor_access_plan() {
+    async fn continuation_successor_inherits_predecessor_access_plan() {
         let db = Database::open_in_memory().await.unwrap();
         let parent = setup_exhausted_parent(
             &db,
@@ -29113,6 +29123,13 @@ mod tests {
         else {
             panic!("continuation must create a successor");
         };
+        assert_eq!(
+            db.get_conversation_access_plan(&successor.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
         assert_eq!(
             db.get_predecessor_access_plan(&successor.id)
                 .await
@@ -32465,6 +32482,9 @@ mod tests {
             .unwrap();
         let mut next = request;
         next.attempt += 1;
+        db.pin_conversation_access_plan_if_unset("unchanged-replan", "test")
+            .await
+            .unwrap();
         assert!(db
             .update_conversation_model_and_effort_with_replan(
                 "unchanged-replan",

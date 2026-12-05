@@ -710,7 +710,7 @@ async fn prepare_case(
         MODEL,
         Some(phoenix_core::domain::llm_types::ModelEffort::High),
         phoenix_core::domain::llm_types::ServiceTier::Standard,
-        &registry.connection_for_model(MODEL).unwrap(),
+        registry.default_plan_for(MODEL).unwrap().as_str(),
     )
     .await
     .unwrap();
@@ -1295,7 +1295,7 @@ async fn foreground_memory_qualification() {
     assert_eq!(outbound, MODEL, "no outbound model override");
     let binary = std::env::var("PHOENIX_FOREGROUND_QA_BINARY_SHA256")
         .expect("retained test executable digest");
-    let mut manifest = json!({"mode":mode,"model":MODEL,"actual_outbound_model":outbound,"effort":"high","connection":registry.connection_for_model(MODEL),"endpoint_configuration_sha256":endpoints,"language":"phoenix-native","authenticated_catalog":true,"binary_sha256":binary,"limits":{"provider_requests_per_journey":MAX_REQUESTS,"request_debug_bytes_per_journey":MAX_BYTES,"requested_output_tokens":MAX_OUTPUT,"accepted_reported_output_tokens_max":MAX_OUTPUT,"accepted_content_bytes_max":16384,"request_timeout_seconds":60,"turn_timeout_seconds":120,"tool_cycles_per_turn":8,"retries":0,"skips":0},"status":"prepared","cases":[]});
+    let mut manifest = json!({"mode":mode,"model":MODEL,"actual_outbound_model":outbound,"effort":"high","connection":registry.default_plan_for(MODEL).map(|plan| plan.to_string()),"endpoint_configuration_sha256":endpoints,"language":"phoenix-native","authenticated_catalog":true,"binary_sha256":binary,"limits":{"provider_requests_per_journey":MAX_REQUESTS,"request_debug_bytes_per_journey":MAX_BYTES,"requested_output_tokens":MAX_OUTPUT,"accepted_reported_output_tokens_max":MAX_OUTPUT,"accepted_content_bytes_max":16384,"request_timeout_seconds":60,"turn_timeout_seconds":120,"tool_cycles_per_turn":8,"retries":0,"skips":0},"status":"prepared","cases":[]});
     if mode == "prepare" {
         if let Ok(path) = std::env::var("PHOENIX_FOREGROUND_QA_PREPARED") {
             let bytes = std::fs::read(path).unwrap();

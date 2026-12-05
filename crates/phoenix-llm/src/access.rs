@@ -370,13 +370,26 @@ impl ProviderRoute {
 }
 
 /// One validated `[access.<name>]` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeclaredPlan {
     name: AccessPlanName,
     route: PlanRoute,
     headers: BTreeMap<String, String>,
     filter: ModelFilter,
     max_output_caps: BTreeMap<String, NonZeroU32>,
+}
+
+/// Header values can carry organisation tokens; Debug shows names only.
+impl std::fmt::Debug for DeclaredPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeclaredPlan")
+            .field("name", &self.name)
+            .field("auth_kind", &self.auth_kind())
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("filter", &self.filter)
+            .field("max_output_caps", &self.max_output_caps)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DeclaredPlan {
@@ -783,19 +796,42 @@ fn validate_caps(
     Ok(caps)
 }
 
+/// Header names that carry provider credentials and so never come from TOML.
+const CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+];
+
 fn validate_headers(
     raw: BTreeMap<String, String>,
     path: &str,
 ) -> Result<BTreeMap<String, String>, String> {
     let headers_path = format!("{path}.headers");
     let headers = validate_string_map(raw, &headers_path, "header")?;
-    if let Some(name) = headers.keys().find(|name| {
-        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
-    }) {
-        return Err(format!(
-            "{headers_path}: '{}' is set by the plan's auth and cannot be configured",
-            label(name)
-        ));
+    let mut seen = std::collections::HashSet::new();
+    for name in headers.keys() {
+        if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(format!(
+                "{headers_path}: '{}' is not a valid header name",
+                label(name)
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if CREDENTIAL_HEADERS.contains(&lower.as_str()) {
+            return Err(format!(
+                "{headers_path}: '{}' carries a credential; use the plan's auth instead",
+                label(name)
+            ));
+        }
+        if !seen.insert(lower) {
+            return Err(format!(
+                "{headers_path}: '{}' is set more than once (header names ignore case)",
+                label(name)
+            ));
+        }
     }
     Ok(headers)
 }
@@ -898,13 +934,24 @@ fn validate_plan(
         }
         PlanRoute::CodexOauth
     };
-    Ok(DeclaredPlan {
+    let plan = DeclaredPlan {
         name,
         route,
         headers,
         filter,
         max_output_caps,
-    })
+    };
+    if let Some(id) = plan
+        .max_output_caps
+        .keys()
+        .find(|id| find_model(catalog, id).is_none_or(|spec| !plan.statically_serves(spec)))
+    {
+        return Err(format!(
+            "{path}.max_output_caps: the plan does not serve model '{}'",
+            label(id)
+        ));
+    }
+    Ok(plan)
 }
 
 fn validate_plan_list(
