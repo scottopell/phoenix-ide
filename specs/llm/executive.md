@@ -35,6 +35,7 @@ or version similarity, including for the new default GPT-6.2 Sol.
 | `google/gemini-4-hydrogen` | Single Work writer; parallel Work unqualified |
 | `google/gemini-4-carbon` | Single Work writer; parallel Work unqualified |
 | `google/gemini-4-argon` | Single Work writer; parallel Work unqualified |
+| `google/gemini-3.8-flash` | Single Work writer; parallel Work unqualified |
 
 The exact-ID qualification, effective `spawn_agents` guidance and input schema,
 and runtime batch-admission regressions cover these entries. Existing SQLite

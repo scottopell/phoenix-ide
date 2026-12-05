@@ -3706,6 +3706,7 @@ impl ChatRoute {
                     | "google/gemini-4-hydrogen"
                     | "google/gemini-4-carbon"
                     | "google/gemini-4-argon"
+                    | "google/gemini-3.8-flash"
             )
         {
             let direct = reqwest::Url::parse(url)
@@ -9159,7 +9160,7 @@ mod tests {
             .into_iter()
             .filter(|spec| spec.family == "Google")
             .collect::<Vec<_>>();
-        assert_eq!(models.len(), 4);
+        assert_eq!(models.len(), 5);
         for spec in models {
             let route =
                 ChatRoute::for_model(&spec, Some("https://gateway.example/v1/chat/completions"));
