@@ -538,6 +538,7 @@ THE SYSTEM SHALL isolate default development data roots by worktree while preser
 ### REQ-GR-017: Discover the Home Without Promoting Historical Data
 
 THE SYSTEM SHALL provide authoritative active home WorkScope identity, server path, owner and non-project environment in Coordinator prompt context and grounding.
+AND SHALL include a fixed pointer in Coordinator prompt context to the optional home `AGENTS.md`, identifying explicit home-scoped Bash as the way to read it when relevant and stating that it is neither automatically loaded nor a source of authority.
 AND SHALL require explicit active WorkScope targeting for every new scoped Bash command, including home execution.
 AND SHALL apply the same scoped target resolution to supported contained artifact publication without granting remote cwd execution or new lifecycle authority.
 
