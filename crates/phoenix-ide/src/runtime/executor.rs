@@ -11648,7 +11648,7 @@ where
                     .get_or_insert_with(capture)
                     .append_to(&mut system_prompt),
                 OrdinaryRequestPurpose::SuccessorCapacity => {
-                    capture().append_to(&mut system_prompt)
+                    capture().append_to(&mut system_prompt);
                 }
             }
             crate::coordinator_home::append_context(&mut system_prompt, home);
@@ -15278,7 +15278,19 @@ mod dispatch_context_budget_tests {
     }
 
     #[cfg(unix)]
+    async fn finish_playbook_llm_round(rt: &mut AuthorityRuntime) {
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::pin(rt.process_outcome(EffectOutcome::Llm(outcome)))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn coordinator_playbook_replaces_only_at_new_turn_on_no_count_route() {
         let temp = TempDir::new().unwrap();
         let storage = Arc::new(InMemoryStorage::new());
@@ -15292,20 +15304,38 @@ mod dispatch_context_budget_tests {
             true,
             false,
         );
-        storage
-            .add_message(
-                "initial",
-                "playbook-turn",
-                &MessageContent::user("work"),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+        rt.state = ConvState::Idle;
+        let tools = Arc::new(MockToolExecutor::new().with_tool(
+            "think",
+            crate::tools::ToolOutput::success("playbook test tool completed"),
+        ));
+        rt.tool_executor = Arc::new(tools.clone());
+        let user = |id: &str| Event::UserMessage {
+            text: "work".into(),
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            message_id: id.into(),
+            user_agent: None,
+            skill_invocation: None,
+        };
         std::fs::write(temp.path().join("AGENTS.md"), "outside home guidance").unwrap();
         std::fs::write(playbook.with_file_name("notes.md"), "home note sentinel").unwrap();
         std::fs::write(&playbook, "old playbook sentinel").unwrap();
-        dispatch_authority_request(&mut rt, &llm).await;
+        llm.queue_response(LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::tool_use(
+                "playbook-tool",
+                "think",
+                serde_json::json!({}),
+            )],
+            end_turn: false,
+            usage: Usage::default(),
+            usage_observation: Default::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+        Box::pin(rt.process_event(user("initial"))).await.unwrap();
+        rt.llm_task_handle.take().unwrap().await.unwrap();
         std::fs::write(&playbook, "new playbook sentinel").unwrap();
         storage.set_coordinator_authority(Ok(
             phoenix_core::domain::coordinator_authority::CoordinatorAuthority::try_from(
@@ -15313,21 +15343,40 @@ mod dispatch_context_budget_tests {
             )
             .unwrap(),
         ));
-        dispatch_authority_request(&mut rt, &llm).await;
-        rt.state = ConvState::Idle;
-        queue_success(&llm);
-        Box::pin(rt.process_event(Event::UserMessage {
-            text: "new turn".into(),
+        let entries = vec![crate::state_machine::event::SteerEntry {
+            text: "playbook steering sentinel".into(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
             llm_text: None,
             images: vec![],
             files: vec![],
-            message_id: "next-turn".into(),
+            message_id: "mid-turn-steer".into(),
             user_agent: None,
             skill_invocation: None,
-        }))
-        .await
-        .unwrap();
-        rt.llm_task_handle.take().unwrap().await.unwrap();
+        }];
+        storage.set_steering_queue("playbook-turn", entries.clone());
+        Box::pin(rt.process_event(Event::SteerDrainedUserMessages { entries }))
+            .await
+            .unwrap();
+        queue_success(&llm);
+        finish_playbook_llm_round(&mut rt).await;
+        assert!(rt
+            .observe_tool_preparation_for_test()
+            .await
+            .unwrap()
+            .is_none());
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.tool_outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::pin(rt.process_outcome(EffectOutcome::Tool(outcome)))
+            .await
+            .unwrap();
+        finish_playbook_llm_round(&mut rt).await;
+        assert_eq!(tools.recorded_executions().len(), 1);
+        assert!(matches!(rt.state, ConvState::Idle));
+        queue_success(&llm);
+        Box::pin(rt.process_event(user("next-turn"))).await.unwrap();
+        finish_playbook_llm_round(&mut rt).await;
         let calls = llm.recorded_requests();
         assert_eq!(calls.len(), 3);
         assert!(llm.count_input(&calls[0]).await.unwrap().is_none());

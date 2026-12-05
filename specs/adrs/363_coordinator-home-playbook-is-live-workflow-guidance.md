@@ -1,11 +1,18 @@
 # ADR-363: Load the Coordinator home playbook as live workflow guidance
 
 - **Status:** Accepted; partially supersedes [ADR-101](101_coordinator-instance-owned-nonproject-home.md) on prompt ingestion
+- **Date:** 2026-12-05
 - **Affects:** REQ-GR-017, REQ-SK-009, REQ-SK-010
 
 ## Context
 
 A path pointer makes the local Coordinator playbook discoverable but relies on the model choosing to read it. The owner asked for the same automatic adoption and context-accounting behavior as ordinary `AGENTS.md`, while retaining the distinct local Coordinator home and saved Authority.
+
+## Options considered
+
+1. **Keep a path pointer only.** Preserves explicit reads but does not reliably apply the playbook to live turns.
+2. **Inject a synthetic user message.** Applies the playbook automatically but conflates file content with user direction and puts it on the transcript path.
+3. **Add a scoped system-guidance section (chosen).** Uses ordinary turn accounting and refresh boundaries without treating the playbook as Authority or history.
 
 ## Decision
 
