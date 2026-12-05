@@ -422,6 +422,9 @@ pub struct ConversationCreationIntent {
     // owned: pre-feature creation jobs had no effort; None correctly follows the model default.
     #[serde(default)]
     pub effort: Option<crate::domain::llm_types::ModelEffort>,
+    // owned: pre-feature rows had no access plan; None is correct, no migration owed
+    #[serde(default)]
+    pub access_plan: Option<String>,
     pub text: String,
     // owned: pre-feature rows had no accepted expansion status; false correctly re-expands.
     #[serde(default)]
@@ -2899,6 +2902,8 @@ pub struct UsageTurnRow {
     pub service_tier: crate::domain::llm_types::ServiceTier,
     pub cache_creation_tokens: i64,
     pub cache_read_tokens: i64,
+    /// Access plan that served the turn; `None` for rows recorded before plans.
+    pub access_plan: Option<String>,
 }
 
 /// Timestamp-only message anchor used to derive turn latency without hydrating

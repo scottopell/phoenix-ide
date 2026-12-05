@@ -1,5 +1,5 @@
 import { AlertCircle } from 'lucide-react';
-import { useRef, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import type { ErrorKind } from '../generated/ErrorKind';
 import type { ErrorPresentation } from '../errorPresentation';
 import { CodexResetAction } from './CodexResetAction';
@@ -14,7 +14,11 @@ interface ErrorBannerProps {
   /** Counts user sends/dismissals on this conversation; any change since this
    * banner mounted means the user already acted, so a redemption must not resume. */
   userActionSeq?: { readonly current: number } | undefined;
+  /** Another advertised plan serving the conversation's model, offered for quota/rate-limit/auth errors. */
+  planSwitch?: { model: string; plan: string; onSwitch: () => void | Promise<void> } | undefined;
 }
+
+const PLAN_SWITCH_ERROR_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>(['auth', 'rate_limit', 'usage_limit_reached']);
 
 /**
  * Parse and humanize an error message from the backend.
@@ -131,8 +135,22 @@ function linkify(text: string): ReactNode[] {
   return out;
 }
 
-export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId, userActionSeq }: ErrorBannerProps) {
+export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId, userActionSeq, planSwitch }: ErrorBannerProps) {
   const errorKind = error?.kind;
+  const [switchingPlan, setSwitchingPlan] = useState(false);
+  const offeredPlanSwitch = planSwitch && errorKind && PLAN_SWITCH_ERROR_KINDS.has(errorKind) ? planSwitch : undefined;
+  const handlePlanSwitch = async () => {
+    if (!offeredPlanSwitch || switchingPlan) return;
+    actedRef.current = true;
+    setSwitchingPlan(true);
+    try {
+      await offeredPlanSwitch.onSwitch();
+    } catch {
+      // The upgrade path reports its own failure.
+    } finally {
+      setSwitchingPlan(false);
+    }
+  };
   const canUserResume = (error?.can_user_resume ?? false) && !!onRetry && !!onDismiss;
   const actedRef = useRef(false);
   const actionSeqAtMountRef = useRef(userActionSeq?.current ?? 0);
@@ -172,6 +190,11 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
 
       {/* Retry bar — mirrors the input actions bar */}
       <div className="error-action-bar">
+        {offeredPlanSwitch && (
+          <button className="error-retry-btn error-plan-switch-btn" onClick={() => void handlePlanSwitch()} disabled={switchingPlan}>
+            Switch to {offeredPlanSwitch.model} via {offeredPlanSwitch.plan}
+          </button>
+        )}
         {canUserResume ? (
           <>
             <button className="error-retry-btn" onClick={handleRetry}>

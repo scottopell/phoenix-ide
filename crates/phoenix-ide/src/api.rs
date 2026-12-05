@@ -74,7 +74,6 @@ pub struct AppState {
     pub platform: PlatformCapability,
     pub mcp_manager: Arc<McpClientManager>,
     pub(crate) slack_gateway_access: Arc<tokio::sync::Mutex<crate::slack_gateway::BudgetWindow>>,
-    pub credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     /// When set, all non-exempt API endpoints require this password (REQ-AUTH-001).
     pub password: Option<OwnerPassword>,
     /// Server-side store of valid browser session tokens. Login mints a random
@@ -197,7 +196,7 @@ impl AppState {
             message_retriever.clone(),
             platform.clone(),
             mcp_manager.clone(),
-            credential_helper.clone(),
+            credential_helper,
             &runtime_env,
         ));
         if let Some(federation) = federation::FederationEnabled::from_configured(password.as_ref())
@@ -287,7 +286,6 @@ impl AppState {
             db,
             platform,
             mcp_manager,
-            credential_helper,
             password,
             sessions,
             login_throttle: auth::LoginThrottle::new(),

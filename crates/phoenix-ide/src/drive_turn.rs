@@ -193,6 +193,7 @@ pub async fn run(request: DriveTurnRequest) -> Result<DriveTurnResult, DriveTurn
         );
         phoenix_core::llm_language::LlmLanguage::default()
     });
+    let access_plan = llm_registry.default_plan_for(&request.model);
     let conversation_id = uuid::Uuid::new_v4().to_string();
     db.create_conversation_with_project(
         &conversation_id,
@@ -207,6 +208,9 @@ pub async fn run(request: DriveTurnRequest) -> Result<DriveTurnResult, DriveTurn
         None,
         None,
         default_language,
+        access_plan
+            .as_ref()
+            .map(phoenix_llm::AccessPlanName::as_str),
     )
     .await
     .map_err(|error| DriveTurnError::Database(error.to_string()))?;
@@ -646,6 +650,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();

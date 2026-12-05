@@ -663,6 +663,7 @@ pub async fn list_product_conversation_creations(
             objective: job.intent.objective,
             model: job.intent.model,
             effort: job.intent.effort,
+            access_plan: job.intent.access_plan,
             llm_language: Some(job.intent.llm_language),
             images: job.intent.images,
             updated_at: job.updated_at.to_rfc3339(),
@@ -2172,6 +2173,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -2196,6 +2198,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn router_lists_product_creation_recovery_rows() {
         let state = make_test_state().await;
         let now = chrono::Utc::now();
@@ -2205,6 +2208,7 @@ mod tests {
             .accept_product_creation(
                 "req-accepted",
                 &crate::db::ProductCreationIntent {
+                    access_plan: None,
                     origin: phoenix_db::ProductCreationOrigin::UserApi,
                     cwd: "/repo/accepted".to_string(),
                     objective: "accepted objective".to_string(),
@@ -2221,6 +2225,7 @@ mod tests {
             .accept_product_creation(
                 "req-failed",
                 &crate::db::ProductCreationIntent {
+                    access_plan: None,
                     origin: phoenix_db::ProductCreationOrigin::UserApi,
                     cwd: "/repo/failed".to_string(),
                     objective: "failed objective".to_string(),

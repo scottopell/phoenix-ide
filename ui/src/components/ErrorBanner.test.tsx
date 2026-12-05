@@ -107,4 +107,31 @@ describe('ErrorBanner', () => {
 
     expect(screen.getByRole('button', { name: /retry.*continue/i })).toBeInTheDocument();
   });
+
+  it('offers a same-model plan switch for quota, rate-limit and auth errors', () => {
+    const onSwitch = vi.fn();
+    const { unmount } = render(
+      <ErrorBanner
+        message="Rate limited"
+        error={getErrorPresentation('rate_limit')}
+        onRetry={vi.fn()}
+        onDismiss={vi.fn()}
+        planSwitch={{ model: 'gpt-5.6-sol', plan: 'openai', onSwitch }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to gpt-5.6-sol via openai' }));
+    expect(onSwitch).toHaveBeenCalledOnce();
+    unmount();
+
+    render(
+      <ErrorBanner
+        message="Network down"
+        error={getErrorPresentation('network')}
+        onRetry={vi.fn()}
+        onDismiss={vi.fn()}
+        planSwitch={{ model: 'gpt-5.6-sol', plan: 'openai', onSwitch }}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /switch to/i })).not.toBeInTheDocument();
+  });
 });

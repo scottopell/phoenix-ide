@@ -104,13 +104,18 @@ WHEN user specifies `--model` flag
 THE SYSTEM SHALL pass the model ID to the create conversation request
 AND the conversation SHALL use that model instead of the server default
 
+WHEN user specifies `--access-plan NAME` while creating a conversation
+THE SYSTEM SHALL pass it as `access_plan` in the create conversation request
+AND the server SHALL route the conversation through that access plan
+
 WHEN user runs `--list-models`
 THE SYSTEM SHALL query the API for available models
 AND print each model's ID, provider, and description
+AND print the access plans that serve each model, default plan first and marked `*`, when the server reports them
 AND exit without sending a message
 
-WHEN `--model` is used with `--conversation` (continuing existing conversation)
-THE SYSTEM SHALL ignore the `--model` flag (model is fixed at creation time)
+WHEN `--model` or `--access-plan` is used with `--conversation` (continuing existing conversation)
+THE SYSTEM SHALL ignore the flag (the client only sets model and access plan at creation)
 
 **Rationale:** Agents and developers need to select specific models without using the web UI. Listing models enables discovery of what's available through the current LLM configuration.
 

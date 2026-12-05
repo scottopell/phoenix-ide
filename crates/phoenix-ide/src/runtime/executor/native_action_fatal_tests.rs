@@ -120,7 +120,13 @@ async fn assert_native_fatal_sink_is_disposed_without_result(name: &str, input: 
     let mut events = broadcaster.subscribe();
     let (event_tx, event_rx) = mpsc::channel(2);
     let mut runtime = ConversationRuntime::new(
-        ConvContext::coordinator(&source, "test-model", 100_000, 8_192),
+        ConvContext::coordinator(
+            &source,
+            "test-model",
+            100_000,
+            8_192,
+            Some("anthropic".into()),
+        ),
         state,
         storage,
         llm.clone(),

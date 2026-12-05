@@ -40,6 +40,9 @@ pub struct CreateConversationRequest {
     /// the seeded conversation's breadcrumb.
     #[serde(default)]
     pub seed_label: Option<String>,
+    /// Omission selects the model's routing-default access plan.
+    #[serde(default)]
+    pub access_plan: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +59,9 @@ pub struct CreateProductConversationRequest {
     pub llm_language: Option<phoenix_core::llm_language::LlmLanguage>,
     #[serde(default)]
     pub images: Vec<ImageAttachment>,
+    /// Omission selects the model's routing-default access plan.
+    #[serde(default)]
+    pub access_plan: Option<String>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -152,6 +158,7 @@ pub struct ProductConversationCreationRecoveryRow {
     pub objective: String,
     pub model: Option<String>,
     pub effort: Option<phoenix_core::domain::llm_types::ModelEffort>,
+    pub access_plan: Option<String>,
     #[ts(type = "string | null")]
     pub llm_language: Option<phoenix_core::llm_language::LlmLanguage>,
     #[ts(type = "Array<{ media_type: string; data: string }>")]
@@ -223,6 +230,10 @@ pub struct UpgradeModelRequest {
     /// otherwise the setting resets to Standard.
     #[serde(default)]
     pub service_tier: Option<phoenix_core::domain::llm_types::ServiceTier>,
+    /// Omission keeps the current plan for the same model and selects the
+    /// target model's default plan when the model changes.
+    #[serde(default)]
+    pub access_plan: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1202,7 +1213,7 @@ pub struct FileErrorResponse {
 pub use phoenix_llm::ModelInfo;
 
 /// Credential helper status surfaced to the frontend
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialStatusApi {
     /// No credential helper configured and no static API key set.
@@ -1224,7 +1235,19 @@ pub struct ModelsResponse {
     pub default: String,
     /// True when at least one LLM provider is configured.
     pub llm_configured: bool,
-    /// Credential helper status (only meaningful when helper is configured).
+    /// Aggregate over the distinct credential helpers, worst first.
+    pub credential_status: CredentialStatusApi,
+    /// Every access plan, in default routing order.
+    pub access_plans: Vec<AccessPlanStatusApi>,
+}
+
+/// One access plan's status in `GET /api/models`.
+#[derive(Debug, Serialize)]
+pub struct AccessPlanStatusApi {
+    pub name: String,
+    pub auth_kind: phoenix_llm::AccessPlanAuthKind,
+    pub unavailable_reason: Option<String>,
+    pub listing_status: phoenix_llm::ListingStatus,
     pub credential_status: CredentialStatusApi,
 }
 

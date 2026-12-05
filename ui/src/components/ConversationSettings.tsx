@@ -18,6 +18,8 @@ interface ConversationSettingsProps {
   setSelectedModel: (v: string) => void;
   selectedEffort: ModelEffort | null;
   setSelectedEffort: (v: ModelEffort | null) => void;
+  selectedAccessPlan?: string | null;
+  setSelectedAccessPlan?: (v: string | null) => void;
   models: ModelsResponse | null;
   showAllModels: boolean;
   setShowAllModels: (v: boolean) => void;
@@ -36,6 +38,8 @@ export function ConversationSettings({
   setSelectedModel,
   selectedEffort,
   setSelectedEffort,
+  selectedAccessPlan = null,
+  setSelectedAccessPlan,
   models,
   showAllModels,
   setShowAllModels,
@@ -63,6 +67,8 @@ export function ConversationSettings({
         setSelectedModel={setSelectedModel}
         selectedEffort={selectedEffort}
         setSelectedEffort={setSelectedEffort}
+        selectedAccessPlan={selectedAccessPlan}
+        {...(setSelectedAccessPlan ? { setSelectedAccessPlan } : {})}
         models={models}
         showAllModels={showAllModels}
         setShowAllModels={setShowAllModels}

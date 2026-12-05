@@ -1221,3 +1221,27 @@
 .statebar-monitored:focus-visible {
   color: var(--text-primary);
 }
+
+.conv-model-plan {
+  opacity: 0.75;
+}
+
+.conv-model-plan--unavailable {
+  color: var(--error-color, #f87171);
+  opacity: 1;
+}
+
+.model-picker-plan {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.model-picker-plan select {
+  font: inherit;
+}
+
+.model-picker-plan-ctx {
+  opacity: 0.7;
+}

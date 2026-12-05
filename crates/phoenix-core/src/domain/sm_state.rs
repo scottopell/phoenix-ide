@@ -2986,6 +2986,11 @@ pub struct ConvContext {
     pub execution_environment: ConversationExecutionEnvironment,
     #[allow(dead_code)] // Used by LLM client selection
     pub model_id: String,
+    /// The access plan this conversation is pinned to; with `model_id` it
+    /// names the one execution route every request uses. `None` only when no
+    /// plan served the model when the runtime was built, so nothing was
+    /// pinned and every request fails as unavailable.
+    pub access_plan: Option<String>,
     pub effort: Option<crate::domain::llm_types::ModelEffort>,
     pub effective_effort: crate::domain::llm_types::EffectiveEffort,
     pub service_tier: crate::domain::llm_types::ServiceTier,
@@ -3049,6 +3054,7 @@ impl ConvContext {
         model_id: impl Into<String>,
         context_window: usize,
         output_budget: usize,
+        access_plan: Option<String>,
     ) -> Self {
         Self::with_execution_environment(
             conversation_id,
@@ -3056,6 +3062,7 @@ impl ConvContext {
             model_id,
             context_window,
             output_budget,
+            access_plan,
         )
     }
 
@@ -3065,6 +3072,7 @@ impl ConvContext {
         model_id: impl Into<String>,
         context_window: usize,
         output_budget: usize,
+        access_plan: Option<String>,
     ) -> Self {
         let id = conversation_id.into();
         Self {
@@ -3074,6 +3082,7 @@ impl ConvContext {
             sub_agent_grace: false,
             execution_environment,
             model_id: model_id.into(),
+            access_plan,
             is_sub_agent: false,
             effort: None,
             effective_effort: crate::domain::llm_types::EffectiveEffort::native_unknown(),
@@ -3103,6 +3112,7 @@ impl ConvContext {
         model_id: impl Into<String>,
         context_window: usize,
         output_budget: usize,
+        access_plan: Option<String>,
     ) -> Self {
         let mut context = Self::with_execution_environment(
             conversation_id,
@@ -3110,6 +3120,7 @@ impl ConvContext {
             model_id,
             context_window,
             output_budget,
+            access_plan,
         );
         context.resource_scope = crate::work_scope::ResourceScopeKey::Coordinator;
         context.is_coordinator = true;
@@ -3146,6 +3157,7 @@ impl ConvContext {
         context_window: usize,
         output_budget: usize,
         root_conversation_id: impl Into<String>,
+        access_plan: Option<String>,
     ) -> Self {
         Self::sub_agent_with_environment(
             conversation_id,
@@ -3154,6 +3166,7 @@ impl ConvContext {
             context_window,
             output_budget,
             root_conversation_id,
+            access_plan,
         )
     }
 
@@ -3164,6 +3177,7 @@ impl ConvContext {
         context_window: usize,
         output_budget: usize,
         root_conversation_id: impl Into<String>,
+        access_plan: Option<String>,
     ) -> Self {
         Self {
             conversation_id: conversation_id.into(),
@@ -3172,6 +3186,7 @@ impl ConvContext {
             root_conversation_id: root_conversation_id.into(),
             execution_environment,
             model_id: model_id.into(),
+            access_plan,
             is_sub_agent: true,
             effort: None,
             effective_effort: crate::domain::llm_types::EffectiveEffort::native_unknown(),

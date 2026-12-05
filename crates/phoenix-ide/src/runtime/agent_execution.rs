@@ -150,6 +150,7 @@ impl SpawnCatalog {
         agent_type: Option<&str>,
         selection: Option<&ExecutionSelection>,
         parent_model: &str,
+        parent_plan: Option<&str>,
         parent_effort: Option<ModelEffort>,
     ) -> Result<SelectedWorker, String> {
         let agent = agent_type
@@ -198,13 +199,12 @@ impl SpawnCatalog {
                 if let Some(execution) = agent.and_then(|agent| agent.execution.clone()) {
                     execution
                 } else {
-                    let route = self
-                        .routes
-                        .iter()
-                        .find(|route| route.model == parent_model)
+                    let route = parent_plan
+                        .and_then(|plan| self.route(parent_model, plan))
                         .ok_or_else(|| {
                             self.execution_error(&format!(
-                                "Parent model '{parent_model}' is unavailable"
+                                "Parent route '{parent_model}' through '{}' is unavailable",
+                                parent_plan.unwrap_or("no access plan")
                             ))
                         })?;
                     ExecutionCandidate {
@@ -312,7 +312,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
             vec![route("sol", "codex"), route("luna", "codex")],
         );
         let selected = catalog
-            .select(Some("reviewer"), None, "luna", None)
+            .select(Some("reviewer"), None, "luna", Some("codex"), None)
             .unwrap();
         assert_eq!(selected.execution.model, "sol");
         assert_eq!(selected.execution.connection, "codex");
@@ -322,7 +322,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
             Some("Review the task carefully.")
         );
         assert!(catalog
-            .select(Some("unavailable"), None, "sol", None)
+            .select(Some("unavailable"), None, "sol", Some("codex"), None)
             .is_err());
         let definition = catalog.tool_definition("gpt-5.6-luna", true, false);
         let agents = &definition.input_schema["properties"]["tasks"]["items"]["properties"]
@@ -372,7 +372,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
     fn generic_omission_inherits_parent_execution() {
         let catalog = SpawnCatalog::resolve(&AgentConfig::default(), vec![route("sol", "codex")]);
         let selected = catalog
-            .select(None, None, "sol", Some(ModelEffort::High))
+            .select(None, None, "sol", Some("codex"), Some(ModelEffort::High))
             .unwrap();
         assert_eq!(selected.execution.model, "sol");
         assert_eq!(selected.execution.connection, "codex");
@@ -381,31 +381,54 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
     }
 
     #[test]
+    fn generic_omission_inherits_exact_parent_plan_without_substitution() {
+        let catalog = SpawnCatalog::resolve(
+            &AgentConfig::default(),
+            vec![route("sol", "openai"), route("sol", "codex")],
+        );
+        let selected = catalog
+            .select(None, None, "sol", Some("codex"), None)
+            .unwrap();
+        assert_eq!(selected.execution.connection, "codex");
+        let catalog = SpawnCatalog::resolve(&AgentConfig::default(), vec![route("sol", "openai")]);
+        let error = catalog
+            .select(None, None, "sol", Some("codex"), None)
+            .err()
+            .expect("a vanished parent route must not be substituted");
+        assert!(error.contains("Parent route 'sol' through 'codex' is unavailable"));
+        assert!(catalog.select(None, None, "sol", None, None).is_err());
+    }
+
+    #[test]
     fn unknown_worker_lists_only_callable_alternatives() {
         let catalog = SpawnCatalog::resolve(&config(), vec![route("sol", "codex")]);
         let error = catalog
-            .select(Some("ghost"), None, "sol", None)
+            .select(Some("ghost"), None, "sol", Some("codex"), None)
             .err()
             .expect("unknown worker must be rejected");
         assert_eq!(
             error,
             "Unknown or unavailable agent_type 'ghost'. Callable agents: reviewer. Omit agent_type for a generic worker."
         );
-        assert!(catalog.select(Some("reviewer"), None, "sol", None).is_ok());
+        assert!(catalog
+            .select(Some("reviewer"), None, "sol", Some("codex"), None)
+            .is_ok());
     }
 
     #[test]
     fn unknown_worker_with_empty_catalog_explains_generic_selection() {
         let catalog = SpawnCatalog::resolve(&AgentConfig::default(), vec![route("sol", "codex")]);
         let error = catalog
-            .select(Some("ghost"), None, "sol", None)
+            .select(Some("ghost"), None, "sol", Some("codex"), None)
             .err()
             .expect("unknown worker must be rejected");
         assert_eq!(
             error,
             "Unknown or unavailable agent_type 'ghost'. No named workers are callable. Omit agent_type for a generic worker."
         );
-        assert!(catalog.select(None, None, "sol", None).is_ok());
+        assert!(catalog
+            .select(None, None, "sol", Some("codex"), None)
+            .is_ok());
     }
 
     #[test]
@@ -427,7 +450,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
             },
         ] {
             let error = catalog
-                .select(None, Some(&selection), "luna", None)
+                .select(None, Some(&selection), "luna", Some("codex"), None)
                 .err()
                 .unwrap();
             let suggestions = error.split_once("Callable tiers:").unwrap().1;
@@ -442,6 +465,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
                         name: "fast".into()
                     }),
                     "luna",
+                    Some("codex"),
                     None
                 )
                 .is_ok());
@@ -454,6 +478,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
                     name: "stale".into(),
                 }),
                 "luna",
+                Some("codex"),
                 None,
             )
             .err()
@@ -469,6 +494,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
                     reasoning_effort: None,
                 }),
                 "luna",
+                Some("codex"),
                 None
             )
             .is_ok());
@@ -490,6 +516,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
                 Some("reviewer"),
                 Some(&explicit),
                 "sol",
+                Some("codex"),
                 Some(ModelEffort::High),
             )
             .unwrap();
@@ -504,6 +531,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
                 Some("reviewer"),
                 Some(&tier),
                 "sol",
+                Some("codex"),
                 Some(ModelEffort::High),
             )
             .unwrap();
@@ -519,7 +547,9 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
             &config,
             vec![route("opus", "anthropic"), route("sol", "codex")],
         );
-        assert!(catalog.select(Some("reviewer"), None, "sol", None).is_err());
+        assert!(catalog
+            .select(Some("reviewer"), None, "sol", Some("codex"), None)
+            .is_err());
     }
 
     #[test]
@@ -531,7 +561,13 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
             reasoning_effort: None,
         };
         assert!(catalog
-            .select(Some("reviewer"), Some(&selection), "sol", None)
+            .select(
+                Some("reviewer"),
+                Some(&selection),
+                "sol",
+                Some("codex"),
+                None
+            )
             .is_err());
     }
 
@@ -549,7 +585,7 @@ execution = [{model = "gpt-5.4-mini", connection = "codex", reasoning_effort = "
         .unwrap();
         let catalog = SpawnCatalog::resolve(&config, vec![route("gpt-5.6-luna", "codex")]);
         let named = catalog
-            .select(Some("legacy"), None, "gpt-5.6-luna", None)
+            .select(Some("legacy"), None, "gpt-5.6-luna", Some("codex"), None)
             .unwrap();
         assert_eq!(named.execution.model, "gpt-5.6-luna");
     }
@@ -564,7 +600,8 @@ execution = [{model = "gpt-5.4-mini", connection = "codex", reasoning_effort = "
             reasoning_effort: None,
         };
 
-        let Err(error) = catalog.select(None, Some(&selection), "gpt-5.6-sol", None) else {
+        let Err(error) = catalog.select(None, Some(&selection), "gpt-5.6-sol", Some("codex"), None)
+        else {
             panic!("explicit unavailable model must not be remapped");
         };
         assert!(error.contains("Model 'gpt-5.4' through 'codex' was not advertised"));
@@ -592,7 +629,8 @@ execution = [
                 route("gpt-5.6-sol", "openai_responses"),
             ],
         );
-        let Err(error) = catalog.select(Some("legacy"), None, "gpt-5.6-luna", None) else {
+        let Err(error) = catalog.select(Some("legacy"), None, "gpt-5.6-luna", Some("codex"), None)
+        else {
             panic!("unavailable required replacement must stop fallback");
         };
         assert!(error.contains("requires replacement 'gpt-5.6-sol' through 'codex'"));
@@ -614,7 +652,7 @@ execution = [
         );
 
         let selected = catalog
-            .select(None, Some(&explicit), "gpt-5.6-sol", None)
+            .select(None, Some(&explicit), "gpt-5.6-sol", Some("codex"), None)
             .unwrap();
         assert_eq!(selected.execution.model, "gpt-5.5");
         assert_eq!(selected.execution.connection, "openai_responses");
@@ -630,14 +668,14 @@ execution = [
         );
         assert_eq!(
             first
-                .select(Some("reviewer"), None, "sol", None)
+                .select(Some("reviewer"), None, "sol", Some("codex"), None)
                 .unwrap()
                 .execution
                 .model,
             "sol"
         );
         assert_eq!(
-            next.select(Some("reviewer"), None, "sol", None)
+            next.select(Some("reviewer"), None, "sol", Some("codex"), None)
                 .unwrap()
                 .execution
                 .model,

@@ -64,6 +64,18 @@ fn empty_tags() -> &'static BTreeMap<String, String> {
     EMPTY.get_or_init(BTreeMap::new)
 }
 
+/// Test-only snapshot of a service's configured route fields.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RouteDebug {
+    pub headers: Vec<(String, String)>,
+    pub request_tags: BTreeMap<String, String>,
+    pub anthropic_base_url: Option<String>,
+    pub openai_responses_base_url: Option<String>,
+    pub openai_chat_completions_base_url: Option<String>,
+}
+
 /// Unified service implementation that dispatches by API format
 pub struct LlmServiceImpl {
     pub spec: ModelSpec,
@@ -93,6 +105,8 @@ pub struct LlmServiceImpl {
     /// WebSocket continuation is shared by all calls through this service and
     /// isolated by the caller's prompt-cache cohort.
     attempt_deadline: LlmAttemptDeadline,
+    /// Declared access plan; appended to the continuation route key.
+    route_key_access: Option<crate::AccessPlanName>,
     pub(crate) codex_ws_sessions: Arc<Mutex<openai::CodexWsSessions>>,
 }
 
@@ -121,6 +135,7 @@ impl LlmServiceImpl {
             codex_credential: None,
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
+            route_key_access: None,
         }
     }
 
@@ -150,12 +165,19 @@ impl LlmServiceImpl {
             codex_credential: Some(codex_credential),
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
+            route_key_access: None,
         }
     }
 
     #[must_use]
     pub(crate) fn with_request_name(mut self, name: crate::models::RequestModelName) -> Self {
         self.request_name = name;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_declared_access_plan(mut self, plan: crate::AccessPlanName) -> Self {
+        self.route_key_access = Some(plan);
         self
     }
 
@@ -325,7 +347,7 @@ impl LlmService for LlmServiceImpl {
             self.spec.backend.header_value(),
             self.request_name.as_str()
         );
-        if self.use_codex_backend {
+        let route = if self.use_codex_backend {
             let account_id = self
                 .codex_credential
                 .as_ref()
@@ -336,7 +358,22 @@ impl LlmService for LlmServiceImpl {
             )
         } else {
             route
+        };
+        match &self.route_key_access {
+            Some(plan) => format!("{route}:access={plan}"),
+            None => route,
         }
+    }
+
+    #[cfg(test)]
+    fn route_debug(&self) -> Option<RouteDebug> {
+        Some(RouteDebug {
+            headers: self.custom_headers.clone(),
+            request_tags: self.request_tags.clone(),
+            anthropic_base_url: self.anthropic_base_url.clone(),
+            openai_responses_base_url: self.openai_responses_base_url.clone(),
+            openai_chat_completions_base_url: self.openai_chat_completions_base_url.clone(),
+        })
     }
 
     fn uses_codex_bridge(&self) -> bool {
@@ -362,6 +399,21 @@ impl LlmService for LlmServiceImpl {
         } else {
             super::ContinuationRequestLimits::TokenWindowOnly
         }
+    }
+
+    #[cfg(test)]
+    fn route_wire_snapshot(&self) -> Option<super::RouteWireSnapshot> {
+        let endpoint = match self.spec.backend.api_format() {
+            ApiFormat::Anthropic => self.anthropic_base_url.clone(),
+            ApiFormat::OpenAIResponses => self.openai_responses_base_url.clone(),
+            ApiFormat::OpenAIChatCompletions => self.openai_chat_completions_base_url.clone(),
+        };
+        Some(super::RouteWireSnapshot {
+            request_tags: self.effective_request_tags(endpoint.as_deref()).clone(),
+            endpoint,
+            auth_style: format!("{:?}", self.auth.style()),
+            headers: self.headers_for_provider(),
+        })
     }
 }
 
@@ -1011,6 +1063,7 @@ mod tests {
             codex_credential: None,
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
+            route_key_access: None,
         };
 
         assert_eq!(
@@ -1040,6 +1093,7 @@ mod tests {
                 codex_credential: None,
                 codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
                 attempt_deadline: LlmAttemptDeadline::default(),
+                route_key_access: None,
             };
             assert_eq!(
                 service.attempt_transport(true),

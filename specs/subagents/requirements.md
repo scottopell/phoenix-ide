@@ -190,13 +190,14 @@ sub-agent work completes or fails within a bounded time.
 ### REQ-SA-007: Model Selection
 
 THE SYSTEM SHALL accept one optional execution selector per task: a configured
-tier or an explicit model and connection with optional effort
+tier or an explicit model and connection with optional effort, where the
+connection names an access plan (`specs/llm/requirements.md` REQ-LLM-015)
 AND SHALL allow the selector independently of an optional named worker
 AND SHALL NOT accept simultaneous tier and explicit-model selections
 
 WHEN execution is omitted
 THE SYSTEM SHALL use the named worker's ordered candidates if declared,
-otherwise inherit the parent's model, connection, and effort as one choice
+otherwise inherit the parent's exact model, access plan, and effort as one choice
 
 WHEN explicit model execution omits effort
 THE SYSTEM SHALL use the selected model's native default, without inheriting
@@ -205,7 +206,8 @@ worker, tier, or parent effort
 WHEN execution explicitly names a model and connection
 THE SYSTEM SHALL use that exact route or reject it, without fallback
 
-THE SYSTEM SHALL expose only usable model routes and eligible tiers, with
+THE SYSTEM SHALL expose only advertised model routes, one choice per
+(model, access plan) pair, and eligible tiers, with
 explicit effort choices constrained to known supported values
 AND SHALL validate the whole batch before creating any child
 

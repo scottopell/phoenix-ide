@@ -834,13 +834,18 @@ async fn admit(state: &AppState, c: &Config, request: &SlackRequest) -> Result<(
             existing
         } else {
             let home = state.runtime_env.home().to_string_lossy().into_owned();
+            let model = state.llm_registry.default_model_id();
             let intent = ProductCreationIntent {
+                access_plan: state
+                    .llm_registry
+                    .default_plan_for(&model)
+                    .map(|plan| plan.as_str().to_owned()),
                 cwd: home,
                 objective: assignment(request),
                 origin: ProductCreationOrigin::SlackGateway {
                     request_id: request.request_id.clone(),
                 },
-                model: Some(state.llm_registry.default_model_id()),
+                model: Some(model),
                 effort: None,
                 llm_language: state.db.get_default_llm_language().await.map_err(err)?,
                 images: vec![],
@@ -1286,7 +1291,7 @@ mod tests {
                         .find(|r| r.request_id == request.request_id)
                         .unwrap();
                     if !current.admitted {
-                        admit(&state, &c, &current).await.unwrap();
+                        Box::pin(admit(&state, &c, &current)).await.unwrap();
                     }
                     let count: i64 = sqlx::query_scalar(
                         "SELECT COUNT(*) FROM slack_gateway_return_coverage WHERE request_id=?1",

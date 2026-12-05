@@ -59,6 +59,102 @@ fn model_and_worker_readers_accept_each_others_sections() {
         parse_models(&content).unwrap().unwrap()[0].id,
         "local-open-weight"
     );
+
+    let with_access = format!("{content}\n{ACCESS}");
+    let workers = phoenix_agents::parse_config(&with_access).unwrap();
+    assert_eq!(
+        workers.tiers["fast"][0].connection,
+        "openai_chat_completions"
+    );
+    let parsed = parse_user_config(&with_access).unwrap();
+    assert_eq!(parsed.models.unwrap()[0].id, "local-open-weight");
+    assert!(parsed.access.is_some());
+    // Root dotted keys and inline tables reach both readers too.
+    let dotted = content.replacen(
+        "version = 1\n",
+        "version = 1\naccess.gw.auth = { kind = 'env', var = 'K' }\n\
+         access.gw.endpoints.openai_chat_completions = 'https://gw.test/v1/chat/completions'\n\
+         routing = { default = ['gw'] }\n",
+        1,
+    );
+    phoenix_agents::parse_config(&dotted).unwrap();
+    assert!(parse_user_config(&dotted).unwrap().access.is_some());
+}
+
+const ACCESS: &str = r#"
+[access.gw]
+auth = { kind = "env", var = "GW_KEY" }
+endpoints = { openai_chat_completions = "https://gw.example.test/v1/chat/completions" }
+include = ["local-*"]
+names = { overrides = { "local-open-weight" = "gw/open" } }
+
+[routing]
+default = ["gw"]
+models = { "local-open-weight" = ["gw"] }
+default_model = "local-open-weight"
+"#;
+
+#[test]
+fn access_is_validated_against_builtin_and_external_models() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, format!("{}\n{ACCESS}", config())).unwrap();
+    let loaded = load_user_config(&path, None).unwrap();
+    let access = loaded.access.unwrap();
+    let external = &loaded.external_models[0];
+    let gw = access.plan("gw").unwrap();
+    assert!(gw.statically_serves(external));
+    assert_eq!(gw.request_name(external).as_str(), "gw/open");
+    assert_eq!(access.routing().default_model(), Some("local-open-weight"));
+
+    // Without the [[models]] entry the references are unknown.
+    std::fs::write(&path, format!("version = 1\n{ACCESS}")).unwrap();
+    let error = load_user_config(&path, None).unwrap_err();
+    assert!(error.contains(path.to_str().unwrap()), "{error}");
+    assert!(
+        error.contains("unknown model 'local-open-weight'"),
+        "{error}"
+    );
+
+    // PHOENIX_LLM_MODELS additions count as catalog models.
+    let env_models = r#"[{"id":"local-open-weight","backend":"openai_chat_completions","description":"env","context_window":1000,"max_output_tokens":100,"recommended":false,"supports_tool_search":false}]"#;
+    assert!(load_user_config(&path, Some(env_models))
+        .unwrap()
+        .access
+        .is_some());
+}
+
+#[test]
+fn access_and_llm_cannot_be_combined_and_error_names_replacements() {
+    let with_llm = format!(
+        "version = 1\n[llm]\napi_key_helper = 'x'\ndefault_model = 'claude-sonnet-5'\n\
+         anthropic_base_url = 'https://gw.test/v1/messages'\n\
+         [llm.custom_headers]\nX = 'y'\n[llm.request_models.anthropic]\n'claude-sonnet-5' = 'x'\n{ACCESS}"
+    );
+    let error = parse_user_config(&with_llm).err().unwrap();
+    for expected in [
+        "[access] and [llm] cannot be combined",
+        "llm.api_key_helper -> access.<name>.auth",
+        "llm.default_model -> routing.default_model",
+        "llm.anthropic_base_url -> access.<name>.endpoints.anthropic",
+        "llm.custom_headers -> access.<name>.headers",
+        "llm.request_models -> access.<name>.names.overrides",
+    ] {
+        assert!(error.contains(expected), "missing '{expected}' in {error}");
+    }
+    assert!(!error.contains("llm.request_tags"), "{error}");
+    let empty_llm = parse_user_config(&format!("version = 1\n[llm]\n{ACCESS}"))
+        .err()
+        .unwrap();
+    assert!(empty_llm.contains("[access] and [llm] cannot be combined"));
+}
+
+#[test]
+fn routing_requires_access() {
+    let error = parse_user_config("version = 1\n[routing]\ndefault = ['codex']\n")
+        .err()
+        .unwrap();
+    assert!(error.contains("[routing] requires [access]"), "{error}");
 }
 
 #[test]
@@ -230,9 +326,9 @@ execution = [{{ model = "local-open-weight", connection = "openai_chat_completio
     assert_eq!(workers.agents[0].name, "reviewer");
     assert_eq!(workers.tiers["fast"][0].model, "local-open-weight");
 
-    let (models, llm) = parse_user_config(&content).unwrap();
-    assert_eq!(models.unwrap()[0].id, "local-open-weight");
-    let llm = llm.unwrap();
+    let parsed = parse_user_config(&content).unwrap();
+    assert_eq!(parsed.models.unwrap()[0].id, "local-open-weight");
+    let llm = parsed.llm.unwrap();
     assert_eq!(llm.api_key_helper.as_deref(), Some("ddtool auth token"));
     assert_eq!(llm.api_key_helper_ttl_ms, Some(3_600_000));
     assert_eq!(llm.auth_header, Some(UserAuthHeader::Bearer));

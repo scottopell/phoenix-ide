@@ -233,6 +233,7 @@ mod tests {
             &usage,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -263,6 +264,7 @@ mod tests {
                 &usage,
                 None,
                 Some(&attempt),
+                None,
             )
             .await
             .unwrap();
@@ -276,6 +278,7 @@ mod tests {
                 &Usage::default(),
                 None,
                 Some(&attempt),
+                None,
             )
             .await
             .unwrap();
@@ -323,11 +326,11 @@ mod tests {
             stream: ProviderStreamTelemetry::non_streaming(),
             outcome: LlmAttemptOutcome::NetworkError,
         };
-        db.upsert_llm_request_metrics(&metrics).await.unwrap();
+        db.upsert_llm_request_metrics(&metrics, None).await.unwrap();
         let mut later = metrics.clone();
         later.capacity_plan_id = Some(resumed.plan_id.clone());
         later.outcome = LlmAttemptOutcome::Success;
-        db.upsert_llm_request_metrics(&later).await.unwrap();
+        db.upsert_llm_request_metrics(&later, None).await.unwrap();
         let usage = Usage {
             input_tokens: 200,
             output_tokens: 50,
@@ -355,6 +358,7 @@ mod tests {
             &usage,
             None,
             Some(&attempt),
+            None,
         )
         .await
         .unwrap();

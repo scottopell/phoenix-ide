@@ -411,6 +411,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         objective: row.objective,
         model: row.model ?? null,
         effort: row.effort ?? null,
+        access_plan: row.access_plan ?? null,
         images: row.images,
         llm_language: row.llm_language,
       });
@@ -538,6 +539,8 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             setSelectedModel={conv.setSelectedModel}
             selectedEffort={conv.selectedEffort}
             setSelectedEffort={conv.setSelectedEffort}
+            selectedAccessPlan={conv.selectedAccessPlan}
+            setSelectedAccessPlan={conv.setSelectedAccessPlan}
             models={conv.models}
             showAllModels={conv.showAllModels}
             setShowAllModels={conv.setShowAllModels}
@@ -624,6 +627,8 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             setSelectedModel={conv.setSelectedModel}
             selectedEffort={conv.selectedEffort}
             setSelectedEffort={conv.setSelectedEffort}
+            selectedAccessPlan={conv.selectedAccessPlan}
+            setSelectedAccessPlan={conv.setSelectedAccessPlan}
             models={conv.models}
             showAllModels={conv.showAllModels}
             setShowAllModels={conv.setShowAllModels}

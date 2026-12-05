@@ -45,8 +45,10 @@ entity CallableCatalog {
 -- load_user_configuration(): version-1 XDG TOML, read once per parent runtime;
 --   missing file means empty agents/tiers. Invalid schema/version is diagnosed.
 -- configuration_valid(configuration): format and version validity.
--- available_routes(): configured, enabled backend slots with required credentials
---   and registered models. Provider-family membership alone is insufficient.
+-- available_routes(): advertised (model, access plan) routes in routing order
+--   (llm REQ-LLM-015..017): a declared `[access.<name>]` plan, or a synthesized
+--   legacy plan when `[access]` is absent. Provider-family membership alone is
+--   insufficient.
 -- resolve_catalog(configuration, routes, parent_execution): resolves all named
 --   worker and tier defaults against these routes. Unavailable candidates are
 --   skipped in order. A reached candidate with known incompatible effort makes
@@ -119,9 +121,10 @@ contract CallableSelection {
         -- its request snapshot. Unavailable defaults are not delegated to the
         -- caller to discover by failing a spawn.
     @invariant RouteIdentity
-        -- Model, logical connection, and effort travel as one resolved choice.
-        -- Connection names identify configured backend slots, not accounts or
-        -- endpoints preserved across operator reconfiguration.
+        -- Model, access plan, and effort travel as one resolved choice.
+        -- A connection name identifies an access plan, not an account or
+        -- endpoint preserved across operator reconfiguration. Inheritance
+        -- uses the parent's exact plan, never another plan serving the model.
     @invariant AuthoritySeparation
         -- Worker definitions have no mode, tools, or authority. Permissions
         -- depend only on the spawn request and parent's authority.

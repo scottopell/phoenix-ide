@@ -60,6 +60,7 @@ async fn preparing(db: &crate::db::Database, id: &str, count: usize) -> PoolRunt
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         ),
         state,
         DatabaseStorage::new(db.clone()),

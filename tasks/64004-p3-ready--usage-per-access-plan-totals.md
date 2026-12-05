@@ -1,0 +1,1 @@
+Usage records the access plan per turn (`turn_usage.access_plan`) and per request (`llm_request_metrics.access_plan`), but the Usage overview only shows it on per-turn rows. Add per-plan totals (tokens, requests, by model) so users can see which account billed what.

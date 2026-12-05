@@ -1,0 +1,1 @@
+Let `[agents.*]` / `[tiers.*]` execution candidates omit `connection`, meaning "use the routing default for this model" (REQ-LLM-016), instead of requiring an exact access plan. Keep the spawn_agents tool schema exact.

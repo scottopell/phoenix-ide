@@ -372,7 +372,8 @@ class PhoenixClient:
         resp.raise_for_status()
         return resp.json()
 
-    def create_conversation(self, cwd: str, text: str, images: list[dict], model: str | None = None) -> dict:
+    def create_conversation(self, cwd: str, text: str, images: list[dict], model: str | None = None,
+                            access_plan: str | None = None) -> dict:
         """Create new conversation with initial message."""
         import uuid
         selected_model = model or self.get_models().get("default")
@@ -385,6 +386,8 @@ class PhoenixClient:
             "images": images,
             "message_id": str(uuid.uuid4()),
         }
+        if access_plan:
+            payload["access_plan"] = access_plan
         resp = self.http.post(
             f"{self.base_url}/api/conversations/new",
             json=payload
@@ -881,6 +884,18 @@ def parse_kv_pairs(pairs: tuple[str, ...]) -> dict[str, str]:
     return out
 
 
+def format_model_access_plans(model: dict) -> str:
+    """Model's access plans, default first and starred: ``codex*, openai``."""
+    default = model.get('default_access_plan')
+    plans = [route.get('plan') for route in model.get('access_plans') or [] if route.get('plan')]
+    if not plans:
+        return ""
+    if default in plans:
+        plans.remove(default)
+        plans.insert(0, default)
+    return ", ".join(f"{plan}*" if plan == default else plan for plan in plans)
+
+
 @click.command()
 @click.argument('message', required=False)
 @click.option('-c', '--conversation', envvar='PHOENIX_CONVERSATION',
@@ -891,6 +906,8 @@ def parse_kv_pairs(pairs: tuple[str, ...]) -> dict[str, str]:
               help='Image file to attach (can be repeated)')
 @click.option('-m', '--model', default=None,
               help='Model ID for new conversations (e.g. claude-4.5-sonnet)')
+@click.option('--access-plan', 'access_plan', default=None, metavar='NAME',
+              help='Access plan for new conversations (see --list-models)')
 @click.option('--list-models', is_flag=True, help='List available models and exit')
 @click.option('--list-projects', is_flag=True, help='List projects and exit')
 # Discovery (REQ-CLI-011)
@@ -947,7 +964,7 @@ def parse_kv_pairs(pairs: tuple[str, ...]) -> dict[str, str]:
 @click.option('--poll', is_flag=True, help='Use polling instead of SSE streaming')
 @click.option('--password', envvar='PHOENIX_PASSWORD', default=None,
               help='Password for authenticated access (or set PHOENIX_PASSWORD)')
-def main(message, conversation, directory, images, model, list_models, list_projects, list_conversations, search_conversations, search_limit, respond, respond_json, dismiss_question, dismiss_error, cancel_steer, continue_conv, diff, git_status, usage, system_prompt, tasks, show_version, deployment, show_env, mcp_status, usage_overview, trajectory_export, api_url, timeout, poll_interval, poll, password):
+def main(message, conversation, directory, images, model, access_plan, list_models, list_projects, list_conversations, search_conversations, search_limit, respond, respond_json, dismiss_question, dismiss_error, cancel_steer, continue_conv, diff, git_status, usage, system_prompt, tasks, show_version, deployment, show_env, mcp_status, usage_overview, trajectory_export, api_url, timeout, poll_interval, poll, password):
     """Send a message to Phoenix IDE and wait for response.
 
     Uses SSE (Server-Sent Events) for real-time streaming by default.
@@ -1143,7 +1160,9 @@ def main(message, conversation, directory, images, model, list_models, list_proj
         default_model = data.get('default', '')
         for m in data['models']:
             marker = " (default)" if m['id'] == default_model else ""
-            click.echo(f"  {m['id']:30s} {m.get('provider', ''):10s} {m.get('description', '')}{marker}")
+            plans = format_model_access_plans(m)
+            via = f"  via {plans}" if plans else ""
+            click.echo(f"  {m['id']:30s} {m.get('provider', ''):10s} {m.get('description', '')}{marker}{via}")
         return
 
     if list_projects:
@@ -1299,7 +1318,7 @@ def main(message, conversation, directory, images, model, list_models, list_proj
     else:
         cwd = directory or os.getcwd()
         click.echo("Sending message...", err=True)
-        conv = client.create_conversation(cwd, message, image_data, model=model)
+        conv = client.create_conversation(cwd, message, image_data, model=model, access_plan=access_plan)
         mode_label = conv.get('conv_mode_label', '')
         mode_suffix = f" ({mode_label})" if mode_label else ""
         click.echo(f"Created conversation: {conv.get('slug', conv['id'])}{mode_suffix}", err=True)

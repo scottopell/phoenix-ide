@@ -1,6 +1,8 @@
 import { useId } from 'react';
 import type { EffortCapabilities, ModelEffort, ModelsResponse, ModelInfo } from '../api';
 import { DirectoryPicker } from './DirectoryPicker';
+import { defaultAccessPlan, hasPlanChoice, modelPlanNames, resolvePlanRoute } from '../accessPlans';
+import './SettingsFields.css';
 
 const EFFORT_LABELS: Record<ModelEffort, string> = {
   none: 'None',
@@ -36,7 +38,8 @@ export const DIR_STATUS_CONFIG = {
 export function SettingsFields({
   cwd, setCwd, onDirStatusChange, onGitStatusChange,
   selectedModel, setSelectedModel, selectedEffort, setSelectedEffort, models,
-  showAllModels, setShowAllModels, recentPaths = []
+  showAllModels, setShowAllModels, recentPaths = [],
+  selectedAccessPlan = null, setSelectedAccessPlan,
 }: {
   cwd: string;
   setCwd: (v: string) => void;
@@ -50,6 +53,9 @@ export function SettingsFields({
   showAllModels: boolean;
   setShowAllModels: (v: boolean) => void;
   recentPaths?: readonly string[];
+  /** null = the selected model's routing default plan. */
+  selectedAccessPlan?: string | null;
+  setSelectedAccessPlan?: (v: string | null) => void;
 }) {
   const directoryId = useId();
 
@@ -58,7 +64,11 @@ export function SettingsFields({
   const totalCount = models?.models.length || 0;
   const recommendedCount = models?.models.filter(m => m.recommended).length || 0;
   const selectedModelInfo = models?.models.find((m) => m.id === selectedModel) ?? null;
-  const effortCapabilities = selectedModelInfo?.effort_capabilities;
+  const routingDefaultPlan = defaultAccessPlan(selectedModelInfo);
+  const effectivePlan = selectedAccessPlan ?? routingDefaultPlan;
+  const routedModelInfo = selectedModelInfo ? resolvePlanRoute(selectedModelInfo, effectivePlan) : null;
+  const effortCapabilities = routedModelInfo?.effort_capabilities;
+  const showPlanSelect = setSelectedAccessPlan !== undefined && hasPlanChoice(selectedModelInfo);
 
   // Group by provider when showing all
   const groupedModels: Record<string, ModelInfo[]> = {};
@@ -129,6 +139,8 @@ export function SettingsFields({
           </span>
         </label>
       </label>
+      {(effortCapabilities?.support === 'supported' || showPlanSelect) && (
+      <div className="settings-effort-row">
       {effortCapabilities?.support === 'supported' && (
         <label className="settings-field">
           <span className="settings-field-label">Effort</span>
@@ -146,6 +158,24 @@ export function SettingsFields({
             ))}
           </select>
         </label>
+      )}
+      {showPlanSelect && (
+        <label className="settings-field settings-plan-field">
+          <span className="settings-field-label">via</span>
+          <select
+            className="settings-select"
+            aria-label="Access plan"
+            value={effectivePlan ?? ''}
+            onChange={(e) => setSelectedAccessPlan(e.target.value === routingDefaultPlan ? null : e.target.value)}
+            disabled={!models}
+          >
+            {modelPlanNames(selectedModelInfo).map((plan) => (
+              <option key={plan} value={plan}>{plan}</option>
+            ))}
+          </select>
+        </label>
+      )}
+      </div>
       )}
     </>
   );
