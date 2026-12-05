@@ -1,6 +1,7 @@
 import { Suspense, lazy, useState } from 'react';
 import type { ModelsResponse } from '../api';
 import { useAutoAuth } from '../hooks';
+import { helperPlanToRun } from '../accessPlans';
 
 const CredentialHelperPanel = lazy(() =>
   import('./CredentialHelperPanel').then(m => ({ default: m.CredentialHelperPanel }))
@@ -53,11 +54,14 @@ export function LlmStatusBanner({ models }: LlmStatusBannerProps) {
     );
   }
 
+  const helperPlanNeedingSignIn = helperPlanToRun(models.access_plans);
+
   if (showAuthPanel && credentialStatus && credentialStatus !== 'not_configured' && credentialStatus !== 'valid') {
     return (
       <Suspense fallback={null}>
         <CredentialHelperPanel
           active={showAuthPanel}
+          plan={helperPlanNeedingSignIn}
           onDismiss={() => {
             setShowAuthPanel(false);
           }}

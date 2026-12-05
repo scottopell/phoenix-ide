@@ -3,8 +3,11 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::access::{format_llm_conflict, validate_declared_access, RawPlan, RawRouting};
 use crate::models::{external_model_spec_from_config, ExternalModelSpec};
-use crate::{parse_external_models, AuthStyle, ModelSpec};
+use crate::{
+    all_models, merge_model_specs, parse_external_models, AuthStyle, DeclaredAccess, ModelSpec,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +47,8 @@ pub(super) struct UserLlmConfig {
 pub(super) struct LoadedUserConfig {
     pub external_models: Vec<ModelSpec>,
     pub llm: Option<UserLlmConfig>,
+    /// Declared access mode, validated against built-ins plus `external_models`.
+    pub access: Option<DeclaredAccess>,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +57,8 @@ struct ModelConfigFile {
     version: u32,
     llm: Option<UserLlmConfig>,
     models: Option<Vec<ExternalModelSpec>>,
+    access: Option<BTreeMap<String, RawPlan>>,
+    routing: Option<RawRouting>,
     #[serde(rename = "agents")]
     _agents: Option<serde::de::IgnoredAny>,
     #[serde(rename = "tiers")]
@@ -118,9 +125,48 @@ fn validate_llm(raw: UserLlmConfig) -> Result<UserLlmConfig, String> {
     })
 }
 
-fn parse_user_config(
-    content: &str,
-) -> Result<(Option<Vec<ModelSpec>>, Option<UserLlmConfig>), String> {
+/// `[access]` / `[routing]` as parsed; validated once the catalog is known.
+pub(super) struct RawAccessSection {
+    plans: BTreeMap<String, RawPlan>,
+    routing: Option<RawRouting>,
+}
+
+pub(super) struct ParsedUserConfig {
+    pub models: Option<Vec<ModelSpec>>,
+    pub llm: Option<UserLlmConfig>,
+    pub access: Option<RawAccessSection>,
+}
+
+/// `[llm]` fields that carry a value, for the `[access]` mixing error.
+fn present_llm_fields(llm: &UserLlmConfig) -> Vec<&'static str> {
+    [
+        ("llm.api_key_helper", llm.api_key_helper.is_some()),
+        (
+            "llm.api_key_helper_ttl_ms",
+            llm.api_key_helper_ttl_ms.is_some(),
+        ),
+        ("llm.auth_header", llm.auth_header.is_some()),
+        ("llm.default_model", llm.default_model.is_some()),
+        ("llm.anthropic_base_url", llm.anthropic_base_url.is_some()),
+        ("llm.openai_base_url", llm.openai_base_url.is_some()),
+        (
+            "llm.openai_responses_base_url",
+            llm.openai_responses_base_url.is_some(),
+        ),
+        (
+            "llm.openai_chat_completions_base_url",
+            llm.openai_chat_completions_base_url.is_some(),
+        ),
+        ("llm.custom_headers", !llm.custom_headers.is_empty()),
+        ("llm.request_tags", !llm.request_tags.is_empty()),
+        ("llm.request_models", llm.request_models.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(field, present)| present.then_some(field))
+    .collect()
+}
+
+fn parse_user_config(content: &str) -> Result<ParsedUserConfig, String> {
     let config: ModelConfigFile = toml::from_str(content).map_err(|error: toml::de::Error| {
         let detail: String = error.message().chars().take(240).collect();
         format!("Invalid Phoenix config: {detail}")
@@ -131,6 +177,20 @@ fn parse_user_config(
             config.version
         ));
     }
+    let access = match (config.access, config.routing) {
+        (Some(plans), routing) => {
+            if let Some(llm) = config.llm.as_ref() {
+                return Err(format_llm_conflict(&present_llm_fields(llm)));
+            }
+            Some(RawAccessSection { plans, routing })
+        }
+        (None, Some(_)) => {
+            return Err(
+                "[routing] requires [access]; declare access plans or remove [routing]".to_owned(),
+            )
+        }
+        (None, None) => None,
+    };
     let llm = config.llm.map(validate_llm).transpose()?;
     let models = config
         .models
@@ -149,12 +209,16 @@ fn parse_user_config(
                 .collect()
         })
         .transpose()?;
-    Ok((models, llm))
+    Ok(ParsedUserConfig {
+        models,
+        llm,
+        access,
+    })
 }
 
 #[cfg(test)]
 fn parse_models(content: &str) -> Result<Option<Vec<ModelSpec>>, String> {
-    parse_user_config(content).map(|(models, _)| models)
+    parse_user_config(content).map(|parsed| parsed.models)
 }
 
 #[cfg(test)]
@@ -169,9 +233,17 @@ pub(super) fn load_user_config(
     path: &Path,
     environment_models: Option<&str>,
 ) -> Result<LoadedUserConfig, String> {
-    let (models, llm) = match std::fs::read_to_string(path) {
+    let ParsedUserConfig {
+        models,
+        llm,
+        access,
+    } = match std::fs::read_to_string(path) {
         Ok(content) => parse_user_config(&content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((None, None)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ParsedUserConfig {
+            models: None,
+            llm: None,
+            access: None,
+        }),
         Err(error) => Err(format!("Cannot read Phoenix config: {}", error.kind())),
     }
     .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -212,9 +284,24 @@ pub(super) fn load_user_config(
             "loaded TOML [llm] configuration"
         );
     }
+    let access = access
+        .map(|section| {
+            let catalog = merge_model_specs(all_models(), &external_models);
+            validate_declared_access(section.plans, section.routing, &catalog)
+                .map_err(|error| format!("{}: {error}", path.display()))
+        })
+        .transpose()?;
+    if let Some(access) = access.as_ref() {
+        tracing::info!(
+            path = %path.display(),
+            plans = access.plans().len(),
+            "loaded TOML [access] plans"
+        );
+    }
     Ok(LoadedUserConfig {
         external_models,
         llm,
+        access,
     })
 }
 

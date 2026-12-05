@@ -48,9 +48,15 @@ pub(crate) fn is_official_responses_route(base_url_override: Option<&str>) -> bo
     base_url_override.is_none_or(|url| url == "https://api.openai.com/v1/responses")
 }
 
+pub(crate) const OFFICIAL_CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
+
+pub(crate) fn is_official_chat_completions_route(base_url_override: Option<&str>) -> bool {
+    base_url_override.is_none_or(|url| url == OFFICIAL_CHAT_COMPLETIONS_URL)
+}
+
 fn resolve_chat_endpoint(base_url_override: Option<&str>) -> String {
     base_url_override.map_or_else(
-        || "https://api.openai.com/v1/chat/completions".to_string(),
+        || OFFICIAL_CHAT_COMPLETIONS_URL.to_string(),
         std::string::ToString::to_string,
     )
 }
@@ -3683,7 +3689,7 @@ pub async fn complete_streaming_chat(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChatRoute {
+pub(crate) enum ChatRoute {
     OpenAi,
     GeminiGateway,
     GeminiDirect,
@@ -3693,7 +3699,7 @@ enum ChatRoute {
 const GOOGLE_GEMINI_API_HOST: &str = "generativelanguage.googleapis.com";
 
 impl ChatRoute {
-    fn for_model(spec: &ModelSpec, endpoint: Option<&str>) -> Self {
+    pub(crate) fn for_model(spec: &ModelSpec, endpoint: Option<&str>) -> Self {
         let Some(url) = endpoint.filter(|url| *url != "https://api.openai.com/v1/chat/completions")
         else {
             return Self::OpenAi;

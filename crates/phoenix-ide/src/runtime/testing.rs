@@ -3053,6 +3053,7 @@ impl StateStore for InMemoryStorage {
         usage: &phoenix_llm::Usage,
         _first_byte_at: Option<chrono::DateTime<chrono::Utc>>,
         _attempt: Option<&phoenix_core::domain::llm_types::UsageAttempt>,
+        _access_plan: Option<&str>,
     ) -> Result<(), String> {
         self.turn_usages
             .lock()
@@ -3072,6 +3073,7 @@ impl StateStore for InMemoryStorage {
     async fn upsert_llm_request_metrics(
         &self,
         metrics: &phoenix_llm::LlmAttemptMetrics,
+        _access_plan: Option<&str>,
     ) -> Result<(), String> {
         if let Some(started) = self.metrics_write_started.lock().unwrap().take() {
             let _ = started.send(());
@@ -3230,7 +3232,14 @@ impl TestRuntimeBuilder<MockLlmClient, MockToolExecutor> {
         let tools = Arc::new(self.tools.unwrap_or_default());
 
         let model_id = llm.model_id().to_string();
-        let context = ConvContext::new(&self.conv_id, self.working_dir, model_id, 200_000, 16_384);
+        let context = ConvContext::new(
+            &self.conv_id,
+            self.working_dir,
+            model_id,
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
 
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcaster = crate::runtime::SseBroadcaster::new(128, 0);
@@ -3727,6 +3736,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(128, 0);
@@ -3861,6 +3871,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(128, 0);
@@ -3975,6 +3986,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(128, 0);
@@ -4099,6 +4111,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(128, 0);
@@ -4236,6 +4249,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx = mpsc::channel::<Event>(32).0;
@@ -4324,13 +4338,21 @@ mod tests {
     /// Test that state machine cancel logic produces synthetic results
     /// (tests the state machine directly, not through runtime)
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn test_state_machine_cancel_produces_synthetic_results() {
         use crate::state_machine::state::{AssistantMessage, ToolCall, ToolInput};
         use crate::state_machine::{transition, CheckpointData, Effect};
         use phoenix_llm::ContentBlock;
         use std::path::PathBuf;
 
-        let context = ConvContext::new("test", PathBuf::from("/tmp"), "model", 200_000, 16_384);
+        let context = ConvContext::new(
+            "test",
+            PathBuf::from("/tmp"),
+            "model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
 
         // Build AssistantMessage with tool_use blocks for all 3 tools
         let assistant_message = AssistantMessage::new(
@@ -4459,6 +4481,7 @@ mod tests {
             200_000,
             16_384,
             "test-root",
+            Some("anthropic".into()),
         );
 
         // Start from LlmRequesting
@@ -4516,6 +4539,7 @@ mod tests {
             200_000,
             16_384,
             "test-root",
+            Some("anthropic".into()),
         );
 
         let state = ConvState::LlmRequesting { attempt: 1 };
@@ -4571,6 +4595,7 @@ mod tests {
             200_000,
             16_384,
             "test-root",
+            Some("anthropic".into()),
         );
 
         // Can be in various states when cancelled
@@ -4621,6 +4646,7 @@ mod tests {
             200_000,
             16_384,
             "test-root",
+            Some("anthropic".into()),
         );
 
         let state = ConvState::LlmRequesting { attempt: 1 };
@@ -4695,6 +4721,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
 
         let state = ConvState::LlmRequesting { attempt: 1 };
@@ -4750,6 +4777,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(128, 0);
@@ -4858,6 +4886,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(128, 0);
@@ -4974,6 +5003,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(256, 0);
@@ -5109,6 +5139,7 @@ mod tests {
                 "streaming-mock",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             );
             let (event_tx, event_rx) = mpsc::channel(32);
             let broadcast_tx = crate::runtime::SseBroadcaster::new(4096, 0);
@@ -5240,7 +5271,14 @@ mod tests {
         use crate::state_machine::{transition, ConvContext, Event};
         use std::path::PathBuf;
 
-        let context = ConvContext::new("test", PathBuf::from("/tmp"), "model", 200_000, 16_384);
+        let context = ConvContext::new(
+            "test",
+            PathBuf::from("/tmp"),
+            "model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
 
         // Single pending agent: the real result drives the last-one → Idle arm.
         let state = ConvState::CancellingSubAgents {
@@ -5313,7 +5351,14 @@ mod tests {
         use crate::state_machine::{transition, ConvContext, Event};
         use std::path::PathBuf;
 
-        let context = ConvContext::new("test", PathBuf::from("/tmp"), "model", 200_000, 16_384);
+        let context = ConvContext::new(
+            "test",
+            PathBuf::from("/tmp"),
+            "model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
 
         // Two pending: X already drained, only Y remains.
         let state = ConvState::CancellingSubAgents {
@@ -5362,7 +5407,14 @@ mod tests {
         use phoenix_llm::ContentBlock;
         use std::path::PathBuf;
 
-        let context = ConvContext::new("test", PathBuf::from("/tmp"), "model", 200_000, 16_384);
+        let context = ConvContext::new(
+            "test",
+            PathBuf::from("/tmp"),
+            "model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
 
         // New round with a DIFFERENT tool_use_id ("new-id").
         let assistant_message = AssistantMessage::new(
@@ -5425,7 +5477,14 @@ mod tests {
         use crate::state_machine::{transition, ConvContext, Event};
         use std::path::PathBuf;
 
-        let context = ConvContext::new("test", PathBuf::from("/tmp"), "model", 200_000, 16_384);
+        let context = ConvContext::new(
+            "test",
+            PathBuf::from("/tmp"),
+            "model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
 
         let res = transition(
             &ConvState::Idle,
@@ -5584,6 +5643,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let broadcast_tx = crate::runtime::SseBroadcaster::new(256, 0);
@@ -5728,6 +5788,7 @@ mod tests {
             200_000,
             16_384,
             "parent-conv",
+            Some("anthropic".into()),
         );
 
         // The sub-agent's own event loop channel.

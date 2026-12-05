@@ -115,6 +115,7 @@ fn runtime<L: LlmClient + 'static, T: ToolExecutor + 'static>(
         client.model_id(),
         200_000,
         16_384,
+        Some("anthropic".into()),
     );
     let (event_tx, event_rx) = mpsc::channel(8);
     ConversationRuntime::new(

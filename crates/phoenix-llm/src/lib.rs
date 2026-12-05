@@ -36,6 +36,7 @@
 //! chunk-boundary splits, bare `\r` line endings, and multi-line `data:` fields.
 //!
 
+pub mod access;
 mod anthropic;
 #[cfg(feature = "test-support")]
 pub use anthropic::render_anthropic_request_for_test;
@@ -58,11 +59,12 @@ mod retry_guidance;
 mod service;
 pub(crate) mod sse;
 
+pub use access::{AccessPlanName, DeclaredAccess};
 pub use codex_credential::{
     CodexCredential, CODEX_BACKEND_URL, CODEX_BRIDGE_CONTEXT_WINDOW, CODEX_USAGE_URL,
 };
 pub use credential_helper::{CredentialHelper, CredentialStatus};
-pub use discovery::{discover_codex_models, discover_models, DiscoveredModels, DiscoveryConfig};
+pub use discovery::discover_codex_models;
 pub use error::{LlmAttemptReason, LlmError, LlmErrorKind};
 pub use retry_guidance::RetryAfter;
 // AutoRetryPolicy / UserResumePolicy live in phoenix-core
@@ -73,16 +75,18 @@ pub use retry_guidance::RetryAfter;
 // and the executor mapper. CreditsSnapshot / RateLimitWindow live behind it,
 // accessed via the `rate_limit` submodule.
 pub use models::{
-    all_models, merge_model_specs, parse_external_models, EffortCapabilities, ModelBackend,
-    ModelInfo, ModelSource, ModelSpec, NativeDefault,
+    all_models, merge_model_specs, parse_external_models, EffortCapabilities, ModelAccessRoute,
+    ModelBackend, ModelInfo, ModelSource, ModelSpec, NativeDefault,
 };
 #[allow(unused_imports)]
 pub use rate_limit::{CreditsSnapshot, QuotaDetails, RateLimitWindow};
 #[allow(unused_imports)]
 // CredentialSource + ResolvedAuth + AuthStyle: public API for downstream consumers
 pub use registry::{
-    legacy_model_replacement, validate_user_config_file, AuthStyle, CredentialSource,
-    ExecutionRoute, LlmAuth, LlmConfig, ModelRegistry, ResolvedAuth,
+    legacy_model_replacement, resolve_plan_credentials, validate_user_config_file,
+    AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExecutionRoute,
+    ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential, ResolvedAuth,
+    RouteId,
 };
 pub use service::{LlmAttemptDeadline, LlmServiceImpl};
 // `types` (ContentBlock, Usage, ImageSource, …) live in phoenix-core. Alias
@@ -246,6 +250,12 @@ pub trait LlmService: Send + Sync {
         self.model_id().to_owned()
     }
 
+    /// Configured route fields, for registry tests.
+    #[cfg(test)]
+    fn route_debug(&self) -> Option<crate::service::RouteDebug> {
+        None
+    }
+
     /// True if this service routes through the ChatGPT-backend codex bridge.
     /// Consumed by [`crate::ModelSpec::context_window_for`] to apply the
     /// bridge's 272K cap regardless of the model's platform-API ceiling.
@@ -271,6 +281,22 @@ pub trait LlmService: Send + Sync {
     fn continuation_request_limits(&self) -> ContinuationRequestLimits {
         ContinuationRequestLimits::TokenWindowOnly
     }
+
+    /// Outbound wire identity for the legacy golden route table.
+    #[cfg(test)]
+    fn route_wire_snapshot(&self) -> Option<RouteWireSnapshot> {
+        None
+    }
+}
+
+/// Endpoint, auth header style, headers and tags a service sends.
+#[cfg(test)]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteWireSnapshot {
+    pub endpoint: Option<String>,
+    pub auth_style: String,
+    pub headers: Vec<(String, String)>,
+    pub request_tags: std::collections::BTreeMap<String, String>,
 }
 
 /// Logging wrapper for LLM services
@@ -606,6 +632,11 @@ impl LlmService for LoggingService {
         self.inner.continuation_route_key()
     }
 
+    #[cfg(test)]
+    fn route_debug(&self) -> Option<crate::service::RouteDebug> {
+        self.inner.route_debug()
+    }
+
     fn uses_codex_bridge(&self) -> bool {
         self.inner.uses_codex_bridge()
     }
@@ -620,6 +651,11 @@ impl LlmService for LoggingService {
 
     fn continuation_request_limits(&self) -> ContinuationRequestLimits {
         self.inner.continuation_request_limits()
+    }
+
+    #[cfg(test)]
+    fn route_wire_snapshot(&self) -> Option<RouteWireSnapshot> {
+        self.inner.route_wire_snapshot()
     }
 }
 

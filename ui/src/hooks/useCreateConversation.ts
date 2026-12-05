@@ -15,15 +15,22 @@ import type { PendingCreationRequest } from '../productCreationStore';
 import { SUPPORTED_IMAGE_TYPES, processImageFiles } from '../utils/images';
 import { isWebSpeechSupported } from '../components/VoiceInput/VoiceRecorder';
 import { generateUUID } from '../utils/uuid';
+import { createAccessPlanOverride, findModel, resolvePlanRoute } from '../accessPlans';
 import { LAST_CWD_KEY, clearNewConversationDraft, readNewConversationDraft, writeNewConversationDraft } from '../newConversationDraft';
 
 const LAST_MODEL_KEY = 'phoenix-last-model';
 const DRAFT_LLM_LANGUAGE_KEY = 'phoenix-create-llm-language';
 const CREATION_OBSERVATION_INTERVAL_MS = 2000;
 
-function effortSupportedByModel(models: ModelsResponse | null, modelId: string | null, effort: ModelEffort | null): boolean {
+function effortSupportedByModel(
+  models: ModelsResponse | null,
+  modelId: string | null,
+  effort: ModelEffort | null,
+  accessPlan: string | null = null,
+): boolean {
   if (!effort) return true;
-  const capabilities = models?.models.find((model) => model.id === modelId)?.effort_capabilities;
+  const model = findModel(models, modelId);
+  const capabilities = model ? resolvePlanRoute(model, accessPlan).effort_capabilities : undefined;
   return capabilities?.support === 'supported' && capabilities.levels.includes(effort);
 }
 
@@ -31,15 +38,17 @@ export function reconcileSubscribedModelSelection(
   modelsData: ModelsResponse,
   previousModel: string | null,
   previousEffort: ModelEffort | null,
+  previousAccessPlan: string | null = null,
 ): { selectedModel: string | null; selectedEffort: ModelEffort | null } {
   const selectedModel = modelsData.models.length === 0
     ? null
     : previousModel && modelsData.models.some((model) => model.id === previousModel)
       ? previousModel
       : modelsData.default;
+  const accessPlan = selectedModel === previousModel ? previousAccessPlan : null;
   return {
     selectedModel,
-    selectedEffort: effortSupportedByModel(modelsData, selectedModel, previousEffort)
+    selectedEffort: effortSupportedByModel(modelsData, selectedModel, previousEffort, accessPlan)
       ? previousEffort
       : null,
   };
@@ -60,6 +69,7 @@ function immutableCreationIntent(request: Omit<CreateProductConversationRequest,
     effort: request.effort,
     llm_language: request.llm_language,
     images: request.images ?? [],
+    ...(request.access_plan ? { access_plan: request.access_plan } : {}),
   });
 }
 
@@ -84,6 +94,10 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [models, setModels] = useState<ModelsResponse | null>(null);
   const [selectedModel, setSelectedModel] = useState<string | null>(() => localStorage.getItem(LAST_MODEL_KEY));
   const [selectedEffort, setSelectedEffort] = useState<ModelEffort | null>(null);
+  // null = the selected model's routing default plan.
+  const [selectedAccessPlan, setSelectedAccessPlan] = useState<string | null>(null);
+  const selectedAccessPlanRef = useRef<string | null>(selectedAccessPlan);
+  selectedAccessPlanRef.current = selectedAccessPlan;
   const [showAllModels, setShowAllModels] = useState(false);
   const [draft, setDraft] = useState(readNewConversationDraft);
   const [images, setImages] = useState<ImageData[]>([]);
@@ -106,6 +120,10 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const selectedModelRef = useRef(selectedModel);
   const selectedEffortRef = useRef(selectedEffort);
   const selectModel = useCallback((model: string | null) => {
+    if (selectedModelRef.current !== model) {
+      selectedAccessPlanRef.current = null;
+      setSelectedAccessPlan(null);
+    }
     selectedModelRef.current = model;
     setSelectedModel(model);
   }, []);
@@ -155,6 +173,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         modelsData,
         selectedModelRef.current,
         selectedEffortRef.current,
+        selectedAccessPlanRef.current,
       );
       selectModel(next.selectedModel);
       selectEffort(next.selectedEffort);
@@ -174,10 +193,15 @@ export function useCreateConversation(navigate: (path: string) => void) {
   useEffect(() => { localStorage.setItem(LAST_CWD_KEY, cwd); }, [cwd]);
   useEffect(() => { if (selectedModel) localStorage.setItem(LAST_MODEL_KEY, selectedModel); }, [selectedModel]);
   useEffect(() => {
-    if (!effortSupportedByModel(models, selectedModel, selectedEffort)) {
+    if (!effortSupportedByModel(models, selectedModel, selectedEffort, selectedAccessPlan)) {
       selectEffort(null);
     }
-  }, [models, selectedEffort, selectedModel, selectEffort]);
+  }, [models, selectedEffort, selectedModel, selectEffort, selectedAccessPlan]);
+  useEffect(() => {
+    if (selectedAccessPlan === null) return;
+    const model = findModel(models, selectedModel);
+    if (!model?.access_plans?.some((route) => route.plan === selectedAccessPlan)) setSelectedAccessPlan(null);
+  }, [models, selectedModel, selectedAccessPlan]);
   useEffect(() => { writeNewConversationDraft(draft); }, [draft]);
 
   const releaseCreation = useCallback(async (message: string | null, rotate = true): Promise<boolean> => {
@@ -414,11 +438,13 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setCreating(false);
         return;
       }
+      const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
       const immutableIntent = immutableCreationIntent({
         cwd: trimmedCwd,
         objective: trimmed,
         model: selectedModel,
         effort: selectedEffort,
+        ...(accessPlanOverride ? { access_plan: accessPlanOverride } : {}),
         llm_language: selectedLlmLanguage,
         images,
       });
@@ -434,6 +460,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         objective: trimmed,
         model: selectedModel,
         effort: selectedEffort,
+        ...(accessPlanOverride ? { access_plan: accessPlanOverride } : {}),
         llm_language: selectedLlmLanguage,
         ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
       };
@@ -461,6 +488,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     objective: string;
     model: string | null;
     effort: ModelEffort | null;
+    access_plan?: string | null;
     images: ImageData[];
     llm_language: string | null;
   }) => {
@@ -481,6 +509,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setFiles([]);
         setSelectedLlmLanguage(creation.llm_language ?? 'phoenix-native');
         selectModel(creation.model);
+        selectedAccessPlanRef.current = creation.access_plan ?? null;
+        setSelectedAccessPlan(creation.access_plan ?? null);
         selectEffort(creation.effort);
         try {
           if (creation.llm_language) {
@@ -514,6 +544,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setSelectedModel: selectModel,
     selectedEffort,
     setSelectedEffort: selectEffort,
+    selectedAccessPlan,
+    setSelectedAccessPlan,
     showAllModels,
     setShowAllModels,
     draft,

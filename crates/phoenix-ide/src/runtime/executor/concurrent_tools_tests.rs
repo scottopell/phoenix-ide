@@ -172,6 +172,7 @@ fn runtime_with_calls(
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         ),
         ConvState::Idle,
         Arc::new(InMemoryStorage::new()),

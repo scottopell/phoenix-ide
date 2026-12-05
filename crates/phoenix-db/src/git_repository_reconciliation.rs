@@ -1873,6 +1873,7 @@ mod tests {
                 None,
                 None,
                 LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();

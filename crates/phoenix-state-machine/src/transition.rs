@@ -5045,6 +5045,7 @@ mod tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         )
     }
 
@@ -5308,6 +5309,7 @@ mod tests {
             200_000,
             16_384,
             "coordinator",
+            Some("anthropic".into()),
         );
         let content = tool_calls
             .iter()
@@ -8260,6 +8262,7 @@ mod tests {
                     working_dir: PathBuf::from("/tmp"),
                 },
             model_id: "test-model".to_string(),
+            access_plan: Some("anthropic".to_string()),
             effort: None,
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
@@ -8343,6 +8346,7 @@ mod tests {
                     working_dir: PathBuf::from("/tmp"),
                 },
             model_id: "test-model".to_string(),
+            access_plan: Some("anthropic".to_string()),
             effort: None,
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
@@ -8693,6 +8697,7 @@ mod tests {
                     working_dir: PathBuf::from("/tmp"),
                 },
             model_id: "test-model".to_string(),
+            access_plan: Some("anthropic".to_string()),
             effort: None,
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
@@ -8764,7 +8769,13 @@ mod tests {
     fn coordinator_text_only_response_persists_without_filesystem() {
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
 
-        let context = ConvContext::coordinator("coordinator", "test-model", 200_000, 16_384);
+        let context = ConvContext::coordinator(
+            "coordinator",
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         let result = transition(
             &ConvState::LlmRequesting { attempt: 1 },
             &context,
@@ -8792,7 +8803,13 @@ mod tests {
     fn coordinator_tool_response_checkpoints_without_filesystem() {
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
 
-        let context = ConvContext::coordinator("coordinator", "test-model", 200_000, 16_384);
+        let context = ConvContext::coordinator(
+            "coordinator",
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         let result = transition(
             &ConvState::LlmRequesting { attempt: 1 },
             &context,
@@ -8822,7 +8839,13 @@ mod tests {
         use crate::state::{ProposeTaskInput, ToolInput};
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
 
-        let context = ConvContext::coordinator("coordinator", "test-model", 200_000, 16_384);
+        let context = ConvContext::coordinator(
+            "coordinator",
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         let result = transition(
             &ConvState::LlmRequesting { attempt: 1 },
             &context,
@@ -8907,6 +8930,7 @@ mod tests {
                     working_dir: PathBuf::from("/tmp"),
                 },
             model_id: "test-model".to_string(),
+            access_plan: Some("anthropic".to_string()),
             effort: None,
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
@@ -8975,6 +8999,7 @@ mod tests {
                     working_dir: PathBuf::from("/tmp"),
                 },
             model_id: "test-model".to_string(),
+            access_plan: Some("anthropic".to_string()),
             effort: None,
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
@@ -9051,6 +9076,7 @@ mod tests {
                     working_dir: PathBuf::from("/tmp"),
                 },
             model_id: "test-model".to_string(),
+            access_plan: Some("anthropic".to_string()),
             effort: None,
             effective_effort: phoenix_core::domain::llm_types::EffectiveEffort::native_unknown(),
             service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
@@ -10756,6 +10782,7 @@ mod tests {
                 "test-model",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             );
             ctx.mode = mode;
             ctx.mode_context = mode_context;
@@ -11296,6 +11323,7 @@ mod teardown_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         )
     }
 

@@ -208,6 +208,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();

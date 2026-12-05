@@ -236,6 +236,19 @@ pub struct ModelInfo {
     pub recommended: bool,
     pub effort_capabilities: EffortCapabilities,
     pub service_tier_capabilities: ServiceTierCapabilities,
+    /// Plan serving the fields above (first routed plan in routing order).
+    pub default_access_plan: String,
+    /// Every routed plan for this model, in routing order.
+    pub access_plans: Vec<ModelAccessRoute>,
+}
+
+/// Route-specific capabilities of one (model, access plan) route.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelAccessRoute {
+    pub plan: String,
+    pub context_window: usize,
+    pub effort_capabilities: EffortCapabilities,
+    pub service_tier_capabilities: ServiceTierCapabilities,
 }
 
 /// Backend route + wire protocol used for a model.

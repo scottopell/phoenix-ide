@@ -289,6 +289,10 @@ fn resolve_intent(
             req.cwd.clone()
         };
         return Ok(ProductCreationIntent {
+            access_plan: req
+                .access_plan
+                .clone()
+                .or_else(|| existing.intent.access_plan.clone()),
             cwd,
             objective: req.objective.clone(),
             origin,
@@ -355,16 +359,16 @@ fn resolve_intent(
     if registry.get(&model).is_none() {
         return Err(invalid(format!("Unknown or unavailable model '{model}'")));
     }
-    if req
-        .effort
-        .is_some_and(|effort| !registry.supports_effort(&model, effort))
-    {
-        return Err(invalid(format!(
-            "Model '{model}' does not support the requested effort"
-        )));
-    }
     let effort = req.effort;
+    let requested_plan = match source {
+        CreateSource::FederatedConversation { .. } => None,
+        CreateSource::UserApi | CreateSource::CurrentCoordinator { .. } => {
+            req.access_plan.as_deref()
+        }
+    };
+    let access_plan = creation_access_plan(registry, &model, requested_plan, effort)?;
     Ok(ProductCreationIntent {
+        access_plan,
         cwd,
         objective: req.objective.clone(),
         origin,
@@ -373,6 +377,95 @@ fn resolve_intent(
         llm_language: req.llm_language.unwrap_or(default_llm_language),
         images: requested_images(req),
     })
+}
+
+/// Plan a new conversation is pinned to at creation: an explicitly requested
+/// plan must be an advertised route for the model; otherwise the model's
+/// default plan. Plans are instance-local, so federated creation passes `None`.
+fn creation_access_plan(
+    registry: &phoenix_llm::ModelRegistry,
+    model: &str,
+    requested: Option<&str>,
+    effort: Option<phoenix_core::domain::llm_types::ModelEffort>,
+) -> Result<Option<String>, DbError> {
+    if requested.is_none() && registry.default_plan_for(model).is_none() {
+        if effort.is_some_and(|effort| !registry.supports_effort(model, effort)) {
+            return Err(invalid(format!(
+                "Model '{model}' does not support the requested effort"
+            )));
+        }
+        return Ok(None);
+    }
+    let plan = resolve_requested_access_plan(registry, model, requested).map_err(invalid)?;
+    if let Some(effort) = effort {
+        let route = phoenix_llm::RouteId::new(model, plan.clone());
+        if !registry.supports_effort_for_route(&route, effort) {
+            return Err(invalid(format!(
+                "Model '{model}' via access plan '{plan}' does not support the requested effort"
+            )));
+        }
+    }
+    Ok(Some(plan.as_str().to_owned()))
+}
+
+fn joined_plans(plans: &[phoenix_llm::AccessPlanName]) -> String {
+    plans
+        .iter()
+        .map(phoenix_llm::AccessPlanName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Advertised plan for `model`: the requested one when it serves the model,
+/// otherwise the model's routing default.
+///
+/// # Errors
+/// Returns a client-facing message when the model has no advertised plan or
+/// the requested plan does not serve it.
+pub(crate) fn resolve_requested_access_plan(
+    registry: &phoenix_llm::ModelRegistry,
+    model: &str,
+    requested: Option<&str>,
+) -> Result<phoenix_llm::AccessPlanName, String> {
+    let plans = registry.plans_for_model(model);
+    if plans.is_empty() {
+        return Err(format!(
+            "Unknown model '{model}'. Available: {:?}",
+            registry.available_models()
+        ));
+    }
+    match requested {
+        Some(raw) => plans
+            .iter()
+            .find(|plan| plan.as_str() == raw)
+            .cloned()
+            .ok_or_else(|| unavailable_via_plan(model, raw, &plans)),
+        None => registry
+            .default_plan_for(model)
+            .ok_or_else(|| format!("Model '{model}' has no default access plan")),
+    }
+}
+
+pub(crate) fn unavailable_via_plan(
+    model: &str,
+    plan: &str,
+    plans: &[phoenix_llm::AccessPlanName],
+) -> String {
+    format!(
+        "Model '{model}' is not available via access plan '{plan}'; available via: {}",
+        joined_plans(plans)
+    )
+}
+
+pub(crate) fn choose_access_plan_message(
+    model: &str,
+    plan: &str,
+    plans: &[phoenix_llm::AccessPlanName],
+) -> String {
+    format!(
+        "Model '{model}' is no longer available via access plan '{plan}'; choose an access plan: {}",
+        joined_plans(plans)
+    )
 }
 
 struct CreationCwdPreparation {
@@ -655,6 +748,7 @@ mod tests {
             effort: None,
             llm_language: None,
             images: Vec::new(),
+            access_plan: None,
         }
     }
 
@@ -683,6 +777,66 @@ mod tests {
             resolution,
             &preparation,
         )
+    }
+
+    #[tokio::test]
+    async fn product_create_pins_an_explicit_plan_and_rejects_unadvertised() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ModelRegistry::for_test_declared(
+            r#"
+[access.alpha]
+auth = { kind = "env", var = "ALPHA_KEY" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+
+[access.beta]
+auth = { kind = "env", var = "BETA_KEY" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+
+[routing]
+default = ["alpha", "beta"]
+"#,
+            &[("ALPHA_KEY", "a"), ("BETA_KEY", "b")],
+        );
+        let manager = runtime(Database::open_in_memory().await.unwrap(), registry);
+        let local_instance_id = manager.db().instance_id().await.unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let mut req = request(cwd.to_str().unwrap());
+        req.model = Some("gpt-6.2-sol".into());
+        let new = || ProductCreationResolution::New {
+            default_llm_language: phoenix_core::llm_language::LlmLanguage::Caveman,
+        };
+        let intent = resolve_test_intent(
+            local_instance_id,
+            &manager,
+            &req,
+            &coordinator_source("default"),
+            new(),
+        )
+        .unwrap();
+        assert_eq!(intent.access_plan.as_deref(), Some("alpha"));
+        req.access_plan = Some("beta".into());
+        let intent = resolve_test_intent(
+            local_instance_id,
+            &manager,
+            &req,
+            &coordinator_source("explicit"),
+            new(),
+        )
+        .unwrap();
+        assert_eq!(intent.access_plan.as_deref(), Some("beta"));
+        req.access_plan = Some("gamma".into());
+        let error = resolve_test_intent(
+            local_instance_id,
+            &manager,
+            &req,
+            &coordinator_source("unadvertised"),
+            new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("available via: alpha, beta"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -715,6 +869,17 @@ mod tests {
         .unwrap();
         assert_eq!(intent.model, req.model);
         assert!(intent.effort.is_none());
+        let registry = manager.model_registry();
+        let default_plan = registry
+            .default_plan_for("gpt-5.6-sol")
+            .map(|plan| plan.as_str().to_owned());
+        assert!(default_plan.is_some());
+        assert_eq!(intent.access_plan, default_plan);
+        assert_eq!(
+            creation_access_plan(registry, "gpt-5.6-sol", default_plan.as_deref(), None).unwrap(),
+            default_plan
+        );
+        assert!(creation_access_plan(registry, "gpt-5.6-sol", Some("unadvertised"), None).is_err());
         assert_eq!(
             intent.llm_language,
             phoenix_core::llm_language::LlmLanguage::Caveman
@@ -1225,6 +1390,7 @@ mod tests {
         };
         let mut req = request("/no-longer-present-project");
         let frozen = ProductCreationIntent {
+            access_plan: None,
             cwd: req.cwd.clone(),
             objective: req.objective.clone(),
             model: Some("removed-model".into()),
@@ -1318,6 +1484,7 @@ mod tests {
         )
         .unwrap();
         let frozen = ProductCreationIntent {
+            access_plan: None,
             cwd,
             objective: req.objective.clone(),
             origin: ProductCreationOrigin::UserApi,

@@ -177,6 +177,7 @@ export interface Conversation {
   model: string;
   effort?: ModelEffort | null;
   service_tier?: ServiceTier;
+  access_plan?: string | null;
   cwd: string;
   created_at: string;
   updated_at: string;
@@ -840,6 +841,8 @@ export interface CreateProductConversationRequest {
   objective: string;
   model: string;
   effort?: ModelEffort | null;
+  /** Sent only when overriding the model's routing default plan. */
+  access_plan?: string;
   llm_language?: string | null;
   images?: ImageData[];
 }
@@ -884,9 +887,35 @@ export interface ModelInfo {
   recommended: boolean;
   effort_capabilities?: EffortCapabilities;
   service_tier_capabilities?: 'unsupported' | 'supported';
+  /** Routing default plan; absent on servers without access plans. */
+  default_access_plan?: string;
+  /** Plans that serve this model, in routing order (first = default). */
+  access_plans?: ModelAccessRoute[];
+}
+
+export interface ModelAccessRoute {
+  plan: string;
+  context_window: number;
+  effort_capabilities: EffortCapabilities;
+  service_tier_capabilities: 'unsupported' | 'supported';
 }
 
 export type CredentialStatus = 'not_configured' | 'valid' | 'required' | 'running' | 'failed';
+
+/** SSE URL that runs a credential helper; `plan` selects one when several helper plans exist. */
+export function credentialHelperRunUrl(plan?: string | null): string {
+  return plan
+    ? `/api/credential-helper/run?plan=${encodeURIComponent(plan)}`
+    : '/api/credential-helper/run';
+}
+
+export interface AccessPlanInfo {
+  name: string;
+  auth_kind: 'codex_oauth' | 'env' | 'helper' | 'mock';
+  unavailable_reason: string | null;
+  listing_status: 'not_configured' | 'pending' | 'listed' | 'failed';
+  credential_status: CredentialStatus;
+}
 
 export interface ModelsResponse {
   models: ModelInfo[];
@@ -894,6 +923,8 @@ export interface ModelsResponse {
   /** True when at least one LLM provider is configured */
   llm_configured: boolean;
   credential_status: CredentialStatus;
+  /** Absent on servers without access plans. */
+  access_plans?: AccessPlanInfo[];
 }
 
 /** A single file search result from the conversation-scoped file search API (REQ-IR-004) */
@@ -1324,6 +1355,8 @@ export interface AnalyticsUsageTurn {
   conversation_id: string;
   root_conversation_id: string;
   model: string;
+  /** Access plan that served the turn; absent when not recorded. */
+  access_plan?: string | null;
   effort_source: EffortSource;
   effort_level: ModelEffort | null;
   created_at: string;
@@ -1819,10 +1852,14 @@ export const api = {
     files: File[] = [],
     checkoutRef?: string | null,
     conversationId?: string,
+    accessPlan?: string | null,
   ): Promise<Conversation> {
     const body: Record<string, unknown> = { cwd, model, effort, text, message_id: messageId, images, mode };
     if (conversationId) {
       body['conversation_id'] = conversationId;
+    }
+    if (accessPlan) {
+      body['access_plan'] = accessPlan;
     }
     if (baseBranch) {
       body['base_branch'] = baseBranch;
@@ -2839,11 +2876,17 @@ export const api = {
     model: string,
     effort?: ModelEffort | null,
     serviceTier?: ServiceTier,
+    accessPlan?: string,
   ): Promise<void> {
     const resp = await fetch(`/api/conversations/${conversationId}/upgrade-model`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, effort, service_tier: serviceTier }),
+      body: JSON.stringify({
+        model,
+        effort,
+        service_tier: serviceTier,
+        ...(accessPlan !== undefined ? { access_plan: accessPlan } : {}),
+      }),
     });
     if (!resp.ok) {
       const err = await resp.json();

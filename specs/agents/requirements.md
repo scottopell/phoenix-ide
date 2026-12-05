@@ -48,7 +48,8 @@ WHEN execution is omitted and the worker declares execution candidates
 THE SYSTEM SHALL select the first usable candidate in its declared order
 
 WHEN execution is omitted and the task has no worker execution candidates
-THE SYSTEM SHALL inherit the parent's exact model, connection, and effort
+THE SYSTEM SHALL inherit the parent's exact model, access plan, and effort
+AND SHALL NOT substitute another plan that serves the same model
 
 THE SYSTEM SHALL keep execution selection independent of requested authority
 
@@ -122,10 +123,13 @@ AND SHALL use this file as the sole named-worker source
 AND SHALL NOT discover `.claude/agents` or `.agents/agents` definitions
 
 THE SYSTEM SHALL accept the top-level model definitions specified by
-`specs/llm/requirements.md` REQ-LLM-003c and the top-level `[llm]` provider
-settings specified by `specs/llm/requirements.md` REQ-LLM-003d alongside named
+`specs/llm/requirements.md` REQ-LLM-003c, the top-level `[llm]` provider
+settings specified by `specs/llm/requirements.md` REQ-LLM-003d, and the
+top-level `[access]` and `[routing]` sections specified by
+`specs/llm/requirements.md` REQ-LLM-015 and REQ-LLM-016 alongside named
 workers and tiers
-AND SHALL leave interpretation of those definitions to LLM configuration and
+AND SHALL leave interpretation of those sections, including the rule that
+`[llm]` and `[access]` are mutually exclusive, to LLM configuration and
 model-registry initialization
 
 WHEN the file is absent
@@ -169,9 +173,13 @@ leakage.
 
 ### REQ-AG-012: Usable Model Routes
 
-THE SYSTEM SHALL admit a model only through an enabled configured connection
-with the credentials required by that connection and support for that model
-AND SHALL preserve the selected connection identity through child creation and
+THE SYSTEM SHALL treat a `connection` value as the name of an access plan
+(`specs/llm/requirements.md` REQ-LLM-015): a declared `[access.<name>]` plan, or
+when `[access]` is absent one of the synthesized legacy plans `codex`,
+`anthropic`, `openai_responses`, `openai_chat_completions`, and `mock`
+AND SHALL admit a model only through an access plan that advertises a route for
+that model (REQ-LLM-017)
+AND SHALL preserve the selected access plan through child creation and
 runtime recreation
 
 THE SYSTEM SHALL NOT infer availability from a provider family name or from
@@ -193,9 +201,9 @@ THE SYSTEM SHALL report failure without silently rerouting the child
 
 WHEN a user explicitly changes a child's model through the conversation model
 change operation
-THE SYSTEM SHALL update its selected connection together with the model and effort
+THE SYSTEM SHALL update its selected access plan together with the model and effort
 AND SHALL preserve its resolved instructions
 
 **Rationale:** A Codex-only installation must not advertise Anthropic choices.
-Connection identity names the configured backend slot; it is not a guarantee
+Connection identity names an access plan; it is not a guarantee
 that operator changes preserve an account or endpoint.

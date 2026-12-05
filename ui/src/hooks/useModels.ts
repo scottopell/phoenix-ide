@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import type { ModelInfo, CredentialStatus, ModelsResponse } from '../api';
+import type { AccessPlanInfo, ModelInfo, CredentialStatus, ModelsResponse } from '../api';
 import { subscribeModels } from '../modelsPoller';
 
 interface UseModelsReturn {
   models: ModelInfo[];
   credentialStatus: CredentialStatus | null;
   defaultModel: string | null;
+  accessPlans: AccessPlanInfo[];
 }
 
 /**
@@ -25,6 +26,7 @@ export function useModels(): UseModelsReturn {
   return {
     models: state?.models ?? [],
     defaultModel: state?.default ?? null,
+    accessPlans: state?.access_plans ?? [],
     // Preserve ConversationPage's prior semantics: 'not_configured' is treated
     // as "no credential status known yet", not a distinct state.
     credentialStatus:

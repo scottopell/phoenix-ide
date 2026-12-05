@@ -1319,10 +1319,10 @@ impl Database {
                      user_initiated, state, state_kind, state_updated_at, created_at, updated_at,
                      archived, transcript_generation, model, effort, llm_language, cm_kind,
                      cm_task_id, cm_task_title, cm_next_taskmd_id_hint, runtime_role,
-                     work_scope_id, sub_agent_cwd_override, service_tier
+                     work_scope_id, sub_agent_cwd_override, service_tier, access_plan
                  ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?8, ?8, 0, 1, ?9, ?10,
-                     ?11, ?12, ?13, ?14, ?15, 'sub_agent', ?16, ?17, ?18
+                     ?11, ?12, ?13, ?14, ?15, 'sub_agent', ?16, ?17, ?18, ?19
                  )",
             )
             .bind(&child.run.child_conversation_id)
@@ -1355,12 +1355,6 @@ impl Database {
                     .map(|cwd| cwd.to_string_lossy().into_owned()),
             )
             .bind(ServiceTier::Standard.as_wire_name())
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "INSERT INTO sub_agent_execution_routes (conversation_id, connection) VALUES (?1, ?2)",
-            )
-            .bind(&child.run.child_conversation_id)
             .bind(&child.connection)
             .execute(&mut *tx)
             .await?;

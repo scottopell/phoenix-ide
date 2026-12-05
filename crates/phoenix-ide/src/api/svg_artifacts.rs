@@ -140,7 +140,6 @@ mod tests {
                 phoenix_core::domain::instance_identity::PeerTlsTrust::PlatformRoots,
             remote_message_admission: Arc::default(),
             sessions,
-            credential_helper: None,
             password: Some(
                 phoenix_core::domain::instance_identity::OwnerPassword::parse(
                     "svg-test-password".into(),

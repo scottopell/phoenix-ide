@@ -23,15 +23,44 @@ pub(super) fn eligible_service(registry: &ModelRegistry) -> Option<Arc<dyn LlmSe
     if !registry.is_builtin_model(MODEL) {
         return None;
     }
-    let connection = registry.connection_for_model(MODEL)?;
-    if !matches!(connection.as_str(), "codex" | "openai_responses") {
-        return None;
-    }
+    first_eligible_plan(
+        registry
+            .plans_for_model(MODEL)
+            .iter()
+            .map(|plan| plan.as_str().to_owned()),
+        |plan| {
+            registry
+                .validate_execution_route(MODEL, plan, Some(EFFORT))
+                .is_ok()
+                && route_allows_scan_output(registry, plan)
+        },
+        |plan| registry.get_execution_service(MODEL, plan),
+    )
+}
+
+/// A route whose configured output cap is below the scanner's fixed output
+/// budget cannot carry a scan request.
+fn route_allows_scan_output(registry: &ModelRegistry, plan: &str) -> bool {
+    let Ok(plan) = phoenix_llm::AccessPlanName::parse(plan) else {
+        return false;
+    };
     registry
-        .validate_execution_route(MODEL, &connection, Some(EFFORT))
-        .ok()?;
-    let service = registry.get_execution_service(MODEL, &connection)?;
-    eligible_identity(service.as_ref()).then_some(service)
+        .output_token_limit_for_route(&phoenix_llm::RouteId::new(MODEL, plan))
+        .is_none_or(|limit| limit >= MAX_OUTPUT_TOKENS)
+}
+
+/// First plan, in routing order, whose route serves the scanner effort and
+/// whose service has an eligible identity.
+pub(super) fn first_eligible_plan(
+    plans: impl IntoIterator<Item = String>,
+    route_supports_effort: impl Fn(&str) -> bool,
+    service_for: impl Fn(&str) -> Option<Arc<dyn LlmService>>,
+) -> Option<Arc<dyn LlmService>> {
+    plans
+        .into_iter()
+        .filter(|plan| route_supports_effort(plan))
+        .filter_map(|plan| service_for(&plan))
+        .find(|service| eligible_identity(service.as_ref()))
 }
 
 pub(super) fn eligible_identity(service: &dyn LlmService) -> bool {

@@ -21,7 +21,7 @@
 --           Error *classification* — the mapping from an HTTP status or
 --           SSE payload to an LlmErrorKind. That is per-provider; this
 --           module only fixes the taxonomy the classifiers must target.
---           Gateway routing, model registry, model discovery.
+--           Model catalog contents and provider wire formats for listings.
 --
 -- Self-contained: no `use` imports. The per-provider specs import
 --           this file as `llm` and create llm/LlmError and
@@ -32,7 +32,7 @@
 -- declaration, eligibility for a new invocation, and evidence of a past call.
 --
 -- Normative companions:
---   specs/llm/requirements.md  — REQ-LLM-001..009
+--   specs/llm/requirements.md  — REQ-LLM-001..018
 --   specs/llm/design.md        — LlmService, LlmError, LlmErrorKind
 --   specs/llm/anthropic.allium — Anthropic Messages wire contract
 --   specs/llm/responses.allium — OpenAI Responses API wire contract
@@ -568,6 +568,167 @@ rule UnavailableToolNotAdmitted {
 }
 
 ------------------------------------------------------------
+-- Access plans and routing (REQ-LLM-015..018)
+------------------------------------------------------------
+
+enum AccessAuthKind { codex_oauth | env | helper }
+enum PlanOrigin { synthesized | declared }
+enum ListingStatus { not_configured | pending | listed | failed }
+enum ConversationRunState { idle | error | recoverable_continuation_failure | turn_active }
+
+-- One authenticated, billable route set. A synthesized plan reproduces a
+-- legacy backend route; a declared plan comes from `[access.<name>]`.
+entity AccessPlan {
+    name: String
+    origin: PlanOrigin
+    auth_kind: AccessAuthKind
+    credential_configured: Boolean
+    has_listing: Boolean
+}
+
+-- A route is one (model, plan) pair the registry can execute. Static
+-- eligibility: the plan has an endpoint for the model's protocol, its
+-- filters admit the model, and its credential source is configured.
+entity Route {
+    model: String
+    plan: AccessPlan
+    statically_eligible: Boolean
+    listing_matches: Boolean
+    listing_helpful_for_protocol: Boolean
+}
+
+-- In-memory listing state for one plan. last_good_present records a
+-- prior successful listing kept through later failures.
+entity PlanListing {
+    plan: AccessPlan
+    status: ListingStatus
+    last_good_present: Boolean
+
+    transitions status {
+        pending -> listed
+        pending -> failed
+        listed -> listed
+        listed -> failed
+        failed -> listed
+        failed -> failed
+    }
+}
+
+-- The conversation's (model, plan) target. plan_change_count counts every
+-- write that replaced one pinned plan with another; admitted_plan_switches
+-- counts admitted model switches that did so.
+entity ConversationTarget {
+    conversation_id: String
+    model: String
+    access_plan: String?
+    run_state: ConversationRunState
+    turn_access_plan: String?
+    plan_change_count: Integer
+    admitted_plan_switches: Integer
+}
+
+-- Helpers:
+-- routing_order(model): plan names for model, ordered by [routing].models,
+--   then [routing].families for its family, then [routing].default, then
+--   undeclared-in-routing plans by name (REQ-LLM-016).
+-- default_route(model): first plan in routing_order(model) whose route is
+--   advertised; absent when none is.
+-- plan_serves(plan, model): a statically eligible route exists for (model, plan).
+
+rule ListingFetched {
+    when: ListingFetchSucceeded(listing)
+    requires: listing.status != not_configured
+    ensures: listing.status = listed
+    ensures: listing.last_good_present = true
+}
+
+rule ListingFetchFailed {
+    when: ListingFetchFailedObserved(listing)
+    requires: listing.status != not_configured
+    ensures: listing.status = failed
+    @guidance
+        -- last_good_present is unchanged: a failure after success keeps the
+        -- last good listing for advertising.
+}
+
+rule RouteAdvertised {
+    when: EvaluateAdvertising(route, listing)
+    requires: route.statically_eligible
+    requires: listing.plan = route.plan
+    requires: listing.status = not_configured or listing.status = pending or (listing.status = failed and not listing.last_good_present) or route.listing_matches or not route.listing_helpful_for_protocol
+    ensures: RouteIsAdvertised(route)
+    @guidance
+        -- Advertising gates the picker, the model list, the spawn schema, and
+        -- new selections only. Executing an already-pinned route never
+        -- consults it. A codex_oauth plan has no listing.
+}
+
+rule ConversationPinnedAtCreation {
+    when: CreateConversation(target, requested_plan?)
+    requires: target.access_plan = null
+    ensures: target.access_plan = requested_plan ?? default_route(target.model)
+    @guidance
+        -- A requested plan must be advertised for the model. A sub-agent with
+        -- no explicit route receives its parent's exact model and plan.
+}
+
+rule LegacyRowPinnedLazily {
+    when: BuildRuntime(target, predecessor_plan?)
+    requires: target.access_plan = null
+    ensures: target.access_plan = (if predecessor_plan != null: predecessor_plan else: registered_default_route(target.model))
+    @guidance
+        -- Conditional write: only when the stored plan is still unset, so
+        -- concurrent builds and later restarts converge on one plan.
+        -- predecessor_plan is present only for a continuation successor; it
+        -- is kept even when it no longer serves the model, so the turn fails
+        -- honestly instead of rerouting. registered_default_route ignores
+        -- listings: a legacy row keeps the route it already ran on.
+}
+
+rule PinnedPlanUnavailable {
+    when: StartTurn(target)
+    requires: target.access_plan != null
+    requires: not plan_serves(target.access_plan, target.model)
+    ensures: TurnFailedNamingServingPlans(target.conversation_id, target.model, target.access_plan)
+    @guidance
+        -- No reroute and no automatic failover to another plan.
+}
+
+rule TurnStarted {
+    when: StartTurn(target)
+    requires: target.access_plan != null
+    requires: plan_serves(target.access_plan, target.model)
+    requires: target.run_state != turn_active
+    ensures: target.run_state = turn_active
+    ensures: target.turn_access_plan = target.access_plan
+}
+
+rule AdmittedModelSwitch {
+    when: SwitchModel(target, new_model, new_plan?)
+    requires: target.run_state = idle or target.run_state = error or target.run_state = recoverable_continuation_failure
+    let resolved_plan = new_plan ?? (if new_model = target.model: target.access_plan else: default_route(new_model))
+    ensures: target.model = new_model
+    ensures: target.access_plan = resolved_plan
+    ensures: target.plan_change_count = (if resolved_plan != target.access_plan: target.plan_change_count + 1 else: target.plan_change_count)
+    ensures: target.admitted_plan_switches = (if resolved_plan != target.access_plan: target.admitted_plan_switches + 1 else: target.admitted_plan_switches)
+    @guidance
+        -- Model, plan, and effort change in one transaction. A capacity
+        -- replan runs when the model or the plan changed. A declared plan
+        -- change changes the continuation route key and retires
+        -- provider-private replay.
+}
+
+invariant PlanFixedWithinTurn {
+    for t in ConversationTargets:
+        (t.run_state = turn_active) implies t.turn_access_plan = t.access_plan
+}
+
+invariant PlanChangesOnlyThroughAdmittedSwitch {
+    for t in ConversationTargets:
+        t.plan_change_count = t.admitted_plan_switches
+}
+
+------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
 
@@ -649,4 +810,29 @@ surface ConversationProviderBoundary {
         fulfils ProviderRequestProjection
     provides:
         SettleProviderSwitch(context, expected_continuation_id, target_route_id, fresh_continuation_id)
+}
+
+surface ConversationAccessPlanBoundary {
+    facing: PhoenixRuntime
+    context target: ConversationTarget
+    provides:
+        CreateConversation(target, requested_plan?)
+        BuildRuntime(target, predecessor_plan?)
+        StartTurn(target)
+        SwitchModel(target, new_model, new_plan?)
+}
+
+surface PlanListingBoundary {
+    facing: PhoenixRuntime
+    context listing: PlanListing
+    provides:
+        ListingFetchSucceeded(listing)
+        ListingFetchFailedObserved(listing)
+}
+
+surface RouteAdvertisingBoundary {
+    facing: PhoenixRuntime
+    context route: Route
+    provides:
+        EvaluateAdvertising(route, listing)
 }

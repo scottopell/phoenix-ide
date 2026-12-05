@@ -209,6 +209,7 @@ impl Fixture {
                 conversation_id: id.clone(),
                 message_id: Some(message.clone()),
                 intent: crate::db::ConversationCreationIntent {
+                    access_plan: None,
                     cwd: "/tmp".to_string(),
                     model: None,
                     effort: None,

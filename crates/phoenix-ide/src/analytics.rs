@@ -80,6 +80,7 @@ pub struct AnalyticsUsageTurn {
     pub first_byte_latency_ms: Option<u64>,
     pub tokens: TokenTotals,
     pub cost: TurnCost,
+    pub access_plan: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,6 +248,7 @@ fn project_usage_turns(
                     r.cache_creation_tokens,
                     r.cache_read_tokens,
                 ),
+                access_plan: r.access_plan.clone(),
             }
         })
         .collect()

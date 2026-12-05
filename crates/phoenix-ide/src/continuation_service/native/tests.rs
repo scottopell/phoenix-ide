@@ -534,7 +534,7 @@ async fn saved_opening_retry_requires_capacity_and_retains_generated_intent_and_
     .expect_err("unknown successor capacity must withhold the generated opening");
     assert!(
         matches!(error, crate::api::handlers::AppError::BadRequest(ref message)
-            if message.contains("unavailable through its selected connection")),
+            if message.contains(" is unavailable")),
         "{error:?}"
     );
     assert!(f
@@ -1283,10 +1283,7 @@ async fn pending_replay_requires_current_successor_capacity_and_retains_winning_
     .expect("pending capacity review completes without a recursive mutation lock")
     .established()
     .expect_err("empty registry has no provider for capacity review");
-    assert!(
-        error.contains("unavailable through its selected connection"),
-        "{error}"
-    );
+    assert!(error.contains(" is unavailable"), "{error}");
     let pending =
         f.db.continuation_dispatch_intent(&f.predecessor)
             .await

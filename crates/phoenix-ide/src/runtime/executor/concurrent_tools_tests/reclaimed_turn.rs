@@ -99,6 +99,7 @@ async fn a_reclaimed_turns_first_event_asks_the_model_nothing() {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         ),
         ConvState::Idle,
         DatabaseStorage::new(db.clone()),

@@ -2598,6 +2598,78 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertEqual(extractedBeforeMerge.apiKeyHelper, "old-inline-helper")
     }
 
+    func testUserConfigTomlAcceptsAndPreservesAccessAndRoutingSections() throws {
+        let shared = """
+        version = 1
+        access.home.auth = { kind = "env", var = "ANTHROPIC_API_KEY" }
+        access.home.endpoints = {
+          anthropic = "https://api.anthropic.com/v1/messages",
+        }
+        routing = { default = ["home", "gateway"] }
+
+        [llm]
+        api_key_helper = "ddtool auth token"
+
+        [access.gateway]
+        auth = { kind = "helper", command = "my-auth-helper token", header = "bearer" }
+        headers = { "X-Org" = "eng" }
+
+        [access.gateway.endpoints]
+        openai_chat_completions = "https://gateway.example.test/v1/chat/completions"
+
+        [access.gateway.names]
+        add_prefix = { anthropic = "anthropic/" }
+
+        [routing.families]
+        Google = ["gateway"]
+        """
+        let extracted = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: shared))
+        XCTAssertEqual(extracted.apiKeyHelper, "ddtool auth token")
+        XCTAssertTrue(extracted.customHeaders.isEmpty)
+
+        let accessOnly = """
+        version = 1
+
+        [access.codex]
+        auth = { kind = "codex_oauth" }
+
+        [routing]
+        default = ["codex"]
+        """
+        XCTAssertNil(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: accessOnly))
+
+        let merged = UserConfigStore.mergeDocument(
+            existing: shared,
+            llm: UserLLMConfig(apiKeyHelper: "new-helper")
+        )
+        XCTAssertTrue(merged.contains("access.home.auth = { kind = \"env\", var = \"ANTHROPIC_API_KEY\" }"))
+        XCTAssertTrue(merged.contains("  anthropic = \"https://api.anthropic.com/v1/messages\","))
+        XCTAssertTrue(merged.contains("routing = { default = [\"home\", \"gateway\"] }"))
+        XCTAssertTrue(merged.contains("[access.gateway]\nauth = { kind = \"helper\", command = \"my-auth-helper token\", header = \"bearer\" }"))
+        XCTAssertTrue(merged.contains("[access.gateway.endpoints]\nopenai_chat_completions = \"https://gateway.example.test/v1/chat/completions\""))
+        XCTAssertTrue(merged.contains("[access.gateway.names]\nadd_prefix = { anthropic = \"anthropic/\" }"))
+        XCTAssertTrue(merged.contains("[routing.families]\nGoogle = [\"gateway\"]"))
+        XCTAssertFalse(merged.contains("ddtool auth token"))
+        XCTAssertTrue(merged.contains("[llm]\napi_key_helper = \"new-helper\""))
+        let extractedAfterMerge = try XCTUnwrap(try UserConfigTomlParser.extractLLMConfig(fromSharedDocument: merged))
+        XCTAssertEqual(extractedAfterMerge.apiKeyHelper, "new-helper")
+
+        let mergedAccessOnly = UserConfigStore.mergeDocument(existing: accessOnly, llm: nil)
+        XCTAssertTrue(mergedAccessOnly.contains("[access.codex]\nauth = { kind = \"codex_oauth\" }"))
+        XCTAssertTrue(mergedAccessOnly.contains("[routing]\ndefault = [\"codex\"]"))
+
+        for section in ["access", "routing"] {
+            let pasted = "[llm]\napi_key_helper = \"x\"\n\n[\(section).x]\nkind = \"y\"\n"
+            XCTAssertThrowsError(try UserConfigTomlParser.parseSnippet(pasted)) { error in
+                XCTAssertEqual(error as? UserConfigTomlError, .unsupportedSectionInSnippet(section))
+            }
+            let pastedRoot = "\(section).x = 1\n[llm]\napi_key_helper = \"x\"\n"
+            XCTAssertThrowsError(try UserConfigTomlParser.parseSnippet(pastedRoot)) { error in
+                XCTAssertEqual(error as? UserConfigTomlError, .unsupportedSectionInSnippet(section))
+            }
+        }
+    }
+
     func testUserConfigTomlParsesRustValidInlineTablesUnicodeEscapesAndPreservesOnDiskCurlyQuotes() throws {
         let onDiskRootInline = """
         version = 1

@@ -31,6 +31,37 @@ describe('reconcileSubscribedModelSelection', () => {
     expect(next).toEqual({ selectedModel: 'gpt-5.4', selectedEffort: 'low' });
   });
 
+  it('validates a remembered effort against the selected access plan', () => {
+    const plan = (name: string, levels: ('low' | 'none')[]) => ({
+      plan: name,
+      context_window: 200_000,
+      effort_capabilities: { support: 'supported' as const, levels, native_default: { known: 'low' as const } },
+      service_tier_capabilities: 'unsupported' as const,
+    });
+    const next = reconcileSubscribedModelSelection(
+      {
+        default: 'gpt-6-sol',
+        llm_configured: true,
+        credential_status: 'valid',
+        models: [{
+          id: 'gpt-6-sol',
+          provider: 'openai',
+          recommended: true,
+          description: '',
+          context_window: 200_000,
+          effort_capabilities: { support: 'supported', levels: ['low'], native_default: { known: 'low' } },
+          default_access_plan: 'codex',
+          access_plans: [plan('codex', ['low']), plan('openai', ['none', 'low'])],
+        }],
+      },
+      'gpt-6-sol',
+      'none',
+      'openai',
+    );
+
+    expect(next).toEqual({ selectedModel: 'gpt-6-sol', selectedEffort: 'none' });
+  });
+
   it('clears effort when the resolved replacement model does not support it', () => {
     const next = reconcileSubscribedModelSelection(
       {
