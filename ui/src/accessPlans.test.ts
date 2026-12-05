@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { ModelInfo } from './api';
-import { createAccessPlanOverride, upgradeAccessPlan } from './accessPlans';
+import type { AccessPlanInfo, ModelInfo } from './api';
+import { createAccessPlanOverride, helperPlanToRun, upgradeAccessPlan } from './accessPlans';
 
 const route = (plan: string) => ({
   plan,
@@ -42,5 +42,26 @@ describe('createAccessPlanOverride', () => {
     expect(createAccessPlanOverride(multi, 'codex')).toBeUndefined();
     expect(createAccessPlanOverride(multi, 'openai')).toBe('openai');
     expect(createAccessPlanOverride(multi, 'unknown')).toBeUndefined();
+  });
+});
+
+describe('helperPlanToRun', () => {
+  const helper = (name: string, credential_status: AccessPlanInfo['credential_status']): AccessPlanInfo => ({
+    name,
+    auth_kind: 'helper',
+    unavailable_reason: null,
+    listing_status: 'not_configured',
+    credential_status,
+  });
+
+  it('names nothing when one helper plan exists', () => {
+    expect(helperPlanToRun([helper('gw', 'required')], 'gw')).toBeUndefined();
+  });
+
+  it('prefers the pinned plan, then the plan needing sign-in', () => {
+    const plans = [helper('a', 'valid'), helper('b', 'required')];
+    expect(helperPlanToRun(plans, 'a')).toBe('a');
+    expect(helperPlanToRun(plans, 'codex')).toBe('b');
+    expect(helperPlanToRun(plans)).toBe('b');
   });
 });

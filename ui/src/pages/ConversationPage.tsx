@@ -1,5 +1,5 @@
 import { conversationGroundingContext } from '../components/FileExplorer/groundingContext';
-import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
+import { defaultAccessPlan, hasPlanChoice, helperPlanToRun, resolvePlanRoute } from '../accessPlans';
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer, type MouseEvent as ReactMouseEvent } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { api, canChangeModelInState, isTerminalConversationState, ExpansionError, type Conversation, type ConversationRouteResponse, type ContinueHandoffSource, type FileAttachment, type ImageData } from '../api';
@@ -644,7 +644,7 @@ function ConversationPageContent({
   const [files, setFiles] = useState<FileAttachment[]>([]);
 
   // Shared models/credential poller — one request loop app-wide.
-  const { models: availableModels, credentialStatus, defaultModel } = useModels();
+  const { models: availableModels, credentialStatus, defaultModel, accessPlans } = useModels();
   const matchingModel = availableModels.find((model) => model.id === atom.conversation?.model);
   const errorPlanSwitch = useMemo(() => {
     const conv = atom.conversation;
@@ -2487,6 +2487,7 @@ function ConversationPageContent({
           <Suspense fallback={null}>
             <CredentialHelperPanel
               active={true}
+              plan={helperPlanToRun(accessPlans, conversation?.access_plan)}
               onDismiss={() => void refreshModels().catch(() => {})}
             />
           </Suspense>
@@ -2614,6 +2615,7 @@ function ConversationPageContent({
           <Suspense fallback={null}>
             <CredentialHelperPanel
               active={showAuthPanel}
+              plan={helperPlanToRun(accessPlans, conversation?.access_plan)}
               onDismiss={() => {
                 setShowAuthPanel(false);
                 void refreshModels().catch(() => {});

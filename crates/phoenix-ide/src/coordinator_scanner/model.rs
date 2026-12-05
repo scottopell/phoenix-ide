@@ -32,9 +32,21 @@ pub(super) fn eligible_service(registry: &ModelRegistry) -> Option<Arc<dyn LlmSe
             registry
                 .validate_execution_route(MODEL, plan, Some(EFFORT))
                 .is_ok()
+                && route_allows_scan_output(registry, plan)
         },
         |plan| registry.get_execution_service(MODEL, plan),
     )
+}
+
+/// A route whose configured output cap is below the scanner's fixed output
+/// budget cannot carry a scan request.
+fn route_allows_scan_output(registry: &ModelRegistry, plan: &str) -> bool {
+    let Ok(plan) = phoenix_llm::AccessPlanName::parse(plan) else {
+        return false;
+    };
+    registry
+        .output_token_limit_for_route(&phoenix_llm::RouteId::new(MODEL, plan))
+        .is_none_or(|limit| limit >= MAX_OUTPUT_TOKENS)
 }
 
 /// First plan, in routing order, whose route serves the scanner effort and

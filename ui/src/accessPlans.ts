@@ -1,4 +1,4 @@
-import type { ModelInfo, ModelsResponse } from './api';
+import type { AccessPlanInfo, ModelInfo, ModelsResponse } from './api';
 
 /** Plan names serving `model`, in routing order. Empty on servers without access plans. */
 export function modelPlanNames(model: ModelInfo | null | undefined): string[] {
@@ -62,4 +62,23 @@ export function upgradeAccessPlan(
 export function findModel(models: ModelsResponse | null | undefined, id: string | null | undefined): ModelInfo | null {
   if (!models || !id) return null;
   return models.models.find((model) => model.id === id) ?? null;
+}
+
+/**
+ * Helper plan a credential panel should run. With one helper plan the server
+ * picks it, so nothing is named. With several, prefer `preferred` (e.g. the
+ * conversation's pinned plan) when it is a helper plan, then the first plan
+ * needing sign-in, then the first helper plan.
+ */
+export function helperPlanToRun(
+  accessPlans: readonly AccessPlanInfo[] | null | undefined,
+  preferred?: string | null,
+): string | undefined {
+  const helpers = (accessPlans ?? []).filter((plan) => plan.auth_kind === 'helper');
+  if (helpers.length <= 1) return undefined;
+  if (preferred && helpers.some((plan) => plan.name === preferred)) return preferred;
+  const needsSignIn = helpers.find(
+    (plan) => plan.credential_status !== 'valid' && plan.credential_status !== 'not_configured',
+  );
+  return (needsSignIn ?? helpers[0])?.name;
 }

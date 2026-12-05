@@ -556,3 +556,17 @@ async fn scanner_whole_pass_classifies_known_storage_failure_and_preserves_parti
     assert!(runtime.try_get_handle(&coordinator).await.is_none());
     assert!(!runtime.local_authority_is_closed());
 }
+
+#[test]
+fn scanner_skips_a_route_whose_output_cap_is_below_its_budget() {
+    let toml = |cap: u32| {
+        format!(
+            "[access.openai]\nauth = {{ kind = \"env\", var = \"OPENAI_API_KEY\" }}\nendpoints = {{ openai_responses = \"https://api.openai.com/v1/responses\" }}\nmax_output_caps = {{ \"gpt-6-luna\" = {cap} }}\n"
+        )
+    };
+    let env = [("OPENAI_API_KEY", "sk-test")];
+    let capped = phoenix_llm::ModelRegistry::for_test_declared(&toml(512), &env);
+    assert!(model::eligible_service(&capped).is_none());
+    let roomy = phoenix_llm::ModelRegistry::for_test_declared(&toml(4096), &env);
+    assert!(model::eligible_service(&roomy).is_some());
+}
