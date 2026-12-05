@@ -19,7 +19,7 @@ Single Python file with PEP 723 inline dependencies (httpx, click), runnable via
 | **REQ-CLI-005:** Polling Behavior | ✅ Complete | Polls until idle/error with timeout |
 | **REQ-CLI-006:** Configuration | ✅ Complete | PHOENIX_API_URL, --api-url, -c, -d |
 | **REQ-CLI-007:** Single File Distribution | ✅ Complete | PEP 723 inline deps, uv run |
-| **REQ-CLI-008:** Model Selection | ✅ Complete | --model for create, --list-models for discovery |
+| **REQ-CLI-008:** Model Selection | ✅ Complete | --model and --access-plan for create, --list-models shows models and their access plans |
 | **REQ-CLI-009:** Interaction | ✅ Complete | --respond, --dismiss-question, --dismiss-error, --cancel-steer, --continue |
 | **REQ-CLI-010:** Introspection | ✅ Complete | --diff, --git-status, --usage, --system-prompt, --tasks |
 | **REQ-CLI-011:** Discovery | ✅ Complete | --list-conversations, --search-conversations |

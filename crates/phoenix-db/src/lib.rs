@@ -3913,6 +3913,10 @@ impl Database {
         .flatten())
     }
 
+    /// Access plan the conversation is pinned to, if any.
+    ///
+    /// # Errors
+    /// Returns `ConversationNotFound` for an unknown id, or a database error.
     pub async fn get_conversation_access_plan(
         &self,
         conversation_id: &str,
@@ -3924,6 +3928,19 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))
+    }
+
+    /// Every pinned conversation's access plan, keyed by conversation id.
+    ///
+    /// # Errors
+    /// Returns a database error.
+    pub async fn pinned_access_plans(&self) -> DbResult<std::collections::HashMap<String, String>> {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT id, access_plan FROM conversations WHERE access_plan IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Pin `access_plan` on a conversation that has none, then return the
@@ -10783,11 +10800,13 @@ impl Database {
             let next_state = ConvState::AwaitingContinuation {
                 request: request.clone(),
             };
-            let row = sqlx::query("SELECT model, state FROM conversations WHERE id = ?1")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
+            let row =
+                sqlx::query("SELECT model, access_plan, state FROM conversations WHERE id = ?1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
             let old_model: Option<String> = row.get("model");
+            let old_plan: Option<String> = row.get("access_plan");
             let old_state: ConvState = serde_json::from_str(row.get::<&str, _>("state"))
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
             let valid = matches!((&old_state, &next_state),
@@ -10796,7 +10815,8 @@ impl Database {
                     && failure.request.operation_id == request.operation_id
                     && failure.request.attempt.checked_add(1) == Some(request.attempt)
                     && failure.request.rejected_tool_calls == request.rejected_tool_calls
-                    && old_model.as_deref() != Some(model));
+                    && (old_model.as_deref() != Some(model)
+                        || old_plan.as_deref() != Some(connection)));
             if !valid {
                 return Err(DbError::Serialization(
                     "Model replan does not match the retained capacity operation".to_string(),
@@ -15094,7 +15114,7 @@ impl Database {
     pub async fn usage_conversation_turns(&self, root_id: &str) -> DbResult<Vec<UsageTurnRow>> {
         let rows = sqlx::query(
             "SELECT id, conversation_id, root_conversation_id, model, created_at, first_byte_at, \
-             input_tokens, output_tokens, reasoning_tokens, effort_source, effort_level, service_tier, cache_creation_tokens, cache_read_tokens \
+             input_tokens, output_tokens, reasoning_tokens, effort_source, effort_level, service_tier, cache_creation_tokens, cache_read_tokens, access_plan \
              FROM turn_usage WHERE root_conversation_id = ?1 ORDER BY created_at ASC",
         )
         .bind(root_id)
@@ -15126,6 +15146,7 @@ impl Database {
                     service_tier: ServiceTier::from_str(r.try_get::<&str, _>("service_tier")?)
                         .map_err(|error| sqlx::Error::Decode(error.into()))?,
                     cache_read_tokens: r.try_get("cache_read_tokens")?,
+                    access_plan: r.try_get("access_plan")?,
                 })
             })
             .collect()

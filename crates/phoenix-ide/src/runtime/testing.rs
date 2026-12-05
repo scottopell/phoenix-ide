@@ -4338,6 +4338,7 @@ mod tests {
     /// Test that state machine cancel logic produces synthetic results
     /// (tests the state machine directly, not through runtime)
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn test_state_machine_cancel_produces_synthetic_results() {
         use crate::state_machine::state::{AssistantMessage, ToolCall, ToolInput};
         use crate::state_machine::{transition, CheckpointData, Effect};

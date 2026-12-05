@@ -4223,6 +4223,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn exact_fingerprint_replay_with_stale_delivery_claim_remains_pending() {
         let db = Database::open_in_memory().await.unwrap();
         let intent = ProductCreationIntent {

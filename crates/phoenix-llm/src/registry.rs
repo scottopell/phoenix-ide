@@ -2099,6 +2099,27 @@ impl ModelRegistry {
             .and_then(|g| g.clone())
     }
 
+    /// Build a declared-mode registry from an `[access]`/`[routing]` TOML
+    /// document, resolving env-key plans from `env` instead of the process.
+    ///
+    /// # Panics
+    /// Panics when the document is not a valid declared access configuration.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn for_test_declared(toml: &str, env: &[(&str, &str)]) -> Self {
+        let access = crate::access::parse_declared_access_for_test(toml).expect("valid access");
+        let config = LlmConfig {
+            plan_credentials: resolve_plan_credentials(&access, |name| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }),
+            access: Some(access),
+            ..LlmConfig::default()
+        };
+        Self::new(&config)
+    }
+
     /// Build a registry with a single `claude-sonnet-5` slot wired to
     /// `service`. Test-only: bypasses `LlmConfig` and credential plumbing so
     /// integration-flavoured tests in non-llm modules (chain Q&A) can drive

@@ -2902,6 +2902,8 @@ pub struct UsageTurnRow {
     pub service_tier: crate::domain::llm_types::ServiceTier,
     pub cache_creation_tokens: i64,
     pub cache_read_tokens: i64,
+    /// Access plan that served the turn; `None` for rows recorded before plans.
+    pub access_plan: Option<String>,
 }
 
 /// Timestamp-only message anchor used to derive turn latency without hydrating

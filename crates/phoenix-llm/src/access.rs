@@ -1176,7 +1176,7 @@ mod proptests;
 mod tests;
 
 /// Parse an `[access]`/`[routing]` TOML document against the built-in catalog.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn parse_declared_access_for_test(content: &str) -> Result<DeclaredAccess, String> {
     #[derive(Deserialize)]
     struct Doc {

@@ -2197,6 +2197,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn router_lists_product_creation_recovery_rows() {
         let state = make_test_state().await;
         let now = chrono::Utc::now();

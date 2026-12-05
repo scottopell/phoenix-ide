@@ -4337,6 +4337,7 @@ async fn native_create_inner(
             effort,
             llm_language: language,
             images: Vec::new(),
+            access_plan: None,
         },
         request.source.product_conversation,
         request.source.source_transcript_id,

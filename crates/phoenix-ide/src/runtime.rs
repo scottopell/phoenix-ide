@@ -2135,6 +2135,8 @@ pub struct EnrichedConversation<C = ConvState> {
     /// only enough to render a stable PR link before that refresh completes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_pr: Option<CachedPrSummary>,
+    /// Access plan the conversation is pinned to; `None` until first pinned.
+    pub access_plan: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
@@ -6485,44 +6487,41 @@ impl RuntimeManager {
                 .unwrap_or_else(|| self.llm_registry.default_model_id());
             self.llm_registry.resolve_model_id(&stored_model_id)?
         };
-        let access_plan = match self
+        let stored_plan = self
             .db
             .get_conversation_access_plan(conversation_id)
             .await
-            .map_err(|error| format!("Failed to load the conversation access plan: {error}"))?
-        {
-            Some(plan) => Some(plan),
+            .map_err(|error| format!("Failed to load the conversation access plan: {error}"))?;
+        let access_plan = if let Some(plan) = stored_plan {
+            Some(plan)
+        } else {
             // A continuation successor keeps its predecessor's plan; other
             // unpinned rows take the model's default route. With no plan for
             // the model the row stays unpinned and requests fail as unavailable.
-            None => {
-                let inherited = self
+            let inherited = self
+                .db
+                .get_predecessor_access_plan(conversation_id)
+                .await
+                .map_err(|error| format!("Failed to load the predecessor access plan: {error}"))?
+                .filter(|plan| {
+                    self.llm_registry
+                        .get_execution_service(&model_id, plan)
+                        .is_some()
+                });
+            let chosen = inherited.or_else(|| {
+                self.llm_registry
+                    .default_plan_for(&model_id)
+                    .map(|plan| plan.as_str().to_owned())
+            });
+            match chosen {
+                Some(plan) => self
                     .db
-                    .get_predecessor_access_plan(conversation_id)
+                    .pin_conversation_access_plan_if_unset(conversation_id, &plan)
                     .await
                     .map_err(|error| {
-                        format!("Failed to load the predecessor access plan: {error}")
-                    })?
-                    .filter(|plan| {
-                        self.llm_registry
-                            .get_execution_service(&model_id, plan)
-                            .is_some()
-                    });
-                let chosen = inherited.or_else(|| {
-                    self.llm_registry
-                        .default_plan_for(&model_id)
-                        .map(|plan| plan.as_str().to_owned())
-                });
-                match chosen {
-                    Some(plan) => self
-                        .db
-                        .pin_conversation_access_plan_if_unset(conversation_id, &plan)
-                        .await
-                        .map_err(|error| {
-                            format!("Failed to pin the conversation access plan: {error}")
-                        })?,
-                    None => None,
-                }
+                        format!("Failed to pin the conversation access plan: {error}")
+                    })?,
+                None => None,
             }
         };
         let route = access_plan

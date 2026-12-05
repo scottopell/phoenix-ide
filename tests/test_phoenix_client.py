@@ -217,5 +217,44 @@ class PhoenixClientQuestionIdentityTests(unittest.TestCase):
                     self.client.http.post.assert_not_called()
 
 
+class PhoenixClientAccessPlanTests(unittest.TestCase):
+    def test_format_puts_the_default_plan_first_and_starred(self):
+        model = {
+            "default_access_plan": "codex",
+            "access_plans": [{"plan": "openai"}, {"plan": "codex"}],
+        }
+        self.assertEqual(phoenix_client.format_model_access_plans(model), "codex*, openai")
+        self.assertEqual(phoenix_client.format_model_access_plans({"id": "old"}), "")
+
+    def test_list_models_shows_each_model_plans(self):
+        models = {
+            "default": "gpt-6.2-sol",
+            "models": [
+                {
+                    "id": "gpt-6.2-sol",
+                    "provider": "openai",
+                    "description": "d",
+                    "default_access_plan": "codex",
+                    "access_plans": [{"plan": "codex"}, {"plan": "openai"}],
+                }
+            ],
+        }
+        with patch.object(phoenix_client, "PhoenixClient") as client:
+            client.return_value.get_models.return_value = models
+            result = CliRunner().invoke(phoenix_client.main, ["--list-models"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("via codex*, openai", result.output)
+
+    def test_create_sends_access_plan_only_when_given(self):
+        client = phoenix_client.PhoenixClient("http://localhost:1")
+        self.addCleanup(client.http.close)
+        client.http = Mock()
+        client.http.post.return_value.json.return_value = {"conversation": {"id": "c"}}
+        client.create_conversation("/tmp", "hi", [], model="m", access_plan="openai")
+        self.assertEqual(client.http.post.call_args.kwargs["json"]["access_plan"], "openai")
+        client.create_conversation("/tmp", "hi", [], model="m")
+        self.assertNotIn("access_plan", client.http.post.call_args.kwargs["json"])
+
+
 if __name__ == "__main__":
     unittest.main()

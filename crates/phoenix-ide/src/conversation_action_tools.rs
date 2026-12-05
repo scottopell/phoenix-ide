@@ -1070,6 +1070,7 @@ impl CreateConversation {
                         effort,
                         llm_language,
                         images: Vec::new(),
+                        access_plan: None,
                     },
                     CreateSource::CurrentCoordinator {
                         product_conversation_id: source.product_conversation_id,
