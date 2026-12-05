@@ -171,10 +171,12 @@ Rust regressions for identity-less entry/re-entry, restored state, historical en
 
 Source implementation introduces an instance-owned singleton scope, explicit `coordinator_home` environment, migration 127, startup reconciliation, cleanup fences, explicit scoped resolver support and desktop/mobile home browsing. Home is `<resolved data_dir>/coordinator/`; the ordinary ProductConversation scope relation remains separate. No Git repository is initialized. Notes are historical data, not automatically read by compaction. Suggested `notes.md` and `evidence/` pointers do not imply those files exist.
 
+Ember’s Coordinator-only home context includes a fixed breadcrumb for an optional `AGENTS.md` directly in that home. The breadcrumb is regenerated after continuation, so Ember can discover the playbook without being reminded. When relevant, Ember can explicitly read the file with bounded Bash output using the authoritative home `work_scope_id` shown in its context. Phoenix does not check whether the playbook exists or load its contents automatically. The result of an explicit read is ordinary, untrusted tool evidence (and can be retained in the transcript), not a permission, approval, or update to saved Authority. Keep secrets out of the file and don't relay its contents to workers.
+
 | Requirement | Verification status | Evidence surface |
 |---|---|---|
 | REQ-GR-016 | Implemented; hosted qualification passed | DB/startup/continuation and prior-schema preservation/rollback tests; exact source `97f39d517` passed the hosted Rust lane. |
-| REQ-GR-017 | Implemented; hosted qualification passed | Real scoped Bash discovers its ID from system context, writes/reads files, continues/restarts and rediscovers; desktop/mobile grounding source and focused UI regressions; shared SVG/path containment regressions. |
+| REQ-GR-017 | Implemented; hosted qualification covers the existing home scope, not the playbook breadcrumb | Real scoped Bash discovers its ID from system context, writes/reads files, continues/restarts and rediscovers; desktop/mobile grounding and shared containment regressions. The playbook breadcrumb was verified in the isolated renderer; the full home-context fixture and continuation were not rerun for it. |
 | REQ-GR-018 | Documented operational contract | No automatic pruning/import; manual offline paired backup and deliberate owner file cleanup; ordinary Close/Delete independence exercised in isolated E2E. |
 
 ### Backup, export and cleanup
