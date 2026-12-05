@@ -115,9 +115,13 @@
 }
 
 .selection-dialog__apply {
-  border: 1px solid var(--accent-color);
-  background: var(--accent-color);
-  color: white;
+  border: 1px solid var(--accent-blue);
+  background: var(--accent-blue);
+  color: var(--bg-primary);
+}
+
+.selection-dialog__footer .btn-danger {
+  color: var(--bg-primary);
 }
 
 @media (width <= 1024px) {
@@ -156,6 +160,20 @@
   .selection-dialog__footer button {
     min-height: 44px;
   }
+}
+
+.selection-dialog--compact[open] {
+  display: flex;
+  align-items: center;
+  padding: 16px;
+}
+
+.selection-dialog--compact .selection-dialog__surface {
+  width: min(400px, 100%);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  border-width: 1px;
+  border-radius: 12px;
 }
 
 @media (prefers-reduced-motion: no-preference) {

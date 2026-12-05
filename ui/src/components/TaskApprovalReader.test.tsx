@@ -294,6 +294,22 @@ describe('TaskApprovalReader shared find integration', () => {
     expect(screen.getByText('Review task')).toBeInTheDocument();
   });
 
+  it('ignores a compatibility click on the annotation backdrop until a new tap starts there', () => {
+    const { container } = renderTaskApprovalReader();
+    fireEvent.click(screen.getByRole('button', { name: /add note to line 1/i }));
+    const backdrop = container.querySelector('.task-approval-annotation-overlay');
+    if (!backdrop) throw new Error('annotation backdrop not found');
+
+    fireEvent.mouseDown(backdrop);
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    expect(screen.getByPlaceholderText('Add your note...')).toBeInTheDocument();
+
+    fireEvent.pointerDown(backdrop, { pointerType: 'touch' });
+    fireEvent.click(backdrop);
+    expect(screen.queryByPlaceholderText('Add your note...')).not.toBeInTheDocument();
+  });
+
   it('leaves repeated Ctrl/Cmd+F routed to the existing task find input', async () => {
     renderTaskApprovalReader('# Plan\n\nalpha\nbeta alpha');
 

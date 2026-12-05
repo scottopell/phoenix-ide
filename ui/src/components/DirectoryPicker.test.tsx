@@ -90,6 +90,29 @@ describe('DirectoryPicker validation', () => {
     expect(statuses.at(-1)).toBe('will-create');
     expect(api.validateCwd).toHaveBeenCalledWith('/existing/missing/nested');
   });
+
+  it('describes invalid paths and clears the error after correction', async () => {
+    vi.mocked(api.validateCwd)
+      .mockResolvedValueOnce({ valid: false, error: 'Choose a directory below the filesystem root', is_git: false })
+      .mockResolvedValueOnce({ valid: true, is_git: true });
+    render(<RecentPicker recentPaths={[]} initialPath="relative/project" />);
+    const path = screen.getByRole('textbox', { name: 'Directory path' });
+    expect(path).toHaveAttribute('aria-invalid', 'true');
+    expect(path).toHaveAccessibleDescription('Enter a directory path starting with /.');
+
+    fireEvent.change(path, { target: { value: '/' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(path).toHaveAccessibleDescription('Choose a directory below the filesystem root');
+
+    fireEvent.change(path, { target: { value: '/allowed/project' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(path).not.toHaveAttribute('aria-invalid');
+    expect(path).not.toHaveAccessibleDescription();
+  });
 });
 
 function RecentPicker({ recentPaths, initialPath = '/selected' }: { recentPaths: string[]; initialPath?: string }) {

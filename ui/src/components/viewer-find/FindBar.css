@@ -1,37 +1,52 @@
 .viewer-find-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   padding: 0.5rem 0.75rem;
-  border: 1px solid var(--border-color, #30363d);
+  border: 1px solid var(--border-color);
   border-radius: 0.5rem;
-  background: var(--panel-bg, #161b22);
-  color: var(--text-color, #e6edf3);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
 }
 
 .viewer-find-bar__field {
-  flex: 1 1 14rem;
+  display: flex;
+  flex: 1 1 13rem;
+  align-items: center;
+  gap: 0.5rem;
   min-width: 0;
 }
 
 .viewer-find-bar__field input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: 0.45rem 0.625rem;
-  border: 1px solid var(--border-color, #30363d);
+  border: 1px solid var(--border-color);
   border-radius: 0.375rem;
-  background: var(--input-bg, #0d1117);
+  background: var(--bg-primary);
   color: inherit;
 }
 
+.viewer-find-bar__field input::placeholder {
+  color: var(--text-secondary);
+}
+
 .viewer-find-bar__status {
-  min-width: 4.5rem;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
-  text-align: center;
-  color: var(--text-muted, #8b949e);
+  color: var(--text-secondary);
+}
+
+.viewer-find-bar__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-inline-start: auto;
 }
 
 .viewer-find-bar__button {
-  border: 1px solid var(--border-color, #30363d);
+  border: 1px solid var(--border-color);
   border-radius: 0.375rem;
   background: transparent;
   color: inherit;
@@ -39,12 +54,17 @@
   cursor: pointer;
 }
 
-.viewer-find-bar__button:hover {
-  background: color-mix(in srgb, currentcolor 10%, transparent);
+.viewer-find-bar__button:disabled {
+  color: var(--text-muted);
+  cursor: default;
 }
 
 .viewer-find-bar__button:focus-visible,
 .viewer-find-bar__field input:focus-visible {
-  outline: 2px solid var(--accent-color, #58a6ff);
+  outline: 2px solid var(--accent-blue);
   outline-offset: 2px;
+}
+
+.viewer-find-bar__button:hover:not(:disabled) {
+  background: color-mix(in srgb, currentcolor 10%, transparent);
 }

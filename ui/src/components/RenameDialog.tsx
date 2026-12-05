@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useId, useRef } from 'react';
 import { useRegisterFocusScope } from '../hooks/useFocusScope';
+import { SelectionDialog } from './SelectionDialog';
 
 interface RenameDialogProps {
   visible: boolean;
@@ -29,43 +30,28 @@ export function RenameDialog({
   const [name, setName] = useState(currentName);
   const [generating, setGenerating] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const pressedOverlay = useRef(false);
+  const formId = useId();
   useRegisterFocusScope(visible ? 'rename-conversation' : null);
 
   useEffect(() => {
     if (visible) {
       setName(currentName);
       setGenerating(false);
-      setTimeout(() => inputRef.current?.select(), 50);
+      inputRef.current?.select();
     }
   }, [visible, currentName]);
 
-  useEffect(() => {
-    if (visible) {
-      const handleEscape = (e: KeyboardEvent) => {
-        if (e.key === 'Escape' && !generating) onCancel();
-      };
-      document.addEventListener('keydown', handleEscape);
-      return () => document.removeEventListener('keydown', handleEscape);
-    }
-    return undefined;
-  }, [visible, generating, onCancel]);
-
-  const handleCancel = () => {
-    if (!generating) onCancel();
-  };
-
+  const trimmedName = name.trim();
+  const isValid = trimmedName.length > 0 && isValidName(trimmedName);
+  const canSubmit = !generating && isValid && trimmedName !== currentName;
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (generating) return;
-    const trimmed = name.trim();
-    if (trimmed && trimmed !== currentName) {
-      setGenerating(true);
-      try {
-        await onRename(trimmed);
-      } finally {
-        setGenerating(false);
-      }
+    if (!canSubmit) return;
+    setGenerating(true);
+    try {
+      await onRename(trimmedName);
+    } finally {
+      setGenerating(false);
     }
   };
 
@@ -81,64 +67,53 @@ export function RenameDialog({
     }
   };
 
-  const isValid = name.trim().length > 0 && isValidName(name.trim());
-
   if (!visible) return null;
 
   return (
-    <div
-      className="modal-overlay"
-      onMouseDown={(e) => { pressedOverlay.current = e.target === e.currentTarget; }}
-      onClick={() => { if (pressedOverlay.current) handleCancel(); }}
+    <SelectionDialog
+      title="Rename Conversation"
+      className="selection-dialog--compact rename-dialog"
+      onClose={onCancel}
+      dismissible={!generating}
+      ariaBusy={generating}
+      footer={<>
+        <button type="button" className="selection-dialog__cancel" onClick={onCancel} disabled={generating}>
+          Cancel
+        </button>
+        <button type="submit" form={formId} className="selection-dialog__apply" disabled={!canSubmit}>
+          Rename
+        </button>
+      </>}
     >
-      <div
-        className="modal rename-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="rename-dialog-title"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h3 id="rename-dialog-title">Rename Conversation</h3>
-        <form onSubmit={handleSubmit}>
-          <input
-            ref={inputRef}
-            type="text"
-            value={name}
-            onChange={(e) => setName(normalizeInput(e.target.value))}
-            placeholder="conversation-name"
-            className="rename-input"
+      <form id={formId} onSubmit={handleSubmit}>
+        <input
+          ref={inputRef}
+          type="text"
+          value={name}
+          onChange={(e) => setName(normalizeInput(e.target.value))}
+          placeholder="conversation-name"
+          aria-label="Conversation title"
+          className="rename-input"
+          data-selection-dialog-autofocus
+          disabled={generating}
+          maxLength={maxLength}
+        />
+        {error && <p className="error-text" role="alert">{error}</p>}
+        {!isValid && trimmedName && (
+          <p className="help-text">{helpText}</p>
+        )}
+        {onGenerate && (
+          <button
+            type="button"
+            className="btn-secondary rename-generate-btn"
+            onClick={() => void handleGenerate()}
             disabled={generating}
-            maxLength={maxLength}
-          />
-          {error && <p className="error-text">{error}</p>}
-          {!isValid && name.trim() && (
-            <p className="help-text">{helpText}</p>
-          )}
-          {onGenerate && (
-            <button
-              type="button"
-              className="btn-secondary rename-generate-btn"
-              onClick={() => void handleGenerate()}
-              disabled={generating}
-              aria-busy={generating}
-            >
-              {generating ? 'Generating…' : 'Generate with AI'}
-            </button>
-          )}
-          <div className="modal-actions">
-            <button type="button" className="btn-secondary" onClick={handleCancel} disabled={generating}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="btn-primary"
-              disabled={generating || !isValid || name.trim() === currentName}
-            >
-              Rename
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+            aria-busy={generating}
+          >
+            {generating ? 'Generating…' : 'Generate with AI'}
+          </button>
+        )}
+      </form>
+    </SelectionDialog>
   );
 }

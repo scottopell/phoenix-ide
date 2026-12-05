@@ -267,7 +267,7 @@ export function ProductConversationAliasRedirect({ reference }: { reference: str
         {activeFallback.aggregateResolutionUnavailable && (
           <div role="alert" className="conversation-alias-fallback__status">
             Conversation route unavailable.
-            <button type="button" onClick={() => { setFallbackSnapshot(null); setRetryToken((n) => n + 1); }}>Retry</button>
+            <button className="btn-secondary" type="button" onClick={() => { setFallbackSnapshot(null); setRetryToken((n) => n + 1); }}>Retry</button>
           </div>
         )}
         <EmbeddedConversationPage

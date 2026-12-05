@@ -2138,7 +2138,7 @@ pre:hover .copy-btn {
 .btn-primary {
   padding: 8px 16px;
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   border: none;
   border-radius: 6px;
   font-size: 14px;
@@ -2153,7 +2153,7 @@ pre:hover .copy-btn {
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: #4c9aed;
+  background: color-mix(in srgb, var(--accent-blue) 90%, var(--text-primary));
 }
 
 .btn-secondary {
@@ -4019,18 +4019,6 @@ html * {
 }
 
 /* Rename Dialog */
-.rename-dialog {
-  max-width: 400px;
-}
-
-/* stylelint-disable-next-line no-descending-specificity --
-   `.rename-dialog h3` follows `.agent-text-block h3:first-child` (0,2,1)
-   from the markdown section. Different DOM scopes; rule stays with the
-   rename-dialog styles. */
-.rename-dialog h3 {
-  margin-bottom: 16px;
-}
-
 .rename-dialog form {
   display: flex;
   flex-direction: column;
@@ -4344,7 +4332,7 @@ html * {
   align-items: center;
   gap: 4px;
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   border: none;
   padding: 6px 10px;
   border-radius: 16px;
@@ -4386,7 +4374,7 @@ html * {
   margin-top: 8px;
   padding: 8px 16px;
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   border: none;
   border-radius: 6px;
   cursor: pointer;
@@ -5404,7 +5392,7 @@ html * {
 
 .new-conv-send {
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   border: none;
   padding: 7px 14px;
   border-radius: 6px;
@@ -5451,7 +5439,7 @@ html * {
 }
 
 .new-conv-send:not(:disabled):hover {
-  opacity: 0.9;
+  background: color-mix(in srgb, var(--accent-blue) 90%, var(--text-primary));
 }
 
 .new-conv-send:not(:disabled):active {
@@ -7250,7 +7238,7 @@ html * {
 
 .task-approval-btn--approve {
   background: var(--accent-green);
-  color: #fff;
+  color: var(--bg-primary);
 }
 
 .task-approval-btn--approve:hover {
@@ -7269,7 +7257,7 @@ html * {
 
 .task-approval-btn--feedback {
   background: var(--accent-blue);
-  color: #fff;
+  color: var(--bg-primary);
 }
 
 .task-approval-btn--feedback:hover:not(:disabled) {
@@ -7299,21 +7287,17 @@ html * {
 
 @media (width <= 640px) {
   .task-approval-actions {
-    justify-content: stretch;
-    gap: 8px;
+    align-items: stretch;
     padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
   }
 
   .task-approval-btn {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     justify-content: center;
-    min-width: 0;
     min-height: 44px;
-    padding: 8px 10px;
+    padding: 8px;
     text-align: center;
     line-height: 1.2;
-    overflow-wrap: anywhere;
-    white-space: normal;
   }
 
   .task-approval-btn-label-full {
@@ -7994,7 +7978,7 @@ html * {
   font-size: 14px;
   font-weight: 500;
   font-family: inherit;
-  color: #fff;
+  color: var(--bg-primary);
   background: var(--accent-blue);
   border: none;
   border-radius: 6px;
@@ -8008,7 +7992,7 @@ html * {
 }
 
 .login-button:hover:not(:disabled) {
-  opacity: 0.9;
+  background: color-mix(in srgb, var(--accent-blue) 90%, var(--text-primary));
 }
 
 .login-error {
@@ -8238,9 +8222,24 @@ html * {
   border-bottom: none;
 }
 
+.share-banner-label {
+  flex: 0 0 auto;
+  color: var(--text-primary);
+}
+
 .share-banner-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-weight: 400;
-  color: var(--text-muted);
+  color: color-mix(in srgb, var(--text-secondary) 90%, var(--text-primary));
+}
+
+@media (width <= 640px) {
+  .share-banner:not(.share-banner--error) {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
 }
 
 .share-main {

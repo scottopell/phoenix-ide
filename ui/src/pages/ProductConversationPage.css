@@ -316,6 +316,19 @@
   border-bottom: 1px solid var(--border-color);
 }
 
+.product-conversation-page__status--opening {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.product-conversation-page__status--opening .btn-secondary {
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+}
+
 @media (width <= 1024px) {
   .product-conversation-page {
     padding-right: env(safe-area-inset-right, 0);
@@ -325,4 +338,52 @@
 
 .product-conversation-page__mark-unread {
   flex: 0 0 auto;
+}
+
+.product-conversation-page__header:has(> .product-conversation-page__actions) {
+  padding-block: 2px;
+}
+
+.product-conversation-page__actions {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.product-conversation-page__actions > summary {
+  display: grid;
+  min-width: 44px;
+  min-height: 44px;
+  place-items: center;
+  border-radius: 6px;
+  list-style: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.product-conversation-page__actions > summary::-webkit-details-marker {
+  display: none;
+}
+
+.product-conversation-page__actions[open] > summary,
+.product-conversation-page__actions > summary:hover {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+.product-conversation-page__action-panel {
+  position: absolute;
+  z-index: 30;
+  top: 100%;
+  right: 0;
+  padding: 4px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
+}
+
+.product-conversation-page__action-panel .mark-unread-btn {
+  min-height: 44px;
+  border: 0;
+  border-radius: 4px;
 }

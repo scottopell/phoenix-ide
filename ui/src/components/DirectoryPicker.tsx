@@ -36,6 +36,10 @@ const STATUS_ICON_MAP: Record<DirStatus, { icon: string; title: string }> = {
   invalid: { icon: '\u2717', title: 'Invalid path' },
 };
 
+type PathValidation =
+  | { status: Exclude<DirStatus, 'invalid'> }
+  | { status: 'invalid'; message: string };
+
 function parsePath(value: string): { parentPath: string; partial: string } {
   if (!value || !value.startsWith('/')) {
     return { parentPath: '/', partial: '' };
@@ -54,14 +58,15 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
   const [showRecent, setShowRecent] = useState(false);
   const [recentQuery, setRecentQuery] = useState('');
   const recentListId = useId();
+  const validationMessageId = useId();
   const recentButtonRef = useRef<HTMLButtonElement>(null);
   const filteredRecentPaths = recentPaths.filter(path => path.toLowerCase().includes(recentQuery.trim().toLowerCase()));
   const [suggestions, setSuggestions] = useState<DirectoryEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(-1);
   const [showDropdown, setShowDropdown] = useState(false);
-  const [pathStatus, setPathStatus] = useState<DirStatus>(() =>
-    value.trim().startsWith('/') ? 'exists' : 'checking'
+  const [pathValidation, setPathValidation] = useState<PathValidation>(() =>
+    ({ status: value.trim().startsWith('/') ? 'exists' : 'checking' })
   );
   const validationSeqRef = useRef(0);
   const isFirstValidation = useRef(true);
@@ -144,7 +149,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
     const seq = ++validationSeqRef.current;
     const trimmed = value.trim();
     if (!trimmed || !trimmed.startsWith('/')) {
-      setPathStatus('invalid');
+      setPathValidation({ status: 'invalid', message: 'Enter a directory path starting with /.' });
       onStatusChangeRef.current?.('invalid');
       onGitStatusChangeRef.current?.(null);
       return;
@@ -153,47 +158,27 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
     const firstValidationForValue = isFirstValidation.current;
     isFirstValidation.current = false;
     if (!firstValidationForValue) {
-      setPathStatus('checking');
+      setPathValidation({ status: 'checking' });
       onStatusChangeRef.current?.('checking');
     }
     const timeoutId = setTimeout(async () => {
-      const applyIfLatest = (fn: () => void) => {
-        if (seq === validationSeqRef.current) fn();
+      const applyIfLatest = (result: PathValidation, isGit: boolean | null) => {
+        if (seq !== validationSeqRef.current) return;
+        setPathValidation(result);
+        onStatusChangeRef.current?.(result.status);
+        onGitStatusChangeRef.current?.(isGit);
       };
       try {
         const validation = await api.validateCwd(trimmed);
         if (validation.valid) {
-          applyIfLatest(() => {
-            setPathStatus('exists');
-            onStatusChangeRef.current?.('exists');
-            onGitStatusChangeRef.current?.(validation.is_git);
-          });
-        } else if (!validation.error) {
-          applyIfLatest(() => {
-            setPathStatus('will-create');
-            onStatusChangeRef.current?.('will-create');
-            onGitStatusChangeRef.current?.(null);
-          });
+          applyIfLatest({ status: 'exists' }, validation.is_git);
+        } else if (validation.error) {
+          applyIfLatest({ status: 'invalid', message: validation.error }, null);
         } else {
-          let ancestorPath = trimmed;
-          let ancestorValidation = validation;
-          while (!ancestorValidation.valid && ancestorPath !== '/') {
-            ancestorPath = ancestorPath.substring(0, ancestorPath.lastIndexOf('/')) || '/';
-            ancestorValidation = await api.validateCwd(ancestorPath);
-          }
-          applyIfLatest(() => {
-            const status: DirStatus = ancestorValidation.valid && !validation.error ? 'will-create' : 'invalid';
-            setPathStatus(status);
-            onStatusChangeRef.current?.(status);
-            onGitStatusChangeRef.current?.(null);
-          });
+          applyIfLatest({ status: 'will-create' }, null);
         }
       } catch {
-        applyIfLatest(() => {
-          setPathStatus('invalid');
-          onStatusChangeRef.current?.('invalid');
-          onGitStatusChangeRef.current?.(null);
-        });
+        applyIfLatest({ status: 'invalid', message: 'Could not check this directory. Try entering the path again.' }, null);
       }
     }, 300);
 
@@ -300,6 +285,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
     };
   }, []);
 
+  const pathStatus = pathValidation.status;
   const statusClass = STATUS_CLASS_MAP[pathStatus];
   const { icon: statusIcon, title: statusTitle } = STATUS_ICON_MAP[pathStatus];
   const dropdownVisible = showDropdown && value.trim().startsWith('/');
@@ -311,6 +297,8 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
           ref={inputRef}
           id={inputId}
           aria-label={inputId ? undefined : 'Directory path'}
+          aria-invalid={pathStatus === 'invalid' || undefined}
+          aria-describedby={pathStatus === 'invalid' ? validationMessageId : undefined}
           type="text"
           className={`${className} ${statusClass}`}
           value={value}
@@ -386,6 +374,9 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
           </div>
         )}
       </div>
+      <p id={validationMessageId} className="directory-picker-error" aria-live="polite">
+        {pathValidation.status === 'invalid' && pathValidation.message}
+      </p>
       {recentPaths.length > 0 && (
         <div className="directory-picker-recent">
           <button

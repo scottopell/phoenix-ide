@@ -86,7 +86,7 @@ const fixtureModels: ModelInfo[] = [
   {
     id: 'gpt-5.6-sol',
     provider: 'OpenAI',
-    description: 'GPT-5.6 Sol (frontier, 1M context)',
+    description: 'GPT-5.6 Sol (frontier)',
     context_window: 272_000,
     recommended: true,
     effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } },

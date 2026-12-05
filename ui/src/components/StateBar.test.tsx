@@ -571,7 +571,7 @@ function setMobileViewport(matches = true) {
 
 const pickerModels: ModelInfo[] = [
   { id: 'claude-sonnet-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'], native_default: { known: 'high' } }, service_tier_capabilities: 'unsupported' },
-  { id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'GPT-5.6 Sol (frontier, 1M context)', context_window: 272_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } }, service_tier_capabilities: 'supported' },
+  { id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'GPT-5.6 Sol (frontier)', context_window: 272_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } }, service_tier_capabilities: 'supported' },
   { id: 'claude-sonnet-4-6', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: false, effort_capabilities: { support: 'unsupported' } },
   { id: 'claude-opus-4-7', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'unknown' } },
 ];

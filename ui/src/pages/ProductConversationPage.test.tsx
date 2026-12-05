@@ -89,7 +89,7 @@ class FakeCloseEventSource {
     for (const listener of this.listeners.get(type) ?? []) listener(event);
   }
 }
-const viewportFlags = vi.hoisted(() => ({ isWideDesktop: true }));
+const viewportFlags = vi.hoisted(() => ({ isWideDesktop: true, isCompact: false }));
 const chainStream = vi.hoisted(() => {
   const close = vi.fn();
   const subscribe = vi.fn((...args: [
@@ -104,6 +104,7 @@ const chainStream = vi.hoisted(() => {
 });
 
 vi.mock('../hooks/useMediaQuery', () => ({
+  useIsCompactLayout: () => viewportFlags.isCompact,
   useIsDesktop: () => viewportFlags.isWideDesktop,
   useIsWideDesktop: () => viewportFlags.isWideDesktop,
 }));
@@ -537,6 +538,7 @@ beforeEach(() => {
   chainStream.close.mockClear();
   chainStream.subscribe.mockClear();
   viewportFlags.isWideDesktop = true;
+  viewportFlags.isCompact = false;
   FakeCloseEventSource.instances = [];
   vi.stubGlobal('EventSource', FakeCloseEventSource);
 });
@@ -2011,6 +2013,27 @@ describe('ProductConversationPage', () => {
     renderPage();
     await waitForPageReady();
     expect(screen.queryAllByText('Mark unread')).toHaveLength(count);
+  });
+
+  it('places Mark unread behind Conversation actions in the compact header', async () => {
+    const { api } = await import('../api');
+    viewportFlags.isCompact = true;
+    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({ ordinary_lifecycle: 'open' }));
+    renderPage();
+    await waitForPageReady();
+
+    const trigger = screen.getByLabelText('Conversation actions');
+    const menu = trigger.closest('details')!;
+    expect(menu).not.toHaveAttribute('open');
+    expect(screen.getByTestId('automatic-continuation-control').querySelector('summary')).toBeVisible();
+    fireEvent.click(trigger);
+    expect(menu).toHaveAttribute('open');
+    const markUnread = screen.getByRole('button', { name: 'Mark unread' });
+    fireEvent.click(markUnread);
+    await waitFor(() => expect(api.markProductConversationUnread).toHaveBeenCalled());
+    fireEvent.keyDown(markUnread, { key: 'Escape' });
+    expect(menu).not.toHaveAttribute('open');
+    expect(trigger).toHaveFocus();
   });
 
   it('refetches the authoritative aggregate when SSE changes member archive state', async () => {

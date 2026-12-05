@@ -178,7 +178,7 @@ export function SharePage() {
   return (
     <div className="share-page">
       <div className="share-banner">
-        Read-only shared view
+        <span className="share-banner-label">Read-only shared view</span>
         <span className="share-banner-meta">
           {slug}
           {modeLabel ? ` / ${modeLabel}` : ''}

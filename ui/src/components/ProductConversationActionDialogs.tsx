@@ -1,5 +1,6 @@
+import { useRegisterFocusScope } from '../hooks/useFocusScope';
 import type { ProductConversationActionController } from '../hooks/useProductConversationActions';
-import { ConfirmDialog } from './ConfirmDialog';
+import { SelectionDialog } from './SelectionDialog';
 import { RenameDialog } from './RenameDialog';
 
 export function ProductConversationActionDialogs({
@@ -7,19 +8,40 @@ export function ProductConversationActionDialogs({
 }: {
   actions: ProductConversationActionController;
 }) {
+  useRegisterFocusScope(actions.closeTarget ? 'confirm-dialog' : null);
   return (
     <>
-      <ConfirmDialog
-        visible={actions.closeTarget !== null}
-        title="Close Conversation"
-        message={`Close "${actions.closeTarget?.presentation.display_name}"? This moves the conversation to read-only History and stops its active work.`}
-        confirmText="Close"
-        danger
-        onConfirm={() => void actions.confirmClose()}
-        submitting={actions.closeSubmitting}
-        {...(actions.closeError ? { error: actions.closeError } : {})}
-        onCancel={actions.cancelClose}
-      />
+      {actions.closeTarget && (
+        <SelectionDialog
+          title="Close Conversation"
+          className="selection-dialog--compact"
+          onClose={actions.cancelClose}
+          dismissible={!actions.closeSubmitting}
+          ariaBusy={actions.closeSubmitting}
+          footer={<>
+            <button
+              type="button"
+              className="selection-dialog__cancel"
+              data-selection-dialog-autofocus
+              onClick={actions.cancelClose}
+              disabled={actions.closeSubmitting}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn-danger"
+              onClick={() => void actions.confirmClose()}
+              disabled={actions.closeSubmitting}
+            >
+              Close
+            </button>
+          </>}
+        >
+          <p>Close "{actions.closeTarget.presentation.display_name}"? This moves the conversation to read-only History and stops its active work.</p>
+          {actions.closeError && <p className="form-error" role="alert">{actions.closeError}</p>}
+        </SelectionDialog>
+      )}
       {!actions.renameTarget && actions.renameError && (
         <div role="alert" className="error-message">{actions.renameError}</div>
       )}
