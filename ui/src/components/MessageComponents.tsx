@@ -30,7 +30,6 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { SyntaxHighlighter, oneDark, oneLight } from '../utils/syntaxHighlighter';
 import { api } from '../api';
 import type { Message, InputOrigin, ContentBlock, ToolResultContent, SubAgentResult } from '../api';
-import type { BashToolInput } from '../generated/sse';
 import { agentTurnsInHistoricalUnit, buildHistoricalUnits, type AgentTurnUnit, type SubAgentStatusData } from '../conversation/renderUnits';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
 import { cacheDB } from '../cache';
@@ -49,7 +48,7 @@ import { PatchFileSummary, containsUnifiedDiff } from './PatchFileSummary';
 import { BrowserProfileResponseView, STRUCTURED_PROFILE_ACTIONS } from './BrowserProfileResponseView';
 import { deriveToolStripItems, type ToolStripItem } from './agentTurnToolStrip';
 import { buildAgentTextFragments, buildKeywordSearchOutputProjection, buildMarkdownDisplayBlocks, buildPatchOutputProjection, buildReadFileOutputProjection, buildSearchOutputProjection, buildSubAgentCardFragments, buildTerminalToolResultProjection, SUB_AGENT_TURN_BUDGET_EXHAUSTED, type ConversationTextFragment, type ConversationFragmentRevealTarget, type TerminalToolResultFamily } from './viewer-find/searchProjections';
-import { bashInputCopyText, cleanToolThoughts as cleanThoughts, formatToolInput, isBashToolInput, skillCommandFromInput, skillResultVisibleText, truncateToolInputValue as truncateValue } from './toolInputDisplay';
+import { bashInputCopyText, bashOperation, cleanToolThoughts as cleanThoughts, formatToolInput, skillCommandFromInput, skillResultVisibleText, truncateToolInputValue as truncateValue } from './toolInputDisplay';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
 import { ConversationMarkdownTable } from './conversationMarkdownTable';
 import { inlineCodeTokenKind } from './conversationMarkdownTableSemantics';
@@ -3047,7 +3046,8 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
                    name === 'browser_type' ? String(input['text'] || '') :
                    JSON.stringify(input, null, 2);
 
-  const bashCopyTitle = name === 'bash' && isBashToolInput(input as Record<string, unknown>) && (input as BashToolInput).op !== 'run'
+  const bashOp = name === 'bash' ? bashOperation(input as Record<string, unknown>)?.op : undefined;
+  const bashCopyTitle = bashOp && bashOp !== 'run'
     ? 'Copy operation'
     : 'Copy command';
 

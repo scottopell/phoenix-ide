@@ -226,6 +226,8 @@ Implements `LlmService` trait with `complete()` method returning `LlmResponse`. 
 
 Tool availability is separated from retained declarations and historical calls. The runtime retains authentic schemas in normalized conversation tables, enforces current execution eligibility, and preserves unavailable-call evidence. Anthropic native changes and Responses private output envelopes survive retries and restart; model switches retire continuation state atomically. Exact supported routes use native controls; compatible routes use advisory restrictions with execution enforcement. Existing conversations initialize declaration retention from authentic live catalogs; missing uncaptured historical schemas require restored catalog access. ADR-084 records this policy.
 
+Coordinator Bash and watch listing publish disjoint closed operation variants under a single request property. A catalog regression checks first-party Responses schema composition, and generated Bash cases verify that provider arguments decode to the existing execution input.
+
 | Requirement | Status | Notes |
 |-------------|--------|-------|
 | **REQ-LLM-001:** Provider Abstraction | ✅ Complete | LlmService trait with async complete() |

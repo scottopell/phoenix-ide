@@ -333,6 +333,11 @@ contract ResponsesToolContinuation {
         -- Changing tool_choice can change the non-input compatibility fingerprint
         -- and require a full request rather than incremental WebSocket reuse;
         -- that transport decision does not authorize deleting call history.
+
+    @invariant CoordinatorOperationsCompileInStrictMode
+        -- Coordinator Bash and watch listing declare a closed request object
+        -- with a nested union of disjoint, closed operation shapes. Optional
+        -- arguments have a null value in strict generated calls.
 }
 
 ------------------------------------------------------------
