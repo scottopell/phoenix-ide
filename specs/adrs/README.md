@@ -543,3 +543,5 @@ The product-conversation list stream sends the list as its first event, after su
 Every write to a table the product-conversation list is read from runs through `phoenix_db::list_write`, enforced by an ast-grep rule, so the list stream re-sends the list when it changes: [359](359_list-writes-go-through-one-path.md), implementing REQ-API-035.
 
 Each product-conversation list row names what its latest transcript row waits on the user for, so a switch between kinds of waiting changes the list: [360](360_list-rows-name-what-they-wait-for.md), implementing REQ-API-035.
+
+A model's catalog entry, the access plans that reach it, and the routing order between them are separate layers; each conversation pins one access plan, legacy `[llm]` setups synthesize byte-identical plans, and listings filter what is offered but never what a pinned route executes: [361](361_model-access-plans-separate-catalog-access-and-routing.md), implementing REQ-LLM-015 through REQ-LLM-018.

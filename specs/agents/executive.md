@@ -40,14 +40,14 @@ validation, authority, and child lifecycle seams.
 | **REQ-AG-002:** Agent Definition Format | Retired | Markdown frontmatter replaced by inline TOML; original contract archived in ADR-052 |
 | **REQ-AG-003:** Frontmatter Separation | Retired | Inline instructions require no frontmatter parsing; original contract archived in ADR-052 |
 | **REQ-AG-004:** Agent Type as a Typed Spawn Choice | Implemented | `codex_only_catalog_prevents_hidden_opus_failure` verifies filtering and advertised choices |
-| **REQ-AG-005:** Spawn-Time Resolution and Precedence | Implemented | `generic_omission_inherits_parent_execution`; `override_replaces_execution_and_keeps_persona` |
+| **REQ-AG-005:** Spawn-Time Resolution and Precedence | Implemented | `generic_omission_inherits_parent_execution`; `override_replaces_execution_and_keeps_persona`; exact parent plan inheritance: `generic_omission_inherits_exact_parent_plan_without_substitution` |
 | **REQ-AG-006:** Persona Composition | Implemented | `agent_type_resolves_from_loaded_config`; `unattached_sub_agent_persists_selection_without_parent_effort_leak` verifies persisted persona |
 | **REQ-AG-007:** Unknown Agent Type Rejected | Implemented | `rejects_unknown_agent_type`; `unknown_model_on_later_task_rejected_before_any_spawn` |
 | **REQ-AG-008:** Catalog Snapshot Consistency | Implemented | `advertisement_snapshot_does_not_reresolve_a_worker`; `schema_is_byte_stable_across_calls` |
 | **REQ-AG-009:** Capability from Spawn Authority, Not Definition | Implemented | `rejects_invalid_and_legacy_fields`; `mode_guidance_separates_permissions_from_execution` |
-| **REQ-AG-010:** Single User Configuration | Implemented | `config_location_uses_only_xdg_or_home`; `missing_config_does_not_load_legacy_files` |
+| **REQ-AG-010:** Single User Configuration | Implemented | `config_location_uses_only_xdg_or_home`; `missing_config_does_not_load_legacy_files`; `phoenix_agents::ConfigFile` accepts `[access]` / `[routing]` as typed `IgnoredAny` sinks (cross-acceptance test with `ModelConfigFile`) |
 | **REQ-AG-011:** Ordered Atomic Execution Candidates | Implemented | `parses_ordered_atomic_candidates_and_inline_instructions`; `invalid_reached_effort_does_not_fall_through` |
-| **REQ-AG-012:** Usable Model Routes | Implemented | `execution_routes_follow_connections_not_display_families`; `retired_pin_requires_replacement_on_the_same_connection_without_fallback`; `configured_exact_route_precedes_legacy_pin_replacement` |
+| **REQ-AG-012:** Usable Model Routes | Implemented | Connections name access plans; routes come from `ModelRegistry::available_execution_routes` (advertised `(model, plan)` pairs); `execution_routes_follow_connections_not_display_families`; `retired_pin_requires_replacement_on_the_same_connection_without_fallback`; `configured_exact_route_precedes_legacy_pin_replacement` |
 
 **Progress:** 9 active requirements implemented; 3 filesystem requirements retired.
 
