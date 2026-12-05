@@ -4744,6 +4744,55 @@
           "team": "ide"
         }
       },
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
       "google/gemini-4-argon": {
         "connection": "openai_chat_completions",
         "route_efforts": {
@@ -6736,6 +6785,55 @@
           "team": "ide"
         }
       },
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
+        "auth_style": "ApiKey",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
       "google/gemini-4-argon": {
         "connection": "openai_chat_completions",
         "route_efforts": {
@@ -8041,6 +8139,55 @@
         "output_token_limit": 128000,
         "provider_display_name": "Anthropic",
         "endpoint": "https://gateway.example.test/anthropic/v1/messages",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
         "auth_style": "PlainBearer",
         "headers": [
           [
@@ -10303,6 +10450,55 @@
           "team": "ide"
         }
       },
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
       "google/gemini-4-argon": {
         "connection": "openai_chat_completions",
         "route_efforts": {
@@ -11078,6 +11274,43 @@
   "f2_legacy_openai_base_url_chat_only": {
     "default_model": "<any registered model>",
     "models": {
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
+        "auth_style": "ApiKey",
+        "headers": [],
+        "request_tags": {}
+      },
       "google/gemini-4-argon": {
         "connection": "openai_chat_completions",
         "route_efforts": {
@@ -11231,6 +11464,43 @@
   "f_chat_only_gateway": {
     "default_model": "<any registered model>",
     "models": {
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
+        "auth_style": "ApiKey",
+        "headers": [],
+        "request_tags": {}
+      },
       "google/gemini-4-argon": {
         "connection": "openai_chat_completions",
         "route_efforts": {
@@ -11914,6 +12184,55 @@
         "output_token_limit": 128000,
         "provider_display_name": "Anthropic",
         "endpoint": "https://gateway.example.test/anthropic/v1/messages",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
         "auth_style": "PlainBearer",
         "headers": [
           [
@@ -13127,6 +13446,43 @@
         "output_token_limit": 128000,
         "provider_display_name": "Anthropic",
         "endpoint": null,
+        "auth_style": "ApiKey",
+        "headers": [],
+        "request_tags": {}
+      },
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
         "auth_style": "ApiKey",
         "headers": [],
         "request_tags": {}
@@ -14987,6 +15343,55 @@
         "supports_fast": false,
         "output_token_limit": 16000,
         "provider_display_name": "Example",
+        "endpoint": "https://gateway.example.test/v1/chat/completions",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
+      "google/gemini-3.8-flash": {
+        "connection": "openai_chat_completions",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "google/gemini-3.8-flash",
+        "continuation_route_key": "openai:google/gemini-3.8-flash:https://gateway.example.test/v1/chat/completions",
+        "diagnostic_route_class": "chat_completions_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Local",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1048576,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 65536,
+        "provider_display_name": "Google",
         "endpoint": "https://gateway.example.test/v1/chat/completions",
         "auth_style": "PlainBearer",
         "headers": [
