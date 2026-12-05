@@ -1007,6 +1007,12 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         (**self).coordinator_authority().await
     }
 
+    async fn coordinator_home_scope(
+        &self,
+    ) -> Result<Option<crate::work_scope::WorkScopeEnvironmentRecord>, String> {
+        (**self).coordinator_home_scope().await
+    }
+
     async fn delegated_coordinator_authority(
         &self,
         conversation_id: &str,

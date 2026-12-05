@@ -65,7 +65,9 @@ rule CoordinatorContinues {
     @guidance
         -- Attach the successor to the same instance-owned scope, irrespective
         -- of ordinary mode or current transcript identity. Regenerate trusted
-        -- home context and preserve deliberate historical pointers, not file instructions.
+        -- home context and preserve deliberate historical pointers. The fresh live
+        -- executor captures the optional AGENTS.md under REQ-GR-017, not from
+        -- the predecessor or the handoff.
 }
 
 invariant ReadyHomeHasAuthority {

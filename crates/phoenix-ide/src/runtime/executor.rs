@@ -2371,6 +2371,12 @@ where
     })
 }
 
+#[derive(Clone, Copy)]
+enum OrdinaryRequestPurpose {
+    Live,
+    SuccessorCapacity,
+}
+
 #[derive(Debug)]
 struct ActivePromptProjection {
     fenced_position: crate::db::GenerationFencedPromptPosition,
@@ -2661,6 +2667,7 @@ where
     /// LLM turn counter for sub-agents (REQ-PROJ-008 max turns enforcement)
     llm_turn_count: u64,
     ordinary_turn_context: Option<OrdinaryTurnContext>,
+    coordinator_playbook: Option<crate::coordinator_home::PlaybookSnapshot>,
     /// Whether this sub-agent has been given its grace turn (one extra LLM turn to produce a terminal outcome)
     grace_turn_granted: bool,
     /// Wall-clock marker for the start of the grace turn. The hard-stop fallback
@@ -2877,6 +2884,7 @@ where
             terminal_effect_admission_barrier: None,
             llm_turn_count: 0,
             ordinary_turn_context: None,
+            coordinator_playbook: None,
             grace_turn_granted: false,
             grace_turn_started_at: None,
             parent_tool_cycle_count: 0,
@@ -5536,7 +5544,7 @@ where
                         }
                         new_turn_input_persisted |= is_new_turn_input;
                         if is_state_persist && new_turn_input_persisted {
-                            self.ordinary_turn_context = None;
+                            self.reset_turn_guidance();
                         }
                         state_committed |= is_state_persist || summary_parent_committed;
                         if is_state_persist && clears_pending_trusted_after_commit {
@@ -8190,7 +8198,7 @@ where
                         self.state = proposed.state;
                         self.state_updated_at = proposed.updated_at;
                         self.active_direct_turn = Some(Box::new(active));
-                        self.ordinary_turn_context = None;
+                        self.reset_turn_guidance();
                         self.publish_live_state_admitted();
                         let mut materialization_owner = materialization_owner;
                         let _ = self
@@ -9524,7 +9532,7 @@ where
     ) -> Result<Option<Event>, String> {
         match post_commit {
             SteeringDrainPostCommit::StartLlmAndNotifyState => {
-                self.ordinary_turn_context = None;
+                self.reset_turn_guidance();
                 self.parent_tool_cycle_count = 0;
                 self.tracking_observation_pending = true;
                 let _ = self
@@ -10156,7 +10164,9 @@ where
         // Freeze the complete provider request before any provider or forwarding
         // task is spawned. Tool definitions, AGENTS-backed system prompt, and the
         // provider context are request authority, not task-local inputs.
-        let (system_prompt, mut available_tools) = self.prepare_ordinary_overhead().await?;
+        let (system_prompt, mut available_tools) = self
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await?;
         let callable_tools = request_tool_surface.callable_tools(available_tools.clone());
         let discovery_mode = discovery_mode_for_tools(
             llm_client
@@ -11506,10 +11516,16 @@ where
         Ok(None)
     }
 
+    fn reset_turn_guidance(&mut self) {
+        self.ordinary_turn_context = None;
+        self.coordinator_playbook = None;
+    }
+
     async fn prepare_ordinary_overhead(
         &mut self,
+        purpose: OrdinaryRequestPurpose,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
-        let (mut system, tools) = self.prepare_overhead_without_recall().await?;
+        let (mut system, tools) = self.prepare_overhead_without_recall(purpose).await?;
         if let Some((service, binding)) = &self.previous_transcripts {
             if let Some(orientation) = service.previous_transcripts_orientation(binding).await {
                 system.push_str("\n\n");
@@ -11522,6 +11538,7 @@ where
     #[allow(clippy::too_many_lines)] // Shared complete prompt and tool declaration assembly.
     async fn prepare_overhead_without_recall(
         &mut self,
+        purpose: OrdinaryRequestPurpose,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
         let tool_executor = self.tool_executor.clone();
         let working_dir = self
@@ -11619,10 +11636,22 @@ where
             )
         };
         if is_coordinator {
-            crate::coordinator_home::append_context(
-                &mut system_prompt,
-                self.storage.coordinator_home_scope().await,
-            );
+            let home = self.storage.coordinator_home_scope().await;
+            let capture = || {
+                crate::coordinator_home::PlaybookSnapshot::capture(
+                    home.as_ref().ok().and_then(Option::as_ref),
+                )
+            };
+            match purpose {
+                OrdinaryRequestPurpose::Live => self
+                    .coordinator_playbook
+                    .get_or_insert_with(capture)
+                    .append_to(&mut system_prompt),
+                OrdinaryRequestPurpose::SuccessorCapacity => {
+                    capture().append_to(&mut system_prompt);
+                }
+            }
+            crate::coordinator_home::append_context(&mut system_prompt, home);
         } else if !is_sub_agent {
             // REQ-AUTH-007: an owner the Coordinator watches works under the same saved grants.
             if let Some(authority) = self
@@ -11660,7 +11689,9 @@ where
         &mut self,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
         let predecessor_turn = self.ordinary_turn_context.take();
-        let result = self.prepare_overhead_without_recall().await;
+        let result = self
+            .prepare_overhead_without_recall(OrdinaryRequestPurpose::SuccessorCapacity)
+            .await;
         self.ordinary_turn_context = predecessor_turn;
         let (mut system, tools) = result?;
         if let Some((service, binding)) = &self.previous_transcripts {
@@ -11801,7 +11832,8 @@ where
             crate::db::ContinuationCandidateSource::UnattributedInput
         };
         let (system, tools) = if reserved_opening {
-            self.prepare_ordinary_overhead().await?
+            self.prepare_ordinary_overhead(OrdinaryRequestPurpose::SuccessorCapacity)
+                .await?
         } else {
             self.prepare_successor_overhead().await?
         };
@@ -15215,7 +15247,7 @@ mod dispatch_context_budget_tests {
         )
     }
 
-    async fn dispatch_authority_request(runtime: &mut AuthorityRuntime, llm: &MockLlmClient) {
+    fn queue_success(llm: &MockLlmClient) {
         llm.queue_response(LlmResponse {
             provider_replay: None,
             content: vec![ContentBlock::text("done")],
@@ -15224,8 +15256,312 @@ mod dispatch_context_budget_tests {
             usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
             stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
         });
+    }
+
+    async fn dispatch_authority_request(runtime: &mut AuthorityRuntime, llm: &MockLlmClient) {
+        queue_success(llm);
         runtime.execute_effect(Effect::RequestLlm).await.unwrap();
         runtime.llm_task_handle.take().unwrap().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn playbook_fixture(temp: &TempDir, storage: &InMemoryStorage) -> std::path::PathBuf {
+        let home = temp.path().canonicalize().unwrap().join("coordinator");
+        std::fs::create_dir(&home).unwrap();
+        storage.set_coordinator_home(crate::work_scope::WorkScopeEnvironmentRecord {
+            work_scope_id: phoenix_core::work_scope::WorkScopeId::new(),
+            context: crate::work_scope::EnvironmentContext::CoordinatorHome {
+                cwd: home.to_str().unwrap().into(),
+            },
+        });
+        home.join("AGENTS.md")
+    }
+
+    #[cfg(unix)]
+    async fn finish_playbook_llm_round(rt: &mut AuthorityRuntime) {
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::pin(rt.process_outcome(EffectOutcome::Llm(outcome)))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn coordinator_playbook_replaces_only_at_new_turn_on_no_count_route() {
+        let temp = TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        let playbook = playbook_fixture(&temp, &storage);
+        let mut rt = authority_runtime(
+            "playbook-turn",
+            temp.path(),
+            storage.clone(),
+            llm.clone(),
+            true,
+            false,
+        );
+        rt.state = ConvState::Idle;
+        let tools = Arc::new(MockToolExecutor::new().with_tool(
+            "think",
+            crate::tools::ToolOutput::success("playbook test tool completed"),
+        ));
+        rt.tool_executor = Arc::new(tools.clone());
+        let user = |id: &str| Event::UserMessage {
+            text: "work".into(),
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            message_id: id.into(),
+            user_agent: None,
+            skill_invocation: None,
+        };
+        std::fs::write(temp.path().join("AGENTS.md"), "outside home guidance").unwrap();
+        std::fs::write(playbook.with_file_name("notes.md"), "home note sentinel").unwrap();
+        std::fs::write(&playbook, "old playbook sentinel").unwrap();
+        llm.queue_response(LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::tool_use(
+                "playbook-tool",
+                "think",
+                serde_json::json!({}),
+            )],
+            end_turn: false,
+            usage: Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+        Box::pin(rt.process_event(user("initial"))).await.unwrap();
+        rt.llm_task_handle.take().unwrap().await.unwrap();
+        std::fs::write(&playbook, "new playbook sentinel").unwrap();
+        storage.set_coordinator_authority(Ok(
+            phoenix_core::domain::coordinator_authority::CoordinatorAuthority::try_from(
+                "updated saved authority sentinel".to_owned(),
+            )
+            .unwrap(),
+        ));
+        let entries = vec![crate::state_machine::event::SteerEntry {
+            text: "playbook steering sentinel".into(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            message_id: "mid-turn-steer".into(),
+            user_agent: None,
+            skill_invocation: None,
+        }];
+        storage.set_steering_queue("playbook-turn", entries.clone());
+        Box::pin(rt.process_event(Event::SteerDrainedUserMessages { entries }))
+            .await
+            .unwrap();
+        queue_success(&llm);
+        finish_playbook_llm_round(&mut rt).await;
+        assert!(rt
+            .observe_tool_preparation_for_test()
+            .await
+            .unwrap()
+            .is_none());
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.tool_outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::pin(rt.process_outcome(EffectOutcome::Tool(outcome)))
+            .await
+            .unwrap();
+        finish_playbook_llm_round(&mut rt).await;
+        assert_eq!(tools.recorded_executions().len(), 1);
+        assert!(matches!(rt.state, ConvState::Idle));
+        queue_success(&llm);
+        Box::pin(rt.process_event(user("next-turn"))).await.unwrap();
+        finish_playbook_llm_round(&mut rt).await;
+        let calls = llm.recorded_requests();
+        assert_eq!(calls.len(), 3);
+        assert!(llm.count_input(&calls[0]).await.unwrap().is_none());
+        assert!(calls[0].system[0].text.contains("> old playbook sentinel"));
+        assert!(calls[1].system[0].text.contains("> old playbook sentinel"));
+        assert!(!calls[1].system[0].text.contains("new playbook sentinel"));
+        assert!(calls[1].system[0]
+            .text
+            .contains("updated saved authority sentinel"));
+        let next = &calls[2].system[0].text;
+        assert!(next.contains("> new playbook sentinel"));
+        assert!(!next.contains("old playbook sentinel"));
+        assert!(next.contains(
+            "Built-in rules, current user directions, and saved Authority take precedence"
+        ));
+        assert!(!next.contains("outside home guidance"));
+        assert!(!next.contains("home note sentinel"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coordinator_playbook_is_local_and_capacity_preview_does_not_freeze_it() {
+        let temp = TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        let playbook = playbook_fixture(&temp, &storage);
+        std::fs::write(&playbook, "exclusive playbook sentinel").unwrap();
+        let mut coordinator = authority_runtime(
+            "ember",
+            temp.path(),
+            storage.clone(),
+            llm.clone(),
+            true,
+            false,
+        );
+        for prompt in [
+            coordinator
+                .prepare_ordinary_overhead(OrdinaryRequestPurpose::SuccessorCapacity)
+                .await
+                .unwrap()
+                .0,
+            coordinator.prepare_successor_overhead().await.unwrap().0,
+        ] {
+            assert!(prompt.contains("> exclusive playbook sentinel"));
+            assert!(prompt.contains("Optional playbook:"));
+        }
+        assert!(coordinator.coordinator_playbook.is_none());
+        for (id, sub_agent, watched) in [
+            ("ordinary", false, false),
+            ("watched", false, true),
+            ("inline", true, true),
+        ] {
+            if watched {
+                storage.set_delegated_authority(
+                    phoenix_core::domain::coordinator_authority::CoordinatorAuthority::try_from(
+                        "delegated authority sentinel".to_owned(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut worker = authority_runtime(
+                id,
+                temp.path(),
+                storage.clone(),
+                llm.clone(),
+                false,
+                sub_agent,
+            );
+            let (prompt, _) = worker
+                .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap();
+            assert!(!prompt.contains("exclusive playbook sentinel"));
+            assert!(!prompt.contains("Optional playbook:"));
+            assert_eq!(
+                prompt.contains("delegated authority sentinel"),
+                watched && !sub_agent
+            );
+            assert!(worker.coordinator_playbook.is_none());
+        }
+        std::fs::write(playbook, "changed since preview").unwrap();
+        storage
+            .add_message(
+                "preview-live",
+                "ember",
+                &MessageContent::user("work"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        dispatch_authority_request(&mut coordinator, &llm).await;
+        let calls = llm.recorded_requests();
+        let system = &calls.last().unwrap().system[0].text;
+        assert!(system.contains("> changed since preview"));
+        assert!(!system.contains("exclusive playbook sentinel"));
+    }
+
+    #[cfg(unix)]
+    async fn playbook_successor(
+        id: &str,
+        temp: &TempDir,
+        storage: &Arc<InMemoryStorage>,
+        llm: &Arc<MockLlmClient>,
+    ) -> AuthorityRuntime {
+        use phoenix_core::domain::product_conversation::{
+            ContinuationOpeningAuthority, ProductConversationId,
+        };
+        let mut rt = authority_runtime(id, temp.path(), storage.clone(), llm.clone(), true, false);
+        let message_id = format!("accepted-{id}");
+        storage
+            .add_message_with_seq_and_origin(
+                &message_id,
+                id,
+                1,
+                &MessageContent::user("generated handoff"),
+                None,
+                None,
+                &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            )
+            .await
+            .unwrap();
+        storage.set_accepted_continuation_handoff_message_id(id, &message_id);
+        storage.set_continuation_opening_read(
+            &message_id,
+            crate::db::ContinuationOpeningRead::Accepted {
+                edge: crate::db::ContinuationOpeningEdge {
+                    product_conversation_id: ProductConversationId::new(),
+                    predecessor_transcript_row_id: "predecessor".into(),
+                    successor_transcript_row_id: id.into(),
+                    continuation_message_id: "boundary".into(),
+                },
+                accepted_message_id: message_id.clone(),
+                opening_authority: ContinuationOpeningAuthority::GeneratedPredecessorContext,
+                presentation: crate::db::ContinuationOpeningPresentation::Boundary,
+            },
+        );
+        rt.active_prompt_projection = Some(ActivePromptProjection::from_snapshot(
+            storage.load_hydrated_prompt_snapshot(id).await.unwrap(),
+        ));
+        rt
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coordinator_continue_reads_current_playbook_including_deletion() {
+        let temp = TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        let playbook = playbook_fixture(&temp, &storage);
+        let mut predecessor = playbook_successor("predecessor", &temp, &storage, &llm).await;
+        std::fs::write(&playbook, "predecessor playbook").unwrap();
+        dispatch_authority_request(&mut predecessor, &llm).await;
+        assert!(predecessor
+            .prepare_successor_overhead()
+            .await
+            .unwrap()
+            .0
+            .contains("> predecessor playbook"));
+        for (id, text, rejected) in [
+            ("changed", Some("current playbook"), "predecessor playbook"),
+            ("deleted", None, "current playbook"),
+        ] {
+            if let Some(text) = text {
+                std::fs::write(&playbook, text).unwrap();
+            } else {
+                std::fs::remove_file(&playbook).unwrap();
+            }
+            let mut rt = playbook_successor(id, &temp, &storage, &llm).await;
+            dispatch_authority_request(&mut rt, &llm).await;
+            let calls = llm.recorded_requests();
+            let call = calls.last().unwrap();
+            assert_eq!(
+                call.messages[0].source_message_id,
+                Some(format!("accepted-{id}"))
+            );
+            let system = &call.system[0].text;
+            assert!(system.contains("Optional playbook:"));
+            assert!(!system.contains(rejected));
+            if let Some(text) = text {
+                assert!(system.contains(&format!("> {text}")));
+            } else {
+                assert!(!system.contains("Local Coordinator AGENTS.md workflow guidance"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -15368,7 +15704,10 @@ mod dispatch_context_budget_tests {
                 false,
                 sub_agent,
             );
-            let (prompt, _) = ordinary.prepare_ordinary_overhead().await.unwrap();
+            let (prompt, _) = ordinary
+                .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap();
             assert!(!prompt.contains("Current Coordinator Authority"));
             storage.set_coordinator_authority(Ok(
                 phoenix_core::domain::coordinator_authority::CoordinatorAuthority::try_from(
@@ -17457,11 +17796,20 @@ mod authoritative_user_message_effect_tests {
         rt.state = ConvState::ContextExhausted {
             summary: "handoff".into(),
         };
-        let (root_system, _) = rt.prepare_ordinary_overhead().await.unwrap();
+        let (root_system, _) = rt
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
         assert!(!root_system.contains("Predecessor transcript recall is available"));
         let (projected_system, projected_tools) = rt.prepare_successor_overhead().await.unwrap();
         assert!(projected_system.contains("Immediate predecessor: @transcript:conv-direct"));
-        assert_eq!(rt.prepare_ordinary_overhead().await.unwrap().0, root_system);
+        assert_eq!(
+            rt.prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap()
+                .0,
+            root_system
+        );
 
         let review = rt
             .review_handoff("handoff".into(), false, None)
@@ -17499,7 +17847,10 @@ mod authoritative_user_message_effect_tests {
             ),
         );
         rt.ordinary_turn_context = None;
-        let (actual_system, actual_tools) = rt.prepare_ordinary_overhead().await.unwrap();
+        let (actual_system, actual_tools) = rt
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
         assert_eq!(projected_system, actual_system);
         assert_eq!(
             serde_json::to_value(projected_tools).unwrap(),
@@ -17534,7 +17885,10 @@ mod authoritative_user_message_effect_tests {
         rt.state = ConvState::ContextExhausted {
             summary: "original".to_string(),
         };
-        let (old_system, _) = rt.prepare_ordinary_overhead().await.unwrap();
+        let (old_system, _) = rt
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
         let first = rt
             .review_handoff("original".to_string(), false, None)
             .await
@@ -17553,7 +17907,13 @@ mod authoritative_user_message_effect_tests {
             revalidated.source.status,
             super::super::HandoffCapacityStatus::RequiredOverhead
         ));
-        assert_eq!(rt.prepare_ordinary_overhead().await.unwrap().0, old_system);
+        assert_eq!(
+            rt.prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap()
+                .0,
+            old_system
+        );
     }
 
     #[tokio::test]

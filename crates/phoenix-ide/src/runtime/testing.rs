@@ -737,6 +737,9 @@ pub struct InMemoryStorage {
     >,
     coordinator_authority:
         Mutex<Result<phoenix_core::domain::coordinator_authority::CoordinatorAuthority, String>>,
+    coordinator_home: Mutex<Option<crate::work_scope::WorkScopeEnvironmentRecord>>,
+    delegated_authority:
+        Mutex<Option<phoenix_core::domain::coordinator_authority::CoordinatorAuthority>>,
     pub handoff_candidates: Mutex<Vec<crate::db::ContinuationHandoffCandidate>>,
 
     svg_artifacts: Mutex<StoredSvgArtifacts>,
@@ -851,6 +854,17 @@ pub struct InMemoryStorage {
 
 #[allow(dead_code)]
 impl InMemoryStorage {
+    pub fn set_coordinator_home(&self, home: crate::work_scope::WorkScopeEnvironmentRecord) {
+        *self.coordinator_home.lock().unwrap() = Some(home);
+    }
+
+    pub fn set_delegated_authority(
+        &self,
+        authority: phoenix_core::domain::coordinator_authority::CoordinatorAuthority,
+    ) {
+        *self.delegated_authority.lock().unwrap() = Some(authority);
+    }
+
     pub fn set_coordinator_authority(
         &self,
         authority: Result<
@@ -941,6 +955,8 @@ impl InMemoryStorage {
             coordinator_authority: Mutex::new(Ok(
                 phoenix_core::domain::coordinator_authority::CoordinatorAuthority::default(),
             )),
+            coordinator_home: Mutex::new(None),
+            delegated_authority: Mutex::new(None),
             handoff_candidates: Mutex::new(Vec::new()),
             svg_artifacts: Mutex::new(HashMap::new()),
             tool_admission_policies: Mutex::new(HashMap::new()),
@@ -1675,6 +1691,20 @@ impl MessageStore for InMemoryStorage {
         &self,
     ) -> Result<phoenix_core::domain::coordinator_authority::CoordinatorAuthority, String> {
         self.coordinator_authority.lock().unwrap().clone()
+    }
+
+    async fn coordinator_home_scope(
+        &self,
+    ) -> Result<Option<crate::work_scope::WorkScopeEnvironmentRecord>, String> {
+        Ok(self.coordinator_home.lock().unwrap().clone())
+    }
+
+    async fn delegated_coordinator_authority(
+        &self,
+        _conversation_id: &str,
+    ) -> Result<Option<phoenix_core::domain::coordinator_authority::CoordinatorAuthority>, String>
+    {
+        Ok(self.delegated_authority.lock().unwrap().clone())
     }
 
     async fn save_continuation_handoff_candidate(

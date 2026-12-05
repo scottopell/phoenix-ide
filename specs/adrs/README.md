@@ -546,3 +546,5 @@ Every write to a table the product-conversation list is read from runs through `
 Each product-conversation list row names what its latest transcript row waits on the user for, so a switch between kinds of waiting changes the list: [360](360_list-rows-name-what-they-wait-for.md), implementing REQ-API-035.
 
 A model's catalog entry, the access plans that reach it, and the routing order between them are separate layers; each conversation pins one access plan, legacy `[llm]` setups synthesize byte-identical plans, and listings filter what is offered but never what a pinned route executes: [362](362_model-access-plans-separate-catalog-access-and-routing.md), implementing REQ-LLM-015 through REQ-LLM-018.
+
+The instance-owned Coordinator home supplies one bounded live workflow playbook, independent of saved Authority and historical files: [363](363_coordinator-home-playbook-is-live-workflow-guidance.md), implementing REQ-GR-017.
