@@ -1263,14 +1263,23 @@ async fn ensure_coordinator(
         .get_default_llm_language()
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    let existed = state
+        .db
+        .coordinator_conversation_id()
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .is_some();
     let conversation = state
         .db
         .get_or_create_coordinator(Some(&state.llm_registry.default_model_id()), llm_language)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    // A new Coordinator pins the advertised default; an existing unpinned one
+    // keeps the legacy rule applied at its first runtime build.
     let default_plan = conversation
         .model
         .as_deref()
+        .filter(|_| !existed)
         .and_then(|model| state.llm_registry.default_plan_for(model));
     if let Some(plan) = default_plan {
         state

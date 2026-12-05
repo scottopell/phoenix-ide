@@ -488,6 +488,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     objective: string;
     model: string | null;
     effort: ModelEffort | null;
+    access_plan?: string | null;
     images: ImageData[];
     llm_language: string | null;
   }) => {
@@ -508,6 +509,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setFiles([]);
         setSelectedLlmLanguage(creation.llm_language ?? 'phoenix-native');
         selectModel(creation.model);
+        selectedAccessPlanRef.current = creation.access_plan ?? null;
+        setSelectedAccessPlan(creation.access_plan ?? null);
         selectEffort(creation.effort);
         try {
           if (creation.llm_language) {

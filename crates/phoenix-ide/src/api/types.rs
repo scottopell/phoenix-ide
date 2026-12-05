@@ -158,6 +158,7 @@ pub struct ProductConversationCreationRecoveryRow {
     pub objective: String,
     pub model: Option<String>,
     pub effort: Option<phoenix_core::domain::llm_types::ModelEffort>,
+    pub access_plan: Option<String>,
     #[ts(type = "string | null")]
     pub llm_language: Option<phoenix_core::llm_language::LlmLanguage>,
     #[ts(type = "Array<{ media_type: string; data: string }>")]

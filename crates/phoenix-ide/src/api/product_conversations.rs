@@ -663,6 +663,7 @@ pub async fn list_product_conversation_creations(
             objective: job.intent.objective,
             model: job.intent.model,
             effort: job.intent.effort,
+            access_plan: job.intent.access_plan,
             llm_language: Some(job.intent.llm_language),
             images: job.intent.images,
             updated_at: job.updated_at.to_rfc3339(),
