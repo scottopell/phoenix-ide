@@ -244,10 +244,12 @@ interface ModelSelectionBaseline {
   accessPlan: string | null;
 }
 
-/** Plan to preselect for `model`: the conversation's plan when it still serves the model, else the routing default. */
+/**
+ * Plan to preselect for `model`: the conversation's pinned plan when staying on
+ * its model (even if a listing no longer advertises it), else the routing default.
+ */
 function initialPlanFor(model: ModelInfo | undefined, preferredPlan: string | null): string | null {
-  if (preferredPlan && modelPlanNames(model).includes(preferredPlan)) return preferredPlan;
-  return defaultAccessPlan(model);
+  return preferredPlan ?? defaultAccessPlan(model);
 }
 
 /** Shown while Ember (the Coordinator) holds an active watch on this conversation. */
@@ -912,7 +914,12 @@ export function StateBar({
   const stagedModelInfo = stagedCatalogModelInfo
     ? resolvePlanRoute(stagedCatalogModelInfo, stagedAccessPlan)
     : undefined;
-  const stagedPlanChoices = modelPlanNames(stagedCatalogModelInfo);
+  const advertisedPlanChoices = modelPlanNames(stagedCatalogModelInfo);
+  const stagedPlanChoices = stagedModel === currentModel
+    && currentAccessPlan
+    && !advertisedPlanChoices.includes(currentAccessPlan)
+    ? [currentAccessPlan, ...advertisedPlanChoices]
+    : advertisedPlanChoices;
   const stagedEffortCapabilities = stagedModelInfo?.effort_capabilities;
   const stagedSupportsFastMode = stagedModelInfo?.service_tier_capabilities === 'supported';
   const modelSelectionChanged = stagedModel !== currentModel
@@ -991,7 +998,12 @@ export function StateBar({
       serviceTier: submittedServiceTier,
       accessPlan: stagedAccessPlan,
     };
-    const submittedAccessPlan = upgradeAccessPlan(stagedCatalogModelInfo, stagedAccessPlan, currentAccessPlan);
+    const submittedAccessPlan = upgradeAccessPlan(
+      stagedCatalogModelInfo,
+      stagedAccessPlan,
+      currentAccessPlan,
+      stagedModel === currentModel,
+    );
     const submittedConversationId = conversation?.id;
     const operationGeneration = ++modelMutationGenerationRef.current;
     const ownsMutation = () => conversationIdentityRef.current === submittedConversationId

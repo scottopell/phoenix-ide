@@ -1,4 +1,4 @@
-# ADR-361: Model access plans separate catalog, access, and routing
+# ADR-362: Model access plans separate catalog, access, and routing
 
 - **Status:** Accepted
 - **Date:** 2026-12-05

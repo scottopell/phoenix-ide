@@ -2209,7 +2209,7 @@ impl Database {
         )
         .await?;
         insert_conversation_tx(&mut tx, &input.conversation).await?;
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations SET access_plan = (
                  SELECT access_plan FROM product_creation_jobs WHERE request_id = ?1
              ) WHERE id = ?2",

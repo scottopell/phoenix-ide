@@ -38,15 +38,17 @@ export function reconcileSubscribedModelSelection(
   modelsData: ModelsResponse,
   previousModel: string | null,
   previousEffort: ModelEffort | null,
+  previousAccessPlan: string | null = null,
 ): { selectedModel: string | null; selectedEffort: ModelEffort | null } {
   const selectedModel = modelsData.models.length === 0
     ? null
     : previousModel && modelsData.models.some((model) => model.id === previousModel)
       ? previousModel
       : modelsData.default;
+  const accessPlan = selectedModel === previousModel ? previousAccessPlan : null;
   return {
     selectedModel,
-    selectedEffort: effortSupportedByModel(modelsData, selectedModel, previousEffort)
+    selectedEffort: effortSupportedByModel(modelsData, selectedModel, previousEffort, accessPlan)
       ? previousEffort
       : null,
   };
@@ -94,6 +96,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [selectedEffort, setSelectedEffort] = useState<ModelEffort | null>(null);
   // null = the selected model's routing default plan.
   const [selectedAccessPlan, setSelectedAccessPlan] = useState<string | null>(null);
+  const selectedAccessPlanRef = useRef<string | null>(selectedAccessPlan);
+  selectedAccessPlanRef.current = selectedAccessPlan;
   const [showAllModels, setShowAllModels] = useState(false);
   const [draft, setDraft] = useState(readNewConversationDraft);
   const [images, setImages] = useState<ImageData[]>([]);
@@ -116,7 +120,10 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const selectedModelRef = useRef(selectedModel);
   const selectedEffortRef = useRef(selectedEffort);
   const selectModel = useCallback((model: string | null) => {
-    if (selectedModelRef.current !== model) setSelectedAccessPlan(null);
+    if (selectedModelRef.current !== model) {
+      selectedAccessPlanRef.current = null;
+      setSelectedAccessPlan(null);
+    }
     selectedModelRef.current = model;
     setSelectedModel(model);
   }, []);
@@ -166,6 +173,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         modelsData,
         selectedModelRef.current,
         selectedEffortRef.current,
+        selectedAccessPlanRef.current,
       );
       selectModel(next.selectedModel);
       selectEffort(next.selectedEffort);

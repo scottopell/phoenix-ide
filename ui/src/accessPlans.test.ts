@@ -21,14 +21,19 @@ const multi = {
 
 describe('upgradeAccessPlan', () => {
   it('sends the plan explicitly for every switch on a multi-plan model', () => {
-    expect(upgradeAccessPlan(multi, 'openai', 'codex')).toBe('openai');
-    expect(upgradeAccessPlan(multi, 'codex', 'openai')).toBe('codex');
-    expect(upgradeAccessPlan(multi, 'codex', 'codex')).toBe('codex');
+    expect(upgradeAccessPlan(multi, 'openai', 'codex', true)).toBe('openai');
+    expect(upgradeAccessPlan(multi, 'codex', 'openai', true)).toBe('codex');
+    expect(upgradeAccessPlan(multi, 'codex', 'codex', false)).toBe('codex');
+  });
+
+  it('keeps the current plan on a same-model update without naming it', () => {
+    expect(upgradeAccessPlan(multi, 'codex', 'codex', true)).toBeUndefined();
+    expect(upgradeAccessPlan(multi, 'company', 'company', true)).toBeUndefined();
   });
 
   it('omits the default plan when the current plan is unknown', () => {
-    expect(upgradeAccessPlan(multi, 'codex', null)).toBeUndefined();
-    expect(upgradeAccessPlan(multi, 'openai', null)).toBe('openai');
+    expect(upgradeAccessPlan(multi, 'codex', null, true)).toBeUndefined();
+    expect(upgradeAccessPlan(multi, 'openai', null, true)).toBe('openai');
   });
 });
 

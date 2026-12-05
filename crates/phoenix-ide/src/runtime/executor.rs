@@ -10724,13 +10724,25 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> tokio::sync::mpsc::UnboundedSender<phoenix_core::domain::llm_types::LlmAttemptMetrics>
     {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+            phoenix_core::domain::llm_types::LlmAttemptMetrics,
+        >();
         let storage = self.storage.clone();
+        let registry = self.llm_registry.clone();
         let writer_admission = admitted.reborrow();
         tokio::spawn(async move {
             let _writer_admission = writer_admission;
             while let Some(metrics) = rx.recv().await {
-                if let Err(error) = storage.upsert_llm_request_metrics(&metrics, None).await {
+                // Tool-internal completions run on the selected model's default
+                // route (`LlmSelector::get_cheap_selection`), not the turn's plan.
+                let plan = registry.default_plan_for(&metrics.model);
+                if let Err(error) = storage
+                    .upsert_llm_request_metrics(
+                        &metrics,
+                        plan.as_ref().map(phoenix_llm::AccessPlanName::as_str),
+                    )
+                    .await
+                {
                     tracing::warn!(%error, "failed to persist tool-internal LLM metrics");
                 }
             }

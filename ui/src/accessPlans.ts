@@ -39,19 +39,22 @@ export function createAccessPlanOverride(model: ModelInfo | null | undefined, pl
 
 /**
  * Plan to send on upgrade. Omission means "keep current plan for the same
- * model / routing default for a new model", so the plan is sent explicitly
- * whenever it differs from the conversation's current plan or the model has
- * more than one plan. When the current plan is unknown (not yet pinned or not
- * yet loaded), only a plan the user picked away from the model's default is
- * sent, so a stale view never moves a conversation off its real plan.
+ * model / routing default for a new model". A same-model update that keeps
+ * the current plan omits it, so a pinned plan a listing no longer advertises
+ * is never replaced implicitly. Otherwise the plan is sent whenever it differs
+ * from the current plan or the model has more than one plan. When the current
+ * plan is unknown (not yet pinned or loaded), only a plan the user picked away
+ * from the model's default is sent.
  */
 export function upgradeAccessPlan(
   model: ModelInfo | null | undefined,
   plan: string | null | undefined,
   currentPlan: string | null | undefined,
+  sameModel: boolean,
 ): string | undefined {
   if (!model || !plan) return undefined;
   if (currentPlan == null) return plan === defaultAccessPlan(model) ? undefined : plan;
+  if (sameModel && plan === currentPlan) return undefined;
   if (plan !== currentPlan || hasPlanChoice(model)) return plan;
   return undefined;
 }

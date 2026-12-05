@@ -85,6 +85,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [359](359_list-writes-go-through-one-path.md) | List writes go through one path | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
 | [360](360_list-rows-name-what-they-wait-for.md) | List rows name what they wait for | Accepted | REQ-API-035, REQ-CONV-001 |
 | [361](361_enforce-owner-browser-origin.md) | Enforce the owner browser origin at admission | Accepted | REQ-AUTH-012 |
+| [362](362_model-access-plans-separate-catalog-access-and-routing.md) | Model access plans separate catalog, access, and routing | Accepted | REQ-LLM-015, REQ-LLM-016, REQ-LLM-017, REQ-LLM-018, REQ-AG-012 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -544,4 +545,4 @@ Every write to a table the product-conversation list is read from runs through `
 
 Each product-conversation list row names what its latest transcript row waits on the user for, so a switch between kinds of waiting changes the list: [360](360_list-rows-name-what-they-wait-for.md), implementing REQ-API-035.
 
-A model's catalog entry, the access plans that reach it, and the routing order between them are separate layers; each conversation pins one access plan, legacy `[llm]` setups synthesize byte-identical plans, and listings filter what is offered but never what a pinned route executes: [361](361_model-access-plans-separate-catalog-access-and-routing.md), implementing REQ-LLM-015 through REQ-LLM-018.
+A model's catalog entry, the access plans that reach it, and the routing order between them are separate layers; each conversation pins one access plan, legacy `[llm]` setups synthesize byte-identical plans, and listings filter what is offered but never what a pinned route executes: [362](362_model-access-plans-separate-catalog-access-and-routing.md), implementing REQ-LLM-015 through REQ-LLM-018.

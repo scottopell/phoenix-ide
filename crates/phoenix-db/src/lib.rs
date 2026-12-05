@@ -3956,7 +3956,7 @@ impl Database {
         access_plan: &str,
     ) -> DbResult<Option<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations SET access_plan = ?1 WHERE id = ?2 AND access_plan IS NULL",
         )
         .bind(access_plan)
@@ -4775,11 +4775,13 @@ impl Database {
             match result {
                 Ok(_) => {
                     if let Some(access_plan) = access_plan {
-                        sqlx::query("UPDATE conversations SET access_plan = ?1 WHERE id = ?2")
-                            .bind(access_plan)
-                            .bind(id)
-                            .execute(&mut *tx)
-                            .await?;
+                        crate::list_write::query(
+                            "UPDATE conversations SET access_plan = ?1 WHERE id = ?2",
+                        )
+                        .bind(access_plan)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
                     }
                     if let Some(execution) = &sub_agent_execution {
                         if let Some(persona) = execution.persona {
@@ -5691,7 +5693,7 @@ impl Database {
         }
 
         if let Some(access_plan) = job.intent.access_plan.as_deref() {
-            sqlx::query("UPDATE conversations SET access_plan = ?1 WHERE id = ?2")
+            crate::list_write::query("UPDATE conversations SET access_plan = ?1 WHERE id = ?2")
                 .bind(access_plan)
                 .bind(id)
                 .execute(&mut *tx)
@@ -9736,7 +9738,7 @@ impl Database {
             }
         };
 
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations
              SET access_plan = (SELECT access_plan FROM conversations WHERE id = ?1)
              WHERE id = ?2",
@@ -29113,7 +29115,7 @@ mod tests {
             &ConvMode::Direct,
         )
         .await;
-        sqlx::query("UPDATE conversations SET access_plan = 'codex' WHERE id = ?1")
+        crate::list_write::query("UPDATE conversations SET access_plan = 'codex' WHERE id = ?1")
             .bind(&parent.id)
             .execute(&db.pool)
             .await

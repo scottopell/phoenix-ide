@@ -411,7 +411,7 @@ Unknown fields are rejected everywhere (`deny_unknown_fields`).
 
 ## Specs, ADR, docs
 
-- **New ADR 361**, "Model access plans separate catalog, access, and routing". It records:
+- **New ADR 362**, "Model access plans separate catalog, access, and routing". It records:
   - the three-layer split;
   - legacy synthesis with byte-identical routes;
   - fail-fast mixing;
