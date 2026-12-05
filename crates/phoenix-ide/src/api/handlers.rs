@@ -5382,10 +5382,30 @@ async fn stream_conversation(
             .llm_registry
             .resolve_model_id(&stored_model)
             .unwrap_or(stored_model);
-        if !state.llm_registry.supports_service_tier(
-            &model_id,
-            phoenix_core::domain::llm_types::ServiceTier::Fast,
-        ) {
+        let pinned_route = state
+            .runtime
+            .db()
+            .get_conversation_access_plan(&id)
+            .await?
+            .and_then(|plan| phoenix_llm::AccessPlanName::parse(&plan).ok())
+            .map(|plan| phoenix_llm::RouteId::new(model_id.clone(), plan))
+            .filter(|route| {
+                state
+                    .llm_registry
+                    .get_execution_service(&route.model, route.plan.as_str())
+                    .is_some()
+            });
+        let fast_supported = match pinned_route.as_ref() {
+            Some(route) => state.llm_registry.supports_service_tier_for_route(
+                route,
+                phoenix_core::domain::llm_types::ServiceTier::Fast,
+            ),
+            None => state.llm_registry.supports_service_tier(
+                &model_id,
+                phoenix_core::domain::llm_types::ServiceTier::Fast,
+            ),
+        };
+        if !fast_supported {
             let normalized = state
                 .runtime
                 .db()
@@ -6275,7 +6295,7 @@ fn resolve_upgrade_access_plan(
         return crate::conversation_actions::resolve_requested_access_plan(registry, model, None);
     };
     let plans = registry.plans_for_model(model);
-    if plans.is_empty() {
+    if plans.is_empty() && registry.get_execution_service(model, current).is_none() {
         return crate::conversation_actions::resolve_requested_access_plan(registry, model, None);
     }
     if registry.get_execution_service(model, current).is_some() {

@@ -2016,10 +2016,20 @@ async fn provision_conversation(
     };
 
     if let Some(effort) = intent.effort {
-        if !manager
-            .llm_registry
-            .supports_effort(&resolved_model, effort)
-        {
+        let route = intent
+            .access_plan
+            .as_deref()
+            .and_then(|plan| phoenix_llm::AccessPlanName::parse(plan).ok())
+            .map(|plan| phoenix_llm::RouteId::new(resolved_model.clone(), plan));
+        let supported = match route.as_ref() {
+            Some(route) => manager
+                .llm_registry
+                .supports_effort_for_route(route, effort),
+            None => manager
+                .llm_registry
+                .supports_effort(&resolved_model, effort),
+        };
+        if !supported {
             return Err((
                 format!("Effort '{effort}' is not supported by resolved model '{resolved_model}'"),
                 ErrorKind::InvalidRequest,

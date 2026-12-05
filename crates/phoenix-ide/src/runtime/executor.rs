@@ -10719,6 +10719,34 @@ where
         });
     }
 
+    fn route_effective_effort(
+        &self,
+        explicit: Option<phoenix_core::domain::llm_types::ModelEffort>,
+    ) -> phoenix_core::domain::llm_types::EffectiveEffort {
+        match conversation_route(&self.llm_registry, &self.context) {
+            Some(route) => self
+                .llm_registry
+                .effective_effort_for_route(&route, explicit),
+            None => self
+                .llm_registry
+                .effective_effort(&self.context.model_id, explicit),
+        }
+    }
+
+    fn route_effective_service_tier(
+        &self,
+        requested: phoenix_core::domain::llm_types::ServiceTier,
+    ) -> phoenix_core::domain::llm_types::EffectiveServiceTier {
+        match conversation_route(&self.llm_registry, &self.context) {
+            Some(route) => self
+                .llm_registry
+                .effective_service_tier_for_route(&route, requested),
+            None => self
+                .llm_registry
+                .effective_service_tier(&self.context.model_id, requested),
+        }
+    }
+
     fn create_tool_llm_metrics_sink(
         &self,
         admitted: &mut crate::runtime::AdmittedOperation,
@@ -11797,12 +11825,8 @@ where
             tool_availability: tool_availability.clone(),
             max_tokens: u32::try_from(self.context.output_budget)
                 .map_err(|error| error.to_string())?,
-            effective_effort: self
-                .llm_registry
-                .effective_effort(&self.context.model_id, self.context.effort),
-            service_tier: self
-                .llm_registry
-                .effective_service_tier(&self.context.model_id, self.context.service_tier),
+            effective_effort: self.route_effective_effort(self.context.effort),
+            service_tier: self.route_effective_service_tier(self.context.service_tier),
             telemetry: None,
             cache_key: PromptCacheKey::stable(&self.context.conversation_id),
         };
@@ -11891,12 +11915,8 @@ where
                 vec![],
             ),
             max_tokens: u32::try_from(capacity.output_tokens).map_err(|error| error.to_string())?,
-            effective_effort: self
-                .llm_registry
-                .effective_effort(&self.context.model_id, self.context.effort),
-            service_tier: self
-                .llm_registry
-                .effective_service_tier(&self.context.model_id, self.context.service_tier),
+            effective_effort: self.route_effective_effort(self.context.effort),
+            service_tier: self.route_effective_service_tier(self.context.service_tier),
             telemetry: Some(phoenix_llm::LlmRequestTelemetry {
                 capacity_plan_id: None,
                 conversation_id: self.context.conversation_id.clone(),
