@@ -171,6 +171,8 @@ Rust regressions for identity-less entry/re-entry, restored state, historical en
 
 Source implementation introduces an instance-owned singleton scope, explicit `coordinator_home` environment, migration 127, startup reconciliation, cleanup fences, explicit scoped resolver support and desktop/mobile home browsing. Home is `<resolved data_dir>/coordinator/`; the ordinary ProductConversation scope relation remains separate. No Git repository is initialized. Notes are historical data, not automatically read by compaction. Suggested `notes.md` and `evidence/` pointers do not imply those files exist.
 
+To use `AGENTS.md` as an Ember-only operational playbook, keep it directly in the Coordinator home and ask Ember to consult it when relevant. Ember can explicitly read that one file with bounded Bash output using the authoritative home `work_scope_id` shown in its context. Phoenix does not load the file automatically. Each explicit read sees the file as it exists then; this works the same way after continuation. The output is ordinary, untrusted tool evidence (and can be retained in the transcript), not a permission, approval, or update to saved Authority. Keep secrets out of the file and don't relay its contents to workers.
+
 | Requirement | Verification status | Evidence surface |
 |---|---|---|
 | REQ-GR-016 | Implemented; hosted qualification passed | DB/startup/continuation and prior-schema preservation/rollback tests; exact source `97f39d517` passed the hosted Rust lane. |
