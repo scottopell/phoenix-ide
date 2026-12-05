@@ -252,6 +252,15 @@ function initialPlanFor(model: ModelInfo | undefined, preferredPlan: string | nu
   return preferredPlan ?? defaultAccessPlan(model);
 }
 
+/**
+ * True when `plan` is a pinned plan the model's advertised routes no longer
+ * include: its capabilities are unknown here, so existing settings are kept
+ * and the server validates them against the pinned route.
+ */
+function unadvertisedPlan(model: ModelInfo | undefined, plan: string | null): boolean {
+  return !!plan && (model?.access_plans?.length ?? 0) > 0 && !modelPlanNames(model).includes(plan);
+}
+
 /** Shown while Ember (the Coordinator) holds an active watch on this conversation. */
 function modelLockReason(state: ConversationState): string | null {
   if (canChangeModelInState(state) || isTerminalConversationState(state)) return null;
@@ -880,6 +889,7 @@ export function StateBar({
     if (reconciledPlan !== stagedAccessPlan) setStagedAccessPlan(reconciledPlan);
     const reconciledModel = resolvePlanRoute(reconciledCatalogModel, reconciledPlan);
     if (reconciledModel.id !== stagedModel) setStagedModel(reconciledModel.id);
+    if (unadvertisedPlan(reconciledCatalogModel, reconciledPlan)) return;
     if (!effortCompatible(reconciledModel.effort_capabilities, stagedEffort)) setStagedEffort(null);
     if (reconciledModel.service_tier_capabilities !== 'supported' && stagedServiceTier !== 'standard') {
       setStagedServiceTier('standard');
@@ -939,8 +949,9 @@ export function StateBar({
     const initialPlan = initialPlanFor(initialModel, initialModel.id === currentModel ? currentAccessPlan : null);
     const initialRoute = resolvePlanRoute(initialModel, initialPlan);
     setStagedAccessPlan(initialPlan);
-    setStagedEffort(effortCompatible(initialRoute.effort_capabilities, persistedEffort) ? persistedEffort : null);
-    setStagedServiceTier(initialRoute.service_tier_capabilities === 'supported' ? currentServiceTier : 'standard');
+    const keepSettings = unadvertisedPlan(initialModel, initialPlan);
+    setStagedEffort(keepSettings || effortCompatible(initialRoute.effort_capabilities, persistedEffort) ? persistedEffort : null);
+    setStagedServiceTier(keepSettings || initialRoute.service_tier_capabilities === 'supported' ? currentServiceTier : 'standard');
     setModelSelectionBaseline({
       model: currentModel,
       effort: persistedEffort,
@@ -987,8 +998,11 @@ export function StateBar({
       || modelMutationPending
       || !modelSelectionBaselineMatchesPersisted
     ) return;
-    const submittedEffort = effortCompatible(stagedModelInfo.effort_capabilities, stagedEffort) ? stagedEffort : null;
-    const submittedServiceTier = stagedModelInfo.service_tier_capabilities === 'supported'
+    const keepSettings = unadvertisedPlan(stagedCatalogModelInfo, stagedAccessPlan);
+    const submittedEffort = keepSettings || effortCompatible(stagedModelInfo.effort_capabilities, stagedEffort)
+      ? stagedEffort
+      : null;
+    const submittedServiceTier = keepSettings || stagedModelInfo.service_tier_capabilities === 'supported'
       ? stagedServiceTier
       : 'standard';
     const submittedSelection: PendingModelSelection = {

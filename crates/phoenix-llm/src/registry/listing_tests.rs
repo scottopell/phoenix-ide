@@ -162,6 +162,15 @@ async fn listing_filters_advertising_but_not_pinned_execution() {
     assert!(registry
         .context_window_for_route(&route("claude-haiku-4-5", "direct"))
         .is_some());
+    // A persisted model that still executes is never replaced by a listing.
+    assert_eq!(
+        registry.resolve_model_id("claude-haiku-4-5").as_deref(),
+        Ok("claude-haiku-4-5")
+    );
+    assert_eq!(
+        registry.registered_default_plan_for("claude-haiku-4-5"),
+        Some(plan("direct"))
+    );
 }
 
 #[tokio::test]

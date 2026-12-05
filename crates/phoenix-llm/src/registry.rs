@@ -1868,13 +1868,13 @@ impl ModelRegistry {
     /// Returns an actionable reselection error when a retired identifier's
     /// explicit replacement is unavailable in this registry.
     pub fn resolve_model_id(&self, model_id: &str) -> Result<String, String> {
-        if self.get(model_id).is_some() {
+        if self.registered_default_plan_for(model_id).is_some() {
             return Ok(model_id.to_string());
         }
         let Some(replacement) = legacy_model_replacement(model_id) else {
             return Ok(model_id.to_string());
         };
-        if self.get(replacement).is_some() {
+        if self.registered_default_plan_for(replacement).is_some() {
             Ok(replacement.to_string())
         } else {
             Err(format!(

@@ -2886,6 +2886,22 @@ describe('StateBar access plans', () => {
     expect(screen.queryByRole('radio', { name: 'High' })).not.toBeInTheDocument();
   });
 
+  it('keeps settings and the pinned plan when a listing no longer advertises it', async () => {
+    const onUpgradeModel = vi.fn();
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel,
+      conversation: makeConversation({
+        model: 'claude-sonnet-5', access_plan: 'company', effort: 'high', service_tier: 'fast',
+      }),
+    });
+    openPicker('claude-sonnet-5');
+    expect(screen.getByRole('combobox', { name: 'Access plan' })).toHaveValue('company');
+    fireEvent.click(screen.getByRole('radio', { name: 'Low' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5', 'low', 'fast'));
+  });
+
   it('hides the plan select for single-plan models', () => {
     renderStateBar({
       availableModels: planModels,
