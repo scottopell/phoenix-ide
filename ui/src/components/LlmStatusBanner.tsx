@@ -53,11 +53,17 @@ export function LlmStatusBanner({ models }: LlmStatusBannerProps) {
     );
   }
 
+  const helperPlans = models.access_plans?.filter((plan) => plan.auth_kind === 'helper') ?? [];
+  const helperPlanNeedingSignIn = helperPlans.length > 1
+    ? helperPlans.find((plan) => plan.credential_status !== 'valid' && plan.credential_status !== 'not_configured')?.name
+    : undefined;
+
   if (showAuthPanel && credentialStatus && credentialStatus !== 'not_configured' && credentialStatus !== 'valid') {
     return (
       <Suspense fallback={null}>
         <CredentialHelperPanel
           active={showAuthPanel}
+          plan={helperPlanNeedingSignIn}
           onDismiss={() => {
             setShowAuthPanel(false);
           }}

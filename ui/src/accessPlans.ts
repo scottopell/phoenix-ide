@@ -1,0 +1,59 @@
+import type { ModelInfo, ModelsResponse } from './api';
+
+/** Plan names serving `model`, in routing order. Empty on servers without access plans. */
+export function modelPlanNames(model: ModelInfo | null | undefined): string[] {
+  return model?.access_plans?.map((route) => route.plan) ?? [];
+}
+
+export function defaultAccessPlan(model: ModelInfo | null | undefined): string | null {
+  return model?.default_access_plan ?? model?.access_plans?.[0]?.plan ?? null;
+}
+
+export function hasPlanChoice(model: ModelInfo | null | undefined): boolean {
+  return (model?.access_plans?.length ?? 0) > 1;
+}
+
+/**
+ * The model as served by `plan`: context window, effort and Fast capabilities
+ * come from the matching route. Unknown/absent plans return the model as-is
+ * (its top-level fields are the default route's values).
+ */
+export function resolvePlanRoute(model: ModelInfo, plan: string | null | undefined): ModelInfo {
+  if (!plan) return model;
+  const route = model.access_plans?.find((candidate) => candidate.plan === plan);
+  if (!route) return model;
+  return {
+    ...model,
+    context_window: route.context_window,
+    effort_capabilities: route.effort_capabilities,
+    service_tier_capabilities: route.service_tier_capabilities,
+  };
+}
+
+/** Plan to send on create: only when it overrides the model's routing default. */
+export function createAccessPlanOverride(model: ModelInfo | null | undefined, plan: string | null | undefined): string | undefined {
+  if (!model || !plan) return undefined;
+  if (!modelPlanNames(model).includes(plan)) return undefined;
+  return plan === defaultAccessPlan(model) ? undefined : plan;
+}
+
+/**
+ * Plan to send on upgrade. Omission means "keep current plan for the same
+ * model / routing default for a new model", so the plan is sent explicitly
+ * whenever it differs from the conversation's current plan or the model has
+ * more than one plan.
+ */
+export function upgradeAccessPlan(
+  model: ModelInfo | null | undefined,
+  plan: string | null | undefined,
+  currentPlan: string | null | undefined,
+): string | undefined {
+  if (!model || !plan) return undefined;
+  if (plan !== (currentPlan ?? null) || hasPlanChoice(model)) return plan;
+  return undefined;
+}
+
+export function findModel(models: ModelsResponse | null | undefined, id: string | null | undefined): ModelInfo | null {
+  if (!models || !id) return null;
+  return models.models.find((model) => model.id === id) ?? null;
+}

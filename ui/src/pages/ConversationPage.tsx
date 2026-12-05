@@ -1,4 +1,5 @@
 import { conversationGroundingContext } from '../components/FileExplorer/groundingContext';
+import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer, type MouseEvent as ReactMouseEvent } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { api, canChangeModelInState, isTerminalConversationState, ExpansionError, type Conversation, type ConversationRouteResponse, type ContinueHandoffSource, type FileAttachment, type ImageData } from '../api';
@@ -645,7 +646,22 @@ function ConversationPageContent({
   // Shared models/credential poller — one request loop app-wide.
   const { models: availableModels, credentialStatus, defaultModel } = useModels();
   const matchingModel = availableModels.find((model) => model.id === atom.conversation?.model);
-  const actualModelContextWindow = matchingModel ? matchingModel.context_window : null;
+  const errorPlanSwitch = useMemo(() => {
+    const conv = atom.conversation;
+    if (!matchingModel || !conv) return null;
+    const alternative = matchingModel.access_plans?.find((route) => route.plan !== (conv.access_plan ?? defaultAccessPlan(matchingModel)));
+    if (!alternative) return null;
+    const effort = conv.effort ?? null;
+    const effortOk = effort === null
+      || (alternative.effort_capabilities.support === 'supported' && alternative.effort_capabilities.levels.includes(effort));
+    return {
+      model: matchingModel.id,
+      plan: alternative.plan,
+      effort: effortOk ? effort : null,
+      serviceTier: alternative.service_tier_capabilities === 'supported' ? conv.service_tier ?? 'standard' : 'standard' as const,
+    };
+  }, [atom.conversation, matchingModel]);
+  const actualModelContextWindow = matchingModel ? resolvePlanRoute(matchingModel, atom.conversation?.access_plan).context_window : null;
   const modelContextWindow = actualModelContextWindow ?? 200_000;
 
   const [showTaskApproval, setShowTaskApproval] = useState(false);
@@ -1547,23 +1563,29 @@ function ConversationPageContent({
     newModelId: string,
     effort?: import('../api').ModelEffort | null,
     serviceTier?: 'standard' | 'fast',
+    accessPlan?: string,
   ) => {
     if (readOnly || !conversationId || isArchived || !canChangeModelInState(atom.phase)) return;
 
     try {
-      await api.upgradeModel(conversationId, newModelId, effort, serviceTier);
-      const targetSupportsFast = availableModels.some(
-        (model) => model.id === newModelId && model.service_tier_capabilities === 'supported',
-      );
+      await api.upgradeModel(conversationId, newModelId, effort, serviceTier, accessPlan);
+      const targetModel = availableModels.find((model) => model.id === newModelId);
+      const effectivePlan = accessPlan
+        ?? (newModelId === atom.conversation?.model ? atom.conversation?.access_plan ?? null : defaultAccessPlan(targetModel));
+      const targetSupportsFast = targetModel
+        ? resolvePlanRoute(targetModel, effectivePlan).service_tier_capabilities === 'supported'
+        : false;
       const effectiveServiceTier = serviceTier
         ?? (targetSupportsFast ? atom.conversation?.service_tier ?? 'standard' : 'standard');
-      showInfo(effectiveServiceTier === 'fast' ? `Fast mode enabled for ${newModelId}` : `Switched to ${newModelId}`);
+      const switchedTo = effectivePlan && hasPlanChoice(targetModel) ? `${newModelId} via ${effectivePlan}` : newModelId;
+      showInfo(effectiveServiceTier === 'fast' ? `Fast mode enabled for ${switchedTo}` : `Switched to ${switchedTo}`);
       dispatch({
         type: 'local_conversation_update',
         updates: {
           model: newModelId,
           effort: effort ?? null,
           service_tier: effectiveServiceTier,
+          ...(effectivePlan ? { access_plan: effectivePlan } : {}),
         },
         expectedConversationId: conversationId,
       });
@@ -1571,7 +1593,7 @@ function ConversationPageContent({
       console.error('Failed to upgrade model:', err);
       throw err;
     }
-  }, [conversationId, isArchived, readOnly, atom.phase, atom.conversation?.service_tier, availableModels, showInfo, dispatch]);
+  }, [conversationId, isArchived, readOnly, atom.phase, atom.conversation?.service_tier, atom.conversation?.model, atom.conversation?.access_plan, availableModels, showInfo, dispatch]);
 
   // REQ-TERM-020 / REQ-SEED-001: "Let Phoenix set this up for me" handler.
   // TerminalPanel builds the prompt text and hands it off; this owns the API
@@ -2521,6 +2543,17 @@ function ConversationPageContent({
           userActionSeq={userActionSeqRef}
           message={convStateForChildren.message}
           error={convStateForChildren.error}
+          planSwitch={readOnly || isArchived || !errorPlanSwitch ? undefined : {
+            model: errorPlanSwitch.model,
+            plan: errorPlanSwitch.plan,
+            onSwitch: async () => {
+              try {
+                await handleUpgradeModel(errorPlanSwitch.model, errorPlanSwitch.effort, errorPlanSwitch.serviceTier, errorPlanSwitch.plan);
+              } catch (e) {
+                showError(e instanceof Error ? e.message : 'Failed to switch access plan');
+              }
+            },
+          }}
           onRetry={readOnly || isArchived ? undefined : () => handleSend('continue', [])}
           onDismiss={readOnly || isArchived ? undefined : () => {
             userActionSeqRef.current += 1;

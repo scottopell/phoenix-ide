@@ -19,6 +19,7 @@ export function SubAgentTaskDetails({ task, inline }: Props) {
       <div className="subagent-task-execution">
         <span>Model: {model}</span>
         <span>Effort: {effort === null ? 'model default' : effort ?? 'not reported'}</span>
+        {conversation?.access_plan && <span>Plan: {conversation.access_plan}</span>}
       </div>
       <details className="subagent-delegated-task">
         <summary>Delegated task</summary>

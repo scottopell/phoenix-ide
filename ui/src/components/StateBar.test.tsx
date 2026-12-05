@@ -2812,3 +2812,116 @@ describe('StateBar mobile layout', () => {
     expect(onUpgradeModel).toHaveBeenCalledWith('claude-opus-4-7', null, 'standard');
   });
 });
+
+describe('StateBar access plans', () => {
+  const effort = { support: 'supported', levels: ['low', 'medium', 'high'] } as const;
+  const planModels: ModelInfo[] = [
+    {
+      id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'Multi-plan', context_window: 272_000, recommended: true,
+      effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'] },
+      service_tier_capabilities: 'supported',
+      default_access_plan: 'codex',
+      access_plans: [
+        { plan: 'codex', context_window: 272_000, effort_capabilities: { ...effort, levels: [...effort.levels] }, service_tier_capabilities: 'supported' },
+        { plan: 'openai', context_window: 1_000_000, effort_capabilities: { support: 'supported', levels: ['low'] }, service_tier_capabilities: 'unsupported' },
+      ],
+    },
+    {
+      id: 'claude-sonnet-5', provider: 'Anthropic', description: 'Single-plan', context_window: 200_000, recommended: true,
+      effort_capabilities: { support: 'supported', levels: ['low', 'high'] },
+      service_tier_capabilities: 'unsupported',
+      default_access_plan: 'anthropic',
+      access_plans: [
+        { plan: 'anthropic', context_window: 200_000, effort_capabilities: { support: 'supported', levels: ['low', 'high'] }, service_tier_capabilities: 'unsupported' },
+      ],
+    },
+  ];
+
+  beforeEach(() => { setMobileViewport(true); });
+
+  const openPicker = (model: string) => {
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    fireEvent.click(screen.getByTitle(new RegExp(`Model: ${model}`, 'i')));
+  };
+
+  it('sends an explicit plan for (m, default) -> (m, alt) -> (m, default)', async () => {
+    const onUpgradeModel = vi.fn();
+    const first = renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel,
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'codex', effort: null }),
+    });
+    openPicker('gpt-5.6-sol');
+    const planSelect = screen.getByRole('combobox', { name: 'Access plan' });
+    expect(planSelect).toHaveValue('codex');
+    fireEvent.change(planSelect, { target: { value: 'openai' } });
+    expect(screen.queryByRole('radiogroup', { name: /select speed/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'standard', 'openai'));
+    first.unmount();
+
+    onUpgradeModel.mockClear();
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel,
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'openai', effort: null }),
+    });
+    openPicker('gpt-5.6-sol');
+    const nextSelect = screen.getByRole('combobox', { name: 'Access plan' });
+    expect(nextSelect).toHaveValue('openai');
+    fireEvent.change(nextSelect, { target: { value: 'codex' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'standard', 'codex'));
+  });
+
+  it('resets effort the plan does not support', () => {
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'codex', effort: 'high' }),
+    });
+    openPicker('gpt-5.6-sol');
+    expect(screen.getByRole('radio', { name: 'High' })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Access plan' }), { target: { value: 'openai' } });
+    expect(screen.queryByRole('radio', { name: 'High' })).not.toBeInTheDocument();
+  });
+
+  it('hides the plan select for single-plan models', () => {
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'anthropic' }),
+    });
+    openPicker('claude-sonnet-5');
+    expect(screen.queryByRole('combobox', { name: 'Access plan' })).not.toBeInTheDocument();
+  });
+
+  it('shows "via plan" on the trigger only for multi-plan models or unavailable plans', () => {
+    const multi = renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'openai' }),
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    expect(screen.getByTitle(/Model: gpt-5.6-sol/i)).toHaveTextContent('via openai');
+    multi.unmount();
+
+    const single = renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'anthropic' }),
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    expect(screen.getByTitle(/Model: claude-sonnet-5/i)).not.toHaveTextContent('via');
+    single.unmount();
+
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'retired' }),
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    const plan = document.querySelector('.conv-model-plan--unavailable');
+    expect(plan).toHaveTextContent('via retired \u2717');
+  });
+});
