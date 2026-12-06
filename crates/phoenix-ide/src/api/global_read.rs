@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 use super::handlers::AppError;
 
+mod local_read_page;
+use local_read_page::{Page as LocalReadPage, Window as LocalReadWindow};
+
 const SEARCH_TOP_K: usize = 10;
 const READ_PAGE_CHARS: usize = 7000;
 const READ_MESSAGE_BATCH: i64 = 64;
@@ -138,16 +141,6 @@ pub enum ServerPathSemantics {
 pub(crate) struct ConversationReadPage {
     pub content: String,
     pub next_cursor: Option<usize>,
-}
-
-fn local_read_content(page: ConversationReadPage) -> String {
-    match page.next_cursor {
-        Some(next_cursor) => format!(
-            "{}\n[… more content; call read_conversation again with cursor={next_cursor}]",
-            page.content
-        ),
-        None => page.content,
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1253,14 +1246,14 @@ impl GlobalReadService {
     ) -> Result<String, String> {
         self.read_conversation_page(conversation, cursor)
             .await
-            .map(local_read_content)
+            .map(LocalReadPage::into_tool_text)
     }
 
-    pub(crate) async fn read_conversation_page(
+    async fn read_conversation_page(
         &self,
         conversation: &str,
         cursor: usize,
-    ) -> Result<ConversationReadPage, String> {
+    ) -> Result<LocalReadPage, String> {
         if cursor > MAX_CONVERSATION_READ_CURSOR {
             return Err(format!(
                 "cursor exceeds maximum {MAX_CONVERSATION_READ_CURSOR}"
@@ -1282,12 +1275,8 @@ impl GlobalReadService {
             .await
             .map_err(|e| format!("transcript not found: {e}"))?;
         if let Some(message_id) = message_id {
-            read_conversation_around_message(&self.db, &conv, message_id)
+            read_conversation_around_message(&self.db, &conv, message_id, cursor)
                 .await
-                .map(|content| ConversationReadPage {
-                    content,
-                    next_cursor: None,
-                })
                 .map_err(|e| format!("read failed: {e}"))
         } else {
             read_conversation_page(&self.db, &conv, cursor, evidence_label)
@@ -1577,7 +1566,16 @@ async fn read_conversation_page(
     conv: &Conversation,
     cursor: usize,
     evidence_label: &str,
-) -> Result<ConversationReadPage, DbError> {
+) -> Result<LocalReadPage, DbError> {
+    let header = local_conversation_header(db, conv, evidence_label).await?;
+    render_message_page(db, conv, cursor, header).await
+}
+
+async fn local_conversation_header(
+    db: &crate::db::Database,
+    conv: &Conversation,
+    evidence_label: &str,
+) -> Result<String, DbError> {
     let stable = ordinary_product_citation(db, conv).await?;
     let stable_header = stable.as_ref().map_or_else(String::new, |(id, slug, _)| {
         let route = crate::api::product_conversations::product_route(slug.as_deref(), id);
@@ -1592,28 +1590,37 @@ async fn read_conversation_page(
         },
         |(_, _, title)| title.as_str(),
     );
-    let mut header = format!(
-        "{stable_header}{evidence_label}: @transcript:{} — {}\nupdated: {}\n---\n",
+    Ok(format!(
+        "{stable_header}{evidence_label}: @transcript:{} — {}\nupdated: {}\n",
         conv.id, title, conv.updated_at
-    );
-    let page = render_message_page(db, conv, cursor).await?;
-    header.push_str(&page.content);
-    Ok(ConversationReadPage {
-        content: header,
-        next_cursor: page.next_cursor,
-    })
+    ))
 }
 
 async fn read_conversation_around_message(
     db: &crate::db::Database,
     conv: &Conversation,
     message_id: &str,
-) -> Result<String, DbError> {
-    let target = db.get_message_by_id(message_id).await?;
-    if target.conversation_id != conv.id {
-        return Err(DbError::MessageNotFound(message_id.to_string()));
+    cursor: usize,
+) -> Result<LocalReadPage, DbError> {
+    let target = db
+        .get_message_by_id_in_conversation(&conv.id, message_id)
+        .await?;
+    let mut header = format!("target_message: {message_id}\n");
+    header.push_str(&local_conversation_header(db, conv, "exact evidence").await?);
+    let mut window = LocalReadWindow::new(cursor);
+    let mut sender_kinds = std::collections::HashMap::new();
+    if cursor == MAX_CONVERSATION_READ_CURSOR {
+        return Ok(window.finish(header));
     }
-    let probe_limit = READ_TARGET_SIDE_MESSAGES.saturating_add(1);
+    if !message_is_hidden(&target) {
+        let line =
+            render_global_message_line_with_cache(db, conv, &target, &mut sender_kinds).await?;
+        if !window.push(&line) {
+            return Ok(window.finish(header));
+        }
+    }
+
+    let probe_limit = READ_TARGET_SIDE_MESSAGES + 1;
     let (mut before, mut after) = db
         .get_messages_around(&conv.id, target.sequence_id, probe_limit, probe_limit)
         .await?;
@@ -1624,38 +1631,22 @@ async fn read_conversation_around_message(
         before.remove(0);
     }
     after.truncate(side_limit);
-    let mut messages = before;
-    messages.push(target);
-    messages.extend(after);
-
-    let stable = ordinary_product_citation(db, conv).await?;
-    let stable_header = stable.as_ref().map_or_else(String::new, |(id, slug, _)| {
-        let route = crate::api::product_conversations::product_route(slug.as_deref(), id);
-        format!("Conversation @conv:{id}\nconversation link: {route}\n")
-    });
-    let title = stable.as_ref().map_or_else(
-        || {
-            conv.title
-                .as_deref()
-                .or(conv.slug.as_deref())
-                .unwrap_or(&conv.id)
-        },
-        |(_, _, title)| title.as_str(),
+    let _ = write!(
+        header,
+        "has_more_before: {has_more_before}\nhas_more_after: {has_more_after}\n"
     );
-    let mut out = format!(
-        "{stable_header}exact evidence: @transcript:{} — {}\nupdated: {}\ntarget_message: {}\nhas_more_before: {}\nhas_more_after: {}\n---\n",
-        conv.id, title, conv.updated_at, message_id, has_more_before, has_more_after,
-    );
-    let mut sender_kinds = std::collections::HashMap::new();
-    for message in messages {
-        if !message_is_hidden(&message) {
-            out.push_str(
-                &render_global_message_line_with_cache(db, conv, &message, &mut sender_kinds)
-                    .await?,
-            );
+    before.extend(after);
+    before.retain(|message| !message_is_hidden(message));
+    if !before.is_empty() && window.push("Nearby messages in transcript order:\n") {
+        for message in &before {
+            let line =
+                render_global_message_line_with_cache(db, conv, message, &mut sender_kinds).await?;
+            if !window.push(&line) {
+                break;
+            }
         }
     }
-    Ok(out)
+    Ok(window.finish(header))
 }
 
 fn conversation_page_end(cursor: usize) -> usize {
@@ -1668,20 +1659,15 @@ async fn render_message_page(
     db: &crate::db::Database,
     conv: &Conversation,
     cursor: usize,
-) -> Result<ConversationReadPage, DbError> {
-    if cursor >= MAX_CONVERSATION_READ_CURSOR {
-        return Ok(ConversationReadPage {
-            content: "(conversation read limit reached)".to_string(),
-            next_cursor: None,
-        });
+    header: String,
+) -> Result<LocalReadPage, DbError> {
+    let mut window = LocalReadWindow::new(cursor);
+    if cursor == MAX_CONVERSATION_READ_CURSOR {
+        return Ok(window.finish(header));
     }
-    let end = conversation_page_end(cursor);
-    let mut out = String::new();
-    let mut pos = 0usize;
-    let mut has_more = false;
     let mut after_sequence = 0;
     let mut sender_kinds = std::collections::HashMap::new();
-    loop {
+    'batches: loop {
         let messages = db
             .get_messages_after_limited(&conv.id, after_sequence, READ_MESSAGE_BATCH)
             .await?;
@@ -1695,47 +1681,12 @@ async fn render_message_page(
             }
             let line = render_global_message_line_with_cache(db, conv, &message, &mut sender_kinds)
                 .await?;
-            for ch in line.chars() {
-                if pos >= end {
-                    has_more = true;
-                    break;
-                }
-                if pos >= cursor {
-                    out.push(ch);
-                }
-                pos += 1;
-            }
-            if has_more {
-                break;
+            if !window.push(&line) {
+                break 'batches;
             }
         }
-        if has_more {
-            break;
-        }
     }
-    if out.is_empty() && !has_more {
-        return Ok(ConversationReadPage {
-            content: "(end of conversation)".to_string(),
-            next_cursor: None,
-        });
-    }
-    if has_more && end == MAX_CONVERSATION_READ_CURSOR {
-        out.push_str("\n(conversation read limit reached)");
-        Ok(ConversationReadPage {
-            content: out,
-            next_cursor: None,
-        })
-    } else if has_more {
-        Ok(ConversationReadPage {
-            content: out,
-            next_cursor: Some(end),
-        })
-    } else {
-        Ok(ConversationReadPage {
-            content: out,
-            next_cursor: None,
-        })
-    }
+    Ok(window.finish(header))
 }
 
 async fn render_bounded_message_page(
@@ -4025,24 +3976,6 @@ mod tests {
         assert!(error.to_string().contains("closed"), "{error}");
     }
 
-    #[test]
-    fn local_read_content_preserves_the_local_continuation_instruction() {
-        assert_eq!(
-            super::local_read_content(super::ConversationReadPage {
-                content: "page".to_string(),
-                next_cursor: Some(7),
-            }),
-            "page\n[… more content; call read_conversation again with cursor=7]"
-        );
-        assert_eq!(
-            super::local_read_content(super::ConversationReadPage {
-                content: "terminal".to_string(),
-                next_cursor: None,
-            }),
-            "terminal"
-        );
-    }
-
     #[tokio::test]
     async fn conversation_read_propagates_citation_database_failures() {
         let db = crate::db::Database::open_in_memory().await.unwrap();
@@ -4456,6 +4389,64 @@ mod tests {
                 .unwrap(),
             "@conv:abc"
         );
+    }
+
+    #[tokio::test]
+    async fn exact_conversation_read_pages_large_tool_results_starting_with_the_target() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let conv = db
+            .create_conversation("exact-page", "exact-page", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        add_bounded_read_message(&db, &conv.id, "prior", "Older neighboring message.", false).await;
+        let target_text = format!(
+            "Requested result begins. {} Requested result ends.",
+            "🦊".repeat(25_600)
+        );
+        let target = db
+            .add_message(
+                "exact-page-target",
+                &conv.id,
+                &crate::db::MessageContent::tool("call-exact-page", target_text.as_str(), false),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        add_bounded_read_message(&db, &conv.id, "later", "Later neighboring message.", false).await;
+
+        let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
+        let reference = service
+            .resolve_self_reference(&conv.id, &format!("@self#seq-{}", target.sequence_id))
+            .await
+            .unwrap();
+        let first = service.read_conversation(&reference, 0).await.unwrap();
+        assert!(first.contains("Requested result begins."));
+        assert!(first.contains("call read_conversation again with cursor="));
+        assert!(!first.contains("Older neighboring message."));
+        assert!(first.len() <= 8 * 1024);
+
+        let mut cursor = 0;
+        let mut body = String::new();
+        loop {
+            let (content, next_cursor) = service
+                .read_conversation_page(&reference, cursor)
+                .await
+                .unwrap()
+                .into_parts();
+            assert!(content.len() <= 8 * 1024);
+            body.push_str(content.split_once("\n---\n").unwrap().1);
+            let Some(next) = next_cursor else {
+                break;
+            };
+            assert!(next > cursor);
+            cursor = next;
+        }
+        assert!(body.contains(&target_text));
+        let target_end = body.find("Requested result ends.").unwrap();
+        let older = body.find("Older neighboring message.").unwrap();
+        let later = body.find("Later neighboring message.").unwrap();
+        assert!(target_end < older && older < later);
     }
 
     #[tokio::test]
@@ -4989,17 +4980,20 @@ mod tests {
         .await
         .unwrap();
 
-        let page = super::render_message_page(&db, &conv, MAX_CONVERSATION_READ_CURSOR - 1)
-            .await
-            .unwrap();
-        assert_eq!(page.next_cursor, None);
-        assert!(page.content.ends_with("(conversation read limit reached)"));
-
-        let at_cap = super::render_message_page(&db, &conv, MAX_CONVERSATION_READ_CURSOR)
-            .await
-            .unwrap();
-        assert_eq!(at_cap.next_cursor, None);
-        assert_eq!(at_cap.content, "(conversation read limit reached)");
+        let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
+        let reference = format!("@transcript:{}", conv.id);
+        for cursor in [
+            MAX_CONVERSATION_READ_CURSOR - 1,
+            MAX_CONVERSATION_READ_CURSOR,
+        ] {
+            let (content, next_cursor) = service
+                .read_conversation_page(&reference, cursor)
+                .await
+                .unwrap()
+                .into_parts();
+            assert_eq!(next_cursor, None);
+            assert!(content.ends_with("(conversation read limit reached)"));
+        }
     }
 
     #[tokio::test]
