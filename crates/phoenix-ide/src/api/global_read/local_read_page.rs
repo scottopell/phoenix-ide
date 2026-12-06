@@ -13,7 +13,7 @@ const CURSOR_DIGITS: usize = MAX_CONVERSATION_READ_CURSOR.ilog10() as usize + 1;
 const _: () = {
     let content = HEADER_BYTES + SEPARATOR.len() + BODY_BYTES;
     assert!(content + READ_LIMIT.len() <= MAX_RESULT_BYTES);
-    assert!(content + CONTINUATION_PREFIX.len() + CURSOR_DIGITS + 1 <= MAX_RESULT_BYTES);
+    assert!(content + CONTINUATION_PREFIX.len() + CURSOR_DIGITS < MAX_RESULT_BYTES);
     assert!(END_OF_CONVERSATION.len() <= BODY_BYTES);
 };
 
