@@ -35,6 +35,7 @@ import { useToast } from '../hooks/useToast';
 import { CredentialHelperPanel } from '../components/CredentialHelperPanel';
 import { SettingsDropdown } from '../components/SettingsDropdown';
 import { effectiveVisibleConversationCount } from './conversationListCount';
+import { helperPlanToRun } from '../accessPlans';
 
 const MOBILE_LIST_SCROLL_KEY = 'phoenix:mobile-conversation-list-scroll:v1';
 const MOBILE_ARCHIVED_LIST_SCROLL_KEY = 'phoenix:mobile-archived-list-scroll:v1';
@@ -105,7 +106,7 @@ export function ConversationListPage() {
   const refreshAfterMutate = useCallback(() => { void refresh(); }, [refresh]);
   const productActions = useProductConversationActions({ onAfterMutate: refreshAfterMutate });
 
-  const { credentialStatus } = useModels();
+  const { credentialStatus, accessPlans } = useModels();
   const { showAuthPanel, setShowAuthPanel } = useAutoAuth(credentialStatus);
   const { codexPreflight, refetchCodexPreflight } = useCodexPreflight(true);
 
@@ -288,6 +289,7 @@ export function ConversationListPage() {
               refreshNotice={<ListRefreshNotice list={productList} showsHistory={showArchived} />}
               productConversations={openProductConversations}
               archivedProductConversations={archivedProductConversations}
+              showMonitoredActivity={productList.fresh && productList.error === null}
               showArchived={showArchived}
               onToggleArchived={handleToggleArchived}
               onNewConversation={handleNewConversation}
@@ -318,6 +320,7 @@ export function ConversationListPage() {
       {showAuthPanel && credentialStatus && credentialStatus !== 'not_configured' && credentialStatus !== 'valid' && (
         <CredentialHelperPanel
           active={showAuthPanel}
+          plan={helperPlanToRun(accessPlans)}
           onDismiss={() => {
             setShowAuthPanel(false);
             void refreshModels().catch(() => {});

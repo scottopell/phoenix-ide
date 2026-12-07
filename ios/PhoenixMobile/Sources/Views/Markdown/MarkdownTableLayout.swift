@@ -163,8 +163,12 @@ struct MarkdownTableLayout {
 
     @MainActor
     static func make(
-        _ table: MarkdownTable, _ metrics: MarkdownMetrics, available: CGFloat, viewport: CGFloat
+        _ table: MarkdownTable, _ metrics: MarkdownMetrics, available: CGFloat, viewport: CGFloat,
+        badges: [[[MarkdownAnnotationBadge]]] = []
     ) -> MarkdownTableLayout {
+        func badgesOf(_ row: Int, _ column: Int) -> [MarkdownAnnotationBadge] {
+            badges.indices.contains(row) && badges[row].indices.contains(column) ? badges[row][column] : []
+        }
         let padding = padding(metrics)
         let kinds = table.alignments.indices.map { column in
             MarkdownColumnKind.classify(table.rows.dropFirst().map { $0[column].string })
@@ -175,8 +179,8 @@ struct MarkdownTableLayout {
             var word: CGFloat = 0
             for (row, cells) in table.rows.enumerated() {
                 let role = role(row: row)
-                natural = max(natural, MarkdownTextCache.size(
-                    cells[index], role, metrics, width: unwrapped).width)
+                natural = max(natural, MarkdownAnnotationBadge.size(
+                    cells[index], role, metrics, width: unwrapped, badges: badgesOf(row, index)).width)
                 if kind.wraps {
                     word = max(word, MarkdownTextCache.widestWord(cells[index], role, metrics))
                 }
@@ -193,9 +197,10 @@ struct MarkdownTableLayout {
                 MarkdownText(string: "x"), role(row: $0), metrics, width: unwrapped).height
         }
         let heights = table.rows.enumerated().map { row, cells in
-            let text = zip(cells, widths).map { cell, width in
-                MarkdownTextCache.size(
-                    cell, role(row: row), metrics, width: width - 2 * padding.width).height
+            let text = zip(cells, widths).enumerated().map { column, cell in
+                MarkdownAnnotationBadge.size(
+                    cell.0, role(row: row), metrics, width: cell.1 - 2 * padding.width,
+                    badges: badgesOf(row, column)).height
             }.max() ?? 0
             return max(text, lines[min(row, 1)]) + 2 * padding.height
         }

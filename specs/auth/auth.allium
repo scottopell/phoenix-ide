@@ -100,8 +100,9 @@ entity ShareToken {
 ------------------------------------------------------------
 
 -- The authenticated owner. A request is the Owner when auth is disabled,
--- or when it carries a valid session-token cookie, or when it carries a
--- matching Bearer password AND its peer is not currently locked out by the
+-- or when it carries a valid session-token cookie with an allowed browser
+-- origin, or when it carries a matching Bearer password, passes the browser
+-- metadata check, and its peer is not currently locked out by the
 -- login throttle. The password never identifies the Owner via a cookie --
 -- only the minted session token does. Session-token ownership is never gated
 -- by the throttle (token checks are not rate-limited); only the Bearer-password
@@ -118,11 +119,16 @@ entity ShareToken {
 --                                        comparison (see ConstantTimePasswordCheck).
 --   throttle_locked(peer)            => the peer's ThrottleBucket is locked
 --                                        (see LoginFails / ThrottleScopedToPasswordChecks).
+--   session_origin_allowed(request)  => same-origin browser metadata, matching
+--                                      Origin fallback, or direct navigation
+--                                      under REQ-AUTH-012.
+--   explicit_origin_allowed(request) => the same check when browser metadata
+--                                      is present; otherwise permit a native client.
 actor Owner {
     identified_by: Request where
         not config.auth_enabled
-        or session_token_valid(request)
-        or (bearer_password_matches(request) and not throttle_locked(request.peer))
+        or (session_token_valid(request) and session_origin_allowed(request))
+        or (bearer_password_matches(request) and explicit_origin_allowed(request) and not throttle_locked(request.peer))
 }
 
 -- An unauthenticated viewer holding a valid share token.
@@ -230,6 +236,7 @@ rule LoginSucceeds {
     when: AttemptLogin(request)
 
     requires: config.auth_enabled
+    requires: explicit_origin_allowed(request)
     requires: not throttle_locked(request.peer)
     requires: password_matches(request)
 
@@ -262,6 +269,7 @@ rule LoginFails {
     when: AttemptLogin(request)
 
     requires: config.auth_enabled
+    requires: explicit_origin_allowed(request)
     requires: not throttle_locked(request.peer)
     requires: not password_matches(request)
 

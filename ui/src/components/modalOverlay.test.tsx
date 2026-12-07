@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { fireEvent, render } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FocusScopeProvider } from '../hooks/useFocusScope';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -17,7 +17,6 @@ describe('dialogs cover the page', () => {
 
   it.each([
     ['confirm', <ConfirmDialog visible title="t" message="m" onConfirm={vi.fn()} onCancel={vi.fn()} />],
-    ['rename', <RenameDialog visible currentName="n" error={undefined} onRename={vi.fn()} onCancel={vi.fn()} />],
     ['first task', <FirstTaskWelcome visible onClose={vi.fn()} />],
   ])('%s', (_name, dialog) => {
     render(<FocusScopeProvider>{dialog}</FocusScopeProvider>);
@@ -38,12 +37,14 @@ describe('dialogs cover the page', () => {
         <RenameDialog visible currentName="n" error={undefined} onRename={vi.fn()} onCancel={onCancel} />
       </FocusScopeProvider>,
     );
-    const overlay = document.querySelector('.modal-overlay')!;
-    fireEvent.mouseDown(document.querySelector('.modal input')!);
-    fireEvent.click(overlay);
+    const dialog = screen.getByRole('dialog', { name: 'Rename Conversation' });
+    const field = screen.getByRole('textbox', { name: 'Conversation title' });
+    expect(dialog.parentElement).toBe(document.body);
+    expect(field).toHaveFocus();
+    fireEvent.mouseDown(field);
+    fireEvent.click(dialog);
     expect(onCancel).not.toHaveBeenCalled();
-    fireEvent.mouseDown(overlay);
-    fireEvent.click(overlay);
+    fireEvent.mouseDown(dialog);
     expect(onCancel).toHaveBeenCalledOnce();
   });
 });

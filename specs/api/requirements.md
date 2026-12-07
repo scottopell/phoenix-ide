@@ -316,17 +316,6 @@ Bytes-based capping is deferred to observability-only: a debug-level metric expo
 
 ---
 
-### REQ-API-013: One-Shot Command Suggestion
-
-WHEN a client POSTs `{ query, model? }` to `/api/suggest` with a valid `X-Phoenix-Suggest-Token` header
-THE SYSTEM SHALL perform a single stateless, tool-less LLM completion and return `{ commands: [...] }`
-AND SHALL NOT create a conversation, message, or any persisted record
-
-WHEN the request lacks a valid capability token
-THE SYSTEM SHALL reject it with `403` (the endpoint is exempt from the password middleware; the token is the sole gate)
-
-The endpoint's behaviour, auth model, and token lifecycle are specified in `specs/command-suggestion` (REQ-CSUG-001/002/003/004); this requirement records its place in the HTTP surface.
-
 ### REQ-API-028: ProductConversation open-stage correlation
 
 WHEN the browser successfully completes an initial ProductConversation detail open
@@ -471,3 +460,30 @@ Work is observed as database steps and rows visited, compared between history si
 The `handoff_metadata` projection reads the summaries it returns and is exempt from the content rule for them.
 
 **Rationale:** History only grows, so a read whose cost follows its messages gets slower for the people who use it most. Bounding the response does not prevent this, because a bounded response can come from an unbounded read. A member costs a small fixed row, which keeps every boundary selectable without a second read.
+
+---
+
+### REQ-API-035: Product Conversation List Stream
+
+WHEN a client connects to the product-conversation list stream
+THE SYSTEM SHALL send the list as the first event, `product_conversations_snapshot`, in the shape the list read returns for the same `lifecycle` query
+AND SHALL reflect in it every list write made before the client connected
+
+WHEN a write changes a table the list is read from
+THE SYSTEM SHALL, within a bounded settling time, send each connected client the list again as a `product_conversations_snapshot` event, if it differs from the last list sent to that client
+AND SHALL reflect in it every list write made before it was read
+
+THE SYSTEM SHALL stamp each list event with a sequence that grows from one event to the next on a connection
+
+THE SYSTEM SHALL name in each list row what its latest transcript row waits on the user for, when it waits: a task approval, an answer to a question, or a successor for used-up context
+AND SHALL give each of these its own value, so that a switch between two of them changes the list
+
+THE SYSTEM SHALL run every write to a table the list is read from through one write path that records the change, and SHALL reject such a write elsewhere in production code at check time
+
+WHEN the list cannot be read for a connected client
+THE SYSTEM SHALL close that client's stream, so that the reconnect sends the list again
+
+WHEN the `lifecycle` query is not one the list read accepts
+THE SYSTEM SHALL refuse the stream as the list read refuses the request
+
+**Rationale:** A list read separate from the stream misses any change between the read and the subscription, and a client that only reads the list again on a timer or a gesture shows a stale list in between. Sending the whole list on each change keeps clients free of per-change merge logic while the list is small. One write path, checked mechanically, keeps a new writer from silently leaving the list stale.

@@ -4336,9 +4336,11 @@ mod tests {
         if result == 0 {
             return Ok(true);
         }
-        match std::io::Error::last_os_error().raw_os_error() {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
             Some(libc::ESRCH) => Ok(false),
-            _ => Ok(true),
+            Some(libc::EPERM) => Ok(true),
+            _ => Err(error),
         }
     }
 

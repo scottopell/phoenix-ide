@@ -64,7 +64,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.backgrounded()
         await settle()
         server.forget()
-        // Neither the events nor the list is ever answered.
+        // The list stream is never answered.
         server.holdsList = true
         model.foregrounded()
         await eventually("live again") { session.showsLatest }
@@ -80,7 +80,7 @@ final class ForegroundReconnectTests: XCTestCase {
         }
     }
 
-    /// The list is read once the events stream is open, and delivery waits for it.
+    /// Delivery waits for the list stream's list.
     func testQueuedMessagesAreSentAfterTheListThoughNoEventArrives() async throws {
         let session = try await open()
         model.backgrounded()
@@ -95,110 +95,138 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("sent") { self.server.log.contains { $0.contains("/chat") } }
     }
 
-    /// The server answers the list with an error once; nothing else starts it again.
-    func testAListThatFailsIsAskedForAgain() async throws {
+    /// An attempt that fails is followed by another, whose list lets delivery go; no
+    /// list is asked for apart from the stream.
+    func testAListStreamThatFailsIsConnectedAnew() async throws {
         let session = try await open()
-        model.backgrounded()
-        _ = await session.outbox.enqueue(text: "queued")
-        server.forget()
-        server.listStatus = "404 Not Found"
-        server.answersEvents = true
-        model.foregrounded()
-        await eventually("list", within: beforeIdle) { self.server.count("GET /api/product-conversations/events") == 1 && self.server.log.contains("GET /api/product-conversations") }
-        server.listStatus = "200 OK"
-        await eventually("sent") { self.server.count("/chat") > 0 }
-    }
-
-    /// The list takes longer than the events stream's first two waits.
-    func testAStreamThatCannotOpenDoesNotStartTheListOver() async throws {
-        let session = try await open()
-        await model.refreshList()
         model.backgrounded()
         _ = await session.outbox.enqueue(text: "queued")
         server.forget()
         server.eventsFail = true
+        model.foregrounded()
+        await eventually("a failed attempt") { self.server.count("/events") == 1 }
+        await settle(0.3)
+        XCTAssertEqual(server.count("/chat"), 0)
+        server.eventsFail = false
+        await eventually("sent") { self.server.count("/chat") > 0 }
+        XCTAssertEqual(server.count("/events"), 2, "\(server.timeline)")
+        XCTAssertFalse(server.log.contains("GET /api/product-conversations"), "\(server.timeline)")
+    }
+
+    /// A failure that ends the stream for good is still shown with the list.
+    func testAListStreamRefusedForGoodReportsWhy() async throws {
+        server.eventsFailStatus = "401 Unauthorized"
+        server.eventsFail = true
+        model.startAggregateEventStreamForTesting()
+        await eventually("reported") { self.model.listStore.lastError != nil }
+        await eventually("ended") { !self.model.aggregateEventStreamOwnedForTesting }
+        XCTAssertEqual(server.count("/events"), 1, "\(server.timeline)")
+    }
+
+    /// A stream that ends before its list is reported as a list that failed.
+    func testAListStreamClosedBeforeItsListReportsIt() async throws {
+        server.eventsCloseEmpty = true
+        model.startAggregateEventStreamForTesting()
+        await eventually("reported") { self.model.listStore.lastError != nil }
+    }
+
+    /// A list that has not come in time ends the attempt.
+    func testAListThatIsLateEndsTheAttempt() async throws {
+        let session = try await open()
+        model.setListStreamFirstDeadlineForTesting(0.5)
+        model.backgrounded()
+        _ = await session.outbox.enqueue(text: "queued")
+        server.forget()
         server.holdsList = true
         model.foregrounded()
-        await eventually("retries") { self.server.count("/events") >= 3 }
-        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.timeline)")
+        await eventually("another attempt", within: 10) { self.server.count("/events") == 2 }
         XCTAssertEqual(server.count("/chat"), 0)
         server.holdsList = false
         await eventually("sent") { self.server.count("/chat") > 0 }
-        let retries = server.count("/events")
-        await eventually("more retries") { self.server.count("/events") > retries }
-        XCTAssertEqual(server.count("GET /api/product-conversations") - server.count("/events"), 1, "\(server.timeline)")
-        // Nor does it suspend delivery again.
-        server.forget()
-        _ = await session.outbox.enqueue(text: "later")
-        session.drainOutbox()
-        await eventually("sent too") { self.server.count("/chat") > 0 }
     }
 
-    /// What came between a list and the stream would otherwise be missed.
-    func testAListAskedForBeforeTheStreamOpenedIsFollowedByAnother() async throws {
+    /// Later lists of a connection are applied, but not one whose sequence is not
+    /// above the last applied.
+    func testALaterListIsAppliedUnlessItIsNotNewer() async throws {
         _ = try await open()
-        await model.refreshList()
-        model.backgrounded()
-        server.forget()
-        server.eventsFail = true
-        server.holdsList = true
-        func lists() -> Int { server.log.filter { $0 == "GET /api/product-conversations" }.count }
-        model.foregrounded()
-        await eventually("a failed attempt") { self.server.count("/events") == 1 && lists() == 1 }
-        server.eventsFail = false
-        server.answersEvents = true
-        await eventually("open") { self.server.count("/events") == 2 }
+        model.startAggregateEventStreamForTesting()
+        await eventually("listed") { self.model.listStore.conversations.map(\.title) == ["X"] }
+        server.push(sequence: 1, title: "stale")
         await settle()
-        XCTAssertEqual(lists(), 1, "the first is let finish")
-        server.holdsList = false
-        await eventually("another") { lists() == 2 }
-        await settle(2)
-        XCTAssertEqual(lists(), 2, "\(server.timeline)")
+        XCTAssertEqual(model.listStore.conversations.map(\.title), ["X"])
+        server.push(sequence: 2, title: "renamed")
+        await eventually("renamed") { self.model.listStore.conversations.map(\.title) == ["renamed"] }
+        XCTAssertEqual(server.count("/events"), 1, "\(server.timeline)")
     }
 
-    /// The task that waited there is cancelled, and must not end its successor's list.
-    func testAMoveWhileAStreamWaitsForAnEarlierListStartsOne() async throws {
+    /// A list read over HTTP that a stream list overtakes neither holds that list
+    /// back nor replaces it.
+    func testAListReadThatAStreamListOvertakesIsDropped() async throws {
+        _ = try await open()
+        model.startAggregateEventStreamForTesting()
+        await eventually("listed") { self.model.listStore.conversations.map(\.title) == ["X"] }
+        server.holdsHTTPList = true
+        let refresh = Task { await self.model.refreshList() }
+        await eventually("read") { self.server.log.contains("GET /api/product-conversations") }
+        server.push(sequence: 2, title: "renamed")
+        await eventually("renamed", within: 5) {
+            self.model.listStore.conversations.map(\.title) == ["renamed"]
+        }
+        server.holdsHTTPList = false
+        await refresh.value
+        XCTAssertEqual(model.listStore.conversations.map(\.title), ["renamed"])
+        XCTAssertEqual(server.count("/events"), 1, "\(server.timeline)")
+    }
+
+    /// Queued messages of a conversation that is not open wait for the list again
+    /// after a return, as an open one's do.
+    func testAReturnHoldsDeliveryOfAConversationThatIsNotOpen() async throws {
+        let outbox = Outbox(conversationId: "Y")
+        _ = await outbox.enqueue(text: "queued")
+        model.startAggregateEventStreamForTesting()
+        await eventually("sent") { self.server.count("/chat") > 0 }
+        let drain = try XCTUnwrap(model.drainSessionForTesting("Y"))
+        XCTAssertTrue(drain.isDeliveryAllowedForTesting)
+        model.backgrounded()
+        server.holdsList = true
+        model.foregrounded()
+        XCTAssertFalse(drain.isDeliveryAllowedForTesting)
+        server.holdsList = false
+        await eventually("allowed again") { drain.isDeliveryAllowedForTesting }
+    }
+
+    /// The attempt that waited for its list is left, and the move's list lets
+    /// delivery go.
+    func testAMoveWhileTheListIsAwaitedStartsAnotherAttempt() async throws {
         let session = try await open()
         model.connectivity.setInterfaceForTesting("pdp_ip0")
-        await model.refreshList()
         model.backgrounded()
         _ = await session.outbox.enqueue(text: "queued")
         server.forget()
-        server.eventsFail = true
         server.holdsList = true
-        func lists() -> Int { server.log.filter { $0 == "GET /api/product-conversations" }.count }
         model.foregrounded()
-        await eventually("a failed attempt") { self.server.count("/events") == 1 && lists() == 1 }
-        server.eventsFail = false
-        server.answersEvents = true
-        await eventually("open, and waiting") { self.server.count("/events") == 2 }
-        await settle()
-        // Not the requests: a list that is started over at once never sends one.
-        let starts = model.aggregateReconciliationStartsForTesting
+        await eventually("waiting") { self.server.count("/events") == 1 }
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("the move's list", within: 20) { lists() == 2 }
+        await eventually("the move's attempt", within: 20) { self.server.count("/events") == 2 }
         await settle()
-        XCTAssertEqual(model.aggregateReconciliationStartsForTesting, starts + 1)
-        XCTAssertEqual(lists(), 2, "\(server.timeline)")
+        XCTAssertEqual(server.count("/chat"), 0, "\(server.timeline)")
         server.holdsList = false
-        await eventually("sent, by that list") { self.server.count("/chat") > 0 }
-        XCTAssertEqual(lists(), 2, "\(server.timeline)")
+        await eventually("sent") { self.server.count("/chat") > 0 }
     }
 
-    func testAReturnAndAMoveStartAListOver() async throws {
+    func testAReturnAndAMoveEachConnectTheListStreamAnew() async throws {
         _ = try await open()
         model.connectivity.setInterfaceForTesting("pdp_ip0")
         model.backgrounded()
         server.forget()
         server.holdsList = true
-        func lists() -> Int { server.log.filter { $0 == "GET /api/product-conversations" }.count }
         model.foregrounded()
-        await eventually("a list") { lists() == 1 }
+        await eventually("an attempt") { self.server.count("/events") == 1 }
         model.backgrounded()
         model.foregrounded()
-        await eventually("another after a return") { lists() == 2 }
+        await eventually("another after a return") { self.server.count("/events") == 2 }
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("another after a move", within: beforeIdle) { lists() == 3 }
+        await eventually("another after a move", within: beforeIdle) { self.server.count("/events") == 3 }
     }
 
     /// The system can report a path without naming an interface.
@@ -266,13 +294,12 @@ final class ForegroundReconnectTests: XCTestCase {
         _ = await session.flushSnapshotPersistence()
         await eventually("drained") { !session.isDrainingForTesting }
         model.connectivity.setInterfaceForTesting("pdp_ip0")
-        server.answersEvents = true
         server.holdsList = true
         server.forget()
         // Waiting when the move comes, and added after it.
         _ = await session.outbox.enqueue(text: "waiting")
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("list", within: beforeIdle) { self.server.log.contains("GET /api/product-conversations") }
+        await eventually("list stream", within: beforeIdle) { self.server.count("/events") > 0 }
         _ = await session.outbox.enqueue(text: "held")
         session.drainOutbox()
         await settle(1)
@@ -280,6 +307,21 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertEqual(session.outbox.entries.map(\.attemptCount), [0, 0])
         server.holdsList = false
         await eventually("sent") { self.server.count("/chat") > 0 }
+    }
+
+    /// A move suspends delivery in the same callback that reports it, before any task
+    /// runs: an observer added after the app model and the session finds it suspended.
+    func testAMoveSuspendsDeliveryAtOnce() async throws {
+        let session = try await open()
+        _ = await session.flushSnapshotPersistence()
+        await eventually("delivery allowed") { session.isDeliveryAllowedForTesting }
+        model.connectivity.setInterfaceForTesting("pdp_ip0")
+        var allowedAtTheMove: Bool?
+        let token = model.connectivity.addRestoreObserver { allowedAtTheMove = session.isDeliveryAllowedForTesting }
+        defer { model.connectivity.removeRestoreObserver(token) }
+        model.connectivity.setInterfaceForTesting("en0")
+        await eventually("moved") { allowedAtTheMove != nil }
+        XCTAssertEqual(allowedAtTheMove, false)
     }
 
     /// The stream is accepted and never answered.
@@ -374,10 +416,15 @@ private final class StreamServer: @unchecked Sendable {
     private let started = Date()
     private var storedHoldsList = false
     private var heldLists: [NWConnection] = []
+    private var listStreams: [NWConnection] = []
+    private var title = "X"
+    private var storedHoldsHTTPList = false
+    private var heldReads: [(NWConnection, String)] = []
     private var storedStalls = 0
     private var storedDelay = 0.0
     private var storedEventsFail = false
-    private var storedAnswersEvents = false
+    private var storedEventsCloseEmpty = false
+    private var storedEventsFailStatus = "503 Service Unavailable"
     private var storedListStatus = "200 OK"
 
     var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
@@ -395,14 +442,19 @@ private final class StreamServer: @unchecked Sendable {
         set { lock.withLock { storedStalls = newValue } }
     }
 
-    var answersEvents: Bool {
-        get { lock.withLock { storedAnswersEvents } }
-        set { lock.withLock { storedAnswersEvents = newValue } }
-    }
-
     var eventsFail: Bool {
         get { lock.withLock { storedEventsFail } }
         set { lock.withLock { storedEventsFail = newValue } }
+    }
+
+    var eventsFailStatus: String {
+        get { lock.withLock { storedEventsFailStatus } }
+        set { lock.withLock { storedEventsFailStatus = newValue } }
+    }
+
+    var eventsCloseEmpty: Bool {
+        get { lock.withLock { storedEventsCloseEmpty } }
+        set { lock.withLock { storedEventsCloseEmpty = newValue } }
     }
 
     var snapshotDelay: Double {
@@ -423,11 +475,34 @@ private final class StreamServer: @unchecked Sendable {
                 defer { if !newValue { heldLists = [] } }
                 return newValue ? [] : heldLists
             }
-            for connection in held { answer(connection, list) }
+            for connection in held { openListStream(connection) }
         }
     }
 
-    private init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    /// Renames the conversation, and sends the list again on each open list stream.
+    func push(sequence: Int, title: String) {
+        let streams = lock.withLock {
+            self.title = title
+            return listStreams
+        }
+        for connection in streams { send(connection, snapshot(sequence: sequence, title: title)) }
+    }
+
+    /// Holds the answers to `GET /api/product-conversations`, each with the list as
+    /// it was when asked for.
+    var holdsHTTPList: Bool {
+        get { lock.withLock { storedHoldsHTTPList } }
+        set {
+            let held: [(NWConnection, String)] = lock.withLock {
+                storedHoldsHTTPList = newValue
+                defer { if !newValue { heldReads = [] } }
+                return newValue ? [] : heldReads
+            }
+            for (connection, body) in held { answer(connection, body) }
+        }
+    }
+
+    private init() throws { listener = try loopbackListener() }
 
     static func start() async throws -> StreamServer {
         let server = try StreamServer()
@@ -465,8 +540,20 @@ private final class StreamServer: @unchecked Sendable {
         }
     }
 
-    private var list: String {
-        #"{"product_conversations":[{"product_conversation_id":"product-X","canonical_route":"/product-conversations/product-X","canonical_root":{"transcript_row_id":"X","slug":null,"title":"X"},"latest_transcript_row_id":"X","updated_at":"2026-01-01T00:00:00Z","lifecycle":{"state":"open","close_action":{"availability":"available"}},"presentation":{"kind":"state","display_name":"X","presentation_mode":"idle"},"read_state":{"state":"read"},"cached_pr":null}],"coordinator":null}"#
+    private func list(title: String) -> String {
+        #"{"product_conversations":[{"product_conversation_id":"product-X","canonical_route":"/product-conversations/product-X","canonical_root":{"transcript_row_id":"X","slug":null,"title":"\#(title)"},"latest_transcript_row_id":"X","updated_at":"2026-01-01T00:00:00Z","lifecycle":{"state":"open","close_action":{"availability":"available"}},"presentation":{"kind":"state","display_name":"X","presentation_mode":"idle"},"read_state":{"state":"read"},"cached_pr":null}],"coordinator":null}"#
+    }
+
+    private func snapshot(sequence: Int, title: String) -> String {
+        "event: product_conversations_snapshot\ndata: {\"sequence_id\":\(sequence),\"list\":\(list(title: title))}\n\n"
+    }
+
+    private func openListStream(_ connection: NWConnection) {
+        let title = lock.withLock {
+            listStreams.append(connection)
+            return self.title
+        }
+        send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + snapshot(sequence: 1, title: title))
     }
 
     private func route(_ connection: NWConnection, _ request: String) {
@@ -475,9 +562,17 @@ private final class StreamServer: @unchecked Sendable {
             storedTimes.append(Date().timeIntervalSince(started))
         }
         if request.hasSuffix("/api/product-conversations/events") {
-            if eventsFail { return answer(connection, "{}", "503 Service Unavailable") }
-            // Open, and silent unless asked.
-            send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + (answersEvents ? "event: ping\ndata: {}\n\n" : ""))
+            if eventsFail { return answer(connection, "{}", eventsFailStatus) }
+            if eventsCloseEmpty {
+                return send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: open\n\n") {
+                    connection.cancel()
+                }
+            }
+            let held: Bool = lock.withLock {
+                if storedHoldsList { heldLists.append(connection) }
+                return storedHoldsList
+            }
+            if !held { openListStream(connection) }
         } else if request.hasSuffix("/stream") {
             let stalls: Bool = lock.withLock {
                 defer { storedStalls = max(0, storedStalls - 1) }
@@ -488,11 +583,12 @@ private final class StreamServer: @unchecked Sendable {
             let delay = snapshotDelay
             queue.asyncAfter(deadline: .now() + delay) { self.send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: init\ndata: \(start)\n\n") }
         } else if request == "GET /api/product-conversations" {
-            let status: String = lock.withLock {
-                if storedHoldsList { heldLists.append(connection) }
-                return storedHoldsList ? "" : storedListStatus
+            let (body, held): (String, Bool) = lock.withLock {
+                let body = list(title: title)
+                if storedHoldsHTTPList { heldReads.append((connection, body)) }
+                return (body, storedHoldsHTTPList)
             }
-            if !status.isEmpty { answer(connection, list, status) }
+            if !held { answer(connection, body, listStatus) }
         } else if request.hasSuffix("/chat") {
             answer(connection, #"{"queued":true}"#)
         } else {
@@ -509,4 +605,12 @@ private final class StreamServer: @unchecked Sendable {
     private func send(_ connection: NWConnection, _ text: String, then: @escaping @Sendable () -> Void = {}) {
         connection.send(content: Data(text.utf8), completion: .contentProcessed { _ in then() })
     }
+}
+
+/// A listener on 127.0.0.1, where the test's client connects: a port free there, so
+/// that a listener left from an earlier test on another address family cannot answer.
+private func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    return try NWListener(using: parameters)
 }

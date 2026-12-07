@@ -17,44 +17,10 @@ use std::{
     ffi::CString,
     os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
-/// Server-wide additions to every PTY child's environment, installed once at
-/// startup via [`set_pty_env_injection`]. Kept process-global (rather than
-/// threaded through `spawn_pty`) so it sits alongside `build_env`'s existing
-/// reads of ambient process state (`PATH`, `USER`, `runtime_env`), which is
-/// where the rest of the child env already comes from.
-#[derive(Debug, Clone, Default)]
-pub struct PtyEnvInjection {
-    /// Directory prepended to the child `PATH` — holds the `phx` shim so it is
-    /// guaranteed on `PATH` in every terminal session.
-    pub path_prefix: Option<PathBuf>,
-    /// Extra vars merged into the child env (e.g. `PHOENIX_API_URL` and the
-    /// scoped suggest capability token). These are deliberate, narrowly-scoped
-    /// additions — not the secret-leaking server-env inheritance `build_env`
-    /// otherwise forbids.
-    pub extra: Vec<(String, String)>,
-}
-
-static ENV_INJECTION: OnceLock<PtyEnvInjection> = OnceLock::new();
-
 pub(crate) const TERMINAL_LAUNCH_UUID_ENV_VAR: &str = "PHOENIX_TERMINAL_LAUNCH_UUID";
-
-/// Install the server-wide PTY env injection. First call wins; later calls are
-/// ignored (startup runs once).
-pub fn set_pty_env_injection(injection: PtyEnvInjection) {
-    let _ = ENV_INJECTION.set(injection);
-}
-
-/// The directory holding the `phx` shim, when an injection is installed. The
-/// tmux companion-refresh path needs it to prepend `phx` to a reused server's
-/// new panes via `default-command` (a `set-environment -g PATH` is silently
-/// ignored by tmux for new panes; `default-command` is honored).
-#[must_use]
-pub fn phx_bin_dir() -> Option<PathBuf> {
-    ENV_INJECTION.get().and_then(|i| i.path_prefix.clone())
-}
 
 /// What the PTY child should exec into.
 ///
@@ -380,11 +346,8 @@ pub fn set_winsize_raw(fd: RawFd, dims: Dims) -> Result<(), String> {
 
 /// Construct an explicit environment for the shell (REQ-TERM-002).
 ///
-/// Never blindly inherits the API server's environment — prevents secret
-/// leakage. Beyond the fixed base it adds the enumerated `PtyEnvInjection` and a
-/// fixed allowlist of safe interactive session vars copied from the server
-/// process ([`PTY_ENV_ALLOWLIST`]). Secret-bearing vars (LLM API keys, gateway
-/// config, `PHOENIX_*`) are never on that list.
+/// Combines the fixed base environment with safe interactive session variables
+/// from [`PTY_ENV_ALLOWLIST`].
 pub(crate) fn build_env(shell_path: &str, launch_uuid: &str) -> Vec<(String, String)> {
     let home = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()
         .home()
@@ -393,16 +356,9 @@ pub(crate) fn build_env(shell_path: &str, launch_uuid: &str) -> Vec<(String, Str
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "user".to_owned());
-    let mut path = std::env::var("PATH").unwrap_or_else(|_| {
+    let path = std::env::var("PATH").unwrap_or_else(|_| {
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
     });
-
-    let injection = ENV_INJECTION.get();
-    if let Some(prefix) = injection.and_then(|i| i.path_prefix.as_ref()) {
-        // Prepend so the Phoenix-managed `phx` shadows any same-named binary
-        // already on PATH (the "guaranteed available" contract).
-        path = format!("{}:{path}", prefix.display());
-    }
 
     let mut env = vec![
         ("TERM".into(), "xterm-256color".into()),
@@ -423,10 +379,6 @@ pub(crate) fn build_env(shell_path: &str, launch_uuid: &str) -> Vec<(String, Str
         ("TERM_PROGRAM".into(), "phoenix-ide".into()),
         (TERMINAL_LAUNCH_UUID_ENV_VAR.into(), launch_uuid.to_owned()),
     ];
-
-    if let Some(inj) = injection {
-        env.extend(inj.extra.iter().cloned());
-    }
 
     // A fixed allowlist of safe interactive session vars, copied from the server
     // process when present. These let a user's shell reach ssh-agent, the right

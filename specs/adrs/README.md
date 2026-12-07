@@ -77,7 +77,16 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [351](351_ios-queue-latch-stays-view-state.md) | The iOS queue latch stays view state, outside the follow state | Accepted | REQ-IOS-028 |
 | [352](352_federation-threat-model-hardening.md) | Federation requires an owner password, bundles define the peer, and peer-facing output is narrowed | Accepted; partially supersedes 092 | REQ-AUTH-001/009/010, REQ-RQD-002/004/006/011, REQ-FED-028 |
 | [353](353_child-transcripts-can-hold-several-bounded-runs.md) | Child transcripts can hold several bounded runs | Accepted | REQ-SA-003/004/010/012, REQ-BED-008/026 |
-| [354](354_child-access-follows-the-delegating-conversation.md) | Child access follows the delegating conversation | Accepted | REQ-SA-012, REQ-BED-030, REQ-PROJ-WS-001, REQ-GR-007 |
+| [354](354_retire-terminal-command-suggestion.md) | Retire terminal command suggestion | Accepted | REQ-CSUG-001–008, REQ-API-013, REQ-AUTH-006/009/011, REQ-TERM-002, REQ-TPANEL-009/010, REQ-TMUX-015 |
+| [355](355_the-wake-badge-follows-reminder-acceptance.md) | The wake badge follows reminder acceptance | Accepted | REQ-REM-008, REQ-CONV-007 |
+| [356](356_ember-keeps-one-compact-status-row.md) | Ember keeps one compact status row | Accepted; partially supersedes ADR-355 | REQ-REM-008, REQ-CONV-007 |
+| [357](357_compact-status-labels-use-a-width-budget.md) | Compact status labels use a width budget | Accepted | REQ-CONV-007, REQ-WPV-003/005/007, REQ-REM-008 |
+| [358](358_list-stream-sends-the-list-first.md) | The list stream sends the list first | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
+| [359](359_list-writes-go-through-one-path.md) | List writes go through one path | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
+| [360](360_list-rows-name-what-they-wait-for.md) | List rows name what they wait for | Accepted | REQ-API-035, REQ-CONV-001 |
+| [361](361_enforce-owner-browser-origin.md) | Enforce the owner browser origin at admission | Accepted | REQ-AUTH-012 |
+| [362](362_model-access-plans-separate-catalog-access-and-routing.md) | Model access plans separate catalog, access, and routing | Accepted | REQ-LLM-015, REQ-LLM-016, REQ-LLM-017, REQ-LLM-018, REQ-AG-012 |
+| [364](364_child-access-follows-the-delegating-conversation.md) | Child access follows the delegating conversation | Accepted | REQ-SA-012, REQ-BED-030, REQ-PROJ-WS-001, REQ-GR-007 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -530,3 +539,13 @@ Goal admission requires explicit automatic continuation without locking existing
 Exact installed predecessor retention with same-transaction verified database recovery evidence is governed by [281](281_retain-exact-installed-predecessor-for-manual-recovery.md), implementing REQ-LDD-034 and REQ-COMP-023.
 
 iOS does not delete local data on a not-found response: [346](346_ios-does-not-delete-on-a-not-found-response.md), implementing REQ-IOS-005.
+
+The product-conversation list stream sends the list as its first event, after subscribing: [358](358_list-stream-sends-the-list-first.md), implementing REQ-API-035, REQ-IOS-005 and REQ-CONV-001.
+
+Every write to a table the product-conversation list is read from runs through `phoenix_db::list_write`, enforced by an ast-grep rule, so the list stream re-sends the list when it changes: [359](359_list-writes-go-through-one-path.md), implementing REQ-API-035.
+
+Each product-conversation list row names what its latest transcript row waits on the user for, so a switch between kinds of waiting changes the list: [360](360_list-rows-name-what-they-wait-for.md), implementing REQ-API-035.
+
+A model's catalog entry, the access plans that reach it, and the routing order between them are separate layers; each conversation pins one access plan, legacy `[llm]` setups synthesize byte-identical plans, and listings filter what is offered but never what a pinned route executes: [362](362_model-access-plans-separate-catalog-access-and-routing.md), implementing REQ-LLM-015 through REQ-LLM-018.
+
+The instance-owned Coordinator home supplies one bounded live workflow playbook, independent of saved Authority and historical files: [363](363_coordinator-home-playbook-is-live-workflow-guidance.md), implementing REQ-GR-017.

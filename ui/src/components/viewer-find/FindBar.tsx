@@ -25,7 +25,6 @@ export function FindBar({
   focusVersion = 0,
 }: FindBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const labelId = useId();
   const statusId = useId();
 
   useEffect(() => {
@@ -37,9 +36,8 @@ export function FindBar({
   const statusText = matchCount === 0 ? '0 results' : `${activeIndex + 1} of ${matchCount}`;
 
   return (
-    <div className="viewer-find-bar" role="search" aria-labelledby={labelId}>
-      <label id={labelId} className="viewer-find-bar__field">
-        <span className="sr-only">Find in viewer</span>
+    <div className="viewer-find-bar" role="search" aria-label="Find in viewer">
+      <div className="viewer-find-bar__field">
         <input
           ref={inputRef}
           type="text"
@@ -62,21 +60,24 @@ export function FindBar({
           }}
           aria-describedby={statusId}
           aria-label="Find in viewer"
+          placeholder="Find in viewer"
           spellCheck={false}
         />
-      </label>
-      <div id={statusId} className="viewer-find-bar__status" aria-live="polite">
-        {statusText}
+        <div id={statusId} className="viewer-find-bar__status" aria-live="polite">
+          {statusText}
+        </div>
       </div>
-      <button type="button" className="viewer-find-bar__button" onClick={onPrevious} disabled={matchCount === 0}>
-        Previous
-      </button>
-      <button type="button" className="viewer-find-bar__button" onClick={onNext} disabled={matchCount === 0}>
-        Next
-      </button>
-      <button type="button" className="viewer-find-bar__button" onClick={onClose}>
-        Close
-      </button>
+      <div className="viewer-find-bar__actions">
+        <button type="button" className="viewer-find-bar__button" onClick={onPrevious} disabled={matchCount === 0}>
+          Previous
+        </button>
+        <button type="button" className="viewer-find-bar__button" onClick={onNext} disabled={matchCount === 0}>
+          Next
+        </button>
+        <button type="button" className="viewer-find-bar__button" onClick={onClose}>
+          Close
+        </button>
+      </div>
     </div>
   );
 }

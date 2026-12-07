@@ -1,0 +1,1 @@
+Plan model listings (REQ-LLM-017) are in-memory only, so every restart starts Pending and advertises all statically eligible routes until the first refresh. Consider persisting the last good listing per plan so restarts keep filtering.

@@ -191,16 +191,6 @@ final class AppModelProductConversationTests: XCTestCase {
         XCTAssertNil(evidence)
     }
 
-    func testAPIRebuildRestartsAggregateReconciliationAfterPermanentFailure() {
-        let model = AppModel()
-        model.cancelAggregateReconciliationForTesting()
-        XCTAssertNil(model.aggregateReconciliationId)
-
-        model.rebuildAPIForTesting()
-
-        XCTAssertNotNil(model.aggregateReconciliationId)
-    }
-
     func testInstallAPIForTestingInvalidatesInheritedAPIWorkBeforeReplacement() {
         let originalURL = UserDefaults.standard.string(forKey: "phoenix.serverURL")
         UserDefaults.standard.set("http://127.0.0.1:2", forKey: "phoenix.serverURL")
@@ -214,13 +204,16 @@ final class AppModelProductConversationTests: XCTestCase {
         let model = AppModel()
         let inheritedGeneration = model.apiGenerationForTesting
         XCTAssertTrue(model.aggregateEventStreamOwnedForTesting)
-        XCTAssertNotNil(model.aggregateReconciliationId)
 
         model.installAPIForTesting()
 
         XCTAssertGreaterThan(model.apiGenerationForTesting, inheritedGeneration)
         XCTAssertFalse(model.aggregateEventStreamOwnedForTesting)
         XCTAssertNil(model.aggregateReconciliationId)
+
+        model.rebuildAPIForTesting()
+
+        XCTAssertTrue(model.aggregateEventStreamOwnedForTesting)
     }
 
     func testConnectivityRestoreDefersReconciliationUntilStreamIsOpen() {
@@ -283,44 +276,6 @@ final class AppModelProductConversationTests: XCTestCase {
         let applied = await task.value
         XCTAssertFalse(applied)
         XCTAssertTrue(model.listStore.conversations.isEmpty)
-    }
-
-    func testAggregateReconciliationRetriesTransientFailureAndApplyLoss() async {
-        var attempts = 0
-        var waits = 0
-        let expected = [conversation(id: "ordinary", aggregateId: "pc-ordinary")]
-
-        let result = await AppModel.fetchApplicableAggregateList(
-            attempt: {
-                attempts += 1
-                if attempts == 1 {
-                    throw APIError.transport(underlying: URLError(.networkConnectionLost))
-                }
-                return attempts == 2 ? nil : expected
-            },
-            canContinue: { true },
-            waitBeforeRetry: { waits += 1 })
-
-        XCTAssertEqual(result, expected)
-        XCTAssertEqual(attempts, 3)
-        XCTAssertEqual(waits, 2)
-    }
-
-    func testAggregateReconciliationCancellationStopsRetryLifecycle() async {
-        let task = Task {
-            await AppModel.fetchApplicableAggregateList(
-                attempt: { nil },
-                canContinue: { true },
-                waitBeforeRetry: {
-                    while !Task.isCancelled { await Task.yield() }
-                    throw CancellationError()
-                })
-        }
-
-        task.cancel()
-
-        let result = await task.value
-        XCTAssertNil(result)
     }
 
     func testRemovedAggregateProjectionIgnoresCoordinatorAndKeepsAuthoritativeOrdinaryRows() {

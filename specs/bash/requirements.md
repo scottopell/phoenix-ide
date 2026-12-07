@@ -719,6 +719,12 @@ default-fill behaviour on the *current* schema:
   `lines=200` (the request default) returns the actual tail. The drop
   SHALL emit a `tracing::debug!` line.
 
+For WorkScope-targeted Coordinator Bash, THE SYSTEM SHALL advertise a
+closed `request` envelope with a closed variant for each `op`. The
+`run` variant SHALL require `cmd` and `work_scope_id`. The handle
+variants SHALL require `handle` and exclude the run target. Optional
+arguments SHALL be nullable in the published schema.
+
 THE SYSTEM SHALL include the conversation's working directory in the tool
 description, as the prior revision did. The description SHALL lead with a
 compact cookbook block (foreground / background / inspect / wait) so the

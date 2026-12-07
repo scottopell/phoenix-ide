@@ -581,46 +581,347 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(finished.frame.minY, top, accuracy: 2, "in its place: nothing moved")
     }
 
-    /// A message that does not end the reply lands above it. A reader inside the reply
-    /// should not be moved; today the reply moves down by that row on some machines.
+    /// A finger held still at the tail while the reply grows is not reading: let go,
+    /// the reply is followed again as it grows.
+    func testAFingerHeldAtTheTailKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        XCTAssertLessThan(abs(atTail), 80, "followed")
+        // A short push past the end, then held while the reply grows by several lines.
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -20)),
+                   withVelocity: .slow, thenHoldForDuration: 3)
+        // Looked at until it is followed, not once: a hosted runner can be slow to show
+        // the next growth. A reader would never come back to the tail, as the reply keeps
+        // growing away from it.
+        let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
+        if !followed { attachScreenshot(named: "held-finger-not-followed") }
+        XCTAssertTrue(followed, "followed again as it grows: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
+        XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
+    /// Whether `condition` holds within `seconds`, looked at every quarter second.
+    private func eventually(within seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        } while Date() < deadline
+        return condition()
+    }
+
+    /// The keyboard coming up while the reply is followed keeps its end in view.
+    func testTheKeyboardComingUpKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        XCTAssertLessThan(abs(atTail), 80, "followed")
+        element("fixture.follow.field").tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
+        if !followed { attachScreenshot(named: "keyboard-not-followed") }
+        XCTAssertTrue(followed, "followed above the keyboard: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
+        XCTAssertFalse(element("transcript.newMessages").exists)
+    }
+
+    /// The keyboard going away keeps the reply followed. (A drag into the keyboard
+    /// puts it away on a device; XCUITest's drags do not, so Return closes it here, and
+    /// TranscriptFollowTests checks the transcript dismisses it interactively.)
+    func testTheKeyboardGoingAwayKeepsFollowing() {
+        launchFixture(.follow, ["-fixture-follow-timer"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let atTail = transcript.frame.maxY - reply.frame.maxY
+        let field = element("fixture.follow.field")
+        field.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 })
+        field.typeText("\n")
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "put away")
+        let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
+        if !followed { attachScreenshot(named: "not-followed-after-keyboard") }
+        XCTAssertTrue(followed, "still followed: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
+    }
+
+    /// With a queue taller than half the view, the reply's end is followed above it. A
+    /// reader who drags down into the queue reads it, and is not pulled back. (The queue
+    /// itself drifts down as the reply grows above it: tasks/42014.)
+    func testDraggingIntoATallQueueReadsIt() {
+        launchFixture(.follow, ["-fixture-follow-queue"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let grow = element("fixture.follow.grow")
+        let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
+        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        // Opened at the queue's end: back to the reply's end, which is then followed.
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        // The reply's frame is estimated until it is drawn: aim again until its end is
+        // near the edge, where letting go follows it.
+        for _ in 0..<4 {
+            let distance = transcript.frame.maxY - reply.frame.maxY - 40
+            guard abs(distance) > 30 else { break }
+            dragBack(transcript, by: distance)
+        }
+        for _ in 0..<3 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "the reply's end is followed")
+        dragBack(transcript, by: -250)
+        XCTAssertTrue(queued.allElementsBoundByIndex.contains { $0.isHittable }, "the queue is on screen")
+        for _ in 0..<2 {
+            grow.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        // Not pulled back: the reply's end stays well above the edge, the queue below it.
+        XCTAssertGreaterThan(transcript.frame.maxY - reply.frame.maxY, 150, "not pulled back to the reply")
+        // Reading, not following: what arrives is offered, not shown.
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
+    }
+
+    /// Opened at the end of a queue taller than half the view, the reply's end above the
+    /// view: a short drag up inside the queue reads it, and is not taken to the reply.
+    func testAShortDragInsideATallQueueStaysThere() {
+        launchFixture(.follow, ["-fixture-follow-queue", "24"])
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
+        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertFalse(reply.exists && reply.isHittable, "the reply's end is above the view")
+        dragBack(transcript, by: 150)
+        let read = queued.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "still in the queue")
+        let name = read?.label ?? ""
+        let place = read?.frame.minY ?? 0
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let again = queued.matching(NSPredicate(format: "label == %@", name)).firstMatch
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "left where it was let go")
+        XCTAssertFalse(reply.exists && reply.isHittable, "not taken to the reply")
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
+    }
+
+    /// A message that does not end the reply lands above it. A reader inside the reply,
+    /// its start above the view, should not be moved; today the reply moves.
     func testASteerAboveTheReplyLeavesTheReaderInPlace() {
         launchFixture(.follow)
         XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
         let transcript = app.scrollViews.firstMatch
         let grow = element("fixture.follow.grow")
-        for _ in 0..<8 {
+        // Taller than the view, so that the reader can be inside it.
+        for _ in 0..<25 {
             grow.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }
-        _ = readUp(transcript, by: 150)
-        let text = app.descendants(matching: .any).matching(
-            NSPredicate(format: "value BEGINSWITH 'The reply starts here.'")).firstMatch
-        XCTAssertTrue(text.exists, "the reply is on screen")
-        let top = text.frame.minY
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        dragBack(transcript, by: 150)
+        let reply = app.descendants(matching: .any).matching(NSPredicate(
+            format: "value BEGINSWITH 'The reply starts here.' OR label BEGINSWITH 'The reply starts here.'")).firstMatch
+        XCTAssertTrue(reply.exists, "the reply is drawn")
+        XCTAssertLessThan(reply.frame.minY, transcript.frame.minY, "the reader is inside the reply: its start is above the view")
+        let top = reply.frame.minY
         element("fixture.follow.steer").tap()
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
-        // Not strict: SwiftUI compensates on some machines.
-        let options = XCTExpectedFailure.Options()
-        options.isStrict = false
-        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
-            XCTAssertEqual(text.frame.minY, top, accuracy: 2, "the reply did not move")
-        }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "the reply did not move: \(reply.frame.minY - top)")
+    }
+
+    /// REQ-IOS-028: a message that arrives during a reply is drawn below it, and once the
+    /// reply ends, in sequence order: above the reply's message.
+    func testAMessageThatArrivesDuringAReplyIsBelowItUntilItEnds() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        element("fixture.follow.grow").tap()
+        element("fixture.follow.steer").tap()
+        let steer = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS 'Steered' OR value CONTAINS 'Steered'")).firstMatch
+        let streaming = element("message.streaming")
+        XCTAssertTrue(steer.waitForExistence(timeout: 5))
+        XCTAssertTrue(streaming.exists)
+        XCTAssertGreaterThan(steer.frame.minY, streaming.frame.minY, "below the reply while it streams")
+        element("fixture.follow.arrive").tap()
+        let arrived = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label BEGINSWITH 'Arrived' OR value BEGINSWITH 'Arrived'")).firstMatch
+        XCTAssertTrue(arrived.waitForExistence(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertLessThan(steer.frame.minY, arrived.frame.minY, "above the reply once it ended, in sequence order")
+    }
+
+    /// Drags the transcript back, slowly.
+    private func dragBack(_ transcript: XCUIElement, by distance: CGFloat) {
+        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
     }
 
     /// Drags the transcript back, slowly, and returns a message then on screen.
     private func readUp(
         _ transcript: XCUIElement, by distance: CGFloat = 250
     ) -> (element: () -> XCUIElement, place: CGFloat) {
-        let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
-        from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
-                   withVelocity: .slow, thenHoldForDuration: 0.3)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        dragBack(transcript, by: distance)
         let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
         let read = messages.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "a message is on screen")
         let name = read?.value as? String ?? ""
         let element = { self.app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch }
         return (element, read?.frame.minY ?? 0)
+    }
+
+    /// REQ-IOS-025: Add note in the edit menu on agent text, and the dock it opens
+    /// above the composer, empty and then with a note and the keyboard up, in each
+    /// appearance. The screenshots are for review.
+    func testAddingANoteFromAgentText() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let paragraph = app.descendants(matching: .any).matching(
+                NSPredicate(format: "value BEGINSWITH 'Ship the release'")).firstMatch
+            XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+            paragraph.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.25)).press(forDuration: 1)
+            let addNote = app.menuItems["Add note"]
+            XCTAssertTrue(addNote.waitForExistence(timeout: 5))
+            attachScreenshot(named: "notes-\(name)-1-menu")
+
+            addNote.tap()
+            let dock = element("noteDock")
+            XCTAssertTrue(dock.waitForExistence(timeout: 5))
+            XCTAssertFalse(element("noteDock.add").isEnabled, "nothing to add yet")
+            attachScreenshot(named: "notes-\(name)-2-dock-empty")
+
+            let field = element("noteDock.note")
+            field.tap()
+            field.typeText("Friday is a holiday here; Monday instead?")
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            attachScreenshot(named: "notes-\(name)-3-dock-keyboard")
+            XCTAssertTrue(element("noteDock.add").isEnabled)
+
+            element("noteDock.add").tap()
+            XCTAssertTrue(dock.waitForNonExistence(timeout: 5))
+        }
+    }
+
+    /// REQ-IOS-025: annotated passages are highlighted, with their numbers after them,
+    /// in each appearance. The screenshots are for review.
+    func testAnnotatedPassagesShowTheirNumbers() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, ["-fixture-notes-marked"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let paragraph = app.descendants(matching: .any).matching(
+                NSPredicate(format: "value BEGINSWITH 'Ship the release'")).firstMatch
+            XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+            attachScreenshot(named: "marks-\(name)")
+        }
+    }
+
+    /// REQ-IOS-025: the note dock on a short and a long passage, empty and with a note
+    /// typed, in each appearance. The screenshots are for review.
+    func testTheDockOnShortAndLongPassages() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            for quote in ["short", "long"] {
+                app.terminate()
+                launchFixture(.notes, ["-fixture-notes-dock", quote], dark: dark)
+                XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+                XCTAssertTrue(element("noteDock").waitForExistence(timeout: 5))
+                XCTAssertFalse(element("noteDock.add").isEnabled, "nothing to add yet")
+                attachScreenshot(named: "dock-\(name)-\(quote)-1-empty")
+                let field = element("noteDock.note")
+                field.tap()
+                field.typeText("Friday is a holiday here; could we ship on Monday instead?")
+                XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+                XCTAssertTrue(element("noteDock.add").isEnabled)
+                attachScreenshot(named: "dock-\(name)-\(quote)-2-keyboard")
+            }
+        }
+    }
+
+    /// REQ-IOS-025: the chip opens the notes; a removed row stays as a placeholder that
+    /// a repeated tap does nothing to; a note opens with its note editable; a jump to a
+    /// passage that is gone keeps the sheet open, and one that is here closes it.
+    func testTheNotesSheet() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, ["-fixture-notes-marked", "-fixture-notes-missing"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let chip = element("annotations.chip")
+            XCTAssertTrue(chip.waitForExistence(timeout: 5))
+            XCTAssertTrue(chip.label.contains("4 notes"), chip.label)
+            XCTAssertGreaterThanOrEqual(chip.frame.height, 44)
+            attachScreenshot(named: "sheet-\(name)-1-chip")
+
+            chip.tap()
+            XCTAssertTrue(element("annotations.done").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.open.1").waitForExistence(timeout: 5))
+            attachScreenshot(named: "sheet-\(name)-2-list")
+
+            let remove = element("annotations.remove.2")
+            XCTAssertTrue(remove.exists)
+            XCTAssertGreaterThanOrEqual(min(remove.frame.width, remove.frame.height), 44)
+            // Where the button was, not the button: a repeated tap lands on what replaced it.
+            let point = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: remove.frame.midX, dy: remove.frame.midY))
+            let below = element("annotations.open.3").frame
+            point.tap()
+            XCTAssertTrue(element("annotations.placeholder.2").waitForExistence(timeout: 5))
+            XCTAssertEqual(element("annotations.open.3").frame.minY, below.minY, accuracy: 0.5, "the rows below stay in place")
+            point.tap()
+            XCTAssertTrue(element("annotations.open.1").exists && element("annotations.open.3").exists, "a repeated tap removes nothing")
+            attachScreenshot(named: "sheet-\(name)-3-removed")
+
+            element("annotations.open.1").tap()
+            let note = element("annotation.note")
+            XCTAssertTrue(note.waitForExistence(timeout: 5))
+            note.tap()
+            note.typeText(" Check the tag.")
+            attachScreenshot(named: "sheet-\(name)-4-open")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(element("annotations.open.1").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.open.1").label.contains("Check the tag."))
+
+            element("annotations.jump.4").tap()
+            XCTAssertTrue(app.staticTexts["This passage is no longer in the conversation."].waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.done").exists, "the sheet stays open")
+            attachScreenshot(named: "sheet-\(name)-5-unavailable")
+
+            element("annotations.jump.3").tap()
+            XCTAssertTrue(element("annotations.done").waitForNonExistence(timeout: 5), "the sheet closes")
+            XCTAssertTrue(chip.label.contains("3 notes"), chip.label)
+            attachScreenshot(named: "sheet-\(name)-6-jumped")
+        }
+    }
+
+    /// A jump to a passage inside a collapsed disclosure opens it and shows the passage.
+    func testAJumpIntoACollapsedDisclosureShowsThePassage() {
+        launchFixture(.notes, ["-fixture-notes-disclosure"])
+        XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+        let hidden = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Keep the old build'")).firstMatch
+        XCTAssertFalse(hidden.exists, "collapsed")
+        element("annotations.chip").tap()
+        XCTAssertTrue(element("annotations.jump.1").waitForExistence(timeout: 5))
+        element("annotations.jump.1").tap()
+        XCTAssertTrue(element("annotations.done").waitForNonExistence(timeout: 5))
+        XCTAssertTrue(hidden.waitForExistence(timeout: 5))
+        XCTAssertTrue(hidden.isHittable, "in view")
+        attachScreenshot(named: "jump-into-disclosure")
     }
 
     private func launchFixture(
@@ -694,5 +995,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case list
         case markdown
         case follow
+        case notes
     }
 }

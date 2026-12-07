@@ -105,7 +105,7 @@ value SubAgentSpec {
     timeout: Duration             -- mandatory (REQ-SA-006)
     execution_authority: SubAgentExecutionAuthority
     model_id: String              -- available through selected connection
-    connection: String            -- logical configured backend slot
+    connection: String            -- access plan name
     reasoning_effort: String?     -- absent means model-native default
     max_turns: Integer            -- > 0
     agent_name: String?           -- named agent that produced this spec (see specs/agents/)

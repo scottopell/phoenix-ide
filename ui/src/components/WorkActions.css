@@ -264,7 +264,7 @@
   border-radius: 999px;
   padding: 0 5px;
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -350,54 +350,54 @@
   min-height: 44px;
   border-color: var(--accent-blue);
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
   font-size: 13px;
   font-weight: 600;
 }
 
 .mobile-pr-action--review,
 .mobile-pr-action--workspace {
-  border-color: rgb(96 165 250 / 22%);
-  background: rgb(59 130 246 / 5%);
-  color: #a9c8ed;
+  border-color: color-mix(in srgb, var(--accent-blue) 22%, transparent);
+  background: color-mix(in srgb, var(--accent-blue) 5%, transparent);
+  color: var(--accent-blue);
 }
 
 .mobile-pr-action--external {
-  border-color: rgb(167 139 250 / 28%);
-  background: rgb(139 92 246 / 7%);
-  color: #c4b5fd;
+  border-color: color-mix(in srgb, var(--accent-purple) 28%, transparent);
+  background: transparent;
+  color: var(--accent-purple);
 }
 
 .mobile-pr-action--automatic {
-  border-color: rgb(45 212 191 / 25%);
-  background: rgb(20 184 166 / 6%);
-  color: #8edbd2;
+  border-color: color-mix(in srgb, var(--accent-green) 25%, transparent);
+  background: transparent;
+  color: var(--accent-green);
 }
 
 .mobile-pr-action--cleanup {
   border-color: var(--border-color);
   background: var(--bg-tertiary);
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .mobile-pr-action--danger {
-  border-color: rgb(248 113 113 / 40%);
-  background: rgb(239 68 68 / 10%);
-  color: #fca5a5;
+  border-color: color-mix(in srgb, var(--accent-red) 40%, transparent);
+  background: color-mix(in srgb, var(--accent-red) 5%, transparent);
+  color: var(--accent-red);
 }
 
 .mobile-work-fallback-actions .mobile-pr-action--hero,
 .mobile-pr-actions-hero .mobile-pr-action--hero {
   border-color: var(--accent-blue);
   background: var(--accent-blue);
-  color: white;
+  color: var(--bg-primary);
 }
 
 .mobile-work-fallback-actions .mobile-pr-action--hero.mobile-pr-action--danger,
 .mobile-pr-actions-hero .mobile-pr-action--hero.mobile-pr-action--danger {
-  border-color: var(--error-color);
-  background: var(--error-color);
-  color: white;
+  border-color: var(--accent-red);
+  background: var(--accent-red);
+  color: var(--bg-primary);
 }
 
 .mobile-pr-actions-context {

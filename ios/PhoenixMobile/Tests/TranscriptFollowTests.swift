@@ -19,6 +19,9 @@ final class TranscriptFollowTests: XCTestCase {
         var height: CGFloat = 500
         /// Messages that arrived after the first 30.
         var arrived = 0
+        /// Messages that arrived after the reply started, without ending it.
+        var duringReply: [Message] = []
+        var startedAfter: Int64?
         init(_ text: String) { self.text = text }
     }
 
@@ -33,9 +36,10 @@ final class TranscriptFollowTests: XCTestCase {
         let session: ConversationSession?
         var body: some View {
             ConversationTranscriptView(
-                messages: messages + (0..<model.arrived).map { TranscriptFollowTests.message(30 + $0) },
+                messages: messages + (0..<model.arrived).map { TranscriptFollowTests.message(30 + $0) } + model.duringReply,
                 toolIndex: [:], streamingText: model.text,
-                streamingRequestId: "follow", outboxSession: session)
+                streamingRequestId: "follow", outboxSession: session,
+                streamStartSequence: model.startedAfter)
                 .frame(width: 390, height: model.height)
                 .frame(height: 600, alignment: .top)
         }
@@ -81,6 +85,12 @@ final class TranscriptFollowTests: XCTestCase {
             model.text += " more words that arrive, number \(index), and wrap onto another line"
             settle(0.25)
         }
+    }
+
+    /// A drag on the transcript into the keyboard puts it away, as Messages does.
+    func testTheTranscriptPutsTheKeyboardAwayInteractively() throws {
+        let view = try transcript(Model("Start."))
+        XCTAssertTrue([.interactive, .interactiveWithAccessory].contains(view.keyboardDismissMode), "\(view.keyboardDismissMode.rawValue)")
     }
 
     func testAtTheBottomItFollowsWhatArrives() throws {
@@ -297,6 +307,66 @@ final class TranscriptFollowTests: XCTestCase {
 
     /// The reply grows into the space below it, and then its end is kept in view. The
     /// queued messages are pushed down, and are not scrolled to.
+    /// A tall message that arrived during the reply is drawn below it and counted with
+    /// what is queued: the reply's end is followed, not the end of that message.
+    func testATallMessageBelowTheReplyIsCountedAsWhatFollowsIt() throws {
+        let model = Model("Start.")
+        model.startedAfter = 30
+        let view = try transcript(model)
+        XCTAssertLessThan(below(view), 1)
+        let long = String(repeating: "A long message from another device that wraps onto many lines. ", count: 40)
+        model.duringReply = [try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"during","sequence_id":31,"message_type":"user","content":{"text":"\#(long)"}}"#.utf8))]
+        settle()
+        grow(model, 4)
+        XCTAssertEqual(below(view), 0, accuracy: 25, "the reply's end, not the message's below it")
+    }
+
+    /// A short message that arrived during the reply stays in view below it as it grows,
+    /// as what is queued does.
+    func testAShortMessageBelowTheReplyStaysInViewAsItGrows() throws {
+        let model = Model("Start.")
+        model.startedAfter = 30
+        let view = try transcript(model)
+        model.duringReply = [try agentRow("during", 31, "Sent from another device.")]
+        settle()
+        grow(model, 6)
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let message = try XCTUnwrap(all(view).compactMap { $0 as? UITextView }.first { $0.window != nil && $0.text.hasPrefix("Sent from another") },
+                                    "drawn")
+        let frame = message.convert(message.bounds, to: view)
+        XCTAssertLessThanOrEqual(frame.maxY, view.bounds.maxY + 1, "in view below the reply: \(frame.maxY - view.bounds.maxY)")
+        XCTAssertLessThan(below(view), 0, "the reply's end above it")
+    }
+
+    private func agentRow(_ id: String, _ sequence: Int, _ text: String) throws -> Message {
+        // Drawn as an agent's text, which the test can find; for where rows go, any row does.
+        try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"\#(id)","sequence_id":\#(sequence),"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#.utf8))
+    }
+
+    /// The height of what arrived during a reply goes when the reply ends: the next
+    /// reply keeps a short message that arrives during it in view.
+    func testThePreviousReplysRowsDoNotMakeTheNextOneFollowItsEnd() throws {
+        let model = Model("Start.")
+        model.startedAfter = 30
+        let view = try transcript(model)
+        let long = String(repeating: "A long message from another device that wraps onto many lines. ", count: 40)
+        model.duringReply = [try agentRow("tall", 31, long)]
+        settle()
+        model.text = ""
+        settle()
+        model.text = "The first words of the next reply."
+        model.startedAfter = 31
+        settle()
+        model.duringReply.append(try agentRow("short", 32, "Sent from another device."))
+        settle()
+        grow(model, 6)
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let short = try XCTUnwrap(all(view).compactMap { $0 as? UITextView }.first { $0.window != nil && $0.text.hasPrefix("Sent from another") }, "drawn")
+        XCTAssertLessThanOrEqual(short.convert(short.bounds, to: view).maxY, view.bounds.maxY + 1, "in view below the reply")
+    }
+
     func testWithATallQueueTheReplysEndIsFollowedAndNotPassed() async throws {
         let session = session()
         await queue(session, 14)
@@ -318,6 +388,48 @@ final class TranscriptFollowTests: XCTestCase {
         grow(model, 14)
         XCTAssertGreaterThan(view.contentOffset.y, place + 20)
         XCTAssertEqual(below(view), 0, accuracy: 25, "the bubble's end, not the queue's")
+    }
+
+    /// The reply's end exactly at the bottom edge: the first growth is followed to the
+    /// reply's end, not to the end of the queue below it.
+    func testWithATallQueueAReplyEndingAtTheEdgeIsFollowedAndNotPassed() async throws {
+        let session = session()
+        await queue(session, 14)
+        let model = Model("Start.")
+        let view = try transcript(model, session)
+        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
+            view.contentOffset.y -= 40
+            settle(0.03)
+        }
+        settle()
+        // Back down as a reader does, in steps, the last of which puts the reply's end
+        // at the edge: each is a move at the tail, not only the last.
+        while below(view) > 10 {
+            view.contentOffset.y += 10
+            settle(0.05)
+        }
+        view.contentOffset.y += below(view)
+        settle()
+        XCTAssertEqual(below(view), 0, accuracy: 2)
+        for round in 0..<4 {
+            grow(model, 1)
+            XCTAssertEqual(below(view), 0, accuracy: 25, "round \(round): the bubble's end, not the queue's")
+        }
+        // The correction after a scroll converges: at most one per follow, and nothing
+        // moves the view again once the layout has settled.
+        let follows = ConversationTranscriptView.replyEndFollowsForTesting
+        let corrections = ConversationTranscriptView.replyEndCorrectionsForTesting
+        for round in 0..<12 {
+            grow(model, 1)
+            XCTAssertEqual(below(view), 0, accuracy: 25, "round \(round)")
+            let place = view.contentOffset.y
+            settle(0.6)
+            XCTAssertEqual(view.contentOffset.y, place, accuracy: 0.5, "round \(round): moved again")
+        }
+        let followed = ConversationTranscriptView.replyEndFollowsForTesting - follows
+        XCTAssertGreaterThan(followed, 0)
+        XCTAssertLessThanOrEqual(
+            ConversationTranscriptView.replyEndCorrectionsForTesting - corrections, followed)
     }
 
     func testReadingTheQueueBelowTheReplyIsNotMoved() async throws {
@@ -387,6 +499,29 @@ final class TranscriptFollowTests: XCTestCase {
         model.text = "A new reply."
         settle()
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "a reply that starts")
+    }
+
+    /// tasks/42014: a message that does not end the reply is drawn above it, and a
+    /// reader inside the reply is moved.
+    func testAMessageAboveTheReplyLeavesAReaderInsideItInPlace() throws {
+        let model = Model("Start.")
+        let view = try transcript(model)
+        grow(model, 30)
+        view.contentOffset.y -= 150
+        settle()
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let reply = try XCTUnwrap(all(view).compactMap { $0 as? UITextView }.first {
+            $0.window != nil && $0.text.hasPrefix("Start.")
+        })
+        XCTAssertLessThan(reply.convert(reply.bounds, to: view).minY, view.bounds.minY, "the reply's start is above the view")
+        let place = below(view)
+        model.arrived += 1
+        settle()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
+            XCTAssertEqual(below(view), place, accuracy: 2, "the reply did not move")
+        }
     }
 
     func testAMessageThatArrivesAtTheTailIsShown() throws {

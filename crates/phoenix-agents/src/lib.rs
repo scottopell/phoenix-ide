@@ -33,8 +33,14 @@ pub struct AgentConfig {
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     version: u32,
+    #[serde(rename = "llm")]
+    _llm: Option<serde::de::IgnoredAny>,
     #[serde(rename = "models")]
     _models: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "access")]
+    _access: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "routing")]
+    _routing: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     agents: BTreeMap<String, AgentEntry>,
     #[serde(default)]
@@ -285,6 +291,19 @@ execution = [{model = "gpt-5.6-luna", connection = "codex"}]
         ] {
             assert!(parse_config(source).is_err(), "accepted invalid config: {source}");
         }
+    }
+
+    #[test]
+    fn access_and_routing_sections_belong_to_the_model_reader() {
+        let config = parse_config(
+            "version=1\n[access.gw]\nauth={kind='env',var='K'}\n\
+             [access.gw.endpoints]\nanthropic='https://gw.test/v1/messages'\n\
+             [routing]\ndefault=['gw']\n\
+             [tiers.fast]\nexecution=[{model='claude-sonnet-5',connection='gw'}]\n",
+        )
+        .unwrap();
+        assert_eq!(config.tiers["fast"][0].connection, "gw");
+        assert!(parse_config("version=1\naccesss={}\n").is_err());
     }
 
     #[test]

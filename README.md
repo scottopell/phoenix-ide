@@ -301,7 +301,8 @@ PHOENIX_LLM_MODELS=[{"id":"example/chat-model","api_name":"provider/example/chat
 ```
 
 The built-in Google gateway models are `google/gemini-4-neon`,
-`google/gemini-4-hydrogen`, `google/gemini-4-carbon`, and `google/gemini-4-argon`.
+`google/gemini-4-hydrogen`, `google/gemini-4-carbon`, `google/gemini-4-argon`,
+and `google/gemini-3.8-flash`.
 They require `OPENAI_CHAT_COMPLETIONS_BASE_URL` and the existing API-key or
 credential-helper authentication for that endpoint. Their request names match
 Datadog AI Gateway discovery; no separate proxy or external model definitions
@@ -343,6 +344,11 @@ TLS is opt-in. `PHOENIX_TLS=auto` creates a private Phoenix CA in
 certificate on startup. `PHOENIX_TLS=manual` serves the cert/key paths exactly as
 configured; this is what `./dev.py tls install` writes for remote production
 hosts. See [TLS.md](TLS.md) for the complete trust and deployment workflow.
+
+For password-protected browser access from another machine, use HTTPS.
+Plain HTTP browser login is for loopback development only: browsers may omit
+origin metadata on non-loopback HTTP. Explicit bearer API clients do not need
+browser metadata; use HTTPS before sending credentials over a network.
 
 ### Tools and runtime
 

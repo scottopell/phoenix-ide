@@ -16,7 +16,7 @@ final class NotFoundTests: XCTestCase {
             .appendingPathComponent("phoenix-not-found-\(UUID().uuidString)")
         UserDefaults.standard.removeObject(forKey: "phoenix.coordinatorConversationId")
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
-        let listener = try NWListener(using: .tcp, on: .any)
+        let listener = try loopbackListener()
         listener.newConnectionHandler = { connection in
             connection.start(queue: .global())
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in
@@ -132,4 +132,12 @@ final class NotFoundTests: XCTestCase {
         XCTAssertTrue(session.isHardDeleted)
         XCTAssertEqual(session.messages, [])
     }
+}
+
+/// A listener on 127.0.0.1, where the test's client connects: a port free there, so
+/// that a listener left from an earlier test on another address family cannot answer.
+private func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    return try NWListener(using: parameters)
 }

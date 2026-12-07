@@ -9,6 +9,7 @@ use phoenix_core::domain::tool_round::{
     tool_result_message, validate_tool_round_ids, ToolRoundError,
 };
 
+pub mod list_write;
 mod pool_observer;
 mod settlement_acquire;
 pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, PROBE};
@@ -277,6 +278,12 @@ pub struct BoundedReadMessage {
     pub hidden: bool,
     pub file_count: usize,
     pub image_count: usize,
+}
+
+/// How a new conversation's access plan is chosen at creation.
+enum CreationAccessPlan<'a> {
+    Root(Option<&'a str>),
+    SubAgent(SubAgentExecution<'a>),
 }
 
 /// Resolved spawn settings written in the child's creation transaction.
@@ -592,7 +599,7 @@ pub(crate) async fn persist_continuation_start_tx(
     insert_message_tx(tx, message).await?;
     let target_json = serde_json::to_string(target_state)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
-    let updated = sqlx::query(
+    let updated = crate::list_write::query(
         "UPDATE conversations
          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4
          WHERE id = ?5 AND state = ?6",
@@ -675,7 +682,7 @@ pub(crate) async fn commit_continuation_tx(
     insert_message_tx(tx, message).await?;
     let completed_json = serde_json::to_string(completed_state)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
-    let updated = sqlx::query(
+    let updated = crate::list_write::query(
         "UPDATE conversations
          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4
          WHERE id = ?5 AND state = ?6",
@@ -691,7 +698,7 @@ pub(crate) async fn commit_continuation_tx(
     if updated.rows_affected() == 0 {
         return Ok(ContinuationCommitOutcome::Stale);
     }
-    sqlx::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed', continuation_state = 'suppressed' WHERE source_transcript_id = ?1 AND delivery_state = 'pending' AND terminal_kind = 'failed' AND terminal_reason = 'continuation summary failed'")
+    crate::list_write::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed', continuation_state = 'suppressed' WHERE source_transcript_id = ?1 AND delivery_state = 'pending' AND terminal_kind = 'failed' AND terminal_reason = 'continuation summary failed'")
         .bind(conversation_id).execute(&mut **tx).await?;
     admit_automatic_continuation_tx(
         tx,
@@ -799,7 +806,7 @@ pub(crate) async fn reconcile_legacy_half_committed_continuation_tx(
     };
     let target_json = serde_json::to_string(&target)
         .map_err(|error| DbError::Serialization(error.to_string()))?;
-    let updated = sqlx::query(
+    let updated = crate::list_write::query(
         "UPDATE conversations
          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4
          WHERE id = ?5 AND state = ?6",
@@ -2011,6 +2018,22 @@ impl Database {
         &self.pool
     }
 
+    /// Returns once every write transaction open when it was called has
+    /// committed or rolled back, by taking the `SQLite` write lock and
+    /// releasing it. A read that follows sees every list write already
+    /// counted by [`list_write::subscribe`].
+    ///
+    /// # Errors
+    /// Fails when the write lock cannot be taken within the busy timeout.
+    pub async fn settle_list_writes(&self) -> DbResult<()> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await?
+            .commit()
+            .await?;
+        Ok(())
+    }
+
     #[must_use]
     pub fn fts_retriever(&self) -> retrieval::Fts5Retriever {
         retrieval::Fts5Retriever::new(self.pool.clone(), self.sqlite_workload_collector.clone())
@@ -2644,7 +2667,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
         for pr in observations {
-            sqlx::query(
+            crate::list_write::query(
                 "INSERT INTO work_scope_pr_associations (
                     work_scope_id, repo_owner, repo_name, pr_number, title, url, state, draft,
                     display_state, base, head, github_updated_at, feedback_status, first_seen_at, last_seen_at
@@ -2771,7 +2794,7 @@ impl Database {
             return Ok(());
         }
         let work_scope_id = scope;
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE work_scope_pr_associations
              SET feedback_status = ?1
              WHERE work_scope_id = ?2 AND repo_owner = ?3 AND repo_name = ?4 AND pr_number = ?5",
@@ -3795,43 +3818,6 @@ impl Database {
         Ok(row.map(|(v,)| v))
     }
 
-    /// Read the persisted suggest capability token and the password
-    /// fingerprint it was minted under.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn suggest_capability(&self) -> DbResult<Option<(String, String)>> {
-        Ok(sqlx::query_as(
-            "SELECT token, password_fingerprint FROM suggest_capability WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    /// Replace the persisted suggest capability token and its password
-    /// fingerprint.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn set_suggest_capability(
-        &self,
-        token: &str,
-        password_fingerprint: &str,
-    ) -> DbResult<()> {
-        sqlx::query(
-            "INSERT INTO suggest_capability (id, token, password_fingerprint) VALUES (1, ?1, ?2) \
-             ON CONFLICT(id) DO UPDATE SET token = excluded.token, \
-             password_fingerprint = excluded.password_fingerprint",
-        )
-        .bind(token)
-        .bind(password_fingerprint)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Write a single global app setting (upsert).
     ///
     /// # Errors
@@ -3902,22 +3888,90 @@ impl Database {
         Ok(())
     }
 
-    /// Read a sub-agent's connection; pre-feature conversations have no row.
+    /// Access plan of the conversation this one continues (the predecessor
+    /// whose `continued_in_conv_id` points here), if any.
     ///
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn get_sub_agent_execution_connection(
+    pub async fn get_predecessor_access_plan(
         &self,
         conversation_id: &str,
     ) -> DbResult<Option<String>> {
-        sqlx::query_scalar(
-            "SELECT connection FROM sub_agent_execution_routes WHERE conversation_id = ?1",
+        Ok(sqlx::query_scalar::<_, Option<String>>(
+            "SELECT access_plan FROM conversations WHERE continued_in_conv_id = ?1",
         )
         .bind(conversation_id)
         .fetch_optional(&self.pool)
-        .await
-        .map_err(DbError::from)
+        .await?
+        .flatten())
+    }
+
+    /// Access plan the conversation is pinned to, if any.
+    ///
+    /// # Errors
+    /// Returns `ConversationNotFound` for an unknown id, or a database error.
+    pub async fn get_conversation_access_plan(
+        &self,
+        conversation_id: &str,
+    ) -> DbResult<Option<String>> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT access_plan FROM conversations WHERE id = ?1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))
+    }
+
+    /// Pinned access plans of the given conversations, keyed by conversation id.
+    ///
+    /// # Errors
+    /// Returns a database error.
+    pub async fn pinned_access_plans(
+        &self,
+        conversation_ids: &[&str],
+    ) -> DbResult<std::collections::HashMap<String, String>> {
+        let ids = serde_json::to_string(conversation_ids).unwrap_or_else(|_| "[]".to_owned());
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT id, access_plan FROM conversations
+             WHERE access_plan IS NOT NULL AND id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Pin `access_plan` on a conversation that has none, then return the
+    /// stored plan. Concurrent pins converge on the first write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::ConversationNotFound`] when the conversation does not
+    /// exist, or a [`DbError`] if the underlying database operation fails.
+    pub async fn pin_conversation_access_plan_if_unset(
+        &self,
+        conversation_id: &str,
+        access_plan: &str,
+    ) -> DbResult<Option<String>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        crate::list_write::query(
+            "UPDATE conversations SET access_plan = ?1 WHERE id = ?2 AND access_plan IS NULL",
+        )
+        .bind(access_plan)
+        .bind(conversation_id)
+        .execute(&mut *tx)
+        .await?;
+        let stored = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT access_plan FROM conversations WHERE id = ?1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))?;
+        tx.commit().await?;
+        Ok(stored)
     }
 
     /// Read a sub-agent conversation's persisted persona, if any.
@@ -4460,6 +4514,7 @@ impl Database {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
     }
@@ -4488,6 +4543,7 @@ impl Database {
         seed_parent_id: Option<&str>,
         seed_label: Option<&str>,
         llm_language: phoenix_core::llm_language::LlmLanguage,
+        access_plan: Option<&str>,
     ) -> DbResult<Conversation> {
         self.create_conversation_with_project_inner(
             id,
@@ -4503,7 +4559,7 @@ impl Database {
             seed_label,
             llm_language,
             ExpectedParentScope::NotChecked,
-            None,
+            CreationAccessPlan::Root(access_plan),
         )
         .await
     }
@@ -4539,7 +4595,7 @@ impl Database {
             None,
             llm_language,
             ExpectedParentScope::Snapshot(parent_scope),
-            Some(execution),
+            CreationAccessPlan::SubAgent(execution),
         )
         .await
     }
@@ -4560,8 +4616,14 @@ impl Database {
         seed_label: Option<&str>,
         llm_language: phoenix_core::llm_language::LlmLanguage,
         expected_parent_scope: ExpectedParentScope<'_>,
-        sub_agent_execution: Option<SubAgentExecution<'_>>,
+        creation_access_plan: CreationAccessPlan<'_>,
     ) -> DbResult<Conversation> {
+        let (access_plan, sub_agent_execution) = match creation_access_plan {
+            CreationAccessPlan::Root(access_plan) => (access_plan, None),
+            CreationAccessPlan::SubAgent(execution) => {
+                (Some(execution.connection), Some(execution))
+            }
+        };
         let now = Utc::now();
         let idle_state = serde_json::to_string(&ConvState::Idle).unwrap();
         let cm = conv_mode_columns(conv_mode);
@@ -4641,7 +4703,7 @@ impl Database {
             } else {
                 let product_conversation_id =
                     phoenix_core::domain::product_conversation::ProductConversationId::new();
-                sqlx::query(
+                crate::list_write::query(
                         "INSERT INTO product_conversations (id, kind, ordinary_lifecycle, auto_continue_on_context_exhaustion)
                      VALUES (?1, 'ordinary', 'open', 1)",
                     )
@@ -4679,7 +4741,7 @@ impl Database {
                 )
                 .await?;
             }
-            let result = sqlx::query(
+            let result = crate::list_write::query(
                 "INSERT INTO conversations (id, product_conversation_id, slug, title, parent_conversation_id, user_initiated, state, state_kind, state_updated_at, created_at, updated_at, archived, transcript_generation, model, effort, project_id, desired_base_branch, seed_parent_id, seed_label, llm_language, cm_kind, cm_task_id, cm_task_title, cm_next_taskmd_id_hint, runtime_role, work_scope_id, sub_agent_cwd_override, service_tier)
                  VALUES (?1, ?24, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, 0, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             )
@@ -4712,14 +4774,16 @@ impl Database {
 
             match result {
                 Ok(_) => {
-                    if let Some(execution) = &sub_agent_execution {
-                        sqlx::query(
-                            "INSERT INTO sub_agent_execution_routes (conversation_id, connection) VALUES (?1, ?2)",
+                    if let Some(access_plan) = access_plan {
+                        crate::list_write::query(
+                            "UPDATE conversations SET access_plan = ?1 WHERE id = ?2",
                         )
+                        .bind(access_plan)
                         .bind(id)
-                        .bind(execution.connection)
                         .execute(&mut *tx)
                         .await?;
+                    }
+                    if let Some(execution) = &sub_agent_execution {
                         if let Some(persona) = execution.persona {
                             sqlx::query(
                                 "INSERT INTO sub_agent_personas (conversation_id, persona) VALUES (?1, ?2)",
@@ -4842,7 +4906,7 @@ impl Database {
             let slug = format!("coordinator-{}", id.get(..8).unwrap_or(&id));
             let product_conversation_id =
                 phoenix_core::domain::product_conversation::ProductConversationId::new();
-            sqlx::query(
+            crate::list_write::query(
                 "INSERT INTO product_conversations (id, kind, ordinary_lifecycle, auto_continue_on_context_exhaustion)
                  VALUES (?1, 'coordinator', NULL, 1)",
             )
@@ -4852,7 +4916,7 @@ impl Database {
             let now = Utc::now().to_rfc3339();
             let idle = serde_json::to_string(&ConvState::Idle)
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
-            sqlx::query(
+            crate::list_write::query(
                 "INSERT INTO conversations (id, product_conversation_id, slug, title, coordinator_head, user_initiated, state, state_kind, state_updated_at, created_at, updated_at, archived, transcript_generation, model, llm_language, cm_kind, runtime_role, work_scope_id)
                  VALUES (?1, ?8, ?2, 'Coordinator', 1, 0, ?3, ?4, ?5, ?5, ?5, 0, 1, ?6, ?7, 'explore', 'coordinator', (SELECT work_scope_id FROM coordinator_work_scope WHERE singleton = 1))",
             )
@@ -4902,7 +4966,7 @@ impl Database {
         conversation_id: &str,
         language: phoenix_core::llm_language::LlmLanguage,
     ) -> DbResult<bool> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversations SET llm_language = ?1 WHERE id = ?2 AND coordinator_head = 1 AND runtime_role = 'coordinator' AND state_kind = 'idle'
              AND NOT EXISTS (SELECT 1 FROM durable_turns WHERE conversation_id = ?2 AND disposition = 'Runtime' AND terminal_kind IS NULL AND owns_conversation = 1)
              AND NOT EXISTS (SELECT 1 FROM steering_messages WHERE conversation_id = ?2)",
@@ -5499,7 +5563,7 @@ impl Database {
         let intent_json = serde_json::to_string(&job.intent)
             .map_err(|e| DbError::Serialization(e.to_string()))?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO conversation_creation_jobs (
                 id, conversation_id, message_id, status, stage, attempt, generation,
                 intent_json, error, accepted_at, provisioning_started_at, completed_at,
@@ -5559,7 +5623,7 @@ impl Database {
             Self::new_scope_for_conversation(cwd, &cm);
         let product_conversation_id =
             phoenix_core::domain::product_conversation::ProductConversationId::new();
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO product_conversations (id, kind, ordinary_lifecycle, auto_continue_on_context_exhaustion)
              VALUES (?1, 'ordinary', 'open', 1)",
         )
@@ -5580,7 +5644,7 @@ impl Database {
         let mut attempts = 0u8;
         loop {
             let title_str = root_name.clone();
-            let result = sqlx::query(
+            let result = crate::list_write::query(
                 "INSERT INTO conversations (id, product_conversation_id, slug, title, parent_conversation_id, user_initiated, state, state_kind, state_updated_at, created_at, updated_at, archived, model, effort, project_id, desired_base_branch, seed_parent_id, seed_label, llm_language, cm_kind, cm_task_id, cm_task_title, cm_next_taskmd_id_hint, runtime_role, work_scope_id)
                  VALUES (?1, ?19, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?7, ?7, 0, ?8, ?9, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'user', ?18)",
             )
@@ -5628,7 +5692,15 @@ impl Database {
             }
         }
 
-        sqlx::query(
+        if let Some(access_plan) = job.intent.access_plan.as_deref() {
+            crate::list_write::query("UPDATE conversations SET access_plan = ?1 WHERE id = ?2")
+                .bind(access_plan)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        crate::list_write::query(
             "INSERT INTO conversation_creation_jobs (
                 id, conversation_id, message_id, status, stage, attempt, generation,
                 intent_json, error, accepted_at, provisioning_started_at, completed_at,
@@ -5851,7 +5923,7 @@ impl Database {
             return Ok(CreationClaimOutcome::NoEligibleJob);
         };
 
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'claimed',
                  attempt = CASE
@@ -5952,7 +6024,7 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         };
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'cancelling', generation = generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL,
@@ -5974,7 +6046,7 @@ impl Database {
             job_id: job_id.clone(),
         })
         .map_err(|error| DbError::Serialization(error.to_string()))?;
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
              WHERE id = ?4",
         )
@@ -6033,7 +6105,7 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         };
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'deletion_pending', generation = generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL,
@@ -6052,11 +6124,13 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
         }
-        sqlx::query("UPDATE conversations SET archived = 1, updated_at = ?1 WHERE id = ?2")
-            .bind(&now)
-            .bind(conversation_id)
-            .execute(&mut *tx)
-            .await?;
+        crate::list_write::query(
+            "UPDATE conversations SET archived = 1, updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(&now)
+        .bind(conversation_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE conversation_creation_resource_reservations
              SET generation = ?3, status = 'cleanup_required', updated_at = ?1
@@ -6087,7 +6161,7 @@ impl Database {
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         let now = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'ready', stage = 'finalize', completed_at = ?1, updated_at = ?1,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL
@@ -6107,7 +6181,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(CreationCasOutcome::ClaimLost);
         }
-        let state_updated = sqlx::query(
+        let state_updated = crate::list_write::query(
             "UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
              WHERE id = ?4",
         )
@@ -6162,7 +6236,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(None);
         };
-        let claimed = sqlx::query(
+        let claimed = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until = ?3
@@ -6209,7 +6283,7 @@ impl Database {
         cleanup: &CreationCleanupJob,
         next_attempt_at: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET updated_at = ?1, cleanup_worker_id = NULL, cleanup_token = NULL,
                  cleanup_lease_until = NULL
@@ -6323,7 +6397,7 @@ impl Database {
             ));
         }
         if cleanup.status == "cancelling" {
-            let updated = sqlx::query(
+            let updated = crate::list_write::query(
                 "UPDATE conversation_creation_jobs
                  SET status = 'cancelled', cancelled_at = ?1, updated_at = ?1,
                      cleanup_worker_id = NULL, cleanup_token = NULL,
@@ -6373,7 +6447,7 @@ impl Database {
                 Self::delete_work_scope_if_empty(&mut tx, work_scope_id).await?;
             }
         } else if cleanup.status == "failed" {
-            sqlx::query(
+            crate::list_write::query(
                 "UPDATE conversation_creation_jobs
                  SET cleanup_worker_id = NULL, cleanup_token = NULL,
                      cleanup_lease_until = NULL
@@ -6540,7 +6614,7 @@ impl Database {
     ) -> DbResult<CreationCasOutcome> {
         let now_str = now.to_rfc3339();
         let lease_until = (now + lease_duration).to_rfc3339();
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET lease_until = ?1, updated_at = ?2
              WHERE id = ?3 AND status = 'claimed' AND generation = ?4
@@ -6575,7 +6649,7 @@ impl Database {
         next_attempt_at: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
         let now = now.to_rfc3339();
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'retry_scheduled', error = ?1, next_attempt_at = ?2,
                  updated_at = ?3, claim_worker_id = NULL, claim_token = NULL,
@@ -6613,7 +6687,7 @@ impl Database {
         next: CreationStage,
         now: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET stage = ?1, updated_at = ?2
              WHERE id = ?3 AND status = 'claimed' AND stage = ?4
@@ -6657,7 +6731,7 @@ impl Database {
         .map_err(|serialization_error| DbError::Serialization(serialization_error.to_string()))?;
         let now = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'failed', error = ?1, updated_at = ?2, failed_at = ?2,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL
@@ -6683,7 +6757,7 @@ impl Database {
             .bind(job_id)
             .execute(&mut *tx)
             .await?;
-            let conversation_updated = sqlx::query(
+            let conversation_updated = crate::list_write::query(
                 "UPDATE conversations
                  SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
                  WHERE id = (
@@ -6755,7 +6829,7 @@ impl Database {
         .to_string();
         let now = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
              SET status = 'ready', intent_json = ?1, updated_at = ?2, completed_at = ?2,
                  claim_worker_id = NULL, claim_token = NULL, lease_until = NULL
@@ -6849,7 +6923,7 @@ impl Database {
                 "creation sequence allocator returned {sequence_id} at or below persisted maximum {persisted_sequence_max}"
             ))));
         }
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'user_api')",
         )
@@ -7817,7 +7891,7 @@ impl Database {
             .await?;
         }
 
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(id)
             .execute(&mut *tx)
@@ -7997,7 +8071,7 @@ impl Database {
         .execute(&mut **tx)
         .await?;
         insert_steering_entry_tx(tx, id, ordinal, entry).await?;
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(Utc::now().to_rfc3339())
             .bind(id)
             .execute(&mut **tx)
@@ -8189,7 +8263,7 @@ impl Database {
             tx.commit().await?;
             return Ok(false);
         }
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations
              SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
              WHERE id = ?4",
@@ -8239,7 +8313,7 @@ impl Database {
             ExecutionOccurrenceTerminal::Completed => ("Completed", None),
             ExecutionOccurrenceTerminal::Failed { reason } => ("Failed", Some(reason.as_str())),
         };
-        let projection_changed = sqlx::query(
+        let projection_changed = crate::list_write::query(
             "UPDATE conversations
              SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
              WHERE id = ?4
@@ -8325,7 +8399,7 @@ impl Database {
             tx.commit().await?;
             return Ok(false);
         }
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations
              SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
              WHERE id = ?4",
@@ -8390,7 +8464,7 @@ impl Database {
         .rows_affected()
             > 0;
         if removed {
-            sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+            crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
                 .bind(now.to_rfc3339())
                 .bind(id)
                 .execute(&mut *tx)
@@ -8423,7 +8497,7 @@ impl Database {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(id)
             .execute(&mut *tx)
@@ -8497,7 +8571,7 @@ impl Database {
                 .bind(id).bind(&messages[0].message_id).execute(&mut *tx).await?;
         }
 
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE conversations
              SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4
              WHERE id = ?5",
@@ -8772,7 +8846,7 @@ impl Database {
 
         Self::reject_coordinator_scope_mutation_tx(&mut tx, &scope_id).await?;
 
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversations
              SET cm_kind = ?1, cm_task_id = ?2, cm_task_title = ?3,
                  cm_next_taskmd_id_hint = ?4, updated_at = ?5
@@ -8980,7 +9054,7 @@ impl Database {
     /// Returns a [`DbError`] if the conversation does not exist or the
     /// underlying database operation fails.
     pub async fn update_clear_watermark(&self, id: &str, watermark: i64) -> DbResult<()> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversations SET clear_watermark = MAX(clear_watermark, ?1) WHERE id = ?2",
         )
         .bind(watermark)
@@ -9221,7 +9295,7 @@ impl Database {
             .execute(&mut *tx)
             .await?;
             let state_json = serde_json::to_string(state).unwrap();
-            sqlx::query(
+            crate::list_write::query(
                 "UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4 WHERE id = ?5",
             )
             .bind(state_json)
@@ -9566,7 +9640,7 @@ impl Database {
             ));
         }
         let reserved = if parent.runtime_role == RuntimeRole::Coordinator {
-            sqlx::query(
+            crate::list_write::query(
                 "UPDATE conversations
                  SET continued_in_conv_id = ?1, updated_at = ?2, coordinator_head = 0
                  WHERE id = ?3 AND continued_in_conv_id IS NULL AND coordinator_head = 1",
@@ -9577,7 +9651,7 @@ impl Database {
             .execute(&mut **tx)
             .await?
         } else {
-            sqlx::query(
+            crate::list_write::query(
                 "UPDATE conversations SET continued_in_conv_id = ?1, updated_at = ?2
                  WHERE id = ?3 AND continued_in_conv_id IS NULL",
             )
@@ -9612,7 +9686,7 @@ impl Database {
         // sequential number, or an unrelated conversation sharing the name.
         let actual_slug = loop {
             let title_for_insert = schema::title_from_slug(&candidate_slug);
-            let result = sqlx::query(
+            let result = crate::list_write::query(
                 "INSERT INTO conversations (id, product_conversation_id, slug, title, coordinator_head, parent_conversation_id, user_initiated, state, state_kind, state_updated_at, created_at, updated_at, archived, transcript_generation, model, effort, project_id, desired_base_branch, seed_parent_id, seed_label, continued_in_conv_id, llm_language, cm_kind, cm_task_id, cm_task_title, cm_next_taskmd_id_hint, runtime_role, work_scope_id, sub_agent_cwd_override, service_tier)
                  VALUES (?1, ?23, ?2, ?3, CASE WHEN ?19 = 'coordinator' THEN 1 ELSE 0 END, NULL, ?18, ?4, ?5, ?6, ?6, ?6, 0, 1, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, ?15, ?16, ?17, ?19, ?20, ?21, ?22)",
             )
@@ -9663,6 +9737,16 @@ impl Database {
                 Err(e) => return Err(DbError::Sqlx(e)),
             }
         };
+
+        crate::list_write::query(
+            "UPDATE conversations
+             SET access_plan = (SELECT access_plan FROM conversations WHERE id = ?1)
+             WHERE id = ?2",
+        )
+        .bind(parent_id)
+        .bind(&new_id)
+        .execute(&mut **tx)
+        .await?;
 
         sqlx::query(
             "DELETE FROM product_continuation_reservations
@@ -10210,7 +10294,7 @@ impl Database {
             conversation_goals::round::persist_finalized_round_tx(&mut tx, assistant, tool_results)
                 .await?;
         if !replayed {
-            sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+            crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
                 .bind(Utc::now().to_rfc3339())
                 .bind(conversation_id)
                 .execute(&mut *tx)
@@ -10361,7 +10445,7 @@ impl Database {
             receipt
                 .insert(&mut tx, conversation_id, &assistant.message_id)
                 .await?;
-            sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+            crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
                 .bind(Utc::now().to_rfc3339())
                 .bind(conversation_id)
                 .execute(&mut *tx)
@@ -10462,7 +10546,7 @@ impl Database {
                     .map_err(|error| DbError::Serialization(error.to_string()))?;
                 let display_data = serde_json::to_string(display_data)
                     .map_err(|error| DbError::Serialization(error.to_string()))?;
-                let updated: Option<String> = sqlx::query_scalar(
+                let updated: Option<String> = crate::list_write::query_scalar(
                     "UPDATE messages SET content = ?1, display_data = ?2
                      WHERE message_id = ?3 AND conversation_id = ?4
                      RETURNING message_id",
@@ -10494,7 +10578,7 @@ impl Database {
                 )
                 .await?;
                 Some(
-                    sqlx::query_scalar(
+                    crate::list_write::query_scalar(
                         "UPDATE conversations
                          SET transcript_generation = transcript_generation + 1
                          WHERE id = ?1 RETURNING transcript_generation",
@@ -10533,7 +10617,7 @@ impl Database {
         expected_service_tier: ServiceTier,
         service_tier: ServiceTier,
     ) -> DbResult<bool> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE conversations\n             SET service_tier = ?1, updated_at = ?2\n             WHERE id = ?3\n               AND service_tier = ?4\n               AND ((model IS NULL AND ?5 IS NULL) OR model = ?5)",
         )
         .bind(service_tier.as_wire_name())
@@ -10728,11 +10812,13 @@ impl Database {
             let next_state = ConvState::AwaitingContinuation {
                 request: request.clone(),
             };
-            let row = sqlx::query("SELECT model, state FROM conversations WHERE id = ?1")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
+            let row =
+                sqlx::query("SELECT model, access_plan, state FROM conversations WHERE id = ?1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
             let old_model: Option<String> = row.get("model");
+            let old_plan: Option<String> = row.get("access_plan");
             let old_state: ConvState = serde_json::from_str(row.get::<&str, _>("state"))
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
             let valid = matches!((&old_state, &next_state),
@@ -10741,38 +10827,31 @@ impl Database {
                     && failure.request.operation_id == request.operation_id
                     && failure.request.attempt.checked_add(1) == Some(request.attempt)
                     && failure.request.rejected_tool_calls == request.rejected_tool_calls
-                    && old_model.as_deref() != Some(model));
+                    && (old_model.as_deref() != Some(model)
+                        || old_plan.as_deref() != Some(connection)));
             if !valid {
                 return Err(DbError::Serialization(
                     "Model replan does not match the retained capacity operation".to_string(),
                 ));
             }
-            sqlx::query("UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3 WHERE id = ?4")
+            crate::list_write::query("UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3 WHERE id = ?4")
                 .bind(serde_json::to_string(&next_state).map_err(|error| DbError::Serialization(error.to_string()))?).bind(conv_state_kind(&next_state)).bind(now.to_rfc3339()).bind(id).execute(&mut *tx).await?;
             record_initial_execution_outcome_tx(&mut tx, id, &next_state).await?;
         }
-        let result = sqlx::query(
-            "UPDATE conversations SET model = ?1, effort = ?2, service_tier = ?3, updated_at = ?4 WHERE id = ?5",
+        let result = crate::list_write::query(
+            "UPDATE conversations SET model = ?1, effort = ?2, service_tier = ?3, updated_at = ?4, access_plan = ?6 WHERE id = ?5",
         )
         .bind(model)
         .bind(effort.map(ModelEffort::as_wire_name))
         .bind(service_tier.as_wire_name())
         .bind(now.to_rfc3339())
         .bind(id)
+        .bind(connection)
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::ConversationNotFound(id.to_string()));
         }
-        sqlx::query(
-            "INSERT INTO sub_agent_execution_routes (conversation_id, connection)
-             SELECT id, ?1 FROM conversations WHERE id = ?2 AND parent_conversation_id IS NOT NULL
-             ON CONFLICT(conversation_id) DO UPDATE SET connection = excluded.connection",
-        )
-        .bind(connection)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
         sqlx::query("DELETE FROM active_responses_replay_sets WHERE conversation_id = ?1")
             .bind(id)
             .execute(&mut *tx)
@@ -10830,7 +10909,7 @@ impl Database {
                 None
             };
             let now = Utc::now().to_rfc3339();
-            let result = sqlx::query(
+            let result = crate::list_write::query(
                 "UPDATE conversations
                  SET name_revision = name_revision + CASE WHEN ?1 IS NOT NULL OR ?2 = 1 THEN 1 ELSE 0 END,
                      slug = COALESCE(?1, slug),
@@ -10947,7 +11026,7 @@ impl Database {
             } else {
                 None
             };
-            let result = sqlx::query(
+            let result = crate::list_write::query(
                 "UPDATE conversations
                  SET name_revision = name_revision + CASE WHEN ?1 IS NOT NULL OR ?2 = 1 THEN 1 ELSE 0 END,
                      slug = COALESCE(?1, slug),
@@ -11102,7 +11181,7 @@ impl Database {
                     .execute(&mut *tx)
                     .await?;
 
-                    let stage_updated = sqlx::query(
+                    let stage_updated = crate::list_write::query(
                         "UPDATE conversation_creation_jobs SET stage = ?1, updated_at = ?2
                          WHERE id = ?3 AND status = 'claimed' AND generation = ?4
                            AND claim_worker_id = ?5 AND claim_token = ?6
@@ -11162,12 +11241,13 @@ impl Database {
     pub async fn set_legacy_conversation_archived(&self, id: &str) -> DbResult<()> {
         let now = Utc::now();
 
-        let result =
-            sqlx::query("UPDATE conversations SET archived = 1, updated_at = ?1 WHERE id = ?2")
-                .bind(now.to_rfc3339())
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
+        let result = crate::list_write::query(
+            "UPDATE conversations SET archived = 1, updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(now.to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
 
         if result.rows_affected() == 0 {
             return Err(DbError::ConversationNotFound(id.to_string()));
@@ -11201,7 +11281,7 @@ impl Database {
         .bind(product_conversation_id)
         .execute(&mut *connection)
         .await?;
-        let deleted = sqlx::query(
+        let deleted = crate::list_write::query(
             "DELETE FROM product_conversations
              WHERE id = ?1
                AND NOT EXISTS (
@@ -11346,7 +11426,7 @@ impl Database {
         .execute(&mut *connection)
         .await?;
         let deleted = if let Some((cleanup, generation, now_str)) = creation_cleanup_claim {
-            sqlx::query(
+            crate::list_write::query(
                 "DELETE FROM conversations
                  WHERE id = ?1 AND EXISTS (
                      SELECT 1 FROM conversation_creation_jobs job
@@ -11365,7 +11445,7 @@ impl Database {
             .execute(&mut *connection)
             .await?
         } else {
-            sqlx::query("DELETE FROM conversations WHERE id = ?1")
+            crate::list_write::query("DELETE FROM conversations WHERE id = ?1")
                 .bind(conversation_id)
                 .execute(&mut *connection)
                 .await?
@@ -11926,7 +12006,7 @@ impl Database {
                 .fetch_one(&mut *tx)
                 .await?;
         coordinator_watches::record_wait_entry_tx(&mut tx, id, state).await?;
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations SET state = ?1, state_kind = ?2,
              state_updated_at = ?3, updated_at = ?3 WHERE id = ?4",
         )
@@ -12021,7 +12101,7 @@ impl Database {
         .await?;
         let now = now.to_rfc3339();
         for ids in reset_ids.chunks(500) {
-            let mut update = sqlx::QueryBuilder::<Sqlite>::new("UPDATE conversations SET state = ");
+            let mut update = crate::list_write::query_builder("UPDATE conversations SET state = ");
             update
                 .push_bind(idle_state)
                 .push(", state_kind = ")
@@ -12036,7 +12116,7 @@ impl Database {
                 separated.push_bind(id);
             }
             separated.push_unseparated(")");
-            update.build().execute(&mut *tx).await?;
+            update.execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -12546,7 +12626,7 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
             }
-            sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+            crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
                 .bind(now.to_rfc3339())
                 .bind(&conv_id)
                 .execute(&mut *tx)
@@ -12582,7 +12662,7 @@ impl Database {
                             },
                         });
                 if !sub_agent_outcomes.contains_key(&agent.agent_id) {
-                    sqlx::query(
+                    crate::list_write::query(
                         "UPDATE conversations
                          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
                          WHERE id = ?4
@@ -12693,7 +12773,7 @@ impl Database {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
-            let message = sqlx::query(
+            let message = crate::list_write::query(
                 "UPDATE messages SET content = ?3, display_data = ?4
                  WHERE conversation_id = ?1 AND message_id = ?2 AND message_type = 'tool'
                  RETURNING message_id, conversation_id, sequence_id, message_type, content, display_data,
@@ -12705,9 +12785,10 @@ impl Database {
             .bind(&message_id)
             .bind(content)
             .bind(display)
-            .try_map(parse_message_row)
             .fetch_optional(&mut *tx)
             .await?
+            .map(parse_message_row)
+            .transpose()?
             .ok_or_else(|| DbError::MessageNotFound(message_id))?;
             retrieval::fts_upsert_conn(
                 &mut tx,
@@ -12785,7 +12866,7 @@ impl Database {
                 &MessageContent::tool(tool_id, content, false).to_stored_json(),
             )
             .map_err(|error| DbError::Serialization(error.to_string()))?;
-            let updated = sqlx::query(
+            let updated = crate::list_write::query(
                 "UPDATE messages SET content = ?1, display_data = ?2
                  WHERE message_id = ?3 AND conversation_id = ?4",
             )
@@ -12854,7 +12935,7 @@ impl Database {
             };
             insert_message_tx(&mut tx, &message).await?;
         }
-        let projection_update = sqlx::query(
+        let projection_update = crate::list_write::query(
             "UPDATE conversations
              SET state = ?1, state_kind = ?2, state_updated_at = ?3,
                  updated_at = ?3, transcript_generation = transcript_generation + 1
@@ -13265,7 +13346,7 @@ impl Database {
                 }
             }
             let mut tx = self.pool.begin().await?;
-            let updated = sqlx::query(
+            let updated = crate::list_write::query(
                 "UPDATE conversations
                  SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?3
                  WHERE id = ?4 AND state_kind IN ('tool_executing', 'cancelling_tool')
@@ -13453,7 +13534,7 @@ impl Database {
                 let content_json =
                     serde_json::to_string(&tool_content).unwrap_or_else(|_| "{}".to_string());
 
-                sqlx::query(
+                crate::list_write::query(
                     "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at, origin_kind)
                      VALUES (?1, ?2, ?3, 'tool', ?4, ?5, 'system_generated')",
                 )
@@ -13540,7 +13621,7 @@ impl Database {
             return Err(DbError::MessageConflict(message_id.to_string()));
         }
 
-        let inserted = sqlx::query(
+        let inserted = crate::list_write::query(
             "INSERT INTO messages (
                  message_id, conversation_id, sequence_id, message_type, content,
                  display_data, usage_data, created_at, origin_kind
@@ -13560,7 +13641,7 @@ impl Database {
         .await?;
         let sequence_id: i64 = inserted.try_get("sequence_id")?;
         message_attachments::insert(&mut tx, message_id, content).await?;
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
@@ -13619,7 +13700,7 @@ impl Database {
         let display_str = display_data.map(|value| serde_json::to_string(value).unwrap());
         let usage_str = usage_data.map(|usage| serde_json::to_string(usage).unwrap());
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type,
              content, display_data, usage_data, created_at, origin_kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'system_generated')",
@@ -13636,7 +13717,7 @@ impl Database {
         .await?;
         message_attachments::insert(&mut tx, message_id, content).await?;
         workflow::WorkflowRepository::persist_terminal_obligation_tx(&mut tx, obligation).await?;
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
@@ -13733,7 +13814,7 @@ impl Database {
         let usage_str = usage_data.map(|u| serde_json::to_string(u).unwrap());
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )
@@ -13765,7 +13846,7 @@ impl Database {
                 .bind(conversation_id).bind(message_id).execute(&mut *tx).await?;
         }
         message_attachments::insert(&mut tx, message_id, content).await?;
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
@@ -13828,7 +13909,7 @@ impl Database {
         let usage_str = usage_data.map(|u| serde_json::to_string(u).unwrap());
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        crate::list_write::query(
             "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'system_generated')",
         )
@@ -13849,7 +13930,7 @@ impl Database {
         // Use Utc::now() here (not the message's created_at) — the
         // conversation's "last activity" is wall-clock, not the message
         // timestamp the UI displays.
-        sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(Utc::now().to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
@@ -14567,7 +14648,7 @@ impl Database {
             message.display_data = Some(display_data.clone());
             let display_str = serde_json::to_string(display_data)
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
-            let conversation_id: String = sqlx::query_scalar(
+            let conversation_id: String = crate::list_write::query_scalar(
                 "UPDATE messages
                  SET display_data = ?1
                  WHERE message_id = ?2
@@ -14577,7 +14658,7 @@ impl Database {
             .bind(message_id)
             .fetch_one(&mut *tx)
             .await?;
-            let transcript_generation: i64 = sqlx::query_scalar(
+            let transcript_generation: i64 = crate::list_write::query_scalar(
                 "UPDATE conversations
                  SET transcript_generation = transcript_generation + 1
                  WHERE id = ?1
@@ -14636,7 +14717,7 @@ impl Database {
         new_content: &str,
     ) -> DbResult<i64> {
         let mut tx = self.pool.begin().await?;
-        let conversation_id: Option<String> = sqlx::query_scalar(
+        let conversation_id: Option<String> = crate::list_write::query_scalar(
             "UPDATE messages
              SET content = json_set(content, '$.content', ?1)
              WHERE message_id = ?2
@@ -14650,7 +14731,7 @@ impl Database {
             tx.rollback().await?;
             return Err(DbError::MessageNotFound(message_id.to_string()));
         };
-        let transcript_generation: i64 = sqlx::query_scalar(
+        let transcript_generation: i64 = crate::list_write::query_scalar(
             "UPDATE conversations
              SET transcript_generation = transcript_generation + 1
              WHERE id = ?1
@@ -14692,15 +14773,19 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error when `SQLite` cannot persist the metrics row.
-    pub async fn upsert_llm_request_metrics(&self, metrics: &LlmAttemptMetrics) -> DbResult<()> {
+    pub async fn upsert_llm_request_metrics(
+        &self,
+        metrics: &LlmAttemptMetrics,
+        access_plan: Option<&str>,
+    ) -> DbResult<()> {
         let now_str = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO llm_request_metrics (\
              capacity_plan_id, request_id, retry_attempt, conversation_id, root_conversation_id, provider, model, transport, total_duration_ms, \
              dispatch_to_first_provider_event_ms, dispatch_to_first_generation_event_ms, dispatch_to_first_visible_text_ms, \
              provider_event_count, generation_event_count, visible_text_event_count, max_provider_gap_ms, max_generation_gap_ms, \
-             output_kind, stream_completed, outcome, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) \
+             output_kind, stream_completed, outcome, created_at, access_plan) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22) \
              ON CONFLICT(request_id, retry_attempt) DO NOTHING"
         )
         .bind(&metrics.capacity_plan_id)
@@ -14724,6 +14809,7 @@ impl Database {
         .bind(metrics.stream.completed)
         .bind(llm_attempt_outcome_db(&metrics.outcome))
         .bind(&now_str)
+        .bind(access_plan)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -14796,14 +14882,15 @@ impl Database {
         usage: &phoenix_core::domain::llm_types::Usage,
         first_byte_at: Option<DateTime<Utc>>,
         attempt: Option<&phoenix_core::domain::llm_types::UsageAttempt>,
+        access_plan: Option<&str>,
     ) -> DbResult<()> {
         let now_str = Utc::now().to_rfc3339();
         let first_byte_str = first_byte_at.map(|t| t.to_rfc3339());
         sqlx::query(
             "INSERT INTO turn_usage \
              (conversation_id, root_conversation_id, model, effort_source, effort_level, service_tier, \
-              input_tokens, output_tokens, reasoning_tokens, cache_creation_tokens, cache_read_tokens, created_at, first_byte_at, capacity_plan_id, request_id, retry_attempt, input_total_observed, output_observed, cache_write_observed, cache_read_observed) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) ON CONFLICT(request_id, retry_attempt) WHERE request_id IS NOT NULL DO NOTHING",
+              input_tokens, output_tokens, reasoning_tokens, cache_creation_tokens, cache_read_tokens, created_at, first_byte_at, capacity_plan_id, request_id, retry_attempt, input_total_observed, output_observed, cache_write_observed, cache_read_observed, access_plan) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) ON CONFLICT(request_id, retry_attempt) WHERE request_id IS NOT NULL DO NOTHING",
         )
         .bind(conversation_id)
         .bind(root_conversation_id)
@@ -14825,6 +14912,7 @@ impl Database {
         .bind(attempt.map(|a| a.observation.output))
         .bind(attempt.map(|a| a.observation.cache_write))
         .bind(attempt.map(|a| a.observation.cache_read))
+        .bind(access_plan)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -15042,7 +15130,7 @@ impl Database {
     pub async fn usage_conversation_turns(&self, root_id: &str) -> DbResult<Vec<UsageTurnRow>> {
         let rows = sqlx::query(
             "SELECT id, conversation_id, root_conversation_id, model, created_at, first_byte_at, \
-             input_tokens, output_tokens, reasoning_tokens, effort_source, effort_level, service_tier, cache_creation_tokens, cache_read_tokens \
+             input_tokens, output_tokens, reasoning_tokens, effort_source, effort_level, service_tier, cache_creation_tokens, cache_read_tokens, access_plan \
              FROM turn_usage WHERE root_conversation_id = ?1 ORDER BY created_at ASC",
         )
         .bind(root_id)
@@ -15074,6 +15162,7 @@ impl Database {
                     service_tier: ServiceTier::from_str(r.try_get::<&str, _>("service_tier")?)
                         .map_err(|error| sqlx::Error::Decode(error.into()))?,
                     cache_read_tokens: r.try_get("cache_read_tokens")?,
+                    access_plan: r.try_get("access_plan")?,
                 })
             })
             .collect()
@@ -15717,7 +15806,7 @@ async fn insert_conversation_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     conv: &Conversation,
 ) -> DbResult<()> {
-    sqlx::query(
+    crate::list_write::query(
         "INSERT INTO product_conversations (id, kind, ordinary_lifecycle, auto_continue_on_context_exhaustion)
          VALUES (?1, 'ordinary', 'open', 1)
          ON CONFLICT(id) DO NOTHING",
@@ -15762,7 +15851,7 @@ async fn insert_conversation_tx(
     // A forked/copied conversation starts with an empty steering queue (pending
     // steers are not inherited), so the steering_messages tables are not written
     // here. The legacy `steering_queue` column defaults to '[]'.
-    sqlx::query(
+    crate::list_write::query(
         "INSERT INTO conversations (
             id, product_conversation_id, slug, title, parent_conversation_id, user_initiated, state, state_kind,
             state_updated_at, created_at, updated_at, archived, transcript_generation, model, effort, project_id,
@@ -16501,7 +16590,7 @@ async fn insert_message_tx(
         .transpose()
         .map_err(|e| DbError::Serialization(e.to_string()))?;
 
-    let inserted = sqlx::query(
+    let inserted = crate::list_write::query(
         "INSERT OR IGNORE INTO messages (message_id, conversation_id, sequence_id, message_type, content, display_data, usage_data, created_at, origin_kind, origin_product_conversation_id, origin_transcript_id, origin_subscription_event_id, origin_source_instance_id, origin_source_message_id, origin_source_tool_use_id, origin_slack_request_id, origin_reminder_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )
@@ -16689,7 +16778,7 @@ pub(crate) async fn write_conversation_state_tx(
 ) -> DbResult<()> {
     let state_json =
         serde_json::to_string(state).map_err(|error| DbError::Serialization(error.to_string()))?;
-    let result = sqlx::query(
+    let result = crate::list_write::query(
         "UPDATE conversations SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4 WHERE id = ?5",
     )
     .bind(&state_json)
@@ -16874,7 +16963,7 @@ async fn update_claimed_creation_job_ready(
     cleared_intent: &str,
     now: &str,
 ) -> DbResult<u64> {
-    let result = sqlx::query(
+    let result = crate::list_write::query(
         "UPDATE conversation_creation_jobs
          SET status = 'ready', intent_json = ?1, updated_at = ?2, completed_at = ?2,
              claim_worker_id = NULL, claim_token = NULL, lease_until = NULL
@@ -16901,7 +16990,7 @@ async fn update_creation_runtime_state(
     state_updated_at: &str,
     now: &str,
 ) -> DbResult<()> {
-    let result = sqlx::query(
+    let result = crate::list_write::query(
         "UPDATE conversations
          SET state = ?1, state_kind = ?2, state_updated_at = ?3, updated_at = ?4,
              archived = 0
@@ -17332,6 +17421,7 @@ mod tests {
             conversation_id: conversation_id.to_string(),
             message_id: Some(format!("message-{job_id}")),
             intent: ConversationCreationIntent {
+                access_plan: None,
                 cwd: "/tmp".to_string(),
                 model: None,
                 effort: None,
@@ -19710,14 +19800,8 @@ mod tests {
         )
         .await
         .unwrap();
-        db.set_suggest_capability("suggest-secret", "suggest-password-fingerprint")
-            .await
-            .unwrap();
 
         for sql in [
-            "SELECT token FROM suggest_capability",
-            "SELECT password_fingerprint FROM suggest_capability",
-            "SELECT * FROM suggest_capability",
             "SELECT token FROM auth_sessions",
             "SELECT password_fingerprint FROM auth_sessions",
             "SELECT a.token AS aliased_token FROM auth_sessions AS a",
@@ -20989,6 +21073,7 @@ mod tests {
             &usage,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -21001,6 +21086,7 @@ mod tests {
             ServiceTier::Fast,
             &usage,
             Some(observed),
+            None,
             None,
         )
         .await
@@ -21177,6 +21263,7 @@ mod tests {
             EffectiveEffort::native_unknown(),
             ServiceTier::Standard,
             &usage,
+            None,
             None,
             None,
         )
@@ -21544,6 +21631,7 @@ mod tests {
                 "test-model",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             ),
             Event::LlmResponse {
                 content: vec![ContentBlock::text("threshold response")],
@@ -28299,7 +28387,7 @@ mod tests {
         assert_eq!(child.effort, None);
         assert_eq!(db.get_conversation(&child.id).await.unwrap().effort, None);
         assert_eq!(
-            db.get_sub_agent_execution_connection(&child.id)
+            db.get_conversation_access_plan(&child.id)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -28329,9 +28417,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            db.get_sub_agent_execution_connection(&parent.id)
-                .await
-                .unwrap(),
+            db.get_conversation_access_plan(&parent.id).await.unwrap(),
             None
         );
         let result = db
@@ -28368,16 +28454,14 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert_eq!(
-            db.get_sub_agent_execution_connection("invalid-route-child")
-                .await
-                .unwrap(),
-            None
-        );
+        assert!(matches!(
+            db.get_conversation_access_plan("invalid-route-child").await,
+            Err(DbError::ConversationNotFound(_))
+        ));
     }
 
     #[tokio::test]
-    async fn child_model_upgrade_updates_connection_atomically_without_pinning_parent() {
+    async fn model_upgrade_writes_access_plan_atomically_for_root_and_child() {
         let db = Database::open_in_memory().await.unwrap();
         let parent = db
             .get_or_create_coordinator(
@@ -28419,10 +28503,11 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            db.get_sub_agent_execution_connection(&parent.id)
+            db.get_conversation_access_plan(&parent.id)
                 .await
-                .unwrap(),
-            None
+                .unwrap()
+                .as_deref(),
+            Some("anthropic")
         );
         assert!(db
             .update_conversation_model_and_effort(
@@ -28439,7 +28524,7 @@ mod tests {
         assert_eq!(child.effort, Some(ModelEffort::Low));
         assert_eq!(child.service_tier, ServiceTier::Standard);
         assert_eq!(
-            db.get_sub_agent_execution_connection(&child.id)
+            db.get_conversation_access_plan(&child.id)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -28464,7 +28549,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            db.get_sub_agent_execution_connection("legacy-child")
+            db.get_conversation_access_plan("legacy-child")
                 .await
                 .unwrap(),
             None
@@ -28481,18 +28566,85 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            db.get_sub_agent_execution_connection("legacy-child")
+            db.get_conversation_access_plan("legacy-child")
                 .await
                 .unwrap()
                 .as_deref(),
             Some("anthropic")
         );
         assert_eq!(
-            db.get_sub_agent_execution_connection("legacy-parent")
+            db.get_conversation_access_plan("legacy-parent")
                 .await
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn root_creation_persists_explicit_access_plan() {
+        let db = Database::open_in_memory().await.unwrap();
+        let conv = db
+            .create_conversation_with_project(
+                "planned-root",
+                "planned-root",
+                "/tmp",
+                true,
+                None,
+                Some("gpt-5.4"),
+                None,
+                &ConvMode::Explore {
+                    worktree_path: None,
+                    next_taskmd_id_hint: None,
+                },
+                None,
+                None,
+                None,
+                phoenix_core::llm_language::LlmLanguage::default(),
+                Some("codex"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_conversation_access_plan(&conv.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_access_plan_if_unset_is_conditional() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.create_conversation("pin-root", "pin-root", "/tmp", true, None, Some("gpt-5.4"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.pin_conversation_access_plan_if_unset("pin-root", "codex")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.pin_conversation_access_plan_if_unset("pin-root", "openai")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.get_conversation_access_plan("pin-root")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert!(matches!(
+            db.pin_conversation_access_plan_if_unset("missing", "codex")
+                .await,
+            Err(DbError::ConversationNotFound(_))
+        ));
     }
 
     async fn open_file_backed_test_db(name: &str) -> (tempfile::TempDir, Database) {
@@ -28521,6 +28673,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28597,6 +28750,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28676,6 +28830,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28694,6 +28849,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -28899,6 +29055,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();
@@ -28949,6 +29106,47 @@ mod tests {
 
         let error = db.continue_conversation(&parent.id).await.unwrap_err();
         assert!(matches!(error, DbError::ProductConversationUnavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn continuation_successor_inherits_predecessor_access_plan() {
+        let db = Database::open_in_memory().await.unwrap();
+        let parent = setup_exhausted_parent(
+            &db,
+            "planned-continuation-parent",
+            "planned-continuation-parent",
+            "/tmp",
+            &ConvMode::Direct,
+        )
+        .await;
+        crate::list_write::query("UPDATE conversations SET access_plan = 'codex' WHERE id = ?1")
+            .bind(&parent.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let ContinueOutcome::Created(successor) =
+            db.continue_conversation(&parent.id).await.unwrap()
+        else {
+            panic!("continuation must create a successor");
+        };
+        assert_eq!(
+            db.get_conversation_access_plan(&successor.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.get_predecessor_access_plan(&successor.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.get_predecessor_access_plan(&parent.id).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -29412,6 +29610,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();
@@ -30538,6 +30737,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30586,6 +30786,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30626,6 +30827,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30773,6 +30975,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -30823,8 +31026,8 @@ mod tests {
             outcome: LlmAttemptOutcome::TimedOut,
         };
 
-        db.upsert_llm_request_metrics(&metric).await.unwrap();
-        db.upsert_llm_request_metrics(&metric).await.unwrap();
+        db.upsert_llm_request_metrics(&metric, None).await.unwrap();
+        db.upsert_llm_request_metrics(&metric, None).await.unwrap();
 
         let rows = db
             .llm_request_metrics_for_request("req-timeout")
@@ -30856,10 +31059,10 @@ mod tests {
             stream: ProviderStreamTelemetry::non_streaming(),
             outcome: LlmAttemptOutcome::TimedOut,
         };
-        db.upsert_llm_request_metrics(&first).await.unwrap();
+        db.upsert_llm_request_metrics(&first, None).await.unwrap();
         first.outcome = LlmAttemptOutcome::Success;
         first.total_duration_ms = 1;
-        db.upsert_llm_request_metrics(&first).await.unwrap();
+        db.upsert_llm_request_metrics(&first, None).await.unwrap();
 
         let rows = db
             .llm_request_metrics_for_request("req-first-wins")
@@ -30877,56 +31080,62 @@ mod tests {
         db.create_conversation("conv-ttft", "slug-ttft", "/tmp", true, None, None)
             .await
             .unwrap();
-        db.upsert_llm_request_metrics(&LlmAttemptMetrics {
-            capacity_plan_id: None,
-            conversation_id: "conv-ttft".to_string(),
-            root_conversation_id: "conv-ttft".to_string(),
-            request_id: "req-1".to_string(),
-            retry_attempt: 1,
-            provider: "anthropic".to_string(),
-            model: "claude-sonnet-5".to_string(),
-            transport: LlmTransport::HttpSse,
-            total_duration_ms: 4_000,
-            stream: ProviderStreamTelemetry {
-                dispatch_to_first_provider_event_ms: Some(100),
-                dispatch_to_first_generation_event_ms: Some(900),
-                dispatch_to_first_visible_text_ms: Some(950),
-                provider_event_count: 1,
-                generation_event_count: 1,
-                visible_text_event_count: 1,
-                max_provider_gap_ms: Some(100),
-                max_generation_gap_ms: Some(100),
-                output_kind: StreamTelemetryOutputKind::Text,
-                completed: true,
+        db.upsert_llm_request_metrics(
+            &LlmAttemptMetrics {
+                capacity_plan_id: None,
+                conversation_id: "conv-ttft".to_string(),
+                root_conversation_id: "conv-ttft".to_string(),
+                request_id: "req-1".to_string(),
+                retry_attempt: 1,
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-5".to_string(),
+                transport: LlmTransport::HttpSse,
+                total_duration_ms: 4_000,
+                stream: ProviderStreamTelemetry {
+                    dispatch_to_first_provider_event_ms: Some(100),
+                    dispatch_to_first_generation_event_ms: Some(900),
+                    dispatch_to_first_visible_text_ms: Some(950),
+                    provider_event_count: 1,
+                    generation_event_count: 1,
+                    visible_text_event_count: 1,
+                    max_provider_gap_ms: Some(100),
+                    max_generation_gap_ms: Some(100),
+                    output_kind: StreamTelemetryOutputKind::Text,
+                    completed: true,
+                },
+                outcome: LlmAttemptOutcome::Success,
             },
-            outcome: LlmAttemptOutcome::Success,
-        })
+            None,
+        )
         .await
         .unwrap();
-        db.upsert_llm_request_metrics(&LlmAttemptMetrics {
-            capacity_plan_id: None,
-            conversation_id: "conv-ttft".to_string(),
-            root_conversation_id: "conv-ttft".to_string(),
-            request_id: "req-2".to_string(),
-            retry_attempt: 2,
-            provider: "openai".to_string(),
-            model: "gpt-5.6-sol".to_string(),
-            transport: LlmTransport::HttpJson,
-            total_duration_ms: 8_000,
-            stream: ProviderStreamTelemetry {
-                dispatch_to_first_provider_event_ms: Some(150),
-                dispatch_to_first_generation_event_ms: None,
-                dispatch_to_first_visible_text_ms: None,
-                provider_event_count: 1,
-                generation_event_count: 0,
-                visible_text_event_count: 0,
-                max_provider_gap_ms: Some(150),
-                max_generation_gap_ms: None,
-                output_kind: StreamTelemetryOutputKind::None,
-                completed: false,
+        db.upsert_llm_request_metrics(
+            &LlmAttemptMetrics {
+                capacity_plan_id: None,
+                conversation_id: "conv-ttft".to_string(),
+                root_conversation_id: "conv-ttft".to_string(),
+                request_id: "req-2".to_string(),
+                retry_attempt: 2,
+                provider: "openai".to_string(),
+                model: "gpt-5.6-sol".to_string(),
+                transport: LlmTransport::HttpJson,
+                total_duration_ms: 8_000,
+                stream: ProviderStreamTelemetry {
+                    dispatch_to_first_provider_event_ms: Some(150),
+                    dispatch_to_first_generation_event_ms: None,
+                    dispatch_to_first_visible_text_ms: None,
+                    provider_event_count: 1,
+                    generation_event_count: 0,
+                    visible_text_event_count: 0,
+                    max_provider_gap_ms: Some(150),
+                    max_generation_gap_ms: None,
+                    output_kind: StreamTelemetryOutputKind::None,
+                    completed: false,
+                },
+                outcome: LlmAttemptOutcome::ServerError,
             },
-            outcome: LlmAttemptOutcome::ServerError,
-        })
+            None,
+        )
         .await
         .unwrap();
 
@@ -30954,7 +31163,9 @@ mod tests {
             },
             outcome: LlmAttemptOutcome::Success,
         };
-        db.upsert_llm_request_metrics(&replacement).await.unwrap();
+        db.upsert_llm_request_metrics(&replacement, None)
+            .await
+            .unwrap();
 
         let rows = db
             .usage_recent_llm_metrics("1970-01-01T00:00:00+00:00")
@@ -31716,6 +31927,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -31842,6 +32054,7 @@ mod tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -31952,6 +32165,7 @@ mod tests {
             None,
             None,
             phoenix_core::llm_language::LlmLanguage::default(),
+            None,
         )
         .await
         .unwrap();
@@ -32274,6 +32488,9 @@ mod tests {
             .unwrap();
         let mut next = request;
         next.attempt += 1;
+        db.pin_conversation_access_plan_if_unset("unchanged-replan", "test")
+            .await
+            .unwrap();
         assert!(db
             .update_conversation_model_and_effort_with_replan(
                 "unchanged-replan",

@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { AlarmClock } from 'lucide-react';
+import { AlarmClock, CircleHelp } from 'lucide-react';
 import type { Reminder } from '../generated/Reminder';
 import type { ConversationReminders, ReminderWake } from './useConversationReminders';
 import { formatReminderTime, formatReminderWakeTime, reminderLocalInput } from './reminderTime';
 import './ReminderWake.css';
 
-const STATE_ORDER = { due: 0, scheduled: 1, cancelled: 2 };
+const STATE_ORDER = { scheduled: 0, due: 1, cancelled: 2 };
 /** Text beyond this (or any multi-line text) is clamped until the row is expanded. */
 const LONG_TEXT_CHARS = 120;
 
@@ -14,7 +14,7 @@ function reminderWakeLabel(wake: ReminderWake): string | null {
     case 'none': return null;
     case 'unknown': return 'wake unknown';
     case 'active': return [
-      wake.dueCount > 0 && `${wake.dueCount} due`,
+      wake.awaitingAdmission > 0 && `${wake.awaitingAdmission} due`,
       wake.next && `next wake ${formatReminderWakeTime(wake.next)}`,
     ].filter(Boolean).join(' · ');
   }
@@ -23,7 +23,7 @@ function reminderWakeLabel(wake: ReminderWake): string | null {
 function reminderWakeTitle(handle: ConversationReminders): string {
   const { wake } = handle;
   const base = wake.kind === 'active' ? [
-    wake.dueCount > 0 && `${wake.dueCount} reminder${wake.dueCount === 1 ? ' is' : 's are'} due`,
+    wake.awaitingAdmission > 0 && `${wake.awaitingAdmission} due, awaiting delivery`,
     wake.next && `next wake ${formatReminderWakeTime(wake.next)}`,
   ].filter(Boolean).join('; ')
     : wake.kind === 'unknown' ? 'Reminder state could not be loaded'
@@ -34,6 +34,10 @@ function reminderWakeTitle(handle: ConversationReminders): string {
 /** Whether the status item has anything to say (or must stay reachable for an action's outcome). */
 function reminderWakeVisible(handle: ConversationReminders): boolean {
   return handle.wake.kind !== 'none' || handle.hasPendingOutcome;
+}
+
+function hasReminderHistory(handle: ConversationReminders): boolean {
+  return handle.reminders?.some((reminder) => reminder.state.kind === 'due') ?? false;
 }
 
 /** Polite live region announcing list-load failures; mounted for the conversation's lifetime. */
@@ -95,7 +99,7 @@ function ReminderCard({ reminder, confirmed, readOnly, saving, editing, onResche
   return <li className={`reminder-card reminder-card--${reminder.state.kind}`}>
     <span className="reminder-card__state">{confirmed
       ? `${confirmed === 'cancel' ? 'Cancellation' : 'Reschedule'} saved — list not refreshed`
-      : reminder.state.kind === 'due' ? 'Reminder due' : reminder.state.kind === 'cancelled' ? 'Cancelled' : 'Upcoming'}</span>
+      : reminder.state.kind === 'due' ? 'Deadline reached' : reminder.state.kind === 'cancelled' ? 'Cancelled' : 'Upcoming'}</span>
     <p id={textId} className={long && !textExpanded ? 'reminder-card__text reminder-card__text--clamped' : 'reminder-card__text'}>{reminder.text}</p>
     {long && <button type="button" className="reminder-card__text-toggle" aria-expanded={textExpanded} aria-controls={textId}
       onClick={() => setTextExpanded((value) => !value)}>{textExpanded ? 'Show less' : 'Show full text'}</button>}
@@ -123,7 +127,7 @@ function wakeClass(handle: ConversationReminders): string {
   return [
     'statebar-reminder',
     `statebar-reminder--${handle.wake.kind}`,
-    handle.wake.kind === 'active' && handle.wake.dueCount > 0 ? 'statebar-reminder--due' : '',
+    handle.wake.kind === 'active' && handle.wake.awaitingAdmission > 0 ? 'statebar-reminder--due' : '',
     handle.loadError ? 'statebar-reminder--stale' : '',
   ].filter(Boolean).join(' ');
 }
@@ -159,8 +163,9 @@ export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationR
       || (dialogRef.current?.contains(active) === true && active.matches(':disabled'));
     if (stranded) focusFirstControl(dialogRef.current);
   });
-  if (!open && !reminderWakeVisible(handle)) return null;
-  const label = reminderWakeLabel(handle.wake) ?? 'reminders';
+  const showWake = reminderWakeVisible(handle);
+  if (!open && !showWake && !hasReminderHistory(handle)) return null;
+  const label = showWake ? reminderWakeLabel(handle.wake) ?? 'reminders' : 'Reminder history';
   const close = (returnFocus: boolean) => {
     focusInside.current = false;
     setOpen(false);
@@ -184,10 +189,11 @@ export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationR
       }
     }}>
     <button ref={triggerRef} type="button" className={wakeClass(handle)} aria-expanded={open}
-      aria-controls={open ? popoverId : undefined} aria-haspopup="dialog" title={reminderWakeTitle(handle)}
+      aria-controls={open ? popoverId : undefined} aria-haspopup="dialog"
+      aria-label={showWake ? undefined : label} title={showWake ? reminderWakeTitle(handle) : label}
       onClick={() => (open ? close(false) : setOpen(true))}>
       <AlarmClock size={14} aria-hidden="true" />
-      <span>{label}</span>
+      {showWake && <span>{label}</span>}
     </button>
     {open && <div ref={dialogRef} id={popoverId} role="dialog" aria-label="Reminders" tabIndex={-1}
       className="statebar-reminder-popover">
@@ -196,27 +202,30 @@ export function ReminderWakeStatus({ handle, readOnly }: { handle: ConversationR
   </div>;
 }
 
-/** Mobile collapsed bar: clock glyph plus due count / next wake time, or a fallback while an outcome is pending. */
-export function ReminderWakeGlyph({ handle }: { handle: ConversationReminders }) {
+export function ReminderWakeGlyph({ handle, iconOnly }: { handle: ConversationReminders; iconOnly: boolean }) {
   const { wake } = handle;
   if (!reminderWakeVisible(handle)) return null;
+  const className = `${wakeClass(handle)} statebar-reminder--glyph`;
+  const title = reminderWakeTitle(handle);
+  const Icon = handle.loadError ? CircleHelp : AlarmClock;
+  const label = wake.kind === 'none' ? 'Reminder details' : title;
   const text = wake.kind === 'active' ? [
-    wake.dueCount > 0 && `${wake.dueCount} due`,
+    wake.awaitingAdmission > 0 && `${wake.awaitingAdmission} due`,
     wake.next && formatReminderWakeTime(wake.next),
   ].filter(Boolean).join(' · ') : wake.kind === 'unknown' ? '?' : 'reminders';
-  return <span className={`${wakeClass(handle)} statebar-reminder--glyph`} title={reminderWakeTitle(handle)}>
-    <AlarmClock size={14} aria-hidden="true" />
-    <span>{text}</span>
+  return <span className={className} title={label} role="img" aria-label={label}>
+    <Icon size={14} aria-hidden="true" />
+    {!iconOnly && <span>{text}</span>}
   </span>;
 }
 
 /** Mobile expanded drawer section holding the reminder list. */
 export function ReminderDrawerSection({ handle, readOnly }: { handle: ConversationReminders; readOnly: boolean }) {
-  if (!reminderWakeVisible(handle)) return null;
+  if (!reminderWakeVisible(handle) && !hasReminderHistory(handle)) return null;
   return <section className="statebar-mobile-section statebar-mobile-section--reminders" aria-label="Reminders">
     <div className="statebar-reminder-drawer-heading">
       <AlarmClock size={16} aria-hidden="true" />
-      <span>{reminderWakeLabel(handle.wake) ?? 'Reminders'}</span>
+      <span>{reminderWakeLabel(handle.wake) ?? (handle.hasPendingOutcome ? 'Reminders' : 'Reminder history')}</span>
     </div>
     <ReminderList handle={handle} readOnly={readOnly} />
   </section>;

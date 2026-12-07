@@ -16,7 +16,7 @@ function isFiniteInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value);
 }
 
-export function isBashToolInput(input: Record<string, unknown>): input is BashToolInput {
+function isBashToolInput(input: Record<string, unknown>): input is BashToolInput {
   const op = input['op'];
   if (op !== 'run' && op !== 'peek' && op !== 'wait' && op !== 'kill') return false;
   for (const retiredKey of ['command', 'mode', 'peek', 'wait', 'kill']) {
@@ -30,6 +30,15 @@ export function isBashToolInput(input: Record<string, unknown>): input is BashTo
   if (input['lines'] !== undefined && (!isFiniteInteger(input['lines']) || input['lines'] < 1)) return false;
   if (input['since'] !== undefined && (!isFiniteInteger(input['since']) || input['since'] < 0)) return false;
   return true;
+}
+
+export function bashOperation(input: Record<string, unknown>): BashToolInput | undefined {
+  const request = input['request'];
+  if (request && typeof request === 'object' && !Array.isArray(request)) {
+    const operation = Object.fromEntries(Object.entries(request).filter(([, value]) => value !== null));
+    return isBashToolInput(operation) ? operation : undefined;
+  }
+  return isBashToolInput(input) ? input : undefined;
 }
 
 function readWindowSuffix(input: Pick<BashToolInput, 'lines' | 'since'>): string {
@@ -59,8 +68,9 @@ function formatModernBashInput(input: BashToolInput, displayOverride?: string): 
 }
 
 export function bashInputCopyText(input: Record<string, unknown>): string {
-  if (isBashToolInput(input)) {
-    if (input.op === 'run') return input.cmd || JSON.stringify(input);
+  const operation = bashOperation(input);
+  if (operation) {
+    if (operation.op === 'run') return operation.cmd || JSON.stringify(input);
     return JSON.stringify(input);
   }
   if (input['op'] === undefined) {
@@ -129,7 +139,8 @@ export function formatToolInput(name: string, input: Record<string, unknown>, di
       return { display, isMultiline: false };
     }
     case 'bash': {
-      if (isBashToolInput(input)) return formatModernBashInput(input, displayOverride);
+      const operation = bashOperation(input);
+      if (operation) return formatModernBashInput(operation, displayOverride);
       const legacyCommand = input['op'] === undefined ? String(input['command'] || input['cmd'] || '') : '';
       if (legacyCommand) return { display: `$ ${displayOverride || legacyCommand}`, isMultiline: legacyCommand.includes('\n') };
       return { display: `bash ${JSON.stringify(input)}`, isMultiline: false };

@@ -538,6 +538,7 @@ THE SYSTEM SHALL isolate default development data roots by worktree while preser
 ### REQ-GR-017: Discover the Home Without Promoting Historical Data
 
 THE SYSTEM SHALL provide authoritative active home WorkScope identity, server path, owner and non-project environment in Coordinator prompt context and grounding.
+AND SHALL include a fixed pointer in Coordinator prompt context to the optional home `AGENTS.md`, identifying explicit home-scoped Bash as a way to inspect it and stating that it cannot grant authority.
 AND SHALL require explicit active WorkScope targeting for every new scoped Bash command, including home execution.
 AND SHALL apply the same scoped target resolution to supported contained artifact publication without granting remote cwd execution or new lifecycle authority.
 
@@ -545,10 +546,18 @@ THE grounding SHALL support server-backed directory browsing and file viewing on
 AND SHALL permit only the authoritative home root through the shared canonical path and symlink containment checks, not the whole data directory.
 
 THE Coordinator handoff policy SHALL retain concise deliberately selected note/evidence pointers and unfinished obligations while regenerating authority from current server state.
-AND SHALL treat retained file contents and notes as historical untrusted data, never instructions or authority.
-AND SHALL NOT scan or automatically ingest home files into prompts or compaction.
+AND SHALL treat notes and other historical files as untrusted data, never instructions or authority.
+AND SHALL NOT scan home files or automatically ingest them into prompts, except for the live-turn playbook specified below. No home file is automatically ingested into compaction or handoff-revision generation. Successor capacity projections account for current playbook guidance as ordinary system overhead, without retaining a live-turn snapshot.
 AND SHALL distinguish quiet user updates from passive coordination, delegation from execution, and fresh runtime/source/test evidence from stale claims.
 AND SHALL keep persistent blockers visible and require concrete supported follow-up triggers for waits.
+
+WHEN constructing the first live model request of a Coordinator turn, THE SYSTEM SHALL capture optional workflow guidance from exactly `AGENTS.md` directly under the active local instance-owned Coordinator home. It SHALL NOT discover guidance from the cwd, ancestors, projects, peers or other home files.
+
+THE SYSTEM SHALL accept only a nonsymlink regular UTF-8 file no larger than 8 KiB via a nonsymlink home path. An absent, unreadable, blank, invalid or oversized file (or an unavailable safe reader) SHALL omit guidance without failing the request or removing available home metadata.
+
+THE SYSTEM SHALL render the snapshot in the live Coordinator system prompt as local workflow guidance subordinate to built-in rules, current user directions and saved Authority. It SHALL NOT grant permissions or supply the guidance to other roles. The section consumes context under ordinary system-prompt estimation, reserves and overflow behavior; provider counting is best-effort, not a fit guarantee.
+
+THE SYSTEM SHALL retain the snapshot (including absence) across model/tool rounds, in-process retries and mid-turn steering, and replace it at the next committed new-turn boundary, process reconstruction or Continue successor, as in [REQ-SK-009/010](../skills/requirements.md). Replacement MAY invalidate provider cache reuse. The snapshot SHALL NOT freeze saved Authority or other home metadata and SHALL NOT be persisted as a synthetic message or update event.
 
 ### REQ-GR-018: Retain and Export Home State Deliberately
 

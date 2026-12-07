@@ -1,0 +1,46 @@
+id: list-writes-through-list-write
+language: Rust
+severity: error
+message: |
+  This SQL writes a table the product-conversation list is read from, outside
+  `phoenix_db::list_write`. Run it with `list_write::query`,
+  `list_write::query_scalar` or `list_write::query_builder`, so the list stream
+  learns that the list may have changed.
+note: "REQ-API-035; see crates/phoenix-db/src/list_write.rs"
+rule:
+  all:
+    - any:
+        - kind: string_literal
+        - kind: raw_string_literal
+    - regex: '(?is)\b(insert(\s+or\s+\w+)?\s+into|update(\s+or\s+\w+)?|delete\s+from|replace\s+into)\s+(conversations|product_conversations|product_conversation_read_state|messages|coordinator_watches|coordinator_watch_events|work_scope_pr_associations|product_creation_jobs|conversation_creation_jobs)\b'
+    - not:
+        inside:
+          kind: call_expression
+          has:
+            field: function
+            regex: '(^|::)list_write::(query|query_scalar|query_builder)(\s*::\s*<.*>)?$'
+          stopBy: end
+    - not:
+        inside:
+          all:
+            - any:
+                - kind: mod_item
+                - kind: function_item
+                - kind: impl_item
+            - follows:
+                kind: attribute_item
+                regex: '^#\[\s*(cfg\(\s*test\s*\)|(?:tokio::)?test)\s*\]$'
+                stopBy:
+                  not:
+                    kind: attribute_item
+          stopBy: end
+ignores:
+  - "**/migrations/**"
+  - "**/migrations.rs"
+  - "**/ddl.rs"
+  - "**/tests/**"
+  - "**/*_tests.rs"
+  - "**/tests.rs"
+  - "**/test_support.rs"
+  - "**/testing.rs"
+  - "**/*_tests/**"

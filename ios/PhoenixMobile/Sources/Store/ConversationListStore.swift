@@ -323,6 +323,11 @@ final class ConversationListStore {
     /// Apply an externally fetched list (background attention check) so a
     /// cold open renders fresher data. Skipped while a foreground refresh
     /// is in flight; the generation guard semantics match refresh().
+    /// The list stream ended an attempt without a list.
+    func recordListFailure(_ error: Error) {
+        lastError = (error as? APIError)?.errorDescription ?? error.localizedDescription
+    }
+
     struct ExternalRefreshToken: Equatable {
         fileprivate let generation: Int
         fileprivate let readStateGeneration: Int
@@ -340,14 +345,29 @@ final class ConversationListStore {
         !isRefreshing && token.generation == externalMutationGeneration
     }
 
+    /// A list read before an applied one cannot replace it. `supersedingRefresh`:
+    /// the list stream's, which a refresh under way does not hold back; that
+    /// refresh's answer is dropped instead.
     @discardableResult
     func applyExternal(
         _ fresh: [Conversation],
         preserving localRows: [Conversation] = [],
         annotations page: PhoenixAPI.ConversationListPage? = nil,
-        startedAt token: ExternalRefreshToken
+        startedAt token: ExternalRefreshToken,
+        supersedingRefresh: Bool = false
     ) -> Bool {
-        guard canApplyExternal(startedAt: token) else { return false }
+        guard supersedingRefresh
+            ? token.generation == externalMutationGeneration
+            : canApplyExternal(startedAt: token)
+        else { return false }
+        if supersedingRefresh, isRefreshing {
+            generation += 1
+            refreshToken = nil
+            upsertsDuringRefresh.removeAll()
+            exclusionsDuringRefresh.removeAll()
+            readStatesDuringRefresh.removeAll()
+        }
+        externalMutationGeneration += 1
         var preservedByAggregate = Dictionary(uniqueKeysWithValues: localRows.map {
             ($0.aggregateIdentity, $0)
         })

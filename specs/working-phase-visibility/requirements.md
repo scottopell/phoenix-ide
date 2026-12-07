@@ -94,6 +94,10 @@ phase) with an optional **retry modifier** (derived from the most recent
 unresolved `LlmAttempt` event for this turn; see
 `specs/llm-retry-visibility/`)
 
+WHEN the compact StateBar is collapsed
+THE SYSTEM SHALL show the short reason and any live timer in the row
+AND SHALL expose the full reason and retry modifier in the expanded runtime section.
+
 WHEN multiple potential live timers exist for a single phase
 THE SYSTEM SHALL display exactly one elapsed-time counter in the StateBar,
 selected by the precedence:
@@ -172,6 +176,10 @@ activity:
 - Last-known agent activity, with elapsed time **frozen at disconnect**:
   `last: awaiting LLM response 12s`
 
+WHEN that StateBar is compact and collapsed
+THE SYSTEM SHALL show the connection label in the row
+AND SHALL keep the last-known activity and its frozen elapsed time in the expanded runtime section.
+
 WHEN the connection re-establishes
 THE SYSTEM SHALL resume live derivation from the (possibly new) phase carried
 in the next `Init` snapshot
@@ -209,9 +217,9 @@ StateBar's `awaiting LLM response Ns` text (REQ-WPV-003 / REQ-WPV-007).
 ### REQ-WPV-007: First-Byte Sub-Phase Distinction
 
 WHEN the first token of an LLM response arrives over the SSE stream
-THE SYSTEM SHALL transition the displayed base reason from `awaiting LLM response Ns`
-(pre-first-byte) to `streaming` (post-first-byte), without resetting the
-phase elapsed timer
+THE SYSTEM SHALL transition the displayed base reason from the pre-first-byte label
+(`model wait` in the collapsed compact row, `awaiting LLM response` in details)
+to `streaming` without resetting the phase elapsed timer
 
 WHEN displaying `streaming`
 THE SYSTEM SHALL NOT show an elapsed counter (the stream itself is visible

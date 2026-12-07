@@ -138,6 +138,15 @@ fn traverse_absolute_directory_without_symlinks(
     path: &Path,
     create_missing: bool,
 ) -> Result<(PathBuf, DirectoryIdentity), ConversationCwdError> {
+    let (canonical, directory) = open_absolute_directory(path, create_missing)?;
+    Ok((canonical, directory_identity(&directory)?))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_absolute_directory(
+    path: &Path,
+    create_missing: bool,
+) -> Result<(PathBuf, std::os::fd::OwnedFd), ConversationCwdError> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -210,8 +219,7 @@ fn traverse_absolute_directory_without_symlinks(
         current = unsafe { OwnedFd::from_raw_fd(next) };
         canonical.push(segment);
     }
-    let identity = directory_identity(&current)?;
-    Ok((canonical, identity))
+    Ok((canonical, current))
 }
 
 #[cfg(not(unix))]

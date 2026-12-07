@@ -349,6 +349,7 @@ pub struct ProductCreationIntent<I = Vec<ProductCreationImage>> {
     pub origin: ProductCreationOrigin,
     pub model: Option<String>,
     pub effort: Option<ModelEffort>,
+    pub access_plan: Option<String>,
     pub llm_language: LlmLanguage,
     pub images: I,
 }
@@ -401,6 +402,7 @@ impl ProductCreationIntent<StoredProductCreationImages> {
             && self.objective == retry.objective
             && self.model == retry.model
             && self.effort == retry.effort
+            && self.access_plan == retry.access_plan
             && self.llm_language == retry.llm_language
             && match &self.images {
                 StoredProductCreationImages::Live(images) => images == &retry.images,
@@ -426,6 +428,7 @@ impl ProductCreationIntent<StoredProductCreationImages> {
             origin: self.origin.clone(),
             model: self.model.clone(),
             effort: self.effort,
+            access_plan: self.access_plan.clone(),
             llm_language: self.llm_language,
             images: images.clone(),
         })
@@ -875,6 +878,7 @@ fn parse_product_creation_job_row(row: SqliteRow) -> Result<ProductCreationJobRe
             objective: row.try_get("objective")?,
             origin: ProductCreationOrigin::from_row(&row)?,
             model: row.try_get("model")?,
+            access_plan: row.try_get("access_plan")?,
             effort: row
                 .try_get::<Option<String>, _>("effort")?
                 .map(|value| {
@@ -995,7 +999,7 @@ impl Database {
         request_id: &str,
     ) -> DbResult<Option<ProductCreationJobRecord>> {
         sqlx::query(
-            "SELECT j.request_id, j.product_conversation_id, j.cwd, j.objective, j.objective_origin, j.objective_slack_request_id, j.objective_source_instance_id, j.objective_source_product_conversation_id, j.objective_source_transcript_id, j.objective_source_message_id, j.objective_source_tool_use_id, j.model, j.effort, j.llm_language, j.status,
+            "SELECT j.request_id, j.product_conversation_id, j.cwd, j.objective, j.objective_origin, j.objective_slack_request_id, j.objective_source_instance_id, j.objective_source_product_conversation_id, j.objective_source_transcript_id, j.objective_source_message_id, j.objective_source_tool_use_id, j.model, j.effort, j.access_plan, j.llm_language, j.status,
                     j.provisioning_stage, j.stage_updated_at_unix_micros,
                     j.accepted_at_unix_micros, j.updated_at_unix_micros, j.attempt_count,
                     j.claim_generation, j.claim_worker_id, j.claim_token,
@@ -1371,14 +1375,14 @@ impl Database {
                 "historical internal creation provenance cannot be used for a new request".into(),
             ));
         }
-        let inserted = sqlx::query(
+        let inserted = crate::list_write::query(
             "INSERT OR IGNORE INTO product_creation_jobs (
                 request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id,
                 objective_source_product_conversation_id, objective_source_transcript_id,
                 objective_source_message_id, objective_source_tool_use_id, objective_source_instance_id,
                 model, effort, llm_language, status,
-                accepted_at_unix_micros, updated_at_unix_micros, stage_updated_at_unix_micros
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?14, ?6, ?7, ?8, ?9, ?15, ?10, ?11, ?12, 'accepted', ?13, ?13, ?13)",
+                accepted_at_unix_micros, updated_at_unix_micros, stage_updated_at_unix_micros, access_plan
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?14, ?6, ?7, ?8, ?9, ?15, ?10, ?11, ?12, 'accepted', ?13, ?13, ?13, ?16)",
         )
         .bind(request_id)
         .bind(conversation_id.as_str())
@@ -1419,6 +1423,7 @@ impl Database {
         .bind(now)
         .bind(intent.origin.input_origin().slack_request_id())
         .bind(creation_source_instance_id(&intent.origin).map(|id| id.to_string()))
+        .bind(&intent.access_plan)
         .execute(&mut *connection)
         .await?
         .rows_affected();
@@ -1650,7 +1655,7 @@ impl Database {
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
         let now_str = datetime_to_unix_micros(now);
         let lease_until = datetime_to_unix_micros(now + lease_duration);
-        let job = sqlx::query(
+        let job = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'claimed', claim_generation = claim_generation + 1,
                  claim_worker_id = ?2, claim_token = ?3, claim_lease_until_unix_micros = ?4,
@@ -1661,7 +1666,7 @@ impl Database {
                  OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?1)
              ) AND (published_conversation_id IS NULL OR EXISTS (
                  SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id
-             )) RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort,
+             )) RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan,
                  llm_language, status, provisioning_stage, stage_updated_at_unix_micros,
                  accepted_at_unix_micros, updated_at_unix_micros,
                  attempt_count, claim_generation, claim_worker_id, claim_token,
@@ -1687,9 +1692,10 @@ impl Database {
         .bind(token)
         .bind(lease_until)
         .bind(request_id)
-        .try_map(parse_product_creation_job_row)
         .fetch_optional(&self.pool)
-        .await?;
+        .await?
+        .map(parse_product_creation_job_row)
+        .transpose()?;
         let Some(job) = job else {
             return Ok(None);
         };
@@ -1714,7 +1720,7 @@ impl Database {
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
         let now_str = datetime_to_unix_micros(now);
         let lease_until = datetime_to_unix_micros(now + lease_duration);
-        let job = sqlx::query(
+        let job = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'claimed',
                  claim_generation = claim_generation + 1,
@@ -1735,7 +1741,7 @@ impl Database {
                           accepted_at_unix_micros ASC, request_id ASC
                  LIMIT 1
              )
-             RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort,
+             RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan,
                  llm_language, status, provisioning_stage, stage_updated_at_unix_micros,
                  accepted_at_unix_micros, updated_at_unix_micros,
                  attempt_count, claim_generation, claim_worker_id, claim_token,
@@ -1760,9 +1766,10 @@ impl Database {
         .bind(token)
         .bind(lease_until)
         .bind(now_str)
-        .try_map(parse_product_creation_job_row)
         .fetch_optional(&self.pool)
-        .await?;
+        .await?
+        .map(parse_product_creation_job_row)
+        .transpose()?;
         let Some(job) = job else {
             return Ok(None);
         };
@@ -1802,7 +1809,7 @@ impl Database {
             return Ok(ProductCreationPinOutcome::Conflict(existing));
         }
         let now = unix_micros_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET pin_exact_checkout_oid = ?2,
                  pin_logical_base = ?3,
@@ -1849,7 +1856,7 @@ impl Database {
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = self.product_creation_fence_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET stage_updated_at_unix_micros = CASE
                      WHEN provisioning_stage = ?1 THEN stage_updated_at_unix_micros ELSE ?2 END,
@@ -1928,7 +1935,7 @@ impl Database {
             return Ok(false);
         };
         let Some(retry_at) = next_product_creation_retry_at(current_attempt_count, now) else {
-            let updated = sqlx::query(
+            let updated = crate::list_write::query(
                 "UPDATE product_creation_jobs
                  SET status = 'failed', claim_worker_id = NULL, claim_token = NULL,
                      claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL,
@@ -1947,7 +1954,7 @@ impl Database {
             .await?;
             return Ok(updated.rows_affected() == 1);
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'retry_scheduled', attempt_count = attempt_count + 1,
                  claim_worker_id = NULL, claim_token = NULL,
@@ -2018,7 +2025,7 @@ impl Database {
         now: DateTime<Utc>,
         lease_duration: chrono::Duration,
     ) -> DbResult<bool> {
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET claim_lease_until_unix_micros = ?1,
                  updated_at_unix_micros = ?2
@@ -2064,7 +2071,7 @@ impl Database {
             3 => 10,
             _ => 30,
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET delivery_attempt_count = ?2,
                  status = CASE WHEN ?3 THEN 'delivery_failed' ELSE status END,
@@ -2104,7 +2111,7 @@ impl Database {
         cleanup_error: &str,
         now: DateTime<Utc>,
     ) -> DbResult<bool> {
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'cleanup_ambiguous', claim_worker_id = NULL, claim_token = NULL,
                  claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL,
@@ -2202,8 +2209,17 @@ impl Database {
         )
         .await?;
         insert_conversation_tx(&mut tx, &input.conversation).await?;
+        crate::list_write::query(
+            "UPDATE conversations SET access_plan = (
+                 SELECT access_plan FROM product_creation_jobs WHERE request_id = ?1
+             ) WHERE id = ?2",
+        )
+        .bind(&input.request_id)
+        .bind(&input.conversation.id)
+        .execute(&mut *tx)
+        .await?;
         let commit_now = unix_micros_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'delivery_pending', retry_at_unix_micros = NULL, staging_path = ?2,
                  staging_repo_root = ?3, staging_exact_oid = ?4,
@@ -2267,7 +2283,7 @@ impl Database {
         repo_root: &str,
         exact_oid: &str,
     ) -> DbResult<bool> {
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET staging_path = ?1, staging_repo_root = ?2, staging_exact_oid = ?3,
                  updated_at_unix_micros = ?4
@@ -2316,7 +2332,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(None);
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET claim_generation = claim_generation + 1,
                  claim_worker_id = ?1,
@@ -2361,7 +2377,7 @@ impl Database {
 
     pub async fn retry_failed_product_creation_delivery(&self, request_id: &str) -> DbResult<bool> {
         let now = unix_micros_now();
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'delivery_pending', delivery_attempt_count = 1,
                  delivery_retry_at_unix_micros = ?1, updated_at_unix_micros = ?1
@@ -2407,7 +2423,7 @@ impl Database {
         cursor: Option<(i64, String)>,
     ) -> DbResult<Vec<ProductCreationRecoveryJobRecord>> {
         sqlx::query(
-            "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, llm_language, status,
+            "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
                     CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation' AND EXISTS (
                       SELECT 1 FROM product_conversations product
@@ -2460,6 +2476,7 @@ impl Database {
                     objective: row.try_get("objective")?,
                     origin: ProductCreationOrigin::from_row(&row)?,
                     model: row.try_get("model")?,
+                    access_plan: row.try_get("access_plan")?,
                     effort: row
                         .try_get::<Option<String>, _>("effort")?
                         .map(|value| {
@@ -2531,11 +2548,11 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        crate::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
             .bind(&published_conversation_id)
             .execute(&mut *tx)
             .await?;
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'published', claim_worker_id = NULL, claim_token = NULL,
                  claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL,
@@ -2769,7 +2786,7 @@ impl Database {
     ) -> DbResult<bool> {
         let now_micros = datetime_to_unix_micros(now);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let generation: Option<i64> = sqlx::query_scalar(
+        let generation: Option<i64> = crate::list_write::query_scalar(
             "UPDATE product_creation_jobs
              SET status = 'cancelling', claim_generation = claim_generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL,
@@ -2838,7 +2855,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         };
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'deletion_pending', claim_generation = claim_generation + 1,
                  claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL,
@@ -2885,7 +2902,7 @@ impl Database {
         let lease_until = now + lease_duration;
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, llm_language, status,
+            "SELECT request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, llm_language, status,
                     provisioning_stage, stage_updated_at_unix_micros,
                     accepted_at_unix_micros, updated_at_unix_micros, attempt_count,
                     claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros,
@@ -2917,7 +2934,7 @@ impl Database {
         };
         let request_id: String = row.try_get("request_id")?;
         let generation: i64 = row.try_get("claim_generation")?;
-        let claimed = sqlx::query(
+        let claimed = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until_unix_micros = ?3
@@ -2965,7 +2982,7 @@ impl Database {
         cleanup_error: &str,
         now: DateTime<Utc>,
     ) -> DbResult<bool> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'cleanup_ambiguous', retry_at_unix_micros = NULL,
                  deletion_requested_at_unix_micros = NULL,
@@ -2993,7 +3010,7 @@ impl Database {
         cleanup: &ProductCreationCleanupJob,
         next_attempt_at: DateTime<Utc>,
     ) -> DbResult<bool> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET updated_at_unix_micros = ?1,
                  cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL
@@ -3166,7 +3183,7 @@ impl Database {
         }
         match cleanup.job.status.as_str() {
             "cancelling" => {
-                let updated = sqlx::query(
+                let updated = crate::list_write::query(
                     "UPDATE product_creation_jobs
                      SET status = 'cancelled', cancelled_at_unix_micros = ?1,
                          updated_at_unix_micros = ?1,
@@ -3189,7 +3206,7 @@ impl Database {
                 }
             }
             "deletion_pending" => {
-                let deleted = sqlx::query(
+                let deleted = crate::list_write::query(
                     "DELETE FROM product_creation_jobs
                      WHERE request_id = ?1 AND status = 'deletion_pending' AND claim_generation = ?2
                        AND cleanup_worker_id = ?3 AND cleanup_token = ?4
@@ -4468,8 +4485,39 @@ mod product_creation_tests {
         ));
     }
 
+    #[test]
+    fn retry_identity_includes_access_plan() {
+        let stored_with = |access_plan: Option<&str>| {
+            let live = intent("/repo", "objective");
+            ProductCreationIntent {
+                cwd: live.cwd,
+                objective: live.objective,
+                origin: live.origin,
+                model: live.model,
+                effort: live.effort,
+                access_plan: access_plan.map(String::from),
+                llm_language: live.llm_language,
+                images: StoredProductCreationImages::Live(live.images),
+            }
+        };
+        let mut retry = intent("/repo", "objective");
+        retry.access_plan = Some("codex".to_string());
+        assert!(stored_with(Some("codex")).matches_retry(&retry));
+        assert!(!stored_with(Some("openai")).matches_retry(&retry));
+        assert!(!stored_with(None).matches_retry(&retry));
+        assert_eq!(
+            stored_with(Some("codex"))
+                .live_intent()
+                .unwrap()
+                .access_plan
+                .as_deref(),
+            Some("codex")
+        );
+    }
+
     fn intent(request_cwd: &str, objective: &str) -> ProductCreationIntent {
         ProductCreationIntent {
+            access_plan: None,
             origin: ProductCreationOrigin::UserApi,
             cwd: request_cwd.to_string(),
             objective: objective.to_string(),
@@ -7214,6 +7262,7 @@ mod product_creation_tests {
     async fn product_creation_accept_allocates_server_owned_product_id_and_allows_image_only() {
         let db = Database::open_in_memory().await.unwrap();
         let image_only = ProductCreationIntent {
+            access_plan: None,
             origin: ProductCreationOrigin::UserApi,
             cwd: "/repo/img".to_string(),
             objective: "   ".to_string(),
@@ -7260,6 +7309,7 @@ mod product_creation_tests {
             .accept_product_creation(
                 "req-empty",
                 &ProductCreationIntent {
+                    access_plan: None,
                     origin: ProductCreationOrigin::UserApi,
                     cwd: "/repo/empty".to_string(),
                     objective: " ".to_string(),
@@ -9672,6 +9722,7 @@ mod product_creation_tests {
                 None,
                 None,
                 LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();

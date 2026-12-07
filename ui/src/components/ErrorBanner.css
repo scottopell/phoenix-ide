@@ -1,0 +1,60 @@
+.error-access-plan {
+  margin-block: 0 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.error-sign-in {
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+}
+
+.error-input-area .error-action-bar {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+
+.error-action-bar .error-recovery-btn {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.error-dismiss-action {
+  margin-inline-start: auto;
+}
+
+.error-recovery-actions {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.error-plan-switch {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.error-plan-switch[open] {
+  flex-basis: 100%;
+}
+
+.error-plan-switch summary {
+  width: fit-content;
+  padding-block: 12px;
+}
+
+.error-plan-switch__options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-block-start: 6px;
+}
+
+.error-action-bar button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

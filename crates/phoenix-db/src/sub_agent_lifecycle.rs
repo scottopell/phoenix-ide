@@ -1061,7 +1061,7 @@ impl Database {
         insert_message_tx(tx, &instruction).await?;
         let idle = serde_json::to_string(&ConvState::Idle)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE conversations SET state = ?2, state_kind = 'idle', state_updated_at = ?3, updated_at = ?3
              WHERE id = ?1",
         )
@@ -1315,16 +1315,16 @@ impl Database {
                 .map_err(|_| lifecycle_conflict("sub-agent ordinal exceeds i64"))?;
             let cm = conv_mode_columns(&child.conv_mode);
             let title = schema::title_from_slug(&child.slug);
-            sqlx::query(
+            crate::list_write::query(
                 "INSERT INTO conversations (
                      id, product_conversation_id, slug, title, parent_conversation_id,
                      user_initiated, state, state_kind, state_updated_at, created_at, updated_at,
                      archived, transcript_generation, model, effort, llm_language, cm_kind,
                      cm_task_id, cm_task_title, cm_next_taskmd_id_hint, runtime_role,
-                     work_scope_id, sub_agent_cwd_override, service_tier
+                     work_scope_id, sub_agent_cwd_override, service_tier, access_plan
                  ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?8, ?8, 0, 1, ?9, ?10,
-                     ?11, ?12, ?13, ?14, ?15, 'sub_agent', ?16, ?17, ?18
+                     ?11, ?12, ?13, ?14, ?15, 'sub_agent', ?16, ?17, ?18, ?19
                  )",
             )
             .bind(&child.run.child_conversation_id)
@@ -1357,12 +1357,6 @@ impl Database {
                     .map(|cwd| cwd.to_string_lossy().into_owned()),
             )
             .bind(ServiceTier::Standard.as_wire_name())
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "INSERT INTO sub_agent_execution_routes (conversation_id, connection) VALUES (?1, ?2)",
-            )
-            .bind(&child.run.child_conversation_id)
             .bind(&child.connection)
             .execute(&mut *tx)
             .await?;
@@ -1378,7 +1372,7 @@ impl Database {
             let content = MessageContent::user(&child.initial_task);
             let content_json = serde_json::to_string(&content.to_stored_json())
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
-            sqlx::query(
+            crate::list_write::query(
                 "INSERT INTO messages (
                      message_id, conversation_id, sequence_id, message_type, content, created_at, origin_kind
                  ) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'sub_agent_task')",
@@ -1472,7 +1466,7 @@ impl Database {
                 return Err(lifecycle_conflict("unactivated membership lacks exact terminal batch"));
             }
             let encoded = serde_json::to_string(&state).map_err(|e| DbError::Serialization(e.to_string()))?;
-            sqlx::query("UPDATE conversations SET state = ?2, state_kind = ?3, state_updated_at = ?4, updated_at = ?5 WHERE id = ?1")
+            crate::list_write::query("UPDATE conversations SET state = ?2, state_kind = ?3, state_updated_at = ?4, updated_at = ?5 WHERE id = ?1")
                 .bind(&origin.parent_conversation_id).bind(&encoded).bind(crate::conv_state_kind(&state))
                 .bind(state_updated_at.to_rfc3339()).bind(Utc::now().to_rfc3339()).execute(&mut *tx).await?;
             Ok::<_, DbError>((tx, state, encoded))
@@ -1645,7 +1639,7 @@ impl Database {
                 )));
             }
             if !was_terminal {
-                sqlx::query("UPDATE conversations SET state = ?2, state_kind = 'failed', state_updated_at = ?3, updated_at = ?3 WHERE id = ?1")
+                crate::list_write::query("UPDATE conversations SET state = ?2, state_kind = 'failed', state_updated_at = ?3, updated_at = ?3 WHERE id = ?1")
                     .bind(child).bind(&state).bind(cancelled_at.to_rfc3339()).execute(&mut *tx).await?;
             }
             let projection = Self::live_unactivated_projection(&mut tx, &run_id)
@@ -1778,7 +1772,7 @@ impl Database {
         let failed = serde_json::to_string(&failed_state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
         for child in children {
-            sqlx::query(
+            crate::list_write::query(
                 "UPDATE conversations
                  SET state = ?2, state_kind = 'failed', state_updated_at = ?3, updated_at = ?3
                  WHERE id = ?1",
@@ -2010,7 +2004,7 @@ impl Database {
             let serialized = serde_json::to_string(&failed)
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
             let updated_at = requested_at.to_rfc3339();
-            sqlx::query(
+            crate::list_write::query(
                 "UPDATE conversations
                  SET state = ?2, state_kind = 'failed',
                      state_updated_at = ?3, updated_at = ?3
@@ -2336,7 +2330,7 @@ impl Database {
         {
             return LocalAuthorityResult::DurableFactEstablished(Err(error.into()));
         }
-        if let Err(error) = sqlx::query(
+        if let Err(error) = crate::list_write::query(
             "UPDATE conversations
              SET state = ?2, state_kind = ?3, state_updated_at = ?4, updated_at = ?4
              WHERE id = ?1",
@@ -2480,7 +2474,7 @@ impl Database {
         let mut tx = self.begin_settlement_write().await?;
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
-        let updated = sqlx::query(
+        let updated = crate::list_write::query(
             "UPDATE conversations
              SET state = ?2, state_kind = ?3, state_updated_at = ?4, updated_at = ?5
              WHERE id = ?1",

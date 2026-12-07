@@ -1,6 +1,7 @@
 //! Request parsing and validation for the modern bash tool input schema.
 
 use crate::domain::kill_signal::KillSignal;
+use crate::domain::strict_tool_schema::{Field, StrictObject};
 use crate::work_scope::WorkScopeId;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -105,6 +106,160 @@ pub enum BashInvocation {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedBashRequest {
+    request: ScopedBashOperation,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ScopedBashOperation {
+    Run {
+        cmd: String,
+        work_scope_id: String,
+        label: Option<String>,
+        wait_seconds: Option<i64>,
+        lines: Option<i64>,
+        since: Option<i64>,
+    },
+    Peek {
+        handle: String,
+        lines: Option<i64>,
+        since: Option<i64>,
+    },
+    Wait {
+        handle: String,
+        wait_seconds: Option<i64>,
+        lines: Option<i64>,
+        since: Option<i64>,
+    },
+    Kill {
+        handle: String,
+        signal: Option<KillSignal>,
+    },
+}
+
+impl TryFrom<ScopedBashOperation> for BashInvocation {
+    type Error = String;
+
+    fn try_from(operation: ScopedBashOperation) -> Result<Self, Self::Error> {
+        Ok(match operation {
+            ScopedBashOperation::Run {
+                cmd,
+                work_scope_id,
+                label,
+                wait_seconds,
+                lines,
+                since,
+            } => Self::Run {
+                cmd,
+                target: BashSpawnTarget::WorkScope(
+                    WorkScopeId::parse(work_scope_id)
+                        .map_err(|error| format!("invalid work_scope_id for bash run: {error}"))?,
+                ),
+                label,
+                wait_seconds,
+                lines,
+                since,
+            },
+            ScopedBashOperation::Peek {
+                handle,
+                lines,
+                since,
+            } => Self::Peek {
+                handle,
+                lines,
+                since,
+            },
+            ScopedBashOperation::Wait {
+                handle,
+                wait_seconds,
+                lines,
+                since,
+            } => Self::Wait {
+                handle,
+                wait_seconds,
+                lines,
+                since,
+            },
+            ScopedBashOperation::Kill { handle, signal } => Self::Kill { handle, signal },
+        })
+    }
+}
+
+#[must_use]
+pub fn scoped_bash_schema() -> serde_json::Value {
+    let handle = || Field::NonemptyText("Handle returned by bash run.");
+    let wait_seconds = || {
+        Field::Integer {
+            description:
+                "Seconds to wait for a result (default 30). This does not stop the process.",
+            minimum: 0,
+            maximum: Some(900),
+        }
+        .nullable()
+    };
+    let lines = || {
+        Field::Integer {
+            description: "Return the last N lines (default 200). Use either lines or since.",
+            minimum: 1,
+            maximum: None,
+        }
+        .nullable()
+    };
+    let since = || {
+        Field::Integer {
+            description: "Return lines after this offset. Use either lines or since.",
+            minimum: 1,
+            maximum: None,
+        }
+        .nullable()
+    };
+    StrictObject::new([(
+        "request",
+        Field::Choice(vec![
+            StrictObject::new([
+                ("op", Field::StringEnum(&["run"])),
+                ("cmd", Field::NonemptyText("Shell command to run.")),
+                (
+                    "work_scope_id",
+                    Field::NonemptyText(
+                        "Authoritative active WorkScope id. Phoenix resolves its cwd.",
+                    ),
+                ),
+                (
+                    "label",
+                    Field::Text("Short human-readable label. Prefer 64 characters or fewer.")
+                        .nullable(),
+                ),
+                ("wait_seconds", wait_seconds()),
+                ("lines", lines()),
+                ("since", since()),
+            ]),
+            StrictObject::new([
+                ("op", Field::StringEnum(&["peek"])),
+                ("handle", handle()),
+                ("lines", lines()),
+                ("since", since()),
+            ]),
+            StrictObject::new([
+                ("op", Field::StringEnum(&["wait"])),
+                ("handle", handle()),
+                ("wait_seconds", wait_seconds()),
+                ("lines", lines()),
+                ("since", since()),
+            ]),
+            StrictObject::new([
+                ("op", Field::StringEnum(&["kill"])),
+                ("handle", handle()),
+                ("signal", Field::StringEnum(&["TERM", "KILL"]).nullable()),
+            ]),
+        ]),
+    )])
+    .into_schema()
+}
+
 impl BashInvocation {
     /// Converts a context-directory wire input into a durable invocation.
     ///
@@ -120,6 +275,12 @@ impl BashInvocation {
     /// Returns an error when run lacks `work_scope_id`, a non-run operation carries it,
     /// or the operation lacks another required field.
     pub fn from_with_work_scope_target(mut value: serde_json::Value) -> Result<Self, String> {
+        if value.get("request").is_some() {
+            let envelope: ScopedBashRequest =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            return envelope.request.try_into();
+        }
+
         let object = value
             .as_object_mut()
             .ok_or_else(|| "bash input must be an object".to_string())?;
@@ -251,6 +412,56 @@ impl BashInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    proptest! {
+        #[test]
+        fn scoped_schema_and_decoder_agree_on_each_operation(
+            command in "[a-zA-Z0-9 ]{1,50}",
+            identity in "[a-zA-Z0-9-]{1,30}",
+            wait_seconds in proptest::option::of(0..=900_i64),
+            read_position in proptest::option::of(1..=i32::MAX),
+            use_tail in any::<bool>(),
+            signal in proptest::option::of(prop_oneof![Just(KillSignal::Term), Just(KillSignal::Kill)]),
+        ) {
+            let (lines, since) = if use_tail { (read_position, None) } else { (None, read_position) };
+            let schema = scoped_bash_schema();
+            let branches = schema["properties"]["request"]["anyOf"].as_array().unwrap();
+            for (op, args, required) in [
+                ("run", json!({"op":"run","cmd":command,"work_scope_id":identity,"label":null,
+                    "wait_seconds":wait_seconds,"lines":lines,"since":since}), &["cmd","work_scope_id"][..]),
+                ("peek", json!({"op":"peek","handle":identity,"lines":lines,"since":since}), &["handle"][..]),
+                ("wait", json!({"op":"wait","handle":identity,"wait_seconds":wait_seconds,
+                    "lines":lines,"since":since}), &["handle"][..]),
+                ("kill", json!({"op":"kill","handle":identity,"signal":signal}), &["handle"][..]),
+            ] {
+                let branch = branches.iter().find(|branch| branch["properties"]["op"]["enum"][0] == op)
+                    .expect("each Bash operation has a disjoint schema branch");
+                let keys: std::collections::BTreeSet<_> = args.as_object().unwrap().keys().map(String::as_str).collect();
+                let advertised: std::collections::BTreeSet<_> = branch["required"].as_array().unwrap()
+                    .iter().map(|key| key.as_str().unwrap()).collect();
+                prop_assert_eq!(keys, advertised);
+                let invocation = BashInvocation::from_with_work_scope_target(json!({"request":args})).unwrap();
+                prop_assert_eq!(invocation.to_tool_value(), args.clone());
+                prop_assert_eq!(BashInvocation::from_with_work_scope_target(args.clone()).unwrap(), invocation);
+                for field in required {
+                    let mut missing = args.clone();
+                    missing.as_object_mut().unwrap().remove(*field);
+                    let mut null = args.clone();
+                    null[*field] = json!(null);
+                    for invalid in [missing, null] {
+                        let parsed = BashInvocation::from_with_work_scope_target(json!({"request":invalid}));
+                        prop_assert!(parsed.is_err(), "{op} requires {field}", op = op, field = field);
+                    }
+                }
+                let mut extra = args;
+                extra[if op == "run" { "handle" } else { "work_scope_id" }] = json!(identity);
+                let parsed = BashInvocation::from_with_work_scope_target(json!({"request":extra}));
+                prop_assert!(parsed.is_err(), "{} accepted another operation's field", op);
+            }
+        }
+    }
 
     #[test]
     fn work_scope_target_run_requires_id_and_non_run_rejects_it() {

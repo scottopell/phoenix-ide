@@ -1,6 +1,7 @@
 use super::{
     mpsc, Arc, BrowserSessionManager, ContentBlock, ConvContext, ConvState, ConversationRuntime,
-    Event, MessageContent, ModelRegistry, Path, SseBroadcaster, ToolRoundResult, Utc,
+    Event, MessageContent, ModelRegistry, OrdinaryRequestPurpose, Path, SseBroadcaster,
+    ToolRoundResult, Utc,
 };
 use crate::runtime::testing::{MockLlmClient, MockToolExecutor};
 use crate::runtime::traits::{ActiveDirectTurn, DatabaseStorage};
@@ -140,7 +141,14 @@ async fn terminal_self_tool(
     });
     let last_sequence = db.get_last_sequence_id(transcript).await.unwrap();
     let mut runtime = ConversationRuntime::new(
-        ConvContext::new(transcript, cwd.to_path_buf(), "test-model", 200_000, 16_384),
+        ConvContext::new(
+            transcript,
+            cwd.to_path_buf(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        ),
         initial,
         DatabaseStorage::new(db.clone()),
         llm.clone(),
@@ -156,7 +164,10 @@ async fn terminal_self_tool(
     )
     .with_state_updated_at(initial_timestamp);
     runtime.active_direct_turn = Some(Box::new(active));
-    let (_, declarations) = runtime.prepare_overhead_without_recall().await.unwrap();
+    let (_, declarations) = runtime
+        .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
+        .await
+        .unwrap();
     for expected in ["create_goal", "enable_auto_continuation"] {
         assert!(declarations.iter().any(|tool| tool.name == expected));
     }
@@ -552,6 +563,7 @@ async fn database_runtime_mixed_self_goal_round_refuses_both_intents_in_either_o
                     "test-model",
                     200_000,
                     16_384,
+                    Some("anthropic".into()),
                 ),
                 initial,
                 DatabaseStorage::new(db.clone()),
@@ -568,7 +580,10 @@ async fn database_runtime_mixed_self_goal_round_refuses_both_intents_in_either_o
             )
             .with_state_updated_at(initial_timestamp);
             runtime.active_direct_turn = Some(Box::new(active));
-            let (_, declarations) = runtime.prepare_overhead_without_recall().await.unwrap();
+            let (_, declarations) = runtime
+                .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap();
             for expected in ["create_goal", "enable_auto_continuation"] {
                 assert!(declarations.iter().any(|tool| tool.name == expected));
             }

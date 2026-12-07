@@ -59,11 +59,11 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
     const theme = new URLSearchParams(window.location.search).get('theme') === 'light' ? 'light' : 'dark';
     document.documentElement.dataset['theme'] = theme;
     const list = api.listReminders;
-    api.listReminders = async () => [{
+    api.listReminders = async () => ({ awaiting_admission: 0, reminders: [{
       id: 'wake', product_conversation_id: 'fixture', text: 'Check the deploy',
       due_at_us: (Date.now() + 3_600_000) * 1000, timezone: 'UTC', revision: 1, created_at_us: 1,
       state: { kind: 'scheduled' },
-    }];
+    }] });
     setReady(true);
     return () => { api.listReminders = list; };
   }, []);
@@ -75,7 +75,7 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
     const settle = () => {
       if (!document.querySelector('.statebar-reminder, .statebar-mobile-section--reminders')) return;
       // The frozen snapshot reaches the DOM on the render after the connection drops.
-      if (scenario === 'reconnecting' && !document.querySelector('.state-text__elapsed')) return;
+      if (scenario === 'reconnecting' && !document.querySelector('.state-text[title*="last:"]')) return;
       observer.disconnect();
       document.documentElement.dataset['statusLineFixtureReady'] = scenario;
     };

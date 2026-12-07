@@ -51,3 +51,13 @@ PR 745 edits `ConversationView.swift`, `ConversationSession.swift` and `AppModel
 - (b) Recorded submission: `Outbox.enqueue` reports its write, `storageWritable` reloaded, the "from recorded draft" mark, the drain loads the draft first, relaunch recovery. Until it lands, a crash between the queue write and the draft's clearing can leave sent text in the draft.
 - (c) Relations and read-only blocks: stored relation and source, lookup by row id, blocks above the composer and in History, other rows' queue entries.
 - (d) Removal on permanent deletion, sign-out and clearing local data; close and archive blocked by a submission.
+
+## Status of (c) and (d)
+
+Deferred. (c) was cut into four PRs, each stacked on the one before:
+- c1: the stored relation and its source, from the list and Product History, and the Coordinator mark.
+- c2: the lookup by row id.
+- c3: the read-only blocks above the composer and in History.
+- c4: other rows' queue entries in the same places.
+
+c1 is written and parked as a draft PR (#1382, branch `claude/ios-draft-relations`). It stores data nothing reads until c2 to c4, so it is not to be merged before (c) resumes. c2 to c4 are not started.

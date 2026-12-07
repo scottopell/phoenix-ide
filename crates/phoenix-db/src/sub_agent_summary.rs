@@ -76,7 +76,7 @@ impl Database {
                 .await?;
             let writes = async {
                 insert_message_tx(&mut tx, message).await?;
-                sqlx::query("UPDATE conversations SET updated_at = ?2 WHERE id = ?1")
+                crate::list_write::query("UPDATE conversations SET updated_at = ?2 WHERE id = ?1")
                     .bind(&message.conversation_id)
                     .bind(message.created_at.to_rfc3339())
                     .execute(&mut *tx)

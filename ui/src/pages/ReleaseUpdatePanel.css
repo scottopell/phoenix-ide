@@ -95,9 +95,7 @@
 }
 
 .release-update__identity code {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .release-update details pre {
@@ -110,6 +108,7 @@
 
 .release-update__approve {
   border-color: color-mix(in srgb, var(--accent-green) 65%, var(--border-color));
+  background: var(--bg-primary);
   color: var(--accent-green);
 }
 

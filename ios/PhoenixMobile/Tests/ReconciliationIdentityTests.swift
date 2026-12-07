@@ -24,6 +24,14 @@ final class ReconciliationIdentityTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
     }
 
+    /// The host's own network would otherwise report over the test: a path change on
+    /// the machine abandons the client's connections and starts reconciliation over.
+    private func makeModel() -> AppModel {
+        let model = AppModel()
+        model.connectivity.stopObservingForTesting()
+        return model
+    }
+
     private func row(
         _ id: String, product: String? = nil, state: String? = nil
     ) throws -> Conversation {
@@ -53,9 +61,10 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertGreaterThan(
             server.listRequests, before,
             """
-            reconciliation never fetched the list; online \(model.connectivity.isOnline), \
+            the list stream never sent the list; online \(model.connectivity.isOnline), \
             events task \(model.aggregateEventStreamOwnedForTesting), \
-            reconciling \(model.aggregateReconciliationId != nil), client \(model.isConfigured), \
+            reconciling \(model.aggregateReconciliationId != nil), \
+            reconciliations started \(model.aggregateReconciliationStartsForTesting), client \(model.isConfigured), \
             server \(model.serverURLString)
             """)
         try? await Task.sleep(for: .milliseconds(500))
@@ -75,7 +84,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testCreatedIdleRowKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "X", "X")])
@@ -83,7 +92,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testRowThatLeftProvisioningKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "provisioning"))
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
@@ -92,7 +101,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testProvisioningRowThatTheListNamesIsListedOnceAndKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "provisioning"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "X", "X")])
@@ -100,7 +109,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testStampedStandInKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", product: "X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "X", "X")])
@@ -108,7 +117,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testLiveUpdateDoesNotStampAStandIn() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.installAPIForTesting()
         let created = try row("X", state: "idle")
         model.listStore.upsert(created)
@@ -126,14 +135,14 @@ final class ReconciliationIdentityTests: XCTestCase {
         for product in [nil, "X"] as [String?] {
             DiskStore.baseDirectory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("phoenix-reconciliation-relaunch-\(UUID().uuidString)")
-            let first = AppModel()
+            let first = makeModel()
             first.listStore.upsert(try row("X", product: product, state: "idle"))
             first.installAPIForTesting()
             try await queue("queued words", in: first, row: "X")
             try await Task.sleep(for: .milliseconds(300))
 
             UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
-            let model = AppModel()
+            let model = makeModel()
             XCTAssertEqual(model.listStore.conversations.map(\.id), ["X"])
             await reconcile(model, products: [("product-X", "X", "X")])
             assertKept(model, row: "X", product: "product-X")
@@ -141,7 +150,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testStandInThatContinuedIntoAnotherRowKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [("product-X", "Y", "X")])
@@ -149,7 +158,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testStandInTheServerDoesNotNameKeepsItsQueue() async throws {
-        let model = AppModel()
+        let model = makeModel()
         model.listStore.upsert(try row("X", state: "idle"))
         try await queue("queued words", in: model, row: "X")
         await reconcile(model, products: [])
@@ -158,7 +167,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testMigratedRootWhoseIdentityEqualsItsRowIsKeptWhileListed() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("R", "R", "R")])
         model.foregrounded()
         try await queue("queued words", in: model, row: "R")
@@ -167,7 +176,7 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testMigratedRootIsRemovedOnceTheServerDeletesIt() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("R", "R", "R")])
         model.foregrounded()
         try await queue("queued words", in: model, row: "R")
@@ -177,19 +186,19 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     func testMigratedRootDeletedWhileTheAppWasClosedIsRemovedAfterRelaunch() async throws {
-        let first = AppModel()
+        let first = makeModel()
         await reconcile(first, products: [("R", "R", "R")])
         try await queue("queued words", in: first, row: "R")
         try await Task.sleep(for: .milliseconds(300))
 
         UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [])
         XCTAssertEqual(Outbox.storedContents(conversationId: "R"), .empty)
     }
 
     func testRowUpsertedAfterTheListNamedItJoinsThatConversation() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("product-X", "X", "X")])
         model.listStore.upsert(try row("X", state: "idle"))
         XCTAssertEqual(model.listStore.conversations.map(\.aggregateIdentity), ["product-X"])
@@ -203,8 +212,21 @@ final class ReconciliationIdentityTests: XCTestCase {
         await reconcile(model, products: [("product-X", "Y", "X")])
     }
 
+    /// A list from the stream can be older than one read since: a conversation it
+    /// lacks is removed only once the server answers that it has none.
+    func testAConversationTheServerStillHasIsNotRemoved() async throws {
+        let model = makeModel()
+        await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
+        model.foregrounded()
+        try await queue("kept", in: model, row: "A")
+        server.existing = ["product-A"]
+        await reconcile(model, products: [("product-B", "B", "B")])
+        XCTAssertEqual(Outbox.storedContents(conversationId: "A"), .hasVisibleEntries)
+        XCTAssertFalse(model.deletedProductHistoryIds.contains("product-A"))
+    }
+
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
-        let model = AppModel()
+        let model = makeModel()
         await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
         model.foregrounded()
         try await queue("deleted", in: model, row: "A")
@@ -215,13 +237,20 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 }
 
-/// Answers the product list; every other request fails as unavailable.
+/// Answers the list stream with the product list, and closes it; a conversation
+/// that is not in `existing` as not found; every other request as unavailable.
 private final class StubServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "stub-server")
     private let lock = NSLock()
     private var storedProducts: [(id: String, row: String, root: String)] = []
     private var storedRequests = 0
+    private var storedExisting: Set<String> = []
+
+    var existing: Set<String> {
+        get { lock.withLock { storedExisting } }
+        set { lock.withLock { storedExisting = newValue } }
+    }
 
     var products: [(id: String, row: String, root: String)] {
         get { lock.withLock { storedProducts } }
@@ -240,7 +269,7 @@ private final class StubServer: @unchecked Sendable {
     private init(listener: NWListener) { self.listener = listener }
 
     static func start() async throws -> StubServer {
-        let server = StubServer(listener: try NWListener(using: .tcp, on: .any))
+        let server = StubServer(listener: try loopbackListener())
         server.listener.newConnectionHandler = { [weak server] in server?.serve($0) }
         await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
             server.listener.stateUpdateHandler = { state in
@@ -261,17 +290,32 @@ private final class StubServer: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
             guard let self, let data else { return connection.cancel() }
             let line = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n")[0]
-            let isList = line.hasPrefix("GET /api/product-conversations HTTP")
-            let body = isList ? self.listBody() : "{}"
-            let status = isList ? "200 OK" : "503 Service Unavailable"
-            let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
-                + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            let isList = line.hasPrefix("GET /api/product-conversations/events HTTP")
+            let product = line.hasPrefix("GET /api/product-conversations/") && !isList
+                ? line.dropFirst("GET /api/product-conversations/".count).prefix { $0 != "?" && $0 != " " }
+                : nil
+            if let product {
+                let body = self.existing.contains(String(product)) ? Self.snapshot : "{}"
+                let status = self.existing.contains(String(product)) ? "200 OK" : "404 Not Found"
+                let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                return connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+            }
+            let response = isList
+                ? "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    + "event: product_conversations_snapshot\ndata: {\"sequence_id\":1,\"list\":\(self.listBody())}\n\n"
+                : "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                 if isList { self.lock.withLock { self.storedRequests += 1 } }
                 connection.cancel()
             })
         }
     }
+
+    private static let snapshot = #"{"product_conversation_id":"pc-1","close":null,"canonical_route":"/product-conversations/pc-1","requested_transcript_row_id":"latest-1","canonical_root":{"transcript_row_id":"root-1","slug":"root-1","title":"Root"},"ordinary_lifecycle":"open","latest_transcript_row_id":"latest-1","writable_transcript_row_id":"latest-1","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"Root","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[{"segment_ordinal":0,"transcript_row_id":"latest-1","slug":"root-1","title":"Root","messages":[],"handoff":null}],"before":null,"has_older":false}"#
 
     private func listBody() -> String {
         let rows = products.map { product in
@@ -286,4 +330,12 @@ private final class StubServer: @unchecked Sendable {
         }
         return "{\"product_conversations\":[\(rows.joined(separator: ","))],\"coordinator\":null}"
     }
+}
+
+/// A listener on 127.0.0.1, where the test's client connects: a port free there, so
+/// that a listener left from an earlier test on another address family cannot answer.
+private func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+    return try NWListener(using: parameters)
 }

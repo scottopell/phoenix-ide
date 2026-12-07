@@ -58,6 +58,7 @@ import type {
   ChainQaTokenData as WireChainQaTokenData,
   ChainQaCompletedData as WireChainQaCompletedData,
   ChainQaFailedData as WireChainQaFailedData,
+  ProductConversationsSnapshot as WireProductConversationsSnapshot,
   BashResponse as WireBashResponse,
   BashErrorResponse as WireBashErrorResponse,
   TmuxToolResponse as WireTmuxToolResponse,
@@ -660,6 +661,34 @@ export const ChainQaFailedSchema = v.looseObject({
   error: v.string(),
   partial_answer: v.nullable(v.string()),
 }) satisfies v.GenericSchema<unknown, WireChainQaFailedData>;
+
+// ---------------------------------------------------------------------------
+// Product-conversation list stream (`/api/product-conversations/events`).
+// Its first event is the list; later events are the per-conversation wire
+// events above.
+// ---------------------------------------------------------------------------
+
+const ProductConversationReadStateSchema = v.variant('state', [
+  v.looseObject({ state: v.literal('read') }),
+  v.looseObject({ state: v.literal('unread'), reason: v.picklist(['marked', 'new_activity']) }),
+]);
+
+/** `product_conversations_snapshot`: the list as of `sequence_id`. Rows are
+ *  checked to be objects only, as the list read's rows are. */
+export const ProductConversationsSnapshotSchema = v.looseObject({
+  sequence_id: v.number(),
+  list: v.looseObject({
+    product_conversations: v.array(v.custom<WireProductConversationsSnapshot['list']['product_conversations'][number]>(
+      (row) => typeof row === 'object' && row !== null && !Array.isArray(row),
+    )),
+    coordinator: v.nullable(v.looseObject({
+      product_conversation_id: v.string(),
+      read_state: ProductConversationReadStateSchema,
+    })),
+    history_count: v.number(),
+  }),
+}) satisfies v.GenericSchema<unknown, WireProductConversationsSnapshot>;
+export type ProductConversationsSnapshotData = v.InferOutput<typeof ProductConversationsSnapshotSchema>;
 
 export type ChainQaTokenData = v.InferOutput<typeof ChainQaTokenSchema>;
 export type ChainQaCompletedData = v.InferOutput<typeof ChainQaCompletedSchema>;

@@ -1,3 +1,4 @@
+import { serveProductConversationStreamFromListRead } from '../../conversation/productConversationStreamDouble';
 import { api } from '../../api';
 import type { CodexLoginPreflight, LlmLanguageSetting, ModelsResponse, NotificationSettings, ProductConversationSnapshotView } from '../../api';
 import type { DeploymentInfo } from '../../generated/DeploymentInfo';
@@ -36,6 +37,7 @@ export function installSidebarFixtureApi(data: SidebarFixtureData, scenarioId: k
     getProjects: api.getProjects,
     listModels: api.listModels,
     listProductConversations: api.listProductConversations,
+    restoreListStream: serveProductConversationStreamFromListRead(),
     getProductConversationSnapshot: api.getProductConversationSnapshot,
     archiveConversation: api.archiveConversation,
     archiveChain: api.archiveChain,
@@ -111,6 +113,7 @@ export function installSidebarFixtureApi(data: SidebarFixtureData, scenarioId: k
     api.getProjects = original.getProjects;
     api.listModels = original.listModels;
     api.listProductConversations = original.listProductConversations;
+    original.restoreListStream();
     api.getProductConversationSnapshot = original.getProductConversationSnapshot;
     api.archiveConversation = original.archiveConversation;
     api.archiveChain = original.archiveChain;

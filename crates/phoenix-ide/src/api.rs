@@ -19,6 +19,7 @@ mod git_handlers;
 pub(crate) mod global_read;
 mod goal_commands;
 pub(crate) use goal_commands::GoalCommandService;
+pub(crate) use product_conversations::list_hub;
 pub(crate) mod handlers;
 mod installation_ownership;
 mod lifecycle_handlers;
@@ -73,7 +74,6 @@ pub struct AppState {
     pub platform: PlatformCapability,
     pub mcp_manager: Arc<McpClientManager>,
     pub(crate) slack_gateway_access: Arc<tokio::sync::Mutex<crate::slack_gateway::BudgetWindow>>,
-    pub credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     /// When set, all non-exempt API endpoints require this password (REQ-AUTH-001).
     pub password: Option<OwnerPassword>,
     /// Server-side store of valid browser session tokens. Login mints a random
@@ -106,11 +106,6 @@ pub struct AppState {
     /// authority handlers read on-disk locations from. See
     /// [`PhoenixRuntimeEnvironment`].
     pub runtime_env: Arc<PhoenixRuntimeEnvironment>,
-    /// Scoped capability token authorizing `POST /api/suggest`. Minted at
-    /// startup and injected into every PTY's env as `PHOENIX_SUGGEST_TOKEN` so
-    /// the in-terminal `phx` can call the endpoint without the master password.
-    /// Not the password: possessing it grants only command suggestions.
-    pub suggest_token: String,
     /// In-memory snapshot of loopback services that explicitly advertise an API catalog.
     pub discovery: Arc<DiscoveryRegistry>,
     /// Demand-driven shared process observation generation.
@@ -158,7 +153,6 @@ impl AppState {
         password: Option<OwnerPassword>,
         deployment: Arc<DeploymentConfig>,
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
-        suggest_token: String,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
         startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -172,7 +166,6 @@ impl AppState {
             password,
             deployment,
             runtime_env,
-            suggest_token,
             federation_tls_trust,
             startup,
         ))
@@ -189,7 +182,6 @@ impl AppState {
         password: Option<OwnerPassword>,
         deployment: Arc<DeploymentConfig>,
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
-        suggest_token: String,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
         startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -204,7 +196,7 @@ impl AppState {
             message_retriever.clone(),
             platform.clone(),
             mcp_manager.clone(),
-            credential_helper.clone(),
+            credential_helper,
             &runtime_env,
         ));
         if let Some(federation) = federation::FederationEnabled::from_configured(password.as_ref())
@@ -294,7 +286,6 @@ impl AppState {
             db,
             platform,
             mcp_manager,
-            credential_helper,
             password,
             sessions,
             login_throttle: auth::LoginThrottle::new(),
@@ -306,7 +297,6 @@ impl AppState {
             codex_login,
             deployment,
             runtime_env,
-            suggest_token,
             discovery,
             resource_monitor,
         })

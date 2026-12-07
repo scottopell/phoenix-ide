@@ -9,6 +9,8 @@ struct ComposerInputRow: View {
     let onSend: () -> Void
     let onCancel: () -> Void
     let attachmentControl: AnyView
+    /// Accessibility focus on the message field, where the screen asks for it.
+    var spoken: AccessibilityFocusState<Bool>.Binding?
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
@@ -20,6 +22,7 @@ struct ComposerInputRow: View {
                 .background(Color(.secondarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .accessibilityIdentifier("conversation.composer")
+                .modifier(SpokenFocus(binding: spoken))
             if showsCancel {
                 Button(action: onCancel) {
                     Image(systemName: "stop.circle.fill")
@@ -44,10 +47,21 @@ struct ComposerInputRow: View {
 
 /// Message input. Offline and supported mid-turn sends remain available;
 /// state decisions and archive operations disable text and image submission.
+private struct SpokenFocus: ViewModifier {
+    let binding: AccessibilityFocusState<Bool>.Binding?
+
+    func body(content: Content) -> some View {
+        if let binding { content.accessibilityFocused(binding) } else { content }
+    }
+}
+
 struct ComposerView: View {
     @Environment(AppModel.self) private var model
     let session: ConversationSession
     @Bindable var draft: ComposerDraft
+    /// Set to move accessibility focus to the message field; cleared once it has.
+    var focusRequest: Binding<Bool> = .constant(false)
+    @AccessibilityFocusState private var spoken: Bool
 
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var attachmentError: String?
@@ -94,14 +108,20 @@ struct ComposerView: View {
                 attachmentControl: AnyView(
                     PhotosPicker(
                         selection: $pickerItems,
-                        maxSelectionCount: Self.maxAttachments - draft.images.count,
+                        maxSelectionCount: max(0, Self.maxAttachments - draft.images.count),
                         matching: .images
                     ) {
                         Image(systemName: "photo.badge.plus")
                             .font(.title3)
                     }
-                    .disabled(draft.images.count >= Self.maxAttachments || isLoadingAttachments)))
+                    .disabled(draft.images.count >= Self.maxAttachments || isLoadingAttachments)),
+                spoken: $spoken)
             .focused($focused)
+            .onChange(of: focusRequest.wrappedValue) { _, requested in
+                guard requested else { return }
+                spoken = true
+                focusRequest.wrappedValue = false
+            }
         }
         .background(.bar)
         .onChange(of: pickerItems) { _, items in
@@ -125,8 +145,9 @@ struct ComposerView: View {
         session.acceptsChatMessage
             && !isLoadingAttachments
             && !isSubmitting
+            && draft.submission == nil
             && (!draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !draft.images.isEmpty)
+                || !draft.images.isEmpty || !draft.annotations.isEmpty)
     }
 
     private var durabilityNote: String? {
@@ -176,18 +197,10 @@ struct ComposerView: View {
 
     private func send() {
         guard canSend else { return }
-        let draft = draft
-        let text = draft.text
-        let images = draft.images
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
-            await draft.saveNow()
-            if await session.send(text: text, images: images) {
-                draft.clear(sentText: text, sentImages: images)
-                await draft.saveNow()
-                attachmentError = nil
-            }
+            if await session.sendDraft() { attachmentError = nil }
         }
     }
 

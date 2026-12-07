@@ -299,34 +299,20 @@ pub fn sse_stream(
     (headers, sse)
 }
 
-fn aggregate_broadcast_events(
-    db: crate::db::Database,
-    broadcast_rx: tokio::sync::broadcast::Receiver<SseEvent>,
-) -> impl futures::Stream<Item = Result<Event, Infallible>> {
-    let events = BroadcastStream::new(broadcast_rx)
-        .take_while(|result| match result {
-            Err(BroadcastStreamRecvError::Lagged(n)) => {
-                tracing::warn!(
-                    lagged_by = n,
-                    "aggregate SSE broadcast lagged; closing stream so client reconnects and reconciles"
-                );
-                false
-            }
-            _ => true,
-        })
-        .filter_map(Result::ok);
-    futures::StreamExt::then(events, move |event| {
-        let db = db.clone();
-        async move { Ok(project_sse_event(&db, SseStreamAudience::Authenticated, event).await) }
-    })
-}
-
-pub(crate) fn aggregate_event_stream(
-    db: crate::db::Database,
-    broadcast_rx: tokio::sync::broadcast::Receiver<SseEvent>,
+/// Serve the product-conversation list stream's snapshots as SSE events.
+pub(crate) fn list_snapshot_stream(
+    snapshots: impl futures::Stream<Item = super::wire::ProductConversationsSnapshot> + Send + 'static,
 ) -> impl IntoResponse {
-    let sse = Sse::new(aggregate_broadcast_events(db, broadcast_rx))
-        .keep_alive(conversation_keep_alive());
+    let events = snapshots.map(|snapshot| {
+        let data = serde_json::to_string(&snapshot)
+            .expect("ProductConversationsSnapshot is always serializable");
+        Ok::<_, Infallible>(
+            Event::default()
+                .event(super::wire::ProductConversationsSnapshot::EVENT_TYPE)
+                .data(data),
+        )
+    });
+    let sse = Sse::new(events).keep_alive(conversation_keep_alive());
     let mut headers = HeaderMap::new();
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     (headers, sse)
@@ -719,6 +705,7 @@ mod tests {
             terminal_uses_tmux: false,
             work_scope_key: "conversation:conv-1".to_string(),
             cached_pr: None,
+            access_plan: None,
         }
     }
 
@@ -787,7 +774,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[tokio::test]
-    async fn event_projection_matches_rest_init_pending_live_and_aggregate_and_redacts_share() {
+    async fn event_projection_matches_rest_init_pending_live_and_redacts_share() {
         let (db, messages) = super::super::event_presentation::tests::fixture(1).await;
         let message = messages[0].clone();
         let rest = super::super::event_presentation::enrich_messages(&db, &messages).await;
@@ -872,16 +859,6 @@ mod tests {
                 .get("display_name")
                 .is_none());
         }
-        let (tx, rx) = tokio::sync::broadcast::channel(2);
-        tx.send(live_event.clone()).unwrap();
-        let expected_event =
-            project_sse_event(&db, SseStreamAudience::Authenticated, live_event).await;
-        let mut stream = Box::pin(aggregate_broadcast_events(db, rx));
-        let aggregate_event = stream.next().await.unwrap().unwrap();
-        assert_eq!(
-            format!("{aggregate_event:?}"),
-            format!("{expected_event:?}")
-        );
     }
 
     #[test]
@@ -1785,24 +1762,6 @@ mod tests {
         assert_eq!(typed["pending_anchor_sequence_id"], 5);
         assert_eq!(typed["pending_truncated"], false);
         assert!(typed["pending_events"].as_array().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn aggregate_broadcast_lag_terminates_stream() {
-        let (tx, rx) = tokio::sync::broadcast::channel(1);
-        let event = || SseEvent::ConversationHardDeleted {
-            sequence_id: 1,
-            conversation_id: "aggregate".to_string(),
-            deleted_conversation_ids: Vec::new(),
-        };
-        tx.send(event()).unwrap();
-        tx.send(event()).unwrap();
-
-        let mut stream = Box::pin(aggregate_broadcast_events(
-            crate::db::Database::open_in_memory().await.unwrap(),
-            rx,
-        ));
-        assert!(stream.next().await.is_none());
     }
 
     #[test]

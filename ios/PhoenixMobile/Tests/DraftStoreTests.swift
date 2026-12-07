@@ -58,16 +58,6 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path))
     }
 
-    func testSendingClearsOnlyWhatWasSent() {
-        let draft = ComposerDraft(rowId: "a")
-        draft.text = "sent"
-        draft.images = [image]
-        draft.text = "typed after"
-        draft.clear(sentText: "sent", sentImages: [image])
-        XCTAssertEqual(draft.text, "typed after")
-        XCTAssertEqual(draft.images, [])
-    }
-
     func testAnUnreadableDraftIsStoodInForAndNeverWritten() async throws {
         try FileManager.default.createDirectory(
             at: file("a").deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -130,7 +120,26 @@ final class DraftStoreTests: XCTestCase {
         let first = session()
         first.draft.text = "before going back"
         await first.draft.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
         XCTAssertEqual(session().draft.text, "before going back")
+    }
+
+    /// Clearing local data: a row opened again starts empty, and a draft opened before
+    /// never writes its contents back.
+    func testClearingLocalDataRetiresOpenDrafts() async throws {
+        let old = ComposerDraft.shared(rowId: "row")
+        old.text = "deleted with local data"
+        await old.saveNow()
+        old.text = "typed just before the clear"
+        ComposerDraft.retireAll()
+        await DiskStore.removeAllAndWait()
+        old.text = "typed after the clear"
+        await old.saveNow()
+        try await Task.sleep(for: .milliseconds(1_300))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("row").path), "never written again")
+        let reopened = ComposerDraft.shared(rowId: "row")
+        XCTAssertFalse(reopened === old)
+        XCTAssertEqual(reopened.text, "")
     }
 
     func testAnOlderRevisionIsSupersededNotWritten() async {

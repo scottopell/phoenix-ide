@@ -142,8 +142,14 @@ OR the app returns to the foreground
 THE SYSTEM SHALL at once connect anew the stream of an open conversation, on
 connections made after the change
 AND SHALL NOT make reading wait for the list, or for delivery to be allowed
-AND SHALL request the list while the events stream is opening, because a stream
-that is open but has sent no byte of its body cannot be told from one that is not
+
+WHEN the list stream connects or reconnects
+THE SYSTEM SHALL apply its first event as the server list, without a separate
+list request
+AND treat the stream as open when that event arrives
+
+WHEN the list stream sends a later list
+THE SYSTEM SHALL apply it as the server list
 
 WHEN the server does not answer a stream request within a bounded time
 THE SYSTEM SHALL abandon the attempt and reconnect as after a drop
@@ -315,6 +321,16 @@ default first, and drop a level the chosen model does not take
 
 WHEN a creation is published and the creation form is open
 THE SYSTEM SHALL open the conversation by the transcript row the server names
+
+WHILE the creation form holds text or a working directory that has not been
+created
+THE SYSTEM SHALL keep them, with the chosen model and effort, for that server,
+when the form is closed and when the app ends
+AND fill the form with them when it is opened again, unless a saved request or an
+earlier version's attempt fills it
+AND clear them when the conversation is published or the user discards it
+AND keep images only once the request is saved
+AND keep them apart from the transcript rows' drafts
 
 WHEN a creation has failed or was cancelled
 THE SYSTEM SHALL show the server's reason
@@ -1380,6 +1396,11 @@ THE SYSTEM SHALL follow the tail again
 
 WHEN a message is sent from this device
 THE SYSTEM SHALL show it and follow the tail again
+
+WHILE a reply streams
+THE SYSTEM SHALL draw a message that arrives without ending it, such as one sent
+from another device, below the streaming reply
+AND, when the reply ends, draw every message in sequence order
 
 WHEN a reply starts or ends, or a message arrives, while the transcript follows its
 tail

@@ -20,7 +20,7 @@ final class ConversationSession {
     let conversationId: String
     let outbox: Outbox
     /// This row's composer draft (REQ-IOS-026), loaded when first needed.
-    @ObservationIgnored private(set) lazy var draft = ComposerDraft(rowId: conversationId)
+    @ObservationIgnored private(set) lazy var draft = ComposerDraft.shared(rowId: conversationId)
 
     private(set) var conversation: Conversation?
     private(set) var messages: [Message] = []
@@ -37,6 +37,9 @@ final class ConversationSession {
     /// In-flight LLM text accumulated from token events; cleared when the
     /// finalized message arrives or the turn ends.
     private(set) var streamingText = ""
+    /// While a reply streams: the sequence of its first token. Messages after it, which
+    /// do not end the reply, are drawn below it until it ends (REQ-IOS-028).
+    private(set) var streamStartSequence: Int64?
     private(set) var lastErrorToast: String?
     private(set) var isHardDeleted = false
     /// The server answered the last attempt that it has no such conversation. That is
@@ -188,6 +191,9 @@ final class ConversationSession {
     func start() {
         guard !isHardDeleted else { return }
         viewIsActive = true
+        #if DEBUG
+        if isFixtureWithoutServer { return }
+        #endif
         if connectivityToken == nil {
             connectivityToken = connectivity.addPathObserver(
                 onRestore: { [weak self] in self?.connectivityRestored() },
@@ -294,6 +300,15 @@ final class ConversationSession {
     }
 
     #if DEBUG
+    private var isFixtureWithoutServer = false
+
+    /// A fixture's session: shown as live, and never connects.
+    func showLiveWithoutServer() {
+        isFixtureWithoutServer = true
+        connection = .live
+    }
+
+    var isDeliveryAllowedForTesting: Bool { deliveryAllowed }
     var isDrainingForTesting: Bool { drainTask != nil }
 
     func setFirstOpenDeadlineForTesting(_ deadline: TimeInterval, grown: TimeInterval? = nil) {
@@ -309,10 +324,11 @@ final class ConversationSession {
         resumeLiveTasks()
     }
 
+    /// Reading starts over at once; delivery waits for the app's list, which allows it
+    /// again (`resyncAfterForeground`).
     private func connectivityRestored() {
         guard !isHardDeleted else { return }
         restartReading()
-        drainOutbox()
     }
 
     private func connectivityLost() {
@@ -406,24 +422,157 @@ final class ConversationSession {
 
     // MARK: - Sending
 
-    /// Optimistic enqueue-then-send. The entry is persisted before the POST
-    /// leaves the device; if the network is down the send is deferred, not
-    /// failed. Images ride the same outbox path as text — same durability,
-    /// same idempotent delivery.
+    /// Starts a note on a passage of a finalized agent message (REQ-IOS-025). The dock
+    /// keeps a note that holds text until it is added or discarded.
+    /// False when nothing was started: not a finalized agent message, chat is not
+    /// accepted, or the dock holds note text.
     @discardableResult
-    func send(text: String, images: [ImagePayload] = []) async -> Bool {
-        guard !isHardDeleted else { return false }
-        guard ClientOperation.chat.policy == .outboxed else { return false }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!trimmed.isEmpty || !images.isEmpty), acceptsChatMessage else {
+    func startNote(on selection: MarkdownSelection) -> Bool {
+        guard acceptsChatMessage,
+              let message = messages.first(where: { $0.message_id == selection.messageID }),
+              message.message_type == "agent"
+        else { return false }
+        let anchor = DraftTextAnchor(
+            message_id: message.message_id, sequence_id: message.sequence_id,
+            block_index: Int(selection.blockIndex), utf16_start: selection.range.location,
+            utf16_end: NSMaxRange(selection.range), quotation: selection.text)
+        guard draft.startNote(at: anchor) else {
+            lastErrorToast = "Add the open note to your message, or discard it, before starting another."
             return false
         }
-        guard await outbox.enqueue(text: trimmed, images: images) != nil else {
-            lastErrorToast = "Message could not be saved on this device. Free storage and try again."
-            return false
-        }
-        drainOutbox()
         return true
+    }
+
+    /// Opens the disclosures around an annotation's passage, so that a jump to it
+    /// lands on text that is shown.
+    func revealPassage(_ anchor: DraftTextAnchor) {
+        guard let message = messages.first(where: { $0.message_id == anchor.message_id }) else { return }
+        MarkdownExpansion.shared.open(
+            around: UInt32(clamping: anchor.block_index), messageID: message.message_id,
+            in: MarkdownMessage.contents(AgentMessageView.texts(message.content)))
+    }
+
+    /// Whether an annotation's passage is still in the transcript: its agent message is
+    /// here, and the text at its anchor is its quotation.
+    func findsPassage(_ anchor: DraftTextAnchor) -> Bool {
+        guard let message = messages.first(where: { $0.message_id == anchor.message_id }),
+              message.message_type == "agent" else { return false }
+        let block = MarkdownMessage.contents(AgentMessageView.texts(message.content))
+            .lazy.flatMap { $0.rows.flatMap(\.texts) }
+            .first { $0.blockIndex == UInt32(clamping: anchor.block_index) }
+        guard let text = block?.string as NSString?,
+              anchor.utf16_start >= 0, anchor.utf16_end <= text.length, anchor.utf16_start < anchor.utf16_end
+        else { return false }
+        return text.substring(with: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
+            == anchor.quotation
+    }
+
+    /// Hands the composer draft to the queue (ios_draft.allium): its contents
+    /// become a recorded submission first, so a crash at any point leaves them
+    /// either in the draft or in the queue, never in both or neither. False when
+    /// the send was refused; the contents are then back in the draft.
+    func sendDraft() async -> Bool {
+        guard !isHardDeleted, ClientOperation.chat.policy == .outboxed, acceptsChatMessage else { return false }
+        let draft = self.draft
+        guard draft.submission == nil else { return false }
+        guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.images.isEmpty
+            || !draft.annotations.isEmpty
+        else { return false }
+        guard outbox.isReadable else {
+            lastErrorToast = "Queued messages here can't be read, so this can't be sent. Your draft is kept."
+            return false
+        }
+        // Returned images may have joined ones staged since: all are kept, and the
+        // send waits until enough are removed.
+        guard draft.images.count <= ImageProcessing.maxAttachments,
+              ImageProcessing.encodedSize(of: draft.images) <= ImageProcessing.maxTotalEncodedBytes
+        else {
+            lastErrorToast = "Too many images to send at once. Remove some and try again."
+            return false
+        }
+        let localId = UUID().uuidString.lowercased()
+        // One handoff at a time per row: no delivery trigger moves this submission
+        // while its send is recording it.
+        let sent = await draft.handoff.run { [self] () -> Bool in
+            guard draft.submission == nil else { return false }
+            guard await draft.recordSubmission(localId: localId) == .recorded else {
+                lastErrorToast = "Your draft could not be saved before sending. Free storage and try again."
+                return false
+            }
+            guard acceptsChatMessage else {
+                draft.returnSubmission()
+                await draft.saveNow()
+                return false
+            }
+            draft.markSubmission(.queued)
+            await advanceSubmissionInTurn()
+            return true
+        }
+        if sent { drainOutbox() }
+        return sent
+    }
+
+    /// Moves the draft's submission on as far as it can go: into the queue,
+    /// written; then out of the draft, written. A submission loaded from disk is
+    /// first matched against the stored queue. Runs on every delivery trigger, in
+    /// turn with sends and other triggers for the row.
+    private func advanceSubmission() async {
+        await draft.handoff.run { [self] in await advanceSubmissionInTurn() }
+    }
+
+    /// `advanceSubmission`, by one that already holds the row's handoff.
+    private func advanceSubmissionInTurn() async {
+        let draft = self.draft
+        guard let submission = draft.submission else { return }
+        if draft.submissionStage == .recovering {
+            guard outbox.isReadable else { return }
+            if outbox.persistedContainsVisible(submission.local_id) {
+                draft.markSubmission(.clearing)
+            } else if outbox.containsVisible(submission.local_id) {
+                draft.markSubmission(.queued)
+            } else {
+                // Never became durable: delivery waits for the clear, so nothing
+                // was posted. The words go back to the draft.
+                draft.returnSubmission()
+                await draft.saveNow()
+                return
+            }
+        }
+        // A submission still being recorded belongs to its send.
+        if draft.submissionStage == .queued {
+            let durable = await outbox.enqueueDurably(
+                localId: submission.local_id,
+                text: AnnotationFormat.message(text: submission.text, annotations: submission.annotations),
+                images: submission.images,
+                fromRecordedDraft: !draft.submissionIsMemoryOnly)
+            guard durable else {
+                lastErrorToast = "Message is not yet saved on this device. It will be retried."
+                return
+            }
+            if draft.submissionIsMemoryOnly {
+                _ = await draft.clearSubmission(localId: submission.local_id)
+                return
+            }
+            draft.markSubmission(.clearing)
+        }
+        if draft.submissionStage == .clearing {
+            _ = await draft.clearSubmission(localId: submission.local_id)
+        }
+    }
+
+    func advanceSubmissionForTesting() async { await advanceSubmission() }
+
+    /// Why a queue entry is not posted yet, or nil. An entry is withheld while the
+    /// draft still holds the submission it came from, and an entry made from a
+    /// recorded submission also while the draft cannot be read.
+    func withheldReason(for entry: OutboxEntry) -> String? {
+        if entry.localId == draft.submission?.local_id {
+            return "Waiting to finish saving this send"
+        }
+        if entry.fromRecordedDraft == true, draft.durability == .standIn {
+            return "Waiting: this conversation's draft can't be read"
+        }
+        return nil
     }
 
     func retryEntry(_ localId: String) {
@@ -465,12 +614,16 @@ final class ConversationSession {
             // while a drain is already running is picked up by this pass
             // instead of waiting for the next trigger.
             while !Task.isCancelled {
+                // A send's handoff from the draft is finished first; its entry
+                // is not posted until the draft no longer holds it.
+                await advanceSubmission()
+                guard !Task.isCancelled else { return }
                 // Never POST an entry whose durable copy is missing. This
                 // retries the persistence point on every delivery trigger.
                 guard await outbox.prepareForDelivery(), !Task.isCancelled else { return }
                 let sendable = outbox.entries.filter {
                     $0.status == .pending && !$0.acceptedByServer
-                        && !inFlight.contains($0.localId)
+                        && !inFlight.contains($0.localId) && withheldReason(for: $0) == nil
                 }
                 guard let entry = sendable.first else { return }
                 inFlight.insert(entry.localId)
@@ -719,6 +872,7 @@ final class ConversationSession {
                 || !snap.agentWorking || snap.pendingTruncated {
                 streamingText = ""
                 streamingRequestId = nil
+                streamStartSequence = nil
             }
             pendingMessagePatches.removeAll()
             // Replay the ring through the same reducer so an in-flight turn
@@ -769,6 +923,7 @@ final class ConversationSession {
         if let streamingRequestId { MarkdownExpansion.shared.finish(streamingRequestId, as: messageID) }
         streamingText = ""
         streamingRequestId = nil
+        streamStartSequence = nil
     }
 
     /// Sequence-guarded application of non-init events. Events at or below
@@ -884,6 +1039,9 @@ final class ConversationSession {
             if streamingRequestId != requestId {
                 endStreaming(as: nil)
                 streamingRequestId = requestId
+                // The token's own place in the stream: a transcript restored from disk
+                // can already hold a message that came after the reply started.
+                streamStartSequence = seq
             }
             streamingText += text
 

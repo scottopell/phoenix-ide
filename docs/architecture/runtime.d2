@@ -31,7 +31,7 @@ classes: {
 }
 
 ui: "REACT CLIENT · ui/src\nViews + ConversationStore / reducer\nuseConnection · validated SSE projection" {link: "#evidence-runtime-ui"}
-api: "HTTP / SSE · phoenix-ide/api\nRouter + application services\nTyped wire events / SseBroadcaster" {link: "#evidence-runtime-transport"}
+api: "HTTP / SSE · phoenix-ide/api\nRouter + owner-browser origin admission\nConversation + list snapshot streams" {link: "#evidence-runtime-transport"}
 commands: "COMMAND ADMISSION · phoenix-ide\nSendChatApplicationService\nDurable acceptance + steering queues" {link: "#evidence-runtime-direct"}
 workflow: "DURABLE ORCHESTRATION\nphoenix-ide direct_turn_worker\nphoenix-workflow · claims / leases" {link: "#evidence-runtime-workflow"}
 runtime: "CONVERSATION RUNTIME · phoenix-ide\nRuntimeManager · ConversationRuntime\nActors, 8-slot tool batch barrier, adapters" {class: central; link: "#evidence-runtime-state"}
@@ -39,7 +39,7 @@ reducer: "PURE DECISIONS · phoenix-state-machine\ntransition(state, context, ev
 core: "SHARED DOMAIN · phoenix-core\nEvent · ConvState · WorkScope\nLLM / tool / resource types" {link: "#evidence-runtime-core"}
 storage: "STORAGE ADAPTER · phoenix-ide\nDatabaseStorage\nState, messages and artifacts" {link: "#evidence-runtime-storage"}
 db: "PERSISTENCE · phoenix-db\nSQLite schema + migrations\nConversation / workflow / chain records" {link: "#evidence-runtime-storage"}
-llm: "MODEL DISPATCH\nRegistryLlmClient → phoenix-llm\nTOML/env catalog · transports · discovery mode" {link: "#evidence-runtime-llm"}
+llm: "MODEL DISPATCH\nPinned (model, access plan) route\nRegistryLlmClient → phoenix-llm" {link: "#evidence-runtime-llm"}
 providers: "MODEL SERVICES\nAnthropic · OpenAI / Codex\nGoogle Gemini · OpenAI-compatible" {class: external; link: "#evidence-runtime-llm"}
 tools: "TOOL DISPATCH · phoenix-tools\nToolRegistryExecutor → ToolRegistry\nMode / scope capabilities · ToolSearch · deferral" {link: "#evidence-runtime-tools"}
 browser: "BROWSER ENGINE · phoenix-browser\nDeferred tools → CDP sessions\nOwner-bound Chromium + launch records" {link: "#evidence-runtime-browser"}
@@ -47,7 +47,7 @@ mcp: "MCP ENGINE · phoenix-mcp\nDeferred MCP tools → client manager\nExplicit
 mcp_servers: "MCP SERVERS\nLocal stdio or remote HTTP" {class: external; link: "#evidence-runtime-mcp"}
 host: "HOST EXECUTION · phoenix-tools\nBash (explicit child env) + tmux registries\nWorkScope cwd / resource authority" {link: "#evidence-runtime-host"}
 terminal: "INTERACTIVE TERMINAL · phoenix-terminal\nAPI WebSocket → PTY relay\nShell / tmux attachment (not the tool runner)" {link: "#evidence-runtime-terminal"}
-catalogs: "DELEGATION + INSTRUCTIONS\nphoenix-agents / phoenix-skills catalogs\nTwo-phase native spawn bridge + tool glue" {link: "#evidence-runtime-agents"}
+catalogs: "DELEGATION + INSTRUCTIONS\nphoenix-agents / phoenix-skills catalogs\nNative spawn + bounded child continuation" {link: "#evidence-runtime-agents"}
 chains: "CHAINS Q&A · phoenix-ide\nChainQa + ChainRuntimeRegistry\nOwn chain stream / broadcaster" {link: "#evidence-runtime-chain"}
 driver: "ALTERNATE ENTRY · phoenix-drive-turn\nOne-shot CLI → production runtime\nNot the HTTP server or reducer" {link: "#evidence-runtime-alternate"}
 

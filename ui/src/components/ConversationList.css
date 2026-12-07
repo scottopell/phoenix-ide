@@ -253,20 +253,20 @@
   }
 }
 
-/* Conversations Ember monitors fold into one group above the user's own. */
 .conv-monitored-group {
   list-style: none;
 }
 
 .conv-monitored-toggle {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
   width: 100%;
-  padding: 6px 12px;
+  min-height: 44px;
+  padding: 10px 8px;
   border: 0;
   background: none;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
   text-align: left;
@@ -278,7 +278,54 @@
   color: var(--text-primary);
 }
 
-.conv-monitored-count {
-  margin-left: auto;
+.conv-monitored-summary {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 2px 8px;
+}
+
+.conv-monitored-heading {
+  color: var(--accent-yellow);
+  font-weight: 600;
+}
+
+.conv-monitored-count,
+.conv-monitored-activity {
   font-variant-numeric: tabular-nums;
+}
+
+.conv-monitored-count {
+  margin-inline-start: 3px;
+}
+
+.conv-monitored-activity.running {
+  color: var(--accent-yellow);
+  font-weight: 600;
+}
+
+.conv-monitored-preview {
+  flex-basis: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-monitored-rows {
+  list-style: none;
+  margin: 0 0 8px 12px;
+  padding: 4px;
+  border-inline-start: 2px solid var(--accent-yellow);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--accent-yellow) 9%, var(--bg-primary));
+}
+
+.conv-monitored-section {
+  padding: 4px 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
 }

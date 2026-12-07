@@ -98,6 +98,7 @@ fn native_runtime(
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         ),
         ConvState::Idle,
         Arc::clone(&storage),

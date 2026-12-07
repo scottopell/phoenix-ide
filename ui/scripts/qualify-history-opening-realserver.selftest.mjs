@@ -364,7 +364,7 @@ test('authenticated opening session precedes observers/navigation and protects d
   const observed = run.indexOf('installObservedHistoryTelemetry(page, ui, requestOwnership)');
   assert.ok(auth > 0 && auth < ownership && ownership < observed);
   assert.match(run, /fetch\(api \+ path, \{ method, headers: \{ Cookie: sessionCookie/);
-  assert.match(run, /\/stream`, \{ headers: \{ Cookie: sessionCookie \}/);
+  assert.match(run, /\/stream`, \{ headers: \{ Cookie: sessionCookie, Origin: new URL\(api\)\.origin \}/);
   assert.doesNotMatch(run, /record\([^\n]*sessionCookie/);
 });
 

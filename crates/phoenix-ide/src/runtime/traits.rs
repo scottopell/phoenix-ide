@@ -739,6 +739,7 @@ pub trait StateStore: Send + Sync {
         usage: &phoenix_llm::Usage,
         first_byte_at: Option<chrono::DateTime<chrono::Utc>>,
         attempt: Option<&phoenix_core::domain::llm_types::UsageAttempt>,
+        access_plan: Option<&str>,
     ) -> Result<(), String>;
 
     /// Record one content-free prepared plan, including plans never dispatched.
@@ -751,6 +752,7 @@ pub trait StateStore: Send + Sync {
     async fn upsert_llm_request_metrics(
         &self,
         metrics: &phoenix_llm::LlmAttemptMetrics,
+        access_plan: Option<&str>,
     ) -> Result<(), String>;
 
     /// Load the current durable steering queue in FIFO order.
@@ -1003,6 +1005,12 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         &self,
     ) -> Result<phoenix_core::domain::coordinator_authority::CoordinatorAuthority, String> {
         (**self).coordinator_authority().await
+    }
+
+    async fn coordinator_home_scope(
+        &self,
+    ) -> Result<Option<crate::work_scope::WorkScopeEnvironmentRecord>, String> {
+        (**self).coordinator_home_scope().await
     }
 
     async fn delegated_coordinator_authority(
@@ -1687,6 +1695,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         usage: &phoenix_llm::Usage,
         first_byte_at: Option<chrono::DateTime<chrono::Utc>>,
         attempt: Option<&phoenix_core::domain::llm_types::UsageAttempt>,
+        access_plan: Option<&str>,
     ) -> Result<(), String> {
         (**self)
             .insert_turn_usage(
@@ -1698,6 +1707,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 usage,
                 first_byte_at,
                 attempt,
+                access_plan,
             )
             .await
     }
@@ -1712,8 +1722,11 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
     async fn upsert_llm_request_metrics(
         &self,
         metrics: &phoenix_llm::LlmAttemptMetrics,
+        access_plan: Option<&str>,
     ) -> Result<(), String> {
-        (**self).upsert_llm_request_metrics(metrics).await
+        (**self)
+            .upsert_llm_request_metrics(metrics, access_plan)
+            .await
     }
 
     async fn load_steering_entries(
@@ -3315,6 +3328,7 @@ impl StateStore for DatabaseStorage {
         usage: &phoenix_llm::Usage,
         first_byte_at: Option<chrono::DateTime<chrono::Utc>>,
         attempt: Option<&phoenix_core::domain::llm_types::UsageAttempt>,
+        access_plan: Option<&str>,
     ) -> Result<(), String> {
         self.db
             .insert_turn_usage(
@@ -3326,6 +3340,7 @@ impl StateStore for DatabaseStorage {
                 usage,
                 first_byte_at,
                 attempt,
+                access_plan,
             )
             .await
             .map_err(|e| e.to_string())
@@ -3344,9 +3359,10 @@ impl StateStore for DatabaseStorage {
     async fn upsert_llm_request_metrics(
         &self,
         metrics: &phoenix_llm::LlmAttemptMetrics,
+        access_plan: Option<&str>,
     ) -> Result<(), String> {
         self.db
-            .upsert_llm_request_metrics(metrics)
+            .upsert_llm_request_metrics(metrics, access_plan)
             .await
             .map_err(|e| e.to_string())
     }
@@ -3379,40 +3395,52 @@ impl StateStore for DatabaseStorage {
 pub struct RegistryLlmClient {
     registry: Arc<ModelRegistry>,
     model_id: String,
-    connection: Option<String>,
+    /// `None` when no plan served the model at runtime build: every request
+    /// fails as unavailable instead of falling back to some other route.
+    access_plan: Option<String>,
 }
 
 impl RegistryLlmClient {
-    pub fn new(registry: Arc<ModelRegistry>, model_id: String) -> Self {
+    pub fn new(
+        registry: Arc<ModelRegistry>,
+        model_id: String,
+        access_plan: Option<String>,
+    ) -> Self {
         Self {
             registry,
             model_id,
-            connection: None,
+            access_plan,
         }
-    }
-    pub fn with_connection(mut self, connection: Option<String>) -> Self {
-        self.connection = connection;
-        self
     }
 
     fn service(&self) -> Result<Arc<dyn phoenix_llm::LlmService>, LlmError> {
-        match self.connection.as_deref() {
-            Some(connection) => self
-                .registry
-                .get_execution_service(&self.model_id, connection)
-                .ok_or_else(|| {
-                    LlmError::invalid_request(format!(
-                        "Model '{}' is unavailable through selected connection '{connection}'",
-                        self.model_id
-                    ))
-                }),
-            None => self.registry.get(&self.model_id).ok_or_else(|| {
-                LlmError::network(format!(
-                    "Model '{}' is unavailable through its selected connection",
+        let Some(plan) = self.access_plan.as_deref() else {
+            // Recoverable: a plan may start serving the model (e.g. after sign-in).
+            return Err(LlmError::network(format!(
+                "Model '{}' is unavailable: no access plan serves it",
+                self.model_id
+            )));
+        };
+        self.registry
+            .get_execution_service(&self.model_id, plan)
+            .ok_or_else(|| {
+                let available = self.registry.plans_for_model(&self.model_id);
+                let mut message = format!(
+                    "Model '{}' is unavailable via access plan '{plan}'",
                     self.model_id
-                ))
-            }),
-        }
+                );
+                if !available.is_empty() {
+                    message.push_str("; available via: ");
+                    message.push_str(
+                        &available
+                            .iter()
+                            .map(phoenix_llm::AccessPlanName::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                }
+                LlmError::invalid_request(message)
+            })
     }
 }
 
@@ -3426,10 +3454,7 @@ impl LlmClient for RegistryLlmClient {
     fn freeze_for_request(self: Arc<Self>) -> Result<Arc<dyn LlmClient>, LlmError> {
         Ok(Arc::new(FrozenServiceClient {
             service: self.service()?,
-            connection_id: self
-                .connection
-                .clone()
-                .or_else(|| self.registry.connection_for_model(&self.model_id)),
+            connection_id: self.access_plan.clone(),
         }))
     }
 
@@ -3945,10 +3970,11 @@ mod registry_llm_client_tests {
             codex_credential: Some(Arc::clone(&first_credential)),
             ..Default::default()
         }));
-        let client = Arc::new(Arc::new(
-            RegistryLlmClient::new(Arc::clone(&registry), "gpt-5.6-sol".into())
-                .with_connection(Some("codex".into())),
-        ));
+        let client = Arc::new(Arc::new(RegistryLlmClient::new(
+            Arc::clone(&registry),
+            "gpt-5.6-sol".into(),
+            Some("codex".into()),
+        )));
         let frozen = Arc::clone(&client).freeze_for_request().unwrap();
         let first_route = frozen.continuation_route_key().unwrap();
         let db = crate::db::Database::open_in_memory().await.unwrap();
@@ -4064,30 +4090,53 @@ mod registry_llm_client_tests {
     #[test]
     fn pinned_route_mismatch_is_not_a_retryable_network_failure() {
         let (_dir, registry) = codex_registry();
-        let client = RegistryLlmClient::new(registry.clone(), "gpt-5.6-sol".to_string())
-            .with_connection(Some("openai_responses".to_string()));
+        let client = RegistryLlmClient::new(
+            registry.clone(),
+            "gpt-5.6-sol".to_string(),
+            Some("openai_responses".to_string()),
+        );
         let Err(error) = client.service() else {
             panic!("must not substitute Codex for the selected direct connection");
         };
         assert_eq!(error.kind, phoenix_llm::LlmErrorKind::InvalidRequest);
         assert!(client.continuation_route_key().is_err());
         assert!(!error.kind.is_auto_retryable());
-        assert!(error.message.contains("openai_responses"));
-        assert!(
-            RegistryLlmClient::new(registry.clone(), "gpt-5.6-sol".to_string())
-                .with_connection(Some("codex".to_string()))
-                .service()
-                .is_ok()
+        assert_eq!(
+            error.message,
+            "Model 'gpt-5.6-sol' is unavailable via access plan 'openai_responses'; available via: codex"
         );
-        let unpinned = RegistryLlmClient::new(registry, "missing-model".to_string());
-        assert!(unpinned.service().err().unwrap().kind.is_auto_retryable());
+        assert!(RegistryLlmClient::new(
+            registry.clone(),
+            "gpt-5.6-sol".to_string(),
+            Some("codex".to_string())
+        )
+        .service()
+        .is_ok());
+        let missing = RegistryLlmClient::new(
+            registry.clone(),
+            "missing-model".to_string(),
+            Some("codex".to_string()),
+        );
+        let error = missing.service().err().unwrap();
+        assert_eq!(error.kind, phoenix_llm::LlmErrorKind::InvalidRequest);
+        assert_eq!(
+            error.message,
+            "Model 'missing-model' is unavailable via access plan 'codex'"
+        );
+        let unpinned = RegistryLlmClient::new(registry, "gpt-5.6-sol".to_string(), None);
+        let error = unpinned.service().err().unwrap();
+        assert_eq!(error.kind, phoenix_llm::LlmErrorKind::Network);
+        assert_eq!(
+            error.message,
+            "Model 'gpt-5.6-sol' is unavailable: no access plan serves it"
+        );
     }
 
     #[tokio::test]
     async fn unavailable_pinned_route_preserves_durable_policy_and_replay_until_restored() {
         let (directory, registry) = codex_registry();
-        let client = RegistryLlmClient::new(registry.clone(), "gpt-5.6-sol".into())
-            .with_connection(Some("codex".into()));
+        let client =
+            RegistryLlmClient::new(registry.clone(), "gpt-5.6-sol".into(), Some("codex".into()));
         let db = crate::db::Database::open_in_memory().await.unwrap();
         db.create_conversation("pinned", "pinned", "/tmp", true, None, None)
             .await
@@ -4144,14 +4193,20 @@ mod registry_llm_client_tests {
     #[test]
     fn continuation_limits_use_the_selected_connection() {
         let (_dir, registry) = codex_registry();
-        let client = RegistryLlmClient::new(registry.clone(), "gpt-5.6-sol".to_string())
-            .with_connection(Some("codex".to_string()));
+        let client = RegistryLlmClient::new(
+            registry.clone(),
+            "gpt-5.6-sol".to_string(),
+            Some("codex".to_string()),
+        );
         assert!(matches!(
             client.continuation_request_limits(),
             phoenix_llm::ContinuationRequestLimits::MaxInputItems { .. }
         ));
-        let mismatch = RegistryLlmClient::new(registry, "gpt-5.6-sol".to_string())
-            .with_connection(Some("openai_responses".to_string()));
+        let mismatch = RegistryLlmClient::new(
+            registry,
+            "gpt-5.6-sol".to_string(),
+            Some("openai_responses".to_string()),
+        );
         assert_eq!(
             mismatch.continuation_request_limits(),
             phoenix_llm::ContinuationRequestLimits::TokenWindowOnly

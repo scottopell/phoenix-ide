@@ -48,7 +48,7 @@ describe('ProductConversationFixture', () => {
   it('serves the current conversation reminder list without masking unknown API requests', async () => {
     const restore = installProductConversationFixtureApi(getProductConversationScenario('inline-message-reactions'));
     try {
-      await expect(api.listReminders('reaction-work')).resolves.toEqual([]);
+      await expect(api.listReminders('reaction-work')).resolves.toEqual({ reminders: [], awaiting_admission: 0 });
       await expect(fetch('/api/unexpected-fixture-request')).rejects.toThrow('Unexpected fixture API request');
     } finally {
       restore();

@@ -159,17 +159,21 @@ struct BashUseCard: View {
         if let display = block["display"]?.stringValue, !display.isEmpty {
             return display
         }
-        let input = block["input"]
-        let op = input?["op"]?.stringValue ?? "run"
+        let op = operation?["op"]?.stringValue ?? "run"
         if op == "run" {
-            return input?["cmd"]?.stringValue ?? ""
+            return operation?["cmd"]?.stringValue ?? ""
         }
-        let handle = input?["handle"]?.stringValue ?? ""
+        let handle = operation?["handle"]?.stringValue ?? ""
         return "\(op) \(handle)"
     }
 
     private var label: String? {
-        block["input"]?["label"]?.stringValue
+        operation?["label"]?.stringValue
+    }
+
+    private var operation: JSONValue? {
+        let input = block["input"]
+        return input?["request"] ?? input
     }
 }
 

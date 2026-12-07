@@ -208,7 +208,7 @@ impl Database {
         advance: ProductConversationReadAdvance,
     ) -> DbResult<()> {
         let clears_mark = i64::from(advance == ProductConversationReadAdvance::Acknowledge);
-        let result = sqlx::query(concat!(
+        let result = crate::list_write::query(concat!(
             "INSERT INTO product_conversation_read_state(
                  product_conversation_id, read_through_message_id, marked_unread
              )
@@ -243,7 +243,7 @@ impl Database {
         &self,
         product_conversation_id: &ProductConversationId,
     ) -> DbResult<()> {
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "INSERT INTO product_conversation_read_state(
                  product_conversation_id, read_through_message_id, marked_unread
              )

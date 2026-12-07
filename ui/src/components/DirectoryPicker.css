@@ -1,3 +1,14 @@
+.directory-picker-error {
+  margin: 6px 0 0;
+  color: var(--accent-red);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.directory-picker-error:empty {
+  margin: 0;
+}
+
 .directory-picker-recent {
   position: relative;
   z-index: 11;

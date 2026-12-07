@@ -21,9 +21,12 @@ struct TranscriptScroll: Equatable {
     }
 
     enum Event: Equatable {
-        /// The reader moved the transcript and let go of it, or moved it without a
-        /// gesture. `atTail`: the end of what is followed is near the bottom edge.
+        /// The reader moved the transcript without a gesture. `atTail`: the end of
+        /// what is followed is near the bottom edge.
         case readerSettled(atTail: Bool)
+        /// The reader let go of the transcript and it stopped. A gesture that never
+        /// left the tail keeps following, however far the content grew meanwhile.
+        case readerLetGo(atTail: Bool)
         /// During a gesture, the reader moved the transcript toward earlier content
         /// and the end of what is followed is no longer near the bottom edge.
         case readerLeftTail
@@ -36,10 +39,12 @@ struct TranscriptScroll: Equatable {
 
     mutating func apply(_ event: Event) {
         switch event {
-        case .readerSettled(atTail: true), .shownEnd:
+        case .readerSettled(atTail: true), .readerLetGo(atTail: true), .shownEnd:
             mode = .following
         case .readerSettled(atTail: false), .readerLeftTail:
             mode = .reading
+        case .readerLetGo(atTail: false):
+            break
         }
     }
 
@@ -62,6 +67,15 @@ struct TranscriptScroll: Equatable {
         abs(below) <= tailDistance
     }
 
+    /// Whether a move during a gesture leaves the tail: any move while the end of what
+    /// is followed is more than the tail's distance from the bottom edge, on either
+    /// side, except one down toward an end below the edge, which goes toward the tail.
+    /// That covers a move away from the end, and one that starts away from it, as
+    /// inside a tall queue below the reply. A still finger moves nothing.
+    static func leavesTail(from old: CGFloat, to new: CGFloat, targetBelow: CGFloat) -> Bool {
+        new != old && !atTail(below: targetBelow) && !(targetBelow > 0 && new > old)
+    }
+
     /// How close to the bottom edge the end of what is followed counts as at the tail.
     static let tailDistance: CGFloat = 100
 }
@@ -76,6 +90,7 @@ final class TranscriptScrollBridge: NSObject {
     private var observations: [NSKeyValueObservation] = []
     private var lastContentSize = CGSize.zero
     private var lastViewSize = CGSize.zero
+    private var lastInsets = UIEdgeInsets.zero
     private var lastWidth: CGFloat = 0
     private var ownMoves = 0
     private var settling = false
@@ -95,6 +110,7 @@ final class TranscriptScrollBridge: NSObject {
         scrollView = view
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
+        lastInsets = view.adjustedContentInset
         lastWidth = view.bounds.width
         observations = [
             view.observe(\.contentOffset, options: [.old, .new]) { [weak self] view, change in
@@ -118,17 +134,24 @@ final class TranscriptScrollBridge: NSObject {
     }
 
     /// A change of the offset is the reader's unless this transcript made it, or the
-    /// content or the view changed size with it: a lazy stack corrects the offset as it
+    /// content, the view or its insets changed with it: a lazy stack corrects the offset as it
     /// measures rows, and the keyboard and rotation resize the view. During a gesture
     /// only leaving the tail counts; where the reader lets go decides the rest.
     private func offsetChanged(_ view: UIScrollView, from old: CGFloat, to new: CGFloat) {
+        // The keyboard changes the insets, and the offset with them.
         let resized = view.contentSize != lastContentSize || view.bounds.size != lastViewSize
+            || view.adjustedContentInset != lastInsets
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
+        lastInsets = view.adjustedContentInset
         laidOut()
         guard !beyondContent(view) else { return }
         if view.isTracking || view.isDragging || view.isDecelerating {
-            if new < old, !TranscriptScroll.atTail(below: targetBelow()) { reader(.readerLeftTail) }
+            // A finger held still while the reply grows moves nothing itself: the offset
+            // the content's growth corrects is not the reader's.
+            if !resized, TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) {
+                reader(.readerLeftTail)
+            }
         } else if ownMoves == 0, !resized, !settling {
             reader(.readerSettled(atTail: TranscriptScroll.atTail(below: targetBelow())))
         }
@@ -163,7 +186,7 @@ final class TranscriptScrollBridge: NSObject {
             if view.isDecelerating, !view.isTracking { return self.settle(after: 0.05) }
             self.settling = false
             if view.isTracking { return }
-            self.reader(.readerSettled(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
+            self.reader(.readerLetGo(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
         }
     }
 

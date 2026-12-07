@@ -36,17 +36,18 @@ THE SYSTEM SHALL connect directly to provider APIs
 
 ### REQ-LLM-003: Model Registry
 
-WHEN server starts with direct API access
-THE SYSTEM SHALL enumerate available models based on configured API keys and base URL overrides
-AND make unavailable models inaccessible
+WHEN server starts
+THE SYSTEM SHALL enumerate available routes per access plan (REQ-LLM-015): a catalog model is available through a plan when the plan has an endpoint for the model's protocol, its credential source is configured, and its `include` / `exclude` filters admit the model
+AND make models with no available route inaccessible
 
-WHEN server starts with credential-helper auth and provider-compatible base URLs
-THE SYSTEM SHALL query model listing endpoints derived from those base URLs when possible
-AND filter configured models against discovered IDs within the matching wire-format backend
-AND fall back per backend to the configured model list if model listing is unavailable or unhelpful
+WHEN an access plan has a model listing
+THE SYSTEM SHALL filter which of that plan's routes are advertised under REQ-LLM-017
+AND SHALL NOT delay startup waiting for that listing
 
 WHEN client requests model list
-THE SYSTEM SHALL return only models that are currently available
+THE SYSTEM SHALL return only models that have at least one advertised route
+AND SHALL list, for each model, its advertised access plans in routing order (REQ-LLM-016) with each route's capabilities, and its default plan
+AND SHALL report each access plan's credential and listing status
 
 WHEN selecting a product default without an available explicit `DEFAULT_MODEL` override
 THE SYSTEM SHALL prefer exact `gpt-6.2-sol` when registered
@@ -57,7 +58,7 @@ THE built-in OpenAI Responses catalog SHALL contain `gpt-5.6-luna`, `gpt-5.6-sol
 AND SHALL NOT contain `gpt-5.4-mini`, `gpt-5.4`, or `gpt-5.5`
 AND provider discovery SHALL NOT introduce a model that is absent from both the built-in and operator-configured catalogs
 
-THE built-in Google gateway catalog SHALL include `google/gemini-4-neon`, `google/gemini-4-hydrogen`, `google/gemini-4-carbon`, and `google/gemini-4-argon`
+THE built-in Google gateway catalog SHALL include `google/gemini-4-neon`, `google/gemini-4-hydrogen`, `google/gemini-4-carbon`, `google/gemini-4-argon`, and `google/gemini-3.8-flash`
 AND SHALL use an explicitly configured OpenAI Chat Completions-compatible endpoint with Google provider-family metadata
 AND SHALL NOT register these gateway models against the default OpenAI API endpoint
 
@@ -79,7 +80,7 @@ THE SYSTEM SHALL treat the model's declared supported output maximum as the auth
 AND SHALL require that maximum to be a verified catalog fact for every built-in model
 AND SHALL reject an operator-configured model on a compatible HTTP backend that carries no declared output maximum with a clear configuration error rather than substituting an invented numeric default
 
-**Rationale:** Opportunistic discovery from exact endpoint overrides validates configured models without making model listing mandatory. Explicit compatibility mappings keep live pins deterministic while leaving historical attribution, in-flight work, and operator-defined routes authoritative. The declared output maximum is what sets each request's budget, so an unknown maximum must fail honestly instead of silently manufacturing one.
+**Rationale:** Per-plan enumeration lets one model be reached through several accounts while each account states exactly which models it serves; listings validate configured models without making model listing mandatory. Explicit compatibility mappings keep live pins deterministic while leaving historical attribution, in-flight work, and operator-defined routes authoritative. The declared output maximum is what sets each request's budget, so an unknown maximum must fail honestly instead of silently manufacturing one.
 
 ---
 
@@ -115,7 +116,39 @@ precedence while startup loading supports a simple edit-and-restart workflow.
 
 ---
 
+### REQ-LLM-003d: Provider and gateway settings in user configuration
+
+WHEN Phoenix initializes `LlmConfig` and the user file has no `[access]` section
+THE SYSTEM SHALL read an optional `[llm]` table from the version-1 user file defined by `specs/agents/requirements.md` REQ-AG-010
+supporting `api_key_helper`, `api_key_helper_ttl_ms`, `auth_header` (`bearer` or `api_key`), `default_model`, `anthropic_base_url`, `openai_base_url`, `openai_responses_base_url`, `openai_chat_completions_base_url`, `custom_headers`, `request_tags`, and `request_models`
+AND SHALL reject unknown fields (including static API keys such as `anthropic_api_key` or `openai_api_key`), blank string values, non-positive TTLs, and invalid `request_models` entries with a path-specific diagnostic
+
+WHEN an environment variable corresponding to a `[llm]` field is set and non-empty
+THE SYSTEM SHALL prefer the environment variable for that field while continuing to read unset fields from `[llm]`
+
+WHEN the user file has no `[access]` section (legacy mode)
+THE SYSTEM SHALL synthesize access plans from `[llm]` and the environment: `codex` when the Codex credential resolves, `anthropic`, `openai_responses`, and `openai_chat_completions` from the configured keys, helper, endpoints, auth header, custom headers, request tags, and request-name overrides, and `mock` when `PHOENIX_ENABLE_MOCK_MODEL=1`
+AND SHALL produce, for every model, the same plan name, request spelling, endpoint, auth header style, headers, request tags, and continuation route key as direct backend routing
+AND SHALL give each model at most one route, in the order `codex`, `anthropic`, `openai_responses`, `openai_chat_completions`, `mock`
+
+WHEN the user file has an `[access]` section (declared mode)
+THE SYSTEM SHALL refuse startup when the file also has an `[llm]` table
+AND SHALL refuse startup when any of `LLM_API_KEY_HELPER`, `LLM_API_KEY_HELPER_TTL_MS`, `LLM_AUTH_HEADER`, `LLM_CUSTOM_HEADERS`, `LLM_REQUEST_TAGS`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_RESPONSES_BASE_URL`, `OPENAI_CHAT_COMPLETIONS_BASE_URL`, or `PHOENIX_LLM_REQUEST_MODELS` is set and non-empty
+AND SHALL name every offending table or variable and the access-plan field that replaces it
+AND SHALL continue to accept `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `[[models]]`, `PHOENIX_LLM_MODELS`, `DEFAULT_MODEL`, and `PHOENIX_ENABLE_MOCK_MODEL`
+
+WHEN `--validate-user-config` runs
+THE SYSTEM SHALL check the file's schema, the `[llm]` / `[access]` mixing rule, every plan reference from routing, name translation, and filters, and, in declared mode, every `[agents]` / `[tiers]` `connection` against the declared plans plus `mock`
+AND SHALL NOT check environment-variable presence
+
+**Rationale:** GUI-launched deployments such as `Phoenix.app` do not inherit interactive shell exports. Placing non-secret provider and gateway settings in the same version-1 XDG TOML file lets desktop, CLI, and managed installs share one readable configuration while preserving per-field environment overrides and keeping static secrets out of plaintext TOML. Legacy synthesis keeps existing installs producing identical requests; refusing mixed configuration prevents a silently ignored base URL from sending traffic somewhere unintended.
+
+---
+
 ### REQ-LLM-003a: Model Discovery
+
+WHEN a synthesized legacy access plan has a provider-compatible exact endpoint override
+THE SYSTEM SHALL derive that plan's model-list URL from the endpoint, and listing then follows REQ-LLM-017
 
 WHEN deriving a model-list URL from a provider-compatible exact endpoint
 THE SYSTEM SHALL replace the endpoint path with `models`
@@ -123,13 +156,14 @@ AND SHALL treat the standard `chat/completions` suffix as one endpoint path
 AND SHALL skip discovery when the configured URL has no path segment to replace
 
 WHEN a model-list endpoint returns models
-THE SYSTEM SHALL match discovered IDs against configured model IDs, wire model names, and backend-prefixed aliases
+THE SYSTEM SHALL match listed IDs against each route's canonical model ID, the plan-translated request spelling, and protocol-prefixed aliases of either
+AND SHALL strip one leading `models/` segment from a listed ID before comparing
 
-WHEN model-list discovery returns no usable configured models for a wire-format backend
-THE SYSTEM SHALL fall back to the configured model list for that backend
+WHEN a plan's listing matches none of that plan's routes for a protocol
+THE SYSTEM SHALL treat the listing as unhelpful for that protocol and advertise all of that plan's statically eligible routes for it
 AND log warning about fallback
 
-**Rationale:** Model listing is a validation aid, not a required deployment dependency.
+**Rationale:** Model listing is a validation aid, not a required deployment dependency. Some OpenAI-compatible listings name models as `models/<id>`.
 
 ---
 ### REQ-LLM-003b: Typed Model Effort Capability Registry
@@ -217,13 +251,13 @@ THE SYSTEM SHALL preserve the explicit override exactly
 
 ### REQ-LLM-004c: Atomic Model Switch and Override Reset
 
-WHEN a user requests a conversation model change
+WHEN a user requests a conversation model or access-plan change
 THE SYSTEM SHALL admit it only from Idle, Error, or RecoverableContinuationFailure
 AND SHALL evaluate admission against the authoritative effective conversation state
 AND SHALL reject the change in every other state without modifying configuration or queuing a deferred switch.
 
-WHEN the selected model changes for a conversation
-THE SYSTEM SHALL apply the new selected model and any simultaneous explicit reasoning-effort reset or replacement as one atomic state transition
+WHEN the selected model or access plan changes for a conversation
+THE SYSTEM SHALL apply the new selected model, the new access plan, and any simultaneous explicit reasoning-effort reset or replacement as one atomic state transition
 AND SHALL NOT permit an intermediate persisted state where the old override is paired with the new model unintentionally
 
 WHEN a model switch would leave the conversation with an explicit override the target model cannot represent
@@ -342,7 +376,7 @@ WHEN the input plus the preferred reserved output budget does not fit the contex
 THE SYSTEM SHALL first trim or compact available input to recover room for the preferred output budget rather than silently shrinking the request to a tiny output budget
 AND SHALL, when a fixed prompt plus the reserved output budget still cannot fit, surface the condition through the context-management policy rather than dispatching a request whose output budget exceeds the model or context limit
 
-Bounded utility requests such as titles, command suggestions, search interpretation, and structured QA MAY declare a smaller output limit for their specific contract. They SHALL use that same explicit limit for their own request accounting and SHALL NOT change the ordinary or continuation agent-turn default.
+Bounded utility requests such as titles, search interpretation, and structured QA MAY declare a smaller output limit for their specific contract. They SHALL use that same explicit limit for their own request accounting and SHALL NOT change the ordinary or continuation agent-turn default.
 
 WHEN fitting an ordinary request before dispatch
 THE SYSTEM SHALL account for its system prompt, finalized retained tool declarations and restrictions, rendered history including nested images, matching provider-private replay, and output reservation
@@ -372,6 +406,10 @@ AND SHALL scope Codex continuation to its selected account identity, preserving 
 AND SHALL admit Codex routes only when their account identity is known
 AND SHALL retain complete Responses tool-round output envelopes, including returned assistant phase, until exchange settlement
 AND SHALL keep provider-specific controls and private data outside portable public messages
+
+WHEN a first-party Responses request declares Coordinator Bash or watch listing
+THE SYSTEM SHALL publish a strict-compatible object schema with closed operation variants nested under `request`
+AND SHALL enforce the selected WorkScope and saved peer through the normal execution admission rules.
 
 WHEN a provider switch settles or authoritatively abandons an exchange
 THE SYSTEM SHALL atomically retire its native continuation context with the selected-model settings
@@ -733,6 +771,10 @@ AND SHALL NOT read or modify Codex CLI authentication state
 WHEN the user signs out of Codex in Phoenix
 THE SYSTEM SHALL invalidate the same credential that owns Codex model access and quota status
 
+WHEN the Codex backend rejects an access token for authentication during model inference
+THE SYSTEM SHALL invalidate the rejected token so the next request on that account can refresh it
+AND SHALL keep any newer token and any other account's credentials eligible for use.
+
 **Rationale:** A single credential owner keeps model availability, quota identity, account switching, and sign-out behavior consistent.
 
 ---
@@ -797,11 +839,11 @@ THE SYSTEM SHALL preserve that configured name as the model's default request sp
 AND SHALL NOT mutate the model's canonical spec to apply a deployment-specific request-addressing override
 
 WHEN resolving the request spelling for an outbound call
-THE SYSTEM SHALL first resolve the model's actual backend route
-AND SHALL then resolve the request spelling for that route
-AND SHALL ignore a configured request-addressing override when the resolved route is the native Codex bridge
+THE SYSTEM SHALL first resolve the conversation's pinned route `(model, access plan)`
+AND SHALL then resolve the request spelling through that plan's name translation (REQ-LLM-015)
+AND SHALL use the catalog spelling, ignoring every request-addressing override, when the plan's auth is `codex_oauth`
 
-WHEN an operator configures `PHOENIX_LLM_REQUEST_MODELS` as an inline JSON map of backend route to Phoenix model ID to request spelling
+WHEN, in legacy mode only (REQ-LLM-003d), an operator configures `PHOENIX_LLM_REQUEST_MODELS` as an inline JSON map of backend route to Phoenix model ID to request spelling
 THE SYSTEM SHALL accept only the three backend-route keys corresponding to Anthropic, OpenAI Responses, and OpenAI Chat Completions
 AND SHALL reject the Codex bridge as a route key
 AND SHALL reject an unknown route, an unknown model ID, a model ID whose backend does not match its route key, a blank request spelling, duplicate route or model keys, and malformed JSON
@@ -823,6 +865,134 @@ THE SYSTEM SHALL match using the model's resolved request spelling for its actua
 AND SHALL continue to treat the Codex advisory catalog as non-binding: absence from it SHALL NOT deregister a supported built-in, and presence in it SHALL NOT register a model absent from the built-in or operator-configured catalog
 
 **Rationale:** Conflating canonical identity with wire spelling forced every capability and transport check to special-case gateway-rewritten model names, and made an automatically inferred `provider` header silently wrong whenever a deployment's request spelling didn't match its actual provider. Splitting the two lets the picker, persistence, and capability checks stay keyed on a value that never changes under a gateway, while the wire spelling can be remapped per deployment through one validated, atomic configuration surface that native Codex — which owns its own account-bound addressing — is structurally excluded from.
+
+### REQ-LLM-015: Access Plans
+
+WHEN the user file declares `[access.<name>]` tables
+THE SYSTEM SHALL treat each table as one access plan: one authenticated, billable route with its own auth, endpoints, headers, request tags, request-name translation, model filters, output caps, and optional model listing
+AND SHALL require plan names to match `^[a-z][a-z0-9_-]{0,63}$` and reserve `mock`
+AND SHALL reject unknown fields everywhere and offer no field that can hold a secret value
+
+THE SYSTEM SHALL support exactly three auth kinds:
+- `codex_oauth`, the native Codex credential (REQ-LLM-010), allowed on at most one plan, serving only built-in OpenAI Responses models through the Codex backend, and rejecting `endpoints`, `models_url`, `names`, and `request_tags`
+- `env`, reading a key from a named environment variable at process start; a missing or blank variable makes the plan unavailable with a status naming the variable, without failing startup
+- `helper`, running a credential helper command with the `api_key_helper` contract and a positive TTL defaulting to 7,200,000 ms; plans with identical command and TTL share one helper instance
+
+WHEN a plan's auth declares `header`
+THE SYSTEM SHALL send the protocol-native key header for `api_key` (the default) and `Authorization: Bearer` on every protocol for `bearer`
+
+WHEN an `env` or `helper` plan is declared
+THE SYSTEM SHALL require at least one exact endpoint, keyed by `anthropic`, `openai_responses`, or `openai_chat_completions`, used as-is with no path appended (REQ-LLM-002)
+AND SHALL NOT imply any provider URL the plan does not declare
+AND SHALL let the plan serve a catalog model only when it declares an endpoint for that model's protocol
+
+WHEN a plan declares an official provider endpoint
+THE SYSTEM SHALL treat requests on it exactly as direct provider access
+
+THE SYSTEM SHALL send a plan's `headers` and `request_tags` only on that plan's requests and listing calls
+AND SHALL reject blank header or tag keys, headers the plan's auth sets (`authorization`, `x-api-key`, case-insensitive), and `request_tags` on a plan with any official provider endpoint
+
+WHEN resolving a route's request spelling
+THE SYSTEM SHALL use the catalog spelling for a `codex_oauth` plan
+AND otherwise SHALL use the plan's `names.overrides` entry for the model when present
+AND otherwise SHALL strip the plan's `strip_prefix` from the catalog spelling when present, then add its `add_prefix` unless already present, each either global or keyed by protocol
+AND SHALL reject an override for an unknown model, for a model whose protocol the plan has no endpoint for, or with a blank value
+
+THE SYSTEM SHALL admit a catalog model on a plan when it matches `include` (default: every model whose protocol has an endpoint on the plan) and does not match `exclude`, where `*` matches any run of characters
+AND SHALL reject an exact pattern naming an unknown model and warn on a wildcard that matches nothing
+
+WHEN a plan declares `max_output_caps`
+THE SYSTEM SHALL require each cap to be positive and no larger than the catalog maximum
+AND SHALL use the smaller of the catalog maximum and the cap as that route's output limit without changing the catalog spec
+
+WHEN a declared plan's route resolves a continuation route key
+THE SYSTEM SHALL append `:access=<plan>` to the key
+AND SHALL NOT append it for a synthesized legacy plan
+
+THE SYSTEM SHALL keep every retry, overload retry, quota failure, and auth failure on the pinned plan
+AND SHALL NOT fail over to another plan automatically
+
+**Rationale:** A plan is the unit a user pays for and authenticates against, so headers, tags, helpers, and name rules scope to it rather than to a protocol. Explicit endpoints make every plan say where its traffic goes. A plan-qualified route key retires provider-private replay whenever the account changes, while synthesized plans keep their keys so upgrading does not discard live replay.
+
+---
+
+### REQ-LLM-016: Routing Policy
+
+WHEN several access plans serve one model
+THE SYSTEM SHALL order them by `[routing].models` for that model, then `[routing].families` for its catalog family, then `[routing].default`
+AND SHALL place plans absent from an override list after it in `default` order, and plans absent from `default` after the listed ones in name order
+AND SHALL reject unknown plan names, families, or model IDs and duplicate entries
+
+THE SYSTEM SHALL define a model's default route as the first plan in its order that advertises the model (REQ-LLM-017)
+
+WHEN `[routing].default_model` is set
+THE SYSTEM SHALL use it as the product default model in declared mode
+AND SHALL let a non-empty `DEFAULT_MODEL` override it
+
+**Rationale:** One ordered list covers the common case; per-family and per-model lists cover a gateway that serves one vendor better or a model that should prefer a cheaper account.
+
+---
+
+### REQ-LLM-017: Plan Model Listing
+
+WHEN an access plan has a model-listing URL (`models_url`, or for a synthesized legacy plan the URL derived under REQ-LLM-003a)
+THE SYSTEM SHALL keep that plan's listing state in memory as not configured, pending, listed with IDs and fetch time, or failed with an error, its time, and the last good listing if any
+
+THE SYSTEM SHALL refresh listings in one background task that fetches each listing plan immediately, retries a pending plan every 5 seconds, otherwise checks every 60 seconds, retrying a failed listing and refetching a listing older than 15 minutes, and bounds each fetch by a 10 second timeout
+AND SHALL use only an already-cached helper credential and SHALL NOT start or wait for an interactive helper
+AND SHALL NOT delay startup or route registration for a listing
+
+THE SYSTEM SHALL advertise a statically eligible route when its plan has no listing, its listing is pending, its listing failed with no earlier success, the listing matches the route (REQ-LLM-003a), or the listing matches none of the plan's routes for that protocol
+AND SHALL keep using the last good listing after a later failure
+
+THE SYSTEM SHALL use advertising to decide what the model picker, the model list, the spawn schema, and new selections (create, upgrade, spawn) offer and accept
+AND SHALL NOT use advertising to block execution of an already-pinned route
+
+WHEN the plan's auth is `codex_oauth`
+THE SYSTEM SHALL keep the Codex catalog advisory under REQ-LLM-004h and SHALL NOT filter by it
+
+**Rationale:** Listings catch typos and retired models without becoming a startup dependency; a pinned conversation keeps running and lets the provider answer honestly if the model is gone.
+
+---
+
+### REQ-LLM-018: Conversation Model and Access-Plan Target
+
+THE SYSTEM SHALL persist for every conversation the access plan it targets together with its model
+
+WHEN a conversation is created
+THE SYSTEM SHALL pin it to the explicitly requested plan, validated against advertised routes, or otherwise to the model's default route
+AND SHALL reject an unknown or unadvertised plan with an error listing the plans that serve the model
+AND SHALL pin a sub-agent with no explicit route to its parent's exact model and plan
+AND SHALL pin a continuation successor to its predecessor's plan in the same transaction that creates it
+
+WHEN a conversation whose row predates plan persistence is first built into a runtime
+THE SYSTEM SHALL pin it with a conditional write, only if still unpinned, to its continuation predecessor's plan when it has one, and otherwise to the first plan in routing order with a registered route for the model, whether or not a listing advertises it
+AND SHALL use that plan on every later build, including after a restart during a turn
+
+WHEN a conversation's pinned plan no longer serves its model
+THE SYSTEM SHALL fail the turn with an error naming the model, the pinned plan, and the plans that serve the model
+AND SHALL NOT reroute the conversation
+
+THE SYSTEM SHALL keep a conversation's plan fixed within a turn
+AND SHALL change it only through an admitted model switch (REQ-LLM-004c, REQ-LLM-004l)
+
+WHEN a model switch omits the access plan
+THE SYSTEM SHALL keep the current plan when the model is unchanged and take the target model's default route when the model changes
+AND SHALL revalidate reasoning effort and Fast against the target route
+
+THE SYSTEM SHALL record the plan on each turn's usage and each LLM request metric
+
+WHERE the web client displays model settings
+THE SYSTEM SHALL identify the selected access plan and distinguish the routing default from other plans.
+
+WHEN a web conversation reports a resumable authentication error on a pinned access plan
+THE SYSTEM SHALL identify that plan and offer its sign-in flow when one is available
+AND SHALL label any offered plan switch with its destination and require the user to choose it explicitly.
+
+**Rationale:** Persisting the plan makes a conversation's account stable across restarts and configuration edits. Failing honestly instead of rerouting avoids billing an account the user did not choose.
+
+---
+
 
 ### REQ-LLM-004j: One Capacity Decision for the Prepared Request
 
@@ -861,10 +1031,10 @@ AND SHALL NOT require remote counting for requests local planning accepts, autom
 
 ### REQ-LLM-004l: Model and Route Changes Preserve Work
 
-WHEN a selected model or route changes
+WHEN a selected model or access plan changes
 THE SYSTEM SHALL admit the change only under REQ-LLM-004c and apply the accepted selection to subsequent requests
 AND SHALL NOT change an in-flight request or introduce a queued model-switch lifecycle
-AND SHALL replan against the new effective limits and output maximum
+AND SHALL replan against the new effective limits and output maximum whenever the model or the access plan changed
 AND SHALL preserve portable public history, tool-call/result pairing, user corrections, and unresolved work
 AND SHALL retain provider-private replay and transport continuation state only when the destination route's existing compatibility contract permits it
 AND SHALL NOT silently select another model to avoid a capacity conflict.

@@ -61,7 +61,7 @@ pub(crate) async fn settled_change_tx(
         .bind(snapshot.owner().as_str()).bind(entry.recorded_at_us().get()).fetch_all(&mut **tx).await?;
     for watch_id in watches {
         let event_id = uuid::Uuid::new_v4().to_string();
-        let inserted: Option<String> = sqlx::query_scalar("INSERT INTO coordinator_watch_events
+        let inserted: Option<String> = crate::list_write::query_scalar("INSERT INTO coordinator_watch_events
             (event_id,watch_id,source_occurrence_kind,source_occurrence_id,source_generation,source_transcript_id,terminal_kind,occurred_at_us,goal_capture_kind)
             VALUES (?,?,'goal_change',?,?,?,'goal_changed',?,'captured')
             ON CONFLICT(source_occurrence_kind,source_occurrence_id,source_generation,watch_id) DO NOTHING RETURNING event_id")

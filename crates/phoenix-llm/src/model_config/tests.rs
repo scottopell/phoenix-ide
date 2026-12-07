@@ -59,6 +59,102 @@ fn model_and_worker_readers_accept_each_others_sections() {
         parse_models(&content).unwrap().unwrap()[0].id,
         "local-open-weight"
     );
+
+    let with_access = format!("{content}\n{ACCESS}");
+    let workers = phoenix_agents::parse_config(&with_access).unwrap();
+    assert_eq!(
+        workers.tiers["fast"][0].connection,
+        "openai_chat_completions"
+    );
+    let parsed = parse_user_config(&with_access).unwrap();
+    assert_eq!(parsed.models.unwrap()[0].id, "local-open-weight");
+    assert!(parsed.access.is_some());
+    // Root dotted keys and inline tables reach both readers too.
+    let dotted = content.replacen(
+        "version = 1\n",
+        "version = 1\naccess.gw.auth = { kind = 'env', var = 'K' }\n\
+         access.gw.endpoints.openai_chat_completions = 'https://gw.test/v1/chat/completions'\n\
+         routing = { default = ['gw'] }\n",
+        1,
+    );
+    phoenix_agents::parse_config(&dotted).unwrap();
+    assert!(parse_user_config(&dotted).unwrap().access.is_some());
+}
+
+const ACCESS: &str = r#"
+[access.gw]
+auth = { kind = "env", var = "GW_KEY" }
+endpoints = { openai_chat_completions = "https://gw.example.test/v1/chat/completions" }
+include = ["local-*"]
+names = { overrides = { "local-open-weight" = "gw/open" } }
+
+[routing]
+default = ["gw"]
+models = { "local-open-weight" = ["gw"] }
+default_model = "local-open-weight"
+"#;
+
+#[test]
+fn access_is_validated_against_builtin_and_external_models() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, format!("{}\n{ACCESS}", config())).unwrap();
+    let loaded = load_user_config(&path, None).unwrap();
+    let access = loaded.access.unwrap();
+    let external = &loaded.external_models[0];
+    let gw = access.plan("gw").unwrap();
+    assert!(gw.statically_serves(external));
+    assert_eq!(gw.request_name(external).as_str(), "gw/open");
+    assert_eq!(access.routing().default_model(), Some("local-open-weight"));
+
+    // Without the [[models]] entry the references are unknown.
+    std::fs::write(&path, format!("version = 1\n{ACCESS}")).unwrap();
+    let error = load_user_config(&path, None).unwrap_err();
+    assert!(error.contains(path.to_str().unwrap()), "{error}");
+    assert!(
+        error.contains("unknown model 'local-open-weight'"),
+        "{error}"
+    );
+
+    // PHOENIX_LLM_MODELS additions count as catalog models.
+    let env_models = r#"[{"id":"local-open-weight","backend":"openai_chat_completions","description":"env","context_window":1000,"max_output_tokens":100,"recommended":false,"supports_tool_search":false}]"#;
+    assert!(load_user_config(&path, Some(env_models))
+        .unwrap()
+        .access
+        .is_some());
+}
+
+#[test]
+fn access_and_llm_cannot_be_combined_and_error_names_replacements() {
+    let with_llm = format!(
+        "version = 1\n[llm]\napi_key_helper = 'x'\ndefault_model = 'claude-sonnet-5'\n\
+         anthropic_base_url = 'https://gw.test/v1/messages'\n\
+         [llm.custom_headers]\nX = 'y'\n[llm.request_models.anthropic]\n'claude-sonnet-5' = 'x'\n{ACCESS}"
+    );
+    let error = parse_user_config(&with_llm).err().unwrap();
+    for expected in [
+        "[access] and [llm] cannot be combined",
+        "llm.api_key_helper -> access.<name>.auth",
+        "llm.default_model -> routing.default_model",
+        "llm.anthropic_base_url -> access.<name>.endpoints.anthropic",
+        "llm.custom_headers -> access.<name>.headers",
+        "llm.request_models -> access.<name>.names.overrides",
+    ] {
+        assert!(error.contains(expected), "missing '{expected}' in {error}");
+    }
+    assert!(!error.contains("llm.request_tags"), "{error}");
+    let empty_llm = parse_user_config(&format!("version = 1\n[llm]\n{ACCESS}"))
+        .err()
+        .unwrap();
+    assert!(empty_llm.contains("[access] and [llm] cannot be combined"));
+}
+
+#[test]
+fn routing_requires_access() {
+    let error = parse_user_config("version = 1\n[routing]\ndefault = ['codex']\n")
+        .err()
+        .unwrap();
+    assert!(error.contains("[routing] requires [access]"), "{error}");
 }
 
 #[test]
@@ -187,4 +283,88 @@ fn toml_cannot_override_a_builtin_model() {
     let kept = merged.iter().find(|model| model.id == builtin.id).unwrap();
     assert_eq!(kept.source, crate::ModelSource::BuiltIn);
     assert_eq!(kept.default_request_name, builtin.default_request_name);
+}
+
+#[test]
+fn toml_llm_section_parses_all_fields_and_coexists_with_agents_tiers_and_models() {
+    let content = format!(
+        r#"
+version = 1
+
+[llm]
+api_key_helper = "ddtool auth token"
+api_key_helper_ttl_ms = 3600000
+auth_header = "bearer"
+default_model = "google/gemini-4-neon"
+anthropic_base_url = "https://gateway.example.test/v1/messages"
+openai_base_url = "https://gateway.example.test/v1/responses"
+openai_responses_base_url = "https://gateway.example.test/v1/responses"
+openai_chat_completions_base_url = "https://gateway.example.test/v1/chat/completions"
+
+[llm.custom_headers]
+X-Org = "eng"
+X-Client = "phoenix"
+
+[llm.request_tags]
+team = "ide"
+env = "dev"
+
+[llm.request_models.openai_chat_completions]
+"google/gemini-4-neon" = "google/gemini-4-neon"
+
+{MODEL}
+[agents.reviewer]
+description = "Review"
+instructions = "Find defects"
+
+[tiers.fast]
+execution = [{{ model = "local-open-weight", connection = "openai_chat_completions" }}]
+"#
+    );
+
+    let workers = phoenix_agents::parse_config(&content).unwrap();
+    assert_eq!(workers.agents[0].name, "reviewer");
+    assert_eq!(workers.tiers["fast"][0].model, "local-open-weight");
+
+    let parsed = parse_user_config(&content).unwrap();
+    assert_eq!(parsed.models.unwrap()[0].id, "local-open-weight");
+    let llm = parsed.llm.unwrap();
+    assert_eq!(llm.api_key_helper.as_deref(), Some("ddtool auth token"));
+    assert_eq!(llm.api_key_helper_ttl_ms, Some(3_600_000));
+    assert_eq!(llm.auth_header, Some(UserAuthHeader::Bearer));
+    assert_eq!(llm.default_model.as_deref(), Some("google/gemini-4-neon"));
+    assert_eq!(
+        llm.anthropic_base_url.as_deref(),
+        Some("https://gateway.example.test/v1/messages")
+    );
+    assert_eq!(
+        llm.openai_chat_completions_base_url.as_deref(),
+        Some("https://gateway.example.test/v1/chat/completions")
+    );
+    assert_eq!(llm.custom_headers["X-Org"], "eng");
+    assert_eq!(llm.request_tags["team"], "ide");
+    assert_eq!(
+        llm.request_models.unwrap()["openai_chat_completions"]["google/gemini-4-neon"],
+        "google/gemini-4-neon"
+    );
+}
+
+#[test]
+fn toml_llm_section_rejects_static_api_keys_blank_fields_and_unknown_keys() {
+    for invalid in [
+        "version = 1\n[llm]\nanthropic_api_key = 'sk-ant-nope'\n",
+        "version = 1\n[llm]\nopenai_api_key = 'sk-nope'\n",
+        "version = 1\n[llm]\nunknown_key = 'x'\n",
+        "version = 1\n[llm]\napi_key_helper = '   '\n",
+        "version = 1\n[llm]\napi_key_helper_ttl_ms = 0\n",
+        "version = 1\n[llm]\nauth_header = 'basic'\n",
+        "version = 1\n[llm]\nanthropic_base_url = ''\n",
+        "version = 1\n[llm.custom_headers]\n' ' = 'v'\n",
+        "version = 1\n[llm.request_tags]\n'' = 'v'\n",
+    ] {
+        assert!(
+            parse_user_config(invalid).is_err(),
+            "Accepted invalid [llm] config: {invalid}"
+        );
+    }
 }

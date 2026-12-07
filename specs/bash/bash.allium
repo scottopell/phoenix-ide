@@ -1308,6 +1308,9 @@ rule HandlesPreservedOnScopeMatch {
 -- the legacy keys were retired for the same reason. `deny_unknown_fields`
 -- on the input deserializer surfaces any caller still emitting them as a
 -- structured parse error rather than silent acceptance.
+-- WorkScope-targeted calls declare disjoint operation objects under request.
+-- A run includes work_scope_id and cmd. Handle operations include handle.
+-- The decoded operation supplies args to the same Bash lifecycle.
 rule OpDiscriminatorRequired {
     when: AgentCallsBashRaw(conversation, args)
 

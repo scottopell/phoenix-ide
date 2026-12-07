@@ -328,11 +328,24 @@ mod tests {
             frames.iter().any(|frame| frame.abs_diff(here) < 64 * 1024),
             "{text}"
         );
+        let unqualified_macos_symbol = cfg!(target_os = "macos")
+            && text
+                .lines()
+                .zip(text.lines().skip(1))
+                .any(|(frame, source)| {
+                    frame
+                        .trim()
+                        .split_once(": ")
+                        .is_some_and(|(_, symbol)| symbol == "names")
+                        && source.trim_start().starts_with("at ")
+                        && source.contains("/logging/backtrace.rs:")
+                });
         assert!(
             text.contains("Trace::capture")
                 || text.contains("Trace>::capture")
                 || text.contains("Trace::names")
-                || text.contains("Trace>::names"),
+                || text.contains("Trace>::names")
+                || unqualified_macos_symbol,
             "{text}"
         );
     }

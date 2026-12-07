@@ -15,7 +15,7 @@ use phoenix_core::process_identity::ProcessIdentity;
 
 use super::backend::{
     ExactProcessState, GlobalEnvRead, SocketEndpoint, SocketFileIdentity, TmuxBackend,
-    TokenBoundKill, COMPANION_ENV_VERSION, COMPANION_VERSION_VAR, SERVER_TOKEN_VAR,
+    TokenBoundKill, SERVER_TOKEN_VAR,
 };
 use super::probe::ProbeResult;
 use super::registry::TmuxError;
@@ -427,16 +427,10 @@ impl TmuxBackend for FakeTmuxBackend {
             pid: world.next_pid,
             start_time: u128::from(world.next_pid),
         };
-        let env = HashMap::from([
-            (
-                SERVER_TOKEN_VAR.to_string(),
-                uuid::Uuid::new_v4().to_string(),
-            ),
-            (
-                COMPANION_VERSION_VAR.to_string(),
-                COMPANION_ENV_VERSION.to_string(),
-            ),
-        ]);
+        let env = HashMap::from([(
+            SERVER_TOKEN_VAR.to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        )]);
         world.servers.push(FakeServer {
             process,
             env,
@@ -477,11 +471,6 @@ impl TmuxBackend for FakeTmuxBackend {
         if let Some(server) = self.world().live_server(socket_path) {
             server.env.insert(var.to_string(), value.to_string());
         }
-    }
-
-    async fn refresh_companion_if_stale(&self, socket_path: &Path) {
-        self.set_global_env(socket_path, COMPANION_VERSION_VAR, COMPANION_ENV_VERSION)
-            .await;
     }
 
     async fn server_process(

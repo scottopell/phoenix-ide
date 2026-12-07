@@ -6,7 +6,6 @@ import type { Conversation, ProductConversationListRow } from '../api';
 import { ConversationList } from './ConversationList';
 import { coordinatorUnread } from '../conversation/readState';
 import {
-  refreshProductConversationList,
   updateProductConversationRows,
   useProductConversationHistory,
   useProductConversationList,
@@ -31,7 +30,6 @@ import {
 } from '../notifications';
 
 const COLLAPSED_DOT_LIMIT = 9;
-const PRODUCT_REFRESH_COALESCE_MS = 50;
 
 function productRowMatchesRoute(row: ProductConversationListRow, routeIdentity: string | null): boolean {
   return !!routeIdentity && (
@@ -114,7 +112,6 @@ export function Sidebar({
     getProductConversationListRevision,
     getProductConversationListRevision,
   );
-  const refreshScheduledRef = useRef<number | null>(null);
   const [routeSnapshot, setRouteSnapshot] = useState<{ slug: string; snapshot: Awaited<ReturnType<typeof api.getProductConversationSnapshot>> } | null>(null);
   // A snapshot says nothing about any route but the one it was read for.
   const activeProductSnapshot = routeSnapshot?.slug === activeSlug ? routeSnapshot.snapshot : null;
@@ -123,33 +120,6 @@ export function Sidebar({
     onAfterMutate: onConversationCreated,
   });
 
-  const scheduleProductRefresh = useCallback(() => {
-    if (refreshScheduledRef.current !== null) return;
-    refreshScheduledRef.current = window.setTimeout(() => {
-      refreshScheduledRef.current = null;
-      void refreshProductConversationList();
-    }, PRODUCT_REFRESH_COALESCE_MS);
-  }, []);
-
-  useEffect(() => () => {
-    if (refreshScheduledRef.current !== null) window.clearTimeout(refreshScheduledRef.current);
-  }, []);
-
-  useEffect(() => {
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') scheduleProductRefresh();
-    };
-    const handleFocus = () => scheduleProductRefresh();
-    const handleOnline = () => scheduleProductRefresh();
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('focus', handleFocus);
-    window.addEventListener('online', handleOnline);
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('online', handleOnline);
-    };
-  }, [scheduleProductRefresh]);
   const lastArchiveRevealKeyRef = useRef<string | null>(null);
   /** History was opened by a closed conversation's route, not by the user. */
   const [historyRevealed, setHistoryRevealed] = useState(false);
@@ -381,6 +351,7 @@ export function Sidebar({
           coordinatorUnread={coordinatorUnreadState}
           productConversations={openProductConversations}
           archivedProductConversations={archivedProductConversations}
+          showMonitoredActivity={productList.fresh && productList.error === null}
           showArchived={showArchived}
           onToggleArchived={handleToggleArchived}
           onNewConversation={handleNewClick}

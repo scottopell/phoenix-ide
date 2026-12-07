@@ -582,6 +582,8 @@ pub struct TurnPoint {
     pub cache_read_tokens: f64,
     pub total_tokens: f64,
     pub cost: TurnCost,
+    /// Access plan that served the turn; `None` for turns recorded before plans.
+    pub access_plan: Option<String>,
 }
 
 /// The `/api/usage/conversation/:id` payload.
@@ -1124,6 +1126,7 @@ pub async fn usage_conversation_detail(
                     + r.tokens.cache_creation_tokens
                     + r.tokens.cache_read_tokens) as f64,
                 cost: r.cost,
+                access_plan: r.access_plan.clone(),
             }
         })
         .collect();

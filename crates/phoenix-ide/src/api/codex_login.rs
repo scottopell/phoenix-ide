@@ -1230,7 +1230,7 @@ pub async fn signout(State(state): State<AppState>) -> Json<serde_json::Value> {
     if let Some(credential) = state.llm_registry.current_codex_credential() {
         credential.revoke().await;
     }
-    let removed = match std::fs::remove_file(&auth_path) {
+    let removed = match codex_credential::remove_auth_file(&auth_path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {

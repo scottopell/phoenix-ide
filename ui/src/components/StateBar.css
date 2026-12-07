@@ -861,7 +861,7 @@
      elapsed counter, so flex shrinking stops before it clips the counter. */
   .statebar-mobile-status {
     display: inline-grid;
-    grid-template-columns: auto minmax(min-content, max-content);
+    grid-template-columns: max-content minmax(min-content, max-content);
     flex: 0 1 auto;
     min-width: min-content;
     max-width: 34vw;
@@ -871,10 +871,34 @@
     max-width: 48vw;
   }
 
+  .statebar-mobile-collapsed .statebar-mobile-status {
+    max-width: none;
+  }
+
+  .statebar-mobile-collapsed .state-text__reason {
+    max-width: 90px;
+  }
+
+  .statebar-mobile-collapsed .state-text__elapsed {
+    min-width: 50px;
+  }
+
   .statebar-mobile-status .state-text,
   .statebar-mobile-runtime .state-text {
     font-size: 12px;
     color: var(--text-secondary);
+  }
+
+  .statebar-mobile-metrics {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    gap: inherit;
+    min-width: 0;
+  }
+
+  .statebar-mobile-metrics:empty {
+    display: none;
   }
 
   @media (width <= 600px) {
@@ -885,29 +909,40 @@
     .statebar-mobile-status .state-text__modifier {
       display: none;
     }
+
+    .statebar-mobile-metrics .statebar-reminder--glyph > span {
+      display: none;
+    }
+
+    .statebar-mobile-primary--coordinator .statebar-mobile-slug {
+      flex: 0 0 auto;
+      max-width: 30%;
+    }
+
+    .statebar-mobile-primary--coordinator .statebar-mobile-status {
+      flex: 1 1 auto;
+      max-width: none;
+    }
   }
 
-  /* Below this width the wake time truncates, after the title and the state
-     reason, rather than pushing the row past the screen edge. */
   @media (width < 390px) {
     .statebar-mobile-slug {
       min-width: 28px;
     }
+  }
+
+  @media (width <= 360px) {
+    .statebar-mobile-primary {
+      gap: 4px;
+      padding-inline: 6px;
+    }
 
     .statebar-mobile-status {
-      flex-shrink: 10000;
+      gap: 4px;
     }
 
-    .statebar-mobile-primary > .statebar-reminder--glyph {
-      flex-shrink: 1;
-      min-width: 28px;
-      overflow: hidden;
-    }
-
-    .statebar-mobile-primary > .statebar-reminder--glyph > span {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
+    .statebar-mobile-slug {
+      min-width: 12px;
     }
   }
 
@@ -1045,11 +1080,11 @@
     border-color: var(--text-muted);
   }
 
-  .statebar-mobile-section--terminal {
+  .statebar-mobile-section--launcher {
     padding: 0;
   }
 
-  .statebar-terminal-launcher {
+  .statebar-drawer-launcher {
     width: 100%;
     min-width: 0;
     min-height: 52px;
@@ -1065,11 +1100,11 @@
     cursor: pointer;
   }
 
-  .statebar-terminal-launcher:hover {
+  .statebar-drawer-launcher:hover {
     background: var(--bg-tertiary);
   }
 
-  .statebar-terminal-launcher:focus-visible {
+  .statebar-drawer-launcher:focus-visible {
     outline: 2px solid var(--accent-blue, currentColor);
     outline-offset: -2px;
   }
@@ -1185,4 +1220,13 @@
 .statebar-monitored:hover,
 .statebar-monitored:focus-visible {
   color: var(--text-primary);
+}
+
+.conv-model-plan {
+  opacity: 0.75;
+}
+
+.conv-model-plan--unlisted {
+  color: var(--text-secondary);
+  opacity: 1;
 }

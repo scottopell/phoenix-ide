@@ -451,6 +451,7 @@ class OpeningQualificationTests(unittest.TestCase):
                 self.assertEqual(json.loads(request.content), {"password": password})
                 return httpx.Response(200, json={"ok": True}, headers={"set-cookie": "phoenix-auth=session; Path=/; HttpOnly"})
             self.assertEqual(request.headers.get("cookie"), "phoenix-auth=session")
+            self.assertEqual(request.headers.get("origin"), "http://127.0.0.1:12345")
             if request.url.path == "/api/models":
                 return httpx.Response(200, json={"default": "mock-model"})
             return httpx.Response(200, text='event: init\ndata: ready\n\n', headers={"content-type": "text/event-stream"})

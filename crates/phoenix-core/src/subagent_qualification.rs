@@ -62,6 +62,7 @@ mod tests {
             "google/gemini-4-hydrogen",
             "google/gemini-4-carbon",
             "google/gemini-4-argon",
+            "google/gemini-3.8-flash",
             "gpt-5.6-luna",
             "gpt-6-luna",
             "gpt-6-astra-preview",

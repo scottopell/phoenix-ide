@@ -54,6 +54,34 @@ use tracing::Instrument;
 
 mod capacity;
 mod commit_cancellation;
+/// The conversation's pinned `(model, access plan)` route, when the registry
+/// still serves it. Absent routes fall back to model-keyed lookups so the
+/// honest unavailable-route error surfaces at dispatch.
+fn conversation_route(
+    registry: &ModelRegistry,
+    context: &ConvContext,
+) -> Option<phoenix_llm::RouteId> {
+    let plan = phoenix_llm::AccessPlanName::parse(context.access_plan.as_deref()?).ok()?;
+    let route = phoenix_llm::RouteId::new(context.model_id.clone(), plan);
+    registry
+        .context_window_for_route(&route)
+        .is_some()
+        .then_some(route)
+}
+
+/// The pinned route's limits, when the route resolves now. A route that was
+/// unavailable when the runtime was built may serve later (e.g. after sign-in).
+fn route_limits(registry: &ModelRegistry, context: &ConvContext) -> Option<(usize, usize)> {
+    let route = conversation_route(registry, context)?;
+    let window = registry.context_window_for_route(&route)?;
+    let output = registry
+        .output_token_limit_for_route(&route)
+        .map_or(usize::MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        });
+    Some((window, output))
+}
+
 #[cfg(test)]
 mod concurrent_tools_tests;
 mod continuation;
@@ -998,7 +1026,7 @@ async fn forward_tool_outcome(
 /// only accepts `ToolAborted` from `CancellingTool`, entered when the
 /// `AbortTool` effect cancels the token (FM-1 prevention). A missing output
 /// (unknown tool) maps to `Failed`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn execute_tool_to_outcome<S, T>(
     storage: S,
     tool_executor: Arc<T>,
@@ -1087,7 +1115,9 @@ where
                     phoenix_core::domain::llm_types::ServiceTier::Standard,
                     &llm_usage.usage,
                     None,
-                 None,)
+                 None,
+                    None,
+                )
                 .await
                 .map_err(|e| {
                     tracing::warn!(conv_id = %conv_id, error = %e, "failed to record tool LLM usage");
@@ -2323,6 +2353,7 @@ fn persist_llm_metrics_independently<S>(
     storage: S,
     metrics: phoenix_llm::LlmAttemptMetrics,
     fatal_cancellation: Option<CancellationToken>,
+    access_plan: Option<String>,
 ) -> tokio::task::JoinHandle<()>
 where
     S: StateStore + Clone + Send + Sync + 'static,
@@ -2331,13 +2362,19 @@ where
         tokio::select! {
             biased;
             () = wait_for_optional_cancellation(fatal_cancellation) => {}
-            result = storage.upsert_llm_request_metrics(&metrics) => {
+            result = storage.upsert_llm_request_metrics(&metrics, access_plan.as_deref()) => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "failed to write llm_request_metrics row");
                 }
             }
         }
     })
+}
+
+#[derive(Clone, Copy)]
+enum OrdinaryRequestPurpose {
+    Live,
+    SuccessorCapacity,
 }
 
 #[derive(Debug)]
@@ -2630,6 +2667,7 @@ where
     /// LLM turn counter for sub-agents (REQ-PROJ-008 max turns enforcement)
     llm_turn_count: u64,
     ordinary_turn_context: Option<OrdinaryTurnContext>,
+    coordinator_playbook: Option<crate::coordinator_home::PlaybookSnapshot>,
     /// Whether this sub-agent has been given its grace turn (one extra LLM turn to produce a terminal outcome)
     grace_turn_granted: bool,
     /// Wall-clock marker for the start of the grace turn. The hard-stop fallback
@@ -2846,6 +2884,7 @@ where
             terminal_effect_admission_barrier: None,
             llm_turn_count: 0,
             ordinary_turn_context: None,
+            coordinator_playbook: None,
             grace_turn_granted: false,
             grace_turn_started_at: None,
             parent_tool_cycle_count: 0,
@@ -4346,6 +4385,7 @@ where
                                 self.storage.clone(),
                                 metrics,
                                 self.fatal_external_effect_cancellation.clone(),
+                                self.context.access_plan.clone(),
                             ));
                             return Box::pin(self.process_outcome(EffectOutcome::Llm(
                                 LlmOutcome::TimedOut {
@@ -5504,7 +5544,7 @@ where
                         }
                         new_turn_input_persisted |= is_new_turn_input;
                         if is_state_persist && new_turn_input_persisted {
-                            self.ordinary_turn_context = None;
+                            self.reset_turn_guidance();
                         }
                         state_committed |= is_state_persist || summary_parent_committed;
                         if is_state_persist && clears_pending_trusted_after_commit {
@@ -7620,6 +7660,7 @@ where
                 task.agent_type.as_deref(),
                 task.execution.as_ref(),
                 &context.model_id,
+                context.access_plan.as_deref(),
                 context.effort,
             ) {
                 Ok(selected) => selected,
@@ -7991,7 +8032,11 @@ where
         }
         if let Some(attempt_capture) = self.active_llm_attempt.take() {
             if let Some(metrics) = attempt_capture.finalize_cancelled() {
-                if let Err(error) = self.storage.upsert_llm_request_metrics(&metrics).await {
+                if let Err(error) = self
+                    .storage
+                    .upsert_llm_request_metrics(&metrics, self.context.access_plan.as_deref())
+                    .await
+                {
                     tracing::warn!(%error, "failed to persist cancelled LLM attempt metrics during runtime teardown");
                 }
             }
@@ -8153,7 +8198,7 @@ where
                         self.state = proposed.state;
                         self.state_updated_at = proposed.updated_at;
                         self.active_direct_turn = Some(Box::new(active));
-                        self.ordinary_turn_context = None;
+                        self.reset_turn_guidance();
                         self.publish_live_state_admitted();
                         let mut materialization_owner = materialization_owner;
                         let _ = self
@@ -9078,7 +9123,13 @@ where
                 }
                 if let Some(capture) = self.active_llm_attempt.take() {
                     if let Some(metrics) = capture.finalize_cancelled() {
-                        if let Err(error) = self.storage.upsert_llm_request_metrics(&metrics).await
+                        if let Err(error) = self
+                            .storage
+                            .upsert_llm_request_metrics(
+                                &metrics,
+                                self.context.access_plan.as_deref(),
+                            )
+                            .await
                         {
                             tracing::warn!(%error, "failed to persist cancelled LLM attempt metrics");
                         }
@@ -9481,7 +9532,7 @@ where
     ) -> Result<Option<Event>, String> {
         match post_commit {
             SteeringDrainPostCommit::StartLlmAndNotifyState => {
-                self.ordinary_turn_context = None;
+                self.reset_turn_guidance();
                 self.parent_tool_cycle_count = 0;
                 self.tracking_observation_pending = true;
                 let _ = self
@@ -9752,6 +9803,10 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = std::time::Instant::now();
+        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
+            self.context.context_window = window;
+            self.context.output_budget = output;
+        }
         if self.conversation_is_in_history().await {
             return Ok(Some(Event::UserCancel {
                 reason: Some("conversation_in_history".to_string()),
@@ -10049,21 +10104,37 @@ where
         let conv_id = self.context.conversation_id.clone();
         let root_conv_id = self.context.root_conversation_id.clone();
         let model_id = self.context.model_id.clone();
+        let access_plan = self.context.access_plan.clone();
         let explicit_effort = self.context.effort;
         let service_tier = self.context.service_tier;
-        let effective_service_tier = self
-            .llm_registry
-            .effective_service_tier(&model_id, service_tier);
+        let route = conversation_route(&self.llm_registry, &self.context);
+        let effective_service_tier = match route.as_ref() {
+            Some(route) => self
+                .llm_registry
+                .effective_service_tier_for_route(route, service_tier),
+            None => self
+                .llm_registry
+                .effective_service_tier(&model_id, service_tier),
+        };
         if let Some(effort) = explicit_effort {
-            if !self.llm_registry.supports_effort(&model_id, effort) {
+            let supported = match route.as_ref() {
+                Some(route) => self.llm_registry.supports_effort_for_route(route, effort),
+                None => self.llm_registry.supports_effort(&model_id, effort),
+            };
+            if !supported {
                 return Err(format!(
                     "Persisted effort '{effort}' is not supported by model '{model_id}'"
                 ));
             }
         }
-        let effective_effort = self
-            .llm_registry
-            .effective_effort(&model_id, explicit_effort);
+        let effective_effort = match route.as_ref() {
+            Some(route) => self
+                .llm_registry
+                .effective_effort_for_route(route, explicit_effort),
+            None => self
+                .llm_registry
+                .effective_effort(&model_id, explicit_effort),
+        };
         let request_output_tokens = u32::try_from(self.context.output_budget).map_err(|_| {
             "Resolved output budget cannot be represented by provider APIs".to_string()
         })?;
@@ -10093,7 +10164,9 @@ where
         // Freeze the complete provider request before any provider or forwarding
         // task is spawned. Tool definitions, AGENTS-backed system prompt, and the
         // provider context are request authority, not task-local inputs.
-        let (system_prompt, mut available_tools) = self.prepare_ordinary_overhead().await?;
+        let (system_prompt, mut available_tools) = self
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await?;
         let callable_tools = request_tool_surface.callable_tools(available_tools.clone());
         let discovery_mode = discovery_mode_for_tools(
             llm_client
@@ -10561,6 +10634,7 @@ where
                 let conv_id_for_usage = conv_id.clone();
                 let root_id_for_usage = root_conv_id.clone();
                 let model_for_usage = model_id.clone();
+                let plan_for_usage = access_plan.clone();
                 let effort_for_usage = effective_effort;
                 let service_tier_for_usage = effective_service_tier;
                 let usage_for_insert = usage.clone();
@@ -10578,6 +10652,7 @@ where
                             &usage_for_insert,
                             first_byte_for_insert,
                             usage_attempt.as_ref(),
+                            plan_for_usage.as_deref(),
                         )
                         .await
                     {
@@ -10590,7 +10665,10 @@ where
             let _ = llm_tx.send(llm_outcome);
 
             if let Some(metrics) = finalized_metrics {
-                if let Err(error) = storage.upsert_llm_request_metrics(&metrics).await {
+                if let Err(error) = storage
+                    .upsert_llm_request_metrics(&metrics, access_plan.as_deref())
+                    .await
+                {
                     tracing::warn!(%error, "failed to write llm_request_metrics row");
                 }
             } else {
@@ -10651,18 +10729,58 @@ where
         });
     }
 
+    fn route_effective_effort(
+        &self,
+        explicit: Option<phoenix_core::domain::llm_types::ModelEffort>,
+    ) -> phoenix_core::domain::llm_types::EffectiveEffort {
+        match conversation_route(&self.llm_registry, &self.context) {
+            Some(route) => self
+                .llm_registry
+                .effective_effort_for_route(&route, explicit),
+            None => self
+                .llm_registry
+                .effective_effort(&self.context.model_id, explicit),
+        }
+    }
+
+    fn route_effective_service_tier(
+        &self,
+        requested: phoenix_core::domain::llm_types::ServiceTier,
+    ) -> phoenix_core::domain::llm_types::EffectiveServiceTier {
+        match conversation_route(&self.llm_registry, &self.context) {
+            Some(route) => self
+                .llm_registry
+                .effective_service_tier_for_route(&route, requested),
+            None => self
+                .llm_registry
+                .effective_service_tier(&self.context.model_id, requested),
+        }
+    }
+
     fn create_tool_llm_metrics_sink(
         &self,
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> tokio::sync::mpsc::UnboundedSender<phoenix_core::domain::llm_types::LlmAttemptMetrics>
     {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+            phoenix_core::domain::llm_types::LlmAttemptMetrics,
+        >();
         let storage = self.storage.clone();
+        let registry = self.llm_registry.clone();
         let writer_admission = admitted.reborrow();
         tokio::spawn(async move {
             let _writer_admission = writer_admission;
             while let Some(metrics) = rx.recv().await {
-                if let Err(error) = storage.upsert_llm_request_metrics(&metrics).await {
+                // Tool-internal completions run on the selected model's default
+                // route (`LlmSelector::get_cheap_selection`), not the turn's plan.
+                let plan = registry.default_plan_for(&metrics.model);
+                if let Err(error) = storage
+                    .upsert_llm_request_metrics(
+                        &metrics,
+                        plan.as_ref().map(phoenix_llm::AccessPlanName::as_str),
+                    )
+                    .await
+                {
                     tracing::warn!(%error, "failed to persist tool-internal LLM metrics");
                 }
             }
@@ -11398,10 +11516,16 @@ where
         Ok(None)
     }
 
+    fn reset_turn_guidance(&mut self) {
+        self.ordinary_turn_context = None;
+        self.coordinator_playbook = None;
+    }
+
     async fn prepare_ordinary_overhead(
         &mut self,
+        purpose: OrdinaryRequestPurpose,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
-        let (mut system, tools) = self.prepare_overhead_without_recall().await?;
+        let (mut system, tools) = self.prepare_overhead_without_recall(purpose).await?;
         if let Some((service, binding)) = &self.previous_transcripts {
             if let Some(orientation) = service.previous_transcripts_orientation(binding).await {
                 system.push_str("\n\n");
@@ -11414,6 +11538,7 @@ where
     #[allow(clippy::too_many_lines)] // Shared complete prompt and tool declaration assembly.
     async fn prepare_overhead_without_recall(
         &mut self,
+        purpose: OrdinaryRequestPurpose,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
         let tool_executor = self.tool_executor.clone();
         let working_dir = self
@@ -11511,10 +11636,22 @@ where
             )
         };
         if is_coordinator {
-            crate::coordinator_home::append_context(
-                &mut system_prompt,
-                self.storage.coordinator_home_scope().await,
-            );
+            let home = self.storage.coordinator_home_scope().await;
+            let capture = || {
+                crate::coordinator_home::PlaybookSnapshot::capture(
+                    home.as_ref().ok().and_then(Option::as_ref),
+                )
+            };
+            match purpose {
+                OrdinaryRequestPurpose::Live => self
+                    .coordinator_playbook
+                    .get_or_insert_with(capture)
+                    .append_to(&mut system_prompt),
+                OrdinaryRequestPurpose::SuccessorCapacity => {
+                    capture().append_to(&mut system_prompt);
+                }
+            }
+            crate::coordinator_home::append_context(&mut system_prompt, home);
         } else if !is_sub_agent {
             // REQ-AUTH-007: an owner the Coordinator watches works under the same saved grants.
             if let Some(authority) = self
@@ -11552,7 +11689,9 @@ where
         &mut self,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
         let predecessor_turn = self.ordinary_turn_context.take();
-        let result = self.prepare_overhead_without_recall().await;
+        let result = self
+            .prepare_overhead_without_recall(OrdinaryRequestPurpose::SuccessorCapacity)
+            .await;
         self.ordinary_turn_context = predecessor_turn;
         let (mut system, tools) = result?;
         if let Some((service, binding)) = &self.previous_transcripts {
@@ -11693,7 +11832,8 @@ where
             crate::db::ContinuationCandidateSource::UnattributedInput
         };
         let (system, tools) = if reserved_opening {
-            self.prepare_ordinary_overhead().await?
+            self.prepare_ordinary_overhead(OrdinaryRequestPurpose::SuccessorCapacity)
+                .await?
         } else {
             self.prepare_successor_overhead().await?
         };
@@ -11717,12 +11857,8 @@ where
             tool_availability: tool_availability.clone(),
             max_tokens: u32::try_from(self.context.output_budget)
                 .map_err(|error| error.to_string())?,
-            effective_effort: self
-                .llm_registry
-                .effective_effort(&self.context.model_id, self.context.effort),
-            service_tier: self
-                .llm_registry
-                .effective_service_tier(&self.context.model_id, self.context.service_tier),
+            effective_effort: self.route_effective_effort(self.context.effort),
+            service_tier: self.route_effective_service_tier(self.context.service_tier),
             telemetry: None,
             cache_key: PromptCacheKey::stable(&self.context.conversation_id),
         };
@@ -11811,12 +11947,8 @@ where
                 vec![],
             ),
             max_tokens: u32::try_from(capacity.output_tokens).map_err(|error| error.to_string())?,
-            effective_effort: self
-                .llm_registry
-                .effective_effort(&self.context.model_id, self.context.effort),
-            service_tier: self
-                .llm_registry
-                .effective_service_tier(&self.context.model_id, self.context.service_tier),
+            effective_effort: self.route_effective_effort(self.context.effort),
+            service_tier: self.route_effective_service_tier(self.context.service_tier),
             telemetry: Some(phoenix_llm::LlmRequestTelemetry {
                 capacity_plan_id: None,
                 conversation_id: self.context.conversation_id.clone(),
@@ -11891,12 +12023,15 @@ where
                         retry_attempt: identity.retry_attempt,
                         observation: response.usage_observation,
                     }),
+                    self.context.access_plan.as_deref(),
                 )
                 .await?;
         }
 
         if let Some(metrics) = capture.finalized() {
-            self.storage.upsert_llm_request_metrics(&metrics).await?;
+            self.storage
+                .upsert_llm_request_metrics(&metrics, self.context.access_plan.as_deref())
+                .await?;
         }
         match result {
             Ok(response) => {
@@ -11974,6 +12109,10 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = std::time::Instant::now();
+        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
+            self.context.context_window = window;
+            self.context.output_budget = output;
+        }
         let operation_id = request.operation_id;
         let rejected_tool_calls = request.rejected_tool_calls;
         let retry_attempt = request.attempt;
@@ -12026,13 +12165,24 @@ where
         let context_window = self.context.context_window;
         let continuation_limits = llm_client.continuation_request_limits();
         let model_id = self.context.model_id.clone();
+        let access_plan = self.context.access_plan.clone();
         let explicit_effort = self.context.effort;
         let service_tier = self.context.service_tier;
-        let effective_service_tier = self
-            .llm_registry
-            .effective_service_tier(&model_id, service_tier);
+        let route = conversation_route(&self.llm_registry, &self.context);
+        let effective_service_tier = match route.as_ref() {
+            Some(route) => self
+                .llm_registry
+                .effective_service_tier_for_route(route, service_tier),
+            None => self
+                .llm_registry
+                .effective_service_tier(&model_id, service_tier),
+        };
         if let Some(effort) = explicit_effort {
-            if !self.llm_registry.supports_effort(&model_id, effort) {
+            let supported = match route.as_ref() {
+                Some(route) => self.llm_registry.supports_effort_for_route(route, effort),
+                None => self.llm_registry.supports_effort(&model_id, effort),
+            };
+            if !supported {
                 let error =
                     format!("Persisted effort '{effort}' is not supported by model '{model_id}'");
                 return Ok(Some(Event::ContinuationFailed {
@@ -12042,9 +12192,14 @@ where
                 }));
             }
         }
-        let effective_effort = self
-            .llm_registry
-            .effective_effort(&model_id, explicit_effort);
+        let effective_effort = match route.as_ref() {
+            Some(route) => self
+                .llm_registry
+                .effective_effort_for_route(route, explicit_effort),
+            None => self
+                .llm_registry
+                .effective_effort(&model_id, explicit_effort),
+        };
         let output_token_limit = u32::try_from(self.context.output_budget).map_err(|_| {
             "Resolved output budget cannot be represented by provider APIs".to_string()
         })?;
@@ -12545,6 +12700,7 @@ where
                                 retry_attempt,
                                 observation: response.usage_observation,
                             }),
+                            access_plan.as_deref(),
                         )
                         .await
                     {
@@ -12580,7 +12736,10 @@ where
                             })
                             .await;
                         if let Some(metrics) = finalized_metrics {
-                            if let Err(error) = storage.upsert_llm_request_metrics(&metrics).await {
+                            if let Err(error) = storage
+                                .upsert_llm_request_metrics(&metrics, access_plan.as_deref())
+                                .await
+                            {
                                 tracing::warn!(%error, "continuation: failed to write llm_request_metrics row");
                             }
                         }
@@ -12694,7 +12853,10 @@ where
                 }
             }
             if let Some(metrics) = finalized_metrics {
-                if let Err(error) = storage.upsert_llm_request_metrics(&metrics).await {
+                if let Err(error) = storage
+                    .upsert_llm_request_metrics(&metrics, access_plan.as_deref())
+                    .await
+                {
                     tracing::warn!(%error, "continuation: failed to write llm_request_metrics row");
                 }
             }
@@ -14629,24 +14791,16 @@ mod unavailable_frozen_route_tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // ordinary and continuation paths share the real route fixture
     async fn unavailable_frozen_route_settles_ordinary_and_continuation_failures() {
-        for (continuation, connection) in [
-            (false, None),
-            (true, None),
-            (false, Some("missing-connection")),
-            (true, Some("missing-connection")),
-        ] {
-            let expected_error = if connection.is_some() {
-                crate::db::ErrorKind::InvalidRequest
-            } else {
-                crate::db::ErrorKind::Network
-            };
+        for continuation in [false, true] {
+            let expected_error = crate::db::ErrorKind::InvalidRequest;
             let attempt = phoenix_core::domain::retry_policy::GENERIC_MAX_ATTEMPTS;
             let storage = Arc::new(InMemoryStorage::new());
             let registry = Arc::new(ModelRegistry::new_empty());
-            let llm = Arc::new(
-                RegistryLlmClient::new(registry.clone(), "missing-model".into())
-                    .with_connection(connection.map(str::to_string)),
-            );
+            let llm = Arc::new(RegistryLlmClient::new(
+                registry.clone(),
+                "missing-model".into(),
+                Some("missing-connection".into()),
+            ));
             let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
                 operation_id: "unavailable-route-operation".into(),
                 attempt,
@@ -14667,6 +14821,7 @@ mod unavailable_frozen_route_tests {
                     "missing-model",
                     200_000,
                     16_384,
+                    Some("anthropic".into()),
                 ),
                 state,
                 storage.clone(),
@@ -14712,11 +14867,8 @@ mod unavailable_frozen_route_tests {
                     } => {
                         assert_eq!(error_kind, &expected_error);
                         assert_eq!(*actual_attempt, attempt);
-                        if connection.is_some() {
-                            assert!(message.contains("missing-connection"));
-                        } else {
-                            assert!(message.contains("missing-model"));
-                        }
+                        assert!(message.contains("missing-connection"));
+                        assert!(message.contains("missing-model"));
                     }
                     other => panic!("wrong route failure classification: {other:?}"),
                 }
@@ -14972,6 +15124,7 @@ mod error_mapping_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         for (provider_kind, expected_kind, can_resume) in [
             (
@@ -15066,7 +15219,14 @@ mod dispatch_context_budget_tests {
         coordinator: bool,
         sub_agent: bool,
     ) -> AuthorityRuntime {
-        let mut context = ConvContext::new(id, cwd.to_path_buf(), "test-model", 200_000, 16_384);
+        let mut context = ConvContext::new(
+            id,
+            cwd.to_path_buf(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         context.is_coordinator = coordinator;
         context.is_sub_agent = sub_agent;
         let (event_tx, event_rx) = mpsc::channel(8);
@@ -15087,7 +15247,7 @@ mod dispatch_context_budget_tests {
         )
     }
 
-    async fn dispatch_authority_request(runtime: &mut AuthorityRuntime, llm: &MockLlmClient) {
+    fn queue_success(llm: &MockLlmClient) {
         llm.queue_response(LlmResponse {
             provider_replay: None,
             content: vec![ContentBlock::text("done")],
@@ -15096,8 +15256,312 @@ mod dispatch_context_budget_tests {
             usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
             stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
         });
+    }
+
+    async fn dispatch_authority_request(runtime: &mut AuthorityRuntime, llm: &MockLlmClient) {
+        queue_success(llm);
         runtime.execute_effect(Effect::RequestLlm).await.unwrap();
         runtime.llm_task_handle.take().unwrap().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn playbook_fixture(temp: &TempDir, storage: &InMemoryStorage) -> std::path::PathBuf {
+        let home = temp.path().canonicalize().unwrap().join("coordinator");
+        std::fs::create_dir(&home).unwrap();
+        storage.set_coordinator_home(crate::work_scope::WorkScopeEnvironmentRecord {
+            work_scope_id: phoenix_core::work_scope::WorkScopeId::new(),
+            context: crate::work_scope::EnvironmentContext::CoordinatorHome {
+                cwd: home.to_str().unwrap().into(),
+            },
+        });
+        home.join("AGENTS.md")
+    }
+
+    #[cfg(unix)]
+    async fn finish_playbook_llm_round(rt: &mut AuthorityRuntime) {
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::pin(rt.process_outcome(EffectOutcome::Llm(outcome)))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn coordinator_playbook_replaces_only_at_new_turn_on_no_count_route() {
+        let temp = TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        let playbook = playbook_fixture(&temp, &storage);
+        let mut rt = authority_runtime(
+            "playbook-turn",
+            temp.path(),
+            storage.clone(),
+            llm.clone(),
+            true,
+            false,
+        );
+        rt.state = ConvState::Idle;
+        let tools = Arc::new(MockToolExecutor::new().with_tool(
+            "think",
+            crate::tools::ToolOutput::success("playbook test tool completed"),
+        ));
+        rt.tool_executor = Arc::new(tools.clone());
+        let user = |id: &str| Event::UserMessage {
+            text: "work".into(),
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            message_id: id.into(),
+            user_agent: None,
+            skill_invocation: None,
+        };
+        std::fs::write(temp.path().join("AGENTS.md"), "outside home guidance").unwrap();
+        std::fs::write(playbook.with_file_name("notes.md"), "home note sentinel").unwrap();
+        std::fs::write(&playbook, "old playbook sentinel").unwrap();
+        llm.queue_response(LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::tool_use(
+                "playbook-tool",
+                "think",
+                serde_json::json!({}),
+            )],
+            end_turn: false,
+            usage: Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+        Box::pin(rt.process_event(user("initial"))).await.unwrap();
+        rt.llm_task_handle.take().unwrap().await.unwrap();
+        std::fs::write(&playbook, "new playbook sentinel").unwrap();
+        storage.set_coordinator_authority(Ok(
+            phoenix_core::domain::coordinator_authority::CoordinatorAuthority::try_from(
+                "updated saved authority sentinel".to_owned(),
+            )
+            .unwrap(),
+        ));
+        let entries = vec![crate::state_machine::event::SteerEntry {
+            text: "playbook steering sentinel".into(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            message_id: "mid-turn-steer".into(),
+            user_agent: None,
+            skill_invocation: None,
+        }];
+        storage.set_steering_queue("playbook-turn", entries.clone());
+        Box::pin(rt.process_event(Event::SteerDrainedUserMessages { entries }))
+            .await
+            .unwrap();
+        queue_success(&llm);
+        finish_playbook_llm_round(&mut rt).await;
+        assert!(rt
+            .observe_tool_preparation_for_test()
+            .await
+            .unwrap()
+            .is_none());
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.tool_outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::pin(rt.process_outcome(EffectOutcome::Tool(outcome)))
+            .await
+            .unwrap();
+        finish_playbook_llm_round(&mut rt).await;
+        assert_eq!(tools.recorded_executions().len(), 1);
+        assert!(matches!(rt.state, ConvState::Idle));
+        queue_success(&llm);
+        Box::pin(rt.process_event(user("next-turn"))).await.unwrap();
+        finish_playbook_llm_round(&mut rt).await;
+        let calls = llm.recorded_requests();
+        assert_eq!(calls.len(), 3);
+        assert!(llm.count_input(&calls[0]).await.unwrap().is_none());
+        assert!(calls[0].system[0].text.contains("> old playbook sentinel"));
+        assert!(calls[1].system[0].text.contains("> old playbook sentinel"));
+        assert!(!calls[1].system[0].text.contains("new playbook sentinel"));
+        assert!(calls[1].system[0]
+            .text
+            .contains("updated saved authority sentinel"));
+        let next = &calls[2].system[0].text;
+        assert!(next.contains("> new playbook sentinel"));
+        assert!(!next.contains("old playbook sentinel"));
+        assert!(next.contains(
+            "Built-in rules, current user directions, and saved Authority take precedence"
+        ));
+        assert!(!next.contains("outside home guidance"));
+        assert!(!next.contains("home note sentinel"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coordinator_playbook_is_local_and_capacity_preview_does_not_freeze_it() {
+        let temp = TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        let playbook = playbook_fixture(&temp, &storage);
+        std::fs::write(&playbook, "exclusive playbook sentinel").unwrap();
+        let mut coordinator = authority_runtime(
+            "ember",
+            temp.path(),
+            storage.clone(),
+            llm.clone(),
+            true,
+            false,
+        );
+        for prompt in [
+            coordinator
+                .prepare_ordinary_overhead(OrdinaryRequestPurpose::SuccessorCapacity)
+                .await
+                .unwrap()
+                .0,
+            coordinator.prepare_successor_overhead().await.unwrap().0,
+        ] {
+            assert!(prompt.contains("> exclusive playbook sentinel"));
+            assert!(prompt.contains("Optional playbook:"));
+        }
+        assert!(coordinator.coordinator_playbook.is_none());
+        for (id, sub_agent, watched) in [
+            ("ordinary", false, false),
+            ("watched", false, true),
+            ("inline", true, true),
+        ] {
+            if watched {
+                storage.set_delegated_authority(
+                    phoenix_core::domain::coordinator_authority::CoordinatorAuthority::try_from(
+                        "delegated authority sentinel".to_owned(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut worker = authority_runtime(
+                id,
+                temp.path(),
+                storage.clone(),
+                llm.clone(),
+                false,
+                sub_agent,
+            );
+            let (prompt, _) = worker
+                .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap();
+            assert!(!prompt.contains("exclusive playbook sentinel"));
+            assert!(!prompt.contains("Optional playbook:"));
+            assert_eq!(
+                prompt.contains("delegated authority sentinel"),
+                watched && !sub_agent
+            );
+            assert!(worker.coordinator_playbook.is_none());
+        }
+        std::fs::write(playbook, "changed since preview").unwrap();
+        storage
+            .add_message(
+                "preview-live",
+                "ember",
+                &MessageContent::user("work"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        dispatch_authority_request(&mut coordinator, &llm).await;
+        let calls = llm.recorded_requests();
+        let system = &calls.last().unwrap().system[0].text;
+        assert!(system.contains("> changed since preview"));
+        assert!(!system.contains("exclusive playbook sentinel"));
+    }
+
+    #[cfg(unix)]
+    async fn playbook_successor(
+        id: &str,
+        temp: &TempDir,
+        storage: &Arc<InMemoryStorage>,
+        llm: &Arc<MockLlmClient>,
+    ) -> AuthorityRuntime {
+        use phoenix_core::domain::product_conversation::{
+            ContinuationOpeningAuthority, ProductConversationId,
+        };
+        let mut rt = authority_runtime(id, temp.path(), storage.clone(), llm.clone(), true, false);
+        let message_id = format!("accepted-{id}");
+        storage
+            .add_message_with_seq_and_origin(
+                &message_id,
+                id,
+                1,
+                &MessageContent::user("generated handoff"),
+                None,
+                None,
+                &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            )
+            .await
+            .unwrap();
+        storage.set_accepted_continuation_handoff_message_id(id, &message_id);
+        storage.set_continuation_opening_read(
+            &message_id,
+            crate::db::ContinuationOpeningRead::Accepted {
+                edge: crate::db::ContinuationOpeningEdge {
+                    product_conversation_id: ProductConversationId::new(),
+                    predecessor_transcript_row_id: "predecessor".into(),
+                    successor_transcript_row_id: id.into(),
+                    continuation_message_id: "boundary".into(),
+                },
+                accepted_message_id: message_id.clone(),
+                opening_authority: ContinuationOpeningAuthority::GeneratedPredecessorContext,
+                presentation: crate::db::ContinuationOpeningPresentation::Boundary,
+            },
+        );
+        rt.active_prompt_projection = Some(ActivePromptProjection::from_snapshot(
+            storage.load_hydrated_prompt_snapshot(id).await.unwrap(),
+        ));
+        rt
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coordinator_continue_reads_current_playbook_including_deletion() {
+        let temp = TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        let playbook = playbook_fixture(&temp, &storage);
+        let mut predecessor = playbook_successor("predecessor", &temp, &storage, &llm).await;
+        std::fs::write(&playbook, "predecessor playbook").unwrap();
+        dispatch_authority_request(&mut predecessor, &llm).await;
+        assert!(predecessor
+            .prepare_successor_overhead()
+            .await
+            .unwrap()
+            .0
+            .contains("> predecessor playbook"));
+        for (id, text, rejected) in [
+            ("changed", Some("current playbook"), "predecessor playbook"),
+            ("deleted", None, "current playbook"),
+        ] {
+            if let Some(text) = text {
+                std::fs::write(&playbook, text).unwrap();
+            } else {
+                std::fs::remove_file(&playbook).unwrap();
+            }
+            let mut rt = playbook_successor(id, &temp, &storage, &llm).await;
+            dispatch_authority_request(&mut rt, &llm).await;
+            let calls = llm.recorded_requests();
+            let call = calls.last().unwrap();
+            assert_eq!(
+                call.messages[0].source_message_id,
+                Some(format!("accepted-{id}"))
+            );
+            let system = &call.system[0].text;
+            assert!(system.contains("Optional playbook:"));
+            assert!(!system.contains(rejected));
+            if let Some(text) = text {
+                assert!(system.contains(&format!("> {text}")));
+            } else {
+                assert!(!system.contains("Local Coordinator AGENTS.md workflow guidance"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -15240,7 +15704,10 @@ mod dispatch_context_budget_tests {
                 false,
                 sub_agent,
             );
-            let (prompt, _) = ordinary.prepare_ordinary_overhead().await.unwrap();
+            let (prompt, _) = ordinary
+                .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap();
             assert!(!prompt.contains("Current Coordinator Authority"));
             storage.set_coordinator_authority(Ok(
                 phoenix_core::domain::coordinator_authority::CoordinatorAuthority::try_from(
@@ -15438,6 +15905,7 @@ mod dispatch_context_budget_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let storage = Arc::new(InMemoryStorage::new());
         storage
@@ -15541,6 +16009,7 @@ mod dispatch_context_budget_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let storage = Arc::new(InMemoryStorage::new());
         for (id, text, display) in [
@@ -15650,6 +16119,7 @@ mod dispatch_context_budget_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let storage = Arc::new(InMemoryStorage::new());
         storage.set_fail_prompt_projection_load(true);
@@ -15704,6 +16174,7 @@ mod dispatch_context_budget_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         context.is_coordinator = true;
         let storage = Arc::new(InMemoryStorage::new());
@@ -15779,6 +16250,7 @@ mod dispatch_context_budget_tests {
                 "test-model",
                 200_000,
                 output_budget,
+                Some("anthropic".into()),
             );
             let storage = Arc::new(InMemoryStorage::new());
             storage
@@ -16137,6 +16609,7 @@ pub(crate) mod creation_completion_lifecycle_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(32);
         let llm = Arc::new(MockLlmClient::new("test-model"));
@@ -16493,6 +16966,7 @@ mod authoritative_user_message_effect_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
@@ -17322,11 +17796,20 @@ mod authoritative_user_message_effect_tests {
         rt.state = ConvState::ContextExhausted {
             summary: "handoff".into(),
         };
-        let (root_system, _) = rt.prepare_ordinary_overhead().await.unwrap();
+        let (root_system, _) = rt
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
         assert!(!root_system.contains("Predecessor transcript recall is available"));
         let (projected_system, projected_tools) = rt.prepare_successor_overhead().await.unwrap();
         assert!(projected_system.contains("Immediate predecessor: @transcript:conv-direct"));
-        assert_eq!(rt.prepare_ordinary_overhead().await.unwrap().0, root_system);
+        assert_eq!(
+            rt.prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap()
+                .0,
+            root_system
+        );
 
         let review = rt
             .review_handoff("handoff".into(), false, None)
@@ -17364,7 +17847,10 @@ mod authoritative_user_message_effect_tests {
             ),
         );
         rt.ordinary_turn_context = None;
-        let (actual_system, actual_tools) = rt.prepare_ordinary_overhead().await.unwrap();
+        let (actual_system, actual_tools) = rt
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
         assert_eq!(projected_system, actual_system);
         assert_eq!(
             serde_json::to_value(projected_tools).unwrap(),
@@ -17399,7 +17885,10 @@ mod authoritative_user_message_effect_tests {
         rt.state = ConvState::ContextExhausted {
             summary: "original".to_string(),
         };
-        let (old_system, _) = rt.prepare_ordinary_overhead().await.unwrap();
+        let (old_system, _) = rt
+            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
         let first = rt
             .review_handoff("original".to_string(), false, None)
             .await
@@ -17418,7 +17907,13 @@ mod authoritative_user_message_effect_tests {
             revalidated.source.status,
             super::super::HandoffCapacityStatus::RequiredOverhead
         ));
-        assert_eq!(rt.prepare_ordinary_overhead().await.unwrap().0, old_system);
+        assert_eq!(
+            rt.prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap()
+                .0,
+            old_system
+        );
     }
 
     #[tokio::test]
@@ -20035,8 +20530,12 @@ mod authoritative_user_message_effect_tests {
         let metrics = capture
             .finalize_timed_out(std::time::Duration::from_secs(600))
             .expect("timeout metric");
-        let task =
-            persist_llm_metrics_independently(storage.clone(), metrics.clone(), Some(cancellation));
+        let task = persist_llm_metrics_independently(
+            storage.clone(),
+            metrics.clone(),
+            Some(cancellation),
+            None,
+        );
         started
             .await
             .expect("metrics write entered before fatal close");
@@ -20052,6 +20551,7 @@ mod authoritative_user_message_effect_tests {
             storage.clone(),
             metrics,
             Some(fence.external_effect_cancellation()),
+            None,
         );
         task.await.expect("pre-fenced metrics sink exits");
         assert!(
@@ -20495,6 +20995,7 @@ mod approved_explore_follow_up_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         context.mode_context = Some(ModeContext::Explore {
             next_taskmd_id_hint: None,
@@ -21104,8 +21605,14 @@ mod context_exhausted_preserves_worktree_tests {
         ConversationRuntime<Arc<InMemoryStorage>, Arc<MockLlmClient>, Arc<MockToolExecutor>>,
         broadcast::Receiver<SseEvent>,
     ) {
-        let mut context =
-            ConvContext::new(conv_id, working_dir.clone(), "test-model", 200_000, 16_384);
+        let mut context = ConvContext::new(
+            conv_id,
+            working_dir.clone(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         context.work_scope_worktree = Some(working_dir);
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
@@ -21454,8 +21961,14 @@ mod approve_task_failure_effect_tests {
         let plan = "# First\n\nUnique reviewed plan.\n";
         std::fs::write(explore_wt.join(task_file), plan).unwrap();
 
-        let mut context =
-            ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
+        let mut context = ConvContext::new(
+            conv_id,
+            explore_wt.clone(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         context.mode_context = Some(ModeContext::Explore {
             next_taskmd_id_hint: None,
         });
@@ -21541,6 +22054,7 @@ mod approve_task_failure_effect_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         context.mode_context = Some(ModeContext::Explore {
             next_taskmd_id_hint: None,
@@ -21587,6 +22101,7 @@ mod approve_task_failure_effect_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();
@@ -21752,7 +22267,14 @@ mod approve_task_failure_effect_tests {
         let task_filename = "12345-p2-ready--persist-failure.md";
         std::fs::write(tasks_dir.join(task_filename), "# Persist failure\n").unwrap();
 
-        let context = ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
+        let context = ConvContext::new(
+            conv_id,
+            explore_wt.clone(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
         let storage = Arc::new(InMemoryStorage::new());
@@ -21805,7 +22327,14 @@ mod approve_task_failure_effect_tests {
         std::fs::write(tasks_dir.join(task_filename), "# Fix\n").unwrap();
         std::fs::remove_file(tasks_dir.join(task_filename)).unwrap();
 
-        let context = ConvContext::new(conv_id, explore_wt.clone(), "test-model", 200_000, 16_384);
+        let context = ConvContext::new(
+            conv_id,
+            explore_wt.clone(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
         let llm = Arc::new(MockLlmClient::new("test-model"));
@@ -21957,6 +22486,7 @@ mod explore_prompt_cache_shape_tests {
                 "test-model",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             ),
             ConvState::Idle,
             storage.clone(),
@@ -22162,6 +22692,7 @@ mod explore_prompt_cache_shape_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         context.mode_context = Some(ModeContext::Explore {
             next_taskmd_id_hint: Some(hinted_id.clone()),
@@ -22996,6 +23527,7 @@ mod steer_drain_detector_tests {
                 "test-model",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             ),
             initial.clone(),
             storage,
@@ -23120,6 +23652,7 @@ mod steer_drain_detector_tests {
                 "test-model",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             ),
             initial.clone(),
             crate::runtime::traits::DatabaseStorage::new(db.clone()),
@@ -23543,6 +24076,7 @@ mod steer_drain_detector_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let cancelling = transition(
             &initial,
@@ -23829,7 +24363,14 @@ mod steer_drain_detector_tests {
             let storage = crate::runtime::traits::DatabaseStorage::new(db.clone());
             storage.lose_summary_ack_once();
             let mut runtime = ConversationRuntime::new(
-                ConvContext::new(id, PathBuf::from("/tmp"), "test-model", 200_000, 16_384),
+                ConvContext::new(
+                    id,
+                    PathBuf::from("/tmp"),
+                    "test-model",
+                    200_000,
+                    16_384,
+                    Some("anthropic".into()),
+                ),
                 initial,
                 storage,
                 Arc::new(MockLlmClient::new("test-model")),
@@ -24073,7 +24614,14 @@ mod steer_drain_detector_tests {
         db.update_conversation_state(id, &initial).await.unwrap();
         let (event_tx, event_rx) = mpsc::channel(16);
         let mut runtime = ConversationRuntime::new(
-            ConvContext::new(id, PathBuf::from("/tmp"), "test-model", 200_000, 16_384),
+            ConvContext::new(
+                id,
+                PathBuf::from("/tmp"),
+                "test-model",
+                200_000,
+                16_384,
+                Some("anthropic".into()),
+            ),
             initial,
             crate::runtime::traits::DatabaseStorage::new(db.clone()),
             Arc::new(MockLlmClient::new("test-model")),
@@ -24190,7 +24738,14 @@ mod steer_drain_detector_tests {
                 .unwrap();
                 let (event_tx, event_rx) = mpsc::channel(16);
                 let mut runtime = ConversationRuntime::new(
-                    ConvContext::new(id, PathBuf::from("/tmp"), "test-model", 200_000, 16_384),
+                    ConvContext::new(
+                        id,
+                        PathBuf::from("/tmp"),
+                        "test-model",
+                        200_000,
+                        16_384,
+                        Some("anthropic".into()),
+                    ),
                     initial,
                     crate::runtime::traits::DatabaseStorage::new(db.clone()),
                     Arc::new(MockLlmClient::new("test-model")),
@@ -24406,7 +24961,14 @@ mod steer_drain_detector_tests {
         db.update_conversation_state(id, &initial).await.unwrap();
         let (event_tx, event_rx) = mpsc::channel(16);
         let mut runtime = ConversationRuntime::new(
-            ConvContext::new(id, PathBuf::from("/tmp"), "test-model", 200_000, 16_384),
+            ConvContext::new(
+                id,
+                PathBuf::from("/tmp"),
+                "test-model",
+                200_000,
+                16_384,
+                Some("anthropic".into()),
+            ),
             initial,
             crate::runtime::traits::DatabaseStorage::new(db.clone()),
             Arc::new(MockLlmClient::new("test-model")),
@@ -25255,7 +25817,14 @@ mod steer_drain_detector_tests {
                 .unwrap();
             let (event_tx, event_rx) = mpsc::channel(16);
             let mut runtime = ConversationRuntime::new(
-                ConvContext::new(id, PathBuf::from("/tmp"), "test-model", 200_000, 16_384),
+                ConvContext::new(
+                    id,
+                    PathBuf::from("/tmp"),
+                    "test-model",
+                    200_000,
+                    16_384,
+                    Some("anthropic".into()),
+                ),
                 initial.clone(),
                 crate::runtime::traits::DatabaseStorage::new(db.clone()),
                 Arc::new(MockLlmClient::new("test-model")),
@@ -25714,6 +26283,7 @@ mod steer_drain_detector_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
@@ -26076,6 +26646,7 @@ mod steer_drain_detector_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let setup_context = ToolContext::new_with_resource_scope(
             CancellationToken::new(),
@@ -26435,6 +27006,7 @@ mod steer_drain_detector_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
@@ -28289,6 +28861,7 @@ mod steer_drain_detector_tests {
                 200_000,
                 16_384,
                 "parent",
+                Some("anthropic".into()),
             ),
             ConvState::LlmRequesting { attempt: 1 },
             crate::runtime::traits::DatabaseStorage::new(db.clone()),
@@ -29254,6 +29827,7 @@ mod steer_drain_detector_tests {
             200_000,
             16_384,
             "parent-conv",
+            Some("anthropic".into()),
         );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
@@ -30412,6 +30986,7 @@ mod goal_report_cancellation_checkpoint_tests {
         let id = "initial-cancel-conversation";
         let cwd = "/tmp";
         let intent = ProductCreationIntent {
+            access_plan: None,
             origin: ProductCreationOrigin::UserApi,
             cwd: cwd.into(),
             objective: "inspect repository".into(),
@@ -30553,6 +31128,7 @@ mod goal_report_cancellation_checkpoint_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (event_tx, event_rx) = mpsc::channel(8);
         let mut runtime = ConversationRuntime::new(
@@ -30700,6 +31276,7 @@ mod goal_report_cancellation_checkpoint_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let call = |id: &str| {
             ToolCall::new(
@@ -30970,6 +31547,7 @@ mod subagent_grace_tool_surface_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         context.is_sub_agent = true;
         context.max_turns = 1;
@@ -31048,6 +31626,7 @@ mod subagent_grace_tool_surface_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         context.is_sub_agent = true;
         context.max_turns = 1;
@@ -31122,6 +31701,7 @@ mod subagent_grace_tool_surface_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         context.is_sub_agent = true;
         context.max_turns = 1;
@@ -31214,6 +31794,7 @@ mod work_subagent_cwd_guard_tests {
             "gpt-5.6-sol",
             200_000,
             16_384,
+            Some("openai_responses".into()),
         );
         context.resource_authority = match &mode_context {
             ModeContext::Explore { .. } => crate::work_scope::ResourceAuthority::Restricted,
@@ -31693,6 +32274,7 @@ mod work_subagent_cwd_guard_tests {
             "google/gemini-4-hydrogen",
             "google/gemini-4-carbon",
             "google/gemini-4-argon",
+            "google/gemini-3.8-flash",
         ] {
             let worktree = TempDir::new().expect("worktree tempdir");
             let (spawn_tx, mut spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(1);
@@ -31999,7 +32581,13 @@ mod work_subagent_cwd_guard_tests {
         let (spawn_tx, spawn_rx) = mpsc::channel(1);
         let (cancel_tx, _) = mpsc::channel(1);
         let mut rt = runtime_in_direct_mode(parent.path()).with_spawn_channels(spawn_tx, cancel_tx);
-        rt.context = ConvContext::coordinator("coordinator", "gpt-5.6-sol", 200_000, 16_384);
+        rt.context = ConvContext::coordinator(
+            "coordinator",
+            "gpt-5.6-sol",
+            200_000,
+            16_384,
+            Some("openai_responses".into()),
+        );
         let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
         let result = rt
             .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
@@ -32040,7 +32628,13 @@ mod work_subagent_cwd_guard_tests {
             let (cancel_tx, _) = mpsc::channel(1);
             let mut rt =
                 runtime_in_direct_mode(parent.path()).with_spawn_channels(spawn_tx, cancel_tx);
-            rt.context = ConvContext::coordinator("coordinator", "gpt-5.6-sol", 200_000, 16_384);
+            rt.context = ConvContext::coordinator(
+                "coordinator",
+                "gpt-5.6-sol",
+                200_000,
+                16_384,
+                Some("anthropic".into()),
+            );
             let result = rt
                 .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
                     tasks: vec![SubAgentTask {
@@ -32559,6 +33153,7 @@ mod retry_timer_epoch_tests {
                 200_000,
                 16_384,
                 "root-conv",
+                Some("anthropic".into()),
             )
         } else {
             ConvContext::new(
@@ -32567,6 +33162,7 @@ mod retry_timer_epoch_tests {
                 "test-model",
                 200_000,
                 16_384,
+                Some("anthropic".into()),
             )
         };
         let (_event_tx, event_rx) = mpsc::channel(32);
@@ -33593,6 +34189,7 @@ mod stale_tool_result_clearing_tests {
                     "test-model",
                     200_000,
                     16_384,
+                    Some("anthropic".into()),
                 ),
                 ConvState::LlmRequesting { attempt: 1 },
                 storage.clone(),
@@ -34495,6 +35092,7 @@ mod llm_generation_guard_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;
@@ -34827,6 +35425,7 @@ mod tool_generation_guard_tests {
             "test-model",
             200_000,
             16_384,
+            Some("anthropic".into()),
         );
         let (_event_tx, event_rx) = mpsc::channel(32);
         let event_tx_dup = mpsc::channel::<Event>(1).0;

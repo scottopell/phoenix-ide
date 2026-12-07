@@ -52,12 +52,6 @@ The constructed environment SHALL include at minimum:
 | `PATH`     | user's PATH            |
 | `LANG`     | `en_US.UTF-8`          |
 
-WHEN a Phoenix-managed PTY environment injection is installed
-THE SYSTEM SHALL augment the constructed environment with exactly that
-injection's enumerated entries — a bin directory prepended to `PATH` plus
-`PHOENIX_API_URL` and `PHOENIX_SUGGEST_TOKEN` (see `specs/command-suggestion`
-REQ-CSUG-006).
-
 THE SYSTEM SHALL additionally copy through a fixed allowlist of safe interactive
 session variables from the server process when present (`SSH_AUTH_SOCK`,
 `SSH_CONNECTION`, `XDG_RUNTIME_DIR`, `LC_ALL`, `LC_CTYPE`, `TZ`) — and nothing
@@ -70,10 +64,8 @@ than the constructed one directly (see `specs/tmux-integration`).
 
 **Rationale:** The API server environment may contain secrets (LLM API keys,
 gateway config, `PHOENIX_*`). The guarantee is that nothing flows into the child
-except the base variables, the enumerated injection, and the fixed safe-var
-allowlist — never a blind copy of the server's environment. Each addition is a
-deliberate, named set, so none reopens the secret-leakage hole; the allowlist is
-chosen to exclude every secret-bearing variable. `TERM=xterm-256color` is the
+except expressly constructed values and the fixed safe-variable allowlist.
+The allowlist excludes secret-bearing variables. `TERM=xterm-256color` is the
 most safety-critical base variable: wrong or missing causes readline
 degradation, broken arrow keys, and misbehaviour in vim, htop, and similar
 programs.

@@ -87,6 +87,7 @@ struct FixtureScenario: Identifiable {
         case list
         case markdown
         case follow
+        case notes
     }
 
     enum Payload {
@@ -95,6 +96,7 @@ struct FixtureScenario: Identifiable {
         case list
         case markdown
         case follow
+        case notes
     }
 
     var id: ID
@@ -149,6 +151,11 @@ struct FixtureScenario: Identifiable {
             title: "Follow",
             summary: "A reply that grows on each tap, to follow with real gestures.",
             payload: .follow),
+        .init(
+            id: .notes,
+            title: "Notes",
+            summary: "The conversation screen with an agent's reply, to add notes to.",
+            payload: .notes),
     ]
 
     static func scenario(for id: ID) -> FixtureScenario {
@@ -269,6 +276,8 @@ struct FixtureScenarioView: View {
             FixtureMarkdownScreen()
         case .follow:
             FixtureFollowScreen()
+        case .notes:
+            FixtureNotesScreen()
         }
     }
 }

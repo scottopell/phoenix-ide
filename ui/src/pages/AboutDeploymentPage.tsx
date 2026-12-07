@@ -189,7 +189,9 @@ function installationOwnershipPresentation(
   }
 }
 
-function DeploymentSummary({ info }: { info: DeploymentInfo }) {
+type FreshnessState = 'loading' | 'current' | 'stale' | 'unavailable';
+
+function DeploymentSummary({ info, freshness }: { info: DeploymentInfo; freshness: FreshnessState }) {
   const ownership = installationOwnershipPresentation(info.installation_ownership);
   const access = info.local_access
     ? {
@@ -235,6 +237,10 @@ function DeploymentSummary({ info }: { info: DeploymentInfo }) {
         <span aria-hidden="true">·</span>
         <span>Up {formatUptime(info.build.uptime_seconds)}</span>
       </div>
+      <div className="about-deployment-summary__freshness" aria-label="Diagnostics freshness">
+        <Freshness state={freshness} sampledAt={info.sampled_at} />
+        <span>Deployment facts</span>
+      </div>
     </section>
   );
 }
@@ -243,7 +249,7 @@ function Freshness({
   state,
   sampledAt,
 }: {
-  state: 'loading' | 'current' | 'stale' | 'unavailable';
+  state: FreshnessState;
   sampledAt: string | undefined;
 }) {
   const label = state === 'loading' ? 'Loading' : state === 'current' ? 'Current' : state === 'stale' ? 'Stale' : 'Unavailable';
@@ -1147,10 +1153,10 @@ export function AboutDeploymentPage() {
     <div id="app" className="list-page">
       <main id="main-area">
         <section className="view active">
-          <div className="view-header">
+          <div className="view-header about-deployment-header">
             <h2>About this deployment</h2>
-            <a className="settings-inline-btn" href={architectureDocUrl}>Architecture</a>
             <div className="view-header-actions">
+              <a className="settings-inline-btn" href={architectureDocUrl}>Architecture</a>
               <button
                 type="button"
                 className="settings-inline-btn"
@@ -1173,15 +1179,7 @@ export function AboutDeploymentPage() {
           {!info && loading && <div className="settings-section__hint">Loading…</div>}
 
           <>
-              {info && (
-                <>
-                  <DeploymentSummary info={info} />
-                  <div className="about-page-freshness" aria-label="Diagnostics freshness">
-                    <Freshness state={error ? 'stale' : loading ? 'loading' : 'current'} sampledAt={info.sampled_at} />
-                    <span>Deployment facts</span>
-                  </div>
-                </>
-              )}
+              {info && <DeploymentSummary info={info} freshness={error ? 'stale' : loading ? 'loading' : 'current'} />}
 
               <ReleaseUpdatePanel onDeploymentChange={refreshDeployment} />
 

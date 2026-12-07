@@ -1049,6 +1049,16 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 200,
+        name: "retire_suggest_capability",
+        sql: include_str!("migrations/retire_suggest_capability.sql"),
+    },
+    Migration {
+        version: 201,
+        name: "conversation_access_plan",
+        sql: include_str!("migrations/conversation_access_plan.sql"),
+    },
+    Migration {
+        version: 202,
         name: "subagent_successor_parent_access",
         sql: include_str!("migrations/subagent_successor_parent_access.sql"),
     },
@@ -17105,14 +17115,8 @@ mod tests {
 
     #[tokio::test]
     async fn suggest_capability_moves_out_of_app_settings() {
-        let migration = MIGRATIONS
-            .iter()
-            .find(|migration| migration.name == "suggest_capability_credentials")
-            .unwrap();
         for persisted in [true, false] {
-            let db = crate::Database::open_in_memory().await.unwrap();
-            sqlx::raw_sql("DROP TABLE suggest_capability")
-                .execute(db.pool())
+            let db = crate::Database::open_in_memory_prefix_for_test(197)
                 .await
                 .unwrap();
             db.set_app_setting("unrelated", "kept").await.unwrap();
@@ -17122,13 +17126,16 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sqlx::raw_sql(migration.sql)
-                .execute(db.pool())
-                .await
-                .unwrap();
+            assert_eq!(run_through_for_test(db.pool(), 198).await.unwrap(), 1);
 
             let expected = persisted.then(|| ("minted".to_owned(), "fp".to_owned()));
-            assert_eq!(db.suggest_capability().await.unwrap(), expected);
+            let credential: Option<(String, String)> = sqlx::query_as(
+                "SELECT token, password_fingerprint FROM suggest_capability WHERE id = 1",
+            )
+            .fetch_optional(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(credential, expected);
             assert_eq!(db.get_app_setting("suggest_token").await.unwrap(), None);
             assert_eq!(
                 db.get_app_setting("suggest_token_password_fingerprint")
@@ -17143,12 +17150,149 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn suggest_capability_is_retired_by_forward_migration() {
+        for predecessor in [197, 199] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("suggest-upgrade.sqlite");
+            let db = crate::Database::open_prefix_for_test(path.to_str().unwrap(), predecessor)
+                .await
+                .unwrap();
+            db.set_app_setting("unrelated", "kept").await.unwrap();
+            if predecessor == 197 {
+                db.set_app_setting("suggest_token", "minted").await.unwrap();
+                db.set_app_setting("suggest_token_password_fingerprint", "fp")
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("INSERT INTO suggest_capability VALUES (1, 'minted', 'fp')")
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+            }
+            db.pool().close().await;
+
+            let db = crate::Database::open(path.to_str().unwrap()).await.unwrap();
+            run_pending_migrations(db.pool()).await.unwrap();
+            let table_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'suggest_capability')",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert!(!table_exists);
+            for key in ["suggest_token", "suggest_token_password_fingerprint"] {
+                assert_eq!(db.get_app_setting(key).await.unwrap(), None);
+            }
+            assert_eq!(
+                db.get_app_setting("unrelated").await.unwrap().as_deref(),
+                Some("kept")
+            );
+            assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_201_moves_sub_agent_routes_into_conversation_access_plan() {
+        let db = crate::Database::open_in_memory().await.unwrap();
+        db.create_conversation(
+            "plan-root",
+            "plan-root",
+            "/tmp",
+            true,
+            None,
+            Some("gpt-5.4"),
+        )
+        .await
+        .unwrap();
+        db.create_conversation(
+            "plan-child",
+            "plan-child",
+            "/tmp",
+            false,
+            Some("plan-root"),
+            Some("gpt-5.4"),
+        )
+        .await
+        .unwrap();
+        db.create_conversation(
+            "plan-legacy-child",
+            "plan-legacy-child",
+            "/tmp",
+            false,
+            Some("plan-root"),
+            Some("gpt-5.4"),
+        )
+        .await
+        .unwrap();
+        // Rewind to the version-200 shape: routes table present, no access_plan columns.
+        sqlx::raw_sql(
+            "DELETE FROM _migrations WHERE version = 201;
+             CREATE TABLE sub_agent_execution_routes (
+                 conversation_id TEXT PRIMARY KEY NOT NULL
+                     REFERENCES conversations(id) ON DELETE CASCADE,
+                 connection TEXT NOT NULL CHECK (length(trim(connection)) > 0)
+             );
+             INSERT INTO sub_agent_execution_routes VALUES ('plan-child', 'codex');
+             ALTER TABLE conversations DROP COLUMN access_plan;
+             ALTER TABLE product_creation_jobs DROP COLUMN access_plan;
+             ALTER TABLE turn_usage DROP COLUMN access_plan;
+             ALTER TABLE llm_request_metrics DROP COLUMN access_plan;",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+
+        let plan = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT access_plan FROM conversations WHERE id = ?1",
+                )
+                .bind(id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(plan("plan-child").await.as_deref(), Some("codex"));
+        assert_eq!(plan("plan-legacy-child").await, None);
+        assert_eq!(plan("plan-root").await, None);
+        let routes_table: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'sub_agent_execution_routes'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(routes_table, 0);
+        for table in ["product_creation_jobs", "turn_usage", "llm_request_metrics"] {
+            let has_column: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pragma_table_info(?1) WHERE name = 'access_plan'",
+            )
+            .bind(table)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(has_column, 1, "{table}");
+        }
+        assert!(
+            sqlx::query("UPDATE conversations SET access_plan = ' ' WHERE id = 'plan-root'")
+                .execute(db.pool())
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn capability_migrations_are_forward_only_and_unique() {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let expected_tail = [
-            (200, "subagent_successor_parent_access"),
+            (202, "subagent_successor_parent_access"),
+            (201, "conversation_access_plan"),
+            (200, "retire_suggest_capability"),
             (199, "subagent_continuation"),
             (198, "suggest_capability_credentials"),
             (197, "retire_fork_proposals"),

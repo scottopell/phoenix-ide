@@ -333,6 +333,11 @@ contract ResponsesToolContinuation {
         -- Changing tool_choice can change the non-input compatibility fingerprint
         -- and require a full request rather than incremental WebSocket reuse;
         -- that transport decision does not authorize deleting call history.
+
+    @invariant CoordinatorOperationsCompileInStrictMode
+        -- Coordinator Bash and watch listing declare a closed request object
+        -- with a nested union of disjoint, closed operation shapes. Optional
+        -- arguments have a null value in strict generated calls.
 }
 
 ------------------------------------------------------------
@@ -938,13 +943,20 @@ rule ResponsesSseErrorClassified {
                         llm/LlmError.created(kind: prompt_rejected, message: message,
                             recovery_in_progress: false, has_quota: false)
                     else:
-                        ResponsesGenericErrorScan(code: lower, message: message)
+                        if lower = "authentication_error" or lower = "invalid_api_key" or lower = "invalid_token" or lower = "token_expired":
+                            llm/LlmError.created(kind: auth, message: message,
+                                recovery_in_progress: false, has_quota: false)
+                        else:
+                            ResponsesGenericErrorScan(code: lower, message: message)
 
     @guidance
         -- classify_responses_error. `lowercase` is the ASCII lowercasing
         -- the implementation applies to `code` before matching. The SSE
         -- `invalid_prompt` is also matched exactly before the generic
         -- `invalid` bucket so its in-conversation recovery policy is retained.
+        -- Credential rejection can arrive as a nested error type when there
+        -- is no code. Exact credential rejection codes require refresh on the
+        -- account-bound Codex route under REQ-LLM-010.
         -- The SSE path has no response headers, so a usage_limit_reached from a
         -- stream carries an all-None QuotaDetails — has_quota is still
         -- true (a details struct exists) and llm/QuotaBoundToUsageLimit

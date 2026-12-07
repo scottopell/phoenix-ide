@@ -333,6 +333,9 @@ async fn exact_route_and_stream_aliases_require_owner_authentication() {
         authenticated
             .headers_mut()
             .insert("cookie", "phoenix-auth=read-session".parse().unwrap());
+        authenticated
+            .headers_mut()
+            .insert("sec-fetch-site", "same-origin".parse().unwrap());
         let response = router.clone().oneshot(authenticated).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
@@ -348,6 +351,9 @@ async fn exact_route_and_stream_aliases_require_owner_authentication() {
     authenticated
         .headers_mut()
         .insert("cookie", "phoenix-auth=read-session".parse().unwrap());
+    authenticated
+        .headers_mut()
+        .insert("sec-fetch-site", "same-origin".parse().unwrap());
     assert_eq!(
         stream_init(&router, authenticated).await["conversation"]["id"],
         "."

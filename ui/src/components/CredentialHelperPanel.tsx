@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { credentialHelperRunUrl } from '../api';
 import './CredentialHelperPanel.css';
 
 const URL_RE = /https?:\/\/[^\s)>\]]+/g;
@@ -25,6 +26,8 @@ interface CredentialHelperPanelProps {
   active: boolean;
   /** Called when the user explicitly dismisses after completion/error */
   onDismiss: () => void;
+  /** Helper access plan to run; omitted when only one helper plan exists. */
+  plan?: string | undefined;
 }
 
 type StripState = 'connecting' | 'running' | 'complete' | 'error' | 'retrying';
@@ -36,7 +39,11 @@ interface ErrorInfo {
 
 const MAX_RETRIES = 3;
 
-export function CredentialHelperPanel({ active, onDismiss }: CredentialHelperPanelProps) {
+export function CredentialHelperPanel(props: CredentialHelperPanelProps) {
+  return <CredentialHelperPanelInstance key={props.plan} {...props} />;
+}
+
+function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHelperPanelProps) {
   const [lines, setLines] = useState<string[]>([]);
   const [stripState, setStripState] = useState<StripState>('connecting');
   const [errorInfo, setErrorInfo] = useState<ErrorInfo | null>(null);
@@ -62,7 +69,7 @@ export function CredentialHelperPanel({ active, onDismiss }: CredentialHelperPan
       return;
     }
 
-    const es = new EventSource('/api/credential-helper/run');
+    const es = new EventSource(credentialHelperRunUrl(plan));
     doneRef.current = false;
 
     es.addEventListener('message', (event) => {
@@ -126,7 +133,7 @@ export function CredentialHelperPanel({ active, onDismiss }: CredentialHelperPan
         retryTimerRef.current = null;
       }
     };
-  }, [active, connectEpoch]);
+  }, [active, connectEpoch, plan]);
 
   // Auto-scroll output
   useEffect(() => {
@@ -155,7 +162,7 @@ export function CredentialHelperPanel({ active, onDismiss }: CredentialHelperPan
         type="button"
       >
         <span className="auth-strip-indicator">{stateIndicator.symbol}</span>
-        <span className="auth-strip-label">{stateIndicator.label}</span>
+        <span className="auth-strip-label">{stateIndicator.label}{plan ? ` (${plan})` : ''}</span>
         <span className="auth-strip-chevron">{expanded ? '\u25B4' : '\u25BE'}</span>
         {(stripState === 'complete' || stripState === 'error') && (
           <span

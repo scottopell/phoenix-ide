@@ -3,7 +3,8 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProductConversationListRow } from '../api';
 import { api } from '../api';
-import { __testing, refreshProductConversationList } from '../conversation/productConversationList';
+import { __testing } from '../conversation/productConversationList';
+import { sendListAgain } from '../conversation/productConversationStreamDouble';
 import { ConversationListPage } from './ConversationListPage';
 
 function deferred<T>() {
@@ -88,6 +89,8 @@ const productConversation = (title = 'Mobile Product'): ProductConversationListR
   cached_pr: null,
   monitored: false,
   question_with_coordinator_since: null,
+  work_in_flight: false,
+  attention: null,
 });
 
 function touchActivate(element: HTMLElement): void {
@@ -120,8 +123,8 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     await waitFor(() => expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('all'));
     pageMocks.isDesktop = true;
     rerender(page());
-    await act(async () => { await refreshProductConversationList(); });
-    expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('open');
+    // The list stream reconnects for open conversations only.
+    await waitFor(() => expect(vi.mocked(api.listProductConversations).mock.lastCall?.[1]).toBe('open'));
   });
 
   it('does not claim to show closed conversations it never loaded', async () => {
@@ -259,6 +262,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
       'pc-mobile',
       'Renamed on Mobile',
     ));
+    await act(async () => { await sendListAgain(); });
     expect(await screen.findByText('Renamed on Mobile')).toBeInTheDocument();
   });
 
@@ -281,7 +285,7 @@ describe('ConversationListPage mobile ProductConversation actions', () => {
     const cancel = screen.getByRole('button', { name: 'Cancel' });
     expect(cancel).toHaveFocus();
     fireEvent.click(cancel);
-    expect(trigger).toHaveFocus();
+    await waitFor(() => expect(trigger).toHaveFocus());
     expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
     expect(api.closeProductConversation).not.toHaveBeenCalled();
   });

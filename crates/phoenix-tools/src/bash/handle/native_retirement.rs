@@ -89,6 +89,7 @@ impl Handle {
     ///
     /// # Errors
     /// Returns [`NativeBashSignalError::Expired`] when the deadline expires, [`NativeBashSignalError::Unsupported`] when exact pidfd signaling is unavailable, and [`NativeBashSignalError::Io`] for operating-system failures.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
     pub async fn prepare_native_leaf(
         self: &Arc<Self>,
         deadline: Instant,
@@ -259,6 +260,7 @@ impl NativeBashSignal {
     /// Returns [`NativeBashSignalError::WrongPhase`], [`NativeBashSignalError::Expired`],
     /// [`NativeBashSignalError::NotStopped`], or [`NativeBashSignalError::Io`] if exact stop
     /// observation fails. Unsupported hosts return [`NativeBashSignalError::Unsupported`].
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
     pub async fn observe_stopped(&mut self) -> Result<(), NativeBashSignalError> {
         #[cfg(not(target_os = "linux"))]
         {

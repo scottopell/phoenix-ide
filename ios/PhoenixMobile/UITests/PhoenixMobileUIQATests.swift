@@ -101,6 +101,58 @@ final class PhoenixMobileUIQATests: XCTestCase {
         attachScreenshot(named: "03-cold-relaunch")
     }
 
+    /// REQ-IOS-009: what is typed into New is there again after the form is closed and
+    /// after the app is ended, for that server.
+    func testNewKeepsWhatIsTypedIntoIt() throws {
+        let text = "draft-\(UUID().uuidString.prefix(8).lowercased())"
+        app.launchArguments = ["-ui-testing-reset"]
+        app.launch()
+        let serverField = element("setup.serverURL")
+        XCTAssertTrue(serverField.waitForExistence(timeout: 10))
+        serverField.tap()
+        serverField.typeText(String(serverURL.dropFirst("https://".count)))
+        element("setup.connect").tap()
+        XCTAssertTrue(app.navigationBars["Conversations"].waitForExistence(timeout: 20))
+
+        element("conversationList.new").tap()
+        let cwdField = element("newConversation.cwd")
+        XCTAssertTrue(cwdField.waitForExistence(timeout: 10))
+        replaceText(in: cwdField, with: workingDirectory)
+        let modelPicker = element("newConversation.model")
+        XCTAssertTrue(modelPicker.waitForExistence(timeout: 10))
+        modelPicker.tap()
+        let mockOption = app.buttons["mock"].firstMatch
+        XCTAssertTrue(mockOption.waitForExistence(timeout: 10))
+        mockOption.tap()
+        let message = element("newConversation.message")
+        focusMultilineField(message)
+        message.typeText(text)
+        attachScreenshot(named: "new-draft-1-typed")
+
+        func checkKept(_ step: String) {
+            element("conversationList.new").tap()
+            let message = element("newConversation.message")
+            XCTAssertTrue(message.waitForExistence(timeout: 10))
+            XCTAssertEqual(message.value as? String, text, step)
+            XCTAssertEqual(element("newConversation.cwd").value as? String, workingDirectory, step)
+            let model = element("newConversation.model")
+            let chosen = NSPredicate(format: "label CONTAINS 'mock' OR value CONTAINS 'mock'")
+            XCTAssertEqual(XCTWaiter().wait(for: [expectation(for: chosen, evaluatedWith: model)], timeout: 10), .completed, step)
+        }
+
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.navigationBars["Conversations"].waitForExistence(timeout: 10))
+        checkKept("after closing the form")
+        attachScreenshot(named: "new-draft-2-reopened")
+
+        app.terminate()
+        app.launchArguments = []
+        app.launch()
+        XCTAssertTrue(app.navigationBars["Conversations"].waitForExistence(timeout: 15))
+        checkKept("after the app ended")
+        attachScreenshot(named: "new-draft-3-relaunched")
+    }
+
     private func element(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }

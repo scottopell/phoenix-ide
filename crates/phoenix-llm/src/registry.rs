@@ -1,16 +1,17 @@
 //! Model registry for managing available LLM providers
 
+use super::access::{AccessPlanName, DeclaredAccess};
 use super::codex_credential::AccountBoundCodexCredential;
 use super::models::RequestModelName;
 use super::{
-    all_models, codex_credential, discover_models, merge_model_specs, CodexCredential,
-    DiscoveredModels, DiscoveryConfig, LlmService, LlmServiceImpl, LlmTransport, LoggingService,
-    ModelBackend, ModelInfo, ModelSource,
+    all_models, codex_credential, merge_model_specs, CodexCredential, LlmService, LlmServiceImpl,
+    LlmTransport, LoggingService, ModelBackend, ModelInfo, ModelSource,
 };
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +32,10 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     /// Invalidate any cached value (e.g. after a 401).
     /// Returns `true` if there was a cached value to invalidate (i.e. a retry is worthwhile).
     async fn invalidate(&self) -> bool;
+    /// Invalidate the credential used by a request rejected by the provider.
+    async fn invalidate_rejected(&self, _rejected: &str) -> bool {
+        self.invalidate().await
+    }
     /// Optional source-specific hint to surface on auth failures, used by
     /// `LlmAuth::resolve()` to enrich the generic "credential unavailable"
     /// message with actionable recovery guidance (e.g. "sign in with Codex from Phoenix").
@@ -69,7 +74,7 @@ impl CredentialSource for StaticCredential {
 }
 
 /// How an LLM credential should be sent in HTTP headers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthStyle {
     /// `x-api-key: <credential>` (standard API keys)
     ApiKey,
@@ -117,9 +122,13 @@ impl LlmAuth {
         Err(err)
     }
 
-    /// Invalidate any cached credential (e.g. after a 401).
-    pub async fn invalidate(&self) -> bool {
-        self.source.invalidate().await
+    pub(crate) async fn invalidate_rejected(&self, rejected: &ResolvedAuth) -> bool {
+        self.source.invalidate_rejected(&rejected.credential).await
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn style(&self) -> AuthStyle {
+        self.style
     }
 }
 
@@ -203,8 +212,21 @@ impl RequestModelOverrides {
     fn parse(raw: &str, specs: &[super::ModelSpec]) -> Result<Self, String> {
         let routes: NoDupMap<NoDupMap<String>> =
             serde_json::from_str(raw).map_err(|error| format!("invalid JSON map: {error}"))?;
+        Self::from_entries(
+            routes
+                .0
+                .into_iter()
+                .map(|(route, names)| (route, names.0.into_iter().collect())),
+            specs,
+        )
+    }
+
+    fn from_entries<I>(routes: I, specs: &[super::ModelSpec]) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = (String, Vec<(String, String)>)>,
+    {
         let mut overrides = HashMap::new();
-        for (route, names) in routes.0 {
+        for (route, names) in routes {
             let backend = match route.as_str() {
                 "anthropic" => ModelBackend::Anthropic,
                 "openai_responses" => ModelBackend::OpenAIResponses,
@@ -212,7 +234,7 @@ impl RequestModelOverrides {
                 _ => return Err(format!("unknown route '{route}'")),
             };
             let mut mapped = HashMap::new();
-            for (id, name) in names.0 {
+            for (id, name) in names {
                 let spec = specs
                     .iter()
                     .find(|spec| spec.id == id)
@@ -308,6 +330,11 @@ pub struct LlmConfig {
     /// re-resolves the active auth path against the same authority instead of
     /// re-reading `$HOME`.
     pub runtime_env: Arc<PhoenixRuntimeEnvironment>,
+    /// Declared `[access]` / `[routing]`. `None` is legacy mode: the fields
+    /// above are the only routing source.
+    pub access: Option<super::DeclaredAccess>,
+    /// Declared provider plans' startup-resolved credentials.
+    pub plan_credentials: BTreeMap<AccessPlanName, PlanCredential>,
 }
 
 impl std::fmt::Debug for LlmConfig {
@@ -339,6 +366,8 @@ impl std::fmt::Debug for LlmConfig {
             .field("codex_credential", &self.codex_credential.is_some())
             .field("codex_credential_path", &self.codex_credential_path)
             .field("runtime_env", &self.runtime_env)
+            .field("access", &self.access)
+            .field("plan_credentials", &self.plan_credentials)
             .finish()
     }
 }
@@ -363,6 +392,8 @@ impl Clone for LlmConfig {
             codex_credential: self.codex_credential.as_ref().map(Arc::clone),
             codex_credential_path: self.codex_credential_path.clone(),
             runtime_env: self.runtime_env.clone(),
+            access: self.access.clone(),
+            plan_credentials: self.plan_credentials.clone(),
         }
     }
 }
@@ -387,6 +418,8 @@ impl Default for LlmConfig {
             codex_credential: None,
             codex_credential_path: None,
             runtime_env: Arc::new(PhoenixRuntimeEnvironment::detect()),
+            access: None,
+            plan_credentials: BTreeMap::new(),
         }
     }
 }
@@ -399,30 +432,62 @@ impl LlmConfig {
     /// validate (unknown route/model, backend mismatch, blank name, or
     /// duplicate keys). The map is rejected atomically before any
     /// request can use it, so a malformed override must fail startup rather
-    /// than silently fall back to defaults.
+    /// than silently fall back to defaults. Also panics when `[access]` is
+    /// declared while a legacy routing environment variable is set.
     #[allow(clippy::too_many_lines)]
     pub fn from_env(runtime_env: Arc<PhoenixRuntimeEnvironment>) -> Self {
-        let credential_helper = std::env::var("LLM_API_KEY_HELPER")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|command| {
-                let ttl_ms = std::env::var("LLM_API_KEY_HELPER_TTL_MS")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(2 * 60 * 60 * 1000); // default 2 hours
-                crate::CredentialHelper::new(command, Duration::from_millis(ttl_ms))
-            });
+        let user_config_path = phoenix_agents::config_path_for(&runtime_env)
+            .unwrap_or_else(|error| panic!("Cannot locate Phoenix config: {error}"));
+        let user_config = super::model_config::load_user_config(
+            &user_config_path,
+            std::env::var("PHOENIX_LLM_MODELS").ok().as_deref(),
+        )
+        .unwrap_or_else(|error| panic!("Cannot load Phoenix config: {error}"));
+        let external_models = user_config.external_models;
+        let toml_llm = user_config.llm.unwrap_or_default();
+        let access = user_config.access;
+        if access.is_some() {
+            let conflicts = crate::access::legacy_env_conflicts(|name| std::env::var(name).ok());
+            assert!(
+                conflicts.is_empty(),
+                "{}: {}",
+                user_config_path.display(),
+                crate::access::format_legacy_env_conflicts(&conflicts)
+            );
+        }
 
-        let anthropic_base_url = endpoint_env("ANTHROPIC_BASE_URL");
-        let openai_base_url = endpoint_env("OPENAI_BASE_URL");
-        let openai_responses_base_url = endpoint_env("OPENAI_RESPONSES_BASE_URL")
-            .or_else(|| legacy_openai_base_url_for_responses(openai_base_url.as_deref()));
-        let openai_chat_completions_base_url = endpoint_env("OPENAI_CHAT_COMPLETIONS_BASE_URL")
-            .or_else(|| legacy_openai_base_url_for_chat(openai_base_url.as_deref()));
+        let helper_command = std::env::var("LLM_API_KEY_HELPER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(toml_llm.api_key_helper);
+        let credential_helper = helper_command.map(|command| {
+            let ttl_ms = std::env::var("LLM_API_KEY_HELPER_TTL_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or(toml_llm.api_key_helper_ttl_ms)
+                .unwrap_or(2 * 60 * 60 * 1000); // default 2 hours
+            crate::CredentialHelper::new(command, Duration::from_millis(ttl_ms))
+        });
+
+        let anthropic_base_url =
+            endpoint_env_or_toml("ANTHROPIC_BASE_URL", toml_llm.anthropic_base_url);
+        let openai_base_url = endpoint_env_or_toml("OPENAI_BASE_URL", toml_llm.openai_base_url);
+        let openai_responses_base_url = endpoint_env_or_toml(
+            "OPENAI_RESPONSES_BASE_URL",
+            toml_llm.openai_responses_base_url,
+        )
+        .or_else(|| legacy_openai_base_url_for_responses(openai_base_url.as_deref()));
+        let openai_chat_completions_base_url = endpoint_env_or_toml(
+            "OPENAI_CHAT_COMPLETIONS_BASE_URL",
+            toml_llm.openai_chat_completions_base_url,
+        )
+        .or_else(|| legacy_openai_base_url_for_chat(openai_base_url.as_deref()));
 
         // Parse newline-separated "key: value" pairs (supports real newlines and literal \n)
         let custom_headers = std::env::var("LLM_CUSTOM_HEADERS")
             .ok()
+            .filter(|raw| !raw.trim().is_empty())
             .map(|raw| {
                 raw.replace("\\n", "\n")
                     .lines()
@@ -433,21 +498,14 @@ impl LlmConfig {
                     })
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| toml_llm.custom_headers.into_iter().collect());
 
         let request_tags = std::env::var("LLM_REQUEST_TAGS")
             .ok()
+            .filter(|raw| !raw.trim().is_empty())
             .as_deref()
             .map(parse_request_tags)
-            .unwrap_or_default();
-
-        let user_config_path = phoenix_agents::config_path_for(&runtime_env)
-            .unwrap_or_else(|error| panic!("Cannot locate Phoenix config: {error}"));
-        let external_models = super::model_config::load_external_models(
-            &user_config_path,
-            std::env::var("PHOENIX_LLM_MODELS").ok().as_deref(),
-        )
-        .unwrap_or_else(|error| panic!("Cannot load external models: {error}"));
+            .unwrap_or(toml_llm.request_tags);
 
         // Resolve Phoenix's native ChatGPT credential at startup.
         let active_auth_path = codex_credential::resolve_active_auth_path(&runtime_env);
@@ -470,25 +528,64 @@ impl LlmConfig {
             None => (None, None),
         };
         let use_codex_auth = active_auth_path.is_some();
-        let request_models = std::env::var("PHOENIX_LLM_REQUEST_MODELS")
-            .ok()
-            .map(|raw| {
-                let specs = merge_model_specs(all_models(), &external_models);
-                RequestModelOverrides::parse(&raw, &specs)
-                    .unwrap_or_else(|error| panic!("PHOENIX_LLM_REQUEST_MODELS: {error}"))
+        let all_specs = merge_model_specs(all_models(), &external_models);
+        // Validate [llm.request_models] eagerly on initialization even when overridden by env (REQ-LLM-003d).
+        let toml_request_models = toml_llm
+            .request_models
+            .map(|routes| {
+                RequestModelOverrides::from_entries(
+                    routes
+                        .into_iter()
+                        .map(|(route, names)| (route, names.into_iter().collect())),
+                    &all_specs,
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{}: llm.request_models: {error}",
+                        user_config_path.display()
+                    )
+                })
             })
             .unwrap_or_default();
+        let request_models = match std::env::var("PHOENIX_LLM_REQUEST_MODELS")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+        {
+            Some(raw) => RequestModelOverrides::parse(&raw, &all_specs)
+                .unwrap_or_else(|error| panic!("PHOENIX_LLM_REQUEST_MODELS: {error}")),
+            None => toml_request_models,
+        };
         if request_models.len() > 0 {
             tracing::info!(
                 count = request_models.len(),
-                "validated PHOENIX_LLM_REQUEST_MODELS overrides"
+                "validated request model overrides"
             );
         }
+
+        let auth_style = match std::env::var("LLM_AUTH_HEADER")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(v) if v.eq_ignore_ascii_case("bearer") => AuthStyle::PlainBearer,
+            Some(_) => AuthStyle::ApiKey,
+            None => toml_llm.auth_header.map_or(AuthStyle::ApiKey, Into::into),
+        };
 
         Self {
             anthropic_api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
             openai_api_key: std::env::var("OPENAI_API_KEY").ok(),
-            default_model: std::env::var("DEFAULT_MODEL").ok(),
+            default_model: std::env::var("DEFAULT_MODEL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or(toml_llm.default_model)
+                .or_else(|| {
+                    access
+                        .as_ref()
+                        .and_then(|access| access.routing().default_model())
+                        .map(str::to_owned)
+                }),
             credential_helper,
             anthropic_base_url,
             openai_base_url,
@@ -496,56 +593,106 @@ impl LlmConfig {
             openai_chat_completions_base_url,
             custom_headers,
             request_tags,
-            auth_style: if std::env::var("LLM_AUTH_HEADER")
-                .ok()
-                .is_some_and(|v| v.eq_ignore_ascii_case("bearer"))
-            {
-                AuthStyle::PlainBearer
-            } else {
-                AuthStyle::ApiKey
-            },
+            auth_style,
             external_models,
             request_models,
             use_codex_auth,
             codex_credential,
             codex_credential_path,
             runtime_env,
+            plan_credentials: access.as_ref().map_or_else(BTreeMap::new, |access| {
+                resolve_plan_credentials(access, |name| std::env::var(name).ok())
+            }),
+            access,
         }
     }
 }
 
-fn discovery_auth_headers(
-    backend: ModelBackend,
-    helper_token: Option<&str>,
-    static_key: Option<&str>,
-    auth_style: AuthStyle,
-) -> Option<Vec<(String, String)>> {
-    let helper_token = helper_token.filter(|value| !value.is_empty());
-    let static_key = static_key.filter(|value| !value.is_empty());
-    let (credential, _from_helper) = helper_token
-        .map(|token| (token, true))
-        .or_else(|| static_key.map(|key| (key, false)))?;
-    let headers = match backend {
-        ModelBackend::Anthropic => match auth_style {
-            AuthStyle::ApiKey => vec![("x-api-key".to_string(), credential.to_string())],
-            AuthStyle::PlainBearer => {
-                vec![("Authorization".to_string(), format!("Bearer {credential}"))]
-            }
-        },
-        ModelBackend::OpenAIResponses | ModelBackend::OpenAIChatCompletions => {
-            vec![("Authorization".to_string(), format!("Bearer {credential}"))]
-        }
-        ModelBackend::Mock => return None,
-    };
-    Some(headers)
-}
-
-fn endpoint_env(name: &str) -> Option<String> {
-    let url = std::env::var(name).ok().filter(|s| !s.is_empty());
+fn endpoint_env_or_toml(name: &str, toml_value: Option<String>) -> Option<String> {
+    let url = std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(toml_value);
     if let Some(value) = url.as_deref() {
         warn_if_endpoint_url_has_no_path(name, value);
     }
     url
+}
+
+/// Validate a shared Phoenix user `config.toml` file (agents, tiers, external
+/// models, `[llm]`, `[llm.request_models]`, `[access]` and `[routing]` against
+/// the effective model catalog, and in access mode every worker `connection`
+/// against the declared plans) without starting the server. Environment-variable
+/// presence is not checked.
+///
+/// # Errors
+/// Returns a path-specific diagnostic when the file cannot be read, fails TOML
+/// schema validation, or contains unknown/mismatched `[llm.request_models]`.
+pub fn validate_user_config_file(
+    path: &std::path::Path,
+    environment_models: Option<&str>,
+) -> Result<(), String> {
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "{}: Cannot read Phoenix config: {}",
+            path.display(),
+            error.kind()
+        )
+    })?;
+    let workers = phoenix_agents::parse_config(&content)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let user_config = super::model_config::load_user_config(path, environment_models)?;
+    if let Some(access) = user_config.access.as_ref() {
+        validate_worker_connections(&workers, access)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    if let Some(routes) = user_config.llm.and_then(|llm| llm.request_models) {
+        let all_specs = merge_model_specs(all_models(), &user_config.external_models);
+        RequestModelOverrides::from_entries(
+            routes
+                .into_iter()
+                .map(|(route, names)| (route, names.into_iter().collect())),
+            &all_specs,
+        )
+        .map_err(|error| format!("{}: llm.request_models: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// In declared access mode every `[agents.*]` / `[tiers.*]` candidate
+/// `connection` must name a declared plan or `mock`.
+fn validate_worker_connections(
+    workers: &phoenix_agents::AgentConfig,
+    access: &super::DeclaredAccess,
+) -> Result<(), String> {
+    let agents = workers.agents.iter().filter_map(|agent| {
+        agent
+            .execution
+            .as_ref()
+            .map(|candidates| (format!("agents.{}", agent.name), candidates))
+    });
+    let tiers = workers
+        .tiers
+        .iter()
+        .map(|(name, candidates)| (format!("tiers.{name}"), candidates));
+    for (field, candidates) in agents.chain(tiers) {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if !access.accepts_connection(&candidate.connection) {
+                let declared: Vec<&str> = access
+                    .plans()
+                    .keys()
+                    .map(super::AccessPlanName::as_str)
+                    .collect();
+                return Err(format!(
+                    "{field}.execution[{index}].connection: '{}' is not a declared access plan (declared: {}; or 'mock')",
+                    candidate.connection.chars().take(80).flat_map(char::escape_default).collect::<String>(),
+                    declared.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn legacy_openai_base_url_for_responses(url: Option<&str>) -> Option<String> {
@@ -571,7 +718,7 @@ fn openai_config_is_chat_only(config: &LlmConfig) -> bool {
                 .is_some_and(|url| url.contains("/chat/completions")))
 }
 
-fn warn_if_endpoint_url_has_no_path(name: &str, url: &str) {
+pub(crate) fn warn_if_endpoint_url_has_no_path(name: &str, url: &str) {
     let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     let has_path = without_scheme
         .split_once('/')
@@ -647,16 +794,124 @@ pub struct ExecutionRoute {
     pub supported_efforts: super::EffortCapabilities,
 }
 
-/// Registry of available LLM models.
+/// One (model, access plan) execution route.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RouteId {
+    pub model: String,
+    pub plan: AccessPlanName,
+}
+
+impl RouteId {
+    #[must_use]
+    pub fn new(model: impl Into<String>, plan: AccessPlanName) -> Self {
+        Self {
+            model: model.into(),
+            plan,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Route {
+    service: Arc<dyn LlmService>,
+    output_cap: Option<NonZeroU32>,
+}
+
+type RouteMap = BTreeMap<RouteId, Route>;
+type BuiltRoutes = Vec<(super::ModelSpec, Arc<dyn LlmService>)>;
+
+/// Startup-resolved credential of a declared provider plan.
+#[derive(Clone)]
+pub enum PlanCredential {
+    /// Environment key read once at startup; `None` when unset or blank.
+    EnvKey(Option<String>),
+    Helper(Arc<crate::CredentialHelper>),
+}
+
+impl std::fmt::Debug for PlanCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EnvKey(key) => write!(
+                f,
+                "EnvKey({})",
+                if key.is_some() { "<set>" } else { "<unset>" }
+            ),
+            Self::Helper(_) => f.write_str("Helper(..)"),
+        }
+    }
+}
+
+/// How a plan authenticates, for status reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessPlanAuthKind {
+    CodexOauth,
+    Env,
+    Helper,
+    Mock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AccessPlanStatus {
+    pub name: AccessPlanName,
+    pub auth_kind: AccessPlanAuthKind,
+    pub unavailable_reason: Option<String>,
+}
+
+/// Resolve declared provider plan credentials: env keys read once (trimmed,
+/// blank = unset); helpers deduplicated by `(command, ttl_ms)`.
+#[must_use]
+pub fn resolve_plan_credentials(
+    access: &DeclaredAccess,
+    env: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<AccessPlanName, PlanCredential> {
+    let mut helpers: HashMap<(String, u64), Arc<crate::CredentialHelper>> = HashMap::new();
+    let mut out = BTreeMap::new();
+    for plan in access.plans().values() {
+        let super::access::PlanRoute::Provider(route) = plan.route() else {
+            continue;
+        };
+        let credential = match route.auth() {
+            super::access::ProviderAuth::Env { var, .. } => PlanCredential::EnvKey(
+                env(var)
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+            ),
+            super::access::ProviderAuth::Helper {
+                command, ttl_ms, ..
+            } => {
+                let helper = helpers
+                    .entry((command.clone(), ttl_ms.get()))
+                    .or_insert_with(|| {
+                        crate::CredentialHelper::new(
+                            command.clone(),
+                            Duration::from_millis(ttl_ms.get()),
+                        )
+                    });
+                PlanCredential::Helper(Arc::clone(helper))
+            }
+        };
+        out.insert(plan.name().clone(), credential);
+    }
+    out
+}
+
+/// Legacy-mode synthesized plan order.
+const LEGACY_PLAN_ORDER: [&str; 5] = [
+    "codex",
+    "anthropic",
+    "openai_responses",
+    "openai_chat_completions",
+    "mock",
+];
+
+/// Registry of available LLM routes, keyed by (model, access plan).
 ///
-/// Most state is frozen at construction. The Codex/ChatGPT bridge bits are
-/// interior-mutable (RwLock-protected) so [`Self::reload_codex_credential`]
-/// can swap the `OpenAI` bridge services in atomically after an in-app login —
-/// no Phoenix restart needed. Reads of the bridged services go through the
-/// same `services` map readers already use; the lock gates a per-OpenAI-model
-/// rebuild on the write side only.
+/// Routes are built at construction. The Codex OAuth plan's routes are
+/// interior-mutable (RwLock-protected) so [`ModelRegistry::reload_codex_credential`]
+/// can swap them in after an in-app login without a restart.
 pub struct ModelRegistry {
-    services: std::sync::RwLock<HashMap<String, Arc<dyn LlmService>>>,
+    routes: std::sync::RwLock<RouteMap>,
     specs: std::sync::RwLock<HashMap<String, super::ModelSpec>>,
     default_model: std::sync::RwLock<String>,
     /// Whether the Codex/ChatGPT credential was loaded into the registry at
@@ -674,6 +929,9 @@ pub struct ModelRegistry {
     current_codex_loaded_path: std::sync::RwLock<Option<std::path::PathBuf>>,
     current_codex_credential: std::sync::RwLock<Option<Arc<CodexCredential>>>,
     codex_reload: tokio::sync::Mutex<()>,
+    unavailable_plans: std::sync::RwLock<BTreeMap<AccessPlanName, String>>,
+    listing_sources: listing::ListingSources,
+    listings: std::sync::RwLock<listing::ListingStates>,
     /// Config template kept for rebuilding bridge services on reload. The
     /// `codex_credential` / `codex_credential_path` fields are ignored on
     /// reload — we always re-resolve those from the filesystem.
@@ -707,13 +965,16 @@ impl ModelRegistry {
         let mut specs: HashMap<String, super::ModelSpec> = HashMap::new();
         specs.insert("test-model".to_string(), Self::test_model_spec());
         Self {
-            services: std::sync::RwLock::new(HashMap::new()),
+            routes: std::sync::RwLock::new(BTreeMap::new()),
             specs: std::sync::RwLock::new(specs),
             default_model: std::sync::RwLock::new("test-model".to_string()),
             codex_bridge_loaded_at_startup: false,
             current_codex_loaded_path: std::sync::RwLock::new(None),
             current_codex_credential: std::sync::RwLock::new(None),
             codex_reload: tokio::sync::Mutex::new(()),
+            unavailable_plans: std::sync::RwLock::new(BTreeMap::new()),
+            listing_sources: BTreeMap::new(),
+            listings: std::sync::RwLock::new(BTreeMap::new()),
             config: Arc::new(LlmConfig::default()),
         }
     }
@@ -746,37 +1007,344 @@ impl ModelRegistry {
     }
 
     fn new_with_codex_catalog(config: &LlmConfig, codex_catalog: Option<&HashSet<String>>) -> Self {
-        let mut services: HashMap<String, Arc<dyn LlmService>> = HashMap::new();
+        if let Some(access) = config.access.as_ref() {
+            return Self::new_declared(config, access);
+        }
+        let mut routes = RouteMap::new();
         let mut specs: HashMap<String, super::ModelSpec> = HashMap::new();
 
         for spec in Self::model_specs(config) {
             if let Some(service) =
                 Self::try_create_model_with_codex_catalog(&spec, config, codex_catalog)
             {
-                services.insert(spec.id.clone(), service);
+                let (id, route) = Self::legacy_route(&spec, service);
+                routes.insert(id, route);
                 specs.insert(spec.id.clone(), spec);
             }
         }
 
-        let default_model = Self::pick_default_model(&services, config);
+        Self::from_parts(config, routes, specs)
+    }
 
+    fn new_declared(config: &LlmConfig, access: &DeclaredAccess) -> Self {
+        let mut routes = RouteMap::new();
+        let mut specs: HashMap<String, super::ModelSpec> = HashMap::new();
+        let mut unavailable: BTreeMap<AccessPlanName, String> = BTreeMap::new();
+        let catalog = Self::model_specs(config);
+        for plan in access.plans().values() {
+            let built = match plan.route() {
+                super::access::PlanRoute::CodexOauth => {
+                    Self::declared_codex_routes(config, plan, &catalog)
+                }
+                super::access::PlanRoute::Provider(route) => {
+                    Self::declared_provider_routes(config, plan, route, &catalog)
+                }
+            };
+            match built {
+                Ok(built) => {
+                    for (spec, service) in built {
+                        let output_cap = plan.max_output_caps().get(&spec.id).copied();
+                        routes.insert(
+                            RouteId::new(spec.id.clone(), plan.name().clone()),
+                            Route {
+                                service,
+                                output_cap,
+                            },
+                        );
+                        specs.insert(spec.id.clone(), spec);
+                    }
+                }
+                Err(reason) => {
+                    tracing::warn!(plan = %plan.name(), %reason, "access plan unavailable");
+                    unavailable.insert(plan.name().clone(), reason);
+                }
+            }
+        }
+        if let Some(spec) = catalog
+            .iter()
+            .find(|spec| spec.backend == ModelBackend::Mock)
+        {
+            if let Some(service) = Self::try_create_model_with_codex_catalog(spec, config, None) {
+                routes.insert(
+                    RouteId::new(spec.id.clone(), AccessPlanName::mock()),
+                    Route {
+                        service,
+                        output_cap: None,
+                    },
+                );
+                specs.insert(spec.id.clone(), spec.clone());
+            }
+        }
+        let registry = Self::from_parts(config, routes, specs);
+        *registry
+            .unavailable_plans
+            .write()
+            .expect("unavailable lock poisoned") = unavailable;
+        registry
+    }
+
+    fn declared_codex_routes(
+        config: &LlmConfig,
+        plan: &super::access::DeclaredPlan,
+        catalog: &[super::ModelSpec],
+    ) -> Result<BuiltRoutes, String> {
+        let cred = config
+            .codex_credential
+            .as_ref()
+            .ok_or_else(|| "no Codex/ChatGPT credential is loaded".to_owned())?;
+        let bound = cred
+            .account_id()
+            .and_then(|account_id| AccountBoundCodexCredential::new(Arc::clone(cred), account_id))
+            .ok_or_else(|| "Codex account ID is unavailable".to_owned())?;
+        let bound = Arc::new(bound);
+        Ok(catalog
+            .iter()
+            .filter(|spec| plan.statically_serves(spec))
+            .map(|spec| {
+                (
+                    spec.clone(),
+                    Self::codex_service(
+                        spec,
+                        &bound,
+                        plan_headers(plan),
+                        Some(plan.name().clone()),
+                    ),
+                )
+            })
+            .collect())
+    }
+
+    fn declared_provider_routes(
+        config: &LlmConfig,
+        plan: &super::access::DeclaredPlan,
+        route: &super::access::ProviderRoute,
+        catalog: &[super::ModelSpec],
+    ) -> Result<BuiltRoutes, String> {
+        let style = AuthStyle::from(route.auth().header());
+        let source: Arc<dyn CredentialSource> =
+            match (route.auth(), config.plan_credentials.get(plan.name())) {
+                (
+                    super::access::ProviderAuth::Env { .. },
+                    Some(PlanCredential::EnvKey(Some(key))),
+                ) => Arc::new(StaticCredential::new(key.clone())),
+                (super::access::ProviderAuth::Env { var, .. }, _) => {
+                    return Err(format!("environment variable {var} is not set"));
+                }
+                (
+                    super::access::ProviderAuth::Helper { .. },
+                    Some(PlanCredential::Helper(helper)),
+                ) => Arc::clone(helper) as Arc<dyn CredentialSource>,
+                (super::access::ProviderAuth::Helper { .. }, _) => {
+                    return Err("credential helper was not initialised".to_owned());
+                }
+            };
+        let mut out = Vec::new();
+        for spec in catalog.iter().filter(|spec| plan.statically_serves(spec)) {
+            let Some(protocol) = super::access::Protocol::from_backend(spec.backend) else {
+                continue;
+            };
+            let Some(endpoint) = route.endpoints().get(protocol) else {
+                continue;
+            };
+            let official = match spec.backend {
+                ModelBackend::Anthropic => {
+                    super::anthropic::is_official_anthropic_route(Some(endpoint))
+                }
+                ModelBackend::OpenAIResponses => {
+                    super::openai::is_official_responses_route(Some(endpoint))
+                }
+                ModelBackend::OpenAIChatCompletions => {
+                    super::openai::is_official_chat_completions_route(Some(endpoint))
+                }
+                ModelBackend::Mock => false,
+            };
+            if spec.backend == ModelBackend::OpenAIChatCompletions
+                && spec.source == ModelSource::BuiltIn
+                && official
+            {
+                tracing::debug!(model = %spec.id, plan = %plan.name(), "skipping built-in gateway model on the official Chat Completions endpoint");
+                continue;
+            }
+            let base = (!official).then(|| endpoint.to_owned());
+            let (anthropic, responses, chat) = match spec.backend {
+                ModelBackend::Anthropic => (base, None, None),
+                ModelBackend::OpenAIResponses => (None, base, None),
+                ModelBackend::OpenAIChatCompletions | ModelBackend::Mock => (None, None, base),
+            };
+            let service = LlmServiceImpl::new(
+                spec.clone(),
+                LlmAuth::new(Arc::clone(&source), style),
+                anthropic,
+                responses,
+                chat,
+                plan_headers(plan),
+                route.request_tags().clone(),
+            )
+            .with_request_name(plan.request_name(spec))
+            .with_declared_access_plan(plan.name().clone());
+            let service: Arc<dyn LlmService> = Arc::new(LoggingService::new(
+                Arc::new(service),
+                spec.backend.header_value(),
+                crate::LlmTransport::HttpSse,
+            ));
+            out.push((spec.clone(), service));
+        }
+        Ok(out)
+    }
+
+    /// Status of every plan, in default routing order.
+    ///
+    /// # Panics
+    /// Panics if a registry lock is poisoned.
+    #[must_use]
+    pub fn plan_statuses(&self) -> Vec<AccessPlanStatus> {
+        let routes = self.routes.read().expect("routes lock poisoned");
+        let unavailable = self
+            .unavailable_plans
+            .read()
+            .expect("unavailable lock poisoned");
+        let mut out = Vec::new();
+        match self.config.access.as_ref() {
+            Some(access) => {
+                for name in access.routing().default_order() {
+                    let Some(plan) = access.plan(name.as_str()) else {
+                        continue;
+                    };
+                    let auth_kind = match plan.route() {
+                        super::access::PlanRoute::CodexOauth => AccessPlanAuthKind::CodexOauth,
+                        super::access::PlanRoute::Provider(route) => match route.auth() {
+                            super::access::ProviderAuth::Env { .. } => AccessPlanAuthKind::Env,
+                            super::access::ProviderAuth::Helper { .. } => {
+                                AccessPlanAuthKind::Helper
+                            }
+                        },
+                    };
+                    let reason = unavailable.get(name).cloned().or_else(|| {
+                        (!routes.keys().any(|id| &id.plan == name))
+                            .then(|| "no catalog model is served by this plan".to_owned())
+                    });
+                    out.push(AccessPlanStatus {
+                        name: name.clone(),
+                        auth_kind,
+                        unavailable_reason: reason,
+                    });
+                }
+            }
+            None => {
+                for name in LEGACY_PLAN_ORDER {
+                    let name = AccessPlanName::parse(name).expect("legacy plan name");
+                    if name.is_mock() || !routes.keys().any(|id| id.plan == name) {
+                        continue;
+                    }
+                    let auth_kind = match name.as_str() {
+                        "codex" => AccessPlanAuthKind::CodexOauth,
+                        _ if self.config.credential_helper.is_some() => AccessPlanAuthKind::Helper,
+                        _ => AccessPlanAuthKind::Env,
+                    };
+                    out.push(AccessPlanStatus {
+                        name,
+                        auth_kind,
+                        unavailable_reason: None,
+                    });
+                }
+            }
+        }
+        if routes.keys().any(|id| id.plan.is_mock()) {
+            out.push(AccessPlanStatus {
+                name: AccessPlanName::mock(),
+                auth_kind: AccessPlanAuthKind::Mock,
+                unavailable_reason: None,
+            });
+        }
+        out
+    }
+
+    /// Credential helper used by `plan`, if any.
+    #[must_use]
+    pub fn credential_helper_for_plan(&self, plan: &str) -> Option<Arc<crate::CredentialHelper>> {
+        self.credential_helpers()
+            .into_iter()
+            .find(|(name, _)| name.as_str() == plan)
+            .map(|(_, helper)| helper)
+    }
+
+    /// Every (plan, helper) pair. A shared helper appears once per plan.
+    #[must_use]
+    pub fn credential_helpers(&self) -> Vec<(AccessPlanName, Arc<crate::CredentialHelper>)> {
+        if self.config.access.is_some() {
+            return self
+                .config
+                .plan_credentials
+                .iter()
+                .filter_map(|(name, credential)| match credential {
+                    PlanCredential::Helper(helper) => Some((name.clone(), Arc::clone(helper))),
+                    PlanCredential::EnvKey(_) => None,
+                })
+                .collect();
+        }
+        let Some(helper) = self.config.credential_helper.as_ref() else {
+            return Vec::new();
+        };
+        self.plan_statuses()
+            .into_iter()
+            .filter(|status| status.auth_kind == AccessPlanAuthKind::Helper)
+            .map(|status| (status.name, Arc::clone(helper)))
+            .collect()
+    }
+
+    /// Each distinct helper once, with the plans that use it.
+    #[must_use]
+    pub fn unique_credential_helpers(
+        &self,
+    ) -> Vec<(Arc<crate::CredentialHelper>, Vec<AccessPlanName>)> {
+        let mut out: Vec<(Arc<crate::CredentialHelper>, Vec<AccessPlanName>)> = Vec::new();
+        for (name, helper) in self.credential_helpers() {
+            if let Some((_, names)) = out.iter_mut().find(|(seen, _)| Arc::ptr_eq(seen, &helper)) {
+                names.push(name);
+            } else {
+                out.push((helper, vec![name]));
+            }
+        }
+        out
+    }
+
+    fn legacy_route(spec: &super::ModelSpec, service: Arc<dyn LlmService>) -> (RouteId, Route) {
+        let plan = AccessPlanName::parse(&Self::execution_connection(spec, service.as_ref()))
+            .expect("legacy connection names are valid plan names");
+        (
+            RouteId::new(spec.id.clone(), plan),
+            Route {
+                service,
+                output_cap: None,
+            },
+        )
+    }
+
+    fn from_parts(
+        config: &LlmConfig,
+        routes: RouteMap,
+        specs: HashMap<String, super::ModelSpec>,
+    ) -> Self {
+        let default_model = Self::pick_default_model(&routes, config);
+        let listing_sources = listing::listing_sources(config, &routes);
+        let listings = listing::initial_states(&listing_sources);
         Self {
-            services: std::sync::RwLock::new(services),
+            routes: std::sync::RwLock::new(routes),
             specs: std::sync::RwLock::new(specs),
             default_model: std::sync::RwLock::new(default_model),
             codex_bridge_loaded_at_startup: config.codex_credential.is_some(),
             current_codex_loaded_path: std::sync::RwLock::new(config.codex_credential_path.clone()),
             current_codex_credential: std::sync::RwLock::new(config.codex_credential.clone()),
             codex_reload: tokio::sync::Mutex::new(()),
+            unavailable_plans: std::sync::RwLock::new(BTreeMap::new()),
+            listing_sources,
+            listings: std::sync::RwLock::new(listings),
             config: Arc::new(config.clone()),
         }
     }
 
     /// Pick the default model from available services.
-    fn pick_default_model(
-        services: &HashMap<String, Arc<dyn LlmService>>,
-        config: &LlmConfig,
-    ) -> String {
+    fn pick_default_model(routes: &RouteMap, config: &LlmConfig) -> String {
         const PREFERRED: &[&str] = &[
             "gpt-6.2-sol",
             "gpt-6.1-sol",
@@ -791,12 +1359,13 @@ impl ModelRegistry {
             "gpt-5.6-terra",
             "mock",
         ];
+        let has = |id: &str| routes.keys().any(|route| route.model == id);
         // Honor `DEFAULT_MODEL` only if it actually got registered. A
         // configured default that points at e.g. an OpenAI model when codex
         // auth failed would otherwise pin the registry's default to an
         // unavailable id, breaking every code path that calls `default()`.
         if let Some(ref configured) = config.default_model {
-            if services.contains_key(configured) {
+            if has(configured) {
                 return configured.clone();
             }
             tracing::warn!(
@@ -806,217 +1375,30 @@ impl ModelRegistry {
         }
         PREFERRED
             .iter()
-            .find(|id| services.contains_key(**id))
+            .find(|id| has(id))
             .map(|id| (*id).to_string())
-            .or_else(|| services.keys().next().cloned())
+            .or_else(|| routes.keys().next().map(|route| route.model.clone()))
             .unwrap_or_else(|| "claude-sonnet-5".to_string())
     }
 
-    /// Create registry with model discovery using credential-helper auth and base URL overrides.
+    /// Create a registry and complete one listing pass before returning.
     ///
-    /// Discovery validates which configured models are available at direct model-listing
-    /// endpoints derived from `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`. Falls back
-    /// to the configured model list if discovery is unavailable or unhelpful.
+    /// For one-shot flows that want a listing-filtered registry immediately;
+    /// servers use [`Self::new`] plus [`Self::spawn_listing_refresh`].
     pub async fn new_with_discovery(config: &LlmConfig) -> Self {
-        let Some(discovery) = Self::build_discovery_config(config).await else {
+        let registry = if config.access.is_some() {
+            Self::new(config)
+        } else {
             let codex_catalog = Self::discover_codex_catalog(config).await;
-            return Self::new_with_codex_catalog(config, codex_catalog.as_ref());
+            Self::new_with_codex_catalog(config, codex_catalog.as_ref())
         };
-
-        tracing::info!("Discovering models from configured base URL endpoints");
-        let discovered = discover_models(&discovery).await;
-
-        if !discovered.any_listed() {
-            tracing::warn!(
-                "Model discovery returned no models, falling back to configured model list"
-            );
-            let codex_catalog = Self::discover_codex_catalog(config).await;
-            return Self::new_with_codex_catalog(config, codex_catalog.as_ref());
-        }
-
-        tracing::info!("Discovered {} models", discovered.len());
-
-        let codex_catalog = Self::discover_codex_catalog(config).await;
-        let configured_specs = Self::model_specs(config);
-        let fallback_backends =
-            Self::discovery_fallback_backends(&configured_specs, &discovered, config);
-
-        let mut services: HashMap<String, Arc<dyn LlmService>> = HashMap::new();
-        let mut specs: HashMap<String, super::ModelSpec> = HashMap::new();
-
-        for spec in configured_specs {
-            let uses_codex_bridge = config.use_codex_auth
-                && spec.backend == ModelBackend::OpenAIResponses
-                && spec.source == ModelSource::BuiltIn;
-            let listed_backend_match = discovered.was_listed(spec.backend)
-                && Self::spec_matches_discovered_model(&spec, &discovered, config);
-            let should_filter = !uses_codex_bridge
-                && discovered.was_listed(spec.backend)
-                && !fallback_backends.contains(&spec.backend);
-            if should_filter && !listed_backend_match {
-                continue;
-            }
-            if let Some(service) =
-                Self::try_create_model_with_codex_catalog(&spec, config, codex_catalog.as_ref())
-            {
-                services.insert(spec.id.clone(), service);
-                specs.insert(spec.id.clone(), spec);
-            }
-        }
-
-        if services.is_empty() {
-            tracing::warn!(
-                discovered = discovered.len(),
-                "No configured known models found in discovery; falling back to configured model list"
-            );
-            return Self::new_with_codex_catalog(config, codex_catalog.as_ref());
-        }
-
-        tracing::info!("Registered {} discovered configured models", services.len());
-
-        let default_model = Self::pick_default_model(&services, config);
-
-        Self {
-            services: std::sync::RwLock::new(services),
-            specs: std::sync::RwLock::new(specs),
-            default_model: std::sync::RwLock::new(default_model),
-            codex_bridge_loaded_at_startup: config.codex_credential.is_some(),
-            current_codex_loaded_path: std::sync::RwLock::new(config.codex_credential_path.clone()),
-            current_codex_credential: std::sync::RwLock::new(config.codex_credential.clone()),
-            codex_reload: tokio::sync::Mutex::new(()),
-            config: Arc::new(config.clone()),
-        }
+        registry.refresh_listings().await;
+        registry
     }
 
     /// Return built-in model specs plus valid external additions from config.
     fn model_specs(config: &LlmConfig) -> Vec<super::ModelSpec> {
         merge_model_specs(all_models(), &config.external_models)
-    }
-
-    fn discovery_fallback_backends(
-        specs: &[super::ModelSpec],
-        discovered: &DiscoveredModels,
-        config: &LlmConfig,
-    ) -> HashSet<ModelBackend> {
-        [
-            ModelBackend::Anthropic,
-            ModelBackend::OpenAIResponses,
-            ModelBackend::OpenAIChatCompletions,
-        ]
-        .into_iter()
-        .filter(|backend| {
-            discovered.was_listed(*backend)
-                && !specs.iter().any(|spec| {
-                    spec.backend == *backend
-                        && Self::spec_matches_discovered_model(spec, discovered, config)
-                })
-        })
-        .collect()
-    }
-
-    fn spec_matches_discovered_model(
-        spec: &super::ModelSpec,
-        discovered: &DiscoveredModels,
-        config: &LlmConfig,
-    ) -> bool {
-        let ids = discovered.ids_for_backend(spec.backend);
-        let name = config.request_models.resolve(spec, config.use_codex_auth);
-        let request = name.as_str();
-        let backend_provider = spec.backend.header_value();
-        let backend_prefixed_id = format!("{backend_provider}/{}", spec.id);
-        let backend_prefixed_request = format!("{backend_provider}/{request}");
-        // Preserve explicitly prefixed ID aliases, without inferring a provider header.
-        let route_prefixed_id = request
-            .split_once('/')
-            .map(|(prefix, _)| format!("{prefix}/{}", spec.id));
-        ids.contains(&spec.id)
-            || ids.contains(request)
-            || ids.contains(&backend_prefixed_id)
-            || ids.contains(&backend_prefixed_request)
-            || route_prefixed_id.is_some_and(|alias| ids.contains(&alias))
-    }
-
-    /// Build a `DiscoveryConfig` from credential-helper auth and base URL overrides.
-    ///
-    /// Returns `None` when no model-listing URL can be derived or no helper
-    /// credential is already cached. It never starts or waits for the helper;
-    /// interactive auth must happen after the server is serving the auth UI.
-    async fn build_discovery_config(config: &LlmConfig) -> Option<DiscoveryConfig> {
-        let anthropic_models_url = config
-            .anthropic_base_url
-            .as_deref()
-            .and_then(derive_models_url);
-        let openai_responses_models_url = config
-            .openai_responses_base_url
-            .as_deref()
-            .and_then(derive_models_url);
-        let openai_chat_completions_models_url = config
-            .openai_chat_completions_base_url
-            .as_deref()
-            .and_then(derive_models_url);
-        if anthropic_models_url.is_none()
-            && openai_responses_models_url.is_none()
-            && openai_chat_completions_models_url.is_none()
-        {
-            return None;
-        }
-
-        let helper_token = match config.credential_helper.as_ref() {
-            Some(helper) => helper.cached_credential().await,
-            None => None,
-        };
-        let auth_style = config.auth_style;
-        let anthropic_auth_headers = if anthropic_models_url.is_some() {
-            discovery_auth_headers(
-                ModelBackend::Anthropic,
-                helper_token.as_deref(),
-                config.anthropic_api_key.as_deref(),
-                auth_style,
-            )
-        } else {
-            None
-        };
-        let openai_responses_auth_headers = if openai_responses_models_url.is_some() {
-            discovery_auth_headers(
-                ModelBackend::OpenAIResponses,
-                helper_token.as_deref(),
-                config.openai_api_key.as_deref(),
-                auth_style,
-            )
-        } else {
-            None
-        };
-        let openai_chat_completions_auth_headers = if openai_chat_completions_models_url.is_some() {
-            discovery_auth_headers(
-                ModelBackend::OpenAIChatCompletions,
-                helper_token.as_deref(),
-                config.openai_api_key.as_deref(),
-                auth_style,
-            )
-        } else {
-            None
-        };
-        if anthropic_auth_headers.is_none()
-            && openai_responses_auth_headers.is_none()
-            && openai_chat_completions_auth_headers.is_none()
-        {
-            return None;
-        }
-
-        Some(DiscoveryConfig {
-            anthropic_models_url: anthropic_auth_headers.as_ref().and(anthropic_models_url),
-            openai_responses_models_url: openai_responses_auth_headers
-                .as_ref()
-                .and(openai_responses_models_url),
-            openai_chat_completions_models_url: openai_chat_completions_auth_headers
-                .as_ref()
-                .and(openai_chat_completions_models_url),
-            anthropic_auth_headers: anthropic_auth_headers.unwrap_or_default(),
-            openai_responses_auth_headers: openai_responses_auth_headers.unwrap_or_default(),
-            openai_chat_completions_auth_headers: openai_chat_completions_auth_headers
-                .unwrap_or_default(),
-            custom_headers: config.custom_headers.clone(),
-        })
     }
 
     async fn fetch_codex_catalog(
@@ -1119,25 +1501,41 @@ impl ModelRegistry {
                 );
                 return None;
             };
-            let bound_cred = Arc::new(bound_cred);
-            let auth = LlmAuth::new(
-                Arc::clone(&bound_cred) as Arc<dyn CredentialSource>,
-                AuthStyle::PlainBearer,
-            );
-            let service = Arc::new(LlmServiceImpl::new_with_codex_backend(
-                spec.clone(),
-                auth,
+            return Some(Self::codex_service(
+                spec,
+                &Arc::new(bound_cred),
                 config.custom_headers.clone(),
-                bound_cred,
+                None,
             ));
-            return Some(Arc::new(LoggingService::new(
-                service,
-                "openai",
-                codex_bridge_transport(),
-            )));
         }
 
         Self::try_create_model_with_standard_auth(spec, config)
+    }
+
+    fn codex_service(
+        spec: &super::ModelSpec,
+        bound_cred: &Arc<AccountBoundCodexCredential>,
+        headers: Vec<(String, String)>,
+        declared_plan: Option<AccessPlanName>,
+    ) -> Arc<dyn LlmService> {
+        let auth = LlmAuth::new(
+            Arc::clone(bound_cred) as Arc<dyn CredentialSource>,
+            AuthStyle::PlainBearer,
+        );
+        let mut service = LlmServiceImpl::new_with_codex_backend(
+            spec.clone(),
+            auth,
+            headers,
+            Arc::clone(bound_cred),
+        );
+        if let Some(plan) = declared_plan {
+            service = service.with_declared_access_plan(plan);
+        }
+        Arc::new(LoggingService::new(
+            Arc::new(service),
+            "openai",
+            codex_bridge_transport(),
+        ))
     }
 
     fn try_create_model_with_standard_auth(
@@ -1228,12 +1626,93 @@ impl ModelRegistry {
         Some(Arc::new(LoggingService::new(service, provider, transport)))
     }
 
-    /// Get a model by ID
+    /// Routing order of plans for `spec` in this registry's mode.
+    fn plan_order_for(
+        access: Option<&DeclaredAccess>,
+        spec: &super::ModelSpec,
+    ) -> Vec<AccessPlanName> {
+        match access {
+            None => LEGACY_PLAN_ORDER
+                .iter()
+                .map(|name| AccessPlanName::parse(name).expect("legacy plan name"))
+                .collect(),
+            Some(access) => {
+                let mut order = access.routing().order_for(&spec.id, &spec.family);
+                if !order.iter().any(AccessPlanName::is_mock) {
+                    order.push(AccessPlanName::mock());
+                }
+                order
+            }
+        }
+    }
+
+    fn default_route_in<'a>(
+        access: Option<&DeclaredAccess>,
+        routes: &'a RouteMap,
+        specs: &HashMap<String, super::ModelSpec>,
+        model: &str,
+    ) -> Option<(&'a RouteId, &'a Route)> {
+        let spec = specs.get(model)?;
+        Self::plan_order_for(access, spec)
+            .into_iter()
+            .find_map(|plan| routes.get_key_value(&RouteId::new(model, plan)))
+    }
+
+    fn route_entry(&self, id: &RouteId) -> Option<(super::ModelSpec, Route)> {
+        let routes = self.routes.read().ok()?;
+        let specs = self.specs.read().ok()?;
+        let spec = specs.get(&id.model)?.clone();
+        Some((spec, routes.get(id)?.clone()))
+    }
+
+    /// Default route for `model`: the first plan in its routing order that
+    /// has a route.
+    #[must_use]
+    pub fn default_route_for(&self, model: &str) -> Option<RouteId> {
+        let routes = self.advertised_routes();
+        let specs = self.specs.read().ok()?;
+        Self::default_route_in(self.config.access.as_ref(), &routes, &specs, model)
+            .map(|(id, _)| id.clone())
+    }
+
+    #[must_use]
+    pub fn default_plan_for(&self, model: &str) -> Option<AccessPlanName> {
+        self.default_route_for(model).map(|id| id.plan)
+    }
+
+    /// First plan in routing order with a registered route for `model`,
+    /// whether or not a listing advertises it. Used to pin rows that predate
+    /// access plans to the route they already ran on.
+    #[must_use]
+    pub fn registered_default_plan_for(&self, model: &str) -> Option<AccessPlanName> {
+        let routes = self.routes.read().ok()?;
+        let specs = self.specs.read().ok()?;
+        let spec = specs.get(model)?;
+        Self::plan_order_for(self.config.access.as_ref(), spec)
+            .into_iter()
+            .find(|plan| routes.contains_key(&RouteId::new(model, plan.clone())))
+    }
+
+    /// Plans with a route for `model`, in routing order.
+    #[must_use]
+    pub fn plans_for_model(&self, model: &str) -> Vec<AccessPlanName> {
+        let routes = self.advertised_routes();
+        let Ok(specs) = self.specs.read() else {
+            return Vec::new();
+        };
+        let Some(spec) = specs.get(model) else {
+            return Vec::new();
+        };
+        Self::plan_order_for(self.config.access.as_ref(), spec)
+            .into_iter()
+            .filter(|plan| routes.contains_key(&RouteId::new(model, plan.clone())))
+            .collect()
+    }
+
+    /// Get a model's default-route service.
     pub fn get(&self, model_id: &str) -> Option<Arc<dyn LlmService>> {
-        self.services
-            .read()
-            .ok()
-            .and_then(|map| map.get(model_id).cloned())
+        let id = self.default_route_for(model_id)?;
+        self.route_entry(&id).map(|(_, route)| route.service)
     }
 
     /// Get the default model
@@ -1248,28 +1727,40 @@ impl ModelRegistry {
             .map_or_else(|_| "gpt-5.6-sol".to_string(), |model| model.clone())
     }
 
-    /// Get the context window size for a model (REQ-BED-022)
+    #[must_use]
+    pub fn context_window_for_route(&self, id: &RouteId) -> Option<usize> {
+        let (spec, route) = self.route_entry(id)?;
+        Some(spec.context_window_for(route.service.as_ref()))
+    }
+
+    /// Get the context window size for a model's default route (REQ-BED-022)
     pub fn context_window(&self, model_id: &str) -> usize {
-        let default = phoenix_core::domain::sm_state::DEFAULT_CONTEXT_WINDOW;
-        let specs = self.specs.read().ok();
-        let services = self.services.read().ok();
-        match (specs.as_deref(), services.as_deref()) {
-            (Some(specs), Some(services)) => specs
-                .get(model_id)
-                .zip(services.get(model_id))
-                .map_or(default, |(spec, service)| {
-                    spec.context_window_for(service.as_ref())
-                }),
-            _ => default,
-        }
+        self.default_route_for(model_id)
+            .and_then(|id| self.context_window_for_route(&id))
+            .unwrap_or(phoenix_core::domain::sm_state::DEFAULT_CONTEXT_WINDOW)
+    }
+
+    #[must_use]
+    pub fn effort_capabilities_for_route(&self, id: &RouteId) -> Option<super::EffortCapabilities> {
+        let (spec, route) = self.route_entry(id)?;
+        Some(spec.effort_capabilities_for(route.service.as_ref()))
     }
 
     #[must_use]
     pub fn effort_capabilities(&self, model_id: &str) -> Option<super::EffortCapabilities> {
-        let specs = self.specs.read().ok()?;
-        let services = self.services.read().ok()?;
-        let (spec, service) = specs.get(model_id).zip(services.get(model_id))?;
-        Some(spec.effort_capabilities_for(service.as_ref()))
+        self.effort_capabilities_for_route(&self.default_route_for(model_id)?)
+    }
+
+    #[must_use]
+    pub fn supports_service_tier_for_route(
+        &self,
+        id: &RouteId,
+        tier: phoenix_core::domain::llm_types::ServiceTier,
+    ) -> bool {
+        self.route_entry(id).is_some_and(|(spec, route)| {
+            spec.service_tier_capabilities_for(route.service.as_ref())
+                .supports(tier)
+        })
     }
 
     #[must_use]
@@ -1278,19 +1769,23 @@ impl ModelRegistry {
         model_id: &str,
         tier: phoenix_core::domain::llm_types::ServiceTier,
     ) -> bool {
-        let Ok(specs) = self.specs.read() else {
-            return false;
-        };
-        let Ok(services) = self.services.read() else {
-            return false;
-        };
-        specs
-            .get(model_id)
-            .zip(services.get(model_id))
-            .is_some_and(|(spec, service)| {
-                spec.service_tier_capabilities_for(service.as_ref())
-                    .supports(tier)
-            })
+        self.default_route_for(model_id)
+            .is_some_and(|id| self.supports_service_tier_for_route(&id, tier))
+    }
+
+    #[must_use]
+    pub fn effective_service_tier_for_route(
+        &self,
+        id: &RouteId,
+        requested: phoenix_core::domain::llm_types::ServiceTier,
+    ) -> phoenix_core::domain::llm_types::EffectiveServiceTier {
+        phoenix_core::domain::llm_types::EffectiveServiceTier::from_preference(
+            requested,
+            self.supports_service_tier_for_route(
+                id,
+                phoenix_core::domain::llm_types::ServiceTier::Fast,
+            ),
+        )
     }
 
     #[must_use]
@@ -1309,6 +1804,16 @@ impl ModelRegistry {
     }
 
     #[must_use]
+    pub fn supports_effort_for_route(
+        &self,
+        id: &RouteId,
+        effort: phoenix_core::domain::llm_types::ModelEffort,
+    ) -> bool {
+        self.effort_capabilities_for_route(id)
+            .is_some_and(|capabilities| capabilities.supports(effort))
+    }
+
+    #[must_use]
     pub fn supports_effort(
         &self,
         model_id: &str,
@@ -1318,10 +1823,8 @@ impl ModelRegistry {
             .is_some_and(|capabilities| capabilities.supports(effort))
     }
 
-    #[must_use]
-    pub fn effective_effort(
-        &self,
-        model_id: &str,
+    fn effective_effort_from(
+        capabilities: Option<super::EffortCapabilities>,
         explicit: Option<phoenix_core::domain::llm_types::ModelEffort>,
     ) -> phoenix_core::domain::llm_types::EffectiveEffort {
         use phoenix_core::domain::llm_types::EffectiveEffort;
@@ -1329,7 +1832,7 @@ impl ModelRegistry {
         if let Some(level) = explicit {
             return EffectiveEffort::explicit(level);
         }
-        match self.effort_capabilities(model_id) {
+        match capabilities {
             Some(super::EffortCapabilities::Unsupported) => EffectiveEffort::unsupported(),
             Some(super::EffortCapabilities::Supported(capabilities)) => {
                 match capabilities.native_default() {
@@ -1341,6 +1844,24 @@ impl ModelRegistry {
         }
     }
 
+    #[must_use]
+    pub fn effective_effort_for_route(
+        &self,
+        id: &RouteId,
+        explicit: Option<phoenix_core::domain::llm_types::ModelEffort>,
+    ) -> phoenix_core::domain::llm_types::EffectiveEffort {
+        Self::effective_effort_from(self.effort_capabilities_for_route(id), explicit)
+    }
+
+    #[must_use]
+    pub fn effective_effort(
+        &self,
+        model_id: &str,
+        explicit: Option<phoenix_core::domain::llm_types::ModelEffort>,
+    ) -> phoenix_core::domain::llm_types::EffectiveEffort {
+        Self::effective_effort_from(self.effort_capabilities(model_id), explicit)
+    }
+
     /// Resolve a model id to an exact registered route, or to its explicit
     /// retired built-in replacement. A missing replacement never falls through
     /// to the deployment default.
@@ -1350,13 +1871,13 @@ impl ModelRegistry {
     /// Returns an actionable reselection error when a retired identifier's
     /// explicit replacement is unavailable in this registry.
     pub fn resolve_model_id(&self, model_id: &str) -> Result<String, String> {
-        if self.get(model_id).is_some() {
+        if self.registered_default_plan_for(model_id).is_some() {
             return Ok(model_id.to_string());
         }
         let Some(replacement) = legacy_model_replacement(model_id) else {
             return Ok(model_id.to_string());
         };
-        if self.get(replacement).is_some() {
+        if self.registered_default_plan_for(replacement).is_some() {
             Ok(replacement.to_string())
         } else {
             Err(format!(
@@ -1365,11 +1886,30 @@ impl ModelRegistry {
         }
     }
 
-    /// Return an operator-declared output ceiling for a registered route.
+    /// `min(catalog output limit, plan cap)` for one route.
+    #[must_use]
+    pub fn output_token_limit_for_route(&self, id: &RouteId) -> Option<u32> {
+        let (spec, route) = self.route_entry(id)?;
+        let catalog = spec.output_token_limit();
+        Some(
+            route
+                .output_cap
+                .map_or(catalog, |cap| catalog.min(cap.get())),
+        )
+    }
+
+    /// Return an operator-declared output ceiling for a model's default
+    /// route, or the catalog limit when the model has no route.
     ///
     /// # Panics
     /// Panics if the internal specs lock is poisoned.
     pub fn output_token_limit(&self, model_id: &str) -> Option<u32> {
+        if let Some(limit) = self
+            .default_route_for(model_id)
+            .and_then(|id| self.output_token_limit_for_route(&id))
+        {
+            return Some(limit);
+        }
         self.specs
             .read()
             .expect("specs lock poisoned")
@@ -1380,35 +1920,37 @@ impl ModelRegistry {
     /// List all available model IDs
     ///
     /// # Panics
-    /// Panics if the internal services lock is poisoned.
+    /// Panics if the internal routes lock is poisoned.
     pub fn available_models(&self) -> Vec<String> {
-        let services = self.services.read().expect("services lock poisoned");
-        let mut models: Vec<_> = services.keys().cloned().collect();
-        models.sort();
+        let routes = self.advertised_routes();
+        let mut models: Vec<_> = routes.keys().map(|id| id.model.clone()).collect();
+        models.dedup();
         models
     }
 
-    /// Registered services, with the connection actually used by each service.
+    /// Every registered route, sorted by model then routing order.
     ///
     /// # Panics
     /// Panics if a registry lock is poisoned.
     #[must_use]
     pub fn available_execution_routes(&self) -> Vec<ExecutionRoute> {
-        let services = self.services.read().expect("services lock poisoned");
+        let routes = self.advertised_routes();
         let specs = self.specs.read().expect("specs lock poisoned");
-        let mut routes: Vec<_> = specs
-            .values()
-            .filter_map(|spec| {
-                let service = services.get(&spec.id)?;
-                Some(ExecutionRoute {
-                    model: spec.id.clone(),
-                    connection: Self::execution_connection(spec, service.as_ref()),
-                    supported_efforts: spec.effort_capabilities_for(service.as_ref()),
-                })
-            })
-            .collect();
-        routes.sort_by(|left, right| left.model.cmp(&right.model));
-        routes
+        let mut models: Vec<&super::ModelSpec> = specs.values().collect();
+        models.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut out = Vec::new();
+        for spec in models {
+            for plan in Self::plan_order_for(self.config.access.as_ref(), spec) {
+                if let Some(route) = routes.get(&RouteId::new(spec.id.clone(), plan.clone())) {
+                    out.push(ExecutionRoute {
+                        model: spec.id.clone(),
+                        connection: plan.as_str().to_owned(),
+                        supported_efforts: spec.effort_capabilities_for(route.service.as_ref()),
+                    });
+                }
+            }
+        }
+        out
     }
 
     #[must_use]
@@ -1424,25 +1966,16 @@ impl ModelRegistry {
             .unwrap_or(false)
     }
 
-    #[must_use]
-    pub fn connection_for_model(&self, model: &str) -> Option<String> {
-        let services = self.services.read().ok()?;
-        let specs = self.specs.read().ok()?;
-        let (spec, service) = specs.get(model).zip(services.get(model))?;
-        Some(Self::execution_connection(spec, service.as_ref()))
-    }
-
+    /// Exact (model, plan) route.
     #[must_use]
     pub fn get_execution_service(
         &self,
         model: &str,
         connection: &str,
     ) -> Option<Arc<dyn LlmService>> {
-        let services = self.services.read().ok()?;
-        let specs = self.specs.read().ok()?;
-        let (spec, service) = specs.get(model).zip(services.get(model))?;
-        (Self::execution_connection(spec, service.as_ref()) == connection)
-            .then(|| Arc::clone(service))
+        let plan = AccessPlanName::parse(connection).ok()?;
+        self.route_entry(&RouteId::new(model, plan))
+            .map(|(_, route)| route.service)
     }
 
     /// Validate an exact registered route and its optional effort.
@@ -1488,22 +2021,40 @@ impl ModelRegistry {
     /// # Panics
     /// Panics if the internal services or specs lock is poisoned.
     pub fn available_model_info(&self) -> Vec<ModelInfo> {
-        let services = self.services.read().expect("services lock poisoned");
+        let routes = self.advertised_routes();
         let specs = self.specs.read().expect("specs lock poisoned");
         let mut model_infos = Vec::new();
         for (model_id, spec) in specs.iter() {
-            if let Some(service) = services.get(model_id) {
-                model_infos.push(ModelInfo {
-                    id: spec.id.clone(),
-                    // Display-family metadata is independent from wire protocol.
-                    provider: spec.family.clone(),
-                    description: spec.description.clone(),
-                    context_window: spec.context_window_for(service.as_ref()),
-                    recommended: spec.recommended,
-                    effort_capabilities: spec.effort_capabilities_for(service.as_ref()),
-                    service_tier_capabilities: spec.service_tier_capabilities_for(service.as_ref()),
-                });
-            }
+            let access_plans: Vec<super::ModelAccessRoute> =
+                Self::plan_order_for(self.config.access.as_ref(), spec)
+                    .into_iter()
+                    .filter_map(|plan| {
+                        let route = routes.get(&RouteId::new(model_id.clone(), plan.clone()))?;
+                        Some(super::ModelAccessRoute {
+                            plan: plan.as_str().to_owned(),
+                            context_window: spec.context_window_for(route.service.as_ref()),
+                            effort_capabilities: spec
+                                .effort_capabilities_for(route.service.as_ref()),
+                            service_tier_capabilities: spec
+                                .service_tier_capabilities_for(route.service.as_ref()),
+                        })
+                    })
+                    .collect();
+            let Some(default) = access_plans.first() else {
+                continue;
+            };
+            model_infos.push(ModelInfo {
+                id: spec.id.clone(),
+                // Display-family metadata is independent from wire protocol.
+                provider: spec.family.clone(),
+                description: spec.description.clone(),
+                context_window: default.context_window,
+                recommended: spec.recommended,
+                effort_capabilities: default.effort_capabilities.clone(),
+                service_tier_capabilities: default.service_tier_capabilities,
+                default_access_plan: default.plan.clone(),
+                access_plans,
+            });
         }
         model_infos
     }
@@ -1539,7 +2090,7 @@ impl ModelRegistry {
 
     /// Check if any models are available
     pub fn has_models(&self) -> bool {
-        self.services.read().is_ok_and(|map| !map.is_empty())
+        !self.advertised_routes().is_empty()
     }
 
     /// Path the **currently-loaded** Codex/ChatGPT credential was constructed
@@ -1554,15 +2105,34 @@ impl ModelRegistry {
             .and_then(|g| g.clone())
     }
 
+    /// Build a declared-mode registry from an `[access]`/`[routing]` TOML
+    /// document, resolving env-key plans from `env` instead of the process.
+    ///
+    /// # Panics
+    /// Panics when the document is not a valid declared access configuration.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn for_test_declared(toml: &str, env: &[(&str, &str)]) -> Self {
+        let access = crate::access::parse_declared_access_for_test(toml).expect("valid access");
+        let config = LlmConfig {
+            plan_credentials: resolve_plan_credentials(&access, |name| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }),
+            access: Some(access),
+            ..LlmConfig::default()
+        };
+        Self::new(&config)
+    }
+
     /// Build a registry with a single `claude-sonnet-5` slot wired to
     /// `service`. Test-only: bypasses `LlmConfig` and credential plumbing so
     /// integration-flavoured tests in non-llm modules (chain Q&A) can drive
     /// the public registry surface against a mock service.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test_with_sonnet(service: Arc<dyn LlmService>) -> Self {
-        let mut services: HashMap<String, Arc<dyn LlmService>> = HashMap::new();
-        services.insert("claude-sonnet-5".to_string(), service);
-        let specs = all_models()
+        let specs: HashMap<String, super::ModelSpec> = all_models()
             .into_iter()
             .filter(|spec| spec.id == "claude-sonnet-5")
             .map(|mut spec| {
@@ -1571,14 +2141,20 @@ impl ModelRegistry {
                 (spec.id.clone(), spec)
             })
             .collect();
+        let (id, route) = Self::legacy_route(&specs["claude-sonnet-5"], service);
+        let mut routes = RouteMap::new();
+        routes.insert(id, route);
         Self {
-            services: std::sync::RwLock::new(services),
+            routes: std::sync::RwLock::new(routes),
             specs: std::sync::RwLock::new(specs),
             default_model: std::sync::RwLock::new("claude-sonnet-5".to_string()),
             codex_bridge_loaded_at_startup: false,
             current_codex_loaded_path: std::sync::RwLock::new(None),
             current_codex_credential: std::sync::RwLock::new(None),
             codex_reload: tokio::sync::Mutex::new(()),
+            unavailable_plans: std::sync::RwLock::new(BTreeMap::new()),
+            listing_sources: BTreeMap::new(),
+            listings: std::sync::RwLock::new(BTreeMap::new()),
             config: Arc::new(LlmConfig::default()),
         }
     }
@@ -1607,12 +2183,9 @@ impl ModelRegistry {
             spec.context_window = context;
             spec.max_output_tokens = output;
             spec.effort_capabilities = super::EffortCapabilities::Unknown;
+            let (route_id, route) = Self::legacy_route(&spec, service);
             registry.specs.write().unwrap().insert(id.to_owned(), spec);
-            registry
-                .services
-                .write()
-                .unwrap()
-                .insert(id.to_owned(), service);
+            registry.routes.write().unwrap().insert(route_id, route);
         }
         registry
     }
@@ -1684,10 +2257,10 @@ impl ModelRegistry {
             ModelBackend::Mock => return "mock".to_string(),
         };
 
-        let services = self.services.read().expect("services lock poisoned");
+        let routes = self.advertised_routes();
         candidates
             .iter()
-            .find(|id| services.contains_key(**id))
+            .find(|id| routes.keys().any(|route| route.model == **id))
             .map_or_else(
                 || parent_model_id.to_string(),
                 std::string::ToString::to_string,
@@ -1707,23 +2280,11 @@ impl ModelRegistry {
     /// the next `OpenAI` request picks up the new account without a Phoenix
     /// restart.
     ///
-    /// On reload:
-    ///  - If the active path produces a credential, every `OpenAI` model spec
-    ///    gets a fresh `LlmServiceImpl::new_with_codex_backend` registered
-    ///    under its id (replacing any prior bridge entry or non-bridge
-    ///    direct-API-key entry).
-    ///  - If the active path is `None` (logout-equivalent: file deleted, env
-    ///    flag cleared), `OpenAI` bridge entries are removed. Direct `OpenAI`
-    ///    via `OPENAI_API_KEY` is *not* re-registered here — callers that
-    ///    need that should restart. Logging out is filed separately.
-    ///
+    /// Only the Codex OAuth plan's routes are rebuilt (in legacy mode the
+    /// built-in `OpenAI` Responses routes move to or from the `codex` plan).
     /// Returns the path swap so the caller can log "active credential
-    /// changed from X to Y" without re-reading the locks.
-    ///
-    /// Concurrency: holds write locks on `services` and
-    /// `current_codex_loaded_path` for the duration. Concurrent `get()` /
-    /// `available_models()` callers either see the prior state or the new
-    /// state — never a torn map.
+    /// changed from X to Y" without re-reading the locks. Concurrent readers
+    /// see either the prior or the new route map, never a torn one.
     pub async fn reload_codex_credential(&self) -> CodexReloadOutcome {
         let _reload = self.codex_reload.lock().await;
         let runtime_env = self.config.runtime_env.clone();
@@ -1844,12 +2405,30 @@ impl ModelRegistry {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn reload_codex_credential_snapshot(
         &self,
         new_path: Option<std::path::PathBuf>,
         cred_with_account: Option<&(Arc<CodexCredential>, Option<String>)>,
         codex_catalog: Option<&HashSet<String>>,
     ) -> CodexReloadOutcome {
+        let codex_plan = match self.config.access.as_ref() {
+            None => Some(AccessPlanName::parse("codex").expect("legacy plan name")),
+            Some(access) => access
+                .plans()
+                .values()
+                .find(|plan| plan.is_codex_oauth())
+                .map(|plan| plan.name().clone()),
+        };
+        let Some(codex_plan) = codex_plan else {
+            tracing::info!("codex_login: no codex_oauth access plan declared; routes unchanged");
+            return self.reload_without_route_change(new_path, cred_with_account);
+        };
+        let declared_plan = self
+            .config
+            .access
+            .as_ref()
+            .and_then(|access| access.plan(codex_plan.as_str()));
         let mut new_codex_services: HashMap<String, Arc<dyn LlmService>> = HashMap::new();
         let mut new_codex_specs: HashMap<String, super::ModelSpec> = HashMap::new();
         let bound_cred = cred_with_account.and_then(|(cred, account_id)| {
@@ -1857,40 +2436,42 @@ impl ModelRegistry {
                 .as_ref()
                 .and_then(|id| AccountBoundCodexCredential::new(Arc::clone(cred), id.clone()))
         });
+        let codex_bound = bound_cred.is_some();
         if cred_with_account.is_some() && bound_cred.is_none() {
             tracing::warn!("Codex account ID is unavailable; withholding account-scoped models");
         }
         if let Some(bound_cred) = bound_cred {
             let bound_cred = Arc::new(bound_cred);
             for spec in Self::model_specs(&self.config) {
-                if !Self::is_codex_bridge_model(&spec) {
+                let serves = declared_plan.map_or_else(
+                    || Self::is_codex_bridge_model(&spec),
+                    |plan| plan.statically_serves(&spec),
+                );
+                if !serves {
                     continue;
                 }
                 Self::observe_codex_catalog(&spec, codex_catalog);
-                let auth = LlmAuth::new(
-                    Arc::clone(&bound_cred) as Arc<dyn CredentialSource>,
-                    AuthStyle::PlainBearer,
-                );
-                let service = Arc::new(LlmServiceImpl::new_with_codex_backend(
-                    spec.clone(),
-                    auth,
-                    self.config.custom_headers.clone(),
-                    Arc::clone(&bound_cred),
-                ));
-                new_codex_services.insert(
-                    spec.id.clone(),
-                    Arc::new(LoggingService::new(
-                        service,
-                        "openai",
-                        codex_bridge_transport(),
-                    )) as Arc<dyn LlmService>,
-                );
+                let service = match declared_plan {
+                    None => Self::codex_service(
+                        &spec,
+                        &bound_cred,
+                        self.config.custom_headers.clone(),
+                        None,
+                    ),
+                    Some(plan) => Self::codex_service(
+                        &spec,
+                        &bound_cred,
+                        plan_headers(plan),
+                        Some(plan.name().clone()),
+                    ),
+                };
+                new_codex_services.insert(spec.id.clone(), service);
                 new_codex_specs.insert(spec.id.clone(), spec);
             }
         }
 
         let previous_path = {
-            let mut services = self.services.write().expect("services lock poisoned");
+            let mut routes = self.routes.write().expect("routes lock poisoned");
             let mut specs = self.specs.write().expect("specs lock poisoned");
             let mut current_path = self
                 .current_codex_loaded_path
@@ -1904,29 +2485,58 @@ impl ModelRegistry {
             // Remove existing OpenAI entries before inserting the new ones,
             // so deregister-on-logout (cred=None) and switch-account both
             // converge on the right state.
-            let openai_ids: Vec<String> = Self::model_specs(&self.config)
-                .iter()
-                .filter(|s| {
-                    s.backend == ModelBackend::OpenAIResponses && s.source == ModelSource::BuiltIn
-                })
-                .map(|s| s.id.clone())
-                .collect();
-            for id in &openai_ids {
-                services.remove(id);
-                specs.remove(id);
+            if self.config.access.is_none() {
+                // Legacy: the bridge replaces the direct Responses route.
+                let openai_ids: HashSet<String> = Self::model_specs(&self.config)
+                    .iter()
+                    .filter(|s| Self::is_codex_bridge_model(s))
+                    .map(|s| s.id.clone())
+                    .collect();
+                routes.retain(|id, _| !openai_ids.contains(&id.model));
+            } else {
+                routes.retain(|id, _| id.plan != codex_plan);
             }
             for (id, svc) in new_codex_services {
-                services.insert(id, svc);
+                routes.insert(
+                    RouteId::new(id, codex_plan.clone()),
+                    Route {
+                        output_cap: declared_plan
+                            .and_then(|plan| plan.max_output_caps().get(&svc_model(&svc)).copied()),
+                        service: svc,
+                    },
+                );
             }
             for (id, spec) in new_codex_specs {
                 specs.insert(id, spec);
+            }
+            specs.retain(|model, _| routes.keys().any(|route| &route.model == model));
+            if self.config.access.is_some() {
+                let mut unavailable = self
+                    .unavailable_plans
+                    .write()
+                    .expect("unavailable lock poisoned");
+                if codex_bound {
+                    unavailable.remove(&codex_plan);
+                } else if cred_with_account.is_some() {
+                    unavailable.insert(
+                        codex_plan.clone(),
+                        "Codex account ID is unavailable".to_owned(),
+                    );
+                } else {
+                    unavailable.insert(
+                        codex_plan.clone(),
+                        "no Codex/ChatGPT credential is loaded".to_owned(),
+                    );
+                }
             }
 
             let prev = current_path.clone();
             current_path.clone_from(&new_path);
             *current_credential = cred_with_account.map(|(credential, _)| Arc::clone(credential));
             if let Ok(mut default_model) = self.default_model.write() {
-                *default_model = Self::pick_default_model(&services, &self.config);
+                let states = self.listings.read().expect("listings lock poisoned");
+                let advertised = listing::advertise(&routes, &specs, &states).routes;
+                *default_model = Self::pick_default_model(&advertised, &self.config);
             }
             prev
         };
@@ -1944,6 +2554,43 @@ impl ModelRegistry {
         );
         outcome
     }
+
+    fn reload_without_route_change(
+        &self,
+        new_path: Option<std::path::PathBuf>,
+        cred_with_account: Option<&(Arc<CodexCredential>, Option<String>)>,
+    ) -> CodexReloadOutcome {
+        let previous_path = {
+            let mut current_path = self
+                .current_codex_loaded_path
+                .write()
+                .expect("loaded-path lock poisoned");
+            let prev = current_path.clone();
+            current_path.clone_from(&new_path);
+            *self
+                .current_codex_credential
+                .write()
+                .expect("codex credential lock poisoned") =
+                cred_with_account.map(|(credential, _)| Arc::clone(credential));
+            prev
+        };
+        CodexReloadOutcome {
+            previous_path,
+            current_path: new_path,
+            credential_loaded: cred_with_account.is_some(),
+        }
+    }
+}
+
+fn svc_model(service: &Arc<dyn LlmService>) -> String {
+    service.model_id().to_owned()
+}
+
+fn plan_headers(plan: &super::access::DeclaredPlan) -> Vec<(String, String)> {
+    plan.headers()
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 /// Adapter that presents an `Arc<dyn LlmService>` as the narrow base-crate
@@ -2020,6 +2667,16 @@ pub struct CodexReloadOutcome {
     pub credential_loaded: bool,
 }
 
+mod listing;
+pub use listing::{ListingState, ListingStatus};
+
+#[cfg(test)]
+mod access_plan_tests;
+#[cfg(test)]
+mod legacy_golden_tests;
+#[cfg(test)]
+mod listing_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2046,6 +2703,7 @@ mod tests {
             "google/gemini-4-hydrogen",
             "google/gemini-4-carbon",
             "google/gemini-4-argon",
+            "google/gemini-3.8-flash",
         ] {
             assert!(without_endpoint.get(model).is_none());
             assert!(openai_endpoint.get(model).is_none());
@@ -2272,7 +2930,10 @@ mod tests {
 
         assert_eq!(registry.resolve_model_id("gpt-5.5").unwrap(), "gpt-5.5");
         assert_eq!(
-            registry.connection_for_model("gpt-5.5").as_deref(),
+            registry
+                .default_plan_for("gpt-5.5")
+                .map(|plan| plan.to_string())
+                .as_deref(),
             Some("openai_responses")
         );
     }
@@ -2505,7 +3166,7 @@ mod tests {
         assert_eq!(tags.get("query"), Some(&"a=b=c".to_string()));
     }
 
-    fn external_gateway_model() -> super::super::ModelSpec {
+    pub(super) fn external_gateway_model() -> super::super::ModelSpec {
         parse_external_models(
             r#"[{"id":"gateway-provider/example-org/Chat-Model","backend":"anthropic","description":"Gateway-hosted chat model POC","context_window":262000,"max_output_tokens":32000,"recommended":false,"supports_tool_search":false}]"#,
         )
@@ -2557,159 +3218,6 @@ mod tests {
         assert_eq!(info.provider, "Anthropic");
         assert_eq!(info.context_window, 262_000);
         assert!(!info.recommended);
-    }
-
-    #[test]
-    fn discovery_matcher_allows_configured_model_id_and_backend_prefix() {
-        let model = external_gateway_model();
-        let discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::from([
-                "anthropic/gateway-provider/example-org/Chat-Model".to_string()
-            ]),
-            openai_responses_listed: false,
-            openai_responses: HashSet::new(),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-    }
-
-    #[test]
-    fn discovery_matcher_uses_resolved_request_name_on_matching_backend() {
-        let model = all_models()
-            .into_iter()
-            .find(|model| model.id == "claude-sonnet-5")
-            .unwrap();
-        let config = LlmConfig {
-            request_models: RequestModelOverrides::parse(
-                r#"{"anthropic":{"claude-sonnet-5":"gateway/sonnet-alias"}}"#,
-                &all_models(),
-            )
-            .unwrap(),
-            ..Default::default()
-        };
-        let mut discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::from(["gateway/sonnet-alias".to_owned()]),
-            openai_responses_listed: true,
-            openai_responses: HashSet::new(),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-        assert!(ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &config
-        ));
-        discovered.anthropic.clear();
-        discovered
-            .openai_responses
-            .insert("gateway/sonnet-alias".to_owned());
-        assert!(!ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &config
-        ));
-    }
-
-    #[test]
-    fn discovery_matcher_allows_openai_prefixed_wire_name() {
-        let model = all_models()
-            .into_iter()
-            .find(|model| model.id == "gpt-5.6-sol")
-            .expect("gpt-5.6-sol built-in model exists");
-        let discovered = DiscoveredModels {
-            anthropic_listed: false,
-            anthropic: HashSet::new(),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from(["openai/gpt-5.6-sol".to_string()]),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-    }
-
-    #[test]
-    fn pruned_builtins_cannot_be_reintroduced_by_discovery() {
-        let configured = ModelRegistry::model_specs(&LlmConfig::default());
-        let discovered = DiscoveredModels {
-            anthropic_listed: false,
-            anthropic: HashSet::new(),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from([
-                "gpt-5.4-mini".to_string(),
-                "gpt-5.4".to_string(),
-                "gpt-5.5".to_string(),
-            ]),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(configured
-            .iter()
-            .all(|spec| !discovered.ids_for_backend(spec.backend).contains(&spec.id)));
-        assert!(ModelRegistry::discovery_fallback_backends(
-            &configured,
-            &discovered,
-            &LlmConfig::default()
-        )
-        .contains(&ModelBackend::OpenAIResponses));
-        for retired in ["gpt-5.4-mini", "gpt-5.4", "gpt-5.5"] {
-            assert!(configured.iter().all(|spec| spec.id != retired));
-        }
-    }
-
-    #[test]
-    fn discovery_matcher_does_not_cross_backend_boundaries() {
-        let model = external_gateway_model();
-        let discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::new(),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from(
-                ["gateway-provider/example-org/Chat-Model".to_string()],
-            ),
-            openai_chat_completions_listed: false,
-            openai_chat_completions: HashSet::new(),
-        };
-
-        assert!(!ModelRegistry::spec_matches_discovered_model(
-            &model,
-            &discovered,
-            &LlmConfig::default()
-        ));
-    }
-
-    #[test]
-    fn discovery_fallback_is_backend_specific() {
-        let specs = vec![external_gateway_model(), external_openai_model()];
-        let discovered = DiscoveredModels {
-            anthropic_listed: true,
-            anthropic: HashSet::from(["unmatched-anthropic".to_string()]),
-            openai_responses_listed: true,
-            openai_responses: HashSet::from(["openai-compatible/custom".to_string()]),
-            openai_chat_completions_listed: true,
-            openai_chat_completions: HashSet::from([
-                "gateway-provider/example-org/Code-Model".to_string()
-            ]),
-        };
-
-        let fallback =
-            ModelRegistry::discovery_fallback_backends(&specs, &discovered, &LlmConfig::default());
-
-        assert!(fallback.contains(&ModelBackend::Anthropic));
-        assert!(!fallback.contains(&ModelBackend::OpenAIResponses));
     }
 
     #[test]
@@ -2804,166 +3312,6 @@ mod tests {
         assert_eq!(cred.get().await, Some("test-key".to_string()));
     }
 
-    #[tokio::test]
-    async fn discovery_config_does_not_start_idle_credential_helper() {
-        let helper =
-            crate::CredentialHelper::new("echo test-token".to_string(), Duration::from_hours(1));
-        let config = LlmConfig {
-            credential_helper: Some(helper.clone()),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        assert!(ModelRegistry::build_discovery_config(&config)
-            .await
-            .is_none());
-        assert_eq!(
-            helper.credential_status().await,
-            crate::CredentialStatus::Idle
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_uses_cached_credential_helper_token() {
-        let helper =
-            crate::CredentialHelper::new("echo test-token".to_string(), Duration::from_hours(1));
-        assert!(helper.get().await.is_none());
-        helper.wait_for_settlement().await;
-        let config = LlmConfig {
-            credential_helper: Some(helper),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("cached helper token should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![("x-api-key".to_string(), "test-token".to_string())]
-        );
-        assert_eq!(
-            discovery.anthropic_models_url.as_deref(),
-            Some("https://proxy.example/v1/models")
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_uses_static_provider_keys() {
-        let config = LlmConfig {
-            anthropic_api_key: Some("anthropic-key".to_string()),
-            openai_api_key: Some("openai-key".to_string()),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            openai_responses_base_url: Some("https://proxy.example/v1/responses".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("static keys should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![("x-api-key".to_string(), "anthropic-key".to_string())]
-        );
-        assert_eq!(
-            discovery.openai_responses_auth_headers,
-            vec![("Authorization".to_string(), "Bearer openai-key".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_keeps_backend_with_available_credentials() {
-        let config = LlmConfig {
-            anthropic_base_url: Some("https://stale.example/v1/messages".to_string()),
-            openai_api_key: Some("openai-key".to_string()),
-            openai_responses_base_url: Some("https://proxy.example/v1/responses".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("OpenAI credentials should keep OpenAI discovery enabled");
-
-        assert!(discovery.anthropic_models_url.is_none());
-        assert_eq!(
-            discovery.openai_responses_models_url.as_deref(),
-            Some("https://proxy.example/v1/models")
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_prefers_cached_helper_over_static_key() {
-        let helper =
-            crate::CredentialHelper::new("echo helper-token".to_string(), Duration::from_hours(1));
-        assert!(helper.get().await.is_none());
-        helper.wait_for_settlement().await;
-        let config = LlmConfig {
-            credential_helper: Some(helper),
-            anthropic_api_key: Some("static-key".to_string()),
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("cached helper token should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![("x-api-key".to_string(), "helper-token".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_preserves_bearer_for_cached_helper_token() {
-        let helper =
-            crate::CredentialHelper::new("echo bearer-token".to_string(), Duration::from_hours(1));
-        assert!(helper.get().await.is_none());
-        helper.wait_for_settlement().await;
-        let config = LlmConfig {
-            credential_helper: Some(helper),
-            auth_style: AuthStyle::PlainBearer,
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("cached helper token should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![(
-                "Authorization".to_string(),
-                "Bearer bearer-token".to_string()
-            )]
-        );
-    }
-
-    #[tokio::test]
-    async fn discovery_config_preserves_bearer_for_static_anthropic_key() {
-        let config = LlmConfig {
-            anthropic_api_key: Some("bearer-token".to_string()),
-            auth_style: AuthStyle::PlainBearer,
-            anthropic_base_url: Some("https://proxy.example/v1/messages".to_string()),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("static bearer key should produce discovery config");
-
-        assert_eq!(
-            discovery.anthropic_auth_headers,
-            vec![(
-                "Authorization".to_string(),
-                "Bearer bearer-token".to_string()
-            )]
-        );
-    }
-
     #[test]
     fn test_credential_helper_enables_all_models() {
         // When credential_helper is set, all models become available
@@ -2988,7 +3336,7 @@ mod tests {
 
     /// Helper: build a `CodexCredential` pointing at a freshly-written valid
     /// auth.json file so `try_create_model` can complete the codex branch.
-    fn fake_codex_credential(dir: &tempfile::TempDir) -> Arc<crate::CodexCredential> {
+    pub(super) fn fake_codex_credential(dir: &tempfile::TempDir) -> Arc<crate::CodexCredential> {
         let path = dir.path().join("auth.json");
         std::fs::write(
             &path,
@@ -3057,7 +3405,7 @@ mod tests {
         );
     }
 
-    fn external_openai_model() -> super::super::ModelSpec {
+    pub(super) fn external_openai_model() -> super::super::ModelSpec {
         parse_external_models(
             r#"[{"id":"openai-compatible/custom","backend":"openai_responses","description":"OpenAI-compatible POC","context_window":128000,"max_output_tokens":32000,"recommended":false,"supports_tool_search":false}]"#,
         )
@@ -3067,7 +3415,7 @@ mod tests {
         .unwrap()
     }
 
-    fn external_chat_completions_model() -> super::super::ModelSpec {
+    pub(super) fn external_chat_completions_model() -> super::super::ModelSpec {
         parse_external_models(
             r#"[{"id":"gateway-provider/example-org/Code-Model","backend":"openai_chat_completions","description":"Code model via gateway","context_window":128000,"max_output_tokens":32000,"recommended":false,"supports_tool_search":false}]"#,
         )
@@ -3096,12 +3444,16 @@ mod tests {
             "OpenAI"
         );
         assert_eq!(
-            registry.connection_for_model("gpt-5.6-sol").as_deref(),
+            registry
+                .default_plan_for("gpt-5.6-sol")
+                .map(|plan| plan.to_string())
+                .as_deref(),
             Some("codex")
         );
         assert_eq!(
             registry
-                .connection_for_model("openai-compatible/custom")
+                .default_plan_for("openai-compatible/custom")
+                .map(|plan| plan.to_string())
                 .as_deref(),
             Some("openai_responses")
         );
@@ -3136,7 +3488,12 @@ mod tests {
         let routes = registry.available_execution_routes();
         assert!(!routes.is_empty());
         assert!(routes.iter().all(|route| route.connection != "anthropic"));
-        assert_eq!(registry.connection_for_model("claude-sonnet-4-6"), None);
+        assert_eq!(
+            registry
+                .default_plan_for("claude-sonnet-4-6")
+                .map(|plan| plan.to_string()),
+            None
+        );
         assert!(registry
             .validate_execution_route("gpt-5.6-sol", "codex", Some(ModelEffort::High))
             .is_ok());
@@ -3685,34 +4042,6 @@ mod tests {
         assert!(registry
             .get("gateway-provider/example-org/Code-Model")
             .is_some());
-    }
-
-    #[tokio::test]
-    async fn chat_base_url_builds_backend_scoped_discovery() {
-        let config = LlmConfig {
-            openai_api_key: Some("gateway-token".to_string()),
-            openai_chat_completions_base_url: Some(
-                "https://gateway.example/v1/chat/completions".to_string(),
-            ),
-            ..Default::default()
-        };
-
-        let discovery = ModelRegistry::build_discovery_config(&config)
-            .await
-            .expect("chat endpoint should produce discovery config");
-
-        assert!(discovery.openai_responses_models_url.is_none());
-        assert_eq!(
-            discovery.openai_chat_completions_models_url.as_deref(),
-            Some("https://gateway.example/v1/models")
-        );
-        assert_eq!(
-            discovery.openai_chat_completions_auth_headers,
-            vec![(
-                "Authorization".to_string(),
-                "Bearer gateway-token".to_string()
-            )]
-        );
     }
 
     #[test]

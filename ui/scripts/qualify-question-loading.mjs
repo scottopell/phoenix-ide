@@ -136,7 +136,9 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
     if (p === '/api/conversation-reads/snapshot' && route.request().method() === 'POST') return json({ conversation, messages, agent_working: false, presentation_mode: 'idle', context_window_size: 128000 });
     if (p === '/api/conversation-reads/stream' && route.request().method() === 'GET') return route.fulfill({ contentType: 'text/event-stream', body: `event: init\ndata: ${JSON.stringify(init)}\n\n` });
     if (p === '/api/conversations' || p === '/api/conversations/archived') return json({ conversations: [] });
-    if (p === '/api/coordinator/watches' || p === '/api/coordinator/close-watches' || p === '/api/coordinator/bash/live' || p.endsWith('/reminders') || p.endsWith('/fork-proposals')) return json([]);
+    if (p.endsWith('/reminders/overview')) return json({ reminders: [], awaiting_admission: 0 });
+    if (p.endsWith('/reminders')) return json([]);
+    if (p === '/api/coordinator/watches' || p === '/api/coordinator/close-watches' || p === '/api/coordinator/bash/live' || p.endsWith('/fork-proposals')) return json([]);
     if (p === '/api/product-conversations') return json({ product_conversations: [], coordinator: null });
     if (p === '/api/env') return json({ home_dir: '/tmp/question-qualification' });
     if (p === '/api/files/list' && route.request().method() === 'GET') return json({ items: [] });

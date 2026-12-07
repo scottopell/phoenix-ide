@@ -28,15 +28,6 @@ const PANE_READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 const TMUX_RUN_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The `phx`-companion setup version stamped into a tmux server's global
-/// environment under [`COMPANION_VERSION_VAR`]. Bump it whenever the PTY env
-/// injection or the terminal-features that `phx` / OSC-8 run-links depend on
-/// change, so a server spawned under an older version is brought up to date on
-/// reuse (see `refresh_companion_if_stale`). A server with the current stamp is
-/// left untouched.
-pub(crate) const COMPANION_ENV_VERSION: &str = "1";
-pub(crate) const COMPANION_VERSION_VAR: &str = "PHOENIX_COMPANION_VERSION";
-
 /// Device and inode of one socket-file incarnation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketFileIdentity {
@@ -128,8 +119,6 @@ pub trait TmuxBackend: Send + Sync + std::fmt::Debug {
     ) -> GlobalEnvRead;
 
     async fn set_global_env(&self, socket_path: &Path, var: &str, value: &str);
-
-    async fn refresh_companion_if_stale(&self, socket_path: &Path);
 
     /// Exact identity of the server process, only when that server reports
     /// `expected_token`.
@@ -310,10 +299,6 @@ impl TmuxBackend for SystemTmuxBackend {
 
     async fn set_global_env(&self, socket_path: &Path, var: &str, value: &str) {
         run_tmux_quiet(socket_path, &["set-environment", "-g", var, value]).await;
-    }
-
-    async fn refresh_companion_if_stale(&self, socket_path: &Path) {
-        refresh_companion_if_stale(socket_path).await;
     }
 
     async fn server_process(
@@ -630,11 +615,8 @@ fn exact_process_state(expected: ProcessIdentity) -> ExactProcessState {
 
 /// Set an explicit environment on a tmux command so the spawned server (and
 /// thus its pane shells) match the direct-shell PTY contract: the fixed base
-/// env plus the `PtyEnvInjection` (the `phx` shim on PATH, `PHOENIX_API_URL`,
-/// `PHOENIX_SUGGEST_TOKEN`) and the safe-var allowlist — never a blind copy of
-/// the Phoenix process environment, which would leak server secrets (LLM API
-/// keys, gateway config) into every tmux-backed terminal. `build_env_for_tmux`
-/// is the single source for that env (`specs/terminal` REQ-TERM-002).
+/// environment and safe-variable allowlist from `build_env_for_tmux`
+/// (`specs/terminal` REQ-TERM-002), plus the tmux server identity token.
 fn tmux_server_env(server_token: &str) -> Vec<(String, String)> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_owned());
     let launch_uuid = uuid::Uuid::new_v4().to_string();
@@ -647,10 +629,6 @@ fn tmux_server_env_for(
     launch_uuid: &str,
 ) -> Vec<(String, String)> {
     let mut env = phoenix_terminal::spawn::build_env_for_tmux(shell, launch_uuid);
-    env.push((
-        COMPANION_VERSION_VAR.to_owned(),
-        COMPANION_ENV_VERSION.to_owned(),
-    ));
     env.push((SERVER_TOKEN_VAR.to_owned(), server_token.to_owned()));
     env
 }
@@ -660,9 +638,7 @@ fn set_tmux_server_env(cmd: &mut tokio::process::Command, env: &[(String, String
     cmd.envs(env.iter().cloned());
 }
 
-/// Run a tmux command against an existing server, discarding output.
-/// Best-effort: errors are ignored, because a companion refresh must never
-/// block or fail a terminal attach.
+/// Run a best-effort tmux command against an existing server, discarding output.
 async fn run_tmux_quiet(socket_path: &Path, args: &[&str]) {
     let sock = socket_path.to_string_lossy().into_owned();
     let mut full: Vec<&str> = vec!["-S", &sock];
@@ -793,96 +769,6 @@ fn parse_tmux_global_env(out: &Output, var: &str) -> Option<String> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
-}
-
-async fn tmux_global_env(socket_path: &Path, var: &str) -> Option<String> {
-    let output = tmux_global_env_output(socket_path, var, None)
-        .await
-        .ok()??;
-    parse_tmux_global_env(&output, var)
-}
-
-/// Bring a reused tmux server up to the current companion version,
-/// non-destructively. Gated on the version stamp, so a current server is a
-/// no-op. A pre-feature/older live server otherwise reuses panes whose
-/// environment and loaded config predate `phx`, so:
-///
-/// - `set -ag terminal-features ",*:hyperlinks"` restores OSC-8 hyperlink
-///   forwarding for the next fresh attach (the relay re-attaches on every panel
-///   open, so the user gets it then);
-/// - `set-environment -g` injects the `phx` env (PATH prefix, API URL, token)
-///   for new windows/panes;
-/// - a one-time status hint tells the user how to reach `phx` in the *current*
-///   pane, whose shell already exported its PATH and cannot be changed from
-///   outside.
-///
-/// Recreating the server would fix the current pane too but destroy the user's
-/// running panes and jobs — rejected. Best-effort throughout.
-async fn refresh_companion_if_stale(socket_path: &Path) {
-    if tmux_global_env(socket_path, COMPANION_VERSION_VAR)
-        .await
-        .as_deref()
-        == Some(COMPANION_ENV_VERSION)
-    {
-        return;
-    }
-
-    run_tmux_quiet(
-        socket_path,
-        &["set", "-ag", "terminal-features", ",*:hyperlinks"],
-    )
-    .await;
-
-    // Put `phx` on new panes' PATH. A `set-environment -g PATH` is silently
-    // ignored by tmux for new panes (they take PATH from the server process),
-    // so instead wrap the pane shell via default-command to prepend the bin dir
-    // before exec — honored for every new window/pane, non-destructive to
-    // existing ones.
-    if let Some(bin) = phoenix_terminal::spawn::phx_bin_dir() {
-        let wrapper = format!(
-            r#"PATH="{}:$PATH"; export PATH; exec "${{SHELL:-/bin/sh}}""#,
-            bin.display()
-        );
-        run_tmux_quiet(socket_path, &["set", "-g", "default-command", &wrapper]).await;
-    }
-
-    // The suggest token and API URL DO propagate to new panes via the global
-    // environment (unlike PATH), so set them there.
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_owned());
-    let launch_uuid = uuid::Uuid::new_v4().to_string();
-    for (k, v) in phoenix_terminal::spawn::build_env_for_tmux(&shell, &launch_uuid) {
-        if k == "PHOENIX_API_URL" || k == "PHOENIX_SUGGEST_TOKEN" {
-            run_tmux_quiet(
-                socket_path,
-                &["set-environment", "-g", k.as_str(), v.as_str()],
-            )
-            .await;
-        }
-    }
-
-    run_tmux_quiet(
-        socket_path,
-        &[
-            "set-environment",
-            "-g",
-            COMPANION_VERSION_VAR,
-            COMPANION_ENV_VERSION,
-        ],
-    )
-    .await;
-
-    // The current pane's shell already exported its PATH and can't pick up
-    // `phx` retroactively; a new window (which the wrapper above dresses) can.
-    run_tmux_quiet(
-        socket_path,
-        &[
-            "display-message",
-            "-d",
-            "5000",
-            "phx now available in new windows — open one (prefix + c) to use it",
-        ],
-    )
-    .await;
 }
 
 /// Spawn a fresh detached tmux session named `main` against
@@ -1041,25 +927,14 @@ mod tests {
         let base = phoenix_terminal::spawn::build_env_for_tmux(shell, launch_id)
             .into_iter()
             .collect::<HashMap<_, _>>();
-        for (key, value) in base {
-            assert_eq!(
-                expected.get(&key),
-                Some(&value),
-                "base environment key {key}"
-            );
+        for (key, value) in &base {
+            assert_eq!(expected.get(key), Some(value), "base environment key {key}");
         }
         assert_eq!(
             expected.get(SERVER_TOKEN_VAR).map(String::as_str),
             Some(token)
         );
-        assert_eq!(
-            expected.get(COMPANION_VERSION_VAR).map(String::as_str),
-            Some(COMPANION_ENV_VERSION)
-        );
-        assert_eq!(
-            expected.len(),
-            phoenix_terminal::spawn::build_env_for_tmux(shell, launch_id).len() + 2
-        );
+        assert_eq!(expected.len(), base.len() + 1);
         assert!(!expected.contains_key("OPENAI_API_KEY"));
         assert!(!expected.contains_key("ANTHROPIC_API_KEY"));
     }

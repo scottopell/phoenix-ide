@@ -423,7 +423,7 @@ function AnalyticsExportPreview({ id }: { id: string }) {
                     <span>{idx + 1}</span>
                     <span title={turn.conversation_id}>{turn.conversation_id === payload.session.session_id ? 'root' : turn.conversation_id}</span>
                     <span title={`${turn.model} · ${turn.effort_source}${turn.effort_level ? ` (${turn.effort_level})` : ''}`}>
-                      {turn.model} · {turn.effort_level ?? turn.effort_source.replaceAll('_', ' ')}
+                      {turn.model}{turn.access_plan ? ` via ${turn.access_plan}` : ''} · {turn.effort_level ?? turn.effort_source.replaceAll('_', ' ')}
                     </span>
                     <span className="num" title={turn.tokens.reasoning_tokens == null ? 'Reasoning tokens unreported' : `${fmtTokens(turn.tokens.reasoning_tokens)} reasoning tokens`}>
                       {fmtTokens(totalAnalyticsTokens(turn.tokens))}

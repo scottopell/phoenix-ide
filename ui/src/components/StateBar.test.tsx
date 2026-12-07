@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { ConversationPrStatusHandle } from '../hooks/useConversationPrStatus';
 import { StateBar } from './StateBar';
 import type { Reminder } from '../generated/Reminder';
+import type { ReminderOverview } from '../generated/ReminderOverview';
 import { formatReminderWakeTime } from '../reminders/reminderTime';
 import { useGlobalKeyboardShortcuts } from '../hooks/useKeyboardNav';
 import { FocusScopeProvider } from '../hooks/useFocusScope';
@@ -57,7 +58,7 @@ beforeAll(() => {
     own: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
     total: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
   });
-  (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+  (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue(overview([]));
   (api.manageReminder as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 });
 
@@ -249,8 +250,8 @@ describe('StateBar conversation extension', () => {
 
 describe('ordinary compact conversation status', () => {
   it.each([
-    [{ type: 'llm_requesting', attempt: 1 } as const, 'awaiting LLM response'],
-    [{ type: 'awaiting_task_approval', title: 'Approve task', priority: 'P1', plan: 'Proceed' } as const, 'awaiting approval'],
+    [{ type: 'llm_requesting', attempt: 1 } as const, 'model wait'],
+    [{ type: 'awaiting_task_approval', title: 'Approve task', priority: 'P1', plan: 'Proceed' } as const, 'needs approval'],
     [{ type: 'error', message: 'failed', error_kind: 'server_error' } as const, 'error'],
   ])('preserves the derived connected status for %j', (convState, label) => {
     setMobileViewport(true);
@@ -269,18 +270,23 @@ describe('ordinary compact conversation status', () => {
     expect(screen.getAllByText('ready')).toHaveLength(1);
   });
 
-  it('keeps long ordinary reconnect status bounded with actions visible', () => {
+  it('keeps the reconnect label short and discloses the frozen activity in the drawer', () => {
     setMobileViewport(true);
     const { container } = renderStateBar({
       connectionState: 'reconnecting',
       connectionAttempt: 12,
       convState: { type: 'llm_requesting', attempt: 1 },
+      phaseStateUpdatedAt: Date.now() - 12_000,
     });
 
     const status = container.querySelector('.statebar-mobile-status');
     expect(status).not.toHaveClass('statebar-mobile-status--transport');
-    expect(status).toHaveTextContent('reconnecting (12)');
-    expect(document.querySelector('.statebar-chevron')).toBeVisible();
+    expect(status).toHaveTextContent(/^reconnecting$/);
+    expect(status?.querySelector('.state-text__elapsed')).toBeNull();
+    fireEvent.click(document.querySelector('.statebar-chevron')!);
+    expect(screen.getByRole('region', { name: 'Runtime and context' })).toHaveTextContent(
+      /reconnecting \(12\).*last: awaiting LLM response 1\ds/,
+    );
   });
 
   it('preserves the ordinary disconnected status', () => {
@@ -319,6 +325,10 @@ describe('mobile terminal launcher', () => {
   });
 });
 
+function overview(reminders: Reminder[], awaiting_admission = 0): ReminderOverview {
+  return { reminders, awaiting_admission };
+}
+
 describe('StateBar next-wake reminder item', () => {
   const NOW = Date.parse('2030-01-01T12:00:00Z');
   function reminder(overrides: Partial<Reminder> = {}): Reminder {
@@ -340,11 +350,11 @@ describe('StateBar next-wake reminder item', () => {
     beforeEach(() => { setMobileViewport(mobile); });
 
     it('shows the next wake time when a reminder is scheduled', async () => {
-      listReminders().mockResolvedValue([
+      listReminders().mockResolvedValue(overview([
         reminder({ id: 'later', due_at_us: Date.parse('2030-01-01T21:00:00Z') * 1000 }),
         reminder(),
         reminder({ id: 'gone', due_at_us: Date.parse('2030-01-01T13:00:00Z') * 1000, state: { kind: 'cancelled', cancelled_at_us: 2 } }),
-      ]);
+      ]));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       if (mobile) {
         await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
@@ -365,7 +375,7 @@ describe('StateBar next-wake reminder item', () => {
     });
 
     it('renders nothing when no reminder is scheduled or due', async () => {
-      listReminders().mockResolvedValue([reminder({ state: { kind: 'cancelled', cancelled_at_us: 2 } })]);
+      listReminders().mockResolvedValue(overview([reminder({ state: { kind: 'cancelled', cancelled_at_us: 2 } })]));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       await waitFor(() => expect(api.listReminders).toHaveBeenCalledWith('conv-1', expect.anything()));
       await act(async () => {});
@@ -377,32 +387,40 @@ describe('StateBar next-wake reminder item', () => {
     });
 
     it('combines due reminders and the next wake into one item', async () => {
-      listReminders().mockResolvedValue([
+      listReminders().mockResolvedValue(overview([
         reminder({ id: 'd1', state: { kind: 'due', occurred_at_us: 2 } }),
         reminder({ id: 'd2', text: 'Second', state: { kind: 'due', occurred_at_us: 3 } }),
         reminder({ id: 's1' }),
-      ]);
+      ], 51));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       if (mobile) {
-        await waitFor(() => expect(glyph()).toHaveTextContent(`2 due · ${WAKE()}`));
+        await waitFor(() => expect(glyph()).toHaveTextContent(`51 due · ${WAKE()}`));
       } else {
-        expect(await screen.findByRole('button', { name: `2 due · next wake ${WAKE()}` })).toHaveClass('statebar-reminder--due');
+        expect(await screen.findByRole('button', { name: `51 due · next wake ${WAKE()}` })).toHaveClass('statebar-reminder--due');
       }
       expect(document.querySelectorAll('.statebar-reminder')).toHaveLength(1);
     });
 
-    it('keeps already-fired due reminders visible when nothing is scheduled', async () => {
-      listReminders().mockResolvedValue([reminder({ state: { kind: 'due', occurred_at_us: 2 } })]);
+    it('keeps accepted occurrences in reminder history without reporting a wake', async () => {
+      const history = Array.from({ length: 50 }, (_, i) => reminder({ id: `past-${i}`, state: { kind: 'due', occurred_at_us: 2 } }));
+      listReminders().mockResolvedValue(overview(history));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
       if (mobile) {
-        await waitFor(() => expect(glyph()).toHaveTextContent('1 due'));
+        await waitFor(() => expect(api.listReminders).toHaveBeenCalled());
+        await act(async () => {});
+        expect(glyph()).toBeNull();
+        fireEvent.click(document.querySelector('.statebar-chevron')!);
+        expect(within(screen.getByRole('region', { name: 'Reminders' })).getAllByText('Deadline reached')).toHaveLength(50);
       } else {
-        expect(await screen.findByRole('button', { name: '1 due' })).toBeInTheDocument();
+        const historyButton = await screen.findByRole('button', { name: 'Reminder history' });
+        expect(historyButton).not.toHaveClass('statebar-reminder--due');
+        fireEvent.click(historyButton);
+        expect(within(screen.getByRole('dialog', { name: 'Reminders' })).getAllByText('Deadline reached')).toHaveLength(50);
       }
     });
 
     it('lists reminders read-only with cancel disabled', async () => {
-      listReminders().mockResolvedValue([reminder()]);
+      listReminders().mockResolvedValue(overview([reminder()]));
       renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: true } });
       if (mobile) {
         await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
@@ -427,7 +445,7 @@ describe('StateBar next-wake reminder item', () => {
 
   it('places the mobile reminder list beside the terminal launcher', async () => {
     setMobileViewport(true);
-    listReminders().mockResolvedValue([reminder()]);
+    listReminders().mockResolvedValue(overview([reminder()]));
     renderStateBar({
       reminders: { conversationId: 'conv-1', readOnly: false },
       terminalLauncher: { status: { activity: 'idle', unreadLines: 0, cwd: '/repo' }, onOpen: vi.fn(), buttonRef: { current: null } },
@@ -440,7 +458,7 @@ describe('StateBar next-wake reminder item', () => {
 
   it('moves focus into the popover, closes on Escape from inside it, and cancels through it', async () => {
     const later = reminder({ id: 'rem-2', text: 'Later one', due_at_us: reminder().due_at_us + 3_600_000_000 });
-    listReminders().mockResolvedValueOnce([reminder(), later]).mockResolvedValue([later]);
+    listReminders().mockResolvedValueOnce(overview([reminder(), later])).mockResolvedValue(overview([later]));
     renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
     const item = await screen.findByRole('button', { name: `next wake ${WAKE()}` });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -466,7 +484,7 @@ describe('StateBar next-wake reminder item', () => {
   });
 
   it('ignores Escape outside the popover and closes when focus moves elsewhere', async () => {
-    listReminders().mockResolvedValue([reminder()]);
+    listReminders().mockResolvedValue(overview([reminder()]));
     render(<MemoryRouter><input aria-label="elsewhere" />
       <StateBar conversation={makeConversation()} convState={{ type: 'idle' }} connectionState="connected" connectionAttempt={0}
         nextRetryIn={null} contextWindowUsed={0} modelContextWindow={200_000} reminders={{ conversationId: 'conv-1', readOnly: false }} />
@@ -482,7 +500,7 @@ describe('StateBar next-wake reminder item', () => {
   });
 
   it('leaves the global Escape-to-list shortcut working while the popover is closed', async () => {
-    listReminders().mockResolvedValue([reminder()]);
+    listReminders().mockResolvedValue(overview([reminder()]));
     function Location() { return <output data-testid="path">{useLocation().pathname}</output>; }
     function Shortcuts() { useGlobalKeyboardShortcuts(); return null; }
     render(<FocusScopeProvider><MemoryRouter initialEntries={['/c/track-pr-status']}>
@@ -519,7 +537,7 @@ describe('StateBar next-wake reminder item', () => {
 
   it('keeps the mobile glyph visible while only an action outcome is pending', async () => {
     setMobileViewport(true);
-    listReminders().mockResolvedValueOnce([reminder()]).mockRejectedValue(new Error('Load failed'));
+    listReminders().mockResolvedValueOnce(overview([reminder()])).mockRejectedValue(new Error('Load failed'));
     renderStateBar({ reminders: { conversationId: 'conv-1', readOnly: false } });
     await waitFor(() => expect(glyph()).toHaveTextContent(WAKE()));
     fireEvent.click(document.querySelector('.statebar-chevron')!);
@@ -553,7 +571,7 @@ function setMobileViewport(matches = true) {
 
 const pickerModels: ModelInfo[] = [
   { id: 'claude-sonnet-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'], native_default: { known: 'high' } }, service_tier_capabilities: 'unsupported' },
-  { id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'GPT-5.6 Sol (frontier, 1M context)', context_window: 272_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } }, service_tier_capabilities: 'supported' },
+  { id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'GPT-5.6 Sol (frontier)', context_window: 272_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } }, service_tier_capabilities: 'supported' },
   { id: 'claude-sonnet-4-6', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: false, effort_capabilities: { support: 'unsupported' } },
   { id: 'claude-opus-4-7', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'unknown' } },
 ];
@@ -1294,7 +1312,7 @@ describe('StateBar status line priorities', () => {
 
   beforeEach(() => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
-    (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue([wake]);
+    (api.listReminders as ReturnType<typeof vi.fn>).mockResolvedValue(overview([wake]));
   });
   afterEach(() => { vi.mocked(Date.now).mockRestore(); });
 
@@ -1344,6 +1362,31 @@ describe('StateBar status line priorities', () => {
     expect(document.querySelector('.context-menu')).toBeNull();
     expect(api.getConversationUsage).not.toHaveBeenCalled();
     expect(document.querySelector('.statebar-mobile-section--runtime .context-indicator')).toBeVisible();
+  });
+
+  it('uses an icon for Ember’s wake and opens Files from the compact drawer', async () => {
+    setMobileViewport(true);
+    const onOpenFiles = vi.fn();
+    renderStateBar({
+      ...working,
+      onOpenFiles,
+      conversationExtension: { summary: <span>Watching 3</span>, details: <div>Extension details</div> },
+    });
+    const summary = `next wake ${formatReminderWakeTime(wake, NOW)}`;
+    const icon = await screen.findByTitle(summary);
+    expect(icon).toHaveAccessibleName(summary);
+    expect(icon.textContent).toBe('');
+    expect(icon.querySelector('svg')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Browse project files' })).not.toBeInTheDocument();
+
+    fireEvent.click(icon);
+
+    expect(within(screen.getByRole('region', { name: 'Reminders' })).getByText(summary)).toBeVisible();
+    const files = screen.getByRole('button', { name: 'Browse project files' });
+    expect(files).toBeVisible();
+    expect(files.closest('.statebar-mobile-details')).not.toBeNull();
+    fireEvent.click(files);
+    expect(onOpenFiles).toHaveBeenCalledOnce();
   });
 
   it('uses one Coordinator details control that absorbs the summary and the model control', () => {
@@ -1719,17 +1762,17 @@ describe('StateBar working-phase indicators', () => {
       },
     });
 
-    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
+    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('model wait');
     act(() => vi.advanceTimersByTime(36_000));
     const degraded = document.querySelector('.statebar-mobile-status .state-text');
     expect(degraded).toBeVisible();
-    expect(degraded).toHaveTextContent(/no signal from server for 36s/i);
+    expect(degraded).toHaveTextContent(/no signal 36s/i);
     expect(degraded!.querySelector('.state-text__elapsed')).toBeVisible();
     expect(document.querySelector('.statebar-mobile-status .dot')).toHaveClass('degraded');
 
     lastEventRef.current = Date.now();
     act(() => vi.advanceTimersByTime(1_000));
-    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('awaiting LLM response');
+    expect(document.querySelector('.statebar-mobile-status .state-text')).toHaveTextContent('model wait');
     expect(statusText()).not.toMatch(/no signal from server/i);
   });
 
@@ -2767,5 +2810,134 @@ describe('StateBar mobile layout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
     expect(onUpgradeModel).toHaveBeenCalledWith('claude-opus-4-7', null, 'standard');
+  });
+});
+
+describe('StateBar access plans', () => {
+  const effort = { support: 'supported', levels: ['low', 'medium', 'high'] } as const;
+  const planModels: ModelInfo[] = [
+    {
+      id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'Multi-plan', context_window: 272_000, recommended: true,
+      effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'] },
+      service_tier_capabilities: 'supported',
+      default_access_plan: 'codex',
+      access_plans: [
+        { plan: 'codex', context_window: 272_000, effort_capabilities: { ...effort, levels: [...effort.levels] }, service_tier_capabilities: 'supported' },
+        { plan: 'openai', context_window: 1_000_000, effort_capabilities: { support: 'supported', levels: ['low'] }, service_tier_capabilities: 'unsupported' },
+      ],
+    },
+    {
+      id: 'claude-sonnet-5', provider: 'Anthropic', description: 'Single-plan', context_window: 200_000, recommended: true,
+      effort_capabilities: { support: 'supported', levels: ['low', 'high'] },
+      service_tier_capabilities: 'unsupported',
+      default_access_plan: 'anthropic',
+      access_plans: [
+        { plan: 'anthropic', context_window: 200_000, effort_capabilities: { support: 'supported', levels: ['low', 'high'] }, service_tier_capabilities: 'unsupported' },
+      ],
+    },
+  ];
+
+  beforeEach(() => { setMobileViewport(true); });
+
+  const openPicker = (model: string) => {
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    fireEvent.click(screen.getByTitle(new RegExp(`Model: ${model}`, 'i')));
+  };
+
+  it('sends an explicit plan for (m, default) -> (m, alt) -> (m, default)', async () => {
+    const onUpgradeModel = vi.fn();
+    const first = renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel,
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'codex', effort: null }),
+    });
+    openPicker('gpt-5.6-sol');
+    const planSelect = screen.getByRole('combobox', { name: 'Access plan' });
+    expect(planSelect).toHaveValue('codex');
+    fireEvent.change(planSelect, { target: { value: 'openai' } });
+    expect(screen.queryByRole('radiogroup', { name: /select speed/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'standard', 'openai'));
+    first.unmount();
+
+    onUpgradeModel.mockClear();
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel,
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'openai', effort: null }),
+    });
+    openPicker('gpt-5.6-sol');
+    const nextSelect = screen.getByRole('combobox', { name: 'Access plan' });
+    expect(nextSelect).toHaveValue('openai');
+    fireEvent.change(nextSelect, { target: { value: 'codex' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'standard', 'codex'));
+  });
+
+  it('resets effort the plan does not support', () => {
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'codex', effort: 'high' }),
+    });
+    openPicker('gpt-5.6-sol');
+    expect(screen.getByRole('radio', { name: 'High' })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Access plan' }), { target: { value: 'openai' } });
+    expect(screen.queryByRole('radio', { name: 'High' })).not.toBeInTheDocument();
+  });
+
+  it('keeps settings and the pinned plan when a listing no longer advertises it', async () => {
+    const onUpgradeModel = vi.fn();
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel,
+      conversation: makeConversation({
+        model: 'claude-sonnet-5', access_plan: 'company', effort: 'high', service_tier: 'fast',
+      }),
+    });
+    openPicker('claude-sonnet-5');
+    expect(screen.getByRole('combobox', { name: 'Access plan' })).toHaveValue('company');
+    fireEvent.click(screen.getByRole('radio', { name: 'Low' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5', 'low', 'fast'));
+  });
+
+  it('hides the plan select for single-plan models', () => {
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'anthropic' }),
+    });
+    openPicker('claude-sonnet-5');
+    expect(screen.queryByRole('combobox', { name: 'Access plan' })).not.toBeInTheDocument();
+  });
+
+  it('shows the pinned plan on the model control, including plans no longer listed', () => {
+    const multi = renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'openai' }),
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    expect(screen.getByTitle(/Model: gpt-5.6-sol/i)).toHaveTextContent('via openai');
+    multi.unmount();
+
+    const single = renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'anthropic' }),
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    expect(screen.getByTitle(/Model: claude-sonnet-5/i)).toHaveTextContent('via anthropic');
+    single.unmount();
+
+    renderStateBar({
+      availableModels: planModels,
+      onUpgradeModel: vi.fn(),
+      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'retired' }),
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    const plan = document.querySelector('.conv-model-plan--unlisted');
+    expect(plan).toHaveTextContent('via retired (unlisted)');
   });
 });

@@ -97,6 +97,10 @@ final class ConversationCreation {
     /// Set when the form that shows this is closed: what it published is not opened then.
     @ObservationIgnored var formIsClosed = false
     @ObservationIgnored private var isBusy = false
+    /// A discard is under way: it is shown, and no other exchange starts meanwhile.
+    private(set) var isDiscarding = false
+    /// Counts discards: an answer to an exchange started before the last one is old.
+    @ObservationIgnored private var discards = 0
 
     /// A record of another server is shown, and never sent to this one.
     let server: String
@@ -138,6 +142,9 @@ final class ConversationCreation {
     func start(_ request: CreationRequest) -> Bool {
         guard record == nil else { return false }
         let new = CreationRecord(server: server, request: request)
+        // From here until the chat is published or discarded, New's draft is what was
+        // sent: a rejection, a failure or editing again leaves it (REQ-IOS-009).
+        keepAsDraft(request)
         guard Self.save(new) else { return false }
         record = new
         pause = 1
@@ -147,24 +154,27 @@ final class ConversationCreation {
 
     /// One exchange with the server. Call again, after a pause, while `waiting`.
     func step(_ api: CreationAPI) async {
-        guard !isBusy, let record, isForThisServer else { return }
+        guard !isBusy, !isDiscarding, let record, isForThisServer else { return }
         isBusy = true
         pause = min(pause * 2, 30)
         defer { isBusy = false }
+        let discards = self.discards
         if record.productConversationId == nil {
-            if record.sent, await ask(api, record) { return }
-            await send(api, record)
+            if record.sent, await ask(api, record, discards) { return }
+            guard discards == self.discards else { return }
+            await send(api, record, discards)
         } else {
-            _ = await ask(api, record)
+            _ = await ask(api, record, discards)
         }
     }
 
     /// Whether there is nothing to send: the server knows the request, or could not
     /// be asked.
-    private func ask(_ api: CreationAPI, _ record: CreationRecord) async -> Bool {
+    /// An answer to an exchange that a discard has overtaken is dropped.
+    private func ask(_ api: CreationAPI, _ record: CreationRecord, _ discards: Int) async -> Bool {
         do {
             let answer = try await api.productCreation(requestId: record.request.request_id)
-            guard isCurrent(record) else { return true }
+            guard isCurrent(record), discards == self.discards else { return true }
             guard answer.request_id == record.request.request_id,
                   record.productConversationId == nil
                     || record.productConversationId == answer.product_conversation_id
@@ -177,19 +187,19 @@ final class ConversationCreation {
             show(answer)
             return true
         } catch let error as APIError where error.isNotFound {
-            guard isCurrent(record) else { return true }
+            guard isCurrent(record), discards == self.discards else { return true }
             guard record.productConversationId != nil else { return false }
             status = nil
             state = .failed("This chat was removed on the server.")
             return true
         } catch {
-            guard isCurrent(record) else { return true }
+            guard isCurrent(record), discards == self.discards else { return true }
             state = .waiting(Self.words(error))
             return true
         }
     }
 
-    private func send(_ api: CreationAPI, _ record: CreationRecord) async {
+    private func send(_ api: CreationAPI, _ record: CreationRecord, _ discards: Int) async {
         let wasSent = record.sent
         guard let body = record.request.body, update({ $0.sent = true }) else {
             state = .waiting("This chat could not be saved on this device. Free storage and try again.")
@@ -199,7 +209,7 @@ final class ConversationCreation {
         defer { isSending = false }
         do {
             let accepted = try await api.createProductConversation(body: body)
-            guard isCurrent(record) else { return }
+            guard isCurrent(record), discards == self.discards else { return }
             guard accepted.request_id == record.request.request_id else {
                 state = .waiting("The server answered for another request. Checking again.")
                 return
@@ -209,10 +219,10 @@ final class ConversationCreation {
             state = .waiting(nil)
         } catch {
             isSending = false
-            guard isCurrent(record) else { return }
+            guard isCurrent(record), discards == self.discards else { return }
             // It says that the server has this identifier, so ask what for.
-            if case .http(status: 409, _) = error as? APIError, await ask(api, record) { return }
-            guard isCurrent(record) else { return }
+            if case .http(status: 409, _) = error as? APIError, await ask(api, record, discards) { return }
+            guard isCurrent(record), discards == self.discards else { return }
             if Self.rejects(error, wasSent: wasSent) {
                 forget()
                 state = .failed(Self.words(error))
@@ -239,6 +249,8 @@ final class ConversationCreation {
     private func show(_ answer: CreationStatus) {
         if answer.kind == "published", let row = answer.transcript_row_id {
             forget()
+            // Sent: what New holds for this server is not to come back, form open or not.
+            NewChatDraft.clear(server: server)
             state = .published(transcriptRowId: row)
             return
         }
@@ -254,10 +266,13 @@ final class ConversationCreation {
 
     /// Cancels what is being created, or deletes what failed. Whether that is done is
     /// for the server to say.
+    /// It does not wait for a status request under way: the server has answered before
+    /// Discard is offered, so that request only asks, and its answer is dropped.
     func discard(_ api: CreationAPI) async {
-        guard !isBusy, let record, isForThisServer, let status, canDiscard else { return }
-        isBusy = true
-        defer { isBusy = false }
+        guard !isDiscarding, let record, isForThisServer, let status, canDiscard else { return }
+        isDiscarding = true
+        discards += 1
+        defer { isDiscarding = false }
         let id = record.request.request_id
         let deletes = state.isFailed && status.allows("delete")
         do {
@@ -269,6 +284,7 @@ final class ConversationCreation {
             guard isCurrent(record) else { return }
             if deletes {
                 forget()
+                NewChatDraft.clear(server: server)
                 state = .none
             } else {
                 state = .waiting(nil)
@@ -276,6 +292,7 @@ final class ConversationCreation {
         } catch let error as APIError where deletes && error.isNotFound {
             guard isCurrent(record) else { return }
             forget()
+            NewChatDraft.clear(server: server)
             state = .none
         } catch {
             guard isCurrent(record) else { return }
@@ -287,6 +304,7 @@ final class ConversationCreation {
     /// one stays on the server.
     func editAgain() -> CreationRequest? {
         guard case .failed = state, let request = record?.request else { return nil }
+        keepAsDraft(request)
         forget()
         state = .none
         return request
@@ -296,6 +314,14 @@ final class ConversationCreation {
         guard canStopShowing else { return }
         forget()
         state = .none
+    }
+
+    /// New's draft for this server, from a request's own contents. Images are kept
+    /// only in the saved request.
+    private func keepAsDraft(_ request: CreationRequest) {
+        NewChatDraft.save(
+            NewChatDraft(cwd: request.cwd, text: request.objective, model: request.model, effort: request.effort),
+            server: server)
     }
 
     private func isCurrent(_ old: CreationRecord) -> Bool {

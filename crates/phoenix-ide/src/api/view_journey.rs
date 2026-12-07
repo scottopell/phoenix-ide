@@ -298,7 +298,6 @@ mod tests {
             federation_tls_trust:
                 phoenix_core::domain::instance_identity::PeerTlsTrust::PlatformRoots,
             remote_message_admission: Arc::default(),
-            credential_helper: None,
             password: Some(
                 phoenix_core::domain::instance_identity::OwnerPassword::parse(
                     "collector-test-password".into(),
@@ -309,7 +308,6 @@ mod tests {
             codex_login: crate::api::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(crate::api::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()

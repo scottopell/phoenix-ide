@@ -40,6 +40,34 @@ fn scanner_route_accepts_exact_official_low_effort_service() {
 }
 
 #[test]
+fn scanner_route_skips_ineligible_plan_and_picks_later_eligible_plan() {
+    let proxy = ModelRegistry::new(&LlmConfig {
+        openai_api_key: Some("offline-not-dispatched".into()),
+        openai_responses_base_url: Some("https://proxy.invalid/v1/responses".into()),
+        ..LlmConfig::default()
+    });
+    let official = ModelRegistry::new(&LlmConfig {
+        openai_api_key: Some("offline-not-dispatched".into()),
+        ..LlmConfig::default()
+    });
+    let services = [
+        ("first", proxy.get(model::MODEL).unwrap()),
+        ("second", official.get(model::MODEL).unwrap()),
+    ];
+    let service_for = |plan: &str| {
+        services
+            .iter()
+            .find(|(name, _)| *name == plan)
+            .map(|(_, s)| s.clone())
+    };
+    let plans = || ["first".to_string(), "second".to_string()];
+
+    let picked = model::first_eligible_plan(plans(), |_| true, service_for).unwrap();
+    assert!(picked.uses_official_openai_responses());
+    assert!(model::first_eligible_plan(plans(), |plan| plan == "first", service_for).is_none());
+}
+
+#[test]
 fn scanner_request_bounds_full_serialized_content_and_contains_no_tools() {
     let input = json!({"text":"🦊".repeat(100)});
     let encoded_input_bytes = serde_json::to_vec(&input).unwrap().len();
@@ -527,4 +555,18 @@ async fn scanner_whole_pass_classifies_known_storage_failure_and_preserves_parti
     assert_eq!(applied, 0);
     assert!(runtime.try_get_handle(&coordinator).await.is_none());
     assert!(!runtime.local_authority_is_closed());
+}
+
+#[test]
+fn scanner_skips_a_route_whose_output_cap_is_below_its_budget() {
+    let toml = |cap: u32| {
+        format!(
+            "[access.openai]\nauth = {{ kind = \"env\", var = \"OPENAI_API_KEY\" }}\nendpoints = {{ openai_responses = \"https://api.openai.com/v1/responses\" }}\nmax_output_caps = {{ \"gpt-6-luna\" = {cap} }}\n"
+        )
+    };
+    let env = [("OPENAI_API_KEY", "sk-test")];
+    let capped = phoenix_llm::ModelRegistry::for_test_declared(&toml(512), &env);
+    assert!(model::eligible_service(&capped).is_none());
+    let roomy = phoenix_llm::ModelRegistry::for_test_declared(&toml(4096), &env);
+    assert!(model::eligible_service(&roomy).is_some());
 }

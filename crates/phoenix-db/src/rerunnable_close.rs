@@ -165,7 +165,7 @@ impl Database {
             created_at: now,
         };
         crate::insert_message_tx(&mut tx, &outcome).await?;
-        let archived_conversation_ids: Vec<String> = sqlx::query_scalar(
+        let archived_conversation_ids: Vec<String> = crate::list_write::query_scalar(
             "UPDATE conversations SET archived = 1, updated_at = ?2
              WHERE product_conversation_id = ?1 RETURNING id",
         )
@@ -173,7 +173,7 @@ impl Database {
         .bind(now.to_rfc3339())
         .fetch_all(&mut *tx)
         .await?;
-        sqlx::query(
+        crate::list_write::query(
             "UPDATE product_conversations SET ordinary_lifecycle = 'history'
              WHERE id = ?1 AND kind = 'ordinary' AND ordinary_lifecycle = 'open'",
         )

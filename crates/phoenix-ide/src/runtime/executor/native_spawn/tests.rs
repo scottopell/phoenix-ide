@@ -58,7 +58,14 @@ async fn pending_native_spawn() -> (Arc<RuntimeManager>, TestRuntime, SubAgentSp
         .update_conversation_state(&parent.id, &state)
         .await
         .unwrap();
-    let mut context = ConvContext::new(&parent.id, "/tmp".into(), "gpt-5.6-sol", 200_000, 16_384);
+    let mut context = ConvContext::new(
+        &parent.id,
+        "/tmp".into(),
+        "gpt-5.6-sol",
+        200_000,
+        16_384,
+        Some("openai_responses".into()),
+    );
     context.is_coordinator = true;
     context.execution_environment = ConversationExecutionEnvironment::NoFilesystem;
     context.resource_scope = phoenix_core::work_scope::ResourceScopeKey::Coordinator;
@@ -1368,7 +1375,13 @@ async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32)
     let mut outcomes = manager
         .inject_handle_with_event_capture_for_test(&parent.id, state.clone())
         .await;
-    let mut context = ConvContext::coordinator(&parent.id, "claude-sonnet-5", 200_000, 16_384);
+    let mut context = ConvContext::coordinator(
+        &parent.id,
+        "claude-sonnet-5",
+        200_000,
+        16_384,
+        Some("anthropic".into()),
+    );
     context.is_coordinator = true;
     let (event_tx, event_rx) = mpsc::channel(32);
     let (spawn_tx, mut spawn_rx) = mpsc::channel(1);

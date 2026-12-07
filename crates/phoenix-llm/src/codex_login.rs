@@ -566,6 +566,7 @@ pub fn write_auth_file(auth_path: &Path, result: &LoginResult) -> Result<(), Log
     let bytes = serde_json::to_vec_pretty(&on_disk)
         .map_err(|e| LoginError::Write(format!("serialize: {e}")))?;
 
+    let _publication = crate::codex_credential::lock_auth_file_publication();
     if let Some(parent) = auth_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| LoginError::Write(format!("mkdir {}: {e}", parent.display())))?;

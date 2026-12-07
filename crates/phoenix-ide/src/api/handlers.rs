@@ -31,9 +31,9 @@ use super::product_conversations::{
 };
 use super::sse::{sse_stream, SseInitTrace};
 use super::types::{
-    AcceptedMessageDisposition, AcceptedMessageReconciliation, AttachmentUploadResponse,
-    CancelResponse, ChatRequest, ChatResponse, CodeSearchEntry, CodeSearchQuery,
-    CodeSearchResponse, ConflictErrorResponse, ContinueConversationRequest,
+    AcceptedMessageDisposition, AcceptedMessageReconciliation, AccessPlanStatusApi,
+    AttachmentUploadResponse, CancelResponse, ChatRequest, ChatResponse, CodeSearchEntry,
+    CodeSearchQuery, CodeSearchResponse, ConflictErrorResponse, ContinueConversationRequest,
     ContinueConversationResponse, ConversationListResponse, ConversationMessageRangeResponse,
     ConversationMessageSliceResponse, ConversationMessagesAroundResponse, ConversationResponse,
     ConversationRouteResponse, ConversationSearchQuery, ConversationSearchResponse,
@@ -45,9 +45,8 @@ use super::types::{
     ProjectFileSearchQuery, ProjectSkillsQuery, ProjectTasksQuery, ReadFileResponse,
     RecentManagementRootSuggestion, RecentManagementRootSuggestionsResponse,
     ReconcileAcceptedMessagesRequest, ReconcileAcceptedMessagesResponse, SkillEntry,
-    SkillsResponse, SuccessResponse, SuggestRequest, SuggestResponse, SystemPromptResponse,
-    TaskCountQuery, TaskCountResponse, TaskEntry, TasksResponse, UpgradeModelRequest,
-    ValidateCwdResponse,
+    SkillsResponse, SuccessResponse, SystemPromptResponse, TaskCountQuery, TaskCountResponse,
+    TaskEntry, TasksResponse, UpgradeModelRequest, ValidateCwdResponse,
 };
 use super::AppState;
 use crate::api::terminal_ws::{terminal_ws_global_handler, terminal_ws_handler};
@@ -368,10 +367,6 @@ pub(crate) fn create_router_with_inventory(
             "/api/conversations/{id}/system-prompt",
             get(get_system_prompt),
         )
-        // One-shot shell-command suggestion. Stateless: a single LLM
-        // completion with no conversation, no tools, no persistence. The
-        // terminal renders results as click-to-run affordances.
-        .route("/api/suggest", post(suggest_handler))
         // Slug resolution (REQ-API-007)
         .route("/api/conversations/by-slug/{slug}", get(get_by_slug))
         .route(
@@ -538,6 +533,10 @@ pub(crate) fn create_router_with_inventory(
             get(super::reminders::list),
         )
         .route(
+            "/api/conversations/{id}/reminders/overview",
+            get(super::reminders::overview),
+        )
+        .route(
             "/api/conversations/{id}/reminders/{reminder_id}/cancel",
             post(super::reminders::cancel),
         )
@@ -694,7 +693,10 @@ pub(crate) fn create_router_with_inventory(
             post(super::codex_login::signout),
         )
         // Share mode (REQ-AUTH-004 through REQ-AUTH-008)
-        .route("/share/c/{slug}", get(create_or_redirect_share))
+        .route(
+            "/share/c/{slug}",
+            get(create_or_redirect_share).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
         .route("/s/{token}", get(serve_share_page))
         .route(
             "/api/share/{token}/conversation",
@@ -1029,6 +1031,7 @@ fn enrich_conversation<C: Clone>(
         creation_prompt: None,
         creation_error: None,
         cached_pr: None,
+        access_plan: None,
         inner: crate::runtime::PresentationConversation(conv.clone()),
     }
 }
@@ -1045,6 +1048,12 @@ async fn enrich_conversation_with_seed(
     include_cached_pr: bool,
 ) -> Result<crate::runtime::EnrichedConversation, AppError> {
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    enriched.access_plan = state
+        .runtime
+        .db()
+        .get_conversation_access_plan(&conv.id)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     if include_cached_pr {
         enriched.cached_pr = cached_pr_summary_for_conversation(state, conv).await?;
     }
@@ -1198,7 +1207,7 @@ async fn get_existing_coordinator(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(Json(ConversationResponse {
-        conversation: conversation_to_json(&state, &conversation, None),
+        conversation: conversation_to_json(&state, &conversation, None).await,
     }))
 }
 
@@ -1254,19 +1263,40 @@ async fn ensure_coordinator(
         .get_default_llm_language()
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    let existed = state
+        .db
+        .coordinator_conversation_id()
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .is_some();
     let conversation = state
         .db
         .get_or_create_coordinator(Some(&state.llm_registry.default_model_id()), llm_language)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    // A new Coordinator pins the advertised default; an existing unpinned one
+    // keeps the legacy rule applied at its first runtime build.
+    let default_plan = conversation
+        .model
+        .as_deref()
+        .filter(|_| !existed)
+        .and_then(|model| state.llm_registry.default_plan_for(model));
+    if let Some(plan) = default_plan {
+        state
+            .db
+            .pin_conversation_access_plan_if_unset(&conversation.id, plan.as_str())
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+    }
     Ok(Json(ConversationResponse {
-        conversation: conversation_to_json(&state, &conversation, None),
+        conversation: conversation_to_json(&state, &conversation, None).await,
     }))
 }
 
 fn listed_conversation_to_json(
     state: &AppState,
     conv: &phoenix_db::ListedConversation,
+    access_plan: Option<String>,
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
 ) -> Value {
     let (presentation_mode, requires_action) = match &conv.state {
@@ -1279,12 +1309,9 @@ fn listed_conversation_to_json(
             )
         }
     };
-    enriched_conversation_json(
-        enrich_conversation_with_runtime(state, conv),
-        presentation_mode,
-        requires_action,
-        cached_pr,
-    )
+    let mut enriched = enrich_conversation_with_runtime(state, conv);
+    enriched.access_plan = access_plan;
+    enriched_conversation_json(enriched, presentation_mode, requires_action, cached_pr)
 }
 
 /// Serialize a conversation to JSON with `presentation_mode` included.
@@ -1294,13 +1321,26 @@ fn listed_conversation_to_json(
 /// clients still receive it while the typed struct stays clean. Routes through
 /// `enrich_conversation_with_runtime` so process-wide fields (`terminal_uses_tmux`)
 /// land in every list response — see that helper's comment for the bug it fixes.
-fn conversation_to_json(
+async fn conversation_to_json(
     state: &AppState,
     conv: &crate::db::Conversation,
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
 ) -> Value {
+    let mut enriched = enrich_conversation_with_runtime(state, conv);
+    enriched.access_plan = match state
+        .runtime
+        .db()
+        .get_conversation_access_plan(&conv.id)
+        .await
+    {
+        Ok(plan) => plan,
+        Err(error) => {
+            tracing::warn!(conv_id = %conv.id, %error, "could not read the conversation's access plan");
+            None
+        }
+    };
     enriched_conversation_json(
-        enrich_conversation_with_runtime(state, conv),
+        enriched,
         conv_presentation_mode(conv),
         conv_requires_action(conv),
         cached_pr,
@@ -1485,11 +1525,18 @@ async fn list_conversations(
     let conversations = state.runtime.db().list_conversations().await?;
 
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
+    let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
+    let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
         .map(|row| {
             let scope_key = conversation_resource_scope(row).stable_key();
-            listed_conversation_to_json(&state, row, cached_prs.get(&scope_key))
+            listed_conversation_to_json(
+                &state,
+                row,
+                access_plans.get(&row.id).cloned(),
+                cached_prs.get(&scope_key),
+            )
         })
         .collect();
 
@@ -1504,11 +1551,18 @@ async fn list_archived_conversations(
     let conversations = state.runtime.db().list_archived_conversations().await?;
 
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
+    let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
+    let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
     let json_convs: Vec<Value> = conversations
         .iter()
         .map(|row| {
             let scope_key = conversation_resource_scope(row).stable_key();
-            listed_conversation_to_json(&state, row, cached_prs.get(&scope_key))
+            listed_conversation_to_json(
+                &state,
+                row,
+                access_plans.get(&row.id).cloned(),
+                cached_prs.get(&scope_key),
+            )
         })
         .collect();
 
@@ -3122,8 +3176,16 @@ async fn create_conversation(
     create_conversation_with_id(state, req, Vec::new()).await
 }
 
-#[allow(clippy::too_many_lines)]
 async fn create_conversation_with_id(
+    state: AppState,
+    req: CreateConversationRequest,
+    raw_files: Vec<RawAttachmentPart>,
+) -> Result<Json<ConversationResponse>, AppError> {
+    Box::pin(create_conversation_with_id_inner(state, req, raw_files)).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_conversation_with_id_inner(
     state: AppState,
     mut req: CreateConversationRequest,
     raw_files: Vec<RawAttachmentPart>,
@@ -3175,7 +3237,7 @@ async fn create_conversation_with_id(
                 ))));
             }
             tracing::info!(conversation_id = %id, "Create request hit existing conversation id");
-            let mut conversation_json = conversation_to_json(&state, &conv, None);
+            let mut conversation_json = conversation_to_json(&state, &conv, None).await;
             inject_creation_job_state_fields(&state, &conv, &mut conversation_json).await;
             state.runtime.kick_creation_worker();
             return Ok(Json(ConversationResponse {
@@ -3201,7 +3263,7 @@ async fn create_conversation_with_id(
             .await
         {
             tracing::info!(message_id = %req.message_id, "Create request hit existing creation job message id");
-            let mut conversation_json = conversation_to_json(&state, &conv, None);
+            let mut conversation_json = conversation_to_json(&state, &conv, None).await;
             inject_creation_job_state_fields(&state, &conv, &mut conversation_json).await;
             state.runtime.kick_creation_worker();
             return Ok(Json(ConversationResponse {
@@ -3228,7 +3290,7 @@ async fn create_conversation_with_id(
                 .await
             {
                 return Ok(Json(ConversationResponse {
-                    conversation: conversation_to_json(&state, &conv, None),
+                    conversation: conversation_to_json(&state, &conv, None).await,
                 }));
             }
         }
@@ -3248,8 +3310,26 @@ async fn create_conversation_with_id(
         )));
     }
     let selected_model = req.model.clone();
+    let selected_access_plan = match req.access_plan.as_deref() {
+        Some(requested) => Some(
+            crate::conversation_actions::resolve_requested_access_plan(
+                &state.llm_registry,
+                &selected_model,
+                Some(requested),
+            )
+            .map_err(AppError::BadRequest)?,
+        ),
+        None => state.llm_registry.default_plan_for(&selected_model),
+    };
     if let Some(effort) = req.effort {
-        if !state.llm_registry.supports_effort(&selected_model, effort) {
+        let supported = match &selected_access_plan {
+            Some(plan) => state.llm_registry.supports_effort_for_route(
+                &phoenix_llm::RouteId::new(selected_model.clone(), plan.clone()),
+                effort,
+            ),
+            None => state.llm_registry.supports_effort(&selected_model, effort),
+        };
+        if !supported {
             return Err(AppError::BadRequest(format!(
                 "Effort '{effort}' is not supported by model '{selected_model}'"
             )));
@@ -3314,6 +3394,7 @@ async fn create_conversation_with_id(
     };
 
     let intent = crate::db::ConversationCreationIntent {
+        access_plan: selected_access_plan.map(|plan| plan.as_str().to_owned()),
         cwd: effective_cwd.clone(),
         model: intent_model,
         effort: req.effort,
@@ -3383,7 +3464,7 @@ async fn create_conversation_with_id(
                     .await
                     .map_err(|e| AppError::Internal(e.to_string()))?;
                 let mut conversation_json =
-                    conversation_to_json(&state, &existing_conversation, None);
+                    conversation_to_json(&state, &existing_conversation, None).await;
                 inject_creation_job_state_fields(
                     &state,
                     &existing_conversation,
@@ -3419,7 +3500,7 @@ async fn create_conversation_with_id(
                 == Some(req.message_id.as_str());
             if is_same_create {
                 let mut conversation_json =
-                    conversation_to_json(&state, &existing_conversation, None);
+                    conversation_to_json(&state, &existing_conversation, None).await;
                 inject_creation_job_state_fields(
                     &state,
                     &existing_conversation,
@@ -3444,7 +3525,7 @@ async fn create_conversation_with_id(
 
     state.runtime.kick_creation_worker();
 
-    let mut conversation_json = conversation_to_json(&state, &conversation, None);
+    let mut conversation_json = conversation_to_json(&state, &conversation, None).await;
     inject_creation_job_state_fields(&state, &conversation, &mut conversation_json).await;
     Ok(Json(ConversationResponse {
         conversation: conversation_json,
@@ -5291,8 +5372,14 @@ async fn read_stream_init_messages_with_tail(
     ))
 }
 
-async fn stream_aggregate_events(State(state): State<AppState>) -> impl IntoResponse {
-    super::sse::aggregate_event_stream(state.db.clone(), state.runtime.subscribe_aggregate_events())
+async fn stream_aggregate_events(
+    State(state): State<AppState>,
+    Query(query): Query<super::product_conversations::ProductConversationListQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let changes = crate::db::list_write::subscribe();
+    let snapshots =
+        super::product_conversations::list_snapshots(state, query.lifecycle, changes).await?;
+    Ok(super::sse::list_snapshot_stream(snapshots))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5315,10 +5402,30 @@ async fn stream_conversation(
             .llm_registry
             .resolve_model_id(&stored_model)
             .unwrap_or(stored_model);
-        if !state.llm_registry.supports_service_tier(
-            &model_id,
-            phoenix_core::domain::llm_types::ServiceTier::Fast,
-        ) {
+        let pinned_route = state
+            .runtime
+            .db()
+            .get_conversation_access_plan(&id)
+            .await?
+            .and_then(|plan| phoenix_llm::AccessPlanName::parse(&plan).ok())
+            .map(|plan| phoenix_llm::RouteId::new(model_id.clone(), plan))
+            .filter(|route| {
+                state
+                    .llm_registry
+                    .get_execution_service(&route.model, route.plan.as_str())
+                    .is_some()
+            });
+        let fast_supported = match pinned_route.as_ref() {
+            Some(route) => state.llm_registry.supports_service_tier_for_route(
+                route,
+                phoenix_core::domain::llm_types::ServiceTier::Fast,
+            ),
+            None => state.llm_registry.supports_service_tier(
+                &model_id,
+                phoenix_core::domain::llm_types::ServiceTier::Fast,
+            ),
+        };
+        if !fast_supported {
             let normalized = state
                 .runtime
                 .db()
@@ -6030,7 +6137,6 @@ async fn upgrade_conversation_model(
     Path(id): Path<String>,
     Json(req): Json<UpgradeModelRequest>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    // Validate the target model exists
     let admission = state
         .runtime
         .mutation_admission(&id)
@@ -6038,24 +6144,38 @@ async fn upgrade_conversation_model(
         .map_err(map_admission_db_error)?;
     let _admission = admission.lock().await;
 
-    let Some(connection) = state.llm_registry.connection_for_model(&req.model) else {
-        return Err(AppError::BadRequest(format!(
-            "Unknown model '{}'. Available: {:?}",
-            req.model,
-            state.llm_registry.available_models()
-        )));
+    // Validate conversation exists and is in a state that allows model change
+    let conv = state.runtime.db().get_conversation(&id).await?;
+    let old_effective_model = conv
+        .model
+        .clone()
+        .unwrap_or_else(|| state.llm_registry.default_model_id());
+    let old_plan = match state.runtime.db().get_conversation_access_plan(&id).await? {
+        Some(plan) => Some(plan),
+        None => state
+            .runtime
+            .unpinned_access_plan_choice(&id, &old_effective_model)
+            .await
+            .map_err(AppError::Internal)?,
     };
+    let model_changed = old_effective_model != req.model;
+    let target_plan = resolve_upgrade_access_plan(
+        &state.llm_registry,
+        &req.model,
+        req.access_plan.as_deref(),
+        (!model_changed).then_some(old_plan.as_deref()).flatten(),
+    )
+    .map_err(AppError::BadRequest)?;
+    let plan_changed = old_plan.as_deref() != Some(target_plan.as_str());
+    let route = phoenix_llm::RouteId::new(req.model.clone(), target_plan.clone());
     if let crate::api::types::EffortUpdate::Set(effort) = req.effort {
-        if !state.llm_registry.supports_effort(&req.model, effort) {
+        if !state.llm_registry.supports_effort_for_route(&route, effort) {
             return Err(AppError::BadRequest(format!(
-                "Effort '{effort}' is not supported by model '{}'",
+                "Effort '{effort}' is not supported by model '{}' via access plan '{target_plan}'",
                 req.model
             )));
         }
     }
-
-    // Validate conversation exists and is in a state that allows model change
-    let conv = state.runtime.db().get_conversation(&id).await?;
 
     admit_model_change(&state, &id).await?;
 
@@ -6073,10 +6193,12 @@ async fn upgrade_conversation_model(
 
     let next_effort = match req.effort {
         crate::api::types::EffortUpdate::Omitted => match conv.effort {
-            Some(effort) if state.llm_registry.supports_effort(&req.model, effort) => Some(effort),
+            Some(effort) if state.llm_registry.supports_effort_for_route(&route, effort) => {
+                Some(effort)
+            }
             Some(effort) => {
                 return Err(AppError::BadRequest(format!(
-                    "Effort '{effort}' is not supported by model '{}'; send effort: null to reset or provide a compatible replacement",
+                    "Effort '{effort}' is not supported by model '{}' via access plan '{target_plan}'; send effort: null to reset or provide a compatible replacement",
                     req.model
                 )));
             }
@@ -6089,7 +6211,7 @@ async fn upgrade_conversation_model(
     let requested_service_tier = req.service_tier.unwrap_or(conv.service_tier);
     let next_service_tier = match state
         .llm_registry
-        .effective_service_tier(&req.model, requested_service_tier)
+        .effective_service_tier_for_route(&route, requested_service_tier)
     {
         phoenix_core::domain::llm_types::EffectiveServiceTier::Fast => {
             phoenix_core::domain::llm_types::ServiceTier::Fast
@@ -6099,7 +6221,7 @@ async fn upgrade_conversation_model(
                 && req.service_tier.is_some()
             {
                 return Err(AppError::BadRequest(format!(
-                    "Fast mode is not supported by model '{}' on the active provider route",
+                    "Fast mode is not supported by model '{}' via access plan '{target_plan}'",
                     req.model
                 )));
             }
@@ -6107,14 +6229,10 @@ async fn upgrade_conversation_model(
         }
     };
 
-    let old_effective_model = conv
-        .model
-        .clone()
-        .unwrap_or_else(|| state.llm_registry.default_model_id());
     let capacity_replan_request = match &effective_state {
         ConvState::RecoverableContinuationFailure { failure }
             if failure.error_kind == crate::db::ErrorKind::ContextCapacityConflict
-                && old_effective_model != req.model =>
+                && (model_changed || plan_changed) =>
         {
             let transition =
                 phoenix_state_machine::transition::replan_continuation_failure(failure);
@@ -6142,7 +6260,7 @@ async fn upgrade_conversation_model(
             &req.model,
             next_effort,
             next_service_tier,
-            &connection,
+            target_plan.as_str(),
             capacity_replan_request.as_ref(),
         )
         .await
@@ -6154,7 +6272,7 @@ async fn upgrade_conversation_model(
         .evict_runtime(
             &id,
             crate::runtime::EvictionReason::ModelUpgrade {
-                model_changed: old_effective_model != req.model,
+                model_changed: model_changed || plan_changed,
             },
         )
         .await;
@@ -6171,11 +6289,44 @@ async fn upgrade_conversation_model(
         conv_id = %id,
         old_model = conv.model.as_deref().unwrap_or("default"),
         new_model = %req.model,
+        old_access_plan = old_plan.as_deref().unwrap_or("none"),
+        new_access_plan = %target_plan,
         service_tier = %next_service_tier,
         "Conversation model upgraded"
     );
 
     Ok(Json(SuccessResponse { success: true }))
+}
+
+/// Plan an upgrade targets. `current_plan` is the conversation's plan when the
+/// model is unchanged; an omitted request keeps it while it still has a route.
+fn resolve_upgrade_access_plan(
+    registry: &phoenix_llm::ModelRegistry,
+    model: &str,
+    requested: Option<&str>,
+    current_plan: Option<&str>,
+) -> Result<phoenix_llm::AccessPlanName, String> {
+    if requested.is_some() {
+        return crate::conversation_actions::resolve_requested_access_plan(
+            registry, model, requested,
+        );
+    }
+    let Some(current) = current_plan else {
+        return crate::conversation_actions::resolve_requested_access_plan(registry, model, None);
+    };
+    let plans = registry.plans_for_model(model);
+    if plans.is_empty() && registry.get_execution_service(model, current).is_none() {
+        return crate::conversation_actions::resolve_requested_access_plan(registry, model, None);
+    }
+    if registry.get_execution_service(model, current).is_some() {
+        if let Some(plan) = plans.iter().find(|plan| plan.as_str() == current) {
+            return Ok(plan.clone());
+        }
+        return phoenix_llm::AccessPlanName::parse(current);
+    }
+    Err(crate::conversation_actions::choose_access_plan_message(
+        model, current, &plans,
+    ))
 }
 
 fn continuation_operation_id(state: ConvState) -> String {
@@ -6979,62 +7130,6 @@ pub(crate) fn title_from_text(text: &str) -> String {
         .take(8)
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-// ============================================================
-// One-shot command suggestion
-// ============================================================
-
-/// `POST /api/suggest` — return suggested shell commands for a natural-language
-/// query. Stateless and tool-less: a single LLM completion, nothing executed or
-/// persisted server-side.
-async fn suggest_handler(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<SuggestRequest>,
-) -> Result<Json<SuggestResponse>, AppError> {
-    // Capability-token gate: the endpoint is exempt from the password
-    // middleware, so authorization rests entirely on the scoped token the
-    // server injected into the PTY env (held by `phx`, never the password).
-    let provided = headers
-        .get("x-phoenix-suggest-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    // Constant-time compare, matching the password path: an empty provided token
-    // is rejected up front so it can never match an (unexpected) empty server token.
-    if provided.is_empty()
-        || !super::auth::constant_time_eq(provided.as_bytes(), state.suggest_token.as_bytes())
-    {
-        return Err(AppError::Forbidden(
-            "invalid or missing suggest token".to_string(),
-        ));
-    }
-
-    let query = req.query.trim();
-    if query.is_empty() {
-        return Err(AppError::BadRequest("query must not be empty".to_string()));
-    }
-
-    let (model_id, llm) = match &req.model {
-        Some(id) => state
-            .llm_registry
-            .get(id)
-            .map(|service| (id.clone(), service)),
-        None => state.llm_registry.get_cheap_model_with_id(),
-    }
-    .ok_or_else(|| AppError::Internal("no LLM model available".to_string()))?;
-    let effective_effort = state.llm_registry.effective_effort(&model_id, None);
-
-    let commands = crate::suggest::suggest_commands(
-        query,
-        llm,
-        effective_effort,
-        state.llm_registry.output_token_limit(&model_id),
-    )
-    .await
-    .map_err(AppError::Internal)?;
-
-    Ok(Json(SuggestResponse { commands }))
 }
 
 // ============================================================
@@ -8188,52 +8283,130 @@ async fn get_conversation_usage_handler(
 // ============================================================
 
 async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
-    // Get model metadata from registry
     let models = state.llm_registry.available_model_info();
-
     let llm_configured = state.llm_registry.has_models();
+    let helpers = state.llm_registry.unique_credential_helpers();
 
-    let credential_status = if let Some(ref hs) = state.credential_helper {
-        use phoenix_llm::CredentialStatus;
-        match hs.credential_status().await {
-            CredentialStatus::Idle => CredentialStatusApi::Required,
-            CredentialStatus::Running => CredentialStatusApi::Running,
-            CredentialStatus::Valid => CredentialStatusApi::Valid,
-            CredentialStatus::Failed => CredentialStatusApi::Failed,
+    let credential_status = if helpers.is_empty() {
+        if llm_configured {
+            CredentialStatusApi::Valid
+        } else {
+            CredentialStatusApi::NotConfigured
         }
-    } else if llm_configured {
-        CredentialStatusApi::Valid
     } else {
-        CredentialStatusApi::NotConfigured
+        let mut worst = CredentialStatusApi::Valid;
+        for (helper, _) in &helpers {
+            let status = credential_status_api(helper).await;
+            if credential_status_severity(status) > credential_status_severity(worst) {
+                worst = status;
+            }
+        }
+        worst
     };
+
+    let listing = state.llm_registry.listing_statuses();
+    let mut access_plans = Vec::new();
+    for plan in state.llm_registry.plan_statuses() {
+        let plan_credential = match state
+            .llm_registry
+            .credential_helper_for_plan(plan.name.as_str())
+        {
+            Some(helper) => credential_status_api(&helper).await,
+            None if plan.unavailable_reason.is_none() => CredentialStatusApi::Valid,
+            None => CredentialStatusApi::NotConfigured,
+        };
+        access_plans.push(AccessPlanStatusApi {
+            listing_status: listing
+                .get(&plan.name)
+                .copied()
+                .unwrap_or(phoenix_llm::ListingStatus::NotConfigured),
+            name: plan.name.to_string(),
+            auth_kind: plan.auth_kind,
+            unavailable_reason: plan.unavailable_reason,
+            credential_status: plan_credential,
+        });
+    }
 
     Json(ModelsResponse {
         models,
         default: state.llm_registry.default_model_id(),
         llm_configured,
         credential_status,
+        access_plans,
     })
+}
+
+async fn credential_status_api(helper: &phoenix_llm::CredentialHelper) -> CredentialStatusApi {
+    use phoenix_llm::CredentialStatus;
+    match helper.credential_status().await {
+        CredentialStatus::Idle => CredentialStatusApi::Required,
+        CredentialStatus::Running => CredentialStatusApi::Running,
+        CredentialStatus::Valid => CredentialStatusApi::Valid,
+        CredentialStatus::Failed => CredentialStatusApi::Failed,
+    }
+}
+
+/// Aggregation order for the top-level status: failed > required > running > valid.
+fn credential_status_severity(status: CredentialStatusApi) -> u8 {
+    match status {
+        CredentialStatusApi::NotConfigured | CredentialStatusApi::Valid => 0,
+        CredentialStatusApi::Running => 1,
+        CredentialStatusApi::Required => 2,
+        CredentialStatusApi::Failed => 3,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CredentialHelperQuery {
+    plan: Option<String>,
+}
+
+/// The helper a credential endpoint acts on: the named plan's, or the only one.
+#[allow(clippy::result_large_err)]
+fn select_credential_helper(
+    registry: &phoenix_llm::ModelRegistry,
+    plan: Option<&str>,
+) -> Result<std::sync::Arc<phoenix_llm::CredentialHelper>, axum::response::Response> {
+    use axum::http::StatusCode;
+    if let Some(plan) = plan {
+        return registry.credential_helper_for_plan(plan).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("access plan '{plan}' does not use a credential helper"),
+            )
+                .into_response()
+        });
+    }
+    let mut helpers = registry.unique_credential_helpers();
+    match helpers.len() {
+        0 => Err((StatusCode::NOT_FOUND, "No credential helper configured").into_response()),
+        1 => Ok(helpers.remove(0).0),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "several access plans use a credential helper; pass ?plan=<name>",
+        )
+            .into_response()),
+    }
 }
 
 // ============================================================
 // Credential Helper
 // ============================================================
 
-async fn run_credential_helper(State(state): State<AppState>) -> impl IntoResponse {
+async fn run_credential_helper(
+    State(state): State<AppState>,
+    Query(query): Query<CredentialHelperQuery>,
+) -> impl IntoResponse {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures::StreamExt;
     use std::convert::Infallible;
-    use std::sync::Arc;
 
-    let Some(ref hs) = state.credential_helper else {
-        return (
-            axum::http::StatusCode::NOT_FOUND,
-            "No credential helper configured",
-        )
-            .into_response();
+    let hs = match select_credential_helper(&state.llm_registry, query.plan.as_deref()) {
+        Ok(hs) => hs,
+        Err(response) => return response,
     };
 
-    let event_stream = Arc::clone(hs).run_and_stream().await.map(|ev| {
+    let event_stream = hs.run_and_stream().await.map(|ev| {
         let data = match &ev {
             phoenix_llm::credential_helper::HelperEvent::Line(text) => {
                 serde_json::json!({ "type": "line", "text": text })
@@ -8262,15 +8435,15 @@ async fn run_credential_helper(State(state): State<AppState>) -> impl IntoRespon
         .into_response()
 }
 
-async fn invalidate_credential(State(state): State<AppState>) -> impl IntoResponse {
+async fn invalidate_credential(
+    State(state): State<AppState>,
+    Query(query): Query<CredentialHelperQuery>,
+) -> impl IntoResponse {
     use phoenix_llm::CredentialSource;
 
-    let Some(ref hs) = state.credential_helper else {
-        return (
-            axum::http::StatusCode::NOT_FOUND,
-            "No credential helper configured",
-        )
-            .into_response();
+    let hs = match select_credential_helper(&state.llm_registry, query.plan.as_deref()) {
+        Ok(hs) => hs,
+        Err(response) => return response,
     };
 
     let was_valid = hs.invalidate().await;
@@ -9189,6 +9362,7 @@ mod conversation_cwd_validation_tests {
             seed_parent_id: None,
             checkout_ref: None,
             seed_label: None,
+            access_plan: None,
         }
     }
 
@@ -9602,6 +9776,7 @@ mod conversation_cwd_validation_tests {
                 conversation_id: conv_id.clone(),
                 message_id: Some("msg-existing-shell".to_string()),
                 intent: crate::db::ConversationCreationIntent {
+                    access_plan: None,
                     cwd: tmp.path().to_string_lossy().to_string(),
                     model: None,
                     effort: None,
@@ -9651,6 +9826,7 @@ mod conversation_cwd_validation_tests {
                 conversation_id: conv_id.clone(),
                 message_id: Some("msg-original".to_string()),
                 intent: crate::db::ConversationCreationIntent {
+                    access_plan: None,
                     cwd: "/tmp".to_string(),
                     model: None,
                     effort: None,
@@ -9831,6 +10007,93 @@ mod conversation_cwd_validation_tests {
 
         assert_eq!(response.status(), StatusCode::OK);
     }
+
+    /// The SSE frames of a response, as (event, data) pairs, until `count`.
+    async fn sse_frames(response: Response, count: usize) -> Vec<(String, serde_json::Value)> {
+        use futures::StreamExt as _;
+        let mut body = response.into_body().into_data_stream();
+        let mut text = String::new();
+        let mut frames = Vec::new();
+        while frames.len() < count {
+            let chunk = body.next().await.expect("frame").expect("bytes");
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+            while let Some(end) = text.find("\n\n") {
+                let frame: String = text.drain(..end + 2).collect();
+                let event = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event: "))
+                    .expect("event line");
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .expect("data line");
+                frames.push((event.to_string(), serde_json::from_str(data).unwrap()));
+            }
+        }
+        frames
+    }
+
+    async fn move_to_history(state: &AppState, conversation_id: &str) {
+        sqlx::query(
+            "UPDATE product_conversations SET ordinary_lifecycle = 'history'
+             WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = ?1)",
+        )
+        .bind(conversation_id)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_stream_snapshot_matches_list_read_for_each_lifecycle() {
+        use tower::ServiceExt as _;
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        for id in ["parity-open", "parity-closed"] {
+            state
+                .db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+        }
+        move_to_history(&state, "parity-closed").await;
+        state
+            .db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let get = |uri: String| {
+            create_router(state.clone()).oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+        for query in ["", "?lifecycle=all", "?lifecycle=open"] {
+            let list = get(format!("/api/product-conversations{query}"))
+                .await
+                .unwrap();
+            assert_eq!(list.status(), StatusCode::OK, "{query}");
+            let list: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(list.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let stream = get(format!("/api/product-conversations/events{query}"))
+                .await
+                .unwrap();
+            assert_eq!(stream.status(), StatusCode::OK, "{query}");
+            let frames = sse_frames(stream, 1).await;
+            assert_eq!(frames[0].0, "product_conversations_snapshot", "{query}");
+            assert!(frames[0].1["sequence_id"].is_i64(), "{query}");
+            assert_eq!(frames[0].1["list"], list, "{query}");
+        }
+        let bad = get("/api/product-conversations/events?lifecycle=history".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 // ============================================================
@@ -9977,7 +10240,6 @@ pub(crate) mod hard_delete_cascade_tests {
             db,
             platform,
             mcp_manager,
-            credential_helper: None,
             password: None,
             sessions,
             login_throttle: super::super::auth::LoginThrottle::new(),
@@ -9990,7 +10252,6 @@ pub(crate) mod hard_delete_cascade_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -12366,6 +12627,7 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn single_conversation_response_includes_cached_pr_for_primary_work_scope_association() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cwd = tmp.path().join("repo");
@@ -12396,6 +12658,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create conversation");
@@ -13001,6 +13264,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create actor conversation");
@@ -13905,6 +14169,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -13948,6 +14213,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14027,6 +14293,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14095,6 +14362,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14155,6 +14423,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -14207,6 +14476,7 @@ pub(crate) mod hard_delete_cascade_tests {
                     conversation_id: id.clone(),
                     message_id: Some(format!("message-{index}")),
                     intent: crate::db::ConversationCreationIntent {
+                        access_plan: None,
                         cwd: "/tmp".into(),
                         model: None,
                         effort: None,
@@ -14710,6 +14980,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create conv");
@@ -15001,6 +15272,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 None,
                 None,
                 crate::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .expect("create");
@@ -15116,7 +15388,6 @@ mod regenerate_conversation_name_tests {
             db,
             platform,
             mcp_manager,
-            credential_helper: None,
             password: None,
             sessions,
             login_throttle: super::super::auth::LoginThrottle::new(),
@@ -15129,7 +15400,6 @@ mod regenerate_conversation_name_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -15591,7 +15861,6 @@ mod upgrade_model_state_guard_tests {
             db,
             platform,
             mcp_manager,
-            credential_helper: None,
             password: None,
             sessions,
             login_throttle: super::super::auth::LoginThrottle::new(),
@@ -15604,7 +15873,6 @@ mod upgrade_model_state_guard_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -15789,6 +16057,15 @@ mod upgrade_model_state_guard_tests {
     }
 
     async fn upgrade(state: &AppState, id: &str, model: &str) -> Result<(), AppError> {
+        upgrade_via(state, id, model, None).await
+    }
+
+    async fn upgrade_via(
+        state: &AppState,
+        id: &str,
+        model: &str,
+        access_plan: Option<&str>,
+    ) -> Result<(), AppError> {
         upgrade_conversation_model(
             State(state.clone()),
             Path(id.to_string()),
@@ -15796,6 +16073,7 @@ mod upgrade_model_state_guard_tests {
                 model: model.to_string(),
                 effort: crate::api::types::EffortUpdate::Reset,
                 service_tier: None,
+                access_plan: access_plan.map(str::to_owned),
             }),
         )
         .await
@@ -15820,6 +16098,405 @@ mod upgrade_model_state_guard_tests {
             )
             .await
             .expect("seed model");
+    }
+
+    const TWO_PLAN_ACCESS: &str = r#"
+[access.alpha]
+auth = { kind = "env", var = "ALPHA_KEY" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+
+[access.beta]
+auth = { kind = "env", var = "BETA_KEY" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+
+[access.claude]
+auth = { kind = "env", var = "CLAUDE_KEY" }
+endpoints = { anthropic = "https://127.0.0.1:9/v1/messages" }
+
+[routing]
+default = ["alpha", "beta", "claude"]
+"#;
+    const GPT: &str = "gpt-6.2-sol";
+
+    async fn two_plan_state() -> AppState {
+        let registry = ModelRegistry::for_test_declared(
+            TWO_PLAN_ACCESS,
+            &[("ALPHA_KEY", "a"), ("BETA_KEY", "b"), ("CLAUDE_KEY", "c")],
+        );
+        assert_eq!(
+            registry
+                .plans_for_model(GPT)
+                .iter()
+                .map(phoenix_llm::AccessPlanName::as_str)
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+        make_test_state_with_registry(Arc::new(registry)).await
+    }
+
+    async fn seed_plan(state: &AppState, id: &str, model: &str, plan: &str) {
+        state
+            .db
+            .create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .expect("create");
+        state
+            .db
+            .update_conversation_model_and_effort(
+                id,
+                model,
+                None,
+                phoenix_core::domain::llm_types::ServiceTier::Standard,
+                plan,
+            )
+            .await
+            .expect("seed plan");
+    }
+
+    async fn plan_of(state: &AppState, id: &str) -> Option<String> {
+        state.db.get_conversation_access_plan(id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn models_response_lists_access_plans_and_per_model_routes() {
+        let state = two_plan_state().await;
+        let Json(response) = list_models(State(state.clone())).await;
+        let body = serde_json::to_value(&response).unwrap();
+        let plans: Vec<&str> = body["access_plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|plan| plan["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(plans, ["alpha", "beta", "claude"]);
+        let alpha = &body["access_plans"][0];
+        assert_eq!(alpha["auth_kind"], "env");
+        assert_eq!(alpha["credential_status"], "valid");
+        assert!(alpha["unavailable_reason"].is_null());
+        assert!(alpha["listing_status"].is_string());
+        assert_eq!(body["credential_status"], "valid");
+
+        let gpt = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == GPT)
+            .expect("gpt listed");
+        assert_eq!(gpt["default_access_plan"], "alpha");
+        let routes: Vec<&str> = gpt["access_plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|route| route["plan"].as_str().unwrap())
+            .collect();
+        assert_eq!(routes, ["alpha", "beta"]);
+        let default_route = &gpt["access_plans"][0];
+        assert_eq!(gpt["context_window"], default_route["context_window"]);
+        assert_eq!(
+            gpt["effort_capabilities"],
+            default_route["effort_capabilities"]
+        );
+        assert_eq!(
+            gpt["service_tier_capabilities"],
+            default_route["service_tier_capabilities"]
+        );
+    }
+
+    const TWO_HELPER_ACCESS: &str = r#"
+[access.one]
+auth = { kind = "helper", command = "echo one", ttl_ms = 3600000, header = "bearer" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+
+[access.two]
+auth = { kind = "helper", command = "echo two", ttl_ms = 3600000, header = "bearer" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+
+[access.plain]
+auth = { kind = "env", var = "PLAIN_KEY" }
+endpoints = { anthropic = "https://127.0.0.1:9/v1/messages" }
+
+[routing]
+default = ["one", "two", "plain"]
+"#;
+
+    #[tokio::test]
+    async fn credential_helper_run_selects_the_plan_helper() {
+        let registry = Arc::new(ModelRegistry::for_test_declared(
+            TWO_HELPER_ACCESS,
+            &[("PLAIN_KEY", "p")],
+        ));
+        assert_eq!(registry.unique_credential_helpers().len(), 2);
+        let two = select_credential_helper(&registry, Some("two")).expect("two has a helper");
+        assert!(Arc::ptr_eq(
+            &two,
+            &registry.credential_helper_for_plan("two").unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &two,
+            &registry.credential_helper_for_plan("one").unwrap()
+        ));
+        let Err(plain) = select_credential_helper(&registry, Some("plain")) else {
+            panic!("env plan has no helper");
+        };
+        assert_eq!(plain.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let state = make_test_state_with_registry(registry).await;
+        let ambiguous = run_credential_helper(
+            State(state.clone()),
+            Query(CredentialHelperQuery { plan: None }),
+        )
+        .await
+        .into_response();
+        assert_eq!(ambiguous.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(ambiguous.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("pass ?plan=<name>"));
+
+        let Json(models) = list_models(State(state)).await;
+        let body = serde_json::to_value(&models).unwrap();
+        assert_eq!(body["credential_status"], "required");
+        assert_eq!(body["access_plans"][0]["auth_kind"], "helper");
+        assert_eq!(body["access_plans"][0]["credential_status"], "required");
+        assert_eq!(body["access_plans"][2]["credential_status"], "valid");
+    }
+
+    #[tokio::test]
+    async fn conversation_json_exposes_the_pinned_access_plan() {
+        let state = two_plan_state().await;
+        state
+            .db
+            .create_conversation(
+                "plan-json-unpinned",
+                "plan-json-unpinned",
+                "/tmp",
+                true,
+                None,
+                None,
+            )
+            .await
+            .expect("create");
+        seed_plan(&state, "plan-json", GPT, "beta").await;
+        let conv = state.db.get_conversation("plan-json").await.unwrap();
+        let single = conversation_to_json(&state, &conv, None).await;
+        assert_eq!(single["access_plan"], "beta");
+        let enriched = enrich_conversation_with_seed(&state, &conv, false)
+            .await
+            .unwrap();
+        assert_eq!(enriched.access_plan.as_deref(), Some("beta"));
+
+        let Json(list) = list_conversations(State(state.clone())).await.unwrap();
+        let by_id = |id: &str| {
+            list.conversations
+                .iter()
+                .find(|c| c["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} listed"))
+        };
+        assert_eq!(by_id("plan-json")["access_plan"], "beta");
+        let unpinned = by_id("plan-json-unpinned");
+        assert!(unpinned
+            .as_object()
+            .unwrap()
+            .get("access_plan")
+            .is_some_and(Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn same_model_plan_switch_round_trips_and_omission_keeps_the_plan() {
+        let state = two_plan_state().await;
+        seed_plan(&state, "plan-round-trip", GPT, "alpha").await;
+        upgrade_via(&state, "plan-round-trip", GPT, Some("beta"))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_of(&state, "plan-round-trip").await.as_deref(),
+            Some("beta")
+        );
+        upgrade_via(&state, "plan-round-trip", GPT, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_of(&state, "plan-round-trip").await.as_deref(),
+            Some("beta")
+        );
+        upgrade_via(&state, "plan-round-trip", GPT, Some("alpha"))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_of(&state, "plan-round-trip").await.as_deref(),
+            Some("alpha")
+        );
+        upgrade_via(&state, "plan-round-trip", GPT, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_of(&state, "plan-round-trip").await.as_deref(),
+            Some("alpha")
+        );
+    }
+
+    #[tokio::test]
+    async fn unadvertised_plan_is_rejected_listing_available_plans() {
+        let state = two_plan_state().await;
+        seed_plan(&state, "plan-unknown", GPT, "alpha").await;
+        for requested in ["nope", "claude"] {
+            let Err(AppError::BadRequest(message)) =
+                upgrade_via(&state, "plan-unknown", GPT, Some(requested)).await
+            else {
+                panic!("expected 400 for {requested}");
+            };
+            assert!(
+                message.contains(&format!("access plan '{requested}'"))
+                    && message.contains("available via: alpha, beta"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            plan_of(&state, "plan-unknown").await.as_deref(),
+            Some("alpha")
+        );
+        let Err(AppError::BadRequest(message)) =
+            upgrade_via(&state, "plan-unknown", "no-such-model", None).await
+        else {
+            panic!("expected 400 for unknown model");
+        };
+        assert!(message.contains("Unknown model"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn same_model_without_a_route_for_the_current_plan_must_choose() {
+        let state = two_plan_state().await;
+        seed_plan(&state, "plan-gone", GPT, "retired").await;
+        let Err(AppError::BadRequest(message)) = upgrade_via(&state, "plan-gone", GPT, None).await
+        else {
+            panic!("expected 400");
+        };
+        assert!(
+            message.contains("choose an access plan: alpha, beta"),
+            "{message}"
+        );
+        upgrade_via(&state, "plan-gone", GPT, Some("beta"))
+            .await
+            .unwrap();
+        assert_eq!(plan_of(&state, "plan-gone").await.as_deref(), Some("beta"));
+    }
+
+    #[tokio::test]
+    async fn model_switch_with_omitted_plan_takes_the_target_default() {
+        let state = two_plan_state().await;
+        seed_plan(&state, "plan-model-switch", GPT, "beta").await;
+        upgrade_via(&state, "plan-model-switch", "claude-sonnet-5", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_of(&state, "plan-model-switch").await.as_deref(),
+            Some("claude")
+        );
+        upgrade_via(&state, "plan-model-switch", GPT, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_of(&state, "plan-model-switch").await.as_deref(),
+            Some("alpha")
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_conflict_replans_on_a_same_model_plan_switch() {
+        let state = two_plan_state().await;
+        seed_plan(&state, "plan-replan", GPT, "alpha").await;
+        let failure = ConvState::RecoverableContinuationFailure {
+            failure: phoenix_core::domain::sm_state::RecoverableContinuationFailure {
+                request: phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                    operation_id: "failed-operation".to_string(),
+                    rejected_tool_calls: vec![],
+                    attempt: 1,
+                },
+                error_kind: crate::db::ErrorKind::ContextCapacityConflict,
+                message: "too large".to_string(),
+            },
+        };
+        state
+            .db
+            .update_conversation_state("plan-replan", &failure)
+            .await
+            .unwrap();
+        upgrade_via(&state, "plan-replan", GPT, None).await.unwrap();
+        assert_eq!(
+            state
+                .db
+                .get_conversation("plan-replan")
+                .await
+                .unwrap()
+                .state,
+            failure,
+            "an unchanged route must not replan"
+        );
+        upgrade_via(&state, "plan-replan", GPT, Some("beta"))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_of(&state, "plan-replan").await.as_deref(),
+            Some("beta")
+        );
+        assert_ne!(
+            state
+                .db
+                .get_conversation("plan-replan")
+                .await
+                .unwrap()
+                .state,
+            failure,
+            "a plan change must replan the capacity conflict"
+        );
+        state.runtime.begin_process_shutdown();
+        state.runtime.drain_process_shutdown().await;
+    }
+
+    fn legacy_create_request(
+        access_plan: Option<&str>,
+    ) -> crate::api::types::CreateConversationRequest {
+        crate::api::types::CreateConversationRequest {
+            conversation_id: None,
+            cwd: "/".to_string(),
+            model: GPT.to_string(),
+            effort: None,
+            text: "hello".to_string(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            mode: None,
+            base_branch: None,
+            seed_parent_id: None,
+            checkout_ref: None,
+            seed_label: None,
+            access_plan: access_plan.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_create_persists_an_explicit_plan_and_rejects_unadvertised() {
+        let state = two_plan_state().await;
+        let Json(response) = create_conversation_with_id(
+            state.clone(),
+            legacy_create_request(Some("beta")),
+            Vec::new(),
+        )
+        .await
+        .expect("create with explicit plan");
+        let id = response.conversation["id"].as_str().unwrap().to_owned();
+        assert_eq!(plan_of(&state, &id).await.as_deref(), Some("beta"));
+        let Err(AppError::BadRequest(message)) = create_conversation_with_id(
+            state.clone(),
+            legacy_create_request(Some("claude")),
+            Vec::new(),
+        )
+        .await
+        else {
+            panic!("expected 400");
+        };
+        assert!(message.contains("available via: alpha, beta"), "{message}");
     }
 
     #[tokio::test]
@@ -15865,7 +16542,7 @@ mod upgrade_model_state_guard_tests {
         assert_eq!(
             state
                 .db
-                .get_sub_agent_execution_connection(&child.id)
+                .get_conversation_access_plan(&child.id)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -16027,7 +16704,6 @@ mod file_read_tests {
             db,
             platform,
             mcp_manager,
-            credential_helper: None,
             password: None,
             sessions,
             login_throttle: super::super::auth::LoginThrottle::new(),
@@ -16040,7 +16716,6 @@ mod file_read_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -16609,6 +17284,7 @@ mod attachment_storage_tests {
         .expect("create conversation");
         let stored_path = "/tmp/phoenix-creation-job-attachment.txt".to_string();
         let intent = crate::db::ConversationCreationIntent {
+            access_plan: None,
             cwd: "/tmp".to_string(),
             model: Some("mock".to_string()),
             effort: None,
@@ -16846,7 +17522,6 @@ mod chat_authority_tests {
             db,
             platform,
             mcp_manager,
-            credential_helper: None,
             password: None,
             sessions,
             login_throttle: super::super::auth::LoginThrottle::new(),
@@ -16859,7 +17534,6 @@ mod chat_authority_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -17648,7 +18322,6 @@ mod lifecycle_handler_tests {
             db,
             platform,
             mcp_manager,
-            credential_helper: None,
             password: None,
             sessions,
             login_throttle: super::super::auth::LoginThrottle::new(),
@@ -17661,7 +18334,6 @@ mod lifecycle_handler_tests {
             codex_login: super::super::codex_login::CodexLoginManager::new(),
             deployment: Arc::new(super::super::deployment::DeploymentConfig::for_tests()),
             runtime_env: Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()),
-            suggest_token: String::new(),
             discovery: crate::discovery::start(crate::discovery::DiscoveryConfig {
                 enabled: false,
                 ..crate::discovery::DiscoveryConfig::from_env()
@@ -20115,6 +20787,7 @@ mod retired_disk_cleanup_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn retired_disk_cleanup_endpoint_leaves_worktree_and_registration_intact() {
         use axum::body::{to_bytes, Body};
         use axum::http::{header::AUTHORIZATION, Request};
@@ -20158,6 +20831,7 @@ mod retired_disk_cleanup_tests {
                 None,
                 None,
                 phoenix_core::llm_language::LlmLanguage::default(),
+                None,
             )
             .await
             .unwrap();

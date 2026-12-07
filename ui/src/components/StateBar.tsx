@@ -17,6 +17,7 @@ import {
   isTerminalConversationState,
   type Conversation,
   type ConversationState,
+  type AccessPlanInfo,
   type EffortCapabilities,
   type ModelEffort,
   type ModelInfo,
@@ -25,7 +26,7 @@ import {
 import type { ConversationPrStatusHandle } from "../hooks/useConversationPrStatus";
 import type { ConnectionState } from "../hooks";
 import { useIsCompactLayout } from "../hooks";
-import { getStateDescription, isAgentWorking } from "../utils";
+import { getCompactStateDescription, getStateDescription, isAgentWorking } from "../utils";
 import {
   getConversationIdentity,
 } from '../utils/conversationIdentity';
@@ -38,7 +39,9 @@ import {
   ReminderWakeStatus,
 } from "../reminders/ReminderWake";
 import { SelectionDialog } from "./SelectionDialog";
+import { AccessPlanField } from "./AccessPlanField";
 import "./StateBar.css";
+import { defaultAccessPlan, modelPlanNames, resolvePlanRoute, upgradeAccessPlan } from "../accessPlans";
 import { derivePrRailAvailability } from './prRailAvailability';
 import { unavailablePrHint } from "./prBadge";
 import {
@@ -100,6 +103,7 @@ interface StateBarProps {
   modelContextWindow: number;
   /** Available models from the API (used to populate the model picker) */
   availableModels?: ModelInfo[];
+  accessPlans?: AccessPlanInfo[];
   onRetryNow?: () => void;
   /** Continuation trigger, structurally bound to the idle phase. Absent or
    *  `{ phase: 'unavailable' }` means the trigger is unavailable. */
@@ -109,6 +113,7 @@ interface StateBarProps {
     newModelId: string,
     effort?: ModelEffort | null,
     serviceTier?: ServiceTier,
+    accessPlan?: string,
   ) => void | Promise<void>;
   /** `Date.now()` timestamp when the current tool_executing phase began.
    *  Used to render a live elapsed-time counter ("running bash ... 4s").
@@ -232,12 +237,31 @@ interface PendingModelSelection {
   model: ModelInfo;
   effort: ModelEffort | null;
   serviceTier: ServiceTier;
+  accessPlan: string | null;
 }
 
 interface ModelSelectionBaseline {
   model: string;
   effort: ModelEffort | null;
   serviceTier: ServiceTier;
+  accessPlan: string | null;
+}
+
+/**
+ * Plan to preselect for `model`: the conversation's pinned plan when staying on
+ * its model (even if a listing no longer advertises it), else the routing default.
+ */
+function initialPlanFor(model: ModelInfo | undefined, preferredPlan: string | null): string | null {
+  return preferredPlan ?? defaultAccessPlan(model);
+}
+
+/**
+ * True when `plan` is a pinned plan the model's advertised routes no longer
+ * include: its capabilities are unknown here, so existing settings are kept
+ * and the server validates them against the pinned route.
+ */
+function unadvertisedPlan(model: ModelInfo | undefined, plan: string | null): boolean {
+  return !!plan && (model?.access_plans?.length ?? 0) > 0 && !modelPlanNames(model).includes(plan);
 }
 
 /** Shown while Ember (the Coordinator) holds an active watch on this conversation. */
@@ -267,7 +291,9 @@ function formatElapsed(seconds: number): string {
  *  ellipsized, `elapsed` never is. */
 interface StatusLabel {
   reason: string;
+  compactReason?: string | undefined;
   elapsed?: string | undefined;
+  elapsedInDetailsOnly?: true;
   modifier?: string | undefined;
 }
 
@@ -275,12 +301,12 @@ function statusLabelText({ reason, elapsed, modifier }: StatusLabel): string {
   return [reason, elapsed, modifier].filter(Boolean).join(' ');
 }
 
-function StatusLabelText({ id, label }: { id?: string; label: StatusLabel }) {
+function StatusLabelText({ id, label, compact = false }: { id?: string; label: StatusLabel; compact?: boolean }) {
   return (
     <span id={id} className="state-text" title={statusLabelText(label)}>
-      <span className="state-text__reason">{label.reason}</span>
-      {label.elapsed && <>{' '}<span className="state-text__elapsed">{label.elapsed}</span></>}
-      {label.modifier && <>{' '}<span className="state-text__modifier">{label.modifier}</span></>}
+      <span className="state-text__reason">{compact ? label.compactReason ?? label.reason : label.reason}</span>
+      {label.elapsed && !(compact && label.elapsedInDetailsOnly) && <>{' '}<span className="state-text__elapsed">{label.elapsed}</span></>}
+      {!compact && label.modifier && <>{' '}<span className="state-text__modifier">{label.modifier}</span></>}
     </span>
   );
 }
@@ -302,6 +328,7 @@ export function StateBar({
   contextWindowUsed,
   modelContextWindow,
   availableModels,
+  accessPlans,
   onRetryNow,
   continuation,
   onUpgradeModel,
@@ -329,6 +356,7 @@ export function StateBar({
   const [stagedModel, setStagedModel] = useState('');
   const [stagedEffort, setStagedEffort] = useState<ModelEffort | null>(null);
   const [stagedServiceTier, setStagedServiceTier] = useState<ServiceTier>('standard');
+  const [stagedAccessPlan, setStagedAccessPlan] = useState<string | null>(null);
   const [pendingModelSelection, setPendingModelSelection] = useState<PendingModelSelection | null>(null);
   const modelMutationPending = pendingModelSelection !== null;
   const [modelMutationError, setModelMutationError] = useState<string | null>(null);
@@ -338,7 +366,7 @@ export function StateBar({
   const reminderItems = reminders ? {
     announcement: <ReminderAnnouncement handle={reminderHandle} />,
     status: <ReminderWakeStatus key={reminders.conversationId} handle={reminderHandle} readOnly={remindersReadOnly} />,
-    glyph: <ReminderWakeGlyph handle={reminderHandle} />,
+    glyph: <ReminderWakeGlyph handle={reminderHandle} iconOnly={conversationExtension !== undefined} />,
     drawer: <ReminderDrawerSection handle={reminderHandle} readOnly={remindersReadOnly} />,
   } : null;
   const [mobileExpanded, setMobileExpanded] = useState(false);
@@ -423,6 +451,7 @@ export function StateBar({
     setStagedModel('');
     setStagedEffort(null);
     setStagedServiceTier('standard');
+    setStagedAccessPlan(null);
     setPendingModelSelection(null);
     setModelMutationError(null);
   }, [conversation?.id]);
@@ -561,6 +590,7 @@ export function StateBar({
 
   let dotClass = "dot";
   let status: StatusLabel = { reason: "" };
+  const phaseStatus = (reason: string): StatusLabel => ({ reason, compactReason: getCompactStateDescription(convState) });
 
   // REQ-WPV-003 / REQ-LRV-001: when a retry has fired this turn, append
   // "(retry K/N after <reason>)" to the base reason.
@@ -586,16 +616,18 @@ export function StateBar({
     return {
       // Working-phase descriptions end in an ellipsis the counter replaces.
       reason: getStateDescription(phase).replace(/\.{3}$/, ""),
+      compactReason: getCompactStateDescription(phase),
       elapsed: elapsedSeconds > 0 ? formatElapsed(elapsedSeconds) : undefined,
       modifier,
     };
   };
   const lastKnownStatus = (
     connectionLabel: string,
+    compactReason: string,
     snap: NonNullable<typeof lastKnownActivityRef.current>,
   ): StatusLabel => {
     const activity = workingStatus(snap.phase, snap.elapsedSecondsAtDisconnect, snap.wasStreaming);
-    return { ...activity, reason: `${connectionLabel} — last: ${activity.reason}` };
+    return { ...activity, reason: `${connectionLabel} — last: ${activity.reason}`, compactReason, elapsedInDetailsOnly: true };
   };
 
   if (!conversation) {
@@ -606,7 +638,7 @@ export function StateBar({
     // state message. The user needs to know the channel is suspect
     // before they trust further detail.
     dotClass += " degraded";
-    status = { reason: "no signal from server for", elapsed: formatElapsed(watchdogSeconds) };
+    status = { reason: "no signal from server for", compactReason: "no signal", elapsed: formatElapsed(watchdogSeconds) };
   } else {
     // Determine dot and text based on connection state first.
     switch (connectionState) {
@@ -629,9 +661,9 @@ export function StateBar({
         dotClass += " reconnecting";
         const snap = lastKnownActivityRef.current;
         if (snap) {
-          status = lastKnownStatus(`reconnecting (${connectionAttempt})`, snap);
+          status = lastKnownStatus(`reconnecting (${connectionAttempt})`, "reconnecting", snap);
         } else {
-          status = { reason: `reconnecting (${connectionAttempt})...` };
+          status = { reason: `reconnecting (${connectionAttempt})...`, compactReason: "reconnecting" };
         }
         break;
       }
@@ -643,7 +675,7 @@ export function StateBar({
         dotClass += " offline";
         const snap = lastKnownActivityRef.current;
         if (snap) {
-          status = lastKnownStatus("offline", snap);
+          status = lastKnownStatus("offline", "offline", snap);
         } else {
           status = { reason: "offline" };
         }
@@ -660,22 +692,22 @@ export function StateBar({
         switch (convState.type) {
           case "idle":
             dotClass += " idle";
-            status = { reason: "ready" };
+            status = phaseStatus("ready");
             break;
           case "terminal":
           case "completed":
           case "handed_off":
           case "creation_cancelled":
             dotClass += " terminal";
-            status = { reason: convState.type === "handed_off"
+            status = phaseStatus(convState.type === "handed_off"
               ? "handed off"
               : convState.type === "creation_cancelled"
                 ? "creation cancelled"
-                : "completed" };
+                : "completed");
             break;
           case 'awaiting_task_approval':
                   dotClass += ' approval';
-            status = { reason: 'awaiting approval' };
+            status = phaseStatus('awaiting approval');
             break;
           case "awaiting_user_response":
             dotClass += " approval";
@@ -683,31 +715,31 @@ export function StateBar({
             // (the llm_requesting label). Both surface in the same
             // StateBar slot; the prose has to make clear who the user
             // is waiting on.
-            status = { reason: "awaiting your reply" };
+            status = phaseStatus("awaiting your reply");
             break;
           case "failed":
             dotClass += " error";
-            status = { reason: "failed" };
+            status = phaseStatus("failed");
             break;
           case "client_decode_error":
             dotClass += " error";
-            status = { reason: "unreadable state" };
+            status = phaseStatus("unreadable state");
             break;
           case "error":
             dotClass += " error";
-            status = { reason: "error" };
+            status = phaseStatus("error");
             break;
           case "recoverable_continuation_failure":
             dotClass += " error";
-            status = { reason: "continuation failed" };
+            status = phaseStatus("continuation failed");
             break;
           case "creation_failed":
             dotClass += " error";
-            status = { reason: "creation failed" };
+            status = phaseStatus("creation failed");
             break;
           case "context_exhausted":
             dotClass += " error";
-            status = { reason: "context full" };
+            status = phaseStatus("context full");
             break;
           case "awaiting_llm":
           case "llm_requesting":
@@ -748,7 +780,7 @@ export function StateBar({
               // taken so long?".
               status = { reason: "streaming", modifier: effectiveRetrySuffix };
             } else if (convState.type === 'server_overload_retrying' && overloadRetrySeconds != null) {
-              status = { reason: "model overloaded — retrying in", elapsed: `${overloadRetrySeconds}s`, modifier: effectiveRetrySuffix };
+              status = { reason: "model overloaded — retrying in", compactReason: "LLM retry in", elapsed: `${overloadRetrySeconds}s`, modifier: effectiveRetrySuffix };
             } else {
               status = workingStatus(convState, phaseElapsedSeconds);
             }
@@ -800,7 +832,14 @@ export function StateBar({
   // and we have models and a callback. Error-state switch lets the user
   // recover from overload/quota by picking another model, then retrying.
   const currentModel = conversation?.model ?? "";
-  const currentModelInfo = availableModels?.find((model) => model.id === currentModel);
+  const currentAccessPlan = conversation?.access_plan ?? null;
+  const currentModelCatalogInfo = availableModels?.find((model) => model.id === currentModel);
+  const currentModelInfo = currentModelCatalogInfo
+    ? resolvePlanRoute(currentModelCatalogInfo, currentAccessPlan)
+    : undefined;
+  const currentPlanUnlisted = currentAccessPlan !== null
+    && currentModelCatalogInfo?.access_plans !== undefined
+    && !modelPlanNames(currentModelCatalogInfo).includes(currentAccessPlan);
   const currentEffortCapabilities = currentModelInfo?.effort_capabilities;
   const persistedEffort = conversation?.effort ?? null;
   const effortIsStale = persistedEffort !== null
@@ -821,12 +860,14 @@ export function StateBar({
     setStagedModel('');
     setStagedEffort(null);
     setStagedServiceTier('standard');
+    setStagedAccessPlan(null);
     setModelMutationError(null);
   }, [canPickModel, modelMutationPending, pickerOpen]);
 
   const modelSelectionBaselineMatchesPersisted = modelSelectionBaseline?.model === currentModel
     && modelSelectionBaseline.effort === persistedEffort
-    && modelSelectionBaseline.serviceTier === currentServiceTier;
+    && modelSelectionBaseline.serviceTier === currentServiceTier
+    && modelSelectionBaseline.accessPlan === currentAccessPlan;
 
   useLayoutEffect(() => {
     if (!pickerOpen || modelMutationPending || modelSelectionBaselineMatchesPersisted) return;
@@ -836,14 +877,21 @@ export function StateBar({
     setStagedModel('');
     setStagedEffort(null);
     setStagedServiceTier('standard');
+    setStagedAccessPlan(null);
     setModelMutationError(null);
   }, [modelMutationPending, modelSelectionBaselineMatchesPersisted, pickerOpen]);
 
   useLayoutEffect(() => {
     if (modelMutationPending || !pickerOpen || pickerConversationId !== conversation?.id || !availableModels?.length) return;
-    const reconciledModel = resolveAvailableModel(availableModels, stagedModel);
-    if (!reconciledModel) return;
+    const reconciledCatalogModel = resolveAvailableModel(availableModels, stagedModel);
+    if (!reconciledCatalogModel) return;
+    const reconciledPlan = stagedAccessPlan && modelPlanNames(reconciledCatalogModel).includes(stagedAccessPlan)
+      ? stagedAccessPlan
+      : initialPlanFor(reconciledCatalogModel, reconciledCatalogModel.id === currentModel ? currentAccessPlan : null);
+    if (reconciledPlan !== stagedAccessPlan) setStagedAccessPlan(reconciledPlan);
+    const reconciledModel = resolvePlanRoute(reconciledCatalogModel, reconciledPlan);
     if (reconciledModel.id !== stagedModel) setStagedModel(reconciledModel.id);
+    if (unadvertisedPlan(reconciledCatalogModel, reconciledPlan)) return;
     if (!effortCompatible(reconciledModel.effort_capabilities, stagedEffort)) setStagedEffort(null);
     if (reconciledModel.service_tier_capabilities !== 'supported' && stagedServiceTier !== 'standard') {
       setStagedServiceTier('standard');
@@ -854,9 +902,12 @@ export function StateBar({
     modelMutationPending,
     pickerConversationId,
     pickerOpen,
+    stagedAccessPlan,
     stagedEffort,
     stagedModel,
     stagedServiceTier,
+    currentModel,
+    currentAccessPlan,
   ]);
 
   const pickerCatalog = pendingModelSelection?.catalog ?? availableModels;
@@ -871,12 +922,23 @@ export function StateBar({
     }
     return recommended.length > 0 ? recommended : pickerCatalog;
   })();
-  const stagedModelInfo = pickerCatalog?.find((model) => model.id === stagedModel);
+  const stagedCatalogModelInfo = pickerCatalog?.find((model) => model.id === stagedModel);
+  const stagedModelInfo = stagedCatalogModelInfo
+    ? resolvePlanRoute(stagedCatalogModelInfo, stagedAccessPlan)
+    : undefined;
+  const advertisedPlanChoices = modelPlanNames(stagedCatalogModelInfo);
+  const stagedPlanChoices = stagedModel === currentModel
+    && currentAccessPlan
+    && !advertisedPlanChoices.includes(currentAccessPlan)
+    ? [currentAccessPlan, ...advertisedPlanChoices]
+    : advertisedPlanChoices;
   const stagedEffortCapabilities = stagedModelInfo?.effort_capabilities;
   const stagedSupportsFastMode = stagedModelInfo?.service_tier_capabilities === 'supported';
   const modelSelectionChanged = stagedModel !== currentModel
     || stagedEffort !== persistedEffort
-    || stagedServiceTier !== currentServiceTier;
+    || stagedServiceTier !== currentServiceTier
+    || (stagedAccessPlan !== null
+      && stagedAccessPlan !== (currentAccessPlan ?? defaultAccessPlan(currentModelCatalogInfo)));
   const currentModelLockReason = onUpgradeModel && availableModels && availableModels.length > 0
     ? modelLockReason(convState)
     : null;
@@ -886,12 +948,17 @@ export function StateBar({
     const initialModel = resolveAvailableModel(availableModels, currentModel);
     if (!initialModel) return;
     setStagedModel(initialModel.id);
-    setStagedEffort(effortCompatible(initialModel.effort_capabilities, persistedEffort) ? persistedEffort : null);
-    setStagedServiceTier(initialModel.service_tier_capabilities === 'supported' ? currentServiceTier : 'standard');
+    const initialPlan = initialPlanFor(initialModel, initialModel.id === currentModel ? currentAccessPlan : null);
+    const initialRoute = resolvePlanRoute(initialModel, initialPlan);
+    setStagedAccessPlan(initialPlan);
+    const keepSettings = unadvertisedPlan(initialModel, initialPlan);
+    setStagedEffort(keepSettings || effortCompatible(initialRoute.effort_capabilities, persistedEffort) ? persistedEffort : null);
+    setStagedServiceTier(keepSettings || initialRoute.service_tier_capabilities === 'supported' ? currentServiceTier : 'standard');
     setModelSelectionBaseline({
       model: currentModel,
       effort: persistedEffort,
       serviceTier: currentServiceTier,
+      accessPlan: currentAccessPlan,
     });
     setModelMutationError(null);
     setPickerOpen(true);
@@ -907,8 +974,19 @@ export function StateBar({
   };
 
   const stageModel = (modelId: string) => {
-    const targetModel = pickerCatalog?.find((model) => model.id === modelId);
+    const targetCatalogModel = pickerCatalog?.find((model) => model.id === modelId);
+    const targetPlan = initialPlanFor(targetCatalogModel, modelId === currentModel ? currentAccessPlan : null);
+    const targetModel = targetCatalogModel ? resolvePlanRoute(targetCatalogModel, targetPlan) : undefined;
     setStagedModel(modelId);
+    setStagedAccessPlan(targetPlan);
+    setStagedEffort((effort) => effortCompatible(targetModel?.effort_capabilities, effort) ? effort : null);
+    setStagedServiceTier((tier) => targetModel?.service_tier_capabilities === 'supported' ? tier : 'standard');
+    setModelMutationError(null);
+  };
+
+  const stagePlan = (plan: string) => {
+    const targetModel = stagedCatalogModelInfo ? resolvePlanRoute(stagedCatalogModelInfo, plan) : undefined;
+    setStagedAccessPlan(plan);
     setStagedEffort((effort) => effortCompatible(targetModel?.effort_capabilities, effort) ? effort : null);
     setStagedServiceTier((tier) => targetModel?.service_tier_capabilities === 'supported' ? tier : 'standard');
     setModelMutationError(null);
@@ -922,8 +1000,11 @@ export function StateBar({
       || modelMutationPending
       || !modelSelectionBaselineMatchesPersisted
     ) return;
-    const submittedEffort = effortCompatible(stagedModelInfo.effort_capabilities, stagedEffort) ? stagedEffort : null;
-    const submittedServiceTier = stagedModelInfo.service_tier_capabilities === 'supported'
+    const keepSettings = unadvertisedPlan(stagedCatalogModelInfo, stagedAccessPlan);
+    const submittedEffort = keepSettings || effortCompatible(stagedModelInfo.effort_capabilities, stagedEffort)
+      ? stagedEffort
+      : null;
+    const submittedServiceTier = keepSettings || stagedModelInfo.service_tier_capabilities === 'supported'
       ? stagedServiceTier
       : 'standard';
     const submittedSelection: PendingModelSelection = {
@@ -931,7 +1012,14 @@ export function StateBar({
       model: stagedModelInfo,
       effort: submittedEffort,
       serviceTier: submittedServiceTier,
+      accessPlan: stagedAccessPlan,
     };
+    const submittedAccessPlan = upgradeAccessPlan(
+      stagedCatalogModelInfo,
+      stagedAccessPlan,
+      currentAccessPlan,
+      stagedModel === currentModel,
+    );
     const submittedConversationId = conversation?.id;
     const operationGeneration = ++modelMutationGenerationRef.current;
     const ownsMutation = () => conversationIdentityRef.current === submittedConversationId
@@ -943,6 +1031,7 @@ export function StateBar({
         submittedSelection.model.id,
         submittedSelection.effort,
         submittedSelection.serviceTier,
+        ...(submittedAccessPlan !== undefined ? [submittedAccessPlan] : []),
       );
       if (ownsMutation()) {
         setPickerOpen(false);
@@ -1074,6 +1163,15 @@ export function StateBar({
             <span>Show all models</span>
           </label>
         </fieldset>
+        <AccessPlanField
+          model={stagedCatalogModelInfo}
+          choices={stagedPlanChoices}
+          plans={accessPlans}
+          value={stagedAccessPlan}
+          current={stagedModel === currentModel ? currentAccessPlan : null}
+          disabled={modelMutationPending}
+          onChange={stagePlan}
+        />
         {stagedEffortCapabilities?.support === 'supported' ? (
           <fieldset className="model-picker-section" disabled={modelMutationPending}>
             <legend>Effort</legend>
@@ -1170,6 +1268,12 @@ export function StateBar({
             {(currentEffortCapabilities?.support !== 'unsupported' || effortIsStale) && (
               <span className="conv-model-effort"> · {currentEffort ? `${effortLabel(currentEffort)}${effortIsStale ? ' (unsupported)' : ''}` : effortTriggerLabel(null, currentEffortCapabilities).replace('Effort: ', '')}</span>
             )}
+            {currentAccessPlan && (
+              <span className={`conv-model-plan${currentPlanUnlisted ? ' conv-model-plan--unlisted' : ''}`}
+                title={currentPlanUnlisted ? `Access plan ${currentAccessPlan} is no longer listed for this model` : undefined}>
+                {' · via '}{currentAccessPlan}{currentPlanUnlisted ? ' (unlisted)' : ''}
+              </span>
+            )}
             {currentServiceTier === 'fast' && <span className="conv-model-effort"> · Fast</span>}
           </span>
           <span className="conv-model-caret" aria-hidden="true">&#9662;</span>
@@ -1180,6 +1284,12 @@ export function StateBar({
             {conversation?.model ?? "default"}
             {(currentEffortCapabilities?.support !== 'unsupported' || effortIsStale) && (
               <span className="conv-model-effort"> · {currentEffort ? `${effortLabel(currentEffort)}${effortIsStale ? ' (unsupported)' : ''}` : effortTriggerLabel(null, currentEffortCapabilities).replace('Effort: ', '')}</span>
+            )}
+            {currentAccessPlan && (
+              <span className={`conv-model-plan${currentPlanUnlisted ? ' conv-model-plan--unlisted' : ''}`}
+                title={currentPlanUnlisted ? `Access plan ${currentAccessPlan} is no longer listed for this model` : undefined}>
+                {' · via '}{currentAccessPlan}{currentPlanUnlisted ? ' (unlisted)' : ''}
+              </span>
             )}
             {currentServiceTier === 'fast' && <span className="conv-model-effort"> · Fast</span>}
           </span>
@@ -1243,7 +1353,7 @@ export function StateBar({
           onClick={!mobileExpanded ? () => setMobileExpanded(true) : undefined}
           onKeyDown={!mobileExpanded ? handleCollapsedKey : undefined}
         >
-          <div className="statebar-mobile-primary">
+          <div className={`statebar-mobile-primary${conversationExtension ? " statebar-mobile-primary--coordinator" : ""}`}>
             {conversation ? (
               <Link
                 to="/"
@@ -1263,15 +1373,17 @@ export function StateBar({
             >
               <span className={dotClass}></span>
               {(!mobileExpanded || conversationExtension) && (
-                <StatusLabelText label={status} />
+                <StatusLabelText label={status} compact />
               )}
             </div>
-            {!mobileExpanded && contextWindowUsed > 0 && (
-              <ContextReadout used={contextWindowUsed} max={maxTokens} />
+            {!mobileExpanded && (
+              <div className="statebar-mobile-metrics">
+                {contextWindowUsed > 0 && <ContextReadout used={contextWindowUsed} max={maxTokens} />}
+                {reminderItems?.glyph}
+              </div>
             )}
-            {!mobileExpanded && reminderItems?.glyph}
             <div className="statebar-mobile-actions">
-              {renderFilesButton()}
+              {!conversationExtension && renderFilesButton()}
               <button
                 ref={detailsToggleRef}
                 type="button"
@@ -1302,6 +1414,14 @@ export function StateBar({
                   </div>
                   {conversationExtension.details}
                 </section>
+              )}
+              {mobileExpanded && conversationExtension && onOpenFiles && (
+                <div className="statebar-mobile-section statebar-mobile-section--launcher">
+                  <button type="button" className="statebar-drawer-launcher" onClick={onOpenFiles}>
+                    <FolderTree size={20} aria-hidden="true" />
+                    <span>Browse project files</span>
+                  </button>
+                </div>
               )}
               {mobileExpanded && conversation && (
                 <>
@@ -1378,13 +1498,13 @@ export function StateBar({
 
               {terminalLauncher && (
                 <section
-                  className="statebar-mobile-section statebar-mobile-section--terminal"
+                  className="statebar-mobile-section statebar-mobile-section--launcher"
                   aria-label="Terminal"
                 >
                   <button
                     ref={terminalLauncher.buttonRef}
                     type="button"
-                    className="statebar-terminal-launcher"
+                    className="statebar-drawer-launcher"
                     onClick={(event) => {
                       event.stopPropagation();
                       terminalLauncher.onOpen();

@@ -1,8 +1,18 @@
 import { AlertCircle } from 'lucide-react';
-import { useRef, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { refreshModels } from '../modelsPoller';
+import type { AccessPlanInfo } from '../api';
 import type { ErrorKind } from '../generated/ErrorKind';
 import type { ErrorPresentation } from '../errorPresentation';
 import { CodexResetAction } from './CodexResetAction';
+import './ErrorBanner.css';
+
+const CodexLoginPanel = lazy(() =>
+  import('./CodexLoginPanel').then((module) => ({ default: module.CodexLoginPanel })),
+);
+const CredentialHelperPanel = lazy(() =>
+  import('./CredentialHelperPanel').then((module) => ({ default: module.CredentialHelperPanel })),
+);
 
 interface ErrorBannerProps {
   message: string;
@@ -14,7 +24,11 @@ interface ErrorBannerProps {
   /** Counts user sends/dismissals on this conversation; any change since this
    * banner mounted means the user already acted, so a redemption must not resume. */
   userActionSeq?: { readonly current: number } | undefined;
+  accessPlan?: { name: string; authKind?: AccessPlanInfo['auth_kind'] | undefined } | undefined;
+  planSwitch?: { plans: readonly string[]; onSwitch: (plan: string) => Promise<void> } | undefined;
 }
+
+const PLAN_SWITCH_ERROR_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>(['auth', 'rate_limit', 'usage_limit_reached']);
 
 /**
  * Parse and humanize an error message from the backend.
@@ -30,6 +44,9 @@ function humanizeError(
   message: string,
   errorKind?: ErrorKind,
 ): { title: string; details: string | null } {
+  if (errorKind === 'auth') {
+    return { title: 'Authentication failed', details: message.replace(/^Authentication failed(?::\s*|$)/, '') };
+  }
   if (errorKind === 'usage_limit_reached') {
     return { title: 'Usage limit reached', details: message };
   }
@@ -131,9 +148,39 @@ function linkify(text: string): ReactNode[] {
   return out;
 }
 
-export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId, userActionSeq }: ErrorBannerProps) {
+export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId, userActionSeq, accessPlan, planSwitch }: ErrorBannerProps) {
   const errorKind = error?.kind;
+  const [switchingPlan, setSwitchingPlan] = useState<string | null>(null);
+  const [signInOpen, setSignInOpen] = useState(false);
+  const signInId = useId();
+  const signInTrigger = useRef<HTMLButtonElement>(null);
+  const signInPanel = useRef<HTMLDivElement>(null);
   const canUserResume = (error?.can_user_resume ?? false) && !!onRetry && !!onDismiss;
+  const showAccessPlan = errorKind !== undefined && PLAN_SWITCH_ERROR_KINDS.has(errorKind);
+  const alternatives = canUserResume && showAccessPlan ? planSwitch?.plans ?? [] : [];
+  const signInKind = canUserResume && errorKind === 'auth' ? accessPlan?.authKind : undefined;
+  const canSignIn = signInKind === 'codex_oauth' || signInKind === 'helper';
+  useEffect(() => {
+    if (canSignIn && signInOpen) signInPanel.current?.focus();
+  }, [canSignIn, signInOpen]);
+  const handlePlanSwitch = async (plan: string) => {
+    if (!planSwitch || switchingPlan) return;
+    actedRef.current = true;
+    setSwitchingPlan(plan);
+    setSignInOpen(false);
+    try {
+      await planSwitch.onSwitch(plan);
+    } catch {
+      // The upgrade path reports its own failure.
+    } finally {
+      setSwitchingPlan(null);
+    }
+  };
+  const closeSignIn = () => {
+    setSignInOpen(false);
+    void refreshModels().catch(() => {});
+    signInTrigger.current?.focus();
+  };
   const actedRef = useRef(false);
   const actionSeqAtMountRef = useRef(userActionSeq?.current ?? 0);
   const handleRetry = () => {
@@ -152,7 +199,17 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
   };
 
   const { title, details } = humanizeError(message, errorKind);
-  const displayTitle = title;
+  const switchButton = (plan: string) => (
+    <button
+      key={plan}
+      type="button"
+      className="error-dismiss-btn error-recovery-btn"
+      onClick={() => void handlePlanSwitch(plan)}
+      disabled={switchingPlan !== null}
+    >
+      {switchingPlan === plan ? `Switching to ${plan}…` : `Switch to ${plan}`}
+    </button>
+  );
 
   return (
     <div className="error-input-area">
@@ -162,7 +219,10 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
           <AlertCircle size={20} />
         </div>
         <div className="error-body-content">
-          <div className="error-body-title">{displayTitle}</div>
+          <div className="error-body-title">{title}</div>
+          {showAccessPlan && accessPlan && (
+            <div className="error-access-plan">Access plan <strong>{accessPlan.name}</strong></div>
+          )}
           {details && <div className="error-body-details">{linkify(details)}</div>}
           {canUserResume && errorKind === 'usage_limit_reached' && (
             <CodexResetAction key={conversationId} surface="error" onRedeemed={resumeAfterRedemption} />
@@ -170,19 +230,54 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
         </div>
       </div>
 
+      {canSignIn && signInOpen && (
+        <div id={signInId} className="error-sign-in" ref={signInPanel} tabIndex={-1} role="region" aria-label={`Sign in for ${accessPlan?.name}`}>
+          <Suspense fallback={<span role="status">Loading sign-in…</span>}>
+            {signInKind === 'codex_oauth' ? (
+              <CodexLoginPanel onDismiss={closeSignIn} />
+            ) : (
+              <CredentialHelperPanel active plan={accessPlan?.name} onDismiss={closeSignIn} />
+            )}
+          </Suspense>
+        </div>
+      )}
       {/* Retry bar — mirrors the input actions bar */}
       <div className="error-action-bar">
         {canUserResume ? (
           <>
-            <button className="error-retry-btn" onClick={handleRetry}>
+            <button className="error-retry-btn" onClick={handleRetry} disabled={switchingPlan !== null}>
               ↺ Retry — sends &ldquo;continue&rdquo;
             </button>
             {/* Dismiss returns the conversation to Idle. Offered only for
                 resumable errors: a non-resumable error is a dead end (no Idle
                 to return to), and the server rejects DismissError for it. */}
-            <button className="error-dismiss-btn" onClick={handleDismiss} title="Dismiss error">
+            <button className="error-dismiss-btn error-dismiss-action" onClick={handleDismiss} disabled={switchingPlan !== null} title="Dismiss error">
               Dismiss
             </button>
+            {(canSignIn || alternatives.length > 0) && (
+              <div className="error-recovery-actions">
+                {canSignIn && (
+                  <button
+                    ref={signInTrigger}
+                    type="button"
+                    className="error-dismiss-btn error-recovery-btn"
+                    aria-expanded={signInOpen}
+                    aria-controls={signInOpen ? signInId : undefined}
+                    onClick={() => setSignInOpen((open) => !open)}
+                    disabled={switchingPlan !== null}
+                  >
+                    {signInKind === 'codex_oauth' ? 'Sign in with Codex' : 'Run sign-in helper'}
+                  </button>
+                )}
+                {alternatives.length === 1 && alternatives.map(switchButton)}
+                {alternatives.length > 1 && (
+                  <details className="error-plan-switch">
+                    <summary className="error-dismiss-btn error-recovery-btn">Switch access plan</summary>
+                    <div className="error-plan-switch__options">{alternatives.map(switchButton)}</div>
+                  </details>
+                )}
+              </div>
+            )}
           </>
         ) : (
           <span className="error-action-hint">

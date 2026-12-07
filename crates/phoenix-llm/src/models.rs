@@ -236,6 +236,19 @@ pub struct ModelInfo {
     pub recommended: bool,
     pub effort_capabilities: EffortCapabilities,
     pub service_tier_capabilities: ServiceTierCapabilities,
+    /// Plan serving the fields above (first routed plan in routing order).
+    pub default_access_plan: String,
+    /// Every routed plan for this model, in routing order.
+    pub access_plans: Vec<ModelAccessRoute>,
+}
+
+/// Route-specific capabilities of one (model, access plan) route.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelAccessRoute {
+    pub plan: String,
+    pub context_window: usize,
+    pub effort_capabilities: EffortCapabilities,
+    pub service_tier_capabilities: ServiceTierCapabilities,
 }
 
 /// Backend route + wire protocol used for a model.
@@ -865,6 +878,24 @@ pub fn all_models() -> Vec<ModelSpec> {
             ]),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
+        ModelSpec {
+            id: "google/gemini-3.8-flash".into(),
+            default_request_name: "google/gemini-3.8-flash".into(),
+            backend: ModelBackend::OpenAIChatCompletions,
+            family: "Google".into(),
+            description: "Gemini 3.8 Flash (fast, low-latency agentic work)".into(),
+            context_window: 1_048_576,
+            max_output_tokens: 65_536,
+            recommended: true,
+            supports_tool_search: false,
+            source: ModelSource::BuiltIn,
+            effort_capabilities: EffortCapabilities::supported_unknown(&[
+                ModelEffort::Low,
+                ModelEffort::Medium,
+                ModelEffort::High,
+            ]),
+            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
+        },
         // OpenAI models
         // Context windows here are the platform-API ceilings. The codex bridge
         // caps every built-in OpenAI Responses model at 272K regardless — that
@@ -932,7 +963,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             default_request_name: "gpt-6.1-sol".into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
-            description: "GPT-6.1 Sol (balanced speed and intelligence, 1.05M context)".into(),
+            description: "GPT-6.1 Sol (balanced speed and intelligence)".into(),
             context_window: 1_050_000,
             max_output_tokens: 128_000,
             recommended: true,
@@ -949,7 +980,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             default_request_name: "gpt-6-sol".into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
-            description: "GPT-6 Sol (workhorse, 1.05M context)".into(),
+            description: "GPT-6 Sol (workhorse)".into(),
             context_window: 1_050_000,
             max_output_tokens: 128_000,
             recommended: true,
@@ -963,7 +994,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             default_request_name: "gpt-6-luna".into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
-            description: "GPT-6 Luna (fast, affordable, 1.05M context)".into(),
+            description: "GPT-6 Luna (fast, affordable)".into(),
             context_window: 1_050_000,
             max_output_tokens: 128_000,
             recommended: true,
@@ -977,7 +1008,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             default_request_name: "gpt-5.6-sol".into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
-            description: "GPT-5.6 Sol (frontier, 1M context)".into(),
+            description: "GPT-5.6 Sol (frontier)".into(),
             context_window: 1_000_000,
             // OpenAI Responses API documented output ceiling across the current catalog.
             max_output_tokens: 128_000,
@@ -992,7 +1023,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             default_request_name: "gpt-5.6-luna".into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
-            description: "GPT-5.6 Luna (frontier, 1M context)".into(),
+            description: "GPT-5.6 Luna (frontier)".into(),
             context_window: 1_000_000,
             // OpenAI Responses API documented output ceiling across the current catalog.
             max_output_tokens: 128_000,
@@ -1007,7 +1038,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             default_request_name: "gpt-5.6-terra".into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
-            description: "GPT-5.6 Terra (frontier, 1M context)".into(),
+            description: "GPT-5.6 Terra (frontier)".into(),
             context_window: 1_000_000,
             // OpenAI Responses API documented output ceiling across the current catalog.
             max_output_tokens: 128_000,

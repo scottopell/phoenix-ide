@@ -60,7 +60,7 @@ impl Fixture {
             scope: "scope-1".into(),
             original,
             retirement: root.join(".retired-wt"),
-            admin_dir,
+            admin_dir: Some(admin_dir),
         };
         Self {
             _tmp: tmp,
@@ -120,7 +120,7 @@ impl WriterProbe for FakeProbe {
 fn blockers(outcome: &CloseOutcome) -> &[Blocker] {
     match outcome {
         CloseOutcome::Blocked { blockers, .. } => blockers,
-        CloseOutcome::Closed => panic!("expected Blocked, got Closed"),
+        CloseOutcome::Closed { .. } => panic!("expected Blocked, got Closed"),
     }
 }
 
@@ -140,10 +140,15 @@ fn clean_detached_worktree_closes_and_removes_registration() {
         &processes,
         &FakeProbe::default(),
     );
-    assert_eq!(outcome, CloseOutcome::Closed);
+    assert_eq!(
+        outcome,
+        CloseOutcome::Closed {
+            deleted_worktrees: 1
+        }
+    );
     assert!(!f.wt().exists());
     assert!(!f.target.retirement.exists());
-    assert!(!f.target.admin_dir.exists());
+    assert!(!f.target.admin_dir.as_ref().unwrap().exists());
     assert!(processes.stopped.get());
     assert!(!run(&f.repo, &["worktree", "list"]).contains("wt"));
 }
@@ -192,14 +197,14 @@ fn blocked_close_has_no_effects_and_lists_every_blocker_and_running_process() {
             running_owned_processes,
             ..
         } => assert_eq!(running_owned_processes.len(), 1),
-        CloseOutcome::Closed => unreachable!(),
+        CloseOutcome::Closed { .. } => unreachable!(),
     }
     assert!(
         !processes.stopped.get(),
         "a blocked Close must not stop processes"
     );
     assert!(f.wt().join("lib.rs").exists());
-    assert!(f.target.admin_dir.exists());
+    assert!(f.target.admin_dir.as_ref().unwrap().exists());
 }
 
 #[test]
@@ -294,7 +299,12 @@ fn removing_build_output_then_closing_again_succeeds() {
         &processes,
         &FakeProbe::default(),
     );
-    assert_eq!(second, CloseOutcome::Closed);
+    assert_eq!(
+        second,
+        CloseOutcome::Closed {
+            deleted_worktrees: 1
+        }
+    );
 }
 
 #[test]
@@ -336,7 +346,9 @@ fn unreachable_detached_commit_blocks_until_a_branch_holds_it() {
             &processes,
             &FakeProbe::default()
         ),
-        CloseOutcome::Closed
+        CloseOutcome::Closed {
+            deleted_worktrees: 1
+        }
     );
 }
 
@@ -429,9 +441,14 @@ fn leftover_retirement_copy_is_picked_up_by_next_close() {
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
-    assert_eq!(outcome, CloseOutcome::Closed);
+    assert_eq!(
+        outcome,
+        CloseOutcome::Closed {
+            deleted_worktrees: 1
+        }
+    );
     assert!(!f.target.retirement.exists());
-    assert!(!f.target.admin_dir.exists());
+    assert!(!f.target.admin_dir.as_ref().unwrap().exists());
 }
 
 #[test]
@@ -443,8 +460,13 @@ fn missing_worktree_with_reachable_head_removes_registration() {
         &FakeProcesses::default(),
         &FakeProbe::default(),
     );
-    assert_eq!(outcome, CloseOutcome::Closed);
-    assert!(!f.target.admin_dir.exists());
+    assert_eq!(
+        outcome,
+        CloseOutcome::Closed {
+            deleted_worktrees: 0
+        }
+    );
+    assert!(!f.target.admin_dir.as_ref().unwrap().exists());
 }
 
 #[test]
@@ -463,7 +485,7 @@ fn missing_worktree_with_unreachable_head_blocks() {
         kinds(&outcome),
         vec![(BlockerKind::UnreachableCommit, head)]
     );
-    assert!(f.target.admin_dir.exists());
+    assert!(f.target.admin_dir.as_ref().unwrap().exists());
 }
 
 #[test]
@@ -494,4 +516,63 @@ fn uninspectable_worktree_is_a_blocker() {
     );
     assert_eq!(kinds(&outcome)[0].0, BlockerKind::InspectionIncomplete);
     assert!(f.wt().exists());
+}
+
+#[test]
+fn missing_worktree_without_registration_closes_with_zero_deleted_worktrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = WorktreeTarget {
+        scope: "scope-1".into(),
+        original: tmp.path().join("gone/.phoenix/worktrees/wt"),
+        retirement: tmp.path().join("gone/.phoenix/worktrees/.wt.closing"),
+        admin_dir: None,
+    };
+    let outcome = close_worktrees(
+        std::slice::from_ref(&target),
+        &FakeProcesses::default(),
+        &FakeProbe::default(),
+    );
+    assert_eq!(
+        outcome,
+        CloseOutcome::Closed {
+            deleted_worktrees: 0
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_worktree_parent_blocks_as_inspection_incomplete() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let locked_parent = tmp.path().join("locked");
+    let original = locked_parent.join("wt");
+    std::fs::create_dir_all(&original).unwrap();
+    std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Skip when running with DAC override (e.g., root inside a container).
+    let dac_override = original.symlink_metadata().is_ok();
+    if !dac_override {
+        let target = WorktreeTarget {
+            scope: "scope-1".into(),
+            original: original.clone(),
+            retirement: locked_parent.join(".wt.closing"),
+            admin_dir: None,
+        };
+        let outcome = close_worktrees(
+            std::slice::from_ref(&target),
+            &FakeProcesses::default(),
+            &FakeProbe::default(),
+        );
+        assert_eq!(
+            kinds(&outcome),
+            vec![(
+                BlockerKind::InspectionIncomplete,
+                original.display().to_string()
+            )]
+        );
+    }
+
+    std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

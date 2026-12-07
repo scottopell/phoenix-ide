@@ -354,6 +354,7 @@ export function TaskApprovalReader({
   );
 
   const noteInputRef = useRef<HTMLTextAreaElement>(null);
+  const annotationBackdropPressed = useRef(false);
   const findButtonRef = useRef<HTMLButtonElement>(null);
   const lineRefs = useRef<Map<number, HTMLElement>>(new Map());
   const blockRefs = useRef<Map<string, HTMLElement>>(new Map());
@@ -402,6 +403,7 @@ export function TaskApprovalReader({
 
   const handleLongPress = useCallback(
     (lineNumber: number, lineContent: string) => {
+      annotationBackdropPressed.current = false;
       setAnnotatingLine({ lineNumber, lineContent });
       setNoteInput('');
     },
@@ -884,7 +886,19 @@ export function TaskApprovalReader({
       {annotatingLine && (
         <div
           className="task-approval-annotation-overlay"
-          onClick={() => setAnnotatingLine(null)}
+          onPointerDown={(event) => {
+            annotationBackdropPressed.current = event.target === event.currentTarget;
+          }}
+          onPointerCancel={() => {
+            annotationBackdropPressed.current = false;
+          }}
+          onClick={(event) => {
+            // Releasing the opening long press can click the new backdrop.
+            if (event.target === event.currentTarget && annotationBackdropPressed.current) {
+              setAnnotatingLine(null);
+            }
+            annotationBackdropPressed.current = false;
+          }}
         >
           <div
             className="task-approval-annotation-dialog"

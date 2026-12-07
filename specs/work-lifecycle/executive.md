@@ -31,7 +31,7 @@ Every Close entry point runs the ADR-300 core (`runtime/close_simple`). The reta
 | Move aside, recheck, delete | Rename, positive-evidence writer check, re-inspect, delete | Implemented (`close_simple::close_worktrees`) |
 | Move back on late blocker | Rename back to original path | Implemented; stopped processes stay stopped and Bash/tmux admission reopens |
 | Retry | Call Close again | Implemented for the Coordinator tool |
-| Missing worktree | Reachable registered HEAD lets Close remove the stale registration | Implemented; registration found from the worktree's `.git` file or `<repo>/.git/worktrees` |
+| Missing worktree | Reachable registered HEAD lets Close remove the stale registration; absent owning repository under `<repo>/.phoenix/worktrees/<name>` lets Close continue; inaccessible paths or still-present uninspectable repos block | Implemented; registration found from the worktree's `.git` file or `<repo>/.git/worktrees` |
 | Close outcome in transcript and to watchers | Success, blocked and already-closed outcomes recorded | Partial: success writes an outcome message and publishes `archived`; blocked and already-closed reach only the caller |
 | Startup | No Close effects | Implemented: the core runs only on request |
 | Installed acceptance | Clean Phoenix-created worktree closed through the live model on an installed build | Not run for the ADR-300 core |

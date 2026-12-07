@@ -8,6 +8,14 @@ struct ConversationView: View {
     let session: ConversationSession
 
     @State private var readCursor = ReadCursor()
+    @State private var showsNotes = false
+    @State private var jump: MarkdownJump?
+    @State private var pendingJump: MarkdownJump?
+    /// Notes whose passages are set apart: in the sheet, and after a jump while the chip
+    /// has focus.
+    @State private var emphasized: Set<Int> = []
+    @State private var composerFocus = false
+    @AccessibilityFocusState private var chipFocused: Bool
 
     var body: some View {
         GeometryReader { proxy in
@@ -16,6 +24,15 @@ struct ConversationView: View {
         }
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showsNotes, onDismiss: notesClosed) {
+            AnnotationSheet(
+                draft: session.draft, isEditable: session.acceptsChatMessage,
+                jump: jumpToPassage, emphasized: $emphasized, close: { showsNotes = false })
+                .presentationDetents([.medium, .large])
+        }
+        .onChange(of: chipFocused) { _, focused in
+            if !focused, !showsNotes { emphasized = [] }
+        }
         .alert(
             "Server error",
             isPresented: Binding(
@@ -52,6 +69,45 @@ struct ConversationView: View {
             }
         }
         .onChange(of: model.connectivity.isOnline) { advanceRead() }
+    }
+
+    private var noteCount: Int {
+        session.draft.annotations.count + (session.draft.submission?.annotations.count ?? 0)
+    }
+
+    /// Brings a note's passage into view and closes the sheet, if the passage is here.
+    private func jumpToPassage(_ anchor: DraftTextAnchor, number: Int) -> Bool {
+        guard session.findsPassage(anchor) else { return false }
+        session.revealPassage(anchor)
+        // Once the sheet has closed: a Show all sheet may have to open for it.
+        pendingJump = MarkdownJump(
+            messageID: anchor.message_id, blockIndex: anchor.block_index,
+            range: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
+        emphasized = [number]
+        showsNotes = false
+        return true
+    }
+
+    /// Focus goes to the chip, or to the composer when no notes are left; the
+    /// transcript is not moved.
+    private func notesClosed() {
+        let jumped = pendingJump != nil
+        if let pendingJump {
+            jump = pendingJump
+            self.pendingJump = nil
+        }
+        if noteCount > 0 {
+            if !jumped { emphasized = [] }
+            DispatchQueue.main.async { chipFocused = true }
+            // Without VoiceOver the chip never holds focus: the passage is set apart
+            // briefly, to show where it is.
+            if jumped, !UIAccessibility.isVoiceOverRunning {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if !showsNotes { emphasized = [] } }
+            }
+        } else {
+            emphasized = []
+            composerFocus = true
+        }
     }
 
     private func screen(availableHeight: CGFloat) -> some View {
@@ -98,9 +154,31 @@ struct ConversationView: View {
                     toolIndex: session.toolUseIndex,
                     streamingText: session.streamingText,
                     streamingRequestId: session.streamingRequestId,
-                    outboxSession: session)
+                    outboxSession: session,
+                    streamStartSequence: session.streamStartSequence,
+                    jump: jump)
+                    .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
+                        if !session.startNote(on: $0) {
+                            AccessibilityNotification.Announcement("Add or discard the open note first").post()
+                        }
+                    } : nil)
+                    .environment(\.markdownAnnotationMarks, session.draft.annotationMarks)
+                    .environment(\.markdownEmphasized, emphasized)
+                    .environment(\.markdownJump, jump)
                 StateDetailView(session: session, availableHeight: availableHeight)
-                ComposerView(session: session, draft: session.draft)
+                if session.acceptsChatMessage, let unfinished = session.draft.unfinishedNote {
+                    NoteDock(draft: session.draft, unfinished: unfinished)
+                }
+                if noteCount > 0 {
+                    HStack {
+                        AnnotationChip(count: noteCount) { showsNotes = true }
+                            .accessibilityFocused($chipFocused)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .background(.bar)
+                }
+                ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
             }
         }
     }
@@ -165,6 +243,11 @@ struct ConversationTranscriptView: View {
     let streamingText: String
     var streamingRequestId: String?
     var outboxSession: ConversationSession?
+    /// While a reply streams: the sequence of its first token.
+    var streamStartSequence: Int64?
+    /// A passage to bring into view: its message's row is brought in here, and the
+    /// passage's text centres it.
+    var jump: MarkdownJump?
 
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -204,6 +287,28 @@ struct ConversationTranscriptView: View {
             bridge.own(animated: animated) { proxy.scrollTo(target == .end ? "bottom" : "streaming", anchor: .bottom) }
         }
 
+        /// The reply's end at the bottom edge. A scroll to the bubble that also corrects
+        /// the lazy stack's estimate of the rows above it lands at the content's end, so
+        /// once that layout is done the offset is set from where the bubble was drawn. Set
+        /// during the layout, the offset is put back by it.
+        func showReplyEnd() {
+            #if DEBUG
+            ConversationTranscriptView.replyEndFollowsForTesting += 1
+            #endif
+            show(.replyEnd)
+            RunLoop.main.perform { [self] in
+                guard let view = bridge.view, let replyEnd, !bridge.isMovedByReader,
+                      scroll.target(withQueue: withQueue) == .replyEnd
+                else { return }
+                let below = bridge.below(contentY: replyEnd)
+                guard abs(below) > 1 else { return }
+                #if DEBUG
+                ConversationTranscriptView.replyEndCorrectionsForTesting += 1
+                #endif
+                bridge.own { view.contentOffset.y += below }
+            }
+        }
+
         /// The transcript's end, by this transcript: the reader follows it from here.
         func showEnd(animated: Bool = false) {
             scroll.apply(.shownEnd)
@@ -215,11 +320,26 @@ struct ConversationTranscriptView: View {
         }
     }
 
+    /// REQ-IOS-028: while a reply streams, a message that arrived after it started,
+    /// which does not end it, is drawn below it, so that nothing is inserted above a
+    /// reader inside it. Once the reply ends, every message is in sequence order.
+    static func rows(
+        _ messages: [Message], streaming: Bool, startedAfter start: Int64?
+    ) -> (above: [Message], below: [Message]) {
+        guard streaming, let start else { return (messages, []) }
+        return (messages.filter { $0.sequence_id <= start }, messages.filter { $0.sequence_id > start })
+    }
+
     private var queuedIds: [String] {
         outboxSession?.outbox.visibleEntries.map(\.localId) ?? []
     }
 
     private static let spacing: CGFloat = 10
+
+    #if DEBUG
+    static var replyEndFollowsForTesting = 0
+    static var replyEndCorrectionsForTesting = 0
+    #endif
     /// The "New messages" control's height with the space below it.
     private static let offerHeight: CGFloat = 52
 
@@ -227,20 +347,22 @@ struct ConversationTranscriptView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Self.spacing) {
-                    ForEach(messages) { message in
+                    let rows = Self.rows(messages, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
+                    ForEach(rows.above) { message in
                         MessageView(message: message, toolIndex: toolIndex)
                             .id(message.message_id)
                     }
                     if !streamingText.isEmpty {
                         StreamingBubble(
                             text: streamingText, requestID: streamingRequestId,
-                            queued: queuedIds.isEmpty ? 0 : queueHeight + Self.spacing,
+                            queued: queuedIds.isEmpty && rows.below.isEmpty ? 0 : queueHeight + Self.spacing,
                             followsReplyEnd: followsReplyEnd,
                             target: { [seen] withQueue in seen.scroll.target(withQueue: withQueue) },
                             // Not under the reader's finger, nor while a flick coasts: where
                             // it ends decides.
                             follow: { [seen] target in
-                                if !seen.bridge.isMovedByReader { seen.show(target) }
+                                guard !seen.bridge.isMovedByReader else { return }
+                                if target == .replyEnd { seen.showReplyEnd() } else { seen.show(target) }
                             },
                             drawn: { [seen] viewport, below, withQueue in
                                 seen.viewport = viewport
@@ -249,9 +371,15 @@ struct ConversationTranscriptView: View {
                             })
                         .id("streaming")
                     }
-                    if let outboxSession, !queuedIds.isEmpty {
+                    // Below the reply: what arrived during it, then what is queued. Measured
+                    // together, as what follows it.
+                    if !rows.below.isEmpty || (outboxSession != nil && !queuedIds.isEmpty) {
                         VStack(alignment: .leading, spacing: Self.spacing) {
-                            OutboxSection(session: outboxSession)
+                            ForEach(rows.below) { message in
+                                MessageView(message: message, toolIndex: toolIndex)
+                                    .id(message.message_id)
+                            }
+                            if let outboxSession, !queuedIds.isEmpty { OutboxSection(session: outboxSession) }
                         }
                         .background(GeometryReader { geometry in
                             Color.clear.onChange(of: geometry.size.height, initial: true) { queueHeight = $1 }
@@ -266,6 +394,7 @@ struct ConversationTranscriptView: View {
             // On the scroll view only: on the reader, it would name the control over it too.
             .accessibilityIdentifier("conversation.transcript")
             .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottom) {
                 if newBelow {
                     Button {
@@ -295,8 +424,13 @@ struct ConversationTranscriptView: View {
                 let newBelow = $newBelow
                 seen.bridge.reader = { [weak seen] event in
                     guard let seen else { return }
+                    let wasFollowing = seen.scroll.mode == .following
                     seen.scroll.apply(event)
-                    if seen.scroll.mode == .following, newBelow.wrappedValue { newBelow.wrappedValue = false }
+                    guard seen.scroll.mode == .following else { return }
+                    if newBelow.wrappedValue { newBelow.wrappedValue = false }
+                    // A gesture that never left the tail: what grew meanwhile is shown at
+                    // once, though the reply may not grow again for a while.
+                    if case .readerLetGo = event, wasFollowing { seen.keepTail() }
                 }
                 seen.bridge.targetBelow = { [weak seen] in seen?.targetBelow ?? 0 }
                 // Rows are laid out again at another width: rotation, or a window that
@@ -317,10 +451,19 @@ struct ConversationTranscriptView: View {
                 guard new > old else { return }
                 arrived(animated: true)
             }
+            // The reader asked for a passage: they read there, and are not followed away.
+            .onChange(of: jump?.token) {
+                guard let jump else { return }
+                seen.scroll.apply(.readerSettled(atTail: false))
+                newBelow = false
+                proxy.scrollTo(jump.messageID, anchor: .center)
+            }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in
                 // Off the screen it keeps the height it was drawn with; empty, it has none.
-                if new.isEmpty { queueHeight = 0 }
+                if new.isEmpty, Self.rows(messages, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence).below.isEmpty {
+                    queueHeight = 0
+                }
                 if let sent = new.last, !old.contains(sent) {
                     newBelow = false
                     seen.showEnd()
@@ -329,6 +472,9 @@ struct ConversationTranscriptView: View {
             // The bubble itself follows what is drawn after this.
             .onChange(of: streamingText.isEmpty) {
                 followsReplyEnd = false
+                // What arrived during the reply is now above it: with nothing queued, there
+                // is nothing below to measure.
+                if queuedIds.isEmpty { queueHeight = 0 }
                 seen.replyEnd = nil
                 seen.withQueue = true
                 arrived(animated: false)
@@ -341,7 +487,26 @@ struct ConversationTranscriptView: View {
         if seen.scroll.mode == .following {
             // Not animated under the reader's finger.
             let animates = animated && !reduceMotion && !seen.bridge.isTracking
-            withAnimation(animates ? .easeOut(duration: 0.2) : nil) { seen.showEnd(animated: animates) }
+            guard !streamingText.isEmpty else {
+                withAnimation(animates ? .easeOut(duration: 0.2) : nil) { seen.showEnd(animated: animates) }
+                return
+            }
+            // During a reply it is drawn below the reply, with what is queued: once it is
+            // measured, what is followed is shown, the reply's end if all that below it is
+            // too tall to be kept in view with it.
+            DispatchQueue.main.async { [seen] in
+                DispatchQueue.main.async {
+                    // A reader who moved meanwhile reads, and is not taken back.
+                    guard seen.scroll.mode == .following, !seen.bridge.isMovedByReader else { return }
+                    if !TranscriptScroll.queueFits(queue: queueHeight, viewport: seen.viewport) {
+                        followsReplyEnd = true
+                        seen.withQueue = false
+                    }
+                    withAnimation(animates ? .easeOut(duration: 0.2) : nil) {
+                        seen.show(seen.withQueue ? .end : .replyEnd, animated: animates)
+                    }
+                }
+            }
         } else {
             newBelow = true
         }
@@ -435,6 +600,7 @@ struct OutboxEntryView: View {
     var body: some View {
         OutboxEntryBody(
             entry: entry,
+            withheldReason: session.withheldReason(for: entry),
             onRetry: { session.retryEntry(entry.localId) },
             onDiscard: { Task { await session.dismissEntry(entry.localId) } })
     }
@@ -442,6 +608,7 @@ struct OutboxEntryView: View {
 
 struct OutboxEntryBody: View {
     let entry: OutboxEntry
+    var withheldReason: String? = nil
     let onRetry: () -> Void
     let onDiscard: () -> Void
 
@@ -482,7 +649,7 @@ struct OutboxEntryBody: View {
         switch entry.status {
         case .pending:
             Label(
-                entry.acceptedByServer ? "Sent — awaiting confirmation" : "Queued — will send",
+                entry.acceptedByServer ? "Sent — awaiting confirmation" : withheldReason ?? "Queued — will send",
                 systemImage: entry.acceptedByServer ? "checkmark.circle" : "clock")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -505,6 +672,19 @@ struct OutboxEntryBody: View {
             }
         case .reconciled, .dismissed:
             EmptyView()
+        }
+    }
+}
+
+extension ComposerDraft {
+    /// The passages to draw as annotated: the draft's annotations and those of its
+    /// unresolved submission.
+    var annotationMarks: [MarkdownAnnotationMark] {
+        (annotations + (submission?.annotations ?? [])).map {
+            MarkdownAnnotationMark(
+                messageID: $0.anchor.message_id, blockIndex: $0.anchor.block_index,
+                range: NSRange(location: $0.anchor.utf16_start, length: $0.anchor.utf16_end - $0.anchor.utf16_start),
+                number: $0.number, note: $0.note, quotation: $0.anchor.quotation)
         }
     }
 }

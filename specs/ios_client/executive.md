@@ -54,11 +54,11 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-002 offline queue | `Outbox` (contract), `ConversationSession.send/drainOutbox` |
 | REQ-IOS-003 idempotent delivery | `Outbox.enqueue` (localId = message_id), `ConversationSession.inFlight` |
 | REQ-IOS-004 auto drain | drain triggers in `ConversationSession` + `ConnectivityMonitor` observers |
-| REQ-IOS-005 SSE + reconnect | `ios_client_lifecycle.allium`, `SSEParser`, `PhoenixEvent`, `ConversationSession.streamLoop` |
+| REQ-IOS-005 SSE + reconnect | `ios_client_lifecycle.allium`, `SSEParser`, `PhoenixEvent`, `ConversationSession.streamLoop`; the list stream: `AppModel.startAggregateEventStream`, `readListStream`, `applyStreamList` (`ForegroundReconnectTests`, `ReconciliationIdentityTests`). Pull to refresh and the close flow still read the list over HTTP besides the stream |
 | REQ-IOS-006 steering visibility | `Outbox.markAccepted(steering:)`, `OutboxEntryView` |
 | REQ-IOS-007 connectivity transparency | `OfflineBanner`, `ConnectionStateBar`, composer send tint |
 | REQ-IOS-008 auth/TLS | `PhoenixAPI` (Bearer), `ServerTrustDelegate` + `CertPinStore` (TOFU pinning), `Keychain` |
-| REQ-IOS-009 creation flow | `NewConversationView`, `ConversationCreation` (ADR-345) |
+| REQ-IOS-009 creation flow | `NewConversationView`, `ConversationCreation` (ADR-345), `NewChatDraft` (the form's draft per server; `NewChatDraftTests`) |
 | REQ-IOS-010 rendering | Block Markdown and sub-range selection not started (`tasks/04008-p1-ready--ios-vnext-markdown-rendering.md`); otherwise `MessageViews.swift` (generic fallback), `ToolViews.swift` (dispatch + native bash/think renderers), `ConversationSession.toolUseIndex` (result join) |
 | REQ-IOS-011 typed state | `ConversationState.swift` (decode + fallback, tested), `StateViews.swift` (rendering, `BoundedStateCard`), `StateDetail.swift` (the one value shown, tested) |
 | REQ-IOS-012 action policy | `ConversationAction.swift` (policy axis), `ConversationSession.perform`, `AppModel.archive` |
@@ -72,9 +72,9 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-020 prose reader | Deferred (ADR-309); `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 | REQ-IOS-021 prose comments | Lifecycle specified in `ios_prose_feedback.allium`; deferred (ADR-309), `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
 | REQ-IOS-024 compact rows | `ConversationRow`, `PrBadge`, `ConversationListState` (shape, color and words; tested) |
-| REQ-IOS-025 message annotations | Not started (`tasks/42005-p1-blocked--ios-message-annotations.md`) |
-| REQ-IOS-026 durable draft | Partial: text and images per transcript row are kept across navigation, backgrounding and relaunch (`Store/DraftStore.swift`, `ComposerView`; `DraftStoreTests`). Not yet: recorded submission and relaunch recovery, server relations and read-only blocks, removal on deletion and sign-out (`tasks/42003-p1-ready--ios-durable-composer-draft.md`, leaves b to d). Lifecycle: `ios_draft.allium` |
-| REQ-IOS-028 tail follow | `TranscriptScroll` (follow mode, table tested), `TranscriptScrollBridge` (reader moves, decided where a gesture ends), `ConversationTranscriptView` and `StreamingBubble` (latch, ADR-351); hosted `TranscriptFollowTests`, real swipes in `testASwipeBackToTheTailFollowsAgain`. Arrivals while reading: "New messages" control in `ConversationTranscriptView`; hosted `testAMessageThatArrivesLeavesAReaderInPlace`, real gestures in `testAMessageThatArrivesWhileReadingIsOffered` and, with the fixture's timer, `testWhatArrivesByItselfIsFollowedOrOffered`. The announcement and reduced motion are not covered by a test. Known gap: a message that does not end the reply (steering, or a message from another device) is drawn above the streaming reply, and a reader inside the reply can be moved down by that row (`tasks/42014`; `testASteerAboveTheReplyLeavesTheReaderInPlace` expects the failure). |
+| REQ-IOS-025 message annotations | Implemented, device checks pending: notes in the draft with stable numbers, the web's message format (`AnnotationFormat`, checked against `ios/PhoenixMobile/Tests/Fixtures/annotation-format-vectors.json` with the web test), Add note in the edit menu and as an accessibility action on finalized agent text, the note dock above the composer (`NoteDock`), and annotated passages highlighted with their numbers after them, spoken with their notes (`MarkdownAnnotationBadge`), and the chip and sheet to open, edit, jump to and remove them (`AnnotationSheet`; `DraftAnnotationTests`, `MarkdownAddNoteTests`, fixture UI tests). Not yet: the physical-device checks listed in `tasks/42005-p1-done--ios-message-annotations.md` |
+| REQ-IOS-026 durable draft | Partial: text and images per transcript row are kept across navigation, backgrounding and relaunch (`Store/DraftStore.swift`, `ComposerView`; `DraftStoreTests`). A send records a submission before the queue entry is written and clears it only after; delivery waits for the clear, and a relaunch finishes or returns an interrupted send (`ConversationSession.sendDraft`; `DraftSubmissionTests`). An entry made from a recorded submission carries a stored mark until the server accepts it, and waits while its draft cannot be read. Not yet: server relations and read-only blocks, removal on deletion and sign-out (`tasks/42003-p1-ready--ios-durable-composer-draft.md`, leaves c and d). Lifecycle: `ios_draft.allium` |
+| REQ-IOS-028 tail follow | `TranscriptScroll` (follow mode, table tested), `TranscriptScrollBridge` (reader moves, decided where a gesture ends), `ConversationTranscriptView` and `StreamingBubble` (latch, ADR-351); hosted `TranscriptFollowTests`, real swipes in `testASwipeBackToTheTailFollowsAgain`. Arrivals while reading: "New messages" control in `ConversationTranscriptView`; hosted `testAMessageThatArrivesLeavesAReaderInPlace`, real gestures in `testAMessageThatArrivesWhileReadingIsOffered` and, with the fixture's timer, `testWhatArrivesByItselfIsFollowedOrOffered`. The announcement and reduced motion are not covered by a test. A message that arrives during a reply without ending it is drawn below the streaming reply until the reply ends, then in sequence order (`ConversationSession.streamStartSequence`, `ConversationTranscriptView.rows`; `ConversationSessionReducerTests`, strict `testASteerAboveTheReplyLeavesTheReaderInPlace`, `testAMessageThatArrivesDuringAReplyIsBelowItUntilItEnds`). Growth of a reply above a reader inside a tall queue still moves them (`tasks/42014`). |
 
 ## Planned iOS vNext Program
 
@@ -90,11 +90,11 @@ do not block that migration.
 | ProductConversation migration | List, cache and navigation identity shipped; open-conversation composition is in an open pull request | `tasks/04004-p1-in-progress--ios-vnext-productconversation-migration.md` |
 | Deterministic rendering fixture harness | Complete | `tasks/04005-p1-done--ios-vnext-rendering-fixture-harness.md` |
 | Conversation status and actions | Blocked by ProductConversation migration | `tasks/04006-p2-blocked--ios-vnext-conversation-status-actions.md` |
-| Tool-output rendering | Blocked by message annotations | `tasks/04007-p2-blocked--ios-vnext-tool-output-rendering.md` |
+| Tool-output rendering | Ready | `tasks/04007-p2-ready--ios-vnext-tool-output-rendering.md` |
 | Durable composer draft | Ready | `tasks/42003-p1-ready--ios-durable-composer-draft.md` |
 | Status indicator and state row | Complete; glanceability, VoiceOver, the real keyboard and iOS 17 unverified | `tasks/42004-p1-done--ios-status-indicator-and-state-row.md` |
-| Message annotations | Blocked by durable draft and Markdown rendering | `tasks/42005-p1-blocked--ios-message-annotations.md` |
-| Polish | Blocked by message annotations | `tasks/42006-p2-blocked--ios-companion-polish.md` |
+| Message annotations | Complete; physical device checks pending | `tasks/42005-p1-done--ios-message-annotations.md` |
+| Polish | Ready | `tasks/42006-p2-ready--ios-companion-polish.md` |
 | Markdown rendering | Finished agent text renders natively (`MarkdownView.swift`, `SelectableTextBlock.swift`); tables included (`MarkdownTableView.swift`), disclosures open and close, streaming text uses the same views (`MarkdownStream.swift`) | `tasks/04008-p1-ready--ios-vnext-markdown-rendering.md` |
 | Grounding and file browsing | Deferred (ADR-309) | `tasks/04009-p3-blocked--ios-vnext-grounding-files.md` |
 | Prose reader and comments | Deferred (ADR-309) | `tasks/04010-p3-blocked--ios-vnext-prose-reader-comments.md` |
@@ -131,8 +131,6 @@ migration.
 - Grounding/file browsing and the prose reader/commenting interface
   (`REQ-IOS-019` through `REQ-IOS-021`) are not implemented in the native
   client and are deferred by ADR-309.
-- `Outbox.enqueue` returns an entry when its disk write fails, so the composer
-  clears although the message is in memory only (deviation from REQ-IOS-026).
 - The `recoverable_inconsistency` trigger is time-based rather than
   causally proven (deviation recorded in REQ-IOS-002).
 

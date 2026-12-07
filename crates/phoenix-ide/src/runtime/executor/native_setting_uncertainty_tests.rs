@@ -167,7 +167,13 @@ async fn uncertain_registered_setting_closes_authority_and_stops_https_superviso
         },
     );
     let mut runtime = ConversationRuntime::new(
-        ConvContext::coordinator(&source, "test-model", 100_000, 8_192),
+        ConvContext::coordinator(
+            &source,
+            "test-model",
+            100_000,
+            8_192,
+            Some("anthropic".into()),
+        ),
         state,
         storage,
         llm.clone(),

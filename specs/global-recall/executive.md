@@ -171,10 +171,12 @@ Rust regressions for identity-less entry/re-entry, restored state, historical en
 
 Source implementation introduces an instance-owned singleton scope, explicit `coordinator_home` environment, migration 127, startup reconciliation, cleanup fences, explicit scoped resolver support and desktop/mobile home browsing. Home is `<resolved data_dir>/coordinator/`; the ordinary ProductConversation scope relation remains separate. No Git repository is initialized. Notes are historical data, not automatically read by compaction. Suggested `notes.md` and `evidence/` pointers do not imply those files exist.
 
+Ember’s Coordinator-only home context keeps the fixed breadcrumb for `<home>/AGENTS.md`. Live Coordinator turns load that single optional file on supported Unix platforms, at most 8 KiB of regular UTF-8, as subordinate workflow guidance in the system prompt. Missing or rejected files leave the breadcrumb in place. The snapshot is reused across the turn and refreshed on the next admitted turn, restart, or Continue; Authority and home metadata stay live. Like ordinary repository guidance, the playbook consumes context under existing estimates and reserves; provider counting remains best-effort. The prompt inspector and compaction/shortening generation omit the file. Successor capacity previews use current ordinary overhead without freezing the live snapshot. Explicit scoped Bash inspection still produces ordinary tool output that may be retained in the transcript. Neither path grants authority.
+
 | Requirement | Verification status | Evidence surface |
 |---|---|---|
 | REQ-GR-016 | Implemented; hosted qualification passed | DB/startup/continuation and prior-schema preservation/rollback tests; exact source `97f39d517` passed the hosted Rust lane. |
-| REQ-GR-017 | Implemented; hosted qualification passed | Real scoped Bash discovers its ID from system context, writes/reads files, continues/restarts and rediscovers; desktop/mobile grounding source and focused UI regressions; shared SVG/path containment regressions. |
+| REQ-GR-017 | Implemented; focused live-request and filesystem fixtures for the playbook | Real scoped Bash discovers its ID from system context, writes/reads files, continues/restarts and rediscovers; desktop/mobile grounding and shared containment regressions. Playbook fixtures cover bounded reads, role separation, a route without provider counting, live-turn replacement and accepted Continue openings. |
 | REQ-GR-018 | Documented operational contract | No automatic pruning/import; manual offline paired backup and deliberate owner file cleanup; ordinary Close/Delete independence exercised in isolated E2E. |
 
 ### Backup, export and cleanup

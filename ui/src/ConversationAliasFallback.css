@@ -8,13 +8,21 @@
 
 .conversation-alias-fallback__status {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding: .5rem 1rem;
-  color: var(--text-muted);
+  gap: 8px;
+  padding: 6px 12px;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
   border-bottom: 1px solid var(--border-color);
   }
+
+.conversation-alias-fallback__status .btn-secondary {
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+}
 
 /* Only the desktop layout gives this page a height to fill. */
 @media (width <= 1024px) {
