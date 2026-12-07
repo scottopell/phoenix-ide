@@ -16,8 +16,12 @@ EVIDENCE_DIR must be empty (or absent). Run as the runner user, not root.
 The pinned qcow2 cloud image must boot with qemu64 and include cloud-init,
 Python 3, systemd, and virtio block drivers; a v3-only guest will not boot.
 IMAGE_URL and IMAGE_SHA256 may instead be supplied in the environment.
+Optional PHOENIX_BASELINE_CANDIDATE_DIR admits a build_baseline_candidate.sh
+artifact directory for migrate-only validation after the expected rc38 SIGILL.
+That mode also requires INPUT_DIR/manifest.json from rehearse.py guest export.
+Only reduced metadata and allowlisted files enter the networkless guest.
 This is a destructive-capability guest probe, admitted only on GitHub-hosted
-Ubuntu 26 x86_64 runners with KVM; it never falls back to software emulation.
+Ubuntu 24 or 26 x86_64 runners with KVM; it never falls back to software emulation.
 EOF
   exit 2
 }
@@ -47,7 +51,7 @@ image_sha256=${image_sha256,,}
 [[ -r /etc/os-release ]] || { echo 'refusing: missing runner OS identity' >&2; exit 1; }
 # shellcheck disable=SC1091
 . /etc/os-release
-[[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 26.* ]] || { echo "refusing: expected Ubuntu 26, found ${PRETTY_NAME:-unknown}" >&2; exit 1; }
+[[ "${ID:-}" == ubuntu && ( "${VERSION_ID:-}" == 24.* || "${VERSION_ID:-}" == 26.* ) ]] || { echo "refusing: expected Ubuntu 24 or 26, found ${PRETTY_NAME:-unknown}" >&2; exit 1; }
 [[ "$(uname -m)" == x86_64 ]] || { echo 'refusing: runner must be x86_64' >&2; exit 1; }
 cpus=$(getconf _NPROCESSORS_ONLN)
 mem_kib=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
@@ -156,6 +160,23 @@ fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc  phoenix_ide_rc
 PINS
 (cd "$tmp" && sha256sum --check binaries.sha256) >"$evidence_dir/binary-pin-check.txt"
 (cd "$tmp" && sha256sum phoenix_ide_old phoenix_ide_rc38 schema65.sqlite) >"$tmp/payload.sha256"
+candidate_dir=${PHOENIX_BASELINE_CANDIDATE_DIR:-}
+candidate_payload=()
+if [[ -n "$candidate_dir" ]]; then
+  candidate_dir=$(cd -- "$candidate_dir" && pwd -P)
+  script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  python3 "$script_dir/guest_candidate_validate.py" prepare "$candidate_dir" "$input_dir" "$tmp/candidate-metadata.json"
+  install -m 700 "$candidate_dir/phoenix_ide-x86_64-unknown-linux-musl" "$tmp/phoenix_ide-x86_64-unknown-linux-musl"
+  for name in guest_candidate_validate.py fixture65.py fixture65_close.py; do
+    install -m 600 "$script_dir/$name" "$tmp/$name"
+  done
+  candidate_payload=("$tmp/phoenix_ide-x86_64-unknown-linux-musl" "$tmp/candidate-metadata.json"
+    "$tmp/guest_candidate_validate.py" "$tmp/fixture65.py" "$tmp/fixture65_close.py")
+  (cd "$tmp" && sha256sum phoenix_ide-x86_64-unknown-linux-musl candidate-metadata.json guest_candidate_validate.py fixture65.py fixture65_close.py) >>"$tmp/payload.sha256"
+  cp "$candidate_dir/manifest.json" "$evidence_dir/candidate-build-manifest.json"
+  cp "$input_dir/manifest.json" "$evidence_dir/guest-input-manifest.json"
+  cp "$tmp/candidate-metadata.json" "$evidence_dir/candidate-metadata.json"
+fi
 cp "$tmp/payload.sha256" "$evidence_dir/payload.sha256"
 image="$tmp/ubuntu.img"
 curl --fail --location --silent --show-error --max-time 300 --proto-redir '=https' --proto '=https' --tlsv1.2 "$image_url" -o "$image"
@@ -216,6 +237,7 @@ result = subprocess.run(["/mnt/phoenix_ide_rc38", "--migrate-only"], check=False
 code = result.returncode
 print("migration_exit=" + str(128 - code if code < 0 else code), flush=True)
 if code == -signal.SIGILL:
+    open("/run/phoenix-probe/expected-sigill", "w").close()
     print("migration_signal=SIGILL", flush=True)
     print("EXPECTED_CPU_REPRO=SIGILL_132", flush=True)
 elif code == 0:
@@ -223,6 +245,20 @@ elif code == 0:
 else:
     print("CPU_REPRO=OTHER_EXIT_" + str(code), flush=True)
 MIGRATE
+if [[ -f /mnt/candidate-metadata.json ]]; then
+  [[ -f /run/phoenix-probe/expected-sigill ]] || { echo 'guest_failure=candidate_requires_rc38_sigill'; exit 97; }
+  mkdir -p /run/phoenix-candidate/{home/.config,home/.local/share,data,state,tmp}
+  cp /mnt/schema65.sqlite /run/phoenix-candidate/schema65.sqlite || { echo 'guest_failure=candidate_db_copy'; exit 97; }
+  cd /run/phoenix-candidate/home || exit 97
+  echo '===== baseline candidate --migrate-only (fresh schema65 copy) ====='
+  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C HOME=/run/phoenix-candidate/home \
+    XDG_CONFIG_HOME=/run/phoenix-candidate/home/.config XDG_DATA_HOME=/run/phoenix-candidate/home/.local/share \
+    PHOENIX_STATE_DIR=/run/phoenix-candidate/state PHOENIX_DATA_DIR=/run/phoenix-candidate/data \
+    PHOENIX_DB_PATH=/run/phoenix-candidate/schema65.sqlite PHOENIX_TMP_DIR=/run/phoenix-candidate/tmp \
+    python3 /mnt/guest_candidate_validate.py guest /mnt/candidate-metadata.json /run/phoenix-candidate/schema65.sqlite || {
+      echo 'guest_failure=candidate_validation'; exit 98;
+    }
+fi
 printf '===== END PHOENIX CPU PROBE =====\n'
 sync
 systemctl poweroff
@@ -242,18 +278,23 @@ local-hostname: phoenix-kvm-cpu-probe
 META
 cloud-localds "$tmp/nocloud.iso" "$tmp/user-data" "$tmp/meta-data"
 genisoimage -quiet -volid PHOENIX_PAYLOAD -joliet -rock -o "$tmp/payload.iso" \
-  "$tmp/guest-probe.sh" "$tmp/phoenix_ide_old" "$tmp/phoenix_ide_rc38" "$tmp/schema65.sqlite" "$tmp/payload.sha256"
+  "$tmp/guest-probe.sh" "$tmp/phoenix_ide_old" "$tmp/phoenix_ide_rc38" "$tmp/schema65.sqlite" "$tmp/payload.sha256" "${candidate_payload[@]}"
 
 serial_log="$evidence_dir/kvm-cpu-probe-serial.log"
 metadata="$evidence_dir/kvm-cpu-probe-metadata.txt"
+probe_kind=expected_rc38_cpu_repro_only
+[[ -z "$candidate_dir" ]] || probe_kind=expected_rc38_cpu_repro_and_baseline_migrate_only
 {
   printf 'image_url=%s\nimage_sha256=%s\n' "$image_url" "$image_sha256"
   printf 'probe_script_sha256=%s\n' "$(sha256sum -- "${BASH_SOURCE[0]}" | cut -d ' ' -f1)"
   printf 'old_version=0.12.0\nold_git_sha=1055d42c5c28e146676c789e6ddc8fb6486ecba9\nrc38_version=0.13.2-rc.38\nrc38_git_sha=0518de34141f3e7184c96f896b36eca8670a3eab\n'
   printf 'runner_os=%s\nrunner_arch=%s\ncpus=%s\nmem_available_kib=%s\nfree_kib=%s\nkvm_api=%s\n' "${PRETTY_NAME:-unknown}" "$(uname -m)" "$cpus" "$mem_kib" "$free_kib" "$kvm_api"
-  printf 'probe_kind=expected_rc38_cpu_repro_only\nqualification_pass=false\nasset=phoenix_ide-x86_64-unknown-linux-musl\npayload_manifest=payload.sha256\ninput_manifest=inputs.sha256\nserial_normalization=strip_trailing_CR\n'
+  printf 'probe_kind=%s\nqualification_pass=false\nasset=phoenix_ide-x86_64-unknown-linux-musl\npayload_manifest=payload.sha256\ninput_manifest=inputs.sha256\nserial_normalization=strip_trailing_CR\n' "$probe_kind"
   printf 'guest_cpu=qemu64\nguest_vcpus=2\nguest_memory=2G\nnetwork=none\nshared_filesystem=none\n'
 } >"$metadata"
+if [[ -n "$candidate_dir" ]]; then
+  printf 'candidate_probe=masked_qemu64_migrate_only\ncandidate_metadata=candidate-metadata.json\nserver_startup_tested=false\n' >>"$metadata"
+fi
 : >"$serial_log"
 (cd "$tmp" && sha256sum ubuntu.img nocloud.iso payload.iso guest-probe.sh) >"$evidence_dir/inputs.sha256"
 cp "$tmp/binaries.sha256" "$evidence_dir/binaries.sha256"
@@ -287,6 +328,15 @@ for marker in 'PAYLOAD_HASHES=VERIFIED' 'IDENTITY_VERIFIED=phoenix_ide_old' 'IDE
 done
 if grep -Eq 'guest_failure=|CPU_REPRO=NOT_OBSERVED|CPU_REPRO=OTHER_EXIT_' "$serial_log"; then
   echo 'refusing: guest reported failure or unexpected migration result' >&2; exit 1
+fi
+if [[ -n "$candidate_dir" ]]; then
+  for marker in 'candidate_migration_exit=0' 'BASELINE_CANDIDATE_MIGRATION=VERIFIED'; do
+    grep -Fxq "$marker" "$serial_log" || { echo "refusing: missing candidate evidence: $marker" >&2; exit 1; }
+  done
+  grep '^CANDIDATE_IDENTITY=' "$serial_log" >"$evidence_dir/candidate-identity.txt"
+  grep '^CANDIDATE_SHA256=' "$serial_log" >"$evidence_dir/candidate-sha256.txt"
+  grep '^CANDIDATE_SEMANTIC_REPORT=' "$serial_log" >"$evidence_dir/candidate-semantic-report.txt"
+  echo 'Candidate migrate-only validation complete; no server startup or protected lifecycle/reboot was tested.'
 fi
 printf 'Evidence: %s\n' "$serial_log"
 cat "$metadata"
