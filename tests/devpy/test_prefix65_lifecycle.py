@@ -115,6 +115,103 @@ class BoundaryWrapperTests(unittest.TestCase):
             target.operation('manifest')
 
 
+class PostmarkerFaultTests(unittest.TestCase):
+    """Exercise fail-closed fault selection only; no guest lifecycle is simulated."""
+    def test_fault_cases_are_separate_and_postmarker_only(self):
+        self.assertEqual(qa.POSTMARKER_FAULTS, {
+            'postmarker-helper-tamper': 'helper',
+            'postmarker-config-tamper': 'config',
+            'postmarker-lsof-unavailable': 'lsof',
+        })
+        self.assertTrue(set(qa.POSTMARKER_FAULTS).issubset(qa.CASES))
+        self.assertEqual(qa.CASES[:3], ('cutover', 'premarker', 'postmarker'))
+
+    def test_fault_injection_changes_only_the_selected_retained_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper_copy = root / 'retained-helper.py'
+            environment = root / 'phoenix.env'
+            binary = root / 'phoenix'
+            helper_copy.write_bytes(b'retained helper')
+            environment.write_bytes(b'PHOENIX_TLS=off\\n')
+            binary.write_bytes(b'candidate')
+            manifest = SimpleNamespace(
+                controller_helper=SimpleNamespace(path=str(helper_copy), sha256=qa.sha256(helper_copy)),
+                targets=SimpleNamespace(environment=str(environment), binary=str(binary)))
+            helper = SimpleNamespace()
+            state = {'case': 'postmarker-helper-tamper'}
+            before_env, before_binary = environment.read_bytes(), binary.read_bytes()
+            changed = qa.inject_postmarker_fault(helper, state, manifest)
+            self.assertEqual(changed['kind'], 'helper')
+            self.assertNotEqual(changed['before_sha256'], changed['after_sha256'])
+            self.assertEqual(environment.read_bytes(), before_env)
+            self.assertEqual(binary.read_bytes(), before_binary)
+
+            state['case'] = 'postmarker-config-tamper'
+            before_helper, before_binary = helper_copy.read_bytes(), binary.read_bytes()
+            changed = qa.inject_postmarker_fault(helper, state, manifest)
+            self.assertEqual(changed['kind'], 'config')
+            self.assertNotEqual(changed['before_sha256'], changed['after_sha256'])
+            self.assertEqual(helper_copy.read_bytes(), before_helper)
+            self.assertEqual(binary.read_bytes(), before_binary)
+
+    def test_unusable_actual_resolved_lsof_isolated_to_its_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'real-resolved-lsof'
+            executable.write_bytes(b'lsof executable')
+            executable.chmod(0o750)
+            manifest = SimpleNamespace()
+            state = {'case': 'postmarker-lsof-unavailable'}
+            with mock.patch.object(qa.shutil, 'which', side_effect=[str(executable), None]):
+                changed = qa.inject_postmarker_fault(SimpleNamespace(), state, manifest)
+            self.assertEqual(changed['path'], str(executable.resolve()))
+            self.assertEqual(changed['before_mode'], 0o750)
+            self.assertEqual(changed['after_mode'], 0o640)
+            self.assertEqual(changed['before_sha256'], changed['after_sha256'])
+            self.assertEqual(executable.read_bytes(), b'lsof executable')
+            self.assertFalse(executable.stat().st_mode & 0o111)
+
+    def test_retained_recovery_inputs_reject_every_missing_mandatory_file(self):
+        names = ('migration_started', 'source.sqlite', 'source-proof.json',
+                 'rehearsal.sqlite', 'rehearsal-proof.json')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = SimpleNamespace(candidate=SimpleNamespace(binary=SimpleNamespace(path=str(root / 'candidate'))))
+            for name in names:
+                (root / name).write_text(name)
+            self.assertEqual(set(qa.retained_recovery_inputs(None, manifest)), set(names))
+            for name in names:
+                with self.subTest(name=name):
+                    (root / name).unlink()
+                    with self.assertRaises(FileNotFoundError):
+                        qa.retained_recovery_inputs(None, manifest)
+                    (root / name).write_text(name)
+
+    def test_chmod_fault_reaches_real_unavailable_dependency_diagnostic(self):
+        helper = load('prefix65_real_dependency_probe_test', HELPER)
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'lsof'
+            executable.write_text('not executed')
+            executable.chmod(0o755)
+            with mock.patch.dict('os.environ', {'PATH': directory}):
+                qa.inject_postmarker_fault(helper, {'case': 'postmarker-lsof-unavailable'}, None)
+                with self.assertRaisesRegex(helper.ValidationError, 'required lsof executable is unavailable') as caught:
+                    helper.preflight_executable('lsof', '-v', expected='lsof')
+                qa.require_refusal_diagnostic('lsof', str(caught.exception))
+
+    def test_each_recovery_refusal_requires_its_exact_fault_diagnostic(self):
+        diagnostics = {
+            'helper': 'controller helper checksum mismatch',
+            'config': 'protected installed configuration drift',
+            'lsof': 'required lsof executable is unavailable',
+        }
+        for kind, diagnostic in diagnostics.items():
+            with self.subTest(kind=kind):
+                qa.require_refusal_diagnostic(kind, diagnostic)
+                with self.assertRaisesRegex(RuntimeError, 'diagnostic mismatch'):
+                    qa.require_refusal_diagnostic(kind, 'some other current_forward_failed reason')
+
+
 class RecoveryGateTests(unittest.TestCase):
     def setUp(self):
         self.helper = load('prefix65_recovery_gate_test', HELPER)

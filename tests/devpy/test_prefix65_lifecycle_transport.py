@@ -46,9 +46,10 @@ class LifecycleTransportTests(unittest.TestCase):
         self.assertIn("fcntl.ioctl(fd, 0xAE00, 0)", self.source)
         self.assertIn('free_kib >= 10 * 1024 * 1024', self.source)
 
-    def test_three_sequential_fresh_guests_are_networkless_and_rebootable(self):
-        self.assertIn('for case_name in cutover premarker postmarker; do', self.source)
-        loop = self.source.split('for case_name in cutover premarker postmarker; do', 1)[1]
+    def test_six_sequential_fresh_guests_are_networkless_and_rebootable(self):
+        cases = 'cutover premarker postmarker postmarker-helper-tamper postmarker-config-tamper postmarker-lsof-unavailable'
+        self.assertIn(f'for case_name in {cases}; do', self.source)
+        loop = self.source.split(f'for case_name in {cases}; do', 1)[1]
         self.assertLess(loop.index('qemu-img create'), loop.index('qemu-system-x86_64 -machine'))
         self.assertLess(loop.index('wait "$qemu_pid"'), loop.index('rm -f "$tmp/overlay.qcow2"'))
         self.assertNotIn('-no-reboot', self.source)
@@ -127,15 +128,48 @@ class LifecycleTransportTests(unittest.TestCase):
         self.assertNotIn('build_baseline_candidate.sh', self.workflow)
         self.assertIn('PHOENIX_PREFIX65_GUEST_INPUT', self.workflow)
         self.assertIn('if: always()', self.workflow)
-        lifecycle_step = self.workflow.split('- name: Three sequential', 1)[1].split('- name: Retain', 1)[0]
+        lifecycle_step = self.workflow.split('- name: Six sequential', 1)[1].split('- name: Retain', 1)[0]
+        self.assertIn('timeout-minutes: 140', self.workflow)
+        self.assertIn('20-minute hard limit', self.workflow)
         self.assertNotIn('GH_TOKEN', lifecycle_step)
 
-    def run_receipt(self, case='cutover', result='0', mutate=None, extra=''):
+    def run_receipt(self, case='cutover', result='0', mutate=None, extra='', refusal_mutation=None):
         blocks = re.findall(r"<<'PY'\n(.*?)\nPY(?:\n|$)", self.source, re.S)
         parser = blocks[-1]
+        fault_kinds = {
+            'postmarker-helper-tamper': 'helper',
+            'postmarker-config-tamper': 'config',
+            'postmarker-lsof-unavailable': 'lsof',
+        }
         report = dict(phase='passed', case=case, controller_commit='c' * 40,
-                      initial_boot_id='first', final_boot_id='first' if case == 'cutover' else 'second',
-                      result='activation_failed_rolled_back' if case == 'premarker' else 'committed')
+                      initial_boot_id='00000000-0000-0000-0000-000000000001',
+                      final_boot_id='00000000-0000-0000-0000-000000000001' if case == 'cutover' else '00000000-0000-0000-0000-000000000002',
+                      result='activation_failed_rolled_back' if case == 'premarker' else
+                             'current_forward_failed' if case in fault_kinds else 'committed')
+        if case in fault_kinds:
+            fault_kind = fault_kinds[case]
+            fault = dict(kind=fault_kind, path='/var/lib/phoenix-ide/test-fault',
+                         before_sha256='a' * 64, after_sha256='b' * 64)
+            if fault_kind == 'helper':
+                fault['expected_sha256'] = 'a' * 64
+            if fault_kind == 'lsof':
+                fault.update(before_mode=0o755, after_mode=0o644, after_sha256='a' * 64)
+            evidence = dict(claim='transaction-id', database_sha256='d' * 64,
+                            ledger=[[65, 'create_git_repository_shadow_tables']],
+                            marker_sha256='m' * 64,
+                            proof_sha256={name: 'a' * 64 for name in ('migration_started', 'source.sqlite', 'source-proof.json', 'rehearsal.sqlite', 'rehearsal-proof.json')},
+                            candidate_sha256='c' * 64, deployed_sha='e' * 64,
+                            inhibits={'one': {'sha256': '1' * 64}, 'two': {'sha256': '2' * 64}})
+            report['recovery_refusal'] = dict(
+                fault=fault, result='current_forward_failed',
+                diagnostic={'helper': 'controller helper checksum mismatch',
+                            'config': 'protected installed configuration drift',
+                            'lsof': 'required lsof executable is unavailable'}[fault_kind],
+                baseline=evidence, **evidence,
+                units={'service_active': False, 'socket_active': False, 'main_pid': 0},
+                migration_reruns=0)
+        if refusal_mutation:
+            report['recovery_refusal'].update(refusal_mutation)
         if mutate:
             report.update(mutate)
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,10 +179,31 @@ class LifecycleTransportTests(unittest.TestCase):
                                   capture_output=True, text=True)
             return proc.returncode, (path / 'report.json').exists()
 
-    def test_receipts_accept_three_exact_terminal_cases(self):
-        for case in ('cutover', 'premarker', 'postmarker'):
+    def test_receipts_accept_three_normal_and_three_exact_refusal_cases(self):
+        cases = ('cutover', 'premarker', 'postmarker', 'postmarker-helper-tamper',
+                 'postmarker-config-tamper', 'postmarker-lsof-unavailable')
+        for case in cases:
             with self.subTest(case=case):
                 self.assertEqual(self.run_receipt(case), (0, True))
+
+    def test_refusal_receipts_reject_wrong_fault_or_missing_proofs(self):
+        case = 'postmarker-helper-tamper'
+        for refusal_mutation in (
+            {'fault': {'kind': 'config'}},
+            {'result': 'committed'},
+            {'migration_reruns': 1},
+            {'units': {'service_active': True, 'socket_active': False, 'main_pid': 0}},
+            {'claim': ''},
+            {'diagnostic': 'unrelated error'},
+            {'proof_sha256': {'source-proof.json': 'a' * 64}},
+            {'database_sha256': 'changed'},
+            {'inhibits': {}},
+            {'candidate_sha256': 'changed'},
+        ):
+            code, emitted = self.run_receipt(case, refusal_mutation=refusal_mutation)
+            with self.subTest(refusal_mutation=refusal_mutation):
+                self.assertNotEqual(code, 0)
+                self.assertFalse(emitted)
 
     def test_receipts_reject_timeout_failure_wrong_identity_and_fake_reboot(self):
         for kwargs in (dict(result='124'), dict(mutate=dict(phase='failed')),

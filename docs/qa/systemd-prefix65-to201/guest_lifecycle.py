@@ -6,7 +6,7 @@ pinned 2da55 PR artifact is TEST INPUT ONLY, not the published RC38 candidate.
 Only this process's imported helper has its published201 commit/hash rebound;
 no helper source, installed admission policy, registry or lifecycle is rewritten.
 
-Use a fresh guest overlay for EACH case: cutover, premarker, postmarker. Parent
+Use a fresh guest overlay for EACH normal or fault-injection case. Parent
 owns transport/CPU masking and must remove external networking/default routes.
 Install python3 (3.10+), systemd, systemd-analyze, iproute2, lsof, useradd, and
 real binary runtime dependencies OFFLINE. No VM/server is started by unit tests.
@@ -36,8 +36,11 @@ without unwinding activation, retaining the durable interrupted state/fences.
 premarker interrupts AFTER real install_candidate (backup/rehearsal complete,
 no live marker), then restores ONLY unchanged predecessor. postmarker interrupts
 AFTER real run_current_migration exits zero, before startup authorization; it
-proves exact-target finalization without another migrate-only invocation. Neither
-case claims partial-migration replay, power-loss atomicity, or tamper coverage.
+proves exact-target finalization without another migrate-only invocation. The
+postmarker-helper-tamper, postmarker-config-tamper, and
+postmarker-lsof-unavailable cases use the same completed-target reboot boundary,
+then fault one retained input and require fenced current_forward_failed refusal.
+They do not claim partial-migration replay or power-loss atomicity.
 Python 3.10 can import this helper (no managed 3.13 requirement); SQLite version
 and any schema-read incompatibility are reported, not bypassed.
 """
@@ -71,7 +74,12 @@ PREDECESSOR_COMMIT = '1055d42c5c28e146676c789e6ddc8fb6486ecba9'
 DB = Path('/var/lib/phoenix-ide/prod.db')
 USER = 'phoenix-ide'
 HEALTH = 'http://127.0.0.1:18031/api/version'
-CASES = ('cutover', 'premarker', 'postmarker')
+POSTMARKER_FAULTS = {
+    'postmarker-helper-tamper': 'helper',
+    'postmarker-config-tamper': 'config',
+    'postmarker-lsof-unavailable': 'lsof',
+}
+CASES = ('cutover', 'premarker', 'postmarker', *POSTMARKER_FAULTS)
 
 
 def require(condition, message):
@@ -270,7 +278,7 @@ def assert_fenced(helper, manifest):
 
 
 def checkpoint(helper, state, manifest):
-    post = state['case'] == 'postmarker'
+    post = state['case'] == 'postmarker' or state['case'] in POSTMARKER_FAULTS
     require(helper.migration_marker_present(Path(state['manifest']).parent) == post, 'wrong marker boundary')
     ledger, digest = helper.database_evidence(DB)
     require(ledger == (helper.candidate_registry(manifest) if post else helper.source_prefix(manifest)), 'wrong checkpoint ledger')
@@ -290,16 +298,160 @@ def checkpoint(helper, state, manifest):
     os._exit(75)  # No reboot is a failure, never an emulated crash/recovery pass.
 
 
+def sha256(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def retained_recovery_inputs(helper, manifest):
+    root = Path(manifest.candidate.binary.path).parent
+    files = ('migration_started', 'source.sqlite', 'source-proof.json', 'rehearsal.sqlite',
+             'rehearsal-proof.json')
+    return {name: sha256(root / name) for name in files}
+
+
+def inject_postmarker_fault(helper, state, manifest):
+    fault = POSTMARKER_FAULTS[state['case']]
+    if fault == 'helper':
+        path = Path(manifest.controller_helper.path)
+        before = sha256(path)
+        require(before == manifest.controller_helper.sha256,
+                'retained controller helper was not intact before injected fault')
+        with path.open('ab') as retained:
+            retained.write(b'\n# disposable QA tamper\n')
+        return {'kind': fault, 'path': str(path), 'before_sha256': before,
+                'after_sha256': sha256(path), 'expected_sha256': manifest.controller_helper.sha256}
+    if fault == 'config':
+        path = Path(manifest.targets.environment)
+        before = sha256(path)
+        with path.open('ab') as environment:
+            environment.write(b'\n# harmless disposable QA drift\n')
+        return {'kind': fault, 'path': str(path), 'before_sha256': before,
+                'after_sha256': sha256(path)}
+    if fault == 'lsof':
+        resolved = shutil.which('lsof')
+        require(resolved is not None, 'guest lacks resolved lsof executable to fault')
+        path = Path(resolved).resolve(strict=True)
+        metadata = path.stat()
+        require(path.is_file() and metadata.st_mode & 0o111, 'resolved lsof is not executable before fault')
+        before_hash = sha256(path)
+        path.chmod(metadata.st_mode & ~0o111)
+        require(shutil.which('lsof') is None, 'another executable lsof remains discoverable')
+        return {'kind': fault, 'path': str(path), 'before_mode': metadata.st_mode & 0o7777,
+                'after_mode': path.stat().st_mode & 0o7777,
+                'before_sha256': before_hash, 'after_sha256': sha256(path)}
+    raise RuntimeError('unknown post-marker fault: ' + fault)
+
+
+def require_refusal_diagnostic(kind, diagnostic):
+    expected = {
+        'helper': 'controller helper checksum mismatch',
+        'config': 'protected installed configuration drift',
+        'lsof': 'required lsof executable is unavailable',
+    }[kind]
+    require(isinstance(diagnostic, str) and expected in diagnostic.lower(),
+            f'{kind} refusal diagnostic mismatch: {diagnostic!r}')
+
+
+def resume_faulted_postmarker(helper, state, manifest):
+    # Cross-boot checks happen before this function. Record evidence before the
+    # single fault so refusal can prove it neither repaired nor released anything.
+    helper.verify_rehearsal_proof(manifest)
+    ctl = helper.Systemctl(manifest)
+    evidence = helper.database_evidence(DB)
+    baseline = {
+        'claim': Path(manifest.active_path).read_bytes().decode(),
+        'database_sha256': evidence[1],
+        'ledger': [list(row) for row in evidence[0]],
+        'marker_sha256': sha256(Path(state['manifest']).parent / 'migration_started'),
+        'proof_sha256': retained_recovery_inputs(helper, manifest),
+        'candidate_sha256': sha256(manifest.targets.binary),
+        'deployed_sha': Path(manifest.targets.deployed_sha).read_text(),
+        'inhibits': {str(path): {'sha256': sha256(path), 'mode': path.stat().st_mode & 0o7777}
+                     for path in helper.start_inhibit_paths(manifest)},
+    }
+    require(evidence[0] == helper.candidate_registry(manifest), 'fault cases require completed target ledger')
+    fault = inject_postmarker_fault(helper, state, manifest)
+    migration_calls = []
+    real_migration = helper.run_current_migration
+    def count_migration(*args, **kwargs):
+        migration_calls.append(True)
+        return real_migration(*args, **kwargs)
+    helper.run_current_migration = count_migration
+    try:
+        result = helper.recover_current_path(Path(state['manifest']), helper.ValidationPolicy.production())
+    finally:
+        helper.run_current_migration = real_migration
+    require(result == 'current_forward_failed', 'fault did not refuse forward recovery: ' + repr(result))
+    status = helper.retained_status(manifest)
+    require(status['state'] == result and status['migration_started'] is True,
+            'refusal durable state/marker flag mismatch')
+    helper.verify_start_inhibit_files(manifest)
+    ctl.verify_protected_configuration()
+    ctl.assert_inactive()
+    diagnostic = status.get('failure')
+    require_refusal_diagnostic(fault['kind'], diagnostic)
+    after_evidence = helper.database_evidence(DB)
+    observed = ctl.inspect()
+    require(not observed.service_active and not observed.socket_active and observed.main_pid == 0,
+            'refusal did not leave both units stopped with MainPID 0')
+    require(Path(manifest.active_path).read_bytes().decode() == baseline['claim']
+            and baseline['claim'].strip() == manifest.transaction_id,
+            'refusal changed or released exact active claim')
+    inhibits = {str(path): {'sha256': sha256(path), 'mode': path.stat().st_mode & 0o7777}
+                for path in helper.start_inhibit_paths(manifest)}
+    require(inhibits == baseline['inhibits'], 'refusal changed transaction inhibits')
+    after_proofs = retained_recovery_inputs(helper, manifest)
+    require(after_proofs == baseline['proof_sha256'], 'refusal changed marker/backup/proof evidence')
+    require(after_evidence[1] == baseline['database_sha256']
+            and [list(row) for row in after_evidence[0]] == baseline['ledger'],
+            'refusal changed database digest or ledger')
+    require(sha256(manifest.targets.binary) == baseline['candidate_sha256'], 'refusal changed installed candidate')
+    require(Path(manifest.targets.deployed_sha).read_text() == baseline['deployed_sha']
+            and baseline['deployed_sha'].strip() == manifest.previous_deployed_sha,
+            'refusal changed predecessor deployed SHA')
+    require(not migration_calls, 'exact-target refusal reran migration')
+    inhibit_paths = helper.start_inhibit_paths(manifest)
+    require(len(inhibit_paths) == 2 and all(path.is_file() for path in inhibit_paths),
+            'refusal removed a transaction inhibit')
+    require(sha256(manifest.targets.binary) == CANDIDATE_HASH, 'installed candidate is not pinned test input')
+    fault_after = sha256(fault['path']) if fault['kind'] != 'lsof' else Path(fault['path']).stat().st_mode & 0o7777
+    expected_fault_after = fault['after_sha256'] if fault['kind'] != 'lsof' else fault['after_mode']
+    require(fault_after == expected_fault_after, 'recovery silently repaired injected fault')
+    if fault['kind'] == 'lsof':
+        require(not fault_after & 0o111, 'lsof fault did not remove all executable mode bits')
+        require(sha256(fault['path']) == fault['before_sha256'] == fault['after_sha256'],
+                'lsof fault changed executable bytes')
+    else:
+        require(fault_after != fault['before_sha256'], 'fault did not alter retained bytes')
+    state['recovery_refusal'] = {
+        'fault': fault, 'result': result, 'diagnostic': diagnostic,
+        'baseline': baseline,
+        'claim': baseline['claim'], 'units': dataclasses.asdict(observed),
+        'inhibits': inhibits, 'database_sha256': after_evidence[1],
+        'ledger': [list(row) for row in after_evidence[0]],
+        'marker_sha256': sha256(Path(state['manifest']).parent / 'migration_started'),
+        'proof_sha256': after_proofs, 'candidate_sha256': sha256(manifest.targets.binary),
+        'deployed_sha': Path(manifest.targets.deployed_sha).read_text(),
+        'migration_reruns': len(migration_calls),
+    }
+    save(helper, state)
+    return result
+
+
 def resume_recovery(helper, state, manifest):
     require(boot_id() != state['checkpoint_boot_id'], 'actual guest reboot did not occur')
     state['recovery_boot_id'] = boot_id()
-    require(helper.migration_marker_present(Path(state['manifest']).parent) == (state['case'] == 'postmarker'),
+    post = state['case'] == 'postmarker' or state['case'] in POSTMARKER_FAULTS
+    require(helper.migration_marker_present(Path(state['manifest']).parent) == post,
             'marker changed across reboot')
     state['reboot_attempts'] = assert_fenced(helper, manifest)
     ledger, digest = helper.database_evidence(DB)
     require(digest == state['checkpoint_digest'], 'database changed across fenced reboot')
     require([list(row) for row in ledger] == state['checkpoint_ledger'], 'ledger changed across reboot')
     save(helper, state)
+    if state['case'] in POSTMARKER_FAULTS:
+        return resume_faulted_postmarker(helper, state, manifest)
     if state['case'] == 'postmarker':
         def forbidden_migration(*args, **kwargs):
             raise AssertionError('exact-target finalization reran migration')
@@ -309,7 +461,21 @@ def resume_recovery(helper, state, manifest):
 
 def finish(helper, state, manifest, result):
     pre = state['case'] == 'premarker'
-    require(result == ('activation_failed_rolled_back' if pre else 'committed'), 'lifecycle failed: ' + result)
+    refused = state['case'] in POSTMARKER_FAULTS
+    require(result == ('activation_failed_rolled_back' if pre else
+                       'current_forward_failed' if refused else 'committed'), 'lifecycle failed: ' + result)
+    if refused:
+        refusal = state.get('recovery_refusal')
+        require(isinstance(refusal, dict) and refusal['result'] == result,
+                'missing expected-refusal receipt')
+        report = {**state, 'phase': 'passed', 'result': result, 'final_boot_id': boot_id(),
+                  'recovery_refusal': refusal, 'scope': 'TEST INPUT ONLY: real systemd recovery refusal',
+                  'python': sys.version, 'sqlite': helper.sqlite3.sqlite_version}
+        run('systemctl', 'disable', UNIT)
+        helper.atomic_write(ROOT / 'report.json', (json.dumps(report, sort_keys=True, indent=2) + '\n').encode())
+        state['phase'] = 'passed'
+        save(helper, state)
+        return
     expected = manifest.previous if pre else manifest.expected
     require(helper.fetch_identity(HEALTH) == expected, 'final health identity mismatch')
     require(helper.installed_runtime_identity(Path(manifest.targets.binary)) == expected, 'final installed identity mismatch')

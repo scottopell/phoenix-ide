@@ -163,7 +163,7 @@ root=/var/lib/phoenix-prefix65-qa
 terminal=false
 for ((tick=0; tick<600; tick++)); do
   phase=$(python3 - "$root/state.json" <<'PY'
-import json, pathlib, sys
+import json, pathlib, sys, uuid
 try:
     print(json.loads(pathlib.Path(sys.argv[1]).read_text()).get('phase', 'missing'))
 except (OSError, ValueError):
@@ -177,7 +177,7 @@ done
 # A watcher timeout exports failure diagnostics but leaves poweroff to the host's
 # owned QEMU timeout; an interrupted reboot state must never cause guest poweroff.
 python3 - "$root" "$terminal" <<'PY'
-import json, pathlib, sys
+import json, pathlib, sys, uuid
 root = pathlib.Path(sys.argv[1])
 for name in ('state.json', 'report.json'):
     path = root / name
@@ -245,7 +245,7 @@ printf '%s\n' "$controller" > "$payload/controller-commit"
   printf 'kvm_api=%s\nrunner_os=%s\ncpus=%s\n' "$kvm_api" "$PRETTY_NAME" "$cpus"
 } > "$evidence_dir/transport-metadata.txt"
 all_passed=true
-for case_name in cutover premarker postmarker; do
+for case_name in cutover premarker postmarker postmarker-helper-tamper postmarker-config-tamper postmarker-lsof-unavailable; do
   case_dir="$evidence_dir/$case_name"
   mkdir "$case_dir"
   printf '%s\n' "$case_name" > "$payload/case-name"
@@ -287,7 +287,7 @@ CLOUD
   # Keep the console separate; normalize only the dedicated evidence channel.
   sed 's/\r$//' "$case_dir/evidence.log" > "$case_dir/serial-normalized.log"
   if ! python3 - "$case_dir" "$case_name" "$controller" "$result" <<'PY'
-import json, pathlib, sys
+import json, pathlib, sys, uuid
 path, case, controller, result = sys.argv[1:]
 path = pathlib.Path(path)
 lines = (path / 'serial-normalized.log').read_text(errors='replace').splitlines()
@@ -298,9 +298,57 @@ assert len(reports) == 1, 'missing or duplicate terminal report'
 report = reports[0]
 assert report['phase'] == 'passed' and report['case'] == case
 assert report['controller_commit'] == controller
-assert report['initial_boot_id'] and report['final_boot_id']
-assert (report['initial_boot_id'] == report['final_boot_id']) == (case == 'cutover'), 'wrong reboot evidence'
-assert report['result'] == ('activation_failed_rolled_back' if case == 'premarker' else 'committed')
+boot_ids = (report['initial_boot_id'], report['final_boot_id'])
+assert all(isinstance(value, str) and str(uuid.UUID(value)) == value for value in boot_ids), 'invalid boot ID evidence'
+assert (boot_ids[0] == boot_ids[1]) == (case == 'cutover'), 'wrong reboot evidence'
+fault_kinds = {
+    'postmarker-helper-tamper': 'helper',
+    'postmarker-config-tamper': 'config',
+    'postmarker-lsof-unavailable': 'lsof',
+}
+if case in fault_kinds:
+    assert report['result'] == 'current_forward_failed', 'unexpected fault-case result'
+    refusal = report.get('recovery_refusal')
+    assert isinstance(refusal, dict), 'missing expected-refusal evidence'
+    assert refusal.get('result') == 'current_forward_failed'
+    fault = refusal.get('fault')
+    assert isinstance(fault, dict) and fault.get('kind') == fault_kinds[case], 'fault kind does not match case'
+    fault_fields = {
+        'helper': {'path', 'before_sha256', 'after_sha256', 'expected_sha256'},
+        'config': {'path', 'before_sha256', 'after_sha256'},
+        'lsof': {'path', 'before_mode', 'after_mode', 'before_sha256', 'after_sha256'},
+    }[fault_kinds[case]]
+    assert all(fault.get(key) not in (None, '') for key in fault_fields), 'incomplete injected-fault evidence'
+    assert fault['path'].startswith('/'), 'fault path is not an absolute guest path'
+    if fault['kind'] == 'lsof':
+        assert fault['before_mode'] & 0o111 and not fault['after_mode'] & 0o111, 'lsof executable fault was not applied'
+        assert fault['before_sha256'] == fault['after_sha256'], 'lsof fault changed executable bytes'
+    else:
+        assert fault['before_sha256'] != fault['after_sha256'], 'retained-file fault did not change bytes'
+    if fault['kind'] == 'helper':
+        assert fault['expected_sha256'] == fault['before_sha256'], 'helper baseline did not match pinned checksum'
+    assert isinstance(refusal.get('diagnostic'), str) and {
+        'helper': 'controller helper checksum mismatch',
+        'config': 'protected installed configuration drift',
+        'lsof': 'required lsof executable is unavailable',
+    }[fault['kind']] in refusal['diagnostic'].lower(), 'recovery refusal diagnostic mismatch'
+    baseline = refusal.get('baseline')
+    assert isinstance(baseline, dict), 'missing refusal baseline'
+    assert refusal.get('claim') == baseline.get('claim') and refusal['claim'].strip(), 'active claim was not retained'
+    assert refusal.get('database_sha256') == baseline.get('database_sha256') and refusal['database_sha256'], 'database digest changed'
+    assert refusal.get('ledger') == baseline.get('ledger') and refusal['ledger'], 'migration ledger changed'
+    assert refusal.get('marker_sha256') == baseline.get('marker_sha256') and refusal['marker_sha256'], 'marker evidence changed'
+    assert refusal.get('proof_sha256') == baseline.get('proof_sha256') and refusal['proof_sha256'], 'retained proof evidence changed'
+    assert set(refusal['proof_sha256']) == {'migration_started', 'source.sqlite', 'source-proof.json', 'rehearsal.sqlite', 'rehearsal-proof.json'}, 'missing mandatory retained evidence'
+    assert refusal.get('candidate_sha256') == baseline.get('candidate_sha256') and refusal['candidate_sha256'], 'candidate evidence changed'
+    assert refusal.get('deployed_sha') == baseline.get('deployed_sha') and refusal['deployed_sha'], 'deployed SHA evidence changed'
+    assert refusal.get('inhibits') == baseline.get('inhibits') and len(refusal['inhibits']) == 2, 'transaction inhibits changed'
+    units = refusal.get('units')
+    assert isinstance(units, dict) and units.get('service_active') is False and units.get('socket_active') is False and units.get('main_pid') == 0, 'units were not stopped after refusal'
+    assert refusal.get('migration_reruns') == 0, 'refusal reran migration'
+else:
+    assert report['result'] == ('activation_failed_rolled_back' if case == 'premarker' else 'committed')
+    assert 'recovery_refusal' not in report, 'unexpected refusal report on normal lifecycle case'
 (path / 'report.json').write_text(json.dumps(report, sort_keys=True, indent=2) + '\n')
 PY
   then
