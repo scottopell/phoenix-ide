@@ -31791,7 +31791,7 @@ mod work_subagent_cwd_guard_tests {
         let mut context = ConvContext::new(
             "cwd-guard-conv",
             working_dir.to_path_buf(),
-            "gpt-5.6-sol",
+            "gpt-6.2-sol",
             200_000,
             16_384,
             Some("openai_responses".into()),
@@ -31830,7 +31830,7 @@ mod work_subagent_cwd_guard_tests {
                 ),
             },
             storage,
-            Arc::new(MockLlmClient::new("gpt-5.6-sol")),
+            Arc::new(MockLlmClient::new("gpt-6.2-sol")),
             Arc::new(MockToolExecutor::new()),
             Arc::new(BrowserSessionManager::default()),
             Arc::new(crate::tools::BashHandleRegistry::new()),
@@ -31912,7 +31912,7 @@ mod work_subagent_cwd_guard_tests {
                 &template.agent_config,
                 template.llm_registry.available_execution_routes(),
             )
-            .tool_definition("gpt-5.6-sol", true, false);
+            .tool_definition("gpt-6.2-sol", true, false);
             let call = spawn_tool(SpawnAgentsInput {
                 tasks: vec![SubAgentTask {
                     task: "implement the fix".into(),
@@ -32182,7 +32182,7 @@ mod work_subagent_cwd_guard_tests {
             cwd: None,
             mode: Some(SubAgentMode::Work),
             execution: Some(phoenix_core::domain::sm_state::ExecutionSelection::Model {
-                model: "gpt-5.6-luna".to_string(),
+                model: "gpt-6-luna".to_string(),
                 connection: "openai_responses".to_string(),
                 reasoning_effort: Some(phoenix_core::domain::llm_types::ModelEffort::High),
             }),
@@ -32192,45 +32192,37 @@ mod work_subagent_cwd_guard_tests {
     }
 
     #[tokio::test]
-    async fn qualified_parent_models_admit_multiple_luna_work_children() {
-        for parent_model in [
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6.1-sol",
-        ] {
-            let worktree = TempDir::new().expect("worktree tempdir");
-            let (spawn_tx, spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(2);
-            let (cancel_tx, _cancel_rx) = mpsc::channel(1);
-            let mut rt =
-                runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
-            rt.context.model_id = parent_model.to_string();
+    async fn qualified_parent_model_admits_multiple_luna_work_children() {
+        let parent_model = "gpt-6.2-sol";
+        let worktree = TempDir::new().expect("worktree tempdir");
+        let (spawn_tx, spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(2);
+        let (cancel_tx, _cancel_rx) = mpsc::channel(1);
+        let mut rt = runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
+        rt.context.model_id = parent_model.to_string();
 
-            let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
-            let result = rt
-                .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
-                    tasks: vec![
-                        luna_work_task("first partition"),
-                        luna_work_task("second partition"),
-                    ],
-                }))
-                .await
-                .expect("qualified spawn validation");
-            let specs = responder.await.expect("spawn batch responder");
+        let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
+        let result = rt
+            .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
+                tasks: vec![
+                    luna_work_task("first partition"),
+                    luna_work_task("second partition"),
+                ],
+            }))
+            .await
+            .expect("qualified spawn validation");
+        let specs = responder.await.expect("spawn batch responder");
 
-            assert!(
-                matches!(
-                    result,
-                    Some(Event::SpawnAgentsComplete { ref spawned, .. }) if spawned.len() == 2
-                ),
-                "{parent_model}: {result:?}"
-            );
-            assert_eq!(specs.len(), 2);
-            for spec in &specs {
-                assert_eq!(spec.model_id, "gpt-5.6-luna");
-                assert_eq!(spec.mode, SubAgentMode::Work);
-            }
+        assert!(
+            matches!(
+                result,
+                Some(Event::SpawnAgentsComplete { ref spawned, .. }) if spawned.len() == 2
+            ),
+            "{parent_model}: {result:?}"
+        );
+        assert_eq!(specs.len(), 2);
+        for spec in &specs {
+            assert_eq!(spec.model_id, "gpt-6-luna");
+            assert_eq!(spec.mode, SubAgentMode::Work);
         }
     }
 
@@ -32238,7 +32230,7 @@ mod work_subagent_cwd_guard_tests {
     async fn luna_parent_still_rejects_multiple_work_children() {
         let worktree = TempDir::new().expect("worktree tempdir");
         let mut rt = runtime_in_work_mode(worktree.path());
-        rt.context.model_id = "gpt-5.6-luna".to_string();
+        rt.context.model_id = "gpt-6-luna".to_string();
 
         let result = rt
             .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
@@ -32266,9 +32258,10 @@ mod work_subagent_cwd_guard_tests {
         for parent_model in [
             "gpt-6-luna",
             "gpt-6.2-astra",
-            "gpt-6.2-sol",
             "gpt-6.1-terra",
             "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
             "claude-haiku-5-5",
             "google/gemini-4-neon",
             "google/gemini-4-hydrogen",
@@ -32319,7 +32312,7 @@ mod work_subagent_cwd_guard_tests {
                 next_taskmd_id_hint: None,
             },
         );
-        rt.context.model_id = "gpt-6-astra".to_string();
+        rt.context.model_id = "gpt-6.2-sol".to_string();
 
         let result = rt
             .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
@@ -32403,7 +32396,7 @@ mod work_subagent_cwd_guard_tests {
         assert_eq!(specs[0].mode, SubAgentMode::Work);
         assert_eq!(specs[0].agent_name, None);
         assert_eq!(specs[0].persona, None);
-        assert_eq!(specs[0].model_id, "gpt-5.6-sol");
+        assert_eq!(specs[0].model_id, "gpt-6.2-sol");
         assert_eq!(specs[0].connection, "openai_responses");
         assert_eq!(specs[0].effort, None);
     }
@@ -32506,7 +32499,7 @@ mod work_subagent_cwd_guard_tests {
         ));
         rt.llm_registry = Arc::new(ModelRegistry::new_empty());
         assert!(
-            rt.llm_registry.get("gpt-5.6-sol").is_none(),
+            rt.llm_registry.get("gpt-6.2-sol").is_none(),
             "test requires the live registry to disagree with the frozen snapshot"
         );
 
@@ -32517,7 +32510,7 @@ mod work_subagent_cwd_guard_tests {
                     cwd: None,
                     mode: Some(SubAgentMode::Explore),
                     execution: Some(phoenix_core::domain::sm_state::ExecutionSelection::Model {
-                        model: "gpt-5.6-sol".to_string(),
+                        model: "gpt-6.2-sol".to_string(),
                         connection: "openai_responses".into(),
                         reasoning_effort: None,
                     }),
@@ -32532,7 +32525,7 @@ mod work_subagent_cwd_guard_tests {
             Some(Event::ToolComplete { result, .. }) => {
                 let message = tool_result_text(&result);
                 assert!(
-                    message.contains("gpt-5.6-sol") && message.contains("unavailable"),
+                    message.contains("gpt-6.2-sol") && message.contains("unavailable"),
                     "got: {message}"
                 );
             }
@@ -32565,7 +32558,7 @@ mod work_subagent_cwd_guard_tests {
 
         assert!(matches!(result, Some(Event::SpawnAgentsComplete { .. })));
         let specs = responder.await.expect("default batch responder");
-        assert_eq!(specs[0].model_id, "gpt-5.6-sol");
+        assert_eq!(specs[0].model_id, "gpt-6.2-sol");
         assert_eq!(specs[0].connection, "openai_responses");
         assert_eq!(specs[0].effort, rt.context.effort);
         assert_eq!(specs[0].mode, SubAgentMode::Explore);
@@ -32583,7 +32576,7 @@ mod work_subagent_cwd_guard_tests {
         let mut rt = runtime_in_direct_mode(parent.path()).with_spawn_channels(spawn_tx, cancel_tx);
         rt.context = ConvContext::coordinator(
             "coordinator",
-            "gpt-5.6-sol",
+            "gpt-6.2-sol",
             200_000,
             16_384,
             Some("openai_responses".into()),
@@ -32630,7 +32623,7 @@ mod work_subagent_cwd_guard_tests {
                 runtime_in_direct_mode(parent.path()).with_spawn_channels(spawn_tx, cancel_tx);
             rt.context = ConvContext::coordinator(
                 "coordinator",
-                "gpt-5.6-sol",
+                "gpt-6.2-sol",
                 200_000,
                 16_384,
                 Some("anthropic".into()),

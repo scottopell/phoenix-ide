@@ -3573,7 +3573,7 @@ mod tests {
 
     #[tokio::test]
     async fn quiet_reasoning_end_turn_settles_and_allows_next_same_model_turn() {
-        let llm = MockLlmClient::new("gpt-6-astra");
+        let llm = MockLlmClient::new("gpt-6.2-astra");
         llm.queue_response(LlmResponse {
             provider_replay: Some(
                 phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear,
@@ -3619,7 +3619,7 @@ mod tests {
         .await
         .expect("quiet-turn usage should be persisted");
         let first_usage = runtime.turn_usages();
-        assert_eq!(first_usage[0].0, "gpt-6-astra");
+        assert_eq!(first_usage[0].0, "gpt-6.2-astra");
         assert_eq!(first_usage[0].1.output_tokens, 18);
         assert_eq!(first_usage[0].1.reasoning_tokens, Some(18));
         assert_eq!(
@@ -3635,7 +3635,7 @@ mod tests {
         assert_eq!(messages[1].message_type, MessageType::User);
         assert_eq!(messages[2].message_type, MessageType::Agent);
         assert_eq!(runtime.llm.recorded_requests().len(), 2);
-        assert_eq!(runtime.turn_usages()[0].0, "gpt-6-astra");
+        assert_eq!(runtime.turn_usages()[0].0, "gpt-6.2-astra");
     }
 
     #[tokio::test]

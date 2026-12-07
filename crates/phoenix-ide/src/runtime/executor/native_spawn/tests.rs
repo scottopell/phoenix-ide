@@ -61,7 +61,7 @@ async fn pending_native_spawn() -> (Arc<RuntimeManager>, TestRuntime, SubAgentSp
     let mut context = ConvContext::new(
         &parent.id,
         "/tmp".into(),
-        "gpt-5.6-sol",
+        "gpt-6.2-sol",
         200_000,
         16_384,
         Some("openai_responses".into()),
@@ -76,7 +76,7 @@ async fn pending_native_spawn() -> (Arc<RuntimeManager>, TestRuntime, SubAgentSp
         context,
         state,
         DatabaseStorage::new(manager.db().clone()),
-        Arc::new(MockLlmClient::new("gpt-5.6-sol")),
+        Arc::new(MockLlmClient::new("gpt-6.2-sol")),
         Arc::new(MockToolExecutor::new()),
         Arc::new(BrowserSessionManager::default()),
         Arc::new(crate::tools::BashHandleRegistry::new()),
@@ -1197,7 +1197,7 @@ impl phoenix_llm::LlmService for ContinuationLlm {
     }
 
     fn model_id(&self) -> &'static str {
-        "claude-sonnet-5"
+        "claude-sonnet-5-5"
     }
 }
 
@@ -1252,7 +1252,7 @@ async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32)
         environment: ConversationExecutionEnvironment::NoFilesystem,
         timeout: Duration::from_secs(60),
         mode: SubAgentMode::Explore,
-        model_id: "claude-sonnet-5".into(),
+        model_id: "claude-sonnet-5-5".into(),
         connection: "anthropic".into(),
         effort: None,
         max_turns: 1,
@@ -1377,7 +1377,7 @@ async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32)
         .await;
     let mut context = ConvContext::coordinator(
         &parent.id,
-        "claude-sonnet-5",
+        "claude-sonnet-5-5",
         200_000,
         16_384,
         Some("anthropic".into()),
@@ -1390,7 +1390,7 @@ async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32)
         context.clone(),
         state,
         DatabaseStorage::new(db.clone()),
-        Arc::new(MockLlmClient::new("claude-sonnet-5")),
+        Arc::new(MockLlmClient::new("claude-sonnet-5-5")),
         Arc::new(MockToolExecutor::new()),
         Arc::new(BrowserSessionManager::default()),
         Arc::clone(&manager.bash_handles),

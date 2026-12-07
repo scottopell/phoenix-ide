@@ -607,7 +607,7 @@ async fn native_creation_read_and_submit_receipt_require_current_snapshot_author
             create_input(json!({
                 "op":"create", "request_id":request_id,
                 "cwd":cwd.to_string_lossy(), "objective":"snapshot objective",
-                "start":"submit_objective", "model":"gpt-5.6-sol"
+                "start":"submit_objective", "model":"gpt-6.2-sol"
             })),
             native_context(&gc),
         )
@@ -621,7 +621,7 @@ async fn native_creation_read_and_submit_receipt_require_current_snapshot_author
             create_input(json!({
                 "op":"create", "request_id":request_id,
                 "cwd":cwd.to_string_lossy(), "objective":"snapshot objective",
-                "start":"submit_objective", "model":"gpt-5.6-sol"
+                "start":"submit_objective", "model":"gpt-6.2-sol"
             })),
             native_context(&gc),
         )
@@ -634,7 +634,7 @@ async fn native_creation_read_and_submit_receipt_require_current_snapshot_author
             create_input(json!({
                 "op":"create", "request_id":request_id,
                 "cwd":cwd.to_string_lossy(), "objective":"changed objective",
-                "start":"submit_objective", "model":"gpt-5.6-sol"
+                "start":"submit_objective", "model":"gpt-6.2-sol"
             })),
             native_context(&gc),
         )
@@ -1131,7 +1131,7 @@ async fn native_registered_create_freezes_literal_intent_and_reconciles_same_req
     assert_eq!(options["status"], "options", "{options}");
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut request = json!({"op":"create", "request_id":request_id,
-        "cwd":options["cwd"], "objective":"/literal @not-a-user-file 東京", "start":"submit_objective", "model":"gpt-5.6-sol"});
+        "cwd":options["cwd"], "objective":"/literal @not-a-user-file 東京", "start":"submit_objective", "model":"gpt-6.2-sol"});
     let accepted = create
         .run(create_input(request.clone()), native_context(&gc))
         .await;
@@ -1239,7 +1239,7 @@ async fn native_registered_creation_read_replays_historical_publication_after_ta
     let request_id = uuid::Uuid::new_v4().to_string();
     let request = json!({"op":"create", "request_id":request_id,
         "cwd":options["cwd"], "objective":"historical native objective",
-        "start":"submit_objective", "model":"gpt-5.6-sol"});
+        "start":"submit_objective", "model":"gpt-6.2-sol"});
     let accepted = create
         .run(create_input(request.clone()), native_context(&gc))
         .await;
@@ -2000,7 +2000,7 @@ async fn native_options_skips_stale_prefix_and_canonicalizes_usable_projects() {
         json!([{"project_id":"z-valid", "cwd":temp.path().canonicalize().unwrap()}])
     );
     let accepted = tool.run(create_input(json!({"op":"create", "request_id":uuid::Uuid::new_v4().to_string(),
-        "cwd":options["projects"][0]["cwd"], "objective":"/literal @original", "start":"submit_objective", "model":"gpt-5.6-sol"})), native_context(&gc)).await;
+        "cwd":options["projects"][0]["cwd"], "objective":"/literal @original", "start":"submit_objective", "model":"gpt-6.2-sol"})), native_context(&gc)).await;
     assert!(
         !matches!(accepted, ToolOutput::Error { .. }),
         "{}",
@@ -2131,7 +2131,7 @@ async fn native_options_rejects_missing_and_file_cwd_and_returns_usable_director
         .run(
             create_input(json!({"op":"create", "request_id":request_id,
         "cwd":options["cwd"], "objective":"offline acceptance", "start":"submit_objective",
-        "model":"gpt-5.6-sol"})),
+        "model":"gpt-6.2-sol"})),
             native_context(&gc),
         )
         .await;

@@ -334,7 +334,7 @@ impl phoenix_llm::LlmService for OutboundNameService {
 #[test]
 fn scanner_rejects_expensive_or_unknown_outbound_spelling_behind_luna_catalog_id() {
     assert!(!model::eligible_identity(&OutboundNameService(Some(
-        "gpt-6-astra"
+        "gpt-6.2-astra"
     ))));
     assert!(!model::eligible_identity(&OutboundNameService(None)));
     assert!(model::eligible_identity(&OutboundNameService(Some(

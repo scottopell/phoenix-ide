@@ -3972,7 +3972,7 @@ mod registry_llm_client_tests {
         }));
         let client = Arc::new(Arc::new(RegistryLlmClient::new(
             Arc::clone(&registry),
-            "gpt-5.6-sol".into(),
+            "gpt-6.2-sol".into(),
             Some("codex".into()),
         )));
         let frozen = Arc::clone(&client).freeze_for_request().unwrap();
@@ -3996,7 +3996,7 @@ mod registry_llm_client_tests {
             .unwrap();
         let replay = ResponsesResponseSet {
             response_id: "response-a".into(),
-            model: "gpt-5.6-sol".into(),
+            model: "gpt-6.2-sol".into(),
             owner_message_id: "owner-a".into(),
             public_content: vec![],
             output_items: vec![serde_json::json!({
@@ -4092,7 +4092,7 @@ mod registry_llm_client_tests {
         let (_dir, registry) = codex_registry();
         let client = RegistryLlmClient::new(
             registry.clone(),
-            "gpt-5.6-sol".to_string(),
+            "gpt-6.2-sol".to_string(),
             Some("openai_responses".to_string()),
         );
         let Err(error) = client.service() else {
@@ -4103,11 +4103,11 @@ mod registry_llm_client_tests {
         assert!(!error.kind.is_auto_retryable());
         assert_eq!(
             error.message,
-            "Model 'gpt-5.6-sol' is unavailable via access plan 'openai_responses'; available via: codex"
+            "Model 'gpt-6.2-sol' is unavailable via access plan 'openai_responses'; available via: codex"
         );
         assert!(RegistryLlmClient::new(
             registry.clone(),
-            "gpt-5.6-sol".to_string(),
+            "gpt-6.2-sol".to_string(),
             Some("codex".to_string())
         )
         .service()
@@ -4123,12 +4123,12 @@ mod registry_llm_client_tests {
             error.message,
             "Model 'missing-model' is unavailable via access plan 'codex'"
         );
-        let unpinned = RegistryLlmClient::new(registry, "gpt-5.6-sol".to_string(), None);
+        let unpinned = RegistryLlmClient::new(registry, "gpt-6.2-sol".to_string(), None);
         let error = unpinned.service().err().unwrap();
         assert_eq!(error.kind, phoenix_llm::LlmErrorKind::Network);
         assert_eq!(
             error.message,
-            "Model 'gpt-5.6-sol' is unavailable: no access plan serves it"
+            "Model 'gpt-6.2-sol' is unavailable: no access plan serves it"
         );
     }
 
@@ -4136,7 +4136,7 @@ mod registry_llm_client_tests {
     async fn unavailable_pinned_route_preserves_durable_policy_and_replay_until_restored() {
         let (directory, registry) = codex_registry();
         let client =
-            RegistryLlmClient::new(registry.clone(), "gpt-5.6-sol".into(), Some("codex".into()));
+            RegistryLlmClient::new(registry.clone(), "gpt-6.2-sol".into(), Some("codex".into()));
         let db = crate::db::Database::open_in_memory().await.unwrap();
         db.create_conversation("pinned", "pinned", "/tmp", true, None, None)
             .await
@@ -4195,7 +4195,7 @@ mod registry_llm_client_tests {
         let (_dir, registry) = codex_registry();
         let client = RegistryLlmClient::new(
             registry.clone(),
-            "gpt-5.6-sol".to_string(),
+            "gpt-6.2-sol".to_string(),
             Some("codex".to_string()),
         );
         assert!(matches!(
@@ -4204,7 +4204,7 @@ mod registry_llm_client_tests {
         ));
         let mismatch = RegistryLlmClient::new(
             registry,
-            "gpt-5.6-sol".to_string(),
+            "gpt-6.2-sol".to_string(),
             Some("openai_responses".to_string()),
         );
         assert_eq!(

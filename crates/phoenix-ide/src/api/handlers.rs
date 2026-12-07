@@ -2618,7 +2618,7 @@ mod product_creation_acceptance_tests {
         serde_json::json!({
             "request_id": request_id,
             "cwd": cwd,
-            "model": "claude-sonnet-5",
+            "model": "claude-sonnet-5-5",
             "objective": "inspect the repository"
         })
     }
@@ -9351,7 +9351,7 @@ mod conversation_cwd_validation_tests {
         CreateConversationRequest {
             conversation_id: None,
             cwd,
-            model: "claude-sonnet-5".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
             effort: None,
             text: "hello".to_string(),
             message_id: uuid::Uuid::new_v4().to_string(),
@@ -9579,7 +9579,7 @@ mod conversation_cwd_validation_tests {
             .expect("job lookup")
             .expect("creation job");
 
-        assert_eq!(job.intent.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(job.intent.model.as_deref(), Some("claude-sonnet-5-5"));
     }
 
     #[tokio::test]
@@ -10131,7 +10131,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
         #[allow(clippy::unnecessary_literal_bound)]
         fn model_id(&self) -> &str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -15359,7 +15359,7 @@ mod regenerate_conversation_name_tests {
 
         #[allow(clippy::unnecessary_literal_bound)]
         fn model_id(&self) -> &str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -15825,7 +15825,7 @@ mod upgrade_model_state_guard_tests {
         }
         #[allow(clippy::unnecessary_literal_bound)]
         fn model_id(&self) -> &str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -15956,8 +15956,8 @@ mod upgrade_model_state_guard_tests {
         use sqlx::Row as _;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let models = [
-            ("claude-opus-4-7", 200_000, 16_000),
-            ("claude-sonnet-5", 64_000, 8_000),
+            ("claude-opus-5-5", 200_000, 16_000),
+            ("claude-sonnet-5-5", 64_000, 8_000),
         ];
         let registry = ModelRegistry::for_test_with_model_limits(
             models
@@ -16091,7 +16091,7 @@ mod upgrade_model_state_guard_tests {
             .db
             .update_conversation_model_and_effort(
                 id,
-                "claude-opus-4-7",
+                "claude-opus-5-5",
                 None,
                 phoenix_core::domain::llm_types::ServiceTier::Standard,
                 "anthropic",
@@ -16386,7 +16386,7 @@ default = ["one", "two", "plain"]
     async fn model_switch_with_omitted_plan_takes_the_target_default() {
         let state = two_plan_state().await;
         seed_plan(&state, "plan-model-switch", GPT, "beta").await;
-        upgrade_via(&state, "plan-model-switch", "claude-sonnet-5", None)
+        upgrade_via(&state, "plan-model-switch", "claude-sonnet-5-5", None)
             .await
             .unwrap();
         assert_eq!(
@@ -16514,7 +16514,7 @@ default = ["one", "two", "plain"]
                 "child",
                 "/tmp",
                 &parent.id,
-                "gpt-5.6-sol",
+                "gpt-6.2-sol",
                 &crate::db::ConvMode::Direct,
                 parent.llm_language,
                 parent.attached_work_scope_id.as_ref(),
@@ -16527,7 +16527,9 @@ default = ["one", "two", "plain"]
             .await
             .unwrap();
 
-        upgrade(&state, &child.id, "claude-sonnet-5").await.unwrap();
+        upgrade(&state, &child.id, "claude-sonnet-5-5")
+            .await
+            .unwrap();
 
         assert_eq!(
             state
@@ -16537,7 +16539,7 @@ default = ["one", "two", "plain"]
                 .unwrap()
                 .model
                 .as_deref(),
-            Some("claude-sonnet-5")
+            Some("claude-sonnet-5-5")
         );
         assert_eq!(
             state
@@ -16576,14 +16578,14 @@ default = ["one", "two", "plain"]
             .await
             .expect("set error");
 
-        upgrade(&state, "c-err", "claude-sonnet-5")
+        upgrade(&state, "c-err", "claude-sonnet-5-5")
             .await
             .expect("model switch must be allowed from Error");
 
         let conv = state.db.get_conversation("c-err").await.expect("reload");
         assert_eq!(
             conv.model.as_deref(),
-            Some("claude-sonnet-5"),
+            Some("claude-sonnet-5-5"),
             "new model must be persisted so the next retry picks it up"
         );
     }
@@ -16593,11 +16595,11 @@ default = ["one", "two", "plain"]
         let state = make_test_state().await;
         seed(&state, "c-idle").await;
         // create_conversation leaves the row Idle by default.
-        upgrade(&state, "c-idle", "claude-sonnet-5")
+        upgrade(&state, "c-idle", "claude-sonnet-5-5")
             .await
             .expect("model switch must be allowed from Idle");
         let conv = state.db.get_conversation("c-idle").await.expect("reload");
-        assert_eq!(conv.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(conv.model.as_deref(), Some("claude-sonnet-5-5"));
     }
 
     #[tokio::test]
@@ -16613,7 +16615,7 @@ default = ["one", "two", "plain"]
         .await
         .expect("mark history");
 
-        let err = upgrade(&state, "c-history", "claude-sonnet-5")
+        let err = upgrade(&state, "c-history", "claude-sonnet-5-5")
             .await
             .expect_err("History must reject model changes");
         assert!(matches!(
@@ -16625,7 +16627,7 @@ default = ["one", "two", "plain"]
             .get_conversation("c-history")
             .await
             .expect("reload");
-        assert_eq!(reloaded.model.as_deref(), Some("claude-opus-4-7"));
+        assert_eq!(reloaded.model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[tokio::test]
@@ -16638,7 +16640,7 @@ default = ["one", "two", "plain"]
             .await
             .expect("set busy");
 
-        let err = upgrade(&state, "c-busy", "claude-sonnet-5")
+        let err = upgrade(&state, "c-busy", "claude-sonnet-5-5")
             .await
             .expect_err("must reject while an LLM request is in flight");
         match err {
@@ -16651,7 +16653,7 @@ default = ["one", "two", "plain"]
 
         // Model must be unchanged.
         let conv = state.db.get_conversation("c-busy").await.expect("reload");
-        assert_eq!(conv.model.as_deref(), Some("claude-opus-4-7"));
+        assert_eq!(conv.model.as_deref(), Some("claude-opus-5-5"));
     }
 }
 
@@ -19820,7 +19822,7 @@ mod handoff_capacity_api_tests {
         }
         #[allow(clippy::unnecessary_literal_bound)]
         fn model_id(&self) -> &str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 

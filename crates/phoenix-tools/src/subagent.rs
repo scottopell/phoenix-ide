@@ -711,15 +711,26 @@ mod tests {
 
     #[test]
     fn schema_guidance_uses_exact_parent_qualification() {
-        for model in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-sol"] {
-            let tool = SpawnAgentsTool::new().with_parallel_work_capability(model);
-            assert!(tool.description().contains("may run in parallel"));
-            assert!(tool.description().contains("preserve unrelated edits"));
+        let qualified = SpawnAgentsTool::new().with_parallel_work_capability("gpt-6.2-sol");
+        let qualified_schema = qualified.input_schema();
+        let qualified_mode = qualified_schema["properties"]["tasks"]["items"]["properties"]["mode"]
+            ["description"]
+            .as_str()
+            .unwrap();
+        for guidance in [qualified.description().as_str(), qualified_mode] {
+            assert!(guidance.contains("Work sub-agents may run in parallel"));
+            assert!(guidance.contains("preserve unrelated edits"));
+            assert!(!guidance.contains("one at a time per parent"));
         }
 
+        // Retired built-in ids stay unqualified even when an operator reuses one.
         for model in [
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
             "gpt-6.2-astra",
-            "gpt-6.2-sol",
             "gpt-6.1-terra",
             "claude-fable-5-2",
             "claude-haiku-5-5",
@@ -755,6 +766,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn effective_description_and_schema_differ_for_qualified_and_unqualified_parents() {
+        let parallel = SpawnAgentsTool::new().with_parallel_work_capability("gpt-6.2-sol");
+        let single_writer = SpawnAgentsTool::new().with_parallel_work_capability("gpt-6.2-astra");
+        assert_ne!(parallel.description(), single_writer.description());
+        assert_ne!(parallel.input_schema(), single_writer.input_schema());
+        assert_eq!(
+            single_writer.description(),
+            SpawnAgentsTool::new().description()
+        );
+        assert_eq!(
+            single_writer.input_schema(),
+            SpawnAgentsTool::new().input_schema()
+        );
     }
 
     #[test]

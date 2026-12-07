@@ -324,7 +324,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
         assert!(catalog
             .select(Some("unavailable"), None, "sol", Some("codex"), None)
             .is_err());
-        let definition = catalog.tool_definition("gpt-5.6-luna", true, false);
+        let definition = catalog.tool_definition("gpt-6-luna", true, false);
         let agents = &definition.input_schema["properties"]["tasks"]["items"]["properties"]
             ["agent_type"]["enum"];
         assert_eq!(agents, &serde_json::json!(["reviewer"]));
@@ -334,19 +334,20 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
     #[test]
     fn tool_definition_uses_one_qualification_for_description_and_schema() {
         let catalog =
-            SpawnCatalog::resolve(&AgentConfig::default(), vec![route("gpt-6-sol", "codex")]);
-        for parent_model in ["gpt-6-sol", "gpt-6.1-sol"] {
-            let qualified = catalog.tool_definition(parent_model, true, false);
-            assert!(qualified.description.contains("may run in parallel"));
-            assert!(qualified
-                .input_schema
-                .to_string()
-                .contains("may run in parallel"));
-        }
+            SpawnCatalog::resolve(&AgentConfig::default(), vec![route("gpt-6.2-sol", "codex")]);
+        let qualified = catalog.tool_definition("gpt-6.2-sol", true, false);
+        assert!(qualified.description.contains("may run in parallel"));
+        assert!(qualified
+            .input_schema
+            .to_string()
+            .contains("may run in parallel"));
 
         for definition in [
             catalog.tool_definition("gpt-6-luna", true, false),
-            catalog.tool_definition("gpt-6-sol", false, false),
+            catalog.tool_definition("gpt-6.2-astra", true, false),
+            catalog.tool_definition("gpt-6-sol", true, false),
+            catalog.tool_definition("gpt-6.1-sol", true, false),
+            catalog.tool_definition("gpt-6.2-sol", false, false),
         ] {
             assert!(definition.description.contains("one at a time per parent"));
             assert!(definition
@@ -360,7 +361,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
     fn coordinator_schema_preserves_execution_choices_without_work_or_cwd() {
         let catalog =
             SpawnCatalog::resolve(&AgentConfig::default(), vec![route("gpt-6-luna", "codex")]);
-        let definition = catalog.tool_definition("gpt-6-sol", true, true);
+        let definition = catalog.tool_definition("gpt-6.2-sol", true, true);
         let props = &definition.input_schema["properties"]["tasks"]["items"]["properties"];
         assert!(props.get("cwd").is_none());
         assert_eq!(props["mode"]["enum"], serde_json::json!(["explore"]));
@@ -583,24 +584,24 @@ execution = [{model = "gpt-5.4-mini", connection = "codex", reasoning_effort = "
 "#,
         )
         .unwrap();
-        let catalog = SpawnCatalog::resolve(&config, vec![route("gpt-5.6-luna", "codex")]);
+        let catalog = SpawnCatalog::resolve(&config, vec![route("gpt-6-luna", "codex")]);
         let named = catalog
-            .select(Some("legacy"), None, "gpt-5.6-luna", Some("codex"), None)
+            .select(Some("legacy"), None, "gpt-6-luna", Some("codex"), None)
             .unwrap();
-        assert_eq!(named.execution.model, "gpt-5.6-luna");
+        assert_eq!(named.execution.model, "gpt-6-luna");
     }
 
     #[test]
     fn explicit_retired_model_does_not_remap_to_available_replacement() {
         let catalog =
-            SpawnCatalog::resolve(&AgentConfig::default(), vec![route("gpt-5.6-sol", "codex")]);
+            SpawnCatalog::resolve(&AgentConfig::default(), vec![route("gpt-6.2-sol", "codex")]);
         let selection = ExecutionSelection::Model {
             model: "gpt-5.4".to_string(),
             connection: "codex".to_string(),
             reasoning_effort: None,
         };
 
-        let Err(error) = catalog.select(None, Some(&selection), "gpt-5.6-sol", Some("codex"), None)
+        let Err(error) = catalog.select(None, Some(&selection), "gpt-6.2-sol", Some("codex"), None)
         else {
             panic!("explicit unavailable model must not be remapped");
         };
@@ -617,7 +618,7 @@ description = "Legacy worker"
 instructions = "Review."
 execution = [
  {model = "gpt-5.4", connection = "codex"},
- {model = "gpt-5.6-luna", connection = "codex"}
+ {model = "gpt-6-luna", connection = "codex"}
 ]
 "#,
         )
@@ -625,15 +626,15 @@ execution = [
         let catalog = SpawnCatalog::resolve(
             &config,
             vec![
-                route("gpt-5.6-luna", "codex"),
-                route("gpt-5.6-sol", "openai_responses"),
+                route("gpt-6-luna", "codex"),
+                route("gpt-6.2-sol", "openai_responses"),
             ],
         );
-        let Err(error) = catalog.select(Some("legacy"), None, "gpt-5.6-luna", Some("codex"), None)
+        let Err(error) = catalog.select(Some("legacy"), None, "gpt-6-luna", Some("codex"), None)
         else {
             panic!("unavailable required replacement must stop fallback");
         };
-        assert!(error.contains("requires replacement 'gpt-5.6-sol' through 'codex'"));
+        assert!(error.contains("requires replacement 'gpt-6.2-sol' through 'codex'"));
     }
 
     #[test]
@@ -647,12 +648,12 @@ execution = [
             &AgentConfig::default(),
             vec![
                 route("gpt-5.5", "openai_responses"),
-                route("gpt-5.6-sol", "codex"),
+                route("gpt-6.2-sol", "codex"),
             ],
         );
 
         let selected = catalog
-            .select(None, Some(&explicit), "gpt-5.6-sol", Some("codex"), None)
+            .select(None, Some(&explicit), "gpt-6.2-sol", Some("codex"), None)
             .unwrap();
         assert_eq!(selected.execution.model, "gpt-5.5");
         assert_eq!(selected.execution.connection, "openai_responses");

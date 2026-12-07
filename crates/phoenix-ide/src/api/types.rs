@@ -221,7 +221,7 @@ where
 /// Request to upgrade a conversation's model
 #[derive(Debug, Deserialize)]
 pub struct UpgradeModelRequest {
-    /// Target model ID (e.g., "claude-opus-4-7").
+    /// Target model ID (e.g., "claude-opus-5-5").
     pub model: String,
     /// Omission preserves a compatible override; null explicitly resets it.
     #[serde(default, deserialize_with = "deserialize_effort_update")]
