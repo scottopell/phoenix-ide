@@ -89,6 +89,7 @@ const productConversation = (title = 'Mobile Product'): ProductConversationListR
   cached_pr: null,
   monitored: false,
   question_with_coordinator_since: null,
+  work_in_flight: false,
   attention: null,
 });
 

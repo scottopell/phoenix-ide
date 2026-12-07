@@ -1,4 +1,4 @@
-import { memo, useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect } from 'react';
+import { Fragment, memo, useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect, useId } from 'react';
 import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { CachedPrSummary, ProductConversationListRow } from '../api';
@@ -60,6 +60,7 @@ interface ConversationListProps {
   footer?: ReactNode;
   coordinatorUnread?: 'marked' | 'new_activity' | null;
   listAvailability?: 'loading' | 'error' | 'available';
+  showMonitoredActivity?: boolean;
 }
 
 const MONITORED_EXPANDED_KEY = 'phoenix:conversation-list:monitored-expanded:v1';
@@ -159,9 +160,11 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
   onCloseMenu,
   menuRef,
   isMobileList = false,
+  inMonitoredGroup = false,
   now,
 }: {
   isMobileList?: boolean;
+  inMonitoredGroup?: boolean;
   /** List clock; re-renders the row when a question Ember holds returns to the user. */
   now: number;
   isMenuOpen: boolean;
@@ -188,7 +191,12 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
     'product-conversation-list-row',
   ].filter(Boolean).join(' ');
   const displayTitle = productConversationDisplayTitle(row);
-  const indicator = productConversationPresentationIndicator(row, now);
+  const presentation = productConversationPresentationIndicator(row, now);
+  const indicator = inMonitoredGroup && row.work_in_flight === false && presentation.dotClass === 'working'
+    ? (presentation.label === 'Working'
+      ? { label: 'Waiting', ariaLabel: 'Waiting', dotClass: 'terminal' }
+      : { ...presentation, dotClass: 'terminal' })
+    : presentation;
   const statusTitle = indicator.label;
   const closeAction = row.lifecycle.state === 'open' ? row.lifecycle.close_action : null;
   const closeUnavailableReason = closeAction?.availability === 'unavailable'
@@ -320,8 +328,10 @@ export function ConversationList({
   footer,
   coordinatorUnread = null,
   listAvailability = 'available',
+  showMonitoredActivity = true,
 }: ConversationListProps) {
   const [monitoredExpanded, setMonitoredExpanded] = useState(readMonitoredExpanded);
+  const monitoredGroupId = useId();
   const toggleMonitoredExpanded = useCallback(() => {
     setMonitoredExpanded((previous) => {
       const next = !previous;
@@ -398,13 +408,24 @@ export function ConversationList({
       )),
     [showArchived, archivedProductConversations, productConversations, activeSlug, questionClock],
   );
+  const { rows: monitoredRows, workingCount } = useMemo(() => {
+    const rows = monitoredSplit.monitored;
+    if (!showMonitoredActivity) return { rows, workingCount: null };
+    const working: ProductConversationListRow[] = [];
+    const other: ProductConversationListRow[] = [];
+    for (const row of rows) {
+      if (typeof row.work_in_flight !== 'boolean') return { rows, workingCount: null };
+      (row.work_in_flight ? working : other).push(row);
+    }
+    return { rows: [...working, ...other], workingCount: working.length };
+  }, [monitoredSplit.monitored, showMonitoredActivity]);
   const displayProductList = useMemo(
     () => (monitoredExpanded
-      ? [...monitoredSplit.monitored, ...monitoredSplit.own]
+      ? [...monitoredRows, ...monitoredSplit.own]
       : monitoredSplit.own),
-    [monitoredExpanded, monitoredSplit],
+    [monitoredExpanded, monitoredRows, monitoredSplit.own],
   );
-  const monitoredCount = monitoredSplit.monitored.length;
+  const monitoredCount = monitoredRows.length;
 
   useLayoutEffect(() => {
     if (expandedId && !menuRef.current) setExpandedId(null);
@@ -457,20 +478,8 @@ export function ConversationList({
   }, []);
 
   const isEmpty = displayProductList.length === 0 && monitoredCount === 0;
-  const monitoredGroupToggle = monitoredCount > 0 ? (
-    <li className="conv-monitored-group" key="monitored-group">
-      <button
-        type="button"
-        className="conv-monitored-toggle"
-        aria-expanded={monitoredExpanded}
-        onClick={toggleMonitoredExpanded}
-      >
-        <span aria-hidden="true">{monitoredExpanded ? '▾' : '▸'}</span>
-        <span>Ember is handling</span>
-        <span className="conv-monitored-count">{monitoredCount}</span>
-      </button>
-    </li>
-  ) : null;
+  const onlyWorking = !monitoredExpanded && workingCount === 1 ? monitoredRows[0] : undefined;
+  const workingTitle = onlyWorking ? productConversationDisplayTitle(onlyWorking) : null;
 
   const handleProductRowClick = useCallback(
     (productRow: ProductConversationListRow) => {
@@ -478,6 +487,25 @@ export function ConversationList({
       else navigate(productRow.canonical_route);
     },
     [navigate, onProductConversationClick],
+  );
+
+  const renderProductRow = (row: ProductConversationListRow, inMonitoredGroup = false) => (
+    <ProductConversationListRowView
+      key={row.product_conversation_id}
+      row={row}
+      now={questionClock}
+      isMobileList={isMobileList}
+      inMonitoredGroup={inMonitoredGroup}
+      isMenuOpen={expandedId === row.product_conversation_id}
+      onToggleMenu={toggleActions}
+      onCloseMenu={closeRowMenu}
+      menuRef={expandedId === row.product_conversation_id ? menuRef : undefined}
+      isActive={activeSlug === row.product_conversation_id || activeSlug === row.canonical_root.slug || activeSlug === row.canonical_root.transcript_row_id}
+      isKeyboardSelected={selectedId === row.product_conversation_id}
+      onClick={handleProductRowClick}
+      {...(onProductConversationClose ? { onProductConversationClose } : {})}
+      {...(onProductConversationRename ? { onProductConversationRename } : {})}
+    />
   );
 
   return (
@@ -552,24 +580,52 @@ export function ConversationList({
           ) : null
         ) : (
           <>
-            {monitoredGroupToggle}
-            {displayProductList.map((row) => (
-              <ProductConversationListRowView
-                key={row.product_conversation_id}
-                row={row}
-                now={questionClock}
-                isMobileList={isMobileList}
-                isMenuOpen={expandedId === row.product_conversation_id}
-                onToggleMenu={toggleActions}
-                onCloseMenu={closeRowMenu}
-                menuRef={expandedId === row.product_conversation_id ? menuRef : undefined}
-                isActive={activeSlug === row.product_conversation_id || activeSlug === row.canonical_root.slug || activeSlug === row.canonical_root.transcript_row_id}
-                isKeyboardSelected={selectedId === row.product_conversation_id}
-                onClick={handleProductRowClick}
-                {...(onProductConversationClose ? { onProductConversationClose } : {})}
-                {...(onProductConversationRename ? { onProductConversationRename } : {})}
-              />
-            ))}
+            {monitoredCount > 0 && (
+              <li className="conv-monitored-group">
+                <button
+                  type="button"
+                  className="conv-monitored-toggle"
+                  aria-expanded={monitoredExpanded}
+                  aria-controls={monitoredGroupId}
+                  onClick={toggleMonitoredExpanded}
+                >
+                  <span aria-hidden="true">{monitoredExpanded ? '▾' : '▸'}</span>
+                  <span className="conv-monitored-summary">
+                    <span className="conv-monitored-heading">
+                      Ember is handling <span className="conv-monitored-count">{monitoredCount}</span>
+                    </span>
+                    {workingCount !== null && (
+                      <span className={workingCount ? 'conv-monitored-activity running' : 'conv-monitored-activity'}>
+                        {workingCount ? `${workingCount} working` : 'None running'}
+                      </span>
+                    )}
+                    {workingTitle && (
+                      <span className="conv-monitored-preview" title={workingTitle}>
+                        {workingTitle}
+                      </span>
+                    )}
+                  </span>
+                </button>
+                <ul
+                  id={monitoredGroupId}
+                  className="conv-monitored-rows"
+                  aria-label="Conversations watched by Ember"
+                  hidden={!monitoredExpanded}
+                >
+                  {monitoredExpanded && monitoredRows.map((row, index) => (
+                    <Fragment key={row.product_conversation_id}>
+                      {workingCount !== null && (index === 0 || index === workingCount) && (
+                        <li className="conv-monitored-section" role="presentation">
+                          {index < workingCount ? 'Working now' : 'Other watched'}
+                        </li>
+                      )}
+                      {renderProductRow(row, true)}
+                    </Fragment>
+                  ))}
+                </ul>
+              </li>
+            )}
+            {monitoredSplit.own.map((row) => renderProductRow(row))}
           </>
         )}
       </ul>

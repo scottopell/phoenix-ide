@@ -20,4 +20,8 @@ question_with_coordinator_since: string | null,
 /**
  * What the latest transcript row waits on the user for, when it does.
  */
-attention: ProductConversationAttentionView | null, };
+attention: ProductConversationAttentionView | null, 
+/**
+ * Whether the latest transcript has work in flight.
+ */
+work_in_flight: boolean, };

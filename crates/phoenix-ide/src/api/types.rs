@@ -472,6 +472,8 @@ pub struct ProductConversationListRow {
     pub question_with_coordinator_since: Option<String>,
     /// What the latest transcript row waits on the user for, when it does.
     pub attention: Option<ProductConversationAttentionView>,
+    /// Whether the latest transcript has work in flight.
+    pub work_in_flight: bool,
 }
 
 /// The user input a conversation's latest transcript row waits for. Each

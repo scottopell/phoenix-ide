@@ -144,6 +144,7 @@ const visualProductRows: ProductConversationListRow[] = ([
   presentation: { kind: 'state', display_name: title, presentation_mode: presentationMode },
   monitored: false,
   question_with_coordinator_since: null,
+  work_in_flight: false,
   attention: null,
   read_state: readState === 'unread' ? { state: 'unread', reason: 'new_activity' } : { state: 'read' },
   cached_pr: prState === null ? null : {
@@ -173,6 +174,7 @@ const productConversations: Partial<Record<SidebarScenario['id'], ProductConvers
       presentation: { kind: 'state', display_name: 'Fixture Product Root', presentation_mode: 'working' },
       monitored: false,
       question_with_coordinator_since: null,
+      work_in_flight: false,
       attention: null,
       read_state: { state: 'read' },
       cached_pr: null,

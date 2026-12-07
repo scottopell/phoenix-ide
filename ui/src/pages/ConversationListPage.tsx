@@ -289,6 +289,7 @@ export function ConversationListPage() {
               refreshNotice={<ListRefreshNotice list={productList} showsHistory={showArchived} />}
               productConversations={openProductConversations}
               archivedProductConversations={archivedProductConversations}
+              showMonitoredActivity={productList.fresh && productList.error === null}
               showArchived={showArchived}
               onToggleArchived={handleToggleArchived}
               onNewConversation={handleNewConversation}

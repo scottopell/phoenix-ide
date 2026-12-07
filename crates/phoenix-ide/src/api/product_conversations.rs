@@ -1047,6 +1047,39 @@ pub(crate) fn list_row(
             &projection.latest_state,
             projection.latest_continued_in_conv_id.is_some(),
         ),
+        work_in_flight: work_in_flight(&projection.latest_state),
+    }
+}
+
+fn work_in_flight(state: &crate::state_machine::ConvState) -> bool {
+    use crate::state_machine::ConvState;
+    use phoenix_core::domain::sm_state::ServerOverloadPhase;
+
+    match state {
+        ConvState::ServerOverloadRetrying { retry } => {
+            matches!(retry.phase, ServerOverloadPhase::InFlight)
+        }
+        ConvState::LlmRequesting { .. }
+        | ConvState::SeededLlmRequesting { .. }
+        | ConvState::Provisioning { .. }
+        | ConvState::ToolExecuting { .. }
+        | ConvState::CancellingTool { .. }
+        | ConvState::AwaitingSubAgents { .. }
+        | ConvState::CancellingSubAgents { .. }
+        | ConvState::AwaitingContinuation { .. } => true,
+        ConvState::Idle
+        | ConvState::AwaitingRecovery { .. }
+        | ConvState::AwaitingTaskApproval { .. }
+        | ConvState::AwaitingUserResponse { .. }
+        | ConvState::ContextExhausted { .. }
+        | ConvState::Error { .. }
+        | ConvState::RecoverableContinuationFailure { .. }
+        | ConvState::CreationFailed { .. }
+        | ConvState::CreationCancelled { .. }
+        | ConvState::Completed { .. }
+        | ConvState::Failed { .. }
+        | ConvState::HandedOff { .. }
+        | ConvState::Terminal => false,
     }
 }
 
@@ -4439,6 +4472,57 @@ mod tests {
                 list_row_json(&snapshot, "waiting").unwrap()["presentation"]["presentation_mode"],
                 "needs_action"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_stream_distinguishes_retry_delay_from_in_flight_work() {
+        use futures::StreamExt as _;
+        use phoenix_core::domain::sm_state::{
+            ServerOverloadPhase, ServerOverloadRetry, ServerOverloadTarget,
+        };
+
+        let (state, _) = list_stream_fixture("retrying-work").await;
+        let mut stream = Box::pin(
+            list_snapshots(
+                state.clone(),
+                ListLifecycle::Open,
+                crate::db::list_write::subscribe(),
+            )
+            .await
+            .unwrap(),
+        );
+        let row = |snapshot| list_row_json(&snapshot, "retrying-work").unwrap();
+        assert_eq!(row(stream.next().await.unwrap())["work_in_flight"], false);
+        let started_at = chrono::Utc::now();
+        let retry_at = started_at + chrono::Duration::seconds(30);
+        for (phase, working) in [
+            (ServerOverloadPhase::Waiting { retry_at }, false),
+            (ServerOverloadPhase::InFlight, true),
+        ] {
+            let next = ConvState::ServerOverloadRetrying {
+                retry: ServerOverloadRetry {
+                    target: ServerOverloadTarget::Ordinary,
+                    phase,
+                    attempt: 1,
+                    started_at,
+                    deadline_at: started_at + chrono::Duration::minutes(1),
+                    logical_request_id: "retrying-request".into(),
+                    model_id: "model".into(),
+                },
+            };
+            state
+                .db
+                .update_conversation_state("retrying-work", &next)
+                .await
+                .unwrap();
+            let snapshot = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+                .await
+                .expect("a fresh list after retry state changed")
+                .unwrap();
+            let row = row(snapshot);
+            assert_eq!(row["presentation"]["presentation_mode"], "working");
+            assert_eq!(row["work_in_flight"], working);
         }
     }
 

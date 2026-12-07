@@ -81,12 +81,15 @@ export function useKeyboardNav(options: KeyboardNavOptions = {}) {
   const { items = [], onSelect, onNew, enabled = true } = options;
   const navigate = useNavigate();
   const { hasActiveScope } = useFocusScope();
-  const [selectedIndex, setSelectedIndex] = useState(-1);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIndex = items.findIndex((item) => item.id === selectedId);
 
-  // Reset selection when items change
   useEffect(() => {
-    setSelectedIndex(-1);
+    setSelectedId(null);
   }, [items.length]);
+  useEffect(() => {
+    if (selectedIndex < 0) setSelectedId(null);
+  }, [selectedIndex]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -106,9 +109,7 @@ export function useKeyboardNav(options: KeyboardNavOptions = {}) {
         case 'ArrowDown':
           e.preventDefault();
           if (items.length > 0) {
-            setSelectedIndex((prev) => 
-              prev < items.length - 1 ? prev + 1 : prev
-            );
+            setSelectedId(items[Math.min(selectedIndex + 1, items.length - 1)]?.id ?? null);
           }
           break;
 
@@ -116,7 +117,7 @@ export function useKeyboardNav(options: KeyboardNavOptions = {}) {
         case 'ArrowUp':
           e.preventDefault();
           if (items.length > 0) {
-            setSelectedIndex((prev) => (prev > 0 ? prev - 1 : 0));
+            setSelectedId(items[Math.max(selectedIndex - 1, 0)]?.id ?? null);
           }
           break;
 
@@ -143,13 +144,13 @@ export function useKeyboardNav(options: KeyboardNavOptions = {}) {
 
         case 'Escape':
           // Clear selection (global handler does navigation)
-          setSelectedIndex(-1);
+          setSelectedId(null);
           break;
 
         case 'g':
           // gg = go to top
           if (selectedIndex !== -1) {
-            setSelectedIndex(0);
+            setSelectedId(items[0]?.id ?? null);
           }
           break;
       }
@@ -171,9 +172,5 @@ export function useKeyboardNav(options: KeyboardNavOptions = {}) {
     }
   }, [selectedIndex, items]);
 
-  return {
-    selectedIndex,
-    selectedId: selectedIndex >= 0 ? items[selectedIndex]?.id : null,
-    setSelectedIndex,
-  };
+  return { selectedId: selectedIndex >= 0 ? selectedId : null };
 }

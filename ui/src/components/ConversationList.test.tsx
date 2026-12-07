@@ -146,6 +146,7 @@ const makeProductConversation = (id: string, overrides: Partial<ProductConversat
   cached_pr: null,
   monitored: false,
   question_with_coordinator_since: null,
+  work_in_flight: false,
   attention: null,
   ...overrides,
 });
@@ -666,6 +667,7 @@ describe('ConversationList — conversations Ember monitors', () => {
     const toggle = first.getByRole('button', { name: /Ember is handling/ });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(toggle).toHaveTextContent('1');
+    expect(toggle).toHaveTextContent('None running');
     expect(first.container.querySelector('#conv-list')?.firstElementChild).toContainElement(toggle);
 
     fireEvent.click(toggle);
@@ -679,6 +681,53 @@ describe('ConversationList — conversations Ember monitors', () => {
       second.getByRole('button', { name: /Ember is handling/ }),
     );
     expect(ids(second.container)).toEqual(['quiet', 'mine', 'asking']);
+  });
+
+  it('updates the collapsed activity and groups working conversations ahead of other watched rows', () => {
+    const ownWork = makeProductConversation('own', { work_in_flight: true });
+    const waiting = makeProductConversation('waiting', {
+      monitored: true,
+      presentation: { kind: 'state', display_name: 'Backoff', presentation_mode: 'working' },
+    });
+    const working = (id: string) => makeProductConversation(id, {
+      monitored: true,
+      work_in_flight: true,
+      presentation: { kind: 'state', display_name: id, presentation_mode: 'working' },
+    });
+    const first = working('ci');
+    const second = working('audit');
+    const list = (rows: ProductConversationListRow[], showMonitoredActivity = true) => (
+      <MemoryRouter>
+        <ConversationList {...defaultProps} productConversations={rows} showMonitoredActivity={showMonitoredActivity} />
+      </MemoryRouter>
+    );
+    const view = render(list([ownWork, waiting, first]));
+    const toggle = view.getByRole('button', { name: /Ember is handling/ });
+    expect(toggle).toHaveTextContent('1 working');
+    expect(toggle).toHaveTextContent('ci');
+    expect(ids(view.container)).toEqual(['own']);
+
+    view.rerender(list([ownWork, waiting, first, second]));
+    expect(toggle).toHaveTextContent('2 working');
+    expect(toggle).not.toHaveTextContent('ci');
+    fireEvent.click(toggle);
+    const watched = view.getByRole('list', { name: 'Conversations watched by Ember' });
+    expect(toggle).toHaveAttribute('aria-controls', watched.id);
+    expect(ids(watched)).toEqual(['ci', 'audit', 'waiting']);
+    expect(within(watched).getByText('Working now')).toBeVisible();
+    expect(within(watched).getByText('Other watched')).toBeVisible();
+    expect(within(watched).getByRole('img', { name: 'Waiting' })).toBeVisible();
+    expect(ids(view.container)).toEqual(['ci', 'audit', 'waiting', 'own']);
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    view.rerender(list([ownWork, waiting, { ...first, work_in_flight: false }, second]));
+    expect(ids(watched)).toEqual(['audit', 'waiting', 'ci']);
+    expect(watched.querySelector('.keyboard-selected')).toHaveAttribute('data-product-conversation-id', 'ci');
+
+    fireEvent.click(toggle);
+    view.rerender(list([ownWork, waiting, first, second], false));
+    expect(toggle).not.toHaveTextContent(/working|none running/i);
+    expect(ids(view.container)).toEqual(['own']);
   });
 
   it('shows no group when nothing is monitored and keeps the open row visible', () => {
