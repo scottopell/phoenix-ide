@@ -39,7 +39,11 @@ interface ErrorInfo {
 
 const MAX_RETRIES = 3;
 
-export function CredentialHelperPanel({ active, onDismiss, plan }: CredentialHelperPanelProps) {
+export function CredentialHelperPanel(props: CredentialHelperPanelProps) {
+  return <CredentialHelperPanelInstance key={props.plan} {...props} />;
+}
+
+function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHelperPanelProps) {
   const [lines, setLines] = useState<string[]>([]);
   const [stripState, setStripState] = useState<StripState>('connecting');
   const [errorInfo, setErrorInfo] = useState<ErrorInfo | null>(null);
