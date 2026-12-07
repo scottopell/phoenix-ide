@@ -22,6 +22,7 @@ use axum::{
     Json,
 };
 use chrono::{Duration, Utc};
+use phoenix_core::builtin_models::{BuiltinModelId, RetiredModelId};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use ts_rs::TS;
@@ -115,87 +116,62 @@ fn unknown_turn_cost() -> TurnCost {
     }
 }
 
-fn model_pricing(model: &str) -> Option<ModelPricing> {
+const fn price(input: f64, output: f64, cache_write: f64, cache_read: f64) -> ModelPricing {
+    ModelPricing {
+        input,
+        output,
+        cache_write,
+        cache_read,
+    }
+}
+
+/// Built-in model pricing. `None` means Phoenix has no verified price for
+/// that model, so its turns report unknown cost rather than zero.
+const fn builtin_pricing(model: BuiltinModelId) -> Option<ModelPricing> {
     match model {
-        "claude-opus-5-5" => Some(ModelPricing {
-            input: 4.00,
-            output: 20.00,
-            cache_write: 5.00,
-            cache_read: 0.20,
-        }),
-        "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => Some(ModelPricing {
-            input: 15.00,
-            output: 75.00,
-            cache_write: 18.75,
-            cache_read: 1.50,
-        }),
-        "claude-sonnet-5-5" | "claude-sonnet-5" => Some(ModelPricing {
-            input: 2.00,
-            output: 10.00,
-            cache_write: 2.50,
-            cache_read: 0.20,
-        }),
-        "claude-sonnet-4-6" => Some(ModelPricing {
-            input: 3.00,
-            output: 15.00,
-            cache_write: 3.75,
-            cache_read: 0.30,
-        }),
-        "claude-haiku-4-5" => Some(ModelPricing {
-            input: 0.80,
-            output: 4.00,
-            cache_write: 1.00,
-            cache_read: 0.08,
-        }),
-        "gpt-5.6-sol" => Some(ModelPricing {
-            input: 5.00,
-            output: 30.00,
-            cache_write: 6.25,
-            cache_read: 0.50,
-        }),
-        "gpt-5.6-terra" => Some(ModelPricing {
-            input: 2.50,
-            output: 15.00,
-            cache_write: 3.125,
-            cache_read: 0.25,
-        }),
-        "gpt-5.6-luna" => Some(ModelPricing {
-            input: 1.00,
-            output: 6.00,
-            cache_write: 1.25,
-            cache_read: 0.10,
-        }),
-        "gpt-5.5" => Some(ModelPricing {
-            input: 5.00,
-            output: 30.00,
-            cache_write: 5.00,
-            cache_read: 0.50,
-        }),
-        "gpt-5.4" => Some(ModelPricing {
-            input: 2.50,
-            output: 15.00,
-            cache_write: 2.50,
-            cache_read: 0.25,
-        }),
-        "gpt-5.4-mini" => Some(ModelPricing {
-            input: 0.75,
-            output: 4.50,
-            cache_write: 0.75,
-            cache_read: 0.075,
-        }),
-        "gpt-5.3-codex" => Some(ModelPricing {
-            input: 1.25,
-            output: 10.00,
-            cache_write: 1.25,
-            cache_read: 0.125,
-        }),
-        "mock" => Some(ModelPricing {
-            input: 0.0,
-            output: 0.0,
-            cache_write: 0.0,
-            cache_read: 0.0,
-        }),
-        _ => None,
+        BuiltinModelId::ClaudeOpus55 => Some(price(4.00, 20.00, 5.00, 0.20)),
+        BuiltinModelId::ClaudeSonnet55 => Some(price(2.00, 10.00, 2.50, 0.20)),
+        BuiltinModelId::Mock => Some(price(0.0, 0.0, 0.0, 0.0)),
+        BuiltinModelId::ClaudeFable52
+        | BuiltinModelId::ClaudeHaiku55
+        | BuiltinModelId::GoogleGemini4Neon
+        | BuiltinModelId::GoogleGemini4Hydrogen
+        | BuiltinModelId::GoogleGemini4Carbon
+        | BuiltinModelId::GoogleGemini4Argon
+        | BuiltinModelId::GoogleGemini38Flash
+        | BuiltinModelId::Gpt62Astra
+        | BuiltinModelId::Gpt62Sol
+        | BuiltinModelId::Gpt61Terra
+        | BuiltinModelId::Gpt6Luna => None,
+    }
+}
+
+/// Pricing for retired built-ins, kept because historical turns retain their
+/// original model identity.
+const fn retired_pricing(model: RetiredModelId) -> Option<ModelPricing> {
+    match model {
+        RetiredModelId::ClaudeOpus46
+        | RetiredModelId::ClaudeOpus47
+        | RetiredModelId::ClaudeOpus48 => Some(price(15.00, 75.00, 18.75, 1.50)),
+        RetiredModelId::ClaudeSonnet5 => Some(price(2.00, 10.00, 2.50, 0.20)),
+        RetiredModelId::ClaudeSonnet46 => Some(price(3.00, 15.00, 3.75, 0.30)),
+        RetiredModelId::ClaudeHaiku45 => Some(price(0.80, 4.00, 1.00, 0.08)),
+        RetiredModelId::Gpt56Sol => Some(price(5.00, 30.00, 6.25, 0.50)),
+        RetiredModelId::Gpt56Terra => Some(price(2.50, 15.00, 3.125, 0.25)),
+        RetiredModelId::Gpt56Luna => Some(price(1.00, 6.00, 1.25, 0.10)),
+        RetiredModelId::Gpt55 => Some(price(5.00, 30.00, 5.00, 0.50)),
+        RetiredModelId::Gpt54 => Some(price(2.50, 15.00, 2.50, 0.25)),
+        RetiredModelId::Gpt54Mini => Some(price(0.75, 4.50, 0.75, 0.075)),
+        RetiredModelId::Gpt53Codex => Some(price(1.25, 10.00, 1.25, 0.125)),
+        RetiredModelId::Gpt6Astra | RetiredModelId::Gpt6Sol | RetiredModelId::Gpt61Sol => None,
+    }
+}
+
+fn model_pricing(model: &str) -> Option<ModelPricing> {
+    if let Some(builtin) = BuiltinModelId::from_id(model) {
+        builtin_pricing(builtin)
+    } else {
+        RetiredModelId::from_id(model).and_then(retired_pricing)
     }
 }
 
@@ -221,7 +197,7 @@ pub(crate) fn calculate_turn_cost_for_tier(
     cache_read: i64,
 ) -> TurnCost {
     model_pricing(model).map_or_else(unknown_turn_cost, |mut pricing| {
-        if model == "claude-opus-5-5"
+        if BuiltinModelId::from_id(model) == Some(BuiltinModelId::ClaudeOpus55)
             && service_tier == phoenix_core::domain::llm_types::ServiceTier::Fast
         {
             pricing.input *= 2.0;

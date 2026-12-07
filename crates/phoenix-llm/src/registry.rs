@@ -7,6 +7,7 @@ use super::{
     all_models, codex_credential, merge_model_specs, CodexCredential, LlmService, LlmServiceImpl,
     LlmTransport, LoggingService, ModelBackend, ModelInfo, ModelSource,
 };
+use phoenix_core::builtin_models::{BuiltinModelId, RetiredModelId};
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -938,13 +939,28 @@ pub struct ModelRegistry {
     config: Arc<LlmConfig>,
 }
 
+/// Product default preference when no available `DEFAULT_MODEL` override is set.
+pub const DEFAULT_MODEL_PREFERENCE: &[BuiltinModelId] = &[
+    BuiltinModelId::Gpt62Sol,
+    BuiltinModelId::ClaudeSonnet55,
+    BuiltinModelId::Gpt62Astra,
+    BuiltinModelId::Gpt61Terra,
+    BuiltinModelId::Gpt6Luna,
+    BuiltinModelId::Mock,
+];
+
+/// Mid-tier ("Sonnet-class") preference order for chain Q&A.
+pub const MID_TIER_MODELS: &[BuiltinModelId] =
+    &[BuiltinModelId::ClaudeSonnet55, BuiltinModelId::Gpt62Sol];
+
+/// Cheap/fast preference order for auxiliary tasks such as title generation.
+pub const CHEAP_MODELS: &[BuiltinModelId] =
+    &[BuiltinModelId::ClaudeHaiku55, BuiltinModelId::Gpt6Luna];
+
+/// The built-in replacement for a retired built-in model identifier.
 #[must_use]
 pub fn legacy_model_replacement(model_id: &str) -> Option<&'static str> {
-    match model_id {
-        "gpt-5.4-mini" => Some("gpt-5.6-luna"),
-        "gpt-5.3-codex" | "gpt-5.4" | "gpt-5.5" => Some("gpt-5.6-sol"),
-        _ => None,
-    }
+    RetiredModelId::from_id(model_id).map(|retired| retired.replacement().as_str())
 }
 
 impl ModelRegistry {
@@ -1345,20 +1361,6 @@ impl ModelRegistry {
 
     /// Pick the default model from available services.
     fn pick_default_model(routes: &RouteMap, config: &LlmConfig) -> String {
-        const PREFERRED: &[&str] = &[
-            "gpt-6.2-sol",
-            "gpt-6.1-sol",
-            "claude-sonnet-5",
-            "claude-sonnet-4-6",
-            "claude-sonnet-4-5",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-luna",
-            "gpt-5.6-terra",
-            "mock",
-        ];
         let has = |id: &str| routes.keys().any(|route| route.model == id);
         // Honor `DEFAULT_MODEL` only if it actually got registered. A
         // configured default that points at e.g. an OpenAI model when codex
@@ -1373,12 +1375,12 @@ impl ModelRegistry {
                 "DEFAULT_MODEL is configured but not available; falling back to a registered model"
             );
         }
-        PREFERRED
+        DEFAULT_MODEL_PREFERENCE
             .iter()
-            .find(|id| has(id))
-            .map(|id| (*id).to_string())
+            .find(|id| has(id.as_str()))
+            .map(|id| id.as_str().to_string())
             .or_else(|| routes.keys().next().map(|route| route.model.clone()))
-            .unwrap_or_else(|| "claude-sonnet-5".to_string())
+            .unwrap_or_else(|| BuiltinModelId::Gpt62Sol.as_str().to_string())
     }
 
     /// Create a registry and complete one listing pass before returning.
@@ -1722,9 +1724,10 @@ impl ModelRegistry {
 
     /// Get the default model ID
     pub fn default_model_id(&self) -> String {
-        self.default_model
-            .read()
-            .map_or_else(|_| "gpt-5.6-sol".to_string(), |model| model.clone())
+        self.default_model.read().map_or_else(
+            |_| BuiltinModelId::Gpt62Sol.as_str().to_string(),
+            |model| model.clone(),
+        )
     }
 
     #[must_use]
@@ -2134,20 +2137,23 @@ impl ModelRegistry {
     pub fn for_test_with_sonnet(service: Arc<dyn LlmService>) -> Self {
         let specs: HashMap<String, super::ModelSpec> = all_models()
             .into_iter()
-            .filter(|spec| spec.id == "claude-sonnet-5")
+            .filter(|spec| spec.id == BuiltinModelId::ClaudeSonnet55)
             .map(|mut spec| {
                 // The injected service declares no reasoning-effort capabilities.
                 spec.effort_capabilities = super::EffortCapabilities::Unknown;
                 (spec.id.clone(), spec)
             })
             .collect();
-        let (id, route) = Self::legacy_route(&specs["claude-sonnet-5"], service);
+        let (id, route) =
+            Self::legacy_route(&specs[BuiltinModelId::ClaudeSonnet55.as_str()], service);
         let mut routes = RouteMap::new();
         routes.insert(id, route);
         Self {
             routes: std::sync::RwLock::new(routes),
             specs: std::sync::RwLock::new(specs),
-            default_model: std::sync::RwLock::new("claude-sonnet-5".to_string()),
+            default_model: std::sync::RwLock::new(
+                BuiltinModelId::ClaudeSonnet55.as_str().to_string(),
+            ),
             codex_bridge_loaded_at_startup: false,
             current_codex_loaded_path: std::sync::RwLock::new(None),
             current_codex_credential: std::sync::RwLock::new(None),
@@ -2197,30 +2203,23 @@ impl ModelRegistry {
     /// don't drift. Returns the (`model_id`, service) pair so the caller
     /// can persist the identifier into `chain_qa.model`.
     ///
-    /// Preference order: claude-sonnet-5 → claude-sonnet-4-6 → gpt-6-sol → gpt-5.6-sol → registry default.
+    /// Preference order: [`MID_TIER_MODELS`], then the registry default.
     /// Returns None only when the registry has no models at all.
     pub fn get_mid_tier_model(&self) -> Option<(String, Arc<dyn LlmService>)> {
-        const PREFERRED: &[&str] = &[
-            "claude-sonnet-5",
-            "claude-sonnet-4-6",
-            "gpt-6-sol",
-            "gpt-5.6-sol",
-        ];
-        for id in PREFERRED {
-            if let Some(service) = self.get(id) {
-                return Some(((*id).to_string(), service));
+        for id in MID_TIER_MODELS {
+            if let Some(service) = self.get(id.as_str()) {
+                return Some((id.as_str().to_string(), service));
             }
         }
         self.default().map(|s| (self.default_model_id(), s))
     }
 
     /// Get a cheap/fast model for auxiliary tasks like title generation.
-    /// Prefers: claude-haiku-4-5 > gpt-5.6-luna > any available model
+    /// Prefers [`CHEAP_MODELS`] in order, then the registry default.
     pub fn get_cheap_model_with_id(&self) -> Option<(String, Arc<dyn LlmService>)> {
-        const CHEAP_MODELS: &[&str] = &["claude-haiku-4-5", "gpt-5.6-luna"];
         for model_id in CHEAP_MODELS {
-            if let Some(service) = self.get(model_id) {
-                return Some(((*model_id).to_string(), service));
+            if let Some(service) = self.get(model_id.as_str()) {
+                return Some((model_id.as_str().to_string(), service));
             }
         }
         self.default()
@@ -2250,21 +2249,19 @@ impl ModelRegistry {
             return parent_model_id.to_string();
         }
 
-        let candidates: &[&str] = match parent_backend {
-            ModelBackend::Anthropic => &["claude-haiku-4-5"],
-            ModelBackend::OpenAIResponses => &["gpt-5.6-luna"],
+        let candidate = match parent_backend {
+            ModelBackend::Anthropic => BuiltinModelId::ClaudeHaiku55,
+            ModelBackend::OpenAIResponses => BuiltinModelId::Gpt6Luna,
             ModelBackend::OpenAIChatCompletions => return parent_model_id.to_string(),
-            ModelBackend::Mock => return "mock".to_string(),
+            ModelBackend::Mock => return BuiltinModelId::Mock.as_str().to_string(),
         };
 
         let routes = self.advertised_routes();
-        candidates
-            .iter()
-            .find(|id| routes.keys().any(|route| route.model == **id))
-            .map_or_else(
-                || parent_model_id.to_string(),
-                std::string::ToString::to_string,
-            )
+        if routes.keys().any(|route| route.model == candidate.as_str()) {
+            candidate.as_str().to_string()
+        } else {
+            parent_model_id.to_string()
+        }
     }
 
     pub fn current_codex_credential(&self) -> Option<Arc<CodexCredential>> {
@@ -2882,18 +2879,40 @@ mod tests {
 
     #[test]
     fn legacy_model_replacements_are_explicit_and_exhaustive() {
+        for retired in RetiredModelId::ALL {
+            let target = legacy_model_replacement(retired.as_str()).expect("retired maps");
+            assert!(
+                all_models().iter().any(|spec| spec.id == target),
+                "{retired} -> {target} must be a built-in"
+            );
+        }
+        assert_eq!(legacy_model_replacement("gpt-5.5"), Some("gpt-6.2-sol"));
         assert_eq!(
-            legacy_model_replacement("gpt-5.3-codex"),
-            Some("gpt-5.6-sol")
+            legacy_model_replacement("gpt-6-astra"),
+            Some("gpt-6.2-astra")
         );
         assert_eq!(
-            legacy_model_replacement("gpt-5.4-mini"),
-            Some("gpt-5.6-luna")
+            legacy_model_replacement("claude-haiku-4-5"),
+            Some("claude-haiku-5-5")
         );
-        assert_eq!(legacy_model_replacement("gpt-5.4"), Some("gpt-5.6-sol"));
-        assert_eq!(legacy_model_replacement("gpt-5.5"), Some("gpt-5.6-sol"));
-        assert_eq!(legacy_model_replacement("gpt-5.6-sol"), None);
+        for model in BuiltinModelId::ALL {
+            assert_eq!(legacy_model_replacement(model.as_str()), None, "{model}");
+        }
         assert_eq!(legacy_model_replacement("custom/gpt-5.5"), None);
+    }
+
+    #[test]
+    fn internal_model_preferences_name_catalog_models() {
+        let catalog: Vec<String> = all_models().into_iter().map(|spec| spec.id).collect();
+        for model in DEFAULT_MODEL_PREFERENCE
+            .iter()
+            .chain(MID_TIER_MODELS)
+            .chain(CHEAP_MODELS)
+            .chain(phoenix_core::subagent_qualification::PARALLEL_WORK_QUALIFIED_MODELS)
+        {
+            assert!(catalog.iter().any(|id| id == model.as_str()), "{model}");
+        }
+        assert_eq!(DEFAULT_MODEL_PREFERENCE[0], BuiltinModelId::Gpt62Sol);
     }
 
     #[test]

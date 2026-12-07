@@ -9,7 +9,7 @@ mod apply;
 mod source;
 mod storage;
 
-pub const SCAN_MODEL: &str = "gpt-6-luna";
+pub const SCAN_MODEL: &str = phoenix_core::builtin_models::BuiltinModelId::Gpt6Luna.as_str();
 pub const SCAN_MAX_INPUT_BYTES: usize = 24 * 1024;
 pub const SCAN_MAX_OUTPUT_TOKENS: u32 = 2048;
 pub const SCAN_MAX_OUTPUT_BYTES: usize = 16 * 1024;

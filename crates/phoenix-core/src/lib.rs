@@ -5,6 +5,7 @@
 //! Every other phoenix-ide crate depends on it; it depends on nothing in the
 //! workspace. See `specs/` for the layering rationale.
 
+pub mod builtin_models;
 pub mod child_env;
 pub mod domain;
 pub mod file_viewer;

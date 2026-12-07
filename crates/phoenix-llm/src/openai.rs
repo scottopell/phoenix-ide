@@ -2,6 +2,7 @@
 
 use super::headers::apply_source_header;
 use super::models::{ModelSpec, RequestModelName};
+use phoenix_core::builtin_models::{BuiltinModelId, RetiredModelId};
 use super::rate_limit::{
     normalize_credit_depletion, parse_active_limit, parse_credits_snapshot, parse_promo_message,
     parse_rate_limit_for_limit, parse_rate_limit_reached_type, QuotaDetails,
@@ -1878,7 +1879,12 @@ fn translate_to_responses_request_for_model(
         append_advisory(&mut instructions, request);
     }
 
-    if !use_codex_backend && matches!(spec.id.as_str(), "gpt-6.2-astra" | "gpt-6.2-sol") {
+    if !use_codex_backend
+        && matches!(
+            spec.builtin_model(),
+            Some(BuiltinModelId::Gpt62Astra | BuiltinModelId::Gpt62Sol)
+        )
+    {
         if let Some(text) = instructions.take() {
             input_items.push(ResponsesApiInputItem::InputMessage {
                 role: InputMessageRole::Developer,
@@ -2440,24 +2446,30 @@ fn translate_to_backend_request(
     )
 }
 
+/// Known GPT-6 family IDs. Retired built-in IDs stay listed so an
+/// operator-configured route reusing one keeps its verified request shape.
 fn is_known_gpt_6(spec: &ModelSpec) -> bool {
     matches!(
-        spec.id.as_str(),
-        "gpt-6.2-astra"
-            | "gpt-6.2-sol"
-            | "gpt-6.1-terra"
-            | "gpt-6-astra"
-            | "gpt-6.1-sol"
-            | "gpt-6-sol"
-            | "gpt-6-luna"
+        spec.builtin_model(),
+        Some(
+            BuiltinModelId::Gpt62Astra
+                | BuiltinModelId::Gpt62Sol
+                | BuiltinModelId::Gpt61Terra
+                | BuiltinModelId::Gpt6Luna
+        )
+    ) || matches!(
+        RetiredModelId::from_id(&spec.id),
+        Some(RetiredModelId::Gpt6Astra | RetiredModelId::Gpt61Sol | RetiredModelId::Gpt6Sol)
     )
 }
 
 fn supports_modern_responses(spec: &ModelSpec) -> bool {
-    matches!(
-        spec.id.as_str(),
-        "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" | "gpt-5.6-2026-07-01"
-    ) || is_known_gpt_6(spec)
+    matches!(spec.id.as_str(), "gpt-5.6" | "gpt-5.6-2026-07-01")
+        || matches!(
+            RetiredModelId::from_id(&spec.id),
+            Some(RetiredModelId::Gpt56Sol | RetiredModelId::Gpt56Luna | RetiredModelId::Gpt56Terra)
+        )
+        || is_known_gpt_6(spec)
 }
 
 pub(crate) fn supports_responses_lite(spec: &ModelSpec) -> bool {
@@ -3717,12 +3729,14 @@ impl ChatRoute {
         if spec.source == super::models::ModelSource::BuiltIn
             && spec.backend == super::models::ModelBackend::OpenAIChatCompletions
             && matches!(
-                spec.id.as_str(),
-                "google/gemini-4-neon"
-                    | "google/gemini-4-hydrogen"
-                    | "google/gemini-4-carbon"
-                    | "google/gemini-4-argon"
-                    | "google/gemini-3.8-flash"
+                spec.builtin_model(),
+                Some(
+                    BuiltinModelId::GoogleGemini4Neon
+                        | BuiltinModelId::GoogleGemini4Hydrogen
+                        | BuiltinModelId::GoogleGemini4Carbon
+                        | BuiltinModelId::GoogleGemini4Argon
+                        | BuiltinModelId::GoogleGemini38Flash
+                )
             )
         {
             let direct = reqwest::Url::parse(url)
