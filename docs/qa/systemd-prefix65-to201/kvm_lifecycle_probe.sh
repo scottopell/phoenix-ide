@@ -391,23 +391,23 @@ else:
         assert repair.get('scope') == 'TEST ONLY; explicit labeled fixture-data repair'
         assert repair.get('ledger_before_replay') == report.get('checkpoint_ledger'), 'fixture repair changed partial prefix67 ledger'
         assert [row[0] for row in report.get('checkpoint_ledger', [])] == list(range(1, 68)), 'repair case did not checkpoint exact schema prefix67'
-    for boundary in ('checkpoint_traffic', 'reboot_traffic'):
-        if case != 'cutover':
-            traffic = report.get(boundary)
-            assert isinstance(traffic, dict), f'missing {boundary} receipt'
-            assert isinstance(traffic.get('production_listener'), dict), f'{boundary}: missing production listener evidence'
-            listener = traffic['production_listener']
-            attempts = listener.get('attempts')
-            assert isinstance(attempts, list) and attempts and all(row.get('connected') is False for row in attempts), f'{boundary}: production listener accepted traffic or lacks attempts'
-            dependency = traffic.get('controlled_dependency_activation')
-            assert isinstance(dependency, dict) and dependency.get('attempts'), f'{boundary}: missing controlled dependency result'
-            assert any(row.get('connected') is True for row in dependency['attempts']), f'{boundary}: test-only dependency trigger saw no traffic'
-            assert 'test-only' in dependency.get('claim', '').lower(), f'{boundary}: dependency-trigger scope missing'
-            before, after = dependency['condition_before'], dependency['condition_after']
-            assert after['condition_timestamp_monotonic'] > before['condition_timestamp_monotonic'] and after['condition_result'] == 'no', f'{boundary}: missing fresh failed condition evaluation'
-            assert after['inhibit_condition'] == 'ConditionPathExists=!/', f'{boundary}: wrong failed condition'
-            units = traffic.get('unit_state')
-            assert isinstance(units, dict) and units.get('service_active') is False and units.get('socket_active') is False and units.get('main_pid') == 0, f'{boundary}: traffic activated production service/socket'
+for boundary in ('checkpoint_traffic', 'reboot_traffic'):
+    if case != 'cutover':
+        traffic = report.get(boundary)
+        assert isinstance(traffic, dict), f'missing {boundary} receipt'
+        assert isinstance(traffic.get('production_listener'), dict), f'{boundary}: missing production listener evidence'
+        listener = traffic['production_listener']
+        attempts = listener.get('attempts')
+        assert isinstance(attempts, list) and attempts and all(row.get('connected') is False for row in attempts), f'{boundary}: production listener accepted traffic or lacks attempts'
+        dependency = traffic.get('controlled_dependency_activation')
+        assert isinstance(dependency, dict) and dependency.get('attempts'), f'{boundary}: missing controlled dependency result'
+        assert any(row.get('connected') is True for row in dependency['attempts']), f'{boundary}: test-only dependency trigger saw no traffic'
+        assert 'test-only' in dependency.get('claim', '').lower(), f'{boundary}: dependency-trigger scope missing'
+        before, after = dependency['condition_before'], dependency['condition_after']
+        assert after['condition_timestamp_monotonic'] > before['condition_timestamp_monotonic'] and after['condition_result'] == 'no', f'{boundary}: missing fresh failed condition evaluation'
+        assert after['inhibit_condition'] == 'ConditionPathExists=!/', f'{boundary}: wrong failed condition'
+        units = traffic.get('unit_state')
+        assert isinstance(units, dict) and units.get('service_active') is False and units.get('socket_active') is False and units.get('main_pid') == 0, f'{boundary}: traffic activated production service/socket'
 (path / 'report.json').write_text(json.dumps(report, sort_keys=True, indent=2) + '\n')
 PY
   then

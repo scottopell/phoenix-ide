@@ -246,6 +246,34 @@ class LifecycleTransportTests(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertFalse(emitted)
 
+    def test_refusal_receipts_require_fenced_traffic_at_both_boundaries(self):
+        for case in ('postmarker-helper-tamper', 'postmarker-config-tamper',
+                     'postmarker-lsof-unavailable'):
+            for boundary in ('checkpoint_traffic', 'reboot_traffic'):
+                valid = dict(
+                    production_listener=dict(attempts=[dict(connected=False)]),
+                    controlled_dependency_activation=dict(
+                        attempts=[dict(connected=True)], claim='test-only trigger',
+                        condition_before=dict(condition_timestamp_monotonic=1),
+                        condition_after=dict(condition_timestamp_monotonic=2,
+                                             condition_result='no',
+                                             inhibit_condition='ConditionPathExists=!/')),
+                    unit_state=dict(service_active=False, socket_active=False, main_pid=0))
+                variants = (
+                    None,
+                    {**valid, 'production_listener': dict(attempts=[dict(connected=True)])},
+                    {**valid, 'controlled_dependency_activation': {
+                        **valid['controlled_dependency_activation'],
+                        'condition_before': dict(condition_timestamp_monotonic=2)}},
+                    {**valid, 'unit_state': dict(service_active=True, socket_active=False, main_pid=17)},
+                )
+                self.assertEqual(self.run_receipt(case, mutate={boundary: valid}), (0, True))
+                for traffic in variants:
+                    with self.subTest(case=case, boundary=boundary, traffic=traffic):
+                        code, emitted = self.run_receipt(case, mutate={boundary: traffic})
+                        self.assertNotEqual(code, 0)
+                        self.assertFalse(emitted)
+
     def test_receipts_reject_timeout_failure_wrong_identity_and_fake_reboot(self):
         for kwargs in (dict(result='124'), dict(mutate=dict(phase='failed')),
                        dict(mutate=dict(controller_commit='d' * 40)),

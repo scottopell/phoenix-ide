@@ -1,0 +1,13 @@
+controller_commit=dd1ee05730a5cc07957af7fe8cc5528b2de2145e
+image_url=https://cloud-images.ubuntu.com/releases/jammy/release-20261109/ubuntu-22.04-server-cloudimg-amd64.img
+image_sha256=77d19e53656f87c95f1f6c6be59c789083b3f77fa08f9d88011ee04085c61f87
+candidate_commit=2da55e5c055614903922e43ead6c277839c1de60
+artifact_run=47840947541
+network=none
+shared_filesystem=none
+guest_cpu=qemu64
+concurrency=1
+production_admission=false
+kvm_api=12
+runner_os=Ubuntu 24.04.5 LTS
+cpus=4
