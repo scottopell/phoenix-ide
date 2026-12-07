@@ -1,0 +1,324 @@
+{
+  "scope": "Independent offline artifact/source review only; prior review used for structure only. No production access, rerun, or release admission.",
+  "hosted_run": "https://github.com/scottopell/phoenix-ide/actions/runs/47900857512",
+  "controller_commit": "7b4329de18bc24f3c6e7ae85be500b5681adb7b9",
+  "candidate_commit": "2da55e5c055614903922e43ead6c277839c1de60",
+  "raw_inventory_entries": 79,
+  "raw_files_including_inventory": 80,
+  "all_downloaded_files": 82,
+  "raw_inventory_sha256": "a566658b70c59d776e7ea4b68a8da7b2cf12df1c6cc93a9b9330c4d1c7f7f293",
+  "before_after_all_files_equal": true,
+  "source_bindings_verified": {
+    "helper.py": {
+      "path": "scripts/systemd_deploy_helper.py",
+      "sha256": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7"
+    },
+    "migrations.rs": {
+      "path": "crates/phoenix-db/src/migrations.rs",
+      "sha256": "2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0"
+    },
+    "fixture65.py": {
+      "path": "docs/qa/systemd-prefix65-to201/fixture65.py",
+      "sha256": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b"
+    },
+    "fixture65_close.py": {
+      "path": "docs/qa/systemd-prefix65-to201/fixture65_close.py",
+      "sha256": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045"
+    },
+    "fixture65_failure.py": {
+      "path": "docs/qa/systemd-prefix65-to201/fixture65_failure.py",
+      "sha256": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019"
+    },
+    "guest_candidate_validate.py": {
+      "path": "docs/qa/systemd-prefix65-to201/guest_candidate_validate.py",
+      "sha256": "8cb6535726240e84ed796141aab6f16041db0cdf03f1c9422741c50249c5dfd8"
+    },
+    "guest_lifecycle.py": {
+      "path": "docs/qa/systemd-prefix65-to201/guest_lifecycle.py",
+      "sha256": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7"
+    },
+    "guest_socket_probe.py": {
+      "path": "docs/qa/systemd-prefix65-to201/guest_socket_probe.py",
+      "sha256": "7270f538139e424a6e4fa49458489a73c7f0f7b461341098dd5fba6de4a3f9ed"
+    },
+    "guest-export.sh": {
+      "path": "kvm_lifecycle_probe.sh literal heredoc",
+      "sha256": "8b8f5564eec2767c51c570cba00e86c21821bbf6e5d4a99ae6d64ff9d0a2a8cf"
+    },
+    "guest-bootstrap.sh": {
+      "path": "kvm_lifecycle_probe.sh literal heredoc",
+      "sha256": "1d388b24cc01e7a403e964afa5b946eec1b32a92f746dee9ece8809b145ff4bb"
+    }
+  },
+  "host_harness_sha256": "0105bc2078559c14045e21b16ab1676d853eb3094337d0c987b2629e9b368f3a",
+  "candidate_manifest_source_files_verified": 26,
+  "candidate_manifest_sha256": "4b1759499b3ba82f5f01b13a71f7edd4af7b2b5ec8ef9d6433309ab95d7a4dd0",
+  "candidate_binary_sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+  "retained_test_helper_reconstructed_sha256": "ddec2bd10c53470b3a4eac3feb841aa6f32e9a8b9af001eaeb13497c75237bda",
+  "payload_inventory_entries_per_case": {
+    "cutover": 22,
+    "migration68-repair-replay": 22,
+    "postmarker": 22,
+    "postmarker-cli-recovery": 22,
+    "postmarker-config-tamper": 22,
+    "postmarker-helper-tamper": 22,
+    "postmarker-lsof-unavailable": 22,
+    "premarker": 22
+  },
+  "input_inventory_entries_per_case": 3,
+  "terminal_report_count": 8,
+  "cases": {
+    "cutover": {
+      "result": "committed",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "0c1386a7-7281-4545-bc8b-c0d43dcb02ee",
+      "final_boot_id": "0c1386a7-7281-4545-bc8b-c0d43dcb02ee",
+      "checkpoint_ledger_rows": 0
+    },
+    "migration68-repair-replay": {
+      "result": "committed",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "099b32e9-5182-413b-a9b3-a76f4beef0fe",
+      "final_boot_id": "0c4be29a-293b-4ca8-b36b-df9bd899c43d",
+      "checkpoint_ledger_rows": 67
+    },
+    "postmarker": {
+      "result": "committed",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "b5b36453-ea7f-494d-bd49-971ea5657b5c",
+      "final_boot_id": "7a0b9eb6-6f2e-4fb6-996c-b7c11644d2fc",
+      "checkpoint_ledger_rows": 198
+    },
+    "postmarker-cli-recovery": {
+      "result": "committed",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "4e4359eb-ed26-4d2e-8960-54d6ace478e9",
+      "final_boot_id": "24f73ba4-9dc9-46f6-953e-66f768423ab7",
+      "checkpoint_ledger_rows": 198
+    },
+    "postmarker-config-tamper": {
+      "result": "current_forward_failed",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "735a6493-3bf1-498d-b134-bf6ad8aea42a",
+      "final_boot_id": "98f6b04b-aecf-4839-9423-5f46a61da8ca",
+      "checkpoint_ledger_rows": 198
+    },
+    "postmarker-helper-tamper": {
+      "result": "current_forward_failed",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "718318fe-4a62-4493-b06c-5980272e5e14",
+      "final_boot_id": "0d4bc446-b321-4f3c-9870-874282416542",
+      "checkpoint_ledger_rows": 198
+    },
+    "postmarker-lsof-unavailable": {
+      "result": "current_forward_failed",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "0e781e5e-c734-4ab4-8ec4-edc9ddc86466",
+      "final_boot_id": "90782b98-59c2-4cc6-ab8d-0352a8fd74bd",
+      "checkpoint_ledger_rows": 198
+    },
+    "premarker": {
+      "result": "activation_failed_rolled_back",
+      "qemu_exit": 0,
+      "terminal_equivalence": [
+        "report.json",
+        "evidence.log",
+        "serial-normalized.log"
+      ],
+      "initial_boot_id": "475ca5a6-a48f-46a5-9ce8-b5a4eba82704",
+      "final_boot_id": "26ed03c4-833c-4343-9664-17a07cf67416",
+      "checkpoint_ledger_rows": 65
+    }
+  },
+  "target_ledger_rows": 198,
+  "target_ledger_max_version": 201,
+  "target_ledger_absent_versions": [
+    99,
+    154,
+    157
+  ],
+  "traffic_boundary_count": 14,
+  "traffic_boundaries": [
+    {
+      "case": "migration68-repair-replay",
+      "boundary": "checkpoint_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 46000482,
+      "condition_after": 52623884
+    },
+    {
+      "case": "migration68-repair-replay",
+      "boundary": "reboot_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 6410856,
+      "condition_after": 8086199
+    },
+    {
+      "case": "postmarker",
+      "boundary": "checkpoint_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 45956821,
+      "condition_after": 55292309
+    },
+    {
+      "case": "postmarker",
+      "boundary": "reboot_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 6485339,
+      "condition_after": 8173076
+    },
+    {
+      "case": "postmarker-cli-recovery",
+      "boundary": "checkpoint_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 45901737,
+      "condition_after": 55380535
+    },
+    {
+      "case": "postmarker-cli-recovery",
+      "boundary": "reboot_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 6487920,
+      "condition_after": 8254737
+    },
+    {
+      "case": "postmarker-config-tamper",
+      "boundary": "checkpoint_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 46064963,
+      "condition_after": 55536642
+    },
+    {
+      "case": "postmarker-config-tamper",
+      "boundary": "reboot_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 6462135,
+      "condition_after": 8104282
+    },
+    {
+      "case": "postmarker-helper-tamper",
+      "boundary": "checkpoint_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 46134010,
+      "condition_after": 55576373
+    },
+    {
+      "case": "postmarker-helper-tamper",
+      "boundary": "reboot_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 6427278,
+      "condition_after": 8165954
+    },
+    {
+      "case": "postmarker-lsof-unavailable",
+      "boundary": "checkpoint_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 46246138,
+      "condition_after": 55693047
+    },
+    {
+      "case": "postmarker-lsof-unavailable",
+      "boundary": "reboot_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 6401322,
+      "condition_after": 8078161
+    },
+    {
+      "case": "premarker",
+      "boundary": "checkpoint_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 45947382,
+      "condition_after": 52238414
+    },
+    {
+      "case": "premarker",
+      "boundary": "reboot_traffic",
+      "production_refused": 3,
+      "trigger_connected": 3,
+      "send_succeeded": 3,
+      "condition_before": 6824782,
+      "condition_after": 8505917
+    }
+  ],
+  "migration68_repair_replay": {
+    "actual_candidate_failure_rc": 1,
+    "checkpoint_and_postrepair_exact_prefix_rows": 67,
+    "recovery_cli_rc": 0,
+    "final_exact_ledger_rows": 198,
+    "claim_cleanup": "Source-bound passed report follows assertion that retained CLI already removed active claim; CLI cases do not call harness release_claim. No standalone post-recovery claim filesystem snapshot."
+  },
+  "supplemental_raw_sha256": {
+    "candidate-artifact-list.json": "4bc9ad7815bf8ef2f3683c9f32cc69793b9ce925aec7cb0d27b11b733048b5fa",
+    "lifecycle-host-evidence.json": "593c3b9cb8df63d4dc960a6ef01e8818042ef5d600b3729741a3442296c59436"
+  },
+  "gaps_and_limits": [
+    "VM images, ISOs, executable binaries, guest databases/sidecars and three .deb dependency files are absent; inventory consistency and guest assertions checked, not original object bytes or SQL rerun. Original payload manifest.json bytes are absent: parsed fixture-input manifest is preserved in binding JSON but its exact serialized payload hash cannot be reconstructed from that alone.",
+    "Candidate source hashes bind frozen 2da55e5c, not controller 7b4329de; deliberate TEST ONLY identity rebound, not published release admission.",
+    "Hosted run success/identity is supplied context and recorded metadata; GitHub run API and original ZIP digest not independently checked.",
+    "serial.log is a separate console, not terminal report transport; report equivalence checked on evidence.log and its normalized copy.",
+    "All 42 temporary trigger sends succeeded; send-failure classification is source-reviewed, not exercised here.",
+    "Orderly systemd reboot is not power-loss testing. Explicit synthetic fixture deletion is not a production repair policy."
+  ],
+  "payload_common_entries_identical_across_cases": 21
+}
