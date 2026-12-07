@@ -1,0 +1,305 @@
+{
+  "format": "phoenix-prefix65-guest-input-v1",
+  "host": {
+    "system": "Linux",
+    "machine": "x86_64"
+  },
+  "synthetic_fixture": true,
+  "source_commit": "2da55e5c055614903922e43ead6c277839c1de60",
+  "releases": {
+    "phoenix_ide_old": {
+      "tag": "v0.12.0",
+      "asset": "phoenix_ide-x86_64-unknown-linux-musl",
+      "sha256": "91f8fbc78024cae50142b3e9b3a9c7be30e7f700ccc8421e67556c108781293a",
+      "size": 37852800,
+      "build_identity": {
+        "version": "0.12.0",
+        "git_sha": "1055d42c5c28"
+      },
+      "source_commit": "1055d42c5c28e146676c789e6ddc8fb6486ecba9"
+    },
+    "phoenix_ide_rc38": {
+      "tag": "v0.13.2-rc.38",
+      "asset": "phoenix_ide-x86_64-unknown-linux-musl",
+      "sha256": "fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc",
+      "size": 51259760,
+      "build_identity": {
+        "version": "0.13.2-rc.38",
+        "git_sha": "0518de34141f3e7184c96f896b36eca8670a3eab"
+      },
+      "source_commit": "0518de34141f3e7184c96f896b36eca8670a3eab"
+    }
+  },
+  "database": {
+    "file": "schema65.sqlite",
+    "sha256": "ea90c04d261453851d0bbcb2746a71b448394c3a48d9a89b8690b92d7a89f5cf",
+    "ledger": [
+      {
+        "version": 1,
+        "name": "rewrite_standalone_to_direct"
+      },
+      {
+        "version": 2,
+        "name": "backfill_empty_convmode_fields"
+      },
+      {
+        "version": 3,
+        "name": "add_continued_in_conv_id_column"
+      },
+      {
+        "version": 4,
+        "name": "create_turn_usage_table"
+      },
+      {
+        "version": 5,
+        "name": "add_chain_name_and_chain_qa"
+      },
+      {
+        "version": 6,
+        "name": "archive_partially_archived_chains"
+      },
+      {
+        "version": 7,
+        "name": "backfill_explore_worktree_path"
+      },
+      {
+        "version": 8,
+        "name": "create_notification_settings"
+      },
+      {
+        "version": 9,
+        "name": "rewrite_one_million_context_model_ids_to_base"
+      },
+      {
+        "version": 10,
+        "name": "rewrite_opus_4_5_to_4_6"
+      },
+      {
+        "version": 11,
+        "name": "add_llm_language_and_app_settings"
+      },
+      {
+        "version": 12,
+        "name": "create_work_scope_pr_associations"
+      },
+      {
+        "version": 13,
+        "name": "create_pr_feedback_baselines"
+      },
+      {
+        "version": 14,
+        "name": "backfill_user_content_files"
+      },
+      {
+        "version": 15,
+        "name": "create_sub_agent_personas"
+      },
+      {
+        "version": 16,
+        "name": "create_fork_proposals"
+      },
+      {
+        "version": 17,
+        "name": "add_spawned_from_conversation_id"
+      },
+      {
+        "version": 18,
+        "name": "create_message_fts"
+      },
+      {
+        "version": 19,
+        "name": "rename_chain_qa_snapshot_columns"
+      },
+      {
+        "version": 20,
+        "name": "backfill_awaiting_recovery_resume_target"
+      },
+      {
+        "version": 21,
+        "name": "normalize_explore_taskmd_id_hint"
+      },
+      {
+        "version": 22,
+        "name": "create_mcp_oauth_tables"
+      },
+      {
+        "version": 23,
+        "name": "add_mcp_oauth_registration_redirect_uri"
+      },
+      {
+        "version": 24,
+        "name": "create_auth_sessions"
+      },
+      {
+        "version": 25,
+        "name": "create_message_attachment_tables"
+      },
+      {
+        "version": 26,
+        "name": "strip_message_content_attachments"
+      },
+      {
+        "version": 27,
+        "name": "create_steering_message_tables"
+      },
+      {
+        "version": 28,
+        "name": "add_conv_mode_columns"
+      },
+      {
+        "version": 29,
+        "name": "drop_conv_mode_blob"
+      },
+      {
+        "version": 30,
+        "name": "add_clear_watermark_to_conversations"
+      },
+      {
+        "version": 31,
+        "name": "add_turn_usage_first_byte_at"
+      },
+      {
+        "version": 32,
+        "name": "add_pr_feedback_status_cache"
+      },
+      {
+        "version": 33,
+        "name": "add_transcript_generation_to_conversations"
+      },
+      {
+        "version": 34,
+        "name": "create_global_recall_sessions"
+      },
+      {
+        "version": 35,
+        "name": "create_conversation_creation_jobs"
+      },
+      {
+        "version": 36,
+        "name": "create_conversation_creation_job_files"
+      },
+      {
+        "version": 37,
+        "name": "create_conversation_creation_job_images"
+      },
+      {
+        "version": 38,
+        "name": "add_fenced_creation_protocol"
+      },
+      {
+        "version": 39,
+        "name": "add_creation_resource_reservations"
+      },
+      {
+        "version": 40,
+        "name": "add_creation_cleanup_claims"
+      },
+      {
+        "version": 41,
+        "name": "create_work_scope_observed_branches"
+      },
+      {
+        "version": 42,
+        "name": "create_work_scope_active_pr_selection"
+      },
+      {
+        "version": 43,
+        "name": "normalize_pr_feedback_baselines_by_full_identity"
+      },
+      {
+        "version": 44,
+        "name": "replace_global_recall_with_coordinator"
+      },
+      {
+        "version": 45,
+        "name": "create_continuation_dispatch_intents"
+      },
+      {
+        "version": 46,
+        "name": "create_workflow_foundation_tables"
+      },
+      {
+        "version": 47,
+        "name": "create_wake_bindings"
+      },
+      {
+        "version": 48,
+        "name": "create_wake_terminal_receipts"
+      },
+      {
+        "version": 49,
+        "name": "create_wake_delivery_messages"
+      },
+      {
+        "version": 50,
+        "name": "add_tmux_completion_policy"
+      },
+      {
+        "version": 51,
+        "name": "index_message_fts_row_locations"
+      },
+      {
+        "version": 52,
+        "name": "create_llm_request_metrics"
+      },
+      {
+        "version": 53,
+        "name": "opaque_work_scope_identity"
+      },
+      {
+        "version": 54,
+        "name": "work_scope_owns_environment"
+      },
+      {
+        "version": 55,
+        "name": "create_authoritative_direct_turns"
+      },
+      {
+        "version": 56,
+        "name": "seed_workflow_global_sequences"
+      },
+      {
+        "version": 57,
+        "name": "normalize_direct_turn_attachments"
+      },
+      {
+        "version": 58,
+        "name": "add_model_effort"
+      },
+      {
+        "version": 59,
+        "name": "add_conversation_state_kind_discriminator"
+      },
+      {
+        "version": 60,
+        "name": "enforce_conversation_state_kind_consistency"
+      },
+      {
+        "version": 61,
+        "name": "project_conversation_work_scope_attachments"
+      },
+      {
+        "version": 62,
+        "name": "create_steering_acceptance_receipts"
+      },
+      {
+        "version": 63,
+        "name": "add_conversation_service_tier"
+      },
+      {
+        "version": 64,
+        "name": "create_close_retirement_tables"
+      },
+      {
+        "version": 65,
+        "name": "create_git_repository_shadow_tables"
+      }
+    ]
+  },
+  "fixture_source_sha256": {
+    "rehearse.py": "8c624514f37c392f1252abb68a10cb48a109f16bc1301c3c62a2a68a2095100c",
+    "fixture65.py": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b",
+    "fixture65_close.py": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045",
+    "fixture65_failure.py": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019"
+  }
+}

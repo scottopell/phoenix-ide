@@ -47,6 +47,20 @@ Native AVX runner success does **not** qualify the reported Intel J4125, which l
 
 The baseline release-workflow correction is **source-only**: it does not repair immutable rc38 bytes or establish a compatible candidate. The isolated no-AVX KVM reproduction **passed** at exact qualification head `78978b06268cd44a541957028d32b27403e1740f`: [run47836483520/job146688814281](https://github.com/scottopell/phoenix-ide/actions/runs/47836483520/job/146688814281) succeeded (the overall run was cancelled). Retained [serial evidence](receipts/noavx-78978b062/kvm-cpu-probe-serial.log) verifies no AVX/AVX2/BMI1/BMI2, successful identity output and the expected rc38 migration SIGILL/exit132. This is a successful reproduction of incompatibility, not candidate qualification. The branch-only baseline workflow fixes context handling and replaces its invalid uv action pin with verified v7 `94527f2e458b27549849d47d273a16bec83a01e9`; its hosted build/run remains pending, not a successful compatible candidate. New payload/receipt provenance, exact identity, CPU execution and migration evidence must be established separately before any replacement admission; do not broaden the pinned protected route silently.
 
+## Exact baseline candidate — migration path verified
+
+At clean source `2da55e5c055614903922e43ead6c277839c1de60`, [run47840947541/job146704125407](https://github.com/scottopell/phoenix-ide/actions/runs/47840947541/job/146704125407) passed the nonpublishing build and isolated no-AVX guest test. The earlier pending-build observation above is superseded by this result; published rc38 remains incompatible and unchanged.
+
+- Candidate payload SHA-256: `8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704`.
+- BuildID: `efc8aeb21834b051444704d9854560d9ca21ce67`; debug mate SHA-256: `66059539ae9cac941f437bf75700afdb763accd2d03e3e3469f8a91aafa0af9a`.
+- Embedded version is `0.13.2-rc.38`, but full source SHA is **2da55…**, not published rc38's **0518…**. Version equality is not release identity. These independent bytes are not admitted by either protected published201 or prepared128 route.
+- The guest verified absence of AVX/AVX2/BMI1/BMI2, reproduced pinned rc38 SIGILL, then ran the candidate on a fresh authentic schema65 copy: exit0, complete198-entry version/name ledger through201, integrity/FK and ordinary/historical/Close fixture assertions passed. QEMU exited0 after normal poweroff; no reboot or server startup was tested.
+- Downloaded payload/debug/identity hashes were independently compared with the build manifest; the guest build manifest was byte-identical and its semantic report bound the same payload/source. Retained [receipts](receipts/baseline-2da55e5c/) include full compiler/package provenance, guest serial output and semantic ledger. The separate [native Linux expanded-resource receipt](receipts/linux-resources-2da55e5c.json) passed at the same exact fixture source.
+
+Retrieve the binary/debug artifacts with `gh run download 47840947541 -n baseline-linux-candidate-2da55e5c055614903922e43ead6c277839c1de60`; guest artifact name is `baseline-linux-guest-2da55e5c055614903922e43ead6c277839c1de60`. Hosted retention is14 days; no binary is committed here. This proves the exercised migration path, not every executable path, a reproducible build, or production readiness. The guest overlay was removed, so the receipt cannot support later queries of additional migrated rows.
+
+A compatible protected cutover still needs a separately reviewed exact-candidate provenance/admission contract, distinct clean controller/helper, and actual persistent service/socket/reboot recovery evidence. Reusing the old prepared128 receipt shape or substituting candidate bytes under rc38 pins is not an acceptable shortcut.
+
 ## Controller and helper evidence
 
 The sibling `systemd_schema65_to201` mode uses published protocol2; published65→128, prepared65→128/protocol3 and ordinary/protocol1 admission remain separate. It reuses protected preparation, both-unit fences, stop/exclusivity, pristine backup/rehearsal, durable marker and forward-only recovery.
