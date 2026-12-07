@@ -11,6 +11,16 @@ vi.mock('../api', () => ({
   api: { codexResetCredits: async () => ({ type: 'signed_out' }) },
 }));
 
+vi.mock('../modelsPoller', () => ({
+  refreshModels: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('./CodexLoginPanel', () => ({
+  CodexLoginPanel: ({ onDismiss }: { onDismiss: () => void }) => (
+    <button onClick={onDismiss}>Close test sign-in</button>
+  ),
+}));
+
 describe('ErrorBanner', () => {
   it('shows retry/continue affordance for auth errors', () => {
     const onRetry = vi.fn();
@@ -109,18 +119,18 @@ describe('ErrorBanner', () => {
   });
 
   it('offers a same-model plan switch for quota, rate-limit and auth errors', () => {
-    const onSwitch = vi.fn();
+    const onSwitch = vi.fn<(plan: string) => Promise<void>>().mockResolvedValue(undefined);
     const { unmount } = render(
       <ErrorBanner
         message="Rate limited"
         error={getErrorPresentation('rate_limit')}
         onRetry={vi.fn()}
         onDismiss={vi.fn()}
-        planSwitch={{ model: 'gpt-5.6-sol', plan: 'openai', onSwitch }}
+        planSwitch={{ plans: ['openai'], onSwitch }}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Switch to gpt-5.6-sol via openai' }));
-    expect(onSwitch).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to openai' }));
+    expect(onSwitch).toHaveBeenCalledExactlyOnceWith('openai');
     unmount();
 
     render(
@@ -129,9 +139,37 @@ describe('ErrorBanner', () => {
         error={getErrorPresentation('network')}
         onRetry={vi.fn()}
         onDismiss={vi.fn()}
-        planSwitch={{ model: 'gpt-5.6-sol', plan: 'openai', onSwitch }}
+        planSwitch={{ plans: ['openai'], onSwitch }}
       />,
     );
     expect(screen.queryByRole('button', { name: /switch to/i })).not.toBeInTheDocument();
+  });
+
+  it('opens Codex sign-in for the pinned plan and waits for an explicit retry or switch', async () => {
+    const onRetry = vi.fn();
+    const onSwitch = vi.fn<(plan: string) => Promise<void>>().mockResolvedValue(undefined);
+    render(
+      <ErrorBanner
+        message="Authentication failed: Your token expired."
+        error={getErrorPresentation('auth')}
+        accessPlan={{ name: 'personal', authKind: 'codex_oauth' }}
+        planSwitch={{ plans: ['work', 'api'], onSwitch }}
+        onRetry={onRetry}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('personal')).toBeVisible();
+    const signIn = screen.getByRole('button', { name: 'Sign in with Codex' });
+    fireEvent.click(signIn);
+    expect(screen.getByRole('region', { name: 'Sign in for personal' })).toHaveFocus();
+    fireEvent.click(await screen.findByRole('button', { name: 'Close test sign-in' }));
+    expect(signIn).toHaveFocus();
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(onSwitch).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText('Switch access plan'));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to api' }));
+    expect(onSwitch).toHaveBeenCalledExactlyOnceWith('api');
+    expect(onRetry).not.toHaveBeenCalled();
   });
 });

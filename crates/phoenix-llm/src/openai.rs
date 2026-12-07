@@ -330,6 +330,12 @@ fn classify_known_responses_error(code: &str, message: &str) -> Option<LlmError>
     if lower == "invalid_prompt" {
         return Some(LlmError::prompt_rejected(detail));
     }
+    if matches!(
+        lower.as_str(),
+        "authentication_error" | "invalid_api_key" | "invalid_token" | "token_expired"
+    ) {
+        return Some(LlmError::rejected_credential(detail));
+    }
 
     if lower.contains("rate_limit") || lower.contains("quota") || lower.contains("requests_per") {
         Some(LlmError::rate_limit(detail))
@@ -380,24 +386,46 @@ fn responses_http_error_with_headers(status: u16, headers: &HeaderMap, body: &st
 
 fn responses_http_error(status: u16, body: &str) -> LlmError {
     if let Ok(error_resp) = serde_json::from_str::<OpenAIErrorResponse>(body) {
-        let message = error_resp.error.message;
-        if let Some(error) = error_resp
-            .error
-            .code
-            .as_deref()
-            .and_then(|code| classify_known_responses_error(code, &message))
-        {
-            return error;
-        }
-        return match status {
-            401 | 403 => LlmError::auth(format!("Authentication failed: {message}")),
-            429 => LlmError::rate_limit(format!("Rate limit exceeded: {message}")),
-            400..=499 => LlmError::invalid_request(format!("Bad request ({status}): {message}")),
-            500..=599 => LlmError::server_error(format!("Server error: {message}")),
-            _ => LlmError::server_error(format!("Unexpected HTTP {status}: {message}")),
-        };
+        let error = error_resp.error;
+        return classify_responses_status_error(
+            status,
+            error.code.as_deref().or(error.r#type.as_deref()),
+            &error.message,
+        );
+    }
+    if status == 401 {
+        return LlmError::rejected_credential(format!("Authentication failed: {body}"));
     }
     LlmError::from_http_status(status, body)
+}
+
+fn classify_responses_status_error(status: u16, reason: Option<&str>, message: &str) -> LlmError {
+    if status == 401 {
+        return match reason {
+            Some(reason @ ("usage_not_included" | "usage_limit_reached")) => {
+                classify_responses_error(reason, message)
+            }
+            Some("permission_error" | "insufficient_scope") => LlmError::auth(message),
+            _ => LlmError::rejected_credential(format!("Authentication failed: {message}")),
+        };
+    }
+    if let Some(error) = reason.and_then(|reason| classify_known_responses_error(reason, message)) {
+        return error;
+    }
+    match status {
+        403 => LlmError::auth(format!("Authentication failed: {message}")),
+        429 => LlmError::rate_limit(format!("Rate limit exceeded: {message}")),
+        400..=499 => LlmError::invalid_request(format!("Bad request ({status}): {message}")),
+        500..=599 => LlmError::server_error(format!("Server error: {message}")),
+        _ => LlmError::server_error(format!("Unexpected HTTP {status}: {message}")),
+    }
+}
+
+fn nested_responses_error_reason(error: &serde_json::Value) -> Option<&str> {
+    error
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| error.get("type").and_then(serde_json::Value::as_str))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -646,8 +674,7 @@ impl ResponsesStreamAccumulator {
                 );
                 let nested = v.get("error");
                 let code = nested
-                    .and_then(|e| e.get("code"))
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(nested_responses_error_reason)
                     .or_else(|| v.get("code").and_then(serde_json::Value::as_str))
                     .unwrap_or("");
                 let message = nested
@@ -665,10 +692,7 @@ impl ResponsesStreamAccumulator {
                     "responses_api SSE failure event"
                 );
                 let err = v.pointer("/response/error");
-                let code = err
-                    .and_then(|e| e.get("code"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
+                let code = err.and_then(nested_responses_error_reason).unwrap_or("");
                 let message = err
                     .and_then(|e| e.get("message"))
                     .and_then(serde_json::Value::as_str)
@@ -1203,16 +1227,13 @@ fn parse_wrapped_codex_websocket_error(value: &serde_json::Value) -> Option<LlmE
         }
     }
     if std::ptr::eq(error, value) {
-        let code = value
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown_error");
+        let code = value.get("code").and_then(serde_json::Value::as_str);
         let message = value
             .get("message")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or(code);
+            .unwrap_or(code.unwrap_or("unknown_error"));
         return Some(overload_retry_guidance(
-            classify_responses_error(code, message),
+            classify_responses_status_error(status, code, message),
             &headers,
         ));
     }
@@ -1229,26 +1250,15 @@ fn parse_wrapped_codex_websocket_error(value: &serde_json::Value) -> Option<LlmE
         ));
     }
     parse_codex_error(status, &headers, &body).or_else(|| {
-        let code = error.get("code").and_then(serde_json::Value::as_str);
+        let reason = nested_responses_error_reason(error);
         let message = error
             .get("message")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_else(|| code.unwrap_or("unknown error"));
-        if let Some(classified) =
-            code.and_then(|code| classify_known_responses_error(code, message))
-        {
-            return Some(classified);
-        }
-        if code.is_none() {
-            if let Some(classified) = error
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|error_type| classify_known_responses_error(error_type, message))
-            {
-                return Some(overload_retry_guidance(classified, &headers));
-            }
-        }
-        Some(responses_http_error(status, &body))
+            .unwrap_or(reason.unwrap_or("unknown error"));
+        Some(overload_retry_guidance(
+            classify_responses_status_error(status, reason, message),
+            &headers,
+        ))
     })
 }
 
@@ -7976,6 +7986,38 @@ mod tests {
         assert!(!err.kind.is_auto_retryable());
         assert!(err.message.contains("context_length_exceeded"));
         assert!(err.message.contains("Your input exceeds"));
+    }
+
+    #[tokio::test]
+    async fn codex_rejection_preserves_refresh_signal_on_each_transport() {
+        let http = responses_http_error(
+            401,
+            r#"{"error":{"type":"invalid_request_error","message":"Token rejected"}}"#,
+        );
+        let websocket = parse_wrapped_codex_websocket_error(&serde_json::json!({
+            "type": "error", "status": 401, "message": "Token rejected"
+        }))
+        .unwrap();
+        let nested_websocket = parse_wrapped_codex_websocket_error(&serde_json::json!({
+            "type": "error", "status": 401,
+            "error": { "type": "invalid_request_error", "message": "Token rejected" }
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut acc = ResponsesStreamAccumulator::new(Instant::now(), &empty_request());
+        let sse = acc
+            .process_event(
+                "error",
+                r#"{"type":"error","error":{"type":"authentication_error","code":null,"message":"Token rejected"}}"#,
+                &tx,
+            )
+            .await
+            .unwrap_err();
+        for error in [http, websocket, nested_websocket, sse] {
+            assert_eq!(error.kind, crate::LlmErrorKind::Auth);
+            assert!(error.credential_rejected());
+            assert!(error.message.contains("Token rejected"));
+        }
     }
 
     #[tokio::test]

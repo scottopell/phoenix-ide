@@ -252,18 +252,26 @@ impl LlmService for LlmServiceImpl {
             self.attempt_deadline,
             request,
             async {
-                let result = self.complete_inner(request).await;
+                let auth = self.resolve_auth().await?;
+                let result = self.complete_inner(request, &auth).await;
 
                 // On auth failure: invalidate credential cache and retry once (only if
                 // the credential source actually had something cached to invalidate —
                 // static keys can't be refreshed, so retrying would be pointless).
                 if let Err(ref e) = result {
-                    if e.kind == super::LlmErrorKind::Auth && self.auth.invalidate().await {
+                    if self.invalidate_rejected_auth(e, &auth).await {
                         tracing::warn!(
                             model = %self.spec.id,
                             "Auth failure; credential cache invalidated, retrying"
                         );
-                        return self.complete_inner(request).await;
+                        let refreshed = self.resolve_auth().await?;
+                        let retry = self.complete_inner(request, &refreshed).await;
+                        if let Err(ref error) = retry {
+                            if self.codex_credential.is_some() {
+                                self.invalidate_rejected_auth(error, &refreshed).await;
+                            }
+                        }
+                        return retry;
                     }
                 }
 
@@ -280,13 +288,14 @@ impl LlmService for LlmServiceImpl {
     ) -> Result<LlmResponse, LlmError> {
         self.begin_provider_attempt(request, self.attempt_transport(true));
         Box::pin(enforce_attempt_deadline(self.attempt_deadline, request, async {
-            let result = self.complete_streaming_inner(request, chunk_tx).await;
+            let auth = self.resolve_auth().await?;
+            let result = self.complete_streaming_inner(request, chunk_tx, &auth).await;
 
             // On auth failure: invalidate cached credential so the next request uses
             // fresh ones, but don't retry. Retrying a stream risks sending duplicate
             // tokens through chunk_tx if any were emitted before the error.
             if let Err(ref e) = result {
-                if e.kind == super::LlmErrorKind::Auth && self.auth.invalidate().await {
+                if self.invalidate_rejected_auth(e, &auth).await {
                     tracing::warn!(
                         model = %self.spec.id,
                         "Auth failure (streaming); credential cache invalidated (next request will use fresh credentials)"
@@ -478,18 +487,19 @@ impl LlmServiceImpl {
         }
     }
 
-    async fn complete_inner(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+    async fn complete_inner(
+        &self,
+        request: &LlmRequest,
+        auth: &super::ResolvedAuth,
+    ) -> Result<LlmResponse, LlmError> {
+        let headers = self.headers_for_provider();
         match self.spec.backend.api_format() {
             ApiFormat::Anthropic => {
-                let resolved = self.resolve_auth().await?;
                 self.begin_provider_attempt(request, super::LlmTransport::HttpJson);
-                // Build headers after auth resolution so refresh state is
-                // reflected in this request's headers.
-                let headers = self.headers_for_provider();
                 anthropic::complete(
                     &self.spec,
                     &self.request_name,
-                    &resolved,
+                    auth,
                     self.anthropic_base_url.as_deref(),
                     &headers,
                     self.effective_request_tags(self.anthropic_base_url.as_deref()),
@@ -498,12 +508,10 @@ impl LlmServiceImpl {
                 .await
             }
             ApiFormat::OpenAIResponses => {
-                let key = self.auth.resolve().await?.credential;
-                let headers = self.headers_for_provider();
                 openai::complete(
                     &self.spec,
                     &self.request_name,
-                    &key,
+                    &auth.credential,
                     self.openai_responses_base_url.as_deref(),
                     &headers,
                     self.effective_request_tags(self.openai_responses_base_url.as_deref()),
@@ -513,12 +521,10 @@ impl LlmServiceImpl {
                 .await
             }
             ApiFormat::OpenAIChatCompletions => {
-                let key = self.auth.resolve().await?.credential;
-                let headers = self.headers_for_provider();
                 openai::complete_chat(
                     &self.spec,
                     &self.request_name,
-                    &key,
+                    &auth.credential,
                     self.openai_chat_completions_base_url.as_deref(),
                     &headers,
                     self.effective_request_tags(self.openai_chat_completions_base_url.as_deref()),
@@ -533,15 +539,15 @@ impl LlmServiceImpl {
         &self,
         request: &LlmRequest,
         chunk_tx: &mpsc::Sender<TokenChunk>,
+        auth: &super::ResolvedAuth,
     ) -> Result<LlmResponse, LlmError> {
+        let headers = self.headers_for_provider();
         match self.spec.backend.api_format() {
             ApiFormat::Anthropic => {
-                let resolved = self.resolve_auth().await?;
-                let headers = self.headers_for_provider();
                 anthropic::complete_streaming(
                     &self.spec,
                     &self.request_name,
-                    &resolved,
+                    auth,
                     self.anthropic_base_url.as_deref(),
                     &headers,
                     self.effective_request_tags(self.anthropic_base_url.as_deref()),
@@ -551,12 +557,10 @@ impl LlmServiceImpl {
                 .await
             }
             ApiFormat::OpenAIResponses => {
-                let key = self.auth.resolve().await?.credential;
-                let headers = self.headers_for_provider();
                 openai::complete_streaming(
                     &self.spec,
                     &self.request_name,
-                    &key,
+                    &auth.credential,
                     self.openai_responses_base_url.as_deref(),
                     &headers,
                     self.effective_request_tags(self.openai_responses_base_url.as_deref()),
@@ -568,12 +572,10 @@ impl LlmServiceImpl {
                 .await
             }
             ApiFormat::OpenAIChatCompletions => {
-                let key = self.auth.resolve().await?.credential;
-                let headers = self.headers_for_provider();
                 openai::complete_streaming_chat(
                     &self.spec,
                     &self.request_name,
-                    &key,
+                    &auth.credential,
                     self.openai_chat_completions_base_url.as_deref(),
                     &headers,
                     self.effective_request_tags(self.openai_chat_completions_base_url.as_deref()),
@@ -588,6 +590,15 @@ impl LlmServiceImpl {
     /// Resolve auth credential for this request.
     async fn resolve_auth(&self) -> Result<super::ResolvedAuth, super::LlmError> {
         self.auth.resolve().await
+    }
+
+    async fn invalidate_rejected_auth(&self, error: &LlmError, auth: &super::ResolvedAuth) -> bool {
+        let rejected = if self.codex_credential.is_some() {
+            error.credential_rejected()
+        } else {
+            error.kind == super::LlmErrorKind::Auth
+        };
+        rejected && self.auth.invalidate_rejected(auth).await
     }
 }
 
@@ -1183,6 +1194,103 @@ mod tests {
             assert_eq!(body["model"], alias);
             assert_eq!(provider, None);
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_stream_401_forces_refresh_before_the_next_request() {
+        use axum::{http::StatusCode, routing::post, Router};
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("codex-auth.json");
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expires}}}"#));
+        std::fs::write(
+            &auth_path,
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {"access_token": format!("jwt.{claims}.sig"), "account_id": "test-account"}
+            }).to_string(),
+        ).unwrap();
+        let (source, account_id) = crate::CodexCredential::load(auth_path).unwrap();
+        let bound =
+            Arc::new(AccountBoundCodexCredential::new(source, account_id.unwrap()).unwrap());
+        let spec = all_models()
+            .into_iter()
+            .find(|spec| spec.id == "gpt-6.2-sol")
+            .unwrap();
+        let auth = LlmAuth::new(bound.clone(), AuthStyle::PlainBearer);
+        let mut service = LlmServiceImpl::new_with_codex_backend(spec, auth, vec![], bound);
+
+        let (tx, mut calls) = mpsc::unbounded_channel();
+        let access_denied = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let provider_access_denied = Arc::clone(&access_denied);
+        let app = Router::new().route(
+            "/responses",
+            post(move || {
+                let access_denied =
+                    provider_access_denied.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    tx.send(()).unwrap();
+                    if access_denied {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"error":{"type":"usage_not_included"}}"#,
+                        );
+                    }
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":{"message":"Your authentication token has expired."}}"#,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        service.openai_responses_base_url = Some(format!(
+            "http://{}/responses",
+            listener.local_addr().unwrap()
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (chunks, _rx) = mpsc::channel(1);
+        let denial = service
+            .complete(&request_with_capture().0)
+            .await
+            .unwrap_err();
+        assert!(denial.message.contains("Upgrade required"));
+        calls
+            .try_recv()
+            .expect("provider received the denied request");
+        assert!(calls.try_recv().is_err());
+        let denial = service
+            .complete_streaming(&request_with_capture().0, &chunks)
+            .await
+            .unwrap_err();
+        assert!(denial.message.contains("Upgrade required"));
+        calls
+            .try_recv()
+            .expect("provider received the denied stream");
+
+        access_denied.store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = service
+            .complete_streaming(&request_with_capture().0, &chunks)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, crate::LlmErrorKind::Auth);
+        assert!(error.message.contains("authentication token has expired"));
+        calls
+            .try_recv()
+            .expect("the provider received the stream request");
+
+        let error = service
+            .complete_streaming(&request_with_capture().0, &chunks)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, crate::LlmErrorKind::Auth);
+        assert!(error.message.contains("sign in with Codex from Phoenix"));
+        assert!(calls.try_recv().is_err());
         server.abort();
     }
 

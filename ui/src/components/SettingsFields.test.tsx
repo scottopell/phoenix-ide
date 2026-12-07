@@ -28,6 +28,10 @@ const models: ModelsResponse = {
   default: 'multi',
   llm_configured: true,
   credential_status: 'valid',
+  access_plans: [{
+    name: 'codex', auth_kind: 'codex_oauth', credential_status: 'valid',
+    unavailable_reason: null, listing_status: 'not_configured',
+  }],
 };
 
 function renderFields(selectedModel: string, selectedAccessPlan: string | null = null, setSelectedAccessPlan = vi.fn()) {
@@ -44,15 +48,18 @@ function renderFields(selectedModel: string, selectedAccessPlan: string | null =
 }
 
 describe('SettingsFields access plan', () => {
-  it('hides the via select for single-plan models', () => {
+  it('shows the only access plan without a selector', () => {
     renderFields('single');
     expect(screen.queryByRole('combobox', { name: 'Access plan' })).not.toBeInTheDocument();
+    expect(screen.getByText(/\(default\)/)).toBeVisible();
   });
 
   it('shows the via select for multi-plan models, defaulting to the routing default', () => {
     const setPlan = renderFields('multi');
     const select = screen.getByRole('combobox', { name: 'Access plan' });
     expect(select).toHaveValue('codex');
+    expect(screen.getByRole('option', { name: 'codex (default)' })).toBeInTheDocument();
+    expect(screen.getByText(/ChatGPT subscription.*Fast available/)).toBeVisible();
     fireEvent.change(select, { target: { value: 'openai' } });
     expect(setPlan).toHaveBeenCalledWith('openai');
   });

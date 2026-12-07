@@ -2912,7 +2912,7 @@ describe('StateBar access plans', () => {
     expect(screen.queryByRole('combobox', { name: 'Access plan' })).not.toBeInTheDocument();
   });
 
-  it('shows "via plan" on the trigger only for multi-plan models or unavailable plans', () => {
+  it('shows the pinned plan on the model control, including plans no longer listed', () => {
     const multi = renderStateBar({
       availableModels: planModels,
       onUpgradeModel: vi.fn(),
@@ -2928,7 +2928,7 @@ describe('StateBar access plans', () => {
       conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'anthropic' }),
     });
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    expect(screen.getByTitle(/Model: claude-sonnet-5/i)).not.toHaveTextContent('via');
+    expect(screen.getByTitle(/Model: claude-sonnet-5/i)).toHaveTextContent('via anthropic');
     single.unmount();
 
     renderStateBar({
@@ -2937,7 +2937,7 @@ describe('StateBar access plans', () => {
       conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'retired' }),
     });
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    const plan = document.querySelector('.conv-model-plan--unavailable');
-    expect(plan).toHaveTextContent('via retired \u2717');
+    const plan = document.querySelector('.conv-model-plan--unlisted');
+    expect(plan).toHaveTextContent('via retired (unlisted)');
   });
 });

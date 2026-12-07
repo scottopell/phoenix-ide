@@ -2,6 +2,7 @@ import { LlmStatusBanner } from './LlmStatusBanner';
 import { SettingsFields } from './SettingsFields';
 import type { DirStatus } from './SettingsFields';
 import type { LlmLanguageCatalogEntry, ModelEffort, ModelsResponse } from '../api';
+import { defaultAccessPlan, findModel } from '../accessPlans';
 
 interface ConversationSettingsProps {
   languages: LlmLanguageCatalogEntry[];
@@ -51,9 +52,10 @@ export function ConversationSettings({
     return <LlmStatusBanner models={models} />;
   }
 
+  const model = findModel(models, selectedModel);
   return (
     <>
-      <LlmStatusBanner models={models} />
+      <LlmStatusBanner models={models} selectedPlan={selectedAccessPlan ?? defaultAccessPlan(model)} />
       {error && <div className="new-conv-error">{error}</div>}
       {rootFreshness === 'stale_cached' && (
         <div className="new-conversation-status">Using cached default branch while the remote is unavailable.</div>

@@ -23,6 +23,7 @@ pub struct LlmError {
     /// `result_large_err` threshold across the LLM hot path.
     pub quota: Option<Box<QuotaDetails>>,
     retry_after: Option<RetryAfter>,
+    credential_rejected: bool,
 }
 
 impl LlmError {
@@ -33,6 +34,7 @@ impl LlmError {
             recovery_in_progress: false,
             quota: None,
             retry_after: None,
+            credential_rejected: false,
         }
     }
 
@@ -66,6 +68,7 @@ impl LlmError {
             recovery_in_progress: false,
             quota: None,
             retry_after,
+            credential_rejected: false,
         }
     }
 
@@ -83,11 +86,23 @@ impl LlmError {
             recovery_in_progress: false,
             quota: Some(Box::new(quota)),
             retry_after: None,
+            credential_rejected: false,
         }
     }
 
     pub fn auth(message: impl Into<String>) -> Self {
         Self::new(LlmErrorKind::Auth, message)
+    }
+
+    pub(crate) fn rejected_credential(message: impl Into<String>) -> Self {
+        Self {
+            credential_rejected: true,
+            ..Self::auth(message)
+        }
+    }
+
+    pub(crate) fn credential_rejected(&self) -> bool {
+        self.credential_rejected
     }
 
     pub fn invalid_request(message: impl Into<String>) -> Self {

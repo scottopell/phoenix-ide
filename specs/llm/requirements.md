@@ -771,6 +771,10 @@ AND SHALL NOT read or modify Codex CLI authentication state
 WHEN the user signs out of Codex in Phoenix
 THE SYSTEM SHALL invalidate the same credential that owns Codex model access and quota status
 
+WHEN the Codex backend rejects an access token for authentication during model inference
+THE SYSTEM SHALL invalidate the rejected token so the next request on that account can refresh it
+AND SHALL keep any newer token and any other account's credentials eligible for use.
+
 **Rationale:** A single credential owner keeps model availability, quota identity, account switching, and sign-out behavior consistent.
 
 ---
@@ -977,6 +981,13 @@ THE SYSTEM SHALL keep the current plan when the model is unchanged and take the 
 AND SHALL revalidate reasoning effort and Fast against the target route
 
 THE SYSTEM SHALL record the plan on each turn's usage and each LLM request metric
+
+WHERE the web client displays model settings
+THE SYSTEM SHALL identify the selected access plan and distinguish the routing default from other plans.
+
+WHEN a web conversation reports a resumable authentication error on a pinned access plan
+THE SYSTEM SHALL identify that plan and offer its sign-in flow when one is available
+AND SHALL label any offered plan switch with its destination and require the user to choose it explicitly.
 
 **Rationale:** Persisting the plan makes a conversation's account stable across restarts and configuration edits. Failing honestly instead of rerouting avoids billing an account the user did not choose.
 

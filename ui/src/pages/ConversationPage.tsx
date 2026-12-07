@@ -1,5 +1,5 @@
 import { conversationGroundingContext } from '../components/FileExplorer/groundingContext';
-import { defaultAccessPlan, hasPlanChoice, helperPlanToRun, resolvePlanRoute } from '../accessPlans';
+import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer, type MouseEvent as ReactMouseEvent } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { api, canChangeModelInState, isTerminalConversationState, ExpansionError, type Conversation, type ConversationRouteResponse, type ContinueHandoffSource, type FileAttachment, type ImageData } from '../api';
@@ -646,21 +646,11 @@ function ConversationPageContent({
   // Shared models/credential poller — one request loop app-wide.
   const { models: availableModels, credentialStatus, defaultModel, accessPlans } = useModels();
   const matchingModel = availableModels.find((model) => model.id === atom.conversation?.model);
-  const errorPlanSwitch = useMemo(() => {
-    const conv = atom.conversation;
-    if (!matchingModel || !conv) return null;
-    const alternative = matchingModel.access_plans?.find((route) => route.plan !== (conv.access_plan ?? defaultAccessPlan(matchingModel)));
-    if (!alternative) return null;
-    const effort = conv.effort ?? null;
-    const effortOk = effort === null
-      || (alternative.effort_capabilities.support === 'supported' && alternative.effort_capabilities.levels.includes(effort));
-    return {
-      model: matchingModel.id,
-      plan: alternative.plan,
-      effort: effortOk ? effort : null,
-      serviceTier: alternative.service_tier_capabilities === 'supported' ? conv.service_tier ?? 'standard' : 'standard' as const,
-    };
-  }, [atom.conversation, matchingModel]);
+  const pinnedAccessPlanName = atom.conversation?.access_plan ?? null;
+  const pinnedAccessPlan = accessPlans.find((plan) => plan.name === pinnedAccessPlanName);
+  const conversationCredentialStatus = accessPlans.length === 0 ? credentialStatus
+    : pinnedAccessPlan?.auth_kind === 'helper' ? pinnedAccessPlan.credential_status : null;
+  const conversationHelperPlan = pinnedAccessPlan?.auth_kind === 'helper' ? pinnedAccessPlan.name : undefined;
   const actualModelContextWindow = matchingModel ? resolvePlanRoute(matchingModel, atom.conversation?.access_plan).context_window : null;
   const modelContextWindow = actualModelContextWindow ?? 200_000;
 
@@ -767,7 +757,7 @@ function ConversationPageContent({
   }, []);
 
   // Credential helper auto-open — shared hook consolidates the pattern.
-  const { showAuthPanel, setShowAuthPanel } = useAutoAuth(credentialStatus);
+  const { showAuthPanel, setShowAuthPanel } = useAutoAuth(conversationCredentialStatus);
 
   const eventCursorRef = useConversationEventCursorRef(slug!);
 
@@ -1577,7 +1567,7 @@ function ConversationPageContent({
         : false;
       const effectiveServiceTier = serviceTier
         ?? (targetSupportsFast ? atom.conversation?.service_tier ?? 'standard' : 'standard');
-      const switchedTo = effectivePlan && hasPlanChoice(targetModel) ? `${newModelId} via ${effectivePlan}` : newModelId;
+      const switchedTo = effectivePlan && (accessPlan || hasPlanChoice(targetModel)) ? `${newModelId} via ${effectivePlan}` : newModelId;
       showInfo(effectiveServiceTier === 'fast' ? `Fast mode enabled for ${switchedTo}` : `Switched to ${switchedTo}`);
       dispatch({
         type: 'local_conversation_update',
@@ -2483,11 +2473,11 @@ function ConversationPageContent({
         <RecoveryBanner message={convStateForChildren.message} recoveryKind={convStateForChildren.recovery_kind} />
       ) : convStateForChildren.type === 'awaiting_recovery' ? (
         <>
-        {credentialStatus && (
+        {conversationCredentialStatus && (
           <Suspense fallback={null}>
             <CredentialHelperPanel
               active={true}
-              plan={helperPlanToRun(accessPlans, conversation?.access_plan)}
+              plan={conversationHelperPlan}
               onDismiss={() => void refreshModels().catch(() => {})}
             />
           </Suspense>
@@ -2539,17 +2529,26 @@ function ConversationPageContent({
       ) : convStateForChildren.type === 'error' ? (
         <>
         <ErrorBanner
-          key={conversation.id}
+          key={JSON.stringify([conversation.id, pinnedAccessPlanName])}
           conversationId={conversation.id}
           userActionSeq={userActionSeqRef}
           message={convStateForChildren.message}
           error={convStateForChildren.error}
-          planSwitch={readOnly || isArchived || !errorPlanSwitch ? undefined : {
-            model: errorPlanSwitch.model,
-            plan: errorPlanSwitch.plan,
-            onSwitch: async () => {
+          accessPlan={pinnedAccessPlanName ? { name: pinnedAccessPlanName, authKind: pinnedAccessPlan?.auth_kind } : undefined}
+          planSwitch={readOnly || isArchived || !matchingModel ? undefined : {
+            plans: matchingModel.access_plans
+              ?.filter(({ plan }) => plan !== (pinnedAccessPlanName ?? defaultAccessPlan(matchingModel)))
+              .map(({ plan }) => plan) ?? [],
+            onSwitch: async (name) => {
+              const route = matchingModel.access_plans?.find(({ plan }) => plan === name);
+              if (!route) return;
+              const effort = conversation.effort ?? null;
+              const keepEffort = effort === null || (
+                route.effort_capabilities.support === 'supported' && route.effort_capabilities.levels.includes(effort)
+              );
+              const tier = route.service_tier_capabilities === 'supported' ? conversation.service_tier ?? 'standard' : 'standard';
               try {
-                await handleUpgradeModel(errorPlanSwitch.model, errorPlanSwitch.effort, errorPlanSwitch.serviceTier, errorPlanSwitch.plan);
+                await handleUpgradeModel(matchingModel.id, keepEffort ? effort : null, tier, route.plan);
               } catch (e) {
                 showError(e instanceof Error ? e.message : 'Failed to switch access plan');
               }
@@ -2611,11 +2610,11 @@ function ConversationPageContent({
         />
       ) : (mutationEnabled || (presentationRetentionEnabled && aggregateLifecycleOpen)) && ordinaryComposerEligible ? (
         <>
-        {credentialStatus && credentialStatus !== 'not_configured' && credentialStatus !== 'valid' && (
+        {conversationCredentialStatus && conversationCredentialStatus !== 'not_configured' && conversationCredentialStatus !== 'valid' && (
           <Suspense fallback={null}>
             <CredentialHelperPanel
               active={showAuthPanel}
-              plan={helperPlanToRun(accessPlans, conversation?.access_plan)}
+              plan={conversationHelperPlan}
               onDismiss={() => {
                 setShowAuthPanel(false);
                 void refreshModels().catch(() => {});
@@ -2668,6 +2667,7 @@ function ConversationPageContent({
         contextWindowUsed={atom.contextWindow.used}
         modelContextWindow={modelContextWindow}
         availableModels={availableModels}
+        accessPlans={accessPlans}
         onRetryNow={connectionInfo.retryNow}
         continuation={stateBarContinuation}
         onUpgradeModel={handleUpgradeModel}
