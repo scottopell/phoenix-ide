@@ -39,6 +39,8 @@ mod run_marker;
 mod runtime;
 mod send_chat_service;
 mod slack_gateway;
+#[cfg(test)]
+mod strict_schema_catalog_tests;
 mod system_prompt;
 mod title_generator;
 mod tls;
