@@ -906,7 +906,14 @@ fn validate_plan(
                         "{path}.include must not be empty; omit it to serve every model the plan has an endpoint for"
                     ));
                 }
-                validate_patterns(patterns, &format!("{path}.include"), catalog)
+                let include = validate_patterns(patterns, &format!("{path}.include"), catalog)?;
+                if include.is_empty() {
+                    tracing::warn!(
+                        field = %format!("{path}.include"),
+                        "include names only retired built-in models; this plan serves no models until it includes their replacements"
+                    );
+                }
+                Ok(include)
             })
             .transpose()?,
         exclude: validate_patterns(raw.exclude, &format!("{path}.exclude"), catalog)?,

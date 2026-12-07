@@ -32248,6 +32248,7 @@ mod work_subagent_cwd_guard_tests {
 
     #[tokio::test]
     async fn unqualified_builtin_parent_models_remain_sequential() {
+        use phoenix_core::builtin_models::BuiltinModelId;
         let registry = Arc::new(ModelRegistry::new(&phoenix_llm::LlmConfig {
             openai_api_key: Some("test-key".into()),
             anthropic_api_key: Some("test-key".into()),
@@ -32257,20 +32258,11 @@ mod work_subagent_cwd_guard_tests {
             ),
             ..Default::default()
         }));
-        for parent_model in [
-            "gpt-6-luna",
-            "gpt-6.2-astra",
-            "gpt-6.1-terra",
-            "claude-fable-5-2",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-haiku-5-5",
-            "google/gemini-4-neon",
-            "google/gemini-4-hydrogen",
-            "google/gemini-4-carbon",
-            "google/gemini-4-argon",
-            "google/gemini-3.8-flash",
-        ] {
+        let unqualified = BuiltinModelId::ALL.iter().filter(|model| {
+            !phoenix_core::subagent_qualification::PARALLEL_WORK_QUALIFIED_MODELS.contains(model)
+                && **model != BuiltinModelId::Mock
+        });
+        for parent_model in unqualified.map(|model| model.as_str()) {
             let worktree = TempDir::new().expect("worktree tempdir");
             let (spawn_tx, mut spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(1);
             let (cancel_tx, _cancel_rx) = mpsc::channel(1);

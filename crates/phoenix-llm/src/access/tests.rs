@@ -776,3 +776,12 @@ fn retired_model_entries_do_not_fail_validation() {
         "access.gw.include: unknown model 'claude-nope'",
     );
 }
+
+#[test]
+fn include_of_only_retired_models_fails_closed() {
+    let access = parse(&format!("{GATEWAY}include = [\"claude-haiku-4-5\"]\n")).unwrap();
+    let plan = access.plan("gw").unwrap();
+    for model in all_models() {
+        assert!(!plan.statically_serves(&model), "{}", model.id);
+    }
+}
