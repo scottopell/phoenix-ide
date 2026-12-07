@@ -72,6 +72,24 @@ class LifecycleTransportTests(unittest.TestCase):
         self.assertIn('systemctl enable --now phoenix-prefix65-export.service', self.source)
         self.assertIn('WantedBy=multi-user.target', self.source)
 
+    def test_evidence_uses_dedicated_non_tty_port_and_write_failure_blocks_poweroff(self):
+        self.assertIn('-device virtserialport,chardev=qa,name=phoenix.qa', self.source)
+        self.assertNotIn('exec > /dev/ttyS0', self.source)
+        self.assertIn('"$case_dir/evidence.log" > "$case_dir/serial-normalized.log"', self.source)
+        exporter = self.source.split('cat > "$payload/guest-export.sh"', 1)[1].split('\nGUEST\n', 1)[0].split('\n', 1)[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for command in ('logger', 'systemctl'):
+                stub = path / command
+                stub.write_text('#!/bin/bash\necho called >> "' + str(path / (command + '.called')) + '"\n')
+                stub.chmod(0o755)
+            # An unwritable channel must fail before any poweroff command, not
+            # merely yield a missing receipt after a success-like shutdown.
+            broken = exporter.replace('/dev/virtio-ports/phoenix.qa', str(path / 'absent' / 'channel'))
+            result = subprocess.run(['bash', '-c', broken], env={**os.environ, 'PATH': str(path) + ':' + os.environ['PATH']}, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((path / 'systemctl.called').exists())
+
     def test_offline_dependencies_use_host_verified_jammy_repository(self):
         self.assertIn('signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg', self.source)
         self.assertIn('https://archive.ubuntu.com/ubuntu jammy main', self.source)

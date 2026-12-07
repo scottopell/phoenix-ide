@@ -154,8 +154,10 @@ PY
 qemu-system-x86_64 -accel help | grep -Eq '(^|[[:space:]])kvm([[:space:]]|$)'
 cat > "$payload/guest-export.sh" <<'GUEST'
 #!/bin/bash
-set -uo pipefail
-exec > /dev/ttyS0 2>&1
+set -euo pipefail
+# Dedicated non-TTY channel cannot be hung up by the console's serial-getty.
+exec > /dev/virtio-ports/phoenix.qa 2>&1
+trap 'logger -t phoenix-prefix65-export "evidence export failed; host timeout owns cleanup"' ERR
 printf '\nPHOENIX_EXPORT_BOOT=%s\n' "$(cat /proc/sys/kernel/random/boot_id)"
 root=/var/lib/phoenix-prefix65-qa
 terminal=false
@@ -199,7 +201,7 @@ GUEST
 cat > "$payload/guest-bootstrap.sh" <<'GUEST'
 #!/bin/bash
 set -Eeuo pipefail
-exec > /dev/ttyS0 2>&1
+exec > /dev/virtio-ports/phoenix.qa 2>&1
 trap 'echo PHOENIX_EXPORT_FAILURE=bootstrap; journalctl -b --no-pager -n 100; sync; systemctl poweroff' ERR
 mkdir -p /mnt /root/qa-inputs /var/log/journal
 mount -o ro,exec /dev/disk/by-label/PHOENIX_PAYLOAD /mnt
@@ -270,6 +272,8 @@ CLOUD
     timeout --signal=TERM --kill-after=15s 1200s \
     qemu-system-x86_64 -machine q35,accel=kvm -cpu qemu64 -smp 2 -m 2G \
       -nodefaults -display none -monitor none -serial "file:$serial" \
+      -device virtio-serial-pci -chardev "file,id=qa,path=$case_dir/evidence.log" \
+      -device virtserialport,chardev=qa,name=phoenix.qa \
       -drive "if=virtio,format=qcow2,file=$tmp/overlay.qcow2" \
       -drive "if=virtio,format=raw,readonly=on,file=$tmp/nocloud.iso" \
       -drive "if=virtio,format=raw,readonly=on,file=$tmp/payload.iso" \
@@ -280,8 +284,8 @@ CLOUD
   qemu_pid=
   set -e
   printf '%s\n' "$result" > "$case_dir/qemu-exit.txt"
-  # Retain a normalized copy, not a destructive rewrite of original serial bytes.
-  sed 's/\r$//' "$serial" > "$case_dir/serial-normalized.log"
+  # Keep the console separate; normalize only the dedicated evidence channel.
+  sed 's/\r$//' "$case_dir/evidence.log" > "$case_dir/serial-normalized.log"
   if ! python3 - "$case_dir" "$case_name" "$controller" "$result" <<'PY'
 import json, pathlib, sys
 path, case, controller, result = sys.argv[1:]
