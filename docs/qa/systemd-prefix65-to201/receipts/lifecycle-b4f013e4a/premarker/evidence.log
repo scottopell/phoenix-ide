@@ -1,0 +1,151 @@
+./candidate-binary: OK
+./candidate-metadata.json: OK
+./case-name: OK
+./controller-commit: OK
+./fixture65.py: OK
+./fixture65_close.py: OK
+./guest-bootstrap.sh: OK
+./guest-export.sh: OK
+./guest_candidate_validate.py: OK
+./guest_lifecycle.py: OK
+./helper.py: OK
+./libtirpc-common_1.3.2-2build1_all.deb: OK
+./libtirpc3_1.3.2-2build1_amd64.deb: OK
+./lsof_4.93.2+dfsg-1.1build2_amd64.deb: OK
+./manifest.json: OK
+./migrations.rs: OK
+./predecessor-binary: OK
+./schema65.sqlite: OK
+./schema65.sqlite-shm: OK
+./schema65.sqlite-wal: OK
+dpkg: warning: downgrading libtirpc-common from 1.3.2-2ubuntu0.1 to 1.3.2-2build1
+(Reading database ... 64698 files and directories currently installed.)
+Preparing to unpack .../libtirpc-common_1.3.2-2build1_all.deb ...
+Unpacking libtirpc-common (1.3.2-2build1) over (1.3.2-2ubuntu0.1) ...
+dpkg: warning: downgrading libtirpc3:amd64 from 1.3.2-2ubuntu0.1 to 1.3.2-2build1
+Preparing to unpack .../libtirpc3_1.3.2-2build1_amd64.deb ...
+Unpacking libtirpc3:amd64 (1.3.2-2build1) over (1.3.2-2ubuntu0.1) ...
+Preparing to unpack .../lsof_4.93.2+dfsg-1.1build2_amd64.deb ...
+Unpacking lsof (4.93.2+dfsg-1.1build2) over (4.93.2+dfsg-1.1build2) ...
+Setting up libtirpc-common (1.3.2-2build1) ...
+Setting up libtirpc3:amd64 (1.3.2-2build1) ...
+Setting up lsof (4.93.2+dfsg-1.1build2) ...
+Processing triggers for man-db (2.10.2-1) ...
+Processing triggers for libc-bin (2.35-0ubuntu3.15) ...
+/usr/bin/lsof
+lsof version information:
+    revision: 4.93.2
+    latest revision: https://github.com/lsof-org/lsof
+    latest FAQ: https://github.com/lsof-org/lsof/blob/master/00FAQ
+    latest (non-formatted) man page: https://github.com/lsof-org/lsof/blob/master/Lsof.8
+    compiler: cc
+    compiler version: 11.2.0 (Ubuntu 11.2.0-19ubuntu1) 
+    compiler flags: -g -O2 -ffile-prefix-map=/build/lsof-uBiEgR/lsof-4.93.2+dfsg=. -flto=auto -ffat-lto-objects -flto=auto -ffat-lto-objects -fstack-protector-strong -Wformat -Werror=format-security -Wdate-time -D_FORTIFY_SOURCE=2 -DLINUXV=515027 -DGLIBCV=235 -DHASIPv6 -DNEEDS_NETINET_TCPH -DHASSELINUX -DHASUXSOCKEPT -DHASPTYEPT -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE -DHAS_STRFTIME -DLSOF_VSTR="5.15.27" -I/usr/include/tirpc -O
+    loader flags: -L./lib -llsof -Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -flto=auto -Wl,-z,relro -Wl,-z,now -ltirpc -lselinux
+    Anyone can list all files.
+    /dev warnings are disabled.
+    Kernel ID check is disabled.
+Created symlink /etc/systemd/system/multi-user.target.wants/phoenix-prefix65-export.service → /etc/systemd/system/phoenix-prefix65-export.service.
+
+PHOENIX_EXPORT_BOOT=500a05da-7762-4add-aef3-c47d0bf64e3d
+PHOENIX_LIFECYCLE_STATE={"case": "premarker", "checkpoint_attempts": {"phoenix-ide.service": {"returncode": 4, "stderr": "Failed to start phoenix-ide.service: Operation refused, unit phoenix-ide.service may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.service' for details.\n", "stdout": ""}, "phoenix-ide.socket": {"returncode": 4, "stderr": "Failed to start phoenix-ide.socket: Operation refused, unit phoenix-ide.socket may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.socket' for details.\n", "stdout": ""}}, "checkpoint_boot_id": "ea4be8b0-0f45-47fd-b1f2-85c3655f521e", "checkpoint_digest": "ae162d1a1b00973b074c1d86744f195c4f8deb51d1018b11b7b0ed0ace07070e", "checkpoint_ledger": [[1, "rewrite_standalone_to_direct"], [2, "backfill_empty_convmode_fields"], [3, "add_continued_in_conv_id_column"], [4, "create_turn_usage_table"], [5, "add_chain_name_and_chain_qa"], [6, "archive_partially_archived_chains"], [7, "backfill_explore_worktree_path"], [8, "create_notification_settings"], [9, "rewrite_one_million_context_model_ids_to_base"], [10, "rewrite_opus_4_5_to_4_6"], [11, "add_llm_language_and_app_settings"], [12, "create_work_scope_pr_associations"], [13, "create_pr_feedback_baselines"], [14, "backfill_user_content_files"], [15, "create_sub_agent_personas"], [16, "create_fork_proposals"], [17, "add_spawned_from_conversation_id"], [18, "create_message_fts"], [19, "rename_chain_qa_snapshot_columns"], [20, "backfill_awaiting_recovery_resume_target"], [21, "normalize_explore_taskmd_id_hint"], [22, "create_mcp_oauth_tables"], [23, "add_mcp_oauth_registration_redirect_uri"], [24, "create_auth_sessions"], [25, "create_message_attachment_tables"], [26, "strip_message_content_attachments"], [27, "create_steering_message_tables"], [28, "add_conv_mode_columns"], [29, "drop_conv_mode_blob"], [30, "add_clear_watermark_to_conversations"], [31, "add_turn_usage_first_byte_at"], [32, "add_pr_feedback_status_cache"], [33, "add_transcript_generation_to_conversations"], [34, "create_global_recall_sessions"], [35, "create_conversation_creation_jobs"], [36, "create_conversation_creation_job_files"], [37, "create_conversation_creation_job_images"], [38, "add_fenced_creation_protocol"], [39, "add_creation_resource_reservations"], [40, "add_creation_cleanup_claims"], [41, "create_work_scope_observed_branches"], [42, "create_work_scope_active_pr_selection"], [43, "normalize_pr_feedback_baselines_by_full_identity"], [44, "replace_global_recall_with_coordinator"], [45, "create_continuation_dispatch_intents"], [46, "create_workflow_foundation_tables"], [47, "create_wake_bindings"], [48, "create_wake_terminal_receipts"], [49, "create_wake_delivery_messages"], [50, "add_tmux_completion_policy"], [51, "index_message_fts_row_locations"], [52, "create_llm_request_metrics"], [53, "opaque_work_scope_identity"], [54, "work_scope_owns_environment"], [55, "create_authoritative_direct_turns"], [56, "seed_workflow_global_sequences"], [57, "normalize_direct_turn_attachments"], [58, "add_model_effort"], [59, "add_conversation_state_kind_discriminator"], [60, "enforce_conversation_state_kind_consistency"], [61, "project_conversation_work_scope_attachments"], [62, "create_steering_acceptance_receipts"], [63, "add_conversation_service_tier"], [64, "create_close_retirement_tables"], [65, "create_git_repository_shadow_tables"]], "controller_commit": "b4f013e4a0b051e6d41fed4f364affe76cbb018d", "harness_sha256": "d628b11aabd8ef0fa363f0bb97a88281bef2513e054e9528281f71e212e6de8b", "helper": "/root/qa-inputs/helper.py", "helper_sha256": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7", "initial_boot_id": "ea4be8b0-0f45-47fd-b1f2-85c3655f521e", "inputs": "/root/qa-inputs", "manifest": "/var/lib/phoenix-ide-deploy/transactions/6d9b33f032c64cc9974b86113b5576d3/manifest.json", "phase": "passed", "predecessor": {"git_sha": "1055d42c5c28", "version": "0.12.0"}, "reboot_attempts": {"phoenix-ide.service": {"returncode": 4, "stderr": "Failed to start phoenix-ide.service: Operation refused, unit phoenix-ide.service may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.service' for details.\n", "stdout": ""}, "phoenix-ide.socket": {"returncode": 4, "stderr": "Failed to start phoenix-ide.socket: Operation refused, unit phoenix-ide.socket may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.socket' for details.\n", "stdout": ""}}, "recovery_boot_id": "500a05da-7762-4add-aef3-c47d0bf64e3d"}
+PHOENIX_LIFECYCLE_REPORT={"case": "premarker", "checkpoint_attempts": {"phoenix-ide.service": {"returncode": 4, "stderr": "Failed to start phoenix-ide.service: Operation refused, unit phoenix-ide.service may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.service' for details.\n", "stdout": ""}, "phoenix-ide.socket": {"returncode": 4, "stderr": "Failed to start phoenix-ide.socket: Operation refused, unit phoenix-ide.socket may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.socket' for details.\n", "stdout": ""}}, "checkpoint_boot_id": "ea4be8b0-0f45-47fd-b1f2-85c3655f521e", "checkpoint_digest": "ae162d1a1b00973b074c1d86744f195c4f8deb51d1018b11b7b0ed0ace07070e", "checkpoint_ledger": [[1, "rewrite_standalone_to_direct"], [2, "backfill_empty_convmode_fields"], [3, "add_continued_in_conv_id_column"], [4, "create_turn_usage_table"], [5, "add_chain_name_and_chain_qa"], [6, "archive_partially_archived_chains"], [7, "backfill_explore_worktree_path"], [8, "create_notification_settings"], [9, "rewrite_one_million_context_model_ids_to_base"], [10, "rewrite_opus_4_5_to_4_6"], [11, "add_llm_language_and_app_settings"], [12, "create_work_scope_pr_associations"], [13, "create_pr_feedback_baselines"], [14, "backfill_user_content_files"], [15, "create_sub_agent_personas"], [16, "create_fork_proposals"], [17, "add_spawned_from_conversation_id"], [18, "create_message_fts"], [19, "rename_chain_qa_snapshot_columns"], [20, "backfill_awaiting_recovery_resume_target"], [21, "normalize_explore_taskmd_id_hint"], [22, "create_mcp_oauth_tables"], [23, "add_mcp_oauth_registration_redirect_uri"], [24, "create_auth_sessions"], [25, "create_message_attachment_tables"], [26, "strip_message_content_attachments"], [27, "create_steering_message_tables"], [28, "add_conv_mode_columns"], [29, "drop_conv_mode_blob"], [30, "add_clear_watermark_to_conversations"], [31, "add_turn_usage_first_byte_at"], [32, "add_pr_feedback_status_cache"], [33, "add_transcript_generation_to_conversations"], [34, "create_global_recall_sessions"], [35, "create_conversation_creation_jobs"], [36, "create_conversation_creation_job_files"], [37, "create_conversation_creation_job_images"], [38, "add_fenced_creation_protocol"], [39, "add_creation_resource_reservations"], [40, "add_creation_cleanup_claims"], [41, "create_work_scope_observed_branches"], [42, "create_work_scope_active_pr_selection"], [43, "normalize_pr_feedback_baselines_by_full_identity"], [44, "replace_global_recall_with_coordinator"], [45, "create_continuation_dispatch_intents"], [46, "create_workflow_foundation_tables"], [47, "create_wake_bindings"], [48, "create_wake_terminal_receipts"], [49, "create_wake_delivery_messages"], [50, "add_tmux_completion_policy"], [51, "index_message_fts_row_locations"], [52, "create_llm_request_metrics"], [53, "opaque_work_scope_identity"], [54, "work_scope_owns_environment"], [55, "create_authoritative_direct_turns"], [56, "seed_workflow_global_sequences"], [57, "normalize_direct_turn_attachments"], [58, "add_model_effort"], [59, "add_conversation_state_kind_discriminator"], [60, "enforce_conversation_state_kind_consistency"], [61, "project_conversation_work_scope_attachments"], [62, "create_steering_acceptance_receipts"], [63, "add_conversation_service_tier"], [64, "create_close_retirement_tables"], [65, "create_git_repository_shadow_tables"]], "controller_commit": "b4f013e4a0b051e6d41fed4f364affe76cbb018d", "final_boot_id": "500a05da-7762-4add-aef3-c47d0bf64e3d", "harness_sha256": "d628b11aabd8ef0fa363f0bb97a88281bef2513e054e9528281f71e212e6de8b", "helper": "/root/qa-inputs/helper.py", "helper_sha256": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7", "initial_boot_id": "ea4be8b0-0f45-47fd-b1f2-85c3655f521e", "inputs": "/root/qa-inputs", "manifest": "/var/lib/phoenix-ide-deploy/transactions/6d9b33f032c64cc9974b86113b5576d3/manifest.json", "phase": "passed", "predecessor": {"git_sha": "1055d42c5c28", "version": "0.12.0"}, "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]", "reboot_attempts": {"phoenix-ide.service": {"returncode": 4, "stderr": "Failed to start phoenix-ide.service: Operation refused, unit phoenix-ide.service may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.service' for details.\n", "stdout": ""}, "phoenix-ide.socket": {"returncode": 4, "stderr": "Failed to start phoenix-ide.socket: Operation refused, unit phoenix-ide.socket may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.socket' for details.\n", "stdout": ""}}, "recovery_boot_id": "500a05da-7762-4add-aef3-c47d0bf64e3d", "result": "activation_failed_rolled_back", "scope": "TEST INPUT ONLY: real systemd lifecycle, not production admission", "semantic": {"unchanged_offline_source": true}, "sqlite": "3.37.2", "status": {"created_at": "2026-12-07T15:37:22.893172+00:00", "expected_git_sha": "2da55e5c055614903922e43ead6c277839c1de60", "expected_version": "0.13.2-rc.38", "failure": "interrupted pre-marker activation recovered", "manifest_sha256": "df11337b7ff798cde5443ae2d0d867a6c285eacd61edcd531c6cc186d2b72d3e", "migration_started": false, "mode": "systemd_schema65_to201", "release_commit": "2da55e5c055614903922e43ead6c277839c1de60", "release_tag": "v0.13.2-rc.38", "rollback_failure": null, "source_commit": "2da55e5c055614903922e43ead6c277839c1de60", "source_kind": "published_release", "state": "activation_failed_rolled_back", "transaction_id": "6d9b33f032c64cc9974b86113b5576d3", "updated_at": "2026-12-07T15:37:44.348249+00:00"}, "systemd": {"main_pid": 1005, "service_active": true, "service_enabled": true, "socket_active": true, "socket_enabled": true}}
+
+===== LIFECYCLE JOURNAL BEGIN =====
+Dec 07 15:37:41.159445 phoenix-lifecycle systemd[1]: Condition check resulted in Phoenix disposable QA socket being skipped.
+Dec 07 15:37:41.204784 phoenix-lifecycle systemd[1]: Condition check resulted in Phoenix historical65 disposable QA being skipped.
+Dec 07 15:37:41.207173 phoenix-lifecycle systemd[1]: Starting TEST ONLY Phoenix prefix65 lifecycle...
+Dec 07 15:37:44.281497 phoenix-lifecycle systemd[1]: Listening on Phoenix disposable QA socket.
+Dec 07 15:37:44.286503 phoenix-lifecycle systemd[1]: Started Phoenix historical65 disposable QA.
+Dec 07 15:37:44.289849 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.289804Z","level":"INFO","fields":{"message":"Phoenix IDE starting","exe":"/opt/phoenix-ide/phoenix-ide","pid":1005,"mode":"production","git_sha":"1055d42c5c28","version":"0.12.0"},"target":"phoenix_ide"}
+Dec 07 15:37:44.304193 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.304151Z","level":"INFO","fields":{"message":"extracted built-in skills","path":"/var/lib/phoenix-ide/.phoenix-ide/builtin-skills"},"target":"phoenix_ide"}
+Dec 07 15:37:44.304193 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.304173Z","level":"INFO","fields":{"message":"Opening database","path":"/var/lib/phoenix-ide/prod.db"},"target":"phoenix_ide"}
+Dec 07 15:37:44.320751 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.320704Z","level":"WARN","fields":{"message":"No LLM API keys configured. Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or LLM_API_KEY_HELPER."},"target":"phoenix_ide"}
+Dec 07 15:37:44.321126 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.321093Z","level":"INFO","fields":{"message":"Platform capability detected","platform":"None { details: \"Landlock available (Landlock V1, features: Basic filesystem access control); process isolation unavailable for Explore bash\" }"},"target":"phoenix_ide"}
+Dec 07 15:37:44.321161 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.321157Z","level":"INFO","fields":{"message":"tmux binary detected on PATH; in-app terminals will attach to per-conversation tmux sessions"},"target":"phoenix_ide"}
+Dec 07 15:37:44.329217 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329172Z","level":"INFO","fields":{"message":"tmux version","version":"tmux 3.2a"},"target":"phoenix_ide"}
+Dec 07 15:37:44.329217 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329202Z","level":"WARN","fields":{"message":"tmux version below Phoenix's declared minimum (3.3); send-keys and other client-context commands may emit benign \"no current client\" warnings that agents misread as failures. Upgrade to tmux 3.3+.","version":"tmux 3.2a"},"target":"phoenix_ide"}
+Dec 07 15:37:44.329452 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329410Z","level":"INFO","fields":{"message":"Resolved fallback bind address","fallback_addr":"0.0.0.0:18031"},"target":"phoenix_ide"}
+Dec 07 15:37:44.329452 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329441Z","level":"INFO","fields":{"message":"Detected systemd socket activation","fd_count":1},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:44.329525 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329454Z","level":"INFO","fields":{"message":"Using systemd-provided TCP listener"},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:44.335091 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.335076Z","level":"INFO","fields":{"message":"Phoenix IDE server listening","addr":"127.0.0.1:18031","socket_activated":true},"target":"phoenix_ide"}
+Dec 07 15:37:44.335618 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.335583Z","level":"DEBUG","fields":{"message":"started processing request"},"target":"tower_http::trace::on_request","span":{"http.request.method":"GET","http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44.335662 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.335649Z","level":"INFO","fields":{"status":200,"latency_ms":0},"target":"phoenix_ide::api::handlers","span":{"http.request.method":"GET","http.response.status_code":200,"http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44.355883 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.355840Z","level":"DEBUG","fields":{"message":"started processing request"},"target":"tower_http::trace::on_request","span":{"http.request.method":"GET","http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44.355998 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.355893Z","level":"INFO","fields":{"status":200,"latency_ms":0},"target":"phoenix_ide::api::handlers","span":{"http.request.method":"GET","http.response.status_code":200,"http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44.358543 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.358528Z","level":"INFO","fields":{"message":"conversation retrieval index reconciled","indexed":0,"reindexed":0,"pruned":0},"target":"phoenix_ide::api"}
+Dec 07 15:37:44.724493 phoenix-lifecycle systemd[1]: phoenix-prefix65-qa.service: Deactivated successfully.
+Dec 07 15:37:44.724677 phoenix-lifecycle systemd[1]: Finished TEST ONLY Phoenix prefix65 lifecycle.
+Dec 07 15:37:44.726251 phoenix-lifecycle systemd[1]: phoenix-prefix65-qa.service: Consumed 1.400s CPU time.
+Dec 07 15:37:21.542150 phoenix-lifecycle systemd[1]: Starting TEST ONLY Phoenix prefix65 lifecycle...
+Dec 07 15:37:22.102669 phoenix-lifecycle useradd[1644]: new group: name=phoenix-ide, GID=997
+Dec 07 15:37:22.102714 phoenix-lifecycle useradd[1644]: new user: name=phoenix-ide, UID=997, GID=997, home=/var/lib/phoenix-ide, shell=/usr/sbin/nologin, from=none
+Dec 07 15:37:22.718024 phoenix-lifecycle systemd[1]: Started Phoenix historical65 disposable QA.
+Dec 07 15:37:22.723756 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.723715Z","level":"INFO","fields":{"message":"Phoenix IDE starting","exe":"/opt/phoenix-ide/phoenix-ide","pid":1712,"mode":"production","git_sha":"1055d42c5c28","version":"0.12.0"},"target":"phoenix_ide"}
+Dec 07 15:37:22.727153 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.727104Z","level":"INFO","fields":{"message":"extracted built-in skills","path":"/var/lib/phoenix-ide/.phoenix-ide/builtin-skills"},"target":"phoenix_ide"}
+Dec 07 15:37:22.727153 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.727125Z","level":"INFO","fields":{"message":"Opening database","path":"/var/lib/phoenix-ide/prod.db"},"target":"phoenix_ide"}
+Dec 07 15:37:22.738686 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.738663Z","level":"WARN","fields":{"message":"No LLM API keys configured. Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or LLM_API_KEY_HELPER."},"target":"phoenix_ide"}
+Dec 07 15:37:22.739014 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.738995Z","level":"INFO","fields":{"message":"Platform capability detected","platform":"None { details: \"Landlock available (Landlock V1, features: Basic filesystem access control); process isolation unavailable for Explore bash\" }"},"target":"phoenix_ide"}
+Dec 07 15:37:22.739062 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.739046Z","level":"INFO","fields":{"message":"tmux binary detected on PATH; in-app terminals will attach to per-conversation tmux sessions"},"target":"phoenix_ide"}
+Dec 07 15:37:22.745686 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.745648Z","level":"INFO","fields":{"message":"tmux version","version":"tmux 3.2a"},"target":"phoenix_ide"}
+Dec 07 15:37:22.745686 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.745671Z","level":"WARN","fields":{"message":"tmux version below Phoenix's declared minimum (3.3); send-keys and other client-context commands may emit benign \"no current client\" warnings that agents misread as failures. Upgrade to tmux 3.3+.","version":"tmux 3.2a"},"target":"phoenix_ide"}
+Dec 07 15:37:22.745817 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.745796Z","level":"INFO","fields":{"message":"Resolved fallback bind address","fallback_addr":"0.0.0.0:18031"},"target":"phoenix_ide"}
+Dec 07 15:37:22.745836 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.745816Z","level":"INFO","fields":{"message":"Detected systemd socket activation","fd_count":1},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:22.745836 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.745825Z","level":"INFO","fields":{"message":"Using systemd-provided TCP listener"},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:22.753391 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.753350Z","level":"INFO","fields":{"message":"Phoenix IDE server listening","addr":"127.0.0.1:18031","socket_activated":true},"target":"phoenix_ide"}
+Dec 07 15:37:22.753630 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.753589Z","level":"DEBUG","fields":{"message":"started processing request"},"target":"tower_http::trace::on_request","span":{"http.request.method":"GET","http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:22.753673 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.753650Z","level":"INFO","fields":{"status":200,"latency_ms":0},"target":"phoenix_ide::api::handlers","span":{"http.request.method":"GET","http.response.status_code":200,"http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:22.780614 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:22.780567Z","level":"INFO","fields":{"message":"conversation retrieval index reconciled","indexed":4,"reindexed":0,"pruned":0},"target":"phoenix_ide::api"}
+Dec 07 15:37:25.974962 phoenix-lifecycle systemd[1]: Stopping Phoenix historical65 disposable QA...
+Dec 07 15:37:25.975107 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:25.975029Z","level":"INFO","fields":{"message":"Shutting down (likely deploy or manual stop)","uptime_secs":3,"signal":"SIGTERM"},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:25.977038 phoenix-lifecycle phoenix-ide[1712]: {"timestamp":"2026-12-07T15:37:25.977009Z","level":"INFO","fields":{"message":"Graceful shutdown complete"},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:25.982669 phoenix-lifecycle systemd[1]: phoenix-ide.service: Deactivated successfully.
+Dec 07 15:37:25.982868 phoenix-lifecycle systemd[1]: Stopped Phoenix historical65 disposable QA.
+Dec 07 15:37:29.994123 phoenix-lifecycle systemd[1]: phoenix-prefix65-qa.service: Main process exited, code=killed, status=15/TERM
+Dec 07 15:37:29.994250 phoenix-lifecycle systemd[1]: phoenix-prefix65-qa.service: Failed with result 'signal'.
+Dec 07 15:37:29.994543 phoenix-lifecycle systemd[1]: Stopped TEST ONLY Phoenix prefix65 lifecycle.
+Dec 07 15:37:29.996151 phoenix-lifecycle systemd[1]: phoenix-prefix65-qa.service: Consumed 5.556s CPU time.
+○ phoenix-prefix65-qa.service - TEST ONLY Phoenix prefix65 lifecycle
+     Loaded: loaded (/etc/systemd/system/phoenix-prefix65-qa.service; disabled; vendor preset: enabled)
+     Active: inactive (dead)
+
+Dec 07 15:37:41 phoenix-lifecycle systemd[1]: Starting TEST ONLY Phoenix prefix65 lifecycle...
+Dec 07 15:37:44 phoenix-lifecycle systemd[1]: phoenix-prefix65-qa.service: Deactivated successfully.
+Dec 07 15:37:44 phoenix-lifecycle systemd[1]: Finished TEST ONLY Phoenix prefix65 lifecycle.
+Dec 07 15:37:44 phoenix-lifecycle systemd[1]: phoenix-prefix65-qa.service: Consumed 1.400s CPU time.
+
+● phoenix-ide.service - Phoenix historical65 disposable QA
+     Loaded: loaded (/etc/systemd/system/phoenix-ide.service; enabled; vendor preset: enabled)
+     Active: active (running) since Mon 2026-12-07 15:37:44 UTC; 1s ago
+TriggeredBy: ● phoenix-ide.socket
+   Main PID: 1005 (phoenix-ide)
+      Tasks: 10 (limit: 2307)
+     Memory: 13.7M
+        CPU: 62ms
+     CGroup: /system.slice/phoenix-ide.service
+             └─1005 /opt/phoenix-ide/phoenix-ide
+
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329202Z","level":"WARN","fields":{"message":"tmux version below Phoenix's declared minimum (3.3); send-keys and other client-context commands may emit benign \"no current client\" warnings that agents misread as failures. Upgrade to tmux 3.3+.","version":"tmux 3.2a"},"target":"phoenix_ide"}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329410Z","level":"INFO","fields":{"message":"Resolved fallback bind address","fallback_addr":"0.0.0.0:18031"},"target":"phoenix_ide"}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329441Z","level":"INFO","fields":{"message":"Detected systemd socket activation","fd_count":1},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.329454Z","level":"INFO","fields":{"message":"Using systemd-provided TCP listener"},"target":"phoenix_ide::hot_restart"}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.335076Z","level":"INFO","fields":{"message":"Phoenix IDE server listening","addr":"127.0.0.1:18031","socket_activated":true},"target":"phoenix_ide"}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.335583Z","level":"DEBUG","fields":{"message":"started processing request"},"target":"tower_http::trace::on_request","span":{"http.request.method":"GET","http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.335649Z","level":"INFO","fields":{"status":200,"latency_ms":0},"target":"phoenix_ide::api::handlers","span":{"http.request.method":"GET","http.response.status_code":200,"http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.355840Z","level":"DEBUG","fields":{"message":"started processing request"},"target":"tower_http::trace::on_request","span":{"http.request.method":"GET","http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.355893Z","level":"INFO","fields":{"status":200,"latency_ms":0},"target":"phoenix_ide::api::handlers","span":{"http.request.method":"GET","http.response.status_code":200,"http.route":"/api/version","method":"GET","otel.kind":"server","name":"http"}}
+Dec 07 15:37:44 phoenix-lifecycle phoenix-ide[1005]: {"timestamp":"2026-12-07T15:37:44.358528Z","level":"INFO","fields":{"message":"conversation retrieval index reconciled","indexed":0,"reindexed":0,"pruned":0},"target":"phoenix_ide::api"}
+
+● phoenix-ide.socket - Phoenix disposable QA socket
+     Loaded: loaded (/etc/systemd/system/phoenix-ide.socket; enabled; vendor preset: enabled)
+     Active: active (running) since Mon 2026-12-07 15:37:44 UTC; 1s ago
+   Triggers: ● phoenix-ide.service
+     Listen: 127.0.0.1:18031 (Stream)
+      Tasks: 0 (limit: 2307)
+     Memory: 8.0K
+        CPU: 337us
+     CGroup: /system.slice/phoenix-ide.socket
+
+Dec 07 15:37:44 phoenix-lifecycle systemd[1]: Listening on Phoenix disposable QA socket.
+
+===== LIFECYCLE JOURNAL END =====
