@@ -6,6 +6,7 @@ modify the installed service/socket configuration.
 """
 from __future__ import annotations
 
+import json
 import socket
 import subprocess
 import time
@@ -65,15 +66,29 @@ def _state(helper, manifest):
     return ctl
 
 
-def _traffic(host: str, port: int, attempts: int = 3, after_attempt=None) -> list[dict[str, object]]:
+def _traffic(host: str, port: int, attempts: int = 3, after_attempt=None,
+             payload: bytes | None = None) -> list[dict[str, object]]:
     """Make bounded loopback TCP attempts; record errno/result, never wait unbounded."""
     outcomes = []
     for _ in range(attempts):
         try:
-            with socket.create_connection((host, port), timeout=1.0):
-                outcomes.append({'connected': True})
+            connection = socket.create_connection((host, port), timeout=1.0)
         except OSError as exc:
             outcomes.append({'connected': False, 'errno': exc.errno, 'error': str(exc)[:240]})
+        else:
+            outcome: dict[str, object] = {'connected': True}
+            outcomes.append(outcome)
+            try:
+                with connection:
+                    if payload is not None:
+                        try:
+                            connection.sendall(payload)
+                            outcome['send'] = {'sent': True}
+                        except OSError as exc:
+                            outcome['send'] = {'sent': False, 'errno': exc.errno,
+                                               'error': str(exc)[:240]}
+            except OSError as exc:
+                outcome['close_error'] = str(exc)[:240]
         if after_attempt is not None:
             after_attempt()
         time.sleep(0.05)
@@ -125,6 +140,36 @@ def _wait_for_fresh_failed_condition(service: str, before: dict[str, object],
         last = _condition_snapshot(service)
 
 
+def _diagnostic_command(args: list[str]) -> dict[str, object]:
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=5)
+        return {'returncode': result.returncode, 'stdout': result.stdout[-12000:],
+                'stderr': result.stderr[-2000:]}
+    except Exception as exc:
+        return {'error': str(exc)[:400]}
+
+
+def _trigger_diagnostics(name, port, start, outcomes, before, service, production_socket):
+    try:
+        current_condition = _condition_snapshot(service)
+    except Exception as exc:
+        current_condition = {'error': str(exc)[:400]}
+    return {
+        'socket': name, 'port': port, 'start_result': start,
+        'outcomes': outcomes, 'condition_before': before,
+        'condition_current': current_condition,
+        'socket_status': _diagnostic_command([
+            'systemctl', 'show', name, '--property=Result', '--property=ActiveState',
+            '--property=SubState', '--property=FlushPending', '--property=Triggers',
+            '--property=DeferAcceptUSec', '--property=Listen',
+            '--property=TriggerLimitIntervalUSec', '--property=TriggerLimitBurst']),
+        'journal': _diagnostic_command([
+            'journalctl', '--no-pager', '--lines=80', '--since=-2min',
+            '--boot=0', '--output=short-precise',
+            '--unit=' + name, '--unit=' + service, '--unit=' + production_socket]),
+    }
+
+
 def _dependency_trigger(helper, manifest) -> dict[str, object]:
     """Use a temporary socket unit to send a real socket-activation job to service.
 
@@ -142,15 +187,22 @@ def _dependency_trigger(helper, manifest) -> dict[str, object]:
     service = ctl.service
     unit_path.write_text(
         '[Unit]\nDescription=Disposable traffic-trigger activation probe\n'
-        '[Socket]\nListenStream=127.0.0.1:%d\nService=%s\n' % (port, service))
+        '[Socket]\nListenStream=127.0.0.1:%d\nService=%s\n'
+        'FlushPending=yes\nDeferAcceptSec=30s\n' % (port, service))
     systemd = ['systemctl']
+    start = None
+    before = None
+    outcomes = []
+    failure: SocketProbeError | None = None
     try:
         result = subprocess.run(systemd + ['daemon-reload'], capture_output=True, text=True, timeout=10)
         _require(result.returncode == 0, 'systemd reload failed for temporary traffic probe')
         result = subprocess.run(systemd + ['start', name], capture_output=True, text=True, timeout=10)
+        start = {'returncode': result.returncode, 'stdout': result.stdout[-2000:],
+                 'stderr': result.stderr[-2000:]}
         _require(result.returncode == 0, 'temporary trigger socket did not start')
         before = _condition_snapshot(service)
-        outcomes = _traffic('127.0.0.1', port)
+        outcomes = _traffic('127.0.0.1', port, payload=b'prefix65 QA activation probe\n')
         _require(any(row['connected'] for row in outcomes),
                  'temporary activation listener did not accept any TCP connection')
         after = _wait_for_fresh_failed_condition(service, before)
@@ -158,17 +210,30 @@ def _dependency_trigger(helper, manifest) -> dict[str, object]:
         return {'unit': name, 'port': port, 'attempts': outcomes,
                 'condition_before': before, 'condition_after': after,
                 'claim': 'accepted test-only socket traffic caused a fresh failed ConditionPathExists=!/ evaluation; service remained inactive with MainPID 0'}
+    except Exception as exc:
+        try:
+            diagnostics = _trigger_diagnostics(
+                name, port, start, outcomes, before, service, ctl.socket)
+        except Exception as diagnostic_error:
+            diagnostics = {'diagnostic_error': str(diagnostic_error)[:400]}
+        failure = SocketProbeError(f'{exc}; diagnostics={json.dumps(diagnostics)}')
+        raise failure from exc
     finally:
         try:
-            subprocess.run(systemd + ['stop', name], capture_output=True, text=True, timeout=10)
-        finally:
             try:
-                unit_path.unlink(missing_ok=True)
+                subprocess.run(systemd + ['stop', name], capture_output=True, text=True, timeout=10)
             finally:
                 try:
-                    subprocess.run(systemd + ['daemon-reload'], capture_output=True, text=True, timeout=10)
+                    unit_path.unlink(missing_ok=True)
                 finally:
-                    _state(helper, manifest)
+                    try:
+                        subprocess.run(systemd + ['daemon-reload'], capture_output=True, text=True, timeout=10)
+                    finally:
+                        _state(helper, manifest)
+        except Exception as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(f'cleanup_error={cleanup_error!r}')
 
 
 def probe_fenced_socket_traffic(helper, manifest) -> dict[str, object]:

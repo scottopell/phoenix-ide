@@ -1,0 +1,8 @@
+Get:1 https://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]
+Get:2 https://archive.ubuntu.com/ubuntu jammy/main amd64 Packages [1395 kB]
+Get:3 https://archive.ubuntu.com/ubuntu jammy/main Translation-en [510 kB]
+Get:4 https://archive.ubuntu.com/ubuntu jammy/main amd64 c-n-f Metadata [30.3 kB]
+Fetched 2206 kB in 1s (1822 kB/s)
+Reading package lists...
+W: Problem unlinking the file /var/cache/apt/pkgcache.bin - RemoveCaches (13: Permission denied)
+W: Problem unlinking the file /var/cache/apt/srcpkgcache.bin - RemoveCaches (13: Permission denied)
