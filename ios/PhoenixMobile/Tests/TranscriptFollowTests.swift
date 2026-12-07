@@ -390,6 +390,48 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertEqual(below(view), 0, accuracy: 25, "the bubble's end, not the queue's")
     }
 
+    /// The reply's end exactly at the bottom edge: the first growth is followed to the
+    /// reply's end, not to the end of the queue below it.
+    func testWithATallQueueAReplyEndingAtTheEdgeIsFollowedAndNotPassed() async throws {
+        let session = session()
+        await queue(session, 14)
+        let model = Model("Start.")
+        let view = try transcript(model, session)
+        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
+            view.contentOffset.y -= 40
+            settle(0.03)
+        }
+        settle()
+        // Back down as a reader does, in steps, the last of which puts the reply's end
+        // at the edge: each is a move at the tail, not only the last.
+        while below(view) > 10 {
+            view.contentOffset.y += 10
+            settle(0.05)
+        }
+        view.contentOffset.y += below(view)
+        settle()
+        XCTAssertEqual(below(view), 0, accuracy: 2)
+        for round in 0..<4 {
+            grow(model, 1)
+            XCTAssertEqual(below(view), 0, accuracy: 25, "round \(round): the bubble's end, not the queue's")
+        }
+        // The correction after a scroll converges: at most one per follow, and nothing
+        // moves the view again once the layout has settled.
+        let follows = ConversationTranscriptView.replyEndFollowsForTesting
+        let corrections = ConversationTranscriptView.replyEndCorrectionsForTesting
+        for round in 0..<12 {
+            grow(model, 1)
+            XCTAssertEqual(below(view), 0, accuracy: 25, "round \(round)")
+            let place = view.contentOffset.y
+            settle(0.6)
+            XCTAssertEqual(view.contentOffset.y, place, accuracy: 0.5, "round \(round): moved again")
+        }
+        let followed = ConversationTranscriptView.replyEndFollowsForTesting - follows
+        XCTAssertGreaterThan(followed, 0)
+        XCTAssertLessThanOrEqual(
+            ConversationTranscriptView.replyEndCorrectionsForTesting - corrections, followed)
+    }
+
     func testReadingTheQueueBelowTheReplyIsNotMoved() async throws {
         let session = session()
         await queue(session, 40)
