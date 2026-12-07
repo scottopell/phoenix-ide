@@ -1,0 +1,47 @@
+{
+  "result": "passed",
+  "created_at_utc": "2026-12-07T12:54:01.504614+00:00",
+  "host": {
+    "system": "Darwin",
+    "machine": "arm64"
+  },
+  "old_release": {
+    "tag": "v0.12.0",
+    "asset": "phoenix_ide-aarch64-apple-darwin",
+    "sha256": "9e223c00b1a4a7f9a98e6b9ed650c07a79a04e511db457f8c70d7432e7ccec32",
+    "size": 28331520
+  },
+  "old_build_identity": {
+    "version": "0.12.0",
+    "git_sha": "1055d42c5c28"
+  },
+  "old_full_git_commit_pinned_by_asset": "1055d42c5c28e146676c789e6ddc8fb6486ecba9",
+  "old_prefix_version_count_with_rows": 65,
+  "old_registry_source_sha256": "a12bd2b04cb893ec45a65dfd3d188e1d0dc2fa73bff2cb11fdb7ed9624396d43",
+  "current_registry_source_sha256": "2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0",
+  "complete_version_name_ledger_verified": true,
+  "seeded_database_sha256": "f1c1d714b195aa1795c50ed2db1795613d868a07340cbf0b1a563384fdfebdcf",
+  "migrated_database_sha256": "6ba7b1f9884cda5ea8b27cdcab4b559aae10b4dc421ab29328dae6d912fe4f1f",
+  "current_release": {
+    "tag": "v0.13.2-rc.38",
+    "asset": "phoenix_ide-aarch64-apple-darwin",
+    "sha256": "9fd1d08dabda1cdcc1bc7e4d058fb60cc6c1f3376d7aca83c24c2c290573b620",
+    "size": 59688608
+  },
+  "current_build_identity": {
+    "version": "0.13.2-rc.38",
+    "git_sha": "0518de34141f3e7184c96f896b36eca8670a3eab"
+  },
+  "current_expected_git_commit": "0518de34141f3e7184c96f896b36eca8670a3eab",
+  "current_ledger_versions": 198,
+  "missing_migration_versions": [
+    99,
+    154,
+    157
+  ],
+  "sqlite_integrity_check": "ok",
+  "sqlite_foreign_key_check": "ok",
+  "semantic_rows": "conversation, message content, and work scope preserved",
+  "migration_only": true,
+  "scope_note": "Authentic macOS release binaries; not a Linux/systemd asset rehearsal."
+}

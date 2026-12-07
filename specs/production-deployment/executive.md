@@ -19,7 +19,16 @@ Linux ordinary runtime-artifact rollback is unchanged. Exact protected systemd
 published/prepared admission under REQ-PD-023–027/029 retains fixed candidate and
 registry/receipt pins, preserved installed configuration, persistent both-unit
 inhibits, offline pristine backup and isolated rehearsal, durable live marker and
-candidate-only post-marker recovery. Ordinary systemd still rejects pending
+candidate-only post-marker recovery. REQ-PD-033 adds a separately pinned
+published RC38 prefix65-to-201 sibling route; it leaves RC4 and prepared pins and
+protocols unchanged. Available candidate evidence is limited to a parent-reported
+macOS run against an authentic schema-65 fixture: migration reached 201 with
+integrity/foreign-key checks and representative conversation, message, and
+work-scope row preservation checks. This is neither exhaustive data-shape coverage
+nor Linux x86_64 evidence. No exact candidate run on Linux, real systemd activation,
+or reboot rehearsal has occurred; the route is **not live-ready**. The available
+Lima inventory contains only a stopped ARM Ubuntu VM. Controller/unit tests do not
+substitute for those missing gates. Ordinary systemd still rejects pending
 migrations before handoff. Bare Linux retains authenticated supervisor ownership,
 startup digest matching, direct-child identity, stop semantics and reboot guidance.
 
@@ -29,7 +38,8 @@ startup digest matching, direct-child identity, stop semantics and reboot guidan
 | --- | --- |
 | REQ-PD-001–009,011–017 | Backend selection/source preparation, independent ownership, exact verification and durable status; backend-specific tests and disposable harnesses |
 | REQ-PD-010 | Ordinary Linux runtime-artifact rollback; no database compatibility claim |
-| REQ-PD-021,023–027,029 | Existing exact protected Linux contracts preserved; systemd focused suite 32 tests passes |
+| REQ-PD-021,023–027,029 | Existing exact protected Linux contracts preserved; previously reported systemd focused suite 32 tests passes |
+| REQ-PD-033 | Exact RC38 admission/controller tests are qualification evidence only; parent-reported macOS fixture migration is partial evidence; no Linux candidate/systemd/reboot rehearsal, not live-ready |
 | REQ-PD-018–020,022,028,030 | Withdrawn macOS routes; ADR-230 |
 | REQ-PD-032 | `TimeoutStopSec` from `SERVICE_STOP_TIMEOUT_SECS` (45) in the generated unit; systemd helper transition default 60 s; `test_service_managers_allow_shutdown_its_drain_and_helpers_outwait_them`. Applies from the next deploy. |
 | REQ-PD-031 | Protocol-2 launchd helper, 21 helper and 60 installer tests; explicit manual recovery and 32 UI tests |

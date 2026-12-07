@@ -9916,6 +9916,13 @@ SYSTEMD_PROTECTED_ASSET = "phoenix_ide-x86_64-unknown-linux-musl"
 SYSTEMD_PROTECTED_ASSET_SHA256 = "bcb74d565c828843596e5109ea9034a2b0e505aab4ba6c18c5cca8e116f5677e"
 SYSTEMD_PROTECTED_REGISTRY_SHA256 = "700162dd8e41305546cf2acd2763bad5603c642840f5be851fb788353879a36a"
 SYSTEMD_PROTECTED_PROTOCOL = 2
+SYSTEMD_SCHEMA65_TO201_TAG = "v0.13.2-rc.38"
+SYSTEMD_SCHEMA65_TO201_COMMIT = "0518de34141f3e7184c96f896b36eca8670a3eab"
+SYSTEMD_SCHEMA65_TO201_VERSION = "0.13.2-rc.38"
+SYSTEMD_SCHEMA65_TO201_ASSET = "phoenix_ide-x86_64-unknown-linux-musl"
+SYSTEMD_SCHEMA65_TO201_ASSET_SHA256 = "fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc"
+SYSTEMD_SCHEMA65_TO201_REGISTRY_SHA256 = "2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0"
+SYSTEMD_SCHEMA65_TO201_MODE = "systemd_schema65_to201"
 SYSTEMD_PREPARED_COMMIT = "237100c79d9ce672867b284167a099fa0b7a2bcf"
 SYSTEMD_PREPARED_VERSION = "0.13.0-rc.4"
 SYSTEMD_PREPARED_TARGET = "x86_64-unknown-linux-musl"
@@ -10273,15 +10280,19 @@ def native_prod_deploy(
         if controller.systemd_current_schema_upgrade:
             if isinstance(prepared, ValidatedLinuxPreparedCandidate):
                 _require_linux_prepared_unchanged(prepared)
-            elif (prepared.release_tag != SYSTEMD_PROTECTED_TAG or prepared.release_commit != SYSTEMD_PROTECTED_COMMIT
-                    or prepared.source_commit != SYSTEMD_PROTECTED_COMMIT
-                    or prepared.identity != RuntimeIdentity(SYSTEMD_PROTECTED_VERSION, SYSTEMD_PROTECTED_COMMIT)
-                    or _file_sha256(candidate_binary) != SYSTEMD_PROTECTED_ASSET_SHA256):
-                raise SystemExit("protected systemd candidate is not the reviewed release")
+            else:
+                route = _systemd_published_route(controller.exact_release_tag)
+                if (prepared.release_tag != route["tag"] or prepared.release_commit != route["commit"]
+                        or prepared.source_commit != route["commit"]
+                        or prepared.identity != RuntimeIdentity(route["version"], route["commit"])
+                        or _file_sha256(candidate_binary) != route["asset_sha256"]):
+                    raise SystemExit("protected systemd candidate is not the reviewed release")
             registry = staging / "migrations.rs"
             _materialize_source_file(prepared.source_commit, "crates/phoenix-db/src/migrations.rs", registry, prepared.source_kind.value)
-            expected_registry_sha = (SYSTEMD_PREPARED_REGISTRY_SHA256 if isinstance(prepared, ValidatedLinuxPreparedCandidate)
-                                     else SYSTEMD_PROTECTED_REGISTRY_SHA256)
+            expected_registry_sha = (
+                SYSTEMD_PREPARED_REGISTRY_SHA256 if isinstance(prepared, ValidatedLinuxPreparedCandidate)
+                else _systemd_published_route(controller.exact_release_tag)["registry_sha256"]
+            )
             if _file_sha256(registry) != expected_registry_sha:
                 raise SystemExit("protected systemd registry hash is not the reviewed release")
         else:
@@ -10318,7 +10329,8 @@ def native_prod_deploy(
         manifest = {
             "manifest_version": expected_protocol,
             **({
-                "mode": "systemd_schema65_to128",
+                "mode": ("systemd_schema65_to128" if isinstance(prepared, ValidatedLinuxPreparedCandidate)
+                         else _systemd_published_route(controller.exact_release_tag)["mode"]),
                 "registry": _systemd_artifact(root_transaction / "migrations.rs", registry),
                 "database_path": env_snapshot.get("PHOENIX_DB_PATH", str(SYSTEMD_DB_PATH)),
                 "controller_source_commit": controller.controller_source_commit,
@@ -11552,6 +11564,29 @@ def _nonnegative_ascii_integer(value: str) -> int:
         raise argparse.ArgumentTypeError("integer is out of range") from exc
 
 
+def _systemd_published_route(tag: str | None) -> dict[str, str]:
+    routes = {
+        SYSTEMD_PROTECTED_TAG: {
+            "tag": SYSTEMD_PROTECTED_TAG, "commit": SYSTEMD_PROTECTED_COMMIT,
+            "version": SYSTEMD_PROTECTED_VERSION, "asset": SYSTEMD_PROTECTED_ASSET,
+            "asset_sha256": SYSTEMD_PROTECTED_ASSET_SHA256,
+            "registry_sha256": SYSTEMD_PROTECTED_REGISTRY_SHA256,
+            "mode": "systemd_schema65_to128",
+        },
+        SYSTEMD_SCHEMA65_TO201_TAG: {
+            "tag": SYSTEMD_SCHEMA65_TO201_TAG, "commit": SYSTEMD_SCHEMA65_TO201_COMMIT,
+            "version": SYSTEMD_SCHEMA65_TO201_VERSION, "asset": SYSTEMD_SCHEMA65_TO201_ASSET,
+            "asset_sha256": SYSTEMD_SCHEMA65_TO201_ASSET_SHA256,
+            "registry_sha256": SYSTEMD_SCHEMA65_TO201_REGISTRY_SHA256,
+            "mode": SYSTEMD_SCHEMA65_TO201_MODE,
+        },
+    }
+    try:
+        return routes[tag]
+    except KeyError as exc:
+        raise SystemExit("protected systemd requires one of the exact qualified published release tags") from exc
+
+
 @dataclasses.dataclass(frozen=True)
 class ProdDeployControllerOptions:
     enabled: bool = False
@@ -11655,10 +11690,10 @@ class ProdDeployControllerOptions:
         if self.expected_preparation_receipt_sha256 is not None:
             raise SystemExit("--expected-preparation-receipt-sha256 requires a prepared systemd artifact")
         self.require_exact_release(release)
-        if (release != SYSTEMD_PROTECTED_TAG or self.exact_release_tag != SYSTEMD_PROTECTED_TAG
-                or self.expected_full_commit != SYSTEMD_PROTECTED_COMMIT
-                or self.expected_asset_name != SYSTEMD_PROTECTED_ASSET
-                or self.expected_asset_sha256 != SYSTEMD_PROTECTED_ASSET_SHA256
+        route = _systemd_published_route(self.exact_release_tag)
+        if (release != route["tag"] or self.expected_full_commit != route["commit"]
+                or self.expected_asset_name != route["asset"]
+                or self.expected_asset_sha256 != route["asset_sha256"]
                 or re.fullmatch(r"[0-9a-f]{40}", self.controller_source_commit or "") is None
                 or self.controller_source_commit == self.expected_full_commit):
             raise SystemExit("protected systemd requires exact tag/commit/asset/SHA pins and a separate lowercase --controller-source-commit")
@@ -13533,7 +13568,7 @@ def main():
     )
     deploy_parser.add_argument("--expected-full-commit", help="Exact full lowercase candidate SHA for protected Linux systemd deployment")
     upgrade_group = deploy_parser.add_mutually_exclusive_group()
-    upgrade_group.add_argument("--systemd-current-schema-upgrade", action="store_true", help="Protected exact-schema65 to release128 systemd controller upgrade")
+    upgrade_group.add_argument("--systemd-current-schema-upgrade", action="store_true", help="Protected exact published schema65 systemd release upgrade or prepared candidate upgrade")
     recover_systemd = prod_sub.add_parser(
         "recover-systemd-current",
         help="Recover one protected systemd transaction: proven predecessor before marker, exact candidate after marker",

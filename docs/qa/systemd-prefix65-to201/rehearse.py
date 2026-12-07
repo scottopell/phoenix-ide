@@ -1,0 +1,246 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Run the authentic macOS release-binary schema-65 to schema-201 migration fixture."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+OWNER_REPO = "scottopell/phoenix-ide"
+OLD_TAG = "v0.12.0"
+OLD_ASSET = "phoenix_ide-aarch64-apple-darwin"
+OLD_SHA256 = "9e223c00b1a4a7f9a98e6b9ed650c07a79a04e511db457f8c70d7432e7ccec32"
+OLD_SIZE = 28_331_520
+OLD_COMMIT = "1055d42c5c28e146676c789e6ddc8fb6486ecba9"
+OLD_IDENTITY = {"version": "0.12.0", "git_sha": "1055d42c5c28e146676c789e6ddc8fb6486ecba9"}
+NEW_TAG = "v0.13.2-rc.38"
+NEW_ASSET = "phoenix_ide-aarch64-apple-darwin"
+NEW_SHA256 = "9fd1d08dabda1cdcc1bc7e4d058fb60cc6c1f3376d7aca83c24c2c290573b620"
+NEW_SIZE = 59_688_608
+NEW_COMMIT = "0518de34141f3e7184c96f896b36eca8670a3eab"
+NEW_IDENTITY = {"version": "0.13.2-rc.38", "git_sha": "0518de34141f3e7184c96f896b36eca8670a3eab"}
+MISSING_VERSIONS = {99, 154, 157}
+EXPECTED_FIXTURE = {
+    "conversation_id": "fixture-conversation-65",
+    "message_id": "fixture-user-message-65",
+    "scope_id": "fixture-work-scope-65",
+    "content": '[{"type":"text","text":"Historical prefix-65 migration fixture"}]',
+    "title": "Prefix 65 conversation fixture",
+}
+
+
+def run(args: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
+    result = subprocess.run(args, check=True, text=True, capture_output=True, env=env, cwd=cwd, timeout=300)
+    return result.stdout.strip()
+
+
+def isolated_env(root: Path, db_path: Path) -> dict[str, str]:
+    home = root / "home"
+    data = root / "data"
+    state = root / "state"
+    tmp = root / "tmp"
+    config = home / ".config"
+    local_data = home / ".local" / "share"
+    for directory in (home, data, state, tmp, config, local_data):
+        directory.mkdir(parents=True, exist_ok=True)
+    # This allowlist is intentionally minimal. PhoenixRuntimeEnvironment::detect
+    # resolves HOME/XDG/PHOENIX_* paths from these explicit fixture-only values.
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(config),
+        "XDG_DATA_HOME": str(local_data),
+        "PHOENIX_STATE_DIR": str(state),
+        "PHOENIX_DATA_DIR": str(data),
+        "PHOENIX_DB_PATH": str(db_path),
+        "PHOENIX_TMP_DIR": str(tmp),
+        "LANG": "C",
+    }
+
+
+def fetch_asset(
+    tag: str, asset: str, destination: Path, expected_sha: str, expected_size: int
+) -> dict[str, object]:
+    destination.mkdir(parents=True, exist_ok=True)
+    run(["gh", "release", "download", tag, "-R", OWNER_REPO, "-p", asset, "-D", str(destination)])
+    binary = destination / asset
+    actual_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if actual_sha != expected_sha:
+        raise RuntimeError(f"{tag} asset SHA256 mismatch: expected {expected_sha}, got {actual_sha}")
+    if binary.stat().st_size != expected_size:
+        raise RuntimeError(f"{tag} asset size mismatch: expected {expected_size}, got {binary.stat().st_size}")
+    binary.chmod(0o700)
+    return {"tag": tag, "asset": asset, "sha256": actual_sha, "size": binary.stat().st_size}
+
+
+def assert_identity(binary: Path, env: dict[str, str], expected: dict[str, str]) -> str:
+    identity_text = run([str(binary), "--build-identity"], env=env, cwd=Path(env["HOME"]))
+    identity = json.loads(identity_text)
+    admitted_shas = (OLD_COMMIT, "1055d42c5c28") if expected == OLD_IDENTITY else (NEW_COMMIT,)
+    if identity.get("version") != expected["version"] or identity.get("git_sha") not in admitted_shas:
+        raise RuntimeError(f"unexpected build identity: expected {expected}, got {identity}")
+    return identity_text
+
+
+def registry(commit: str) -> tuple[list[tuple[int, str]], str]:
+    source = subprocess.run(
+        ["git", "show", f"{commit}:crates/phoenix-db/src/migrations.rs"],
+        cwd=Path(__file__).resolve().parents[3], check=True, capture_output=True, timeout=30,
+    ).stdout
+    digest = hashlib.sha256(source).hexdigest()
+    if commit == NEW_COMMIT and digest != "2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0":
+        raise RuntimeError("candidate registry source digest mismatch")
+    body = re.search(rb"const MIGRATIONS: &\[Migration\] = &\[(.*?)\n\];", source, re.S)
+    if body is None:
+        raise RuntimeError("missing concrete migration registry")
+    entries = [(int(v), n.decode()) for v, n in re.findall(
+        rb'version:\s*(\d+),\s*name:\s*"([^"]+)"', body[1]
+    )]
+    expected = list(range(1, 66)) if commit == OLD_COMMIT else [v for v in range(1, 202) if v not in MISSING_VERSIONS]
+    if [v for v, _ in entries] != expected:
+        raise RuntimeError("unexpected source registry versions")
+    return entries, digest
+
+
+def populate_fixture(db_path: Path, old_ledger: list[tuple[int, str]]) -> None:
+    with sqlite3.connect(db_path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        ledger = db.execute("SELECT version, name FROM _migrations ORDER BY version").fetchall()
+        if ledger != old_ledger:
+            raise RuntimeError(f"old binary did not create exact historical ledger: {ledger}")
+        db.execute(
+            "INSERT INTO work_scopes (id, authority_kind, created_at, updated_at) VALUES (?, 'work', ?, ?)",
+            (EXPECTED_FIXTURE["scope_id"], "2025-01-01T00:00:00Z", "2025-01-01T00:00:00Z"),
+        )
+        db.execute(
+            """INSERT INTO conversations
+               (id, user_initiated, state_updated_at, created_at, updated_at, title, work_scope_id)
+               VALUES (?, 1, ?, ?, ?, ?, ?)""",
+            (
+                EXPECTED_FIXTURE["conversation_id"],
+                "2025-01-01T00:00:00Z",
+                "2025-01-01T00:00:00Z",
+                "2025-01-01T00:00:00Z",
+                EXPECTED_FIXTURE["title"],
+                EXPECTED_FIXTURE["scope_id"],
+            ),
+        )
+        db.execute(
+            """INSERT INTO messages
+               (message_id, conversation_id, sequence_id, message_type, content, created_at)
+               VALUES (?, ?, 1, 'user', ?, ?)""",
+            (
+                EXPECTED_FIXTURE["message_id"],
+                EXPECTED_FIXTURE["conversation_id"],
+                EXPECTED_FIXTURE["content"],
+                "2025-01-01T00:00:01Z",
+            ),
+        )
+        db.commit()
+
+
+def validate_result(db_path: Path, expected_ledger: list[tuple[int, str]]) -> list[int]:
+    with sqlite3.connect(db_path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        ledger = db.execute("SELECT version, name FROM _migrations ORDER BY version").fetchall()
+        versions = [v for v, _ in ledger]
+        if ledger != expected_ledger:
+            raise RuntimeError(f"unexpected complete migration ledger: {ledger}")
+        if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise RuntimeError("SQLite integrity_check failed")
+        fk_errors = db.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_errors:
+            raise RuntimeError(f"SQLite foreign_key_check failed: {fk_errors[:10]}")
+        conv = db.execute(
+            "SELECT id, title, work_scope_id FROM conversations WHERE id=?",
+            (EXPECTED_FIXTURE["conversation_id"],),
+        ).fetchone()
+        if conv != (EXPECTED_FIXTURE["conversation_id"], EXPECTED_FIXTURE["title"], EXPECTED_FIXTURE["scope_id"]):
+            raise RuntimeError(f"conversation fixture changed or disappeared: {conv!r}")
+        message = db.execute(
+            "SELECT message_id, conversation_id, content FROM messages WHERE message_id=?",
+            (EXPECTED_FIXTURE["message_id"],),
+        ).fetchone()
+        if message != (
+            EXPECTED_FIXTURE["message_id"],
+            EXPECTED_FIXTURE["conversation_id"],
+            EXPECTED_FIXTURE["content"],
+        ):
+            raise RuntimeError(f"message fixture changed or disappeared: {message!r}")
+        scope = db.execute("SELECT id, authority_kind FROM work_scopes WHERE id=?", (EXPECTED_FIXTURE["scope_id"],)).fetchone()
+        if scope != (EXPECTED_FIXTURE["scope_id"], "work"):
+            raise RuntimeError(f"work-scope fixture changed or disappeared: {scope!r}")
+        return versions
+
+
+def main() -> None:
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise SystemExit("This evidence run requires macOS arm64; it does not qualify Linux/systemd assets.")
+    gh = shutil.which("gh")
+    if not gh:
+        raise SystemExit("GitHub CLI (gh) is required and must be authenticated.")
+    with tempfile.TemporaryDirectory(prefix="phoenix-prefix65-") as tmp:
+        root = Path(tmp)
+        downloads = root / "downloads"
+        old_record = fetch_asset(OLD_TAG, OLD_ASSET, downloads / "old", OLD_SHA256, OLD_SIZE)
+        new_record = fetch_asset(NEW_TAG, NEW_ASSET, downloads / "new", NEW_SHA256, NEW_SIZE)
+        old_binary = downloads / "old" / OLD_ASSET
+        new_binary = downloads / "new" / NEW_ASSET
+        db_path = root / "state" / "fixture.db"
+        env = isolated_env(root / "environment", db_path)
+        old_identity = assert_identity(old_binary, env, OLD_IDENTITY)
+        old_ledger, old_registry_sha = registry(OLD_COMMIT)
+        new_ledger, new_registry_sha = registry(NEW_COMMIT)
+        if old_ledger != new_ledger[:65]:
+            raise RuntimeError("historical ledger does not equal candidate prefix")
+        run([str(old_binary), "--migrate-only"], env=env, cwd=root)
+        populate_fixture(db_path, old_ledger)
+        prefix_rows = len(old_ledger)
+        before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+        new_identity = assert_identity(new_binary, env, NEW_IDENTITY)
+        run([str(new_binary), "--migrate-only"], env=env, cwd=root)
+        versions = validate_result(db_path, new_ledger)
+        evidence = {
+            "result": "passed",
+            "created_at_utc": datetime.now(UTC).isoformat(),
+            "host": {"system": platform.system(), "machine": platform.machine()},
+            "old_release": old_record,
+            "old_build_identity": json.loads(old_identity),
+            "old_full_git_commit_pinned_by_asset": OLD_COMMIT,
+            "old_prefix_version_count_with_rows": prefix_rows,
+            "old_registry_source_sha256": old_registry_sha,
+            "current_registry_source_sha256": new_registry_sha,
+            "complete_version_name_ledger_verified": True,
+            "seeded_database_sha256": before_sha,
+            "migrated_database_sha256": hashlib.sha256(db_path.read_bytes()).hexdigest(),
+            "current_release": new_record,
+            "current_build_identity": json.loads(new_identity),
+            "current_expected_git_commit": NEW_COMMIT,
+            "current_ledger_versions": len(versions),
+            "missing_migration_versions": sorted(MISSING_VERSIONS),
+            "sqlite_integrity_check": "ok",
+            "sqlite_foreign_key_check": "ok",
+            "semantic_rows": "conversation, message content, and work scope preserved",
+            "migration_only": True,
+            "scope_note": "Authentic macOS release binaries; not a Linux/systemd asset rehearsal.",
+        }
+        output = Path(__file__).with_name("evidence.json")
+        output.write_text(json.dumps(evidence, indent=2) + "\n")
+        print(json.dumps(evidence, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -2200,6 +2200,95 @@ class SystemdProtectedCurrentTests(SystemdActivationTests):
                 helper.activate(mutated, ctl)
             self.assertNotIn("stop", ctl.events)
 
+    def test_published_schema65_to201_is_closed_exact_protocol2_qualification(self):
+        manifest = self.protected()
+        registry_path = self.transaction / "qualified-201-migrations.rs"
+        entries = [f'    Migration {{ version: {version}, name: "migration_{version}", sql: MIGRATION_{version} }},'
+                   for version in range(1, 202) if version not in helper.PUBLISHED_SCHEMA65_TO201_GAPS]
+        registry_path.write_text("const MIGRATIONS: &[Migration] = &[\n" + "\n".join(entries) + "\n];\n")
+        registry_hash = digest(registry_path)
+        asset_hash = manifest.candidate.binary.sha256
+        mode = dataclasses.replace(
+            manifest, mode=helper.PUBLISHED_SCHEMA65_TO201_MODE,
+            release_tag=helper.PUBLISHED_SCHEMA65_TO201_TAG,
+            release_commit=helper.PUBLISHED_SCHEMA65_TO201_COMMIT,
+            source_commit=helper.PUBLISHED_SCHEMA65_TO201_COMMIT,
+            expected=helper.Identity(helper.PUBLISHED_SCHEMA65_TO201_VERSION,
+                                     helper.PUBLISHED_SCHEMA65_TO201_COMMIT),
+            release_asset_sha256=asset_hash,
+            candidate=dataclasses.replace(manifest.candidate,
+                                          binary=dataclasses.replace(manifest.candidate.binary, sha256=asset_hash)),
+            registry=helper.Artifact(str(registry_path), registry_hash),
+        )
+        with mock.patch.object(helper, "PUBLISHED_SCHEMA65_TO201_ASSET_SHA256", asset_hash), \
+                mock.patch.object(helper, "PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256", registry_hash):
+            helper.validate_mode(mode)
+            self.assertEqual(2, mode.manifest_version)
+            self.assertEqual(201, helper.candidate_registry(mode)[-1][0])
+            self.assertEqual(65, len(helper.source_prefix(mode)))
+            for invalid in (dataclasses.replace(mode, release_tag=helper.PROTECTED_RELEASE_TAG),
+                            dataclasses.replace(mode, manifest_version=3),
+                            dataclasses.replace(mode, source_kind="prepared_artifact")):
+                with self.assertRaises(helper.ValidationError):
+                    helper.validate_mode(invalid)
+            bad_registry = registry_path.read_text().replace(
+                '    Migration { version: 155, name: "migration_155", sql: MIGRATION_155 },\n',
+                '    Migration { version: 154, name: "migration_154", sql: MIGRATION_154 },\n'
+                '    Migration { version: 155, name: "migration_155", sql: MIGRATION_155 },\n')
+            registry_path.write_text(bad_registry)
+            mutated = dataclasses.replace(mode, registry=helper.Artifact(str(registry_path), digest(registry_path)))
+            with mock.patch.object(helper, "PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256", digest(registry_path)):
+                with self.assertRaisesRegex(helper.ActivationError, "exact qualified target201"):
+                    helper.candidate_registry(mutated)
+
+    def test_schema65_to201_partial_failure_recovers_same_candidate_forward_only(self):
+        manifest = self.protected()
+        registry_path = self.transaction / "qualified-201-migrations.rs"
+        entries = [f'    Migration {{ version: {version}, name: "migration_{version}", sql: MIGRATION_{version} }},'
+                   for version in range(1, 202) if version not in helper.PUBLISHED_SCHEMA65_TO201_GAPS]
+        registry_path.write_text("const MIGRATIONS: &[Migration] = &[\n" + "\n".join(entries) + "\n];\n")
+        registry_hash = digest(registry_path)
+        asset_hash = manifest.candidate.binary.sha256
+        self.raw.update(
+            mode=helper.PUBLISHED_SCHEMA65_TO201_MODE,
+            source_commit=helper.PUBLISHED_SCHEMA65_TO201_COMMIT,
+            release_commit=helper.PUBLISHED_SCHEMA65_TO201_COMMIT,
+            release_tag=helper.PUBLISHED_SCHEMA65_TO201_TAG,
+            expected={"version": helper.PUBLISHED_SCHEMA65_TO201_VERSION,
+                      "git_sha": helper.PUBLISHED_SCHEMA65_TO201_COMMIT},
+            release_asset_sha256=asset_hash,
+            registry={"path": str(registry_path), "sha256": registry_hash},
+        )
+        self.write_manifest()
+        manifest = self.manifest()
+        with mock.patch.object(helper, "PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256", registry_hash):
+            self.registry = helper.candidate_registry(manifest)
+        import sqlite3
+        with sqlite3.connect(self.database) as db:
+            db.execute("DELETE FROM _migrations")
+            db.executemany("INSERT INTO _migrations VALUES (?, ?)", self.registry[:65])
+        helper.write_status(manifest, "prepared")
+        with mock.patch.object(helper, "PUBLISHED_SCHEMA65_TO201_ASSET_SHA256", asset_hash), \
+                mock.patch.object(helper, "PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256", registry_hash):
+            ctl = ProtectedSystemctl(manifest, helper.UnitState(True, True, True, True, 41))
+            self.assertEqual("current_forward_failed", self.execute(manifest, ctl, "partial"))
+            self.assertEqual(80, helper.database_evidence(self.database)[0][-1][0])
+            self.assertTrue((self.transaction / "migration_started").exists())
+            self.assertGreaterEqual(ctl.events.count("stop"), 1)
+            self.assertNotIn("start_candidate", ctl.events)
+            helper.verify_start_inhibit_files(manifest)
+            with mock.patch.object(helper.subprocess, "run", side_effect=self.runtime(manifest)), \
+                    mock.patch.object(helper, "installed_runtime_identity", return_value=manifest.expected), \
+                    mock.patch.object(helper, "wait_for_identity"), \
+                    mock.patch.object(helper, "restore", side_effect=AssertionError("predecessor forbidden")):
+                self.assertEqual("committed", helper.recover_current(manifest, ctl))
+            self.assertEqual(self.registry, helper.database_evidence(self.database)[0])
+            self.assertTrue((self.transaction / "source.sqlite").exists())
+            with mock.patch.object(helper.subprocess, "run", side_effect=AssertionError("migration rerun forbidden")):
+                with self.assertRaises(helper.ValidationError):
+                    helper.activate(manifest, ctl)
+            self.assertGreaterEqual(ctl.events.count("stop"), 1)
+
     def test_ordinary_future_registry129_exact_target_and_no_pending(self):
         import sqlite3
         manifest = self.protected()

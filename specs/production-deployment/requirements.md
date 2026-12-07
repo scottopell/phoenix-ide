@@ -205,3 +205,23 @@ Withdrawn; this ID is reserved and grants no deployment or recovery guarantee. S
 ### REQ-PD-031 — macOS manual-recovery contract
 
 Native macOS deployment shall follow REQ-LDD-029–032: retain a clone of an existing database, or prove a true first install with no database or predecessor artifacts before omitting the backup; invoke candidate-owned migration once, retain failed ownership and diagnostics after disruption, require operator recovery, and provide no automatic database rollback or transaction resumption. This contract shall not alter Linux deployment, recovery or rollback.
+
+
+### REQ-PD-033 — Exact published Linux prefix65-to-201 systemd transition
+
+WHEN an operator explicitly selects the protected published mode with `--systemd-current-schema-upgrade` and release tag `v0.13.2-rc.38`,
+THE SYSTEM SHALL admit only Linux x86_64 systemd activation with all of these exact candidate identities:
+
+| Evidence | Exact value |
+| --- | --- |
+| Published tag | `v0.13.2-rc.38` |
+| Full candidate commit | `0518de34141f3e7184c96f896b36eca8670a3eab` |
+| Embedded version | `0.13.2-rc.38` |
+| Asset | `phoenix_ide-x86_64-unknown-linux-musl` |
+| Asset SHA-256 | `fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc` |
+| Migration registry SHA-256 | `2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0` |
+| Target registry | Complete ordered registry versions 1 through 201, with gaps 99, 154, and 157; 198 entries total |
+
+The exact tag SHALL identify the stated commit and published release metadata; the candidate asset, checksum, embedded version and full commit SHALL match those pins. The complete ordered registry SHALL be materialized from those exact candidate source bytes and match the pinned registry digest. The source database SHALL have the complete ordered `(version, name)` ledger equal to the exact candidate-registry prefix through migration 65, not merely a maximum version or count. A separately selected full controller source commit SHALL be required and SHALL differ from the candidate commit; the retained helper SHALL be independently materialized from and hash-bound to that controller source. This is a sibling qualification with its own closed protocol-2 admission and SHALL NOT change, broaden, or reinterpret the fixed RC4 admission in REQ-PD-023, the prepared-source admission in REQ-PD-029, or either protocol contract.
+
+This route SHALL reuse the complete protected-systemd lifecycle and recovery guarantees in REQ-PD-024 and REQ-PD-025 without weakening them, including preserved installed environment/service/socket/canonical database path, persistent verified two-unit inhibits, stop and exclusive offline ownership, pristine backup, isolated exact-candidate rehearsal, durable live marker, exact-target verification, unchanged-predecessor-only pre-marker recovery, and exact-candidate-only forward recovery after the marker. No backup replay, old-binary restart after the marker, alternate candidate/controller/helper/configuration, or generic rollback follows from this qualification. The mode SHALL reject other tags, versions, commits, assets, registry bytes, baselines, targets, sources, architectures, or backends; it SHALL NOT select a moving `latest` release or infer support for a future release from this qualification.
