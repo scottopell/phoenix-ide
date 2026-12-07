@@ -20,8 +20,16 @@ PROPOSALS = (
 def populate_historical_rows(db: sqlite3.Connection, fixture: dict[str, Any]) -> None:
     """Seed valid rows for fork history and schema-65 commission-review retirement."""
     for sequence, message_type, body in (
-        (2, "assistant", '[{"type":"text","text":"Historical assistant reply"}]'),
-        (3, "tool", '[{"type":"text","text":"Historical tool result"}]'),
+        (
+            2,
+            "agent",
+            '[{"type":"tool_use","id":"fixture-tool-call-65","name":"bash","input":{"command":"printf fixture"}}]',
+        ),
+        (
+            3,
+            "tool",
+            '{"tool_use_id":"fixture-tool-call-65","content":"fixture\\n","is_error":false}',
+        ),
     ):
         db.execute(
             "INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at) "
@@ -115,16 +123,35 @@ def validate_historical_rows(db: sqlite3.Connection) -> None:
         raise RuntimeError(f"migration 69 duplicated or lost the migration-68 settlement: {settlement_count}")
 
     messages = db.execute(
-        "SELECT sequence_id, message_type, content FROM messages "
+        "SELECT sequence_id, message_id, message_type, content FROM messages "
         "WHERE conversation_id = 'fixture-conversation-65' ORDER BY sequence_id"
     ).fetchall()
-    expected_messages = [
-        (1, "user", '[{"type":"text","text":"Historical prefix-65 migration fixture"}]'),
-        (2, "assistant", '[{"type":"text","text":"Historical assistant reply"}]'),
-        (3, "tool", '[{"type":"text","text":"Historical tool result"}]'),
+    expected_tail = [
+        (
+            2,
+            "fixture-message-2-65",
+            "agent",
+            '[{"type":"tool_use","id":"fixture-tool-call-65","name":"bash","input":{"command":"printf fixture"}}]',
+        ),
+        (
+            3,
+            "fixture-message-3-65",
+            "tool",
+            '{"tool_use_id":"fixture-tool-call-65","content":"fixture\\n","is_error":false}',
+        ),
     ]
-    if messages != expected_messages:
-        raise RuntimeError(f"historical message chronology/content changed: {messages!r}")
+    if len(messages) != 3 or messages[1:] != expected_tail:
+        raise RuntimeError(f"historical message chronology/content/IDs changed: {messages!r}")
+    user_sequence, user_id, user_type, user_content = messages[0]
+    user_object = json.loads(user_content)
+    if user_sequence != 1 or user_id != 'fixture-user-message-65' or user_type != 'user':
+        raise RuntimeError(f"historical user message identity/type changed: {messages[0]!r}")
+    if not isinstance(user_object, dict) or not isinstance(user_object.get('text'), str) or 'type' in user_object:
+        raise RuntimeError(f"historical StoredUserContent shape changed: {user_content!r}")
+    agent_block = json.loads(messages[1][3])[0]
+    tool_result = json.loads(messages[2][3])
+    if agent_block.get('id') != tool_result.get('tool_use_id'):
+        raise RuntimeError(f"historical agent/tool call IDs do not match: {agent_block!r} / {tool_result!r}")
 
     proposals = db.execute(
         "SELECT id, status, fork_conv_id, refinement_conv_id, resolved_at "

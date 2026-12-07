@@ -24,6 +24,7 @@ def main():
         'created_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         'system': platform.system(), 'machine': platform.machine(),
         'cpu_count': os.cpu_count(), 'memory_bytes': memory,
+        'effective_uid': os.geteuid(),
         'disk_free_bytes': disk.free,
         'runner_environment': os.environ.get('RUNNER_ENVIRONMENT'),
         'runner_image': os.environ.get('ImageOS'),

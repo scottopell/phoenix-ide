@@ -66,6 +66,20 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - name: Read-only nested KVM and capacity probe (no guest boot)
         run: uv run --script docs/qa/systemd-prefix65-to201/kvm_preflight.py
+      - name: Probe existing privileged KVM access without permission changes
+        run: |
+          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" ImageOS="$ImageOS" ImageVersion="$ImageVersion" PHOENIX_KVM_EVIDENCE="$GITHUB_WORKSPACE/prefix65-kvm-root-preflight.json" python3 docs/qa/systemd-prefix65-to201/kvm_preflight.py
+      - name: Record native compiler defaults (read-only, no build)
+        run: |
+          {
+            gcc --version
+            gcc -Q --help=target | grep -E 'march=|mtune=|mavx|mbmi'
+            command -v x86_64-linux-musl-gcc || true
+            if command -v x86_64-linux-musl-gcc >/dev/null; then
+              x86_64-linux-musl-gcc -Q --help=target | grep -E 'march=|mtune=|mavx|mbmi'
+              x86_64-linux-musl-gcc -dumpspecs
+            fi
+          } > prefix65-compiler-defaults.txt 2>&1
       - name: Run authentic historical populated fixture with exact published assets
         run: uv run --script docs/qa/systemd-prefix65-to201/rehearse.py
       - name: Upload migration-only receipt
@@ -76,6 +90,8 @@ jobs:
           path: |
             prefix65-linux-evidence.json
             prefix65-kvm-preflight.json
+            prefix65-kvm-root-preflight.json
+            prefix65-compiler-defaults.txt
           if-no-files-found: error
 
   check-worker-budget:

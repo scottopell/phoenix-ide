@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fixture65 import populate_historical_rows, validate_historical_rows
+from fixture65_close import populate as populate_close, validate as validate_close
+from fixture65_failure import run_failure_case
 
 OWNER_REPO = "scottopell/phoenix-ide"
 OLD_TAG = "v0.12.0"
@@ -44,7 +46,7 @@ EXPECTED_FIXTURE = {
     "conversation_id": "fixture-conversation-65",
     "message_id": "fixture-user-message-65",
     "scope_id": "fixture-work-scope-65",
-    "content": '[{"type":"text","text":"Historical prefix-65 migration fixture"}]',
+    "content": '{"text":"Historical prefix-65 migration fixture"}',
     "title": "Prefix 65 conversation fixture",
 }
 
@@ -157,6 +159,7 @@ def populate_fixture(db_path: Path, old_ledger: list[tuple[int, str]]) -> None:
             ),
         )
         populate_historical_rows(db, EXPECTED_FIXTURE)
+        populate_close(db)
         db.commit()
 
 
@@ -192,6 +195,7 @@ def validate_result(db_path: Path, expected_ledger: list[tuple[int, str]]) -> li
         if scope != (EXPECTED_FIXTURE["scope_id"], "work"):
             raise RuntimeError(f"work-scope fixture changed or disappeared: {scope!r}")
         validate_historical_rows(db)
+        validate_close(db)
         return versions
 
 
@@ -229,6 +233,14 @@ def main() -> None:
         new_identity = assert_identity(new_binary, env, NEW_IDENTITY)
         run([str(new_binary), "--migrate-only"], env=env, cwd=root)
         versions = validate_result(db_path, new_ledger)
+        migrated_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+        failure_env = isolated_env(root / "failure-environment", root / "failure-state" / "fixture.db")
+
+        def create_failure_database(path, binary, environment):
+            run([str(binary), "--migrate-only"], env=environment, cwd=root)
+            populate_fixture(path, old_ledger)
+
+        failure_case = run_failure_case(old_binary, new_binary, failure_env, root, create_failure_database)
         evidence = {
             "result": "passed",
             "created_at_utc": datetime.now(UTC).isoformat(),
@@ -241,7 +253,7 @@ def main() -> None:
             "current_registry_source_sha256": new_registry_sha,
             "complete_version_name_ledger_verified": True,
             "seeded_database_sha256": before_sha,
-            "migrated_database_sha256": hashlib.sha256(db_path.read_bytes()).hexdigest(),
+            "migrated_database_sha256": migrated_sha,
             "current_release": new_record,
             "current_build_identity": json.loads(new_identity),
             "current_expected_git_commit": NEW_COMMIT,
@@ -249,10 +261,11 @@ def main() -> None:
             "missing_migration_versions": sorted(MISSING_VERSIONS),
             "sqlite_integrity_check": "ok",
             "sqlite_foreign_key_check": "ok",
-            "semantic_rows": "conversation, work scope, ordered messages, four fork-proposal lifecycle states with pending intentionally dismissed197, pending commission-review state retired68 with linked terminal transcript and unique settlement69 asserted",
+            "migration68_failure_atomicity": failure_case,
+            "semantic_rows": "conversation, work scope, ordered messages, four fork-proposal lifecycle states with pending intentionally dismissed197, pending commission-review state retired68 with linked terminal transcript and unique settlement69, admitted pending close obligation/member/scope rows retired196 with root/scope preserved asserted",
             "fixture_source_sha256": {
                 name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                for name in ("rehearse.py", "fixture65.py")
+                for name in ("rehearse.py", "fixture65.py", "fixture65_close.py", "fixture65_failure.py")
             },
             "qualification_commit": run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[3]),
             "migration_only": True,

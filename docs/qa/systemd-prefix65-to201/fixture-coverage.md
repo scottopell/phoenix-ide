@@ -9,7 +9,7 @@ a schema by truncating the current database or seed tables introduced after 65.
 
 The authentic full-chain run now asserts:
 
-- Three chronologically ordered user, assistant, and tool messages retain their
+- Three chronologically ordered user, agent, and tool messages retain their
   IDs, types, content, and sequence numbers.
 - Four rows in the historical `fork_proposals` table cover pending, spawned,
   promoted, and dismissed states. Migration 197 must dismiss only pending and
@@ -43,11 +43,10 @@ assertions, complete target ledger, `integrity_check=ok`, and
 
 ## Boundaries and residuals
 
-These fixtures do not manufacture commission-review or close-attempt records:
-the retired commission-review behavior and schema-64 close records need
-separate construction based on their precise legal row contracts. Nor do they
-exercise post-65 tables such as sub-agent execution routes or later close
-resource structures. Those require separately labelled authentic intermediate
-fixtures and must not be represented as schema-65 seed data. The Linux x86_64
-asset remains outside this execution; this work does not qualify Linux/systemd
-runtime behavior or operational recovery.
+`fixture65_close.py` adds one admitted pending schema65 close obligation with captured root/member/scope relationships under enabled constraints. It asserts removal of the populated obligation/member/scope tables by196 while retaining the conversation and work scope. It does **not** populate retirement resources, sealed inventories or repair/inspection proofs, or establish leftover logging. Those remain a material lifecycle-coverage gap.
+
+`fixture65_failure.py` adds a separately isolated, intentionally malformed pending review that sorts after the valid review. Two actual candidate attempts must fail decoding it at68;66/67 remain committed, while both review states/messages remain unchanged and68's settlement schema remains absent. This tests custom68 transaction rollback after earlier review work, not whole-startup rollback or operational recovery.
+
+The message fixtures use historical `StoredUserContent` objects, the `agent` message discriminator with content-block vectors, and typed tool-result objects with matching call IDs. SQL-admissible but application-unreadable block arrays for user/tool messages are not accepted as authenticity evidence.
+
+Post65-only features such as execution routes and sub-agent runs require separately labelled intermediate fixtures; these are not claimed as seeded historical65 data. Exact Linux assets run through the existing hosted PR job with an uploaded source-hashed receipt. That ordinary runner success does not prove no-AVX compatibility: rc38 is a hard no-go on the reported J4125 due to confirmed SQLite AVX. Neither macOS nor Linux fixture results qualify real systemd, reboot fences or operational recovery. See `cpu-compatibility-audit.md` for the separate compatible-candidate gate.
