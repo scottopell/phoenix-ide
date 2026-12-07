@@ -2446,8 +2446,7 @@ fn translate_to_backend_request(
     )
 }
 
-/// Known GPT-6 family IDs. Retired built-in IDs stay listed so an
-/// operator-configured route reusing one keeps its verified request shape.
+/// Built-in GPT-6 family models whose official-route Fast tier is verified.
 fn is_known_gpt_6(spec: &ModelSpec) -> bool {
     matches!(
         spec.builtin_model(),
@@ -2457,17 +2456,23 @@ fn is_known_gpt_6(spec: &ModelSpec) -> bool {
                 | BuiltinModelId::Gpt61Terra
                 | BuiltinModelId::Gpt6Luna
         )
-    ) || matches!(
-        RetiredModelId::from_id(&spec.id),
-        Some(RetiredModelId::Gpt6Astra | RetiredModelId::Gpt61Sol | RetiredModelId::Gpt6Sol)
     )
 }
 
+/// Retired built-in IDs stay listed so an operator-configured route reusing
+/// one keeps its verified Responses request shape.
 fn supports_modern_responses(spec: &ModelSpec) -> bool {
     matches!(spec.id.as_str(), "gpt-5.6" | "gpt-5.6-2026-07-01")
         || matches!(
             RetiredModelId::from_id(&spec.id),
-            Some(RetiredModelId::Gpt56Sol | RetiredModelId::Gpt56Luna | RetiredModelId::Gpt56Terra)
+            Some(
+                RetiredModelId::Gpt56Sol
+                    | RetiredModelId::Gpt56Luna
+                    | RetiredModelId::Gpt56Terra
+                    | RetiredModelId::Gpt6Astra
+                    | RetiredModelId::Gpt61Sol
+                    | RetiredModelId::Gpt6Sol
+            )
         )
         || is_known_gpt_6(spec)
 }

@@ -1370,6 +1370,16 @@ impl ModelRegistry {
             if has(configured) {
                 return configured.clone();
             }
+            if let Some(replacement) = legacy_model_replacement(configured) {
+                if has(replacement) {
+                    tracing::info!(
+                        requested = %configured,
+                        replacement,
+                        "DEFAULT_MODEL names a retired built-in model; using its replacement"
+                    );
+                    return replacement.to_string();
+                }
+            }
             tracing::warn!(
                 requested = %configured,
                 "DEFAULT_MODEL is configured but not available; falling back to a registered model"
@@ -3317,6 +3327,39 @@ mod tests {
         let registry = ModelRegistry::new(&config);
 
         assert_eq!(registry.default_model_id(), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn retired_default_model_uses_its_registered_replacement() {
+        for (retired, replacement) in [
+            ("claude-opus-4-8", "claude-opus-5-5"),
+            ("claude-sonnet-5", "claude-sonnet-5-5"),
+            ("claude-haiku-4-5", "claude-haiku-5-5"),
+        ] {
+            let config = LlmConfig {
+                anthropic_api_key: Some("test-key".to_string()),
+                default_model: Some(retired.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                ModelRegistry::new(&config).default_model_id(),
+                replacement,
+                "{retired}"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_default_model_without_registered_replacement_uses_fallback_order() {
+        let config = LlmConfig {
+            anthropic_api_key: Some("test-key".to_string()),
+            default_model: Some("gpt-6-sol".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ModelRegistry::new(&config).default_model_id(),
+            "claude-sonnet-5-5"
+        );
     }
 
     #[tokio::test]

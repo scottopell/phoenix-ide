@@ -50,6 +50,8 @@ Option 3.
   explicitly `None`, never priced at zero by accident.
 - Retired models keep their prices because historical turns keep their
   original model ID.
+- A configured `DEFAULT_MODEL` that names a retired ID resolves to the
+  registered replacement before the generic fallback order applies.
 - The parallel Work allowlist is exactly `gpt-6.2-sol`. The disposable probe
   passed: one call admitted two Work children that ran for the same 30 seconds
   and wrote `alpha.txt` and `beta.txt`. The evidence is in
@@ -67,7 +69,9 @@ Option 3.
   `gpt-6.1-terra`, which are unqualified, so they fall back to a single Work
   writer until those models are probed.
 - **Neutral:** an operator-configured route that reuses a retired ID keeps
-  that exact route and its verified Responses request shape.
+  that exact route and its verified Responses request shape (Responses Lite and
+  explicit cache markers). Official-route Fast stays limited to the built-in
+  GPT-6 models.
 
 ## References
 
