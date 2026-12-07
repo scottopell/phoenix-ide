@@ -58,6 +58,11 @@ WHEN the configured product default names a retired built-in model whose exact r
 THE SYSTEM SHALL use that model's legacy replacement as the product default when the replacement is registered
 AND SHALL otherwise fall back as for an unavailable configured default
 
+WHEN user configuration names a retired built-in model identifier that no configured model defines
+THE SYSTEM SHALL NOT fail startup or configuration validation for that reason
+AND SHALL use the replacement for `[routing].default_model`
+AND SHALL ignore, with a logged warning, per-model entries for that identifier in `[routing].models`, exact `include` / `exclude` entries, name overrides, output caps, and request-model overrides
+
 THE built-in OpenAI Responses catalog SHALL contain exactly `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`
 AND SHALL NOT contain `gpt-5.3-codex`, `gpt-5.4-mini`, `gpt-5.4`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-5.6-luna`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, or `gpt-6.1-sol`
 AND provider discovery SHALL NOT introduce a model that is absent from both the built-in and operator-configured catalogs

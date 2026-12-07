@@ -755,3 +755,24 @@ fn output_caps_must_name_a_model_the_plan_serves() {
         "access.c.max_output_caps: the plan does not serve model 'claude-opus-5-5'",
     );
 }
+
+#[test]
+fn retired_model_entries_do_not_fail_validation() {
+    let access = parse(&format!(
+        "{GATEWAY}include = [\"claude-*\", \"claude-haiku-4-5\"]\nexclude = [\"gpt-6-sol\"]\nnames = {{ overrides = {{ \"claude-haiku-4-5\" = \"anthropic/claude-haiku-4-5-20251001\" }} }}\nmax_output_caps = {{ \"claude-opus-4-8\" = 64000 }}\n\n[routing]\nmodels = {{ \"claude-sonnet-5\" = [\"gw\"] }}\ndefault_model = \"claude-sonnet-5\"\n"
+    ))
+    .expect("retired IDs are ignored, not fatal");
+    assert_eq!(access.routing().default_model(), Some("claude-sonnet-5-5"));
+    let plan = access.plan("gw").unwrap();
+    let haiku = spec("claude-haiku-5-5");
+    assert_eq!(
+        plan.request_name(&haiku).as_str(),
+        haiku.default_request_name.as_str(),
+        "an override for the retired ID must not leak onto its replacement"
+    );
+    assert!(plan.statically_serves(&haiku));
+    assert_err(
+        &format!("{GATEWAY}include = [\"claude-nope\"]\n"),
+        "access.gw.include: unknown model 'claude-nope'",
+    );
+}

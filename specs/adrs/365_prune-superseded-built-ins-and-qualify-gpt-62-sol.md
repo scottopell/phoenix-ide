@@ -52,6 +52,12 @@ Option 3.
   original model ID.
 - A configured `DEFAULT_MODEL` that names a retired ID resolves to the
   registered replacement before the generic fallback order applies.
+- A user config written before the prune keeps working. `[routing].default_model`
+  naming a retired ID uses the replacement. Per-model entries for a retired ID
+  (routing overrides, exact include/exclude, name overrides, output caps,
+  request-model overrides) are ignored with a warning. They are not moved
+  onto the replacement, because a name override or cap written for an old
+  model can be wrong for its successor.
 - The parallel Work allowlist is exactly `gpt-6.2-sol`. The disposable probe
   passed: one call admitted two Work children that ran for the same 30 seconds
   and wrote `alpha.txt` and `beta.txt`. The evidence is in

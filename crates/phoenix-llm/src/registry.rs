@@ -236,6 +236,10 @@ impl RequestModelOverrides {
             };
             let mut mapped = HashMap::new();
             for (id, name) in names {
+                if let Some(retired) = super::access::unconfigured_retired_model(specs, &id) {
+                    super::access::warn_ignored_retired_model("request_models", retired);
+                    continue;
+                }
                 let spec = specs
                     .iter()
                     .find(|spec| spec.id == id)
@@ -2785,6 +2789,13 @@ mod tests {
             let error = RequestModelOverrides::parse(raw, &specs).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
+        let retired = RequestModelOverrides::parse(
+            r#"{"anthropic":{"claude-haiku-4-5":"claude-haiku-4-5-20251001"}}"#,
+            &specs,
+        )
+        .expect("a retired ID is ignored, not fatal");
+        let haiku = specs.iter().find(|s| s.id == "claude-haiku-5-5").unwrap();
+        assert_eq!(retired.resolve(haiku, false).as_str(), "claude-haiku-5-5");
         let dormant = RequestModelOverrides::parse(
             r#"{"openai_responses":{"gpt-6.2-sol":"gateway/gpt-sol"}}"#,
             &specs,

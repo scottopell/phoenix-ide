@@ -620,7 +620,9 @@ execution = [
         );
         let Err(error) = catalog.select(Some("legacy"), None, "gpt-6-luna", Some("codex"), None)
         else {
-            panic!("an effort the replacement cannot represent must not be dropped");
+            panic!(
+                "an effort the replacement cannot represent must fail at the replacement boundary"
+            );
         };
         assert!(
             error.contains(
