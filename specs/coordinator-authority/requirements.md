@@ -173,6 +173,21 @@ THE SYSTEM SHALL fold monitored conversations into a single group, collapsed by
 default, that shows how many it holds
 AND SHALL remember in the browser whether the user opened the group.
 
+WHILE the browser has a current list snapshot
+THE group header SHALL show how many of the conversations it contains are
+working, including when the group is collapsed or none are working
+AND SHALL name the working conversation in the collapsed header when there is
+exactly one.
+
+WHEN the group is expanded
+THE SYSTEM SHALL show working conversations first within the group
+AND SHALL visually distinguish the group from the main list.
+
+For this summary, work includes in-flight model requests, tools, sub-agents,
+provisioning and cancellation. A continuation summary request or a retry in
+flight counts as work. A retry delay, a wait for recovery or input, and a
+settled conversation contribute no working count.
+
 THE SYSTEM SHALL keep a monitored conversation in the main list WHILE it needs
 the user (a pending approval, an error, or a question the Coordinator does not
 hold under REQ-AUTH-009) or is the conversation currently open.
@@ -181,7 +196,7 @@ THE SYSTEM SHALL show conversations that are not monitored, and the History
 list, exactly as before.
 
 THE conversation list response SHALL state for each row whether it is
-monitored, so every client derives the same answer from one snapshot.
+monitored and whether its latest transcript has work in flight.
 
 WHEN the user browses the command palette without a query
 THE SYSTEM SHALL list conversations that are not folded before those that are,

@@ -26,6 +26,7 @@ function row(overrides: Partial<ProductConversationListRow> = {}): ProductConver
     cached_pr: null,
     monitored: false,
     question_with_coordinator_since: null,
+    work_in_flight: false,
     attention: null,
     ...overrides,
   };

@@ -351,6 +351,7 @@ export function Sidebar({
           coordinatorUnread={coordinatorUnreadState}
           productConversations={openProductConversations}
           archivedProductConversations={archivedProductConversations}
+          showMonitoredActivity={productList.fresh && productList.error === null}
           showArchived={showArchived}
           onToggleArchived={handleToggleArchived}
           onNewConversation={handleNewClick}
