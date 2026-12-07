@@ -1,79 +1,78 @@
 # Authentic prefix-65 to prefix-201 migration fixture
 
-Run on the authorized host with a working `gh` authentication:
+## Run and receipt boundaries
+
+On macOS arm64 or native Linux x86_64 with authenticated `gh`, run:
 
 ```sh
-uv run --script docs/qa/systemd-prefix65-to201/rehearse.py
+PHOENIX_PREFIX65_EVIDENCE=/tmp/prefix65-expanded-evidence.json \
+  uv run --script docs/qa/systemd-prefix65-to201/rehearse.py
 ```
 
-The runner is deliberately macOS arm64-only. It downloads the published
-`v0.12.0` and `v0.13.2-rc.38` arm64 macOS release binaries into a new,
-private `TemporaryDirectory`, verifies their pinned SHA-256 digests and
-`--build-identity` output, and runs **only** `--migrate-only`. The old binary
-reports the source commit as the 12-character prefix `1055d42c5c28`; its pinned
-published asset digest and size bind the downloaded artifact to the specified
-release. The current binary reports the complete commit
-`0518de34141f3e7184c96f896b36eca8670a3eab`. The older release creates the
-schema-65 database itself; the fixture inserts a valid work-scope,
-conversation, and message before the current release applies its migrations.
-The script checks complete ordered `(version, name)` ledgers against the two exact Git source objects (target versions 1–201 except 99, 154, and 157), then checks
-SQLite integrity, foreign keys, and semantic row preservation. It writes a
-small evidence summary to `evidence.json`; downloaded binaries and the test DB
-remain in temporary scratch and are removed automatically.
+Use a separate evidence output: tracked `evidence.json` is the **older minimal macOS receipt**, not the expanded Linux receipt, and must not be overwritten or relabelled. Downloaded binaries and databases normally remain in private temporary scratch and are removed automatically. The fixture runs only build-identity and migration-only entry points, not a server or deployment.
 
-Runtime path isolation is based on
-`PhoenixRuntimeEnvironment::detect()` in
-`crates/phoenix-core/src/runtime_env.rs`: the subprocess receives a cleared
-environment with private `HOME`, XDG paths, and explicit
-`PHOENIX_STATE_DIR`, `PHOENIX_DATA_DIR`, `PHOENIX_DB_PATH`, and
-`PHOENIX_TMP_DIR`. No installed config, production data, credentials, keys,
-or server command is accessed. The current migration-only entry point only
-opens/migrates the configured database (`phoenix_ide::migrate_database`).
+The historical published `v0.12.0` binary creates schema65 itself; valid synthetic historical rows are then inserted before the exact published `v0.13.2-rc.38` binary migrates it. This is not a truncated current schema or a current-prefix helper fixture. The script checks complete ordered `(version, name)` ledgers against exact Git source objects, target versions1–201 except99/154/157, SQLite integrity, foreign keys and explicit semantic assertions.
 
-## Evidence scope and limitation
+Runtime isolation follows `PhoenixRuntimeEnvironment::detect()` in `crates/phoenix-core/src/runtime_env.rs`: a cleared subprocess environment supplies private HOME/XDG paths and explicit `PHOENIX_STATE_DIR`, `PHOENIX_DATA_DIR`, `PHOENIX_DB_PATH`, and `PHOENIX_TMP_DIR`, with isolated cwd and bounded subprocess timeouts. No installed configuration, production database, keys or server command is needed.
 
-This is evidence for a **real historical migration chain on macOS arm64**:
-the schema-65 prefix is produced by the authentic published historical
-`v0.12.0` binary, and the target schema by the authentic published
-`v0.13.2-rc.38` binary. It does **not** run the Linux/systemd asset, prove
-Linux behavior, or rehearse deployment/supervisor operations. A running
-x86_64 systemd VM is not available on this host; do not characterize this result as an exact
-systemd rehearsal. The Linux asset has separately been downloaded and checksum/ELF-checked, but has not been executed. Release SHA-256 values are pinned in the runner (also
-checkable against GitHub release metadata); build identity is checked before
-any migration.
+## Immutable application and artifact identities
 
-The fixture’s rows are deliberately ordinary valid data, so a failure should
-be investigated against this authentic prefix before being treated as proof of
-an upgrade defect. This test does not synthesize a historical prefix by
-truncating the current schema or invoking the current-prefix helper.
+These pins describe the tested releases, not moving main/latest and not a replacement candidate:
 
+- Historical application: `1055d42c5c28e146676c789e6ddc8fb6486ecba9`, version `0.12.0`. Its historical identity output may use `1055d42c5c28`; pinned asset bytes bind that prefix to the release.
+- Target application: `0518de34141f3e7184c96f896b36eca8670a3eab`, version `0.13.2-rc.38`, with full embedded identity required.
+- Linux historical asset SHA-256: `91f8fbc78024cae50142b3e9b3a9c7be30e7f700ccc8421e67556c108781293a`.
+- Linux rc38 asset SHA-256: `fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc`; static-PIE x86-64 ELF, BuildID `a491eef5cceca53537892ec128bd233077973d73`.
+- Target registry source SHA-256: `2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0`,198 entries ending at201. Registry gaps are exact reviewed entries, not inferred from a maximum.
 
-## Controller and artifact qualification
+The macOS release pins remain in `rehearse.py`. Application source, payload bytes, registry source, qualification fixture source, and controller/helper source are distinct authorities. A separately selected clean full controller commit and independently extracted helper hash remain mandatory; the application commit is not controller provenance.
 
-Fresh upstream `git ls-remote` identified main as `0518de34141f3e7184c96f896b36eca8670a3eab`; published tag `v0.13.2-rc.38` supplies the existing Linux payload. Downloaded bytes matched SHA-256 `fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc`; `file` identified a static-PIE x86-64 ELF, BuildID `a491eef5cceca53537892ec128bd233077973d73`. This establishes byte identity/type, not execution or runtime identity. No new release/preparation workflow is needed for this candidate.
+## Verified migration evidence
 
-The helper's separate candidate registry bytes are pinned to SHA-256 `2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0`. The sibling `systemd_schema65_to201` mode uses published protocol2; old published65→128, prepared65→128/protocol3 and ordinary/protocol1 admission remain intact. It routes through the existing protected preparation, both-unit fences, stop/exclusivity, pristine backup/rehearsal, durable marker and forward-only recovery. A separately selected clean controller commit is still mandatory; the application commit cannot stand in for the controller/helper source.
+The expanded Linux migration-only job passed on a **native AVX-capable runner** at qualification source `5bd1bea8ed58837235a95e62924f9f5b6b494902`:
 
-Validation completed in this worktree:
+- [Hosted run47833037152, job146676879446](https://github.com/scottopell/phoenix-ide/actions/runs/47833037152/job/146676879446), with uploaded source-hashed migration receipt.
+- Authentic historical schema65 creation and complete target ledger/integrity/FK checks passed.
+- Ordinary ordered user/agent/tool payloads, IDs, sequences, conversation/title/work-scope preservation passed.
+- Pending review retirement68 produced the linked terminal transcript and settlement; migration69 preserved exactly one settlement.
+- Proposal states at197 passed: pending intentionally dismissed, existing non-pending states/references/timestamps preserved.
+- Bounded pending-close obligation/member/scope retirement196 passed, preserving the root conversation and work scope.
+- Two actual failed migration68 attempts passed the atomicity assertions: committed prefix67 remained, review state/messages were unchanged and migration68's settlement schema was absent. This is custom68 transaction rollback, not whole-startup rollback or supervisor recovery.
 
-- `PHOENIX_CHECK_WORKERS=1 ./dev.py check --lanes devpy`: passed, 301s. This is the relevant Python lane, not an all-lanes Rust/UI check.
-- Helper file: 190 tests passed. New-mode tests cover exact closed admission, authority mixing refusal, partial migration failure, same-candidate forward recovery and exact-target completion without rerun. Their subprocess/ledger simulation is sequencing evidence, not SQL migration evidence.
-- Controller file: 34 tests passed, including final rerun after route-selection cleanup; exact new manifest handoff and mixed-pin refusal covered.
+Expanded macOS migration evidence is supporting SQL evidence; the tracked older receipt is narrower. Do not transfer the exact5bd hosted pass to later fixture/workflow edits or an unbuilt replacement. See [fixture coverage](fixture-coverage.md) for assertion details.
+
+## CPU compatibility — rc38 is a hard no-go on J4125
+
+Native AVX runner success does **not** qualify the reported Intel J4125, which lacks AVX. The coordinator's fault evidence identifies `sqlite3_config + 288`, ELF VMA `0x1adcf6f`, bytes `c5 fe 6f 00` (`vmovdqu`). The [static CPU audit](cpu-compatibility-audit.md) independently verifies that exact symbol/address/instruction in checksum-matched server/debug assets, and non-dispatched AVX on ordinary SQLite database-opening paths. It did not independently collect the kernel/core evidence. Successful `--build-identity` is not a database-path compatibility test.
+
+The baseline release-workflow correction is **source-only**: it does not repair immutable rc38 bytes or establish a compatible candidate. A new branch-only CI baseline build and isolated no-AVX KVM reproduction are planned/wired in source, **not run yet**. New payload/receipt provenance, exact identity, CPU execution and migration evidence must be established separately before any replacement admission; do not broaden the pinned protected route silently.
+
+## Controller and helper evidence
+
+The sibling `systemd_schema65_to201` mode uses published protocol2; published65→128, prepared65→128/protocol3 and ordinary/protocol1 admission remain separate. It reuses protected preparation, both-unit fences, stop/exclusivity, pristine backup/rehearsal, durable marker and forward-only recovery.
+
+Previously completed validation:
+
+- `PHOENIX_CHECK_WORKERS=1 ./dev.py check --lanes devpy`: passed,301s; not an all-lanes Rust/UI check.
+- Helper190 tests and controller34 tests passed, including exact closed admission, mixed-pin refusal, partial migration failure, same-candidate recovery and no-rerun finalization. These subprocess/ledger simulations prove sequencing, not actual SQL or systemd behavior.
 - `allium check specs/production-deployment/production-deployment.allium`: zero errors.
-- Independent read-only adversarial review audited every protected-mode branch, exact registry Git bytes, producer/consumer protocol agreement and recovery boundaries; no concrete blocking code finding. This is not an external/hosted operational review.
-- The strengthened fixture script was rerun after replacing permissive identity-prefix checks with closed exact identities, complete ledger-name checks, isolated subprocess cwd and bounded subprocess timeouts. `evidence.json` records that successful run.
+- Independent read-only adversarial source review found no concrete blocking finding; not an external operational review.
 
-## Migration audit limits and required expanded cases
+## Remaining data and infrastructure limits
 
-The historical65 ordered ledger is an exact prefix of target201. Registered SQL constants1–65 compare textually equal, **but the base DDL changed**. Therefore `open_prefix_for_test` from the current source is not independently established as a historical65 fixture. The published historical binary is the source of this fixture instead.
+The historical65 ordered ledger is an exact target prefix and registered SQL constants1–65 compare textually equal, **but base DDL changed**. Current `open_prefix_for_test` is not independently established as an authentic historical65 fixture. The [migration source triage](migration-audit.md) is not a complete destructive/backfill audit.
 
-The authentic populated run exercises the entire migration chain against a real historical schema, but seeds only one ordinary conversation/message/scope. It does not establish every production data shape or a complete destructive/backfill audit. The [migration source triage](migration-audit.md) identifies material transformations and concrete coverage gaps, distinguishing genuine schema65 full-chain fixtures from separately labelled intermediate-schema fixtures for features introduced after65. Earlier attachment/queue extractions must not be counted as interval coverage merely because they occur in the same source file. Prioritize eligible pending review/continuation and conversation/close history, message-origin backfill193, retirements196/197/200, sub-agent run rebuild199 and access-plan projection201. Check intentional removals against the owning normative requirements rather than counting all row changes as preservation failures. Neither source triage nor populated migration201 unit coverage substitutes for expanded historical end-to-end evidence.
+Expanded cases do not cover every production shape. Close retirement resources, sealed inventories, repair/inspection proofs and leftover logging remain unproved; bounded pending-close success is not full lifecycle coverage. Message-origin backfill193, retirements200, sub-agent rebuild199 and access-plan projection201 need their own appropriate assertions. Features introduced after65 require explicitly labelled intermediate-schema fixtures, not fabricated historical rows. Earlier attachment/queue extractions do not count as interval coverage. Check intentional removals against normative requirements.
+
+Hosted KVM probing confirmed API12 with existing root access; nonroot access returned EACCES. That probe created no VM and is not guest/systemd evidence or a permission change. An official dated Ubuntu22.04 amd64 image is available at `https://cloud-images.ubuntu.com/releases/jammy/release-20261109/ubuntu-22.04-server-cloudimg-amd64.img`, SHA-256 `77d19e53656f87c95f1f6c6be59c789083b3f77fa08f9d88011ee04085c61f87`; **no guest has run**. Image availability and KVM API access alone do not qualify guest isolation, capacity, cleanup or rehearsal.
+
+The local macOS arm64 host's ARM Lima/wrapper harness cannot qualify this payload. No local x86_64 VM is running; TCG cost and memory pressure preclude treating local emulation as the fallback. Resource estimates/inventory in [infrastructure assessment](infrastructure-assessment.md) are planning observations, not reserved capacity or current guest execution evidence.
 
 ## External gates — not live-ready
 
-1. Qualify the **exact published Linux x86_64 payload**, its full embedded identity and pinned registry, on the authentic populated65 fixture, with complete ledger/integrity/FK and expanded semantic assertions. macOS evidence cannot discharge this gate.
-2. Select and record the final clean full controller commit containing this change, and independently extract/hash its helper. Preserve application/asset/registry/controller identities separately. If the selected target changes, reassess that exact target; this route does not admit moving main/latest.
-3. Use a disposable real Linux x86_64 systemd host/VM with disposable paths and the actual service-user permissions/tools. Prove success, pre-marker interrupted recovery of only an unchanged predecessor, post-marker partial failure, reboot while both service and socket are persistently inhibited, attempted socket activation staying fenced, explicit exact-candidate-only recovery, exact-target finalization without rerun, and tamper/dependency failures staying stopped/inhibited/claimed. Retain backup, marker, unit state, transaction and recovery evidence outside build output.
-4. Independent review/required hosted checks and Ember's separate final host admission remain necessary. No Homelab access or installed-instance modification, deployment, publishing, merge, privilege change or network exposure occurred in this assignment.
+1. Establish an exact authenticated **CPU-compatible** Linux candidate, receipt/run association and registry, then rerun authentic expanded migration cases on those bytes. rc38's AVX-runner pass cannot discharge J4125 admission.
+2. Select the final clean exact controller commit and independently hash its helper. Keep application/asset/registry/controller/fixture identities separate. Any new target requires explicit reassessment; no moving main/latest admission.
+3. On disposable real Linux x86_64 systemd with actual service-user permissions/tools, prove success, pre-marker interrupted recovery of only an unchanged predecessor, post-marker partial failure, reboot with both service and socket persistently inhibited, attempted socket activation staying fenced, explicit exact-candidate-only recovery, exact-target finalization without rerun, and tamper/dependency failures staying stopped/inhibited/claimed. Record exclusive DB ownership, backup, marker, unit state, transaction and recovery evidence outside build output. Migration-only rollback is not this recovery matrix.
+4. Independent review, required hosted checks on the selected exact head and Ember's separate final host admission remain necessary. No Homelab or installed-instance operation is authorized by this evidence.
 
-The existing ARM Lima harness and wrapper candidates cannot qualify this x86_64 payload or disrupted reboot fences. Unavailable infrastructure is a blocker, not a skipped passing test. Do not spend the live upgrade on RC4 as an intermediate hop: no qualified128→201 onward route was found.
+Do not spend the live upgrade on RC4 as an intermediate hop: no qualified128→201 onward route was found. Unavailable infrastructure and unrun candidate builds are blockers, not skipped passing tests.

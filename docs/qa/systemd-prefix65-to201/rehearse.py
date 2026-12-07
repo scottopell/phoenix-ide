@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+
 import hashlib
 import json
 import os
@@ -199,8 +201,74 @@ def validate_result(db_path: Path, expected_ledger: list[tuple[int, str]]) -> li
         return versions
 
 
+def export_guest_input(
+    destination: Path, old_binary: Path, new_binary: Path, db_path: Path,
+    old_ledger: list[tuple[int, str]], old_identity: str, new_identity: str,
+) -> None:
+    """Export only pinned Linux executables and a synthetic pre-migration snapshot."""
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise RuntimeError("Guest input export requires a native Linux x86_64 host")
+    if destination.is_symlink():
+        raise RuntimeError("Guest input destination must not be a symlink")
+    if destination.exists():
+        if not destination.is_dir() or any(destination.iterdir()):
+            raise RuntimeError("Guest input destination must be a new or empty directory")
+    else:
+        destination.mkdir(mode=0o700, parents=True)
+    destination.chmod(0o700)
+    releases = {}
+    for name, binary, sha, size, tag, expected, identity_text in (
+        ("phoenix_ide_old", old_binary, OLD_LINUX_SHA256, OLD_LINUX_SIZE, OLD_TAG, OLD_IDENTITY, old_identity),
+        ("phoenix_ide_rc38", new_binary, NEW_LINUX_SHA256, NEW_LINUX_SIZE, NEW_TAG, NEW_IDENTITY, new_identity),
+    ):
+        payload = binary.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != sha or len(payload) != size:
+            raise RuntimeError(f"Guest input binary pin mismatch: {name}")
+        identity = json.loads(identity_text)
+        admitted = (OLD_COMMIT, OLD_COMMIT[:12]) if expected == OLD_IDENTITY else (NEW_COMMIT,)
+        if identity.get("version") != expected["version"] or identity.get("git_sha") not in admitted:
+            raise RuntimeError(f"Guest input identity mismatch: {name}")
+        releases[name] = {
+            "tag": tag, "asset": LINUX_ASSET, "sha256": sha, "size": size,
+            "build_identity": {key: identity[key] for key in ("version", "git_sha")},
+            "source_commit": expected["git_sha"],
+        }
+    snapshot = destination / "schema65.sqlite"
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as source:
+        ledger = source.execute("SELECT version, name FROM _migrations ORDER BY version").fetchall()
+        if ledger != old_ledger or [v for v, _ in ledger] != list(range(1, 66)):
+            raise RuntimeError("Guest input requires the exact schema-65 ledger")
+        if not source.execute("SELECT 1 FROM conversations WHERE id=?", (EXPECTED_FIXTURE["conversation_id"],)).fetchone():
+            raise RuntimeError("Guest input requires the populated synthetic fixture")
+        with closing(sqlite3.connect(snapshot)) as target:
+            source.backup(target)
+    snapshot.chmod(0o600)
+    for name, binary in (("phoenix_ide_old", old_binary), ("phoenix_ide_rc38", new_binary)):
+        shutil.copyfile(binary, destination / name)
+        (destination / name).chmod(0o700)
+    manifest = {
+        "format": "phoenix-prefix65-guest-input-v1",
+        "host": {"system": "Linux", "machine": "x86_64"},
+        "synthetic_fixture": True,
+        "source_commit": run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[3]),
+        "releases": releases,
+        "database": {"file": snapshot.name, "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                     "ledger": [{"version": v, "name": n} for v, n in ledger]},
+        "fixture_source_sha256": {
+            name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+            for name in ("rehearse.py", "fixture65.py", "fixture65_close.py", "fixture65_failure.py")
+        },
+    }
+    manifest_path = destination / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest_path.chmod(0o600)
+
+
 def main() -> None:
     host = (platform.system(), platform.machine())
+    guest_input = os.environ.get("PHOENIX_PREFIX65_GUEST_INPUT")
+    if guest_input is not None and (not guest_input or host != ("Linux", "x86_64")):
+        raise SystemExit("PHOENIX_PREFIX65_GUEST_INPUT requires a nonempty path and native Linux x86_64")
     if host == ("Darwin", "arm64"):
         old_asset, old_sha, old_size = OLD_ASSET, OLD_SHA256, OLD_SIZE
         new_asset, new_sha, new_size = NEW_ASSET, NEW_SHA256, NEW_SIZE
@@ -231,6 +299,8 @@ def main() -> None:
         prefix_rows = len(old_ledger)
         before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
         new_identity = assert_identity(new_binary, env, NEW_IDENTITY)
+        if guest_input is not None:
+            export_guest_input(Path(guest_input), old_binary, new_binary, db_path, old_ledger, old_identity, new_identity)
         run([str(new_binary), "--migrate-only"], env=env, cwd=root)
         versions = validate_result(db_path, new_ledger)
         migrated_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
