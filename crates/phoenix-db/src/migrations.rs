@@ -17194,7 +17194,9 @@ mod tests {
 
     #[tokio::test]
     async fn migration_201_moves_sub_agent_routes_into_conversation_access_plan() {
-        let db = crate::Database::open_in_memory().await.unwrap();
+        let db = crate::Database::open_in_memory_prefix_for_test(200)
+            .await
+            .unwrap();
         db.create_conversation(
             "plan-root",
             "plan-root",
@@ -17225,25 +17227,12 @@ mod tests {
         )
         .await
         .unwrap();
-        // Rewind to the version-200 shape: routes table present, no access_plan columns.
-        sqlx::raw_sql(
-            "DELETE FROM _migrations WHERE version = 201;
-             CREATE TABLE sub_agent_execution_routes (
-                 conversation_id TEXT PRIMARY KEY NOT NULL
-                     REFERENCES conversations(id) ON DELETE CASCADE,
-                 connection TEXT NOT NULL CHECK (length(trim(connection)) > 0)
-             );
-             INSERT INTO sub_agent_execution_routes VALUES ('plan-child', 'codex');
-             ALTER TABLE conversations DROP COLUMN access_plan;
-             ALTER TABLE product_creation_jobs DROP COLUMN access_plan;
-             ALTER TABLE turn_usage DROP COLUMN access_plan;
-             ALTER TABLE llm_request_metrics DROP COLUMN access_plan;",
-        )
-        .execute(db.pool())
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO sub_agent_execution_routes VALUES ('plan-child', 'codex')")
+            .execute(db.pool())
+            .await
+            .unwrap();
 
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(db.pool(), 201).await.unwrap(), 1);
 
         let plan = |id: &'static str| {
             let db = db.clone();
