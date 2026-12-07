@@ -201,7 +201,7 @@ GUEST
 cat > "$payload/guest-bootstrap.sh" <<'GUEST'
 #!/bin/bash
 set -Eeuo pipefail
-exec > /dev/virtio-ports/phoenix.qa 2>&1
+# Bootstrap inherits cloud-init's console; the virtio port permits one open owner.
 trap 'echo PHOENIX_EXPORT_FAILURE=bootstrap; journalctl -b --no-pager -n 100; sync; systemctl poweroff' ERR
 mkdir -p /mnt /root/qa-inputs /var/log/journal
 mount -o ro,exec /dev/disk/by-label/PHOENIX_PAYLOAD /mnt

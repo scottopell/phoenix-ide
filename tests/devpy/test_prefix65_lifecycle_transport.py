@@ -93,6 +93,14 @@ class LifecycleTransportTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((path / 'systemctl.called').exists())
 
+    def test_exporter_is_the_only_guest_owner_of_exclusive_virtio_port(self):
+        blocks = re.findall(r"<<'GUEST'\n(.*?)\nGUEST(?:\n|$)", self.source, re.S)
+        self.assertEqual(len(blocks), 2)
+        exporter, bootstrap = blocks
+        self.assertEqual(exporter.count('exec > /dev/virtio-ports/phoenix.qa'), 1)
+        self.assertNotIn('/dev/virtio-ports/phoenix.qa', bootstrap)
+        self.assertEqual(self.source.count('exec > /dev/virtio-ports/phoenix.qa'), 1)
+
     def test_offline_dependencies_use_host_verified_jammy_repository(self):
         self.assertIn('signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg', self.source)
         self.assertIn('https://archive.ubuntu.com/ubuntu jammy main', self.source)
