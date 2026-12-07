@@ -16,6 +16,16 @@ The authentic full-chain run now asserts:
   assign its resolution timestamp. Existing non-pending statuses, fork or
   refinement references, and exact pre-existing resolution timestamps must
   remain unchanged.
+- A schema-valid pending commission-review approval carries the historical
+  approval state, typed request/scope payload, and matching assistant tool call.
+  Migration 68 must reset that conversation to idle, append the correctly
+  identified assistant/tool settlement messages at the right sequence numbers,
+  emit an error result linked to the original tool call, and persist the
+  `retired_tool_call` recovery-settlement row.
+- Migration 69 runs against that authentic migration-68-produced tail and must
+  leave the single settlement intact (no duplicate or loss). A pre-existing
+  post-retirement tail was deliberately not fabricated into schema 65: it
+  cannot arise before migration 68 creates the retired capability result.
 - The existing conversation/title/work-scope assertions remain; complete
   target ledger, SQLite integrity, and foreign-key checks remain required.
 
