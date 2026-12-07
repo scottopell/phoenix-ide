@@ -804,6 +804,24 @@ impl Database {
         .transpose()
     }
 
+    pub async fn is_sub_agent_continuation_parent(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> DbResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM sub_agent_continuation_parents
+                 WHERE parent_conversation_id = ?1 AND child_conversation_id = ?2
+             )",
+        )
+        .bind(parent_id)
+        .bind(child_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn admit_sub_agent_continuation(
         &self,
@@ -905,22 +923,14 @@ impl Database {
         }
         let record = sqlx::query(
             "SELECT child.state AS child_state, parent.state AS parent_state,
-                    parent.work_scope_id AS parent_scope, scope.authority_kind,
-                    r.execution_authority, r.terminal_cause
+                    parent.work_scope_id AS parent_scope, r.execution_authority, r.terminal_cause
              FROM sub_agent_runs r
-             JOIN sub_agent_batches b ON b.batch_id = r.batch_id
              JOIN conversations child ON child.id = r.child_conversation_id
-             JOIN conversations parent ON parent.id = b.parent_conversation_id
-             LEFT JOIN work_scopes scope ON scope.id = child.work_scope_id
+             JOIN sub_agent_continuation_parents authorized ON authorized.child_conversation_id = child.id
+             JOIN conversations parent ON parent.id = authorized.parent_conversation_id
              WHERE r.run_id = ?1 AND child.id = ?2 AND parent.id = ?3
-               AND child.parent_conversation_id = parent.id
-               AND child.archived = 0 AND parent.archived = 0
-               AND parent.continued_in_conv_id IS NULL
-               AND (child.work_scope_id IS NULL OR scope.lifecycle = 'active')
                AND r.parent_accepted_at_unix_micros IS NOT NULL
-               AND r.superseded_terminal_state IS NULL
-               AND (child.work_scope_id IS parent.work_scope_id OR (
-                   parent.runtime_role = 'coordinator' AND child.work_scope_id IS NULL))",
+               AND r.superseded_terminal_state IS NULL",
         )
         .bind(&input.after_run_id)
         .bind(&input.child_id)
@@ -948,14 +958,6 @@ impl Database {
         }
         let authority =
             SubAgentExecutionAuthority::from_db_str(record.try_get("execution_authority")?)?;
-        let work_scope_authority: Option<String> = record.try_get("authority_kind")?;
-        if authority == SubAgentExecutionAuthority::WriteCapable
-            && work_scope_authority.as_deref() != Some("work")
-        {
-            return Err(lifecycle_conflict(
-                "continued Work child needs its original Work authority",
-            ));
-        }
         let old_state: String = record.try_get("child_state")?;
         let child_state: ConvState = serde_json::from_str(&old_state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
@@ -3213,9 +3215,6 @@ mod tests {
         db: &Database,
         input: ContinueSubagentInput,
     ) -> (SubAgentSpawnInvocation, Option<WorkScopeId>) {
-        use phoenix_core::domain::llm_types::ContentBlock;
-        use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall};
-
         let scope = atomic_parent(db).await;
         let mut original = atomic_batch("initial-batch", scope.clone());
         original.children[0].run.execution_authority = SubAgentExecutionAuthority::ReadOnly;
@@ -3246,6 +3245,18 @@ mod tests {
             tool_use_id: "continue-call".into(),
             batch_id: "second-run".into(),
         };
+        select_continuation_call(db, &invocation, input).await;
+        (invocation, scope)
+    }
+
+    async fn select_continuation_call(
+        db: &Database,
+        invocation: &SubAgentSpawnInvocation,
+        input: ContinueSubagentInput,
+    ) {
+        use phoenix_core::domain::llm_types::ContentBlock;
+        use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall};
+
         let assistant = AssistantMessage::new(
             invocation.assistant_message_id.clone(),
             vec![ContentBlock::ToolUse {
@@ -3271,7 +3282,282 @@ mod tests {
         )
         .await
         .unwrap();
-        (invocation, scope)
+    }
+
+    async fn handoff_continuation_parent(db: &Database, parent_id: &str) -> String {
+        db.update_conversation_state(
+            parent_id,
+            &ConvState::ContextExhausted {
+                summary: "prior parent transcript".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let ContinueOutcome::Created(successor) =
+            db.continue_conversation(parent_id).await.unwrap()
+        else {
+            panic!("expected a new parent transcript");
+        };
+        successor.id
+    }
+
+    async fn settle_fixture_budget(db: &Database, run_id: &str) {
+        let now = Utc::now();
+        db.update_child_state_and_record_sub_agent_terminal(
+            run_id,
+            &ConvState::Failed {
+                error: String::new(),
+                error_kind: ErrorKind::TurnLimitExhausted,
+            },
+            now,
+            SubAgentTerminalCause::BudgetExhausted,
+            now,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        db.accept_sub_agent_terminal(run_id, now).await.unwrap();
+    }
+
+    async fn admit_fixture_continuation(
+        db: &Database,
+        invocation: &SubAgentSpawnInvocation,
+        input: &ContinueSubagentInput,
+        scope: Option<&WorkScopeId>,
+        sequence: i64,
+    ) -> DbResult<SubAgentContinuationAdmission> {
+        db.admit_sub_agent_continuation(invocation, input, scope, false, 1000, Utc::now(), sequence)
+            .await
+            .established()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn repeated_parent_handoffs_keep_spawn_provenance_and_exact_delivery() {
+        let db = Database::open_in_memory().await.unwrap();
+        let mut input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (_, scope) = continuation_fixture(&db, input.clone()).await;
+        let mut prior_parent = "parent".to_string();
+        let mut admitted = Vec::new();
+        for (run_id, sequence) in [("second-run", 2), ("third-run", 3)] {
+            let current_parent = handoff_continuation_parent(&db, &prior_parent).await;
+            assert!(!db
+                .is_sub_agent_continuation_parent(&prior_parent, "child")
+                .await
+                .unwrap());
+            assert!(db
+                .is_sub_agent_continuation_parent(&current_parent, "child")
+                .await
+                .unwrap());
+            let invocation = SubAgentSpawnInvocation {
+                parent_conversation_id: current_parent.clone(),
+                assistant_message_id: format!("assistant-{run_id}"),
+                tool_use_id: "continue-call".into(),
+                batch_id: run_id.into(),
+            };
+            select_continuation_call(&db, &invocation, input.clone()).await;
+            let admission =
+                admit_fixture_continuation(&db, &invocation, &input, scope.as_ref(), sequence)
+                    .await
+                    .unwrap();
+            assert_eq!(admission.run_id, run_id);
+            assert!(!admission.replayed);
+            let origin = db
+                .sub_agent_continuation_origin(run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(origin.parent_conversation_id, current_parent);
+            assert_eq!(origin.assistant_message_id, invocation.assistant_message_id);
+            assert_eq!(origin.tool_use_id, invocation.tool_use_id);
+            assert_eq!(
+                db.sub_agent_parent_conversation_id(run_id).await.unwrap(),
+                current_parent
+            );
+            settle_fixture_budget(&db, run_id).await;
+            admitted.push((invocation, input.clone()));
+            prior_parent = current_parent;
+            input.after_run_id = run_id.into();
+        }
+        let (old_call, old_input) = &admitted[0];
+        let replay = admit_fixture_continuation(&db, old_call, old_input, scope.as_ref(), 4)
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.run_id, "second-run");
+        let child = db.get_conversation("child").await.unwrap();
+        assert_eq!(child.parent_conversation_id.as_deref(), Some("parent"));
+        assert_eq!(
+            db.sub_agent_parent_conversation_id("child").await.unwrap(),
+            "parent"
+        );
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn ordinary_successor_needs_the_exact_active_owned_scope() {
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (mut invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        let scope = scope.unwrap();
+        invocation.parent_conversation_id = handoff_continuation_parent(&db, "parent").await;
+        let parent_id = &invocation.parent_conversation_id;
+        select_continuation_call(&db, &invocation, input.clone()).await;
+        let foreign = db
+            .create_conversation("foreign", "foreign", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let foreign_call = SubAgentSpawnInvocation {
+            parent_conversation_id: foreign.id,
+            ..invocation.clone()
+        };
+        select_continuation_call(&db, &foreign_call, input.clone()).await;
+        assert!(!db
+            .is_sub_agent_continuation_parent("foreign", "child")
+            .await
+            .unwrap());
+        assert!(admit_fixture_continuation(
+            &db,
+            &foreign_call,
+            &input,
+            foreign.attached_work_scope_id.as_ref(),
+            2,
+        )
+        .await
+        .is_err());
+
+        for archived in [true, false] {
+            sqlx::query("UPDATE conversations SET archived = ?1 WHERE id = 'child'")
+                .bind(archived)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                db.is_sub_agent_continuation_parent(parent_id, "child")
+                    .await
+                    .unwrap(),
+                !archived
+            );
+        }
+
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO work_scopes (id, authority_kind, lifecycle, environment_kind, cwd, created_at, updated_at) VALUES ('different-scope', 'work', 'active', 'unowned_cwd', '/tmp', ?1, ?1)")
+            .bind(&now).execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE conversations SET work_scope_id = 'different-scope' WHERE id = ?1")
+            .bind(parent_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let changed_scope = db
+            .get_conversation(parent_id)
+            .await
+            .unwrap()
+            .attached_work_scope_id;
+        assert!(!db
+            .is_sub_agent_continuation_parent(parent_id, "child")
+            .await
+            .unwrap());
+        assert!(
+            admit_fixture_continuation(&db, &invocation, &input, changed_scope.as_ref(), 2)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE conversations SET work_scope_id = ?2 WHERE id = ?1")
+            .bind(parent_id)
+            .bind(scope.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE work_scopes SET lifecycle = 'retired', retired_at = ?2, retired_reason = 'test' WHERE id = ?1")
+            .bind(scope.as_str()).bind(now).execute(db.pool()).await.unwrap();
+        assert!(!db
+            .is_sub_agent_continuation_parent(parent_id, "child")
+            .await
+            .unwrap());
+        assert!(
+            admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 2)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 1);
+        assert_eq!(
+            db.sub_agent_run_for_child("child").await.unwrap().0,
+            "child"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_head_inherits_its_filesystem_free_research_child() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.initialize_coordinator_work_scope("/owned/coordinator")
+            .await
+            .unwrap();
+        let coordinator = db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let mut batch = atomic_batch("research", coordinator.attached_work_scope_id.clone());
+        batch.parent_conversation_id.clone_from(&coordinator.id);
+        batch.children[0].run.execution_authority = SubAgentExecutionAuthority::ReadOnly;
+        batch.children[0].environment =
+            phoenix_core::domain::sm_state::ConversationExecutionEnvironment::NoFilesystem;
+        db.admit_sub_agent_batch_atomically(&batch)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        settle_fixture_budget(&db, "child").await;
+        let successor = handoff_continuation_parent(&db, &coordinator.id).await;
+        assert!(!db
+            .is_sub_agent_continuation_parent(&coordinator.id, "child")
+            .await
+            .unwrap());
+        assert!(db
+            .is_sub_agent_continuation_parent(&successor, "child")
+            .await
+            .unwrap());
+        let invocation = SubAgentSpawnInvocation {
+            parent_conversation_id: successor,
+            assistant_message_id: "research-continued".into(),
+            tool_use_id: "continue-call".into(),
+            batch_id: "second-run".into(),
+        };
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 5,
+            instruction: None,
+        };
+        select_continuation_call(&db, &invocation, input.clone()).await;
+        let admission = admit_fixture_continuation(
+            &db,
+            &invocation,
+            &input,
+            coordinator.attached_work_scope_id.as_ref(),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(admission.mode, SubAgentMode::Explore);
+        let child = db.get_conversation("child").await.unwrap();
+        assert!(child.cwd.is_empty());
+        assert!(child.attached_work_scope_id.is_none());
+        assert_eq!(
+            child.parent_conversation_id.as_deref(),
+            Some(coordinator.id.as_str())
+        );
     }
 
     #[tokio::test]
@@ -3399,6 +3685,60 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn restart_answers_inherited_run_at_the_successor_call_and_resumes_it() {
+        use phoenix_core::domain::tool_result_identity::tool_result_message_id;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (mut invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        invocation.parent_conversation_id = handoff_continuation_parent(&db, "parent").await;
+        let parent_id = &invocation.parent_conversation_id;
+        select_continuation_call(&db, &invocation, input.clone()).await;
+        admit_fixture_continuation(&db, &invocation, &input, scope.as_ref(), 2)
+            .await
+            .unwrap();
+
+        db.reset_all_to_idle().await.unwrap();
+
+        let receipt_id =
+            tool_result_message_id(&invocation.assistant_message_id, &invocation.tool_use_id);
+        let receipt = db
+            .get_messages(parent_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|message| message.message_id == receipt_id)
+            .unwrap();
+        let MessageContent::Tool(tool) = receipt.content else {
+            panic!("missing successor tool result");
+        };
+        assert_eq!(tool.tool_use_id, invocation.tool_use_id);
+        assert!(tool.content().contains("Run: second-run"));
+        assert!(tool
+            .content()
+            .contains("Sub-agent interrupted by server restart"));
+        assert!(!db
+            .get_messages("parent")
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.message_id == receipt_id));
+        assert!(db
+            .sub_agent_terminal_is_accepted("second-run")
+            .await
+            .unwrap());
+        let actions = db.list_startup_parent_actions().await.unwrap();
+        assert!(actions.iter().any(|action| {
+            action.conversation_id == *parent_id && action.action == StartupParentAction::Resume
+        }));
     }
 
     #[tokio::test]

@@ -4868,16 +4868,19 @@ impl RuntimeManager {
     ) -> Result<(), String> {
         use crate::work_scope::{ResourceAuthority, RuntimeRole, WorkScopeLifecycle};
 
+        if !self
+            .db
+            .is_sub_agent_continuation_parent(parent_id, child_id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("Sub-agent is not available to this parent".into());
+        }
         let child = self
             .db
             .get_conversation(child_id)
             .await
-            .map_err(|_| "Sub-agent is not available to this parent".to_string())?;
-        if child.runtime_role != RuntimeRole::SubAgent
-            || child.parent_conversation_id.as_deref() != Some(parent_id)
-        {
-            return Err("Sub-agent is not available to this parent".into());
-        }
+            .map_err(|error| error.to_string())?;
         let parent = self
             .db
             .get_conversation(parent_id)
@@ -5782,8 +5785,18 @@ impl RuntimeManager {
             .get_conversation(conversation_id)
             .await
             .map_err(|error| error.to_string())?;
-        if let Some(parent_id) = conversation.parent_conversation_id.as_deref() {
-            Box::pin(self.get_or_create(parent_id)).await?;
+        if conversation.runtime_role == crate::work_scope::RuntimeRole::SubAgent {
+            let (run_id, _, _) = self
+                .db
+                .sub_agent_run_for_child(conversation_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let parent_id = self
+                .db
+                .sub_agent_parent_conversation_id(&run_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            Box::pin(self.get_or_create(&parent_id)).await?;
         }
         self.get_or_create_inner(conversation_id, false).await
     }
@@ -6006,10 +6019,27 @@ impl RuntimeManager {
                     return Err(DatabaseTerminalRecoveryError::Retryable(error.to_string()));
                 }
             };
-            if child.runtime_role == crate::work_scope::RuntimeRole::SubAgent
-                && child.parent_conversation_id.as_deref() == Some(conversation_id)
-                && child.attached_work_scope_id.is_none()
+            if child.runtime_role != crate::work_scope::RuntimeRole::SubAgent
+                || child.attached_work_scope_id.is_some()
             {
+                continue;
+            }
+            let owns_run = match self
+                .db
+                .sub_agent_parent_conversation_id(&pending_child.agent_id)
+                .await
+            {
+                Ok(run_parent) => run_parent == conversation_id,
+                Err(crate::db::DbError::Sqlx(sqlx::Error::RowNotFound))
+                    if pending_child.child_id.is_none() =>
+                {
+                    child.parent_conversation_id.as_deref() == Some(conversation_id)
+                }
+                Err(error) => {
+                    return Err(DatabaseTerminalRecoveryError::Retryable(error.to_string()));
+                }
+            };
+            if owns_run {
                 retire_inline_child_bash_controller(&self.bash_handles, &pending_child.agent_id)
                     .await;
             }
@@ -7042,7 +7072,12 @@ impl RuntimeManager {
         } else {
             runtime
         };
-        let runtime = if let Some(parent_conversation_id) = conv.parent_conversation_id.clone() {
+        let runtime = if let Some(run) = &live_sub_agent_run {
+            let parent_conversation_id = self
+                .db
+                .sub_agent_parent_conversation_id(&run.id)
+                .await
+                .map_err(|error| error.to_string())?;
             runtime.with_parent_dispatch(
                 parent_conversation_id,
                 Arc::new(AddressedConversationEventDispatcher::new(Arc::clone(self))),

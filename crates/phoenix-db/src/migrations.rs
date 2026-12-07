@@ -1057,6 +1057,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "conversation_access_plan",
         sql: include_str!("migrations/conversation_access_plan.sql"),
     },
+    Migration {
+        version: 202,
+        name: "subagent_successor_parent_access",
+        sql: include_str!("migrations/subagent_successor_parent_access.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17189,7 +17194,9 @@ mod tests {
 
     #[tokio::test]
     async fn migration_201_moves_sub_agent_routes_into_conversation_access_plan() {
-        let db = crate::Database::open_in_memory().await.unwrap();
+        let db = crate::Database::open_in_memory_prefix_for_test(200)
+            .await
+            .unwrap();
         db.create_conversation(
             "plan-root",
             "plan-root",
@@ -17220,25 +17227,12 @@ mod tests {
         )
         .await
         .unwrap();
-        // Rewind to the version-200 shape: routes table present, no access_plan columns.
-        sqlx::raw_sql(
-            "DELETE FROM _migrations WHERE version = 201;
-             CREATE TABLE sub_agent_execution_routes (
-                 conversation_id TEXT PRIMARY KEY NOT NULL
-                     REFERENCES conversations(id) ON DELETE CASCADE,
-                 connection TEXT NOT NULL CHECK (length(trim(connection)) > 0)
-             );
-             INSERT INTO sub_agent_execution_routes VALUES ('plan-child', 'codex');
-             ALTER TABLE conversations DROP COLUMN access_plan;
-             ALTER TABLE product_creation_jobs DROP COLUMN access_plan;
-             ALTER TABLE turn_usage DROP COLUMN access_plan;
-             ALTER TABLE llm_request_metrics DROP COLUMN access_plan;",
-        )
-        .execute(db.pool())
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO sub_agent_execution_routes VALUES ('plan-child', 'codex')")
+            .execute(db.pool())
+            .await
+            .unwrap();
 
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(db.pool(), 201).await.unwrap(), 1);
 
         let plan = |id: &'static str| {
             let db = db.clone();
@@ -17280,107 +17274,109 @@ mod tests {
         );
     }
 
+    const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (202, "subagent_successor_parent_access"),
+        (201, "conversation_access_plan"),
+        (200, "retire_suggest_capability"),
+        (199, "subagent_continuation"),
+        (198, "suggest_capability_credentials"),
+        (197, "retire_fork_proposals"),
+        (196, "drop_close_attempts"),
+        (195, "approval_continuation_requests"),
+        (194, "question_resolutions"),
+        (193, "sub_agent_task_origin"),
+        (192, "native_close_captured_retry_writer_observations"),
+        (191, "native_close_origin_owner_cleanup"),
+        (190, "native_close_retry_origin_gate"),
+        (189, "native_close_retry_tmux_dispatch"),
+        (188, "native_close_captured_loss_retry"),
+        (187, "native_close_initial_result_acknowledgement"),
+        (186, "close_ignored_loss_category"),
+        (185, "native_initial_completion_retry_admission"),
+        (184, "native_initial_completed_interruption"),
+        (183, "native_initial_source_fence"),
+        (182, "native_close_retry_worktree_metadata"),
+        (181, "native_close_retry_dispatch"),
+        (180, "native_close_retry_failure"),
+        (179, "native_close_source_fence"),
+        (178, "native_close_explicit_retry_admission"),
+        (177, "native_close_exact_observation_receipts"),
+        (176, "close_original_retirement_anchors"),
+        (175, "native_close_initial_receipts"),
+        (174, "close_completion_allowances_and_native_retry_fence"),
+        (173, "native_task_approval_receipts"),
+        (172, "coordinator_scan_origin_labels"),
+        (171, "adhd_llm_language"),
+        (170, "tool_discovery"),
+        (169, "chat_completions_signature_replay"),
+        (168, "coordinator_user_questions"),
+        (167, "slack_channel_submissions"),
+        (166, "coordinator_transcript_scanner"),
+        (165, "watch_ending_evidence"),
+        (164, "coordinator_durable_tracking"),
+        (163, "product_conversation_read_state"),
+        (162, "slack_saved_capture"),
+        (161, "slack_single_trigger_emoji"),
+        (160, "slack_trigger_emojis"),
+        (159, "federated_continuation_receipts"),
+        (158, "federated_conversation_actions"),
+        (156, "remote_coordinator_goals"),
+        (155, "ordinary_self_goal_admission"),
+        (153, "close_writer_observations"),
+        (152, "goal_preparation_inflight_source"),
+        (151, "one_shot_conversation_reminders"),
+        (150, "federated_subscription_terminal_cancellation"),
+        (149, "product_creation_image_retirement"),
+        (148, "product_creation_initial_execution_receipts"),
+        (147, "retain_product_creation_receipts"),
+        (146, "retain_product_conversation_rename_receipts"),
+        (145, "coordinator_goal_preparations"),
+        (144, "product_conversation_rename_receipts"),
+        (143, "agent_creation_provenance"),
+        (142, "slack_gateway_v1"),
+        (141, "canonical_tool_round_receipts"),
+        (140, "federation_local_stop_acceptance"),
+        (139, "goal_start_materialization_witness"),
+        (138, "per_goal_execution_requests"),
+        (137, "local_watch_goal_capture"),
+        (136, "durable_conversation_goal_user_control"),
+        (135, "opaque_federation_peer_notes"),
+        (134, "durable_conversation_goal_storage"),
+        (133, "bounded_federated_terminal_subscriptions"),
+        (132, "normalized_remote_input_origin"),
+        (131, "request_capacity_diagnostics"),
+        (130, "continuation_handoff_candidates"),
+        (129, "single_conversation_name_and_route_projection"),
+        (128, "product_creation_provisioning_stage"),
+        (127, "coordinator_owned_work_scope_home"),
+        (126, "retire_wake_feature_preserving_history"),
+        (125, "support_ipv6_federation_peer_hosts"),
+        (124, "persist_federation_peer_tls_trust"),
+        (123, "allow_interrupted_active_close_snapshot_failure"),
+        (122, "index_coordinator_event_child_foreign_keys"),
+        (121, "admit_server_overload_retrying_state"),
+        (120, "coordinator_question_wait_events"),
+        (119, "close_cleanup_failures"),
+        (118, "persist_mcp_token_removals"),
+        (117, "persist_conversation_tool_policy"),
+        (116, "federation_peer_connections"),
+        (115, "federation_enrollments"),
+        (114, "persist_instance_identity"),
+        (113, "settle_historical_continuation_openings"),
+    ];
+
     #[test]
     fn capability_migrations_are_forward_only_and_unique() {
         let ledger = compiled_migration_ledger();
         assert!(ledger.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        let expected_tail = [
-            (201, "conversation_access_plan"),
-            (200, "retire_suggest_capability"),
-            (199, "subagent_continuation"),
-            (198, "suggest_capability_credentials"),
-            (197, "retire_fork_proposals"),
-            (196, "drop_close_attempts"),
-            (195, "approval_continuation_requests"),
-            (194, "question_resolutions"),
-            (193, "sub_agent_task_origin"),
-            (192, "native_close_captured_retry_writer_observations"),
-            (191, "native_close_origin_owner_cleanup"),
-            (190, "native_close_retry_origin_gate"),
-            (189, "native_close_retry_tmux_dispatch"),
-            (188, "native_close_captured_loss_retry"),
-            (187, "native_close_initial_result_acknowledgement"),
-            (186, "close_ignored_loss_category"),
-            (185, "native_initial_completion_retry_admission"),
-            (184, "native_initial_completed_interruption"),
-            (183, "native_initial_source_fence"),
-            (182, "native_close_retry_worktree_metadata"),
-            (181, "native_close_retry_dispatch"),
-            (180, "native_close_retry_failure"),
-            (179, "native_close_source_fence"),
-            (178, "native_close_explicit_retry_admission"),
-            (177, "native_close_exact_observation_receipts"),
-            (176, "close_original_retirement_anchors"),
-            (175, "native_close_initial_receipts"),
-            (174, "close_completion_allowances_and_native_retry_fence"),
-            (173, "native_task_approval_receipts"),
-            (172, "coordinator_scan_origin_labels"),
-            (171, "adhd_llm_language"),
-            (170, "tool_discovery"),
-            (169, "chat_completions_signature_replay"),
-            (168, "coordinator_user_questions"),
-            (167, "slack_channel_submissions"),
-            (166, "coordinator_transcript_scanner"),
-            (165, "watch_ending_evidence"),
-            (164, "coordinator_durable_tracking"),
-            (163, "product_conversation_read_state"),
-            (162, "slack_saved_capture"),
-            (161, "slack_single_trigger_emoji"),
-            (160, "slack_trigger_emojis"),
-            (159, "federated_continuation_receipts"),
-            (158, "federated_conversation_actions"),
-            (156, "remote_coordinator_goals"),
-            (155, "ordinary_self_goal_admission"),
-            (153, "close_writer_observations"),
-            (152, "goal_preparation_inflight_source"),
-            (151, "one_shot_conversation_reminders"),
-            (150, "federated_subscription_terminal_cancellation"),
-            (149, "product_creation_image_retirement"),
-            (148, "product_creation_initial_execution_receipts"),
-            (147, "retain_product_creation_receipts"),
-            (146, "retain_product_conversation_rename_receipts"),
-            (145, "coordinator_goal_preparations"),
-            (144, "product_conversation_rename_receipts"),
-            (143, "agent_creation_provenance"),
-            (142, "slack_gateway_v1"),
-            (141, "canonical_tool_round_receipts"),
-            (140, "federation_local_stop_acceptance"),
-            (139, "goal_start_materialization_witness"),
-            (138, "per_goal_execution_requests"),
-            (137, "local_watch_goal_capture"),
-            (136, "durable_conversation_goal_user_control"),
-            (135, "opaque_federation_peer_notes"),
-            (134, "durable_conversation_goal_storage"),
-            (133, "bounded_federated_terminal_subscriptions"),
-            (132, "normalized_remote_input_origin"),
-            (131, "request_capacity_diagnostics"),
-            (130, "continuation_handoff_candidates"),
-            (129, "single_conversation_name_and_route_projection"),
-            (128, "product_creation_provisioning_stage"),
-            (127, "coordinator_owned_work_scope_home"),
-            (126, "retire_wake_feature_preserving_history"),
-            (125, "support_ipv6_federation_peer_hosts"),
-            (124, "persist_federation_peer_tls_trust"),
-            (123, "allow_interrupted_active_close_snapshot_failure"),
-            (122, "index_coordinator_event_child_foreign_keys"),
-            (121, "admit_server_overload_retrying_state"),
-            (120, "coordinator_question_wait_events"),
-            (119, "close_cleanup_failures"),
-            (118, "persist_mcp_token_removals"),
-            (117, "persist_conversation_tool_policy"),
-            (116, "federation_peer_connections"),
-            (115, "federation_enrollments"),
-            (114, "persist_instance_identity"),
-            (113, "settle_historical_continuation_openings"),
-        ];
         assert_eq!(
             ledger
                 .iter()
                 .rev()
-                .take(expected_tail.len())
+                .take(EXPECTED_MIGRATION_TAIL.len())
                 .copied()
                 .collect::<Vec<_>>(),
-            expected_tail
+            EXPECTED_MIGRATION_TAIL
         );
     }
 

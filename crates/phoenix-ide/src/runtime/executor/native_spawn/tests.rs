@@ -1203,17 +1203,24 @@ impl phoenix_llm::LlmService for ContinuationLlm {
 
 #[tokio::test]
 async fn continued_child_uses_original_transcript_and_answers_the_exact_call() {
-    check_child_continuation(ContinuationTestEnding::Completed).await;
-    check_child_continuation(ContinuationTestEnding::BudgetReport).await;
+    check_child_continuation(ContinuationTestEnding::Completed, 0).await;
+    check_child_continuation(ContinuationTestEnding::BudgetReport, 0).await;
+}
+
+#[tokio::test]
+async fn successor_parent_receives_continuation_after_repeated_handoffs() {
+    check_child_continuation(ContinuationTestEnding::Completed, 2).await;
+    check_child_continuation(ContinuationTestEnding::BudgetReport, 2).await;
 }
 
 #[tokio::test]
 async fn continued_coordinator_child_cutoff_joins_run_controller_before_acceptance() {
-    check_child_continuation(ContinuationTestEnding::CancellationCutoff).await;
+    check_child_continuation(ContinuationTestEnding::CancellationCutoff, 0).await;
+    check_child_continuation(ContinuationTestEnding::CancellationCutoff, 1).await;
 }
 
 #[allow(clippy::too_many_lines)]
-async fn check_child_continuation(ending: ContinuationTestEnding) {
+async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32) {
     use crate::runtime::SubAgentAdmissionKind;
     use phoenix_core::domain::sm_state::{ContinueSubagentInput, SubAgentSpec};
 
@@ -1314,6 +1321,28 @@ async fn check_child_continuation(ending: ContinuationTestEnding) {
         phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(_))
     ));
     db.accept_sub_agent_terminal(&child_id, now).await.unwrap();
+    let spawning_parent_id = parent.id.clone();
+    let mut parent = parent;
+    for _ in 0..handoffs {
+        db.update_conversation_state(
+            &parent.id,
+            &ConvState::ContextExhausted {
+                summary: "Parent context handoff".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::db::ContinueOutcome::Created(successor) =
+            db.continue_conversation(&parent.id).await.unwrap()
+        else {
+            panic!("the parent should gain a successor");
+        };
+        assert_eq!(
+            successor.product_conversation_id,
+            parent.product_conversation_id
+        );
+        parent = successor;
+    }
 
     let tool = ToolCall::new(
         "follow-up",
@@ -1398,6 +1427,18 @@ async fn check_child_continuation(ending: ContinuationTestEnding) {
         .unwrap();
     parent_runtime.process_event(admitted).await.unwrap();
     manager_task.await.unwrap();
+    assert_eq!(
+        db.sub_agent_parent_conversation_id(&run_id).await.unwrap(),
+        parent.id
+    );
+    assert_eq!(
+        db.get_conversation(&child_id)
+            .await
+            .unwrap()
+            .parent_conversation_id
+            .as_deref(),
+        Some(spawning_parent_id.as_str())
+    );
     if matches!(ending, ContinuationTestEnding::CancellationCutoff) {
         tokio::time::timeout(Duration::from_secs(20), llm.cutoff_model_started.notified())
             .await
@@ -1429,6 +1470,9 @@ async fn check_child_continuation(ending: ContinuationTestEnding) {
         if agent_id == &run_id && outcome == &expected_outcome)
     );
     parent_runtime.process_event(terminal).await.unwrap();
+    if handoffs > 0 {
+        assert!(manager.try_get_handle(&spawning_parent_id).await.is_none());
+    }
 
     assert_ne!(run_id, child_id);
     assert!(db.sub_agent_terminal_is_accepted(&run_id).await.unwrap());
