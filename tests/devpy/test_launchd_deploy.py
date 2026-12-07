@@ -1131,7 +1131,7 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("cargo build --locked --profile release-min", preparation)
         self.assertIn('"runner":"macos-15"', workflow)
         self.assertIn("runner: ubuntu-24.04-arm", workflow)
-        self.assertIn("runner: ubuntu-latest", workflow)
+        self.assertIn("runner: ubuntu-24.04\n            target: x86_64-unknown-linux-musl", workflow)
         self.assertNotIn("runner: macos-14", workflow)
         self.assertNotIn("runner: macos-13", workflow)
 
