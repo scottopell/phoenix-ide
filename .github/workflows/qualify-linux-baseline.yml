@@ -70,7 +70,7 @@ jobs:
           path: ${{ env.CANDIDATE_DIR }}/
           if-no-files-found: error
           retention-days: 14
-      - uses: astral-sh/setup-uv@7edac99f961f18b581bbd3e04fcd6430706f35b5 # v6
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
       - name: Export authentic synthetic prefix65 input
         env:
           GH_TOKEN: ${{ github.token }}
