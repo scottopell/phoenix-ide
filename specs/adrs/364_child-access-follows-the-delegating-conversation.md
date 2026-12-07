@@ -1,4 +1,4 @@
-# ADR-365: Child access follows the delegating conversation
+# ADR-364: Child access follows the delegating conversation
 
 - **Status:** Accepted
 - **Date:** 2026-12-02

@@ -139,7 +139,7 @@ ProductConversation after a context handoff. Ordinary successors need the
 child's exact active WorkScope. Inline Coordinator children resolve against
 the current Coordinator transcript. Each run answers its invoking call.
 Native tests cover repeated handoffs, and database tests cover rejected scope
-changes and restart before activation. See [ADR-365](../adrs/364_child-access-follows-the-delegating-conversation.md).
+changes and restart before activation. See [ADR-364](../adrs/364_child-access-follows-the-delegating-conversation.md).
 
 ## Open product questions
 
